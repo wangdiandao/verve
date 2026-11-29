@@ -293,7 +293,7 @@ impl Render for SearchPanel {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div().flex_1().min_w(px(160.0)).child(
+                        div().flex_1().min_w(px(110.0)).child(
                             TextField::outlined(
                                 "verve-editor-search-input",
                                 "Find",
@@ -408,7 +408,7 @@ impl Render for SearchPanel {
                         .items_center()
                         .gap(px(6.0))
                         .child(
-                            div().flex_1().min_w(px(160.0)).child(
+                            div().flex_1().min_w(px(110.0)).child(
                                 TextField::outlined(
                                     "verve-editor-replace-input",
                                     "Replace",

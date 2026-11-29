@@ -9,7 +9,7 @@ use directories::ProjectDirs;
 use gpui::{App, AppContext, QuitMode, WindowAppearance};
 use gpui_material::MaterialRoot;
 use tracing_subscriber::EnvFilter;
-use verve_core::compiler::CompilerPipeline;
+use verve_core::compiler::{CompilerPipeline, QuickJsScriptEngine};
 use verve_core::config::ConfigManager;
 use verve_core::kernel::{
     ControlEndpoint, DirectProcessSupervisor, KernelSupervisor, ServiceIpcClient,
@@ -108,7 +108,7 @@ fn spawn_backend(data_dir: &PathBuf) -> Result<BootBackend, CoreError> {
             }));
             let mut handle = AppCoordinator::spawn(
                 config_manager,
-                CompilerPipeline::default(),
+                CompilerPipeline::new(Arc::new(QuickJsScriptEngine)),
                 KernelSupervisor::Direct(DirectProcessSupervisor::new()),
                 kernel,
                 CoordinatorConfig {

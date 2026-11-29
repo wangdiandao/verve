@@ -33,6 +33,7 @@ pub(crate) fn parse_yaml_object(
     stage: &str,
     allow_empty: bool,
 ) -> Result<Option<Map<String, Value>>, CompileDiagnostic> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     if allow_empty && raw.trim().is_empty() {
         return Ok(None);
     }

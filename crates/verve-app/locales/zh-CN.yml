@@ -51,6 +51,7 @@ shell:
     fault: "内核异常"
   telemetry:
     ram: "内存 %{value}"
+  close_sheet: "关闭侧边栏"
 
 tray:
   show_window: "显示 Verve"

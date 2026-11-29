@@ -911,11 +911,11 @@ fn render_table_header(
                 view.clone(),
             )
             .flex_1()
-            .min_w(px(160.0)),
+            .min_w(px(124.0)),
         )
         .child(
             div()
-                .w(px(130.0))
+                .w(px(92.0))
                 .flex_none()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -924,7 +924,7 @@ fn render_table_header(
         )
         .child(
             div()
-                .w(px(140.0))
+                .w(px(104.0))
                 .flex_none()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -933,7 +933,7 @@ fn render_table_header(
         )
         .child(
             div()
-                .w(px(110.0))
+                .w(px(84.0))
                 .flex_none()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -950,7 +950,7 @@ fn render_table_header(
                 tokens,
                 view.clone(),
             )
-            .w(px(125.0))
+            .w(px(108.0))
             .flex_none(),
         )
         .child(
@@ -963,7 +963,7 @@ fn render_table_header(
                 tokens,
                 view.clone(),
             )
-            .w(px(115.0))
+            .w(px(76.0))
             .flex_none(),
         )
         .child(
@@ -976,12 +976,12 @@ fn render_table_header(
                 tokens,
                 view,
             )
-            .w(px(76.0))
+            .w(px(56.0))
             .flex_none(),
         )
         .child(
             div()
-                .w(px(72.0))
+                .w(px(64.0))
                 .flex_none()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
@@ -1109,7 +1109,7 @@ fn render_connection_row(
         .child(
             div()
                 .flex_1()
-                .min_w(px(160.0))
+                .min_w(px(124.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1147,7 +1147,7 @@ fn render_connection_row(
         )
         .child(
             div()
-                .w(px(130.0))
+                .w(px(92.0))
                 .flex_none()
                 .truncate()
                 .text_xs()
@@ -1156,7 +1156,7 @@ fn render_connection_row(
         )
         .child(
             div()
-                .w(px(140.0))
+                .w(px(104.0))
                 .flex_none()
                 .truncate()
                 .text_xs()
@@ -1165,7 +1165,7 @@ fn render_connection_row(
         )
         .child(
             div()
-                .w(px(110.0))
+                .w(px(84.0))
                 .flex_none()
                 .truncate()
                 .text_xs()
@@ -1174,7 +1174,7 @@ fn render_connection_row(
         )
         .child(
             div()
-                .w(px(125.0))
+                .w(px(108.0))
                 .flex_none()
                 .truncate()
                 .font_family(mono_font.clone())
@@ -1184,7 +1184,7 @@ fn render_connection_row(
         )
         .child(
             div()
-                .w(px(115.0))
+                .w(px(76.0))
                 .flex_none()
                 .truncate()
                 .font_family(mono_font.clone())
@@ -1194,7 +1194,7 @@ fn render_connection_row(
         )
         .child(
             div()
-                .w(px(76.0))
+                .w(px(56.0))
                 .flex_none()
                 .truncate()
                 .font_family(mono_font.clone())
@@ -1205,7 +1205,7 @@ fn render_connection_row(
         .child(
             div()
                 .id(("activity-conn-actions", ix))
-                .w(px(72.0))
+                .w(px(64.0))
                 .flex_none()
                 .flex()
                 .flex_row()
