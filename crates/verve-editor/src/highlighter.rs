@@ -1,6 +1,13 @@
-//! Tree-sitter syntax highlighter and structural code-folding adapter for `gpui-base`.
+//! Hybrid syntax highlighter and structural code-folding adapter for `gpui-base`.
+//!
+//! - Small YAML documents (`<= 1,500` lines and `<= 96 KiB`) and JavaScript override scripts
+//!   use incremental Tree-sitter parsing with viewport style caching and cursor reuse.
+//! - Large YAML documents (`> 1,500` lines or `> 96 KiB`, such as 10,000+ line Mihomo
+//!   subscriptions and compiled `active.yaml`) automatically switch to the zero-AST,
+//!   O(visible bytes) `fast_yaml` lexer and top-level indent folder, eliminating
+//!   AST bloat and background parse stalls.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::ops::{ControlFlow, Range, RangeInclusive};
 use std::rc::Rc;
@@ -19,18 +26,60 @@ use tree_sitter::{
     InputEdit, ParseOptions, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
 };
 
+use crate::fast_yaml::{extract_top_level_yaml_folds, highlight_yaml_range};
 use crate::language::EditorLanguage;
 
-const SYNC_PARSE_TIMEOUT: Duration = Duration::from_millis(2);
-const SYNC_PARSE_MAX_BYTES: usize = 256 * 1024;
-const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Byte threshold above which YAML documents switch to large-document mode (`96 KiB`).
+pub const LARGE_DOCUMENT_MAX_BYTES: usize = 96 * 1024;
 
-/// Returns a `gpui-base` [`InputHighlighterFactory`] backed by Tree-sitter YAML and JS grammars.
+/// Line-count threshold above which YAML documents switch to large-document mode (`1,500` lines).
+pub const LARGE_DOCUMENT_MAX_LINES: usize = 1_500;
+
+const SYNC_PARSE_TIMEOUT: Duration = Duration::from_millis(2);
+const SYNC_PARSE_MAX_BYTES: usize = 96 * 1024;
+const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
+const VIEWPORT_STYLE_CACHE_CAPACITY: usize = 8;
+
+/// Returns `true` when `text` exceeds Verve's large-document thresholds
+/// ([`LARGE_DOCUMENT_MAX_BYTES`] or [`LARGE_DOCUMENT_MAX_LINES`]).
+pub fn is_large_document(text: &str) -> bool {
+    if text.len() > LARGE_DOCUMENT_MAX_BYTES {
+        return true;
+    }
+    let mut lines = 1usize;
+    for &b in text.as_bytes() {
+        if b == b'\n' {
+            lines += 1;
+            if lines > LARGE_DOCUMENT_MAX_LINES {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `rope` exceeds Verve's large-document thresholds
+/// ([`LARGE_DOCUMENT_MAX_BYTES`] or [`LARGE_DOCUMENT_MAX_LINES`]).
+pub fn is_large_rope(rope: &Rope) -> bool {
+    rope.len() > LARGE_DOCUMENT_MAX_BYTES || rope.lines_len() > LARGE_DOCUMENT_MAX_LINES
+}
+
+/// Returns a cached `gpui-base` [`InputHighlighterFactory`] backed by Verve's hybrid
+/// Tree-sitter + zero-AST large-YAML highlighter.
 pub(crate) fn input_highlighter_factory() -> InputHighlighterFactory {
-    Rc::new(|language| {
-        EditorLanguage::from_name(language).map(|lang| {
-            Box::new(TreeSitterInputHighlighter::new(lang)) as Box<dyn InputHighlighter>
+    thread_local! {
+        static FACTORY: OnceCell<InputHighlighterFactory> = const { OnceCell::new() };
+    }
+
+    FACTORY.with(|cell| {
+        cell.get_or_init(|| {
+            Rc::new(|language| {
+                EditorLanguage::from_name(language).map(|lang| {
+                    Box::new(TreeSitterInputHighlighter::new(lang)) as Box<dyn InputHighlighter>
+                })
+            })
         })
+        .clone()
     })
 }
 
@@ -93,13 +142,28 @@ impl<'a> Iterator for RopeByteChunks<'a> {
     }
 }
 
-/// Incremental Tree-sitter syntax highlighter for a single [`EditorLanguage`].
+#[derive(Clone, PartialEq, Eq)]
+struct ViewportCacheKey {
+    revision: u64,
+    start: usize,
+    end: usize,
+    resolver_ptr: usize,
+}
+
+type ViewportCacheEntry = (ViewportCacheKey, Vec<(Range<usize>, HighlightStyle)>);
+
+/// Incremental Tree-sitter syntax highlighter with automatic zero-AST large-YAML fast path
+/// and per-viewport result caching.
 pub struct TreeSitterSyntaxHighlighter {
     language: EditorLanguage,
     query: Query,
     parser: Parser,
+    query_cursor: RefCell<QueryCursor>,
     text: Rope,
     tree: Option<Tree>,
+    fast_yaml_mode: bool,
+    revision: u64,
+    viewport_cache: RefCell<Vec<ViewportCacheEntry>>,
 }
 
 impl TreeSitterSyntaxHighlighter {
@@ -116,8 +180,12 @@ impl TreeSitterSyntaxHighlighter {
             language,
             query,
             parser,
+            query_cursor: RefCell::new(QueryCursor::new()),
             text: Rope::new(),
             tree: None,
+            fast_yaml_mode: false,
+            revision: 0,
+            viewport_cache: RefCell::new(Vec::with_capacity(VIEWPORT_STYLE_CACHE_CAPACITY)),
         }
     }
 
@@ -126,17 +194,41 @@ impl TreeSitterSyntaxHighlighter {
         self.language
     }
 
+    /// Returns `true` when this highlighter is currently serving a large YAML buffer via
+    /// the zero-AST viewport lexer.
+    pub const fn is_fast_yaml_mode(&self) -> bool {
+        self.fast_yaml_mode
+    }
+
     /// Returns the last parsed syntax tree, if available.
     pub fn tree(&self) -> Option<&Tree> {
         self.tree.as_ref()
     }
 
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.viewport_cache.borrow_mut().clear();
+    }
+
+    /// Switches into zero-AST fast-YAML mode for `text`, releasing any prior AST on the
+    /// background dropper thread.
+    pub(crate) fn update_fast_yaml(&mut self, text: &Rope) {
+        if let Some(old) = self.tree.take() {
+            drop_in_background(old);
+        }
+        self.fast_yaml_mode = true;
+        self.text = text.clone();
+        self.bump_revision();
+    }
+
     /// Applies an edit to the existing tree and updates the stored text without reparsing.
     pub fn edit_tree(&mut self, edit: Option<InputEdit>, text: &Rope) {
+        self.fast_yaml_mode = false;
         if let (Some(edit), Some(tree)) = (edit, self.tree.as_mut()) {
             tree.edit(&edit);
         }
         self.text = text.clone();
+        self.bump_revision();
     }
 
     /// Incrementally parses `text`, returning `false` if parsing exceeded `timeout`.
@@ -156,9 +248,15 @@ impl TreeSitterSyntaxHighlighter {
         text: &Rope,
         timeout: Option<Duration>,
     ) -> bool {
-        if self.text == *text && self.tree.is_some() {
+        if self.language == EditorLanguage::Yaml && is_large_rope(text) {
+            self.update_fast_yaml(text);
             return true;
         }
+
+        if !self.fast_yaml_mode && self.text == *text && self.tree.is_some() {
+            return true;
+        }
+        self.fast_yaml_mode = false;
 
         let mut old_tree = self.tree.take();
         if let Some(tree) = old_tree.as_mut() {
@@ -195,6 +293,7 @@ impl TreeSitterSyntaxHighlighter {
             self.parser.reset();
             self.tree = old_tree;
             self.text = text.clone();
+            self.bump_revision();
             return false;
         }
 
@@ -203,18 +302,20 @@ impl TreeSitterSyntaxHighlighter {
         }
         self.tree = new_tree;
         self.text = text.clone();
+        self.bump_revision();
         true
     }
 
     /// Installs a syntax tree parsed on a background thread if `text` still matches.
     pub(crate) fn apply_background_tree(&mut self, tree: Tree, text: &Rope) {
-        if self.text != *text {
+        if self.fast_yaml_mode || self.text != *text {
             drop_in_background(tree);
             return;
         }
         if let Some(old) = self.tree.replace(tree) {
             drop_in_background(old);
         }
+        self.bump_revision();
     }
 
     /// Computes ordered, non-overlapping highlight style runs covering `range`.
@@ -226,11 +327,45 @@ impl TreeSitterSyntaxHighlighter {
         if range.is_empty() {
             return Vec::new();
         }
+
+        let cache_key = ViewportCacheKey {
+            revision: self.revision,
+            start: range.start,
+            end: range.end,
+            resolver_ptr: (resolver as *const dyn HighlightStyleResolver).cast::<()>() as usize,
+        };
+
+        {
+            let cache = self.viewport_cache.borrow();
+            if let Some((_, cached)) = cache.iter().find(|(key, _)| *key == cache_key) {
+                return cached.clone();
+            }
+        }
+
+        let computed = if self.fast_yaml_mode {
+            highlight_yaml_range(&self.text, range, resolver)
+        } else {
+            self.compute_tree_sitter_styles(range, resolver)
+        };
+
+        let mut cache = self.viewport_cache.borrow_mut();
+        if cache.len() >= VIEWPORT_STYLE_CACHE_CAPACITY {
+            cache.remove(0);
+        }
+        cache.push((cache_key, computed.clone()));
+        computed
+    }
+
+    fn compute_tree_sitter_styles(
+        &self,
+        range: &Range<usize>,
+        resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
         let Some(tree) = self.tree.as_ref() else {
             return vec![(range.clone(), HighlightStyle::default())];
         };
 
-        let mut cursor = QueryCursor::new();
+        let mut cursor = self.query_cursor.borrow_mut();
         cursor.set_byte_range(range.clone());
         let mut matches =
             cursor.matches(&self.query, tree.root_node(), RopeTextProvider(&self.text));
@@ -260,6 +395,7 @@ impl TreeSitterSyntaxHighlighter {
                 captures.push((snapped_start..snapped_end, pattern_index, style));
             }
         }
+        drop(cursor);
 
         if captures.is_empty() {
             return vec![(range.clone(), HighlightStyle::default())];
@@ -284,8 +420,11 @@ impl TreeSitterSyntaxHighlighter {
         unique_styles(range, style_inputs)
     }
 
-    /// Extracts structural fold ranges from the current syntax tree.
+    /// Extracts structural fold ranges from the current document.
     pub fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        if self.fast_yaml_mode {
+            return extract_top_level_yaml_folds(text);
+        }
         self.tree
             .as_ref()
             .map(|tree| extract_fold_ranges(self.language, tree, text))
@@ -421,7 +560,10 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         let edit = edit.map(to_tree_sitter_edit);
         let completed = {
             let mut highlighter = self.inner.borrow_mut();
-            if text.len() > SYNC_PARSE_MAX_BYTES {
+            if highlighter.language() == EditorLanguage::Yaml && is_large_rope(text) {
+                highlighter.update_fast_yaml(text);
+                true
+            } else if text.len() > SYNC_PARSE_MAX_BYTES {
                 highlighter.edit_tree(edit, text);
                 false
             } else {
@@ -447,7 +589,10 @@ impl InputHighlighter for TreeSitterInputHighlighter {
             .collect();
         let completed = {
             let mut highlighter = self.inner.borrow_mut();
-            if text.len() > SYNC_PARSE_MAX_BYTES {
+            if highlighter.language() == EditorLanguage::Yaml && is_large_rope(text) {
+                highlighter.update_fast_yaml(text);
+                true
+            } else if text.len() > SYNC_PARSE_MAX_BYTES {
                 for edit in edits {
                     highlighter.edit_tree(Some(edit), text);
                 }
@@ -472,9 +617,13 @@ impl InputHighlighter for TreeSitterInputHighlighter {
     }
 
     fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
+        let inner = self.inner.borrow();
+        if inner.is_fast_yaml_mode() {
+            // Preserve existing top-level section folds without rescanning 10k+ lines per edit.
+            return Vec::new();
+        }
         let start_row = text.offset_to_point(range.start.min(text.len())).row;
         let end_row = text.offset_to_point(range.end.min(text.len())).row;
-        let inner = self.inner.borrow();
         inner
             .tree()
             .map(|tree| {
@@ -611,15 +760,16 @@ pub(crate) fn unique_styles(
     intervals.push((total_range.start, true, usize::MAX));
     intervals.push((total_range.end, false, usize::MAX));
 
-    intervals.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut significant_boundaries: BTreeSet<usize> = BTreeSet::new();
     for (range, _) in &styles {
         significant_boundaries.insert(range.end);
     }
 
-    let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
+    let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(styles.len() + 2);
+    // Keep `active` sorted in ascending index order in-place so each interval merges without cloning/sorting.
+    let mut active: Vec<usize> = Vec::with_capacity(8);
     let mut last_pos = total_range.start;
 
     for (pos, is_start, idx) in intervals {
@@ -629,9 +779,7 @@ pub(crate) fn unique_styles(
                 HighlightStyle::default()
             } else {
                 let mut combined = HighlightStyle::default();
-                let mut ordered = active.clone();
-                ordered.sort_unstable();
-                for active_idx in ordered {
+                for &active_idx in &active {
                     merge_highlight_style(&mut combined, &styles[active_idx].1);
                 }
                 combined
@@ -641,9 +789,11 @@ pub(crate) fn unique_styles(
 
         if !is_boundary {
             if is_start {
-                active.push(idx);
-            } else {
-                active.retain(|&i| i != idx);
+                if let Err(insert_pos) = active.binary_search(&idx) {
+                    active.insert(insert_pos, idx);
+                }
+            } else if let Ok(remove_pos) = active.binary_search(&idx) {
+                active.remove(remove_pos);
             }
         }
         last_pos = pos;
@@ -735,6 +885,7 @@ rules:
         let rope = Rope::from_str(yaml);
         let mut highlighter = TreeSitterSyntaxHighlighter::new(EditorLanguage::Yaml);
         assert!(highlighter.update(None, &rope, None));
+        assert!(!highlighter.is_fast_yaml_mode());
 
         let theme = MaterialHighlightTheme::from_material_theme(&build_material_theme(
             AppearanceMode::Dark,
@@ -743,7 +894,11 @@ rules:
         ));
         let full = 0..rope.len();
         let styles = highlighter.styles(&full, &theme);
-        assert_sorted_non_overlapping(full, &styles);
+        assert_sorted_non_overlapping(full.clone(), &styles);
+
+        // Second identical viewport query hits cache and returns identical spans.
+        let cached = highlighter.styles(&full, &theme);
+        assert_eq!(cached, styles);
 
         // Verify colored spans exist for properties, numbers, booleans, strings, comments.
         let colored_count = styles.iter().filter(|(_, s)| s.color.is_some()).count();
@@ -767,6 +922,44 @@ rules:
         assert!(
             folds.iter().any(|f| f.start_line == 10),
             "expected fold for rules: block, got {folds:?}"
+        );
+    }
+
+    #[test]
+    fn switches_to_fast_yaml_mode_for_large_subscription_yamls() {
+        let mut yaml = String::with_capacity(2_500 * 42);
+        yaml.push_str("mixed-port: 7890\nrules:\n");
+        for i in 0..2_000 {
+            yaml.push_str(&format!(
+                "  - DOMAIN-SUFFIX,site-{i:04}.example.com,PROXY\n"
+            ));
+        }
+        assert!(is_large_document(&yaml));
+        let rope = Rope::from_str(&yaml);
+        assert!(is_large_rope(&rope));
+
+        let mut highlighter = TreeSitterSyntaxHighlighter::new(EditorLanguage::Yaml);
+        assert!(highlighter.update(None, &rope, Some(SYNC_PARSE_TIMEOUT)));
+        assert!(highlighter.is_fast_yaml_mode());
+        assert!(
+            highlighter.tree().is_none(),
+            "fast YAML mode should hold no AST"
+        );
+
+        let theme = MaterialHighlightTheme::from_material_theme(&build_material_theme(
+            AppearanceMode::Light,
+            Some(DEFAULT_SEED_ARGB),
+            false,
+        ));
+        let start = rope.line_start_offset(1_000);
+        let end = rope.line_start_offset(1_040);
+        let styles = highlighter.styles(&(start..end), &theme);
+        assert_sorted_non_overlapping(start..end, &styles);
+
+        let folds = highlighter.fold_ranges(&rope);
+        assert!(
+            folds.iter().any(|f| f.start_line == 1),
+            "expected top-level fold for rules: block, got {folds:?}"
         );
     }
 

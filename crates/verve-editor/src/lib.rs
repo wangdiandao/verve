@@ -11,6 +11,7 @@
 pub mod completion;
 pub mod diagnostics;
 pub mod editor;
+mod fast_yaml;
 pub mod gutter;
 pub mod highlighter;
 pub mod language;
@@ -24,10 +25,13 @@ pub use completion::MihomoCompletionProvider;
 pub use diagnostics::{
     EditorDiagnostic, EditorDiagnosticSeverity, apply_diagnostics, clear_diagnostics, jump_to_line,
 };
-pub use editor::{CodeEditor, create_editor_state};
+pub use editor::{A11Y_VALUE_EXPOSE_MAX_BYTES, CodeEditor, create_editor_state, set_soft_wrap};
 pub use gpui_base::input::{EditorState, InputEvent};
 pub use gutter::GutterStyle;
-pub use highlighter::TreeSitterSyntaxHighlighter;
+pub use highlighter::{
+    LARGE_DOCUMENT_MAX_BYTES, LARGE_DOCUMENT_MAX_LINES, TreeSitterSyntaxHighlighter,
+    is_large_document, is_large_rope,
+};
 pub use language::{EditorLanguage, init};
 pub use theme::MaterialHighlightTheme;
 
@@ -331,6 +335,84 @@ mod tests {
             let menu = js_state.read(cx).completion_menu_state();
             assert!(menu.open, "completion menu should open for JS prefix");
             assert!(menu.items.iter().any(|item| item.label == "config.rules"));
+        });
+    }
+
+    #[gpui::test]
+    fn large_20k_line_mihomo_yaml_opens_draws_and_edits_without_stalling(cx: &mut TestAppContext) {
+        init_test_app(cx, AppearanceMode::Dark);
+
+        // Build a realistic ~20,000-line Mihomo subscription with CJK/Emoji flow-mapping proxies
+        // and 19,700 routing rules (~1 MB).
+        let mut yaml = String::with_capacity(20_000 * 48);
+        yaml.push_str("# Large Mihomo subscription profile\n");
+        yaml.push_str("mixed-port: 7890\nallow-lan: false\nmode: rule\n");
+        yaml.push_str("dns:\n  enable: true\n  enhanced-mode: fake-ip\n");
+        yaml.push_str("proxies:\n");
+        for i in 0..300 {
+            yaml.push_str(&format!(
+                "  - {{name: \"🇭🇰 香港专线 {:03} | 倍率1x\", type: vmess, server: hk-{i}.example.net, port: 443, uuid: 00000000-0000-0000-0000-000000000001, cipher: auto, tls: true, udp: true}}\n",
+                i + 1
+            ));
+        }
+        yaml.push_str(
+            "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n      - DIRECT\n",
+        );
+        yaml.push_str("rules:\n");
+        for i in 0..19_700 {
+            yaml.push_str(&format!(
+                "  - DOMAIN-SUFFIX,service-{i:05}.example.com,PROXY\n"
+            ));
+        }
+        yaml.push_str("  - MATCH,PROXY\n");
+
+        assert!(is_large_document(&yaml));
+        assert!(yaml.len() > A11Y_VALUE_EXPOSE_MAX_BYTES);
+
+        let open_start = std::time::Instant::now();
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let state = create_editor_state(EditorLanguage::Yaml, yaml.clone(), false, window, cx);
+            EditorHarness {
+                state,
+                readonly: None,
+                show_gutter: true,
+            }
+        });
+        let state = view.read_with(vcx, |view, _| view.state.clone());
+
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let open_elapsed = open_start.elapsed();
+        assert!(
+            open_elapsed.as_secs_f32() < 3.0,
+            "initial open + draw of 20k-line YAML took {open_elapsed:?}"
+        );
+
+        // Draw 20 consecutive frames (simulating cursor blink / scrolling) and perform edits.
+        let redraw_start = std::time::Instant::now();
+        vcx.update(|window, cx| {
+            state.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.set_selected_range(0..0, cx);
+                s.replace_text_in_range(Some(0..0), "# edited\n", window, cx);
+            });
+            for _ in 0..20 {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            }
+            // Verify soft-wrap toggle helper works cleanly too.
+            set_soft_wrap(&state, false, window, cx);
+        });
+        let redraw_elapsed = redraw_start.elapsed();
+        assert!(
+            redraw_elapsed.as_secs_f32() < 3.0,
+            "20 redraws + edit on 20k-line YAML took {redraw_elapsed:?}"
+        );
+
+        vcx.read(|cx| {
+            assert!(state.read(cx).value().starts_with("# edited\n"));
         });
     }
 }
