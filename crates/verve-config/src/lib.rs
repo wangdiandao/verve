@@ -61,6 +61,9 @@ mod tests {
                     source: ProfileSource::Remote {
                         url: "https://example.com/sub.yaml".into(),
                         update_interval_mins: Some(120),
+                        use_proxy: true,
+                        user_agent: Some("CustomAgent/1.0".into()),
+                        timeout_secs: Some(30),
                     },
                     file_name: "work.yaml".into(),
                     merge_file_name: None,
@@ -473,5 +476,143 @@ mod tests {
 
         // Second removal ignores ErrorKind::NotFound cleanly.
         manager.remove_profile_files(&entry).unwrap();
+    }
+
+    #[test]
+    fn remote_profile_options_defaults_and_validation() {
+        // Legacy Remote entry without use_proxy / user_agent / timeout_secs deserializes cleanly.
+        let legacy_toml = r#"
+            schema_version = 1
+            [[profiles]]
+            id = "sub1"
+            name = "Legacy Sub"
+            file_name = "sub1.yaml"
+            [profiles.source]
+            kind = "remote"
+            url = "https://example.com/sub.yaml"
+        "#;
+        let cfg = SyncableConfig::from_toml_str(legacy_toml).expect("legacy remote profile loads");
+        assert_eq!(cfg.profiles.len(), 1);
+        match &cfg.profiles[0].source {
+            ProfileSource::Remote {
+                url,
+                update_interval_mins,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+            } => {
+                assert_eq!(url, "https://example.com/sub.yaml");
+                assert_eq!(*update_interval_mins, None);
+                assert!(!*use_proxy);
+                assert_eq!(*user_agent, None);
+                assert_eq!(*timeout_secs, None);
+            }
+            other => panic!("expected Remote source, got {other:?}"),
+        }
+
+        // Invalid timeout_secs (0 or > 300) is rejected.
+        for bad_timeout in [0u64, 301u64] {
+            let mut bad = SyncableConfig::default();
+            bad.profiles.push(ProfileEntry {
+                id: "p1".into(),
+                name: "Bad Timeout".into(),
+                source: ProfileSource::Remote {
+                    url: "https://example.com/sub.yaml".into(),
+                    update_interval_mins: None,
+                    use_proxy: false,
+                    user_agent: None,
+                    timeout_secs: Some(bad_timeout),
+                },
+                file_name: "p1.yaml".into(),
+                merge_file_name: None,
+                script_file_name: None,
+            });
+            assert!(matches!(
+                bad.to_toml_string(),
+                Err(ConfigError::InvalidField {
+                    field: "profiles.source.timeout_secs",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn config_manager_active_yaml_and_override_helpers_and_touch_usage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = ConfigManager::open(dir.path()).expect("open manager");
+
+        assert_eq!(manager.read_active_yaml().unwrap(), None);
+        atomic_write_str(&manager.active_yaml_path(), "mixed-port: 7897\n").unwrap();
+        assert_eq!(
+            manager.read_active_yaml().unwrap().as_deref(),
+            Some("mixed-port: 7897\n")
+        );
+
+        assert_eq!(
+            manager.profile_file_path("p1.yaml").unwrap(),
+            manager.profiles_dir().join("p1.yaml")
+        );
+        assert_eq!(
+            manager
+                .override_file_path(ConfigManager::GLOBAL_MERGE_FILE)
+                .unwrap(),
+            manager.overrides_dir().join("global.merge.yaml")
+        );
+        assert!(manager.profile_file_path("../bad.yaml").is_err());
+        assert!(manager.override_file_path("../bad.js").is_err());
+
+        manager
+            .write_override_file(
+                ConfigManager::GLOBAL_SCRIPT_FILE,
+                "function main(c){return c;}",
+            )
+            .unwrap();
+        assert!(
+            manager
+                .override_file_path(ConfigManager::GLOBAL_SCRIPT_FILE)
+                .unwrap()
+                .exists()
+        );
+        manager
+            .remove_override_file(ConfigManager::GLOBAL_SCRIPT_FILE)
+            .unwrap();
+        assert!(
+            !manager
+                .override_file_path(ConfigManager::GLOBAL_SCRIPT_FILE)
+                .unwrap()
+                .exists()
+        );
+        manager
+            .remove_override_file(ConfigManager::GLOBAL_SCRIPT_FILE)
+            .unwrap();
+
+        let store = manager.open_state_store().unwrap();
+        let touched = store
+            .touch_profile_updated_at("sub1", 1_700_000_000)
+            .unwrap();
+        assert_eq!(touched.upload_bytes, 0);
+        assert_eq!(touched.download_bytes, 0);
+        assert_eq!(touched.total_bytes, None);
+        assert_eq!(touched.updated_at_unix_secs, 1_700_000_000);
+
+        store
+            .upsert_profile_usage(&ProfileUsage {
+                profile_id: "sub1".into(),
+                upload_bytes: 123,
+                download_bytes: 456,
+                total_bytes: Some(1000),
+                expire_unix_secs: Some(2_000_000_000),
+                updated_at_unix_secs: 1_700_000_001,
+            })
+            .unwrap();
+        let preserved = store
+            .touch_profile_updated_at("sub1", 1_700_000_500)
+            .unwrap();
+        assert_eq!(preserved.upload_bytes, 123);
+        assert_eq!(preserved.download_bytes, 456);
+        assert_eq!(preserved.total_bytes, Some(1000));
+        assert_eq!(preserved.expire_unix_secs, Some(2_000_000_000));
+        assert_eq!(preserved.updated_at_unix_secs, 1_700_000_500);
     }
 }

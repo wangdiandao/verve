@@ -13,8 +13,8 @@ use crate::stages::{
     RuntimeInjectionStage,
 };
 use crate::{
-    CommittedConfig, CompileContext, CompileDiagnostic, CompiledConfig, CompilerStage,
-    NoopScriptEngine, SandboxLimits, ScriptEngine,
+    CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompiledConfig,
+    CompilerStage, NoopScriptEngine, SandboxLimits, ScriptEngine, StageLog,
 };
 
 /// Ordered, immutable 6-stage configuration compilation pipeline.
@@ -90,13 +90,78 @@ impl CompilerPipeline {
         })
     }
 
-    /// Compiles `raw_profile_yaml`, writes a synced candidate file inside `runtime_dir`,
-    /// executes `preflight`, and atomically commits `active.yaml` (backing up any prior
-    /// `active.yaml` to `last_known_good.yaml`) or rolls back cleanly on failure.
-    pub async fn compile_and_commit<F, Fut>(
-        &self,
-        raw_profile_yaml: &str,
-        ctx: &CompileContext,
+    /// Runs all pipeline stages in memory, returning rendered YAML on success plus all
+    /// collected diagnostics and stage/script console logs even when a stage fails.
+    pub fn compile_report(&self, raw_profile_yaml: &str, ctx: &CompileContext) -> CompileReport {
+        let root_map = match parse_yaml_object(raw_profile_yaml, "parse", false) {
+            Ok(Some(map)) => map,
+            Ok(None) => {
+                return CompileReport {
+                    yaml: None,
+                    diagnostics: vec![CompileDiagnostic {
+                        stage: "parse".into(),
+                        line: None,
+                        column: None,
+                        message: "profile YAML must not be empty".into(),
+                    }],
+                    logs: Vec::new(),
+                };
+            }
+            Err(diag) => {
+                return CompileReport {
+                    yaml: None,
+                    diagnostics: vec![diag],
+                    logs: Vec::new(),
+                };
+            }
+        };
+
+        let mut doc = Value::Object(root_map);
+        let mut logs = Vec::new();
+        let mut diagnostics = Vec::new();
+
+        for stage in &self.stages {
+            if let Err(diag) = stage.apply_with_logs(ctx, &mut doc, &mut logs) {
+                diagnostics.push(diag);
+            }
+        }
+
+        if !diagnostics.is_empty() {
+            return CompileReport {
+                yaml: None,
+                diagnostics,
+                logs,
+            };
+        }
+
+        match serde_yaml_ng::to_string(&doc) {
+            Ok(yaml) => CompileReport {
+                yaml: Some(yaml),
+                diagnostics,
+                logs,
+            },
+            Err(err) => {
+                diagnostics.push(CompileDiagnostic {
+                    stage: "serialize".into(),
+                    line: None,
+                    column: None,
+                    message: format!("failed to render compiled YAML: {err}"),
+                });
+                CompileReport {
+                    yaml: None,
+                    diagnostics,
+                    logs,
+                }
+            }
+        }
+    }
+
+    /// Writes `yaml` to a synced candidate file inside `runtime_dir`, executes `preflight`,
+    /// and atomically commits `active.yaml` (backing up any prior `active.yaml` to
+    /// `last_known_good.yaml`) or rolls back cleanly on failure.
+    pub async fn commit_yaml<F, Fut>(
+        yaml: String,
+        logs: Vec<StageLog>,
         runtime_dir: &Path,
         preflight: F,
     ) -> Result<CommittedConfig, CompileDiagnostic>
@@ -104,8 +169,6 @@ impl CompilerPipeline {
         F: FnOnce(&Path) -> Fut,
         Fut: Future<Output = Result<(), Vec<ConfigDiagnostic>>>,
     {
-        let compiled = self.compile_to_yaml(raw_profile_yaml, ctx)?;
-
         std::fs::create_dir_all(runtime_dir).map_err(|err| CompileDiagnostic {
             stage: "preflight".into(),
             line: None,
@@ -121,7 +184,7 @@ impl CompilerPipeline {
                 message: format!("failed to create candidate runtime file: {err}"),
             })?;
         candidate
-            .write_all(compiled.yaml.as_bytes())
+            .write_all(yaml.as_bytes())
             .map_err(|err| CompileDiagnostic {
                 stage: "preflight".into(),
                 line: None,
@@ -180,9 +243,27 @@ impl CompilerPipeline {
         Ok(CommittedConfig {
             active_path,
             backup_path: backed_up.then_some(backup_path),
-            yaml: compiled.yaml,
-            logs: compiled.logs,
+            yaml,
+            logs,
         })
+    }
+
+    /// Compiles `raw_profile_yaml`, writes a synced candidate file inside `runtime_dir`,
+    /// executes `preflight`, and atomically commits `active.yaml` (backing up any prior
+    /// `active.yaml` to `last_known_good.yaml`) or rolls back cleanly on failure.
+    pub async fn compile_and_commit<F, Fut>(
+        &self,
+        raw_profile_yaml: &str,
+        ctx: &CompileContext,
+        runtime_dir: &Path,
+        preflight: F,
+    ) -> Result<CommittedConfig, CompileDiagnostic>
+    where
+        F: FnOnce(&Path) -> Fut,
+        Fut: Future<Output = Result<(), Vec<ConfigDiagnostic>>>,
+    {
+        let compiled = self.compile_to_yaml(raw_profile_yaml, ctx)?;
+        Self::commit_yaml(compiled.yaml, compiled.logs, runtime_dir, preflight).await
     }
 }
 

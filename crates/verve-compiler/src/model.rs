@@ -37,12 +37,23 @@ impl fmt::Display for CompileDiagnostic {
 impl std::error::Error for CompileDiagnostic {}
 
 /// Structured informational log emitted by a [`crate::CompilerStage`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageLog {
-    /// Static name of the emitting stage.
-    pub stage: &'static str,
+    /// Name of the emitting stage.
+    pub stage: String,
     /// Log message content.
     pub message: String,
+}
+
+/// Complete report from an in-memory dry-run [`crate::CompilerPipeline::compile_report`] execution.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CompileReport {
+    /// Final rendered YAML if all stages succeeded without diagnostics.
+    pub yaml: Option<String>,
+    /// All diagnostics emitted across stages (empty when compilation succeeded).
+    pub diagnostics: Vec<CompileDiagnostic>,
+    /// Stage and JS console logs captured before and during compilation (preserved even on failure).
+    pub logs: Vec<StageLog>,
 }
 
 /// Authoritative TUN interface settings injected by [`crate::RuntimeInjectionStage`].

@@ -1,8 +1,8 @@
 //! Reference-counted on-demand [`TelemetryHub`] and RAII [`TelemetryLease`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tokio::task::JoinHandle;
@@ -232,6 +232,7 @@ async fn run_stream_loop<K: ProxyKernel>(
     cancel: CancellationToken,
 ) {
     let mut backoff = INITIAL_RETRY_BACKOFF;
+    let mut prev_conn_rates: HashMap<String, (u64, u64, Instant)> = HashMap::new();
 
     loop {
         if cancel.is_cancelled() {
@@ -273,7 +274,7 @@ async fn run_stream_loop<K: ProxyKernel>(
                 _ = cancel.cancelled() => break,
                 item = stream.next() => {
                     match item {
-                        Some(Ok(event)) => apply_telemetry_event(&inner, event),
+                        Some(Ok(event)) => apply_telemetry_event(&inner, event, &mut prev_conn_rates),
                         Some(Err(err)) => {
                             tracing::debug!(
                                 ?kind,
@@ -285,7 +286,12 @@ async fn run_stream_loop<K: ProxyKernel>(
                             break;
                         }
                         None => {
-                            tracing::debug!(?kind, generation, "telemetry stream closed");
+                            tracing::debug!(
+                                ?kind,
+                                generation,
+                                "telemetry stream closed cleanly; reconnecting while leased"
+                            );
+                            should_reconnect = true;
                             break;
                         }
                     }
@@ -306,7 +312,11 @@ async fn run_stream_loop<K: ProxyKernel>(
     }
 }
 
-fn apply_telemetry_event<K: ProxyKernel>(inner: &TelemetryHubInner<K>, event: TelemetryEvent) {
+fn apply_telemetry_event<K: ProxyKernel>(
+    inner: &TelemetryHubInner<K>,
+    event: TelemetryEvent,
+    prev_conn_rates: &mut HashMap<String, (u64, u64, Instant)>,
+) {
     match event {
         TelemetryEvent::Traffic(sample) => {
             inner.snapshots.publish_telemetry(|telemetry| {
@@ -327,8 +337,27 @@ fn apply_telemetry_event<K: ProxyKernel>(inner: &TelemetryHubInner<K>, event: Te
         TelemetryEvent::Connections {
             upload_total,
             download_total,
-            connections,
+            mut connections,
         } => {
+            let now = Instant::now();
+            let mut next_rates = HashMap::with_capacity(connections.len());
+            for conn in &mut connections {
+                if let Some(&(prev_up, prev_down, prev_at)) = prev_conn_rates.get(&conn.id) {
+                    let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+                    if elapsed > 0.0 {
+                        let dup = conn.upload_bytes.saturating_sub(prev_up);
+                        let ddown = conn.download_bytes.saturating_sub(prev_down);
+                        conn.upload_bps = (dup as f64 / elapsed).round() as u64;
+                        conn.download_bps = (ddown as f64 / elapsed).round() as u64;
+                    }
+                }
+                next_rates.insert(
+                    conn.id.clone(),
+                    (conn.upload_bytes, conn.download_bytes, now),
+                );
+            }
+            *prev_conn_rates = next_rates;
+
             inner.snapshots.publish_activity(|activity| {
                 activity.connections = connections;
             });

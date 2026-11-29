@@ -238,6 +238,15 @@ async fn handle_http_request(
                 (StatusCode::NOT_FOUND, r#"{"message":"not found"}"#.into())
             }
         }
+        ("GET", "/providers/proxies") => (
+            StatusCode::OK,
+            r#"{"providers":{"default":{"name":"default","vehicleType":"Compatible","proxies":[]},"sub one":{"name":"sub one","vehicleType":"HTTP","updatedAt":"2026-11-25T10:00:00Z","proxies":[{"name":"tokyo-01"}],"subscriptionInfo":{"Upload":10,"Download":20,"Total":1000,"Expire":1900000000}}}}"#.into(),
+        ),
+        ("GET", pq) if pq.starts_with("/providers/proxies/sub%20one/healthcheck?") => {
+            assert!(pq.contains("url=https%3A%2F%2Fcp%2Ecloudflare%2Ecom%2Fgenerate%5F204"));
+            assert!(pq.contains("timeout=2500"));
+            (StatusCode::NO_CONTENT, String::new())
+        }
         ("PUT", "/providers/proxies/sub%20one") => {
             state
                 .lock()
@@ -416,7 +425,7 @@ where
                 ))
                 .await;
         }
-        "/logs?level=info" => {
+        "/logs?level=debug" => {
             let _ = ws
                 .send(Message::text(
                     r#"{"type":"warning","payload":"[DNS] fallback triggered"}"#,
@@ -602,6 +611,23 @@ async fn mock_ipc_rest_control_plane_round_trip() {
             ("rule".into(), "ads/list".into()),
         ]
     );
+
+    let proxy_providers = kernel
+        .fetch_proxy_providers()
+        .await
+        .expect("fetch proxy providers succeeds");
+    assert_eq!(proxy_providers.len(), 1);
+    assert_eq!(proxy_providers[0].name, "sub one");
+    assert_eq!(proxy_providers[0].subscription_total, Some(1000));
+
+    kernel
+        .health_check_proxy_provider(
+            "sub one",
+            "https://cp.cloudflare.com/generate_204",
+            Duration::from_millis(2500),
+        )
+        .await
+        .expect("health check proxy provider succeeds");
 
     kernel
         .close_connection(Some("conn 1/abc"))

@@ -60,6 +60,7 @@ libc = "0.2"
 percent-encoding = "2.3"
 postcard = { version = "1.2", features = ["alloc", "use-std"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
+rquickjs = "0.15"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust-i18n = "4.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -102,6 +103,7 @@ material-color-utils = { opt-level = 3 }
 read-fonts = { opt-level = 3 }
 resvg = { opt-level = 3 }
 ropey = { opt-level = 3 }
+rquickjs-sys = { opt-level = 3 }
 rustybuzz = { opt-level = 3 }
 skrifa = { opt-level = 3 }
 smol = { opt-level = 3 }

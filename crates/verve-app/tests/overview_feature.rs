@@ -183,6 +183,9 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                 source: ProfileSource::Remote {
                     url: "https://example.com/sub.yaml".into(),
                     update_interval_mins: Some(60),
+                    use_proxy: false,
+                    user_agent: None,
+                    timeout_secs: None,
                 },
                 file_name: "remote-main.yaml".into(),
                 merge_file_name: None,

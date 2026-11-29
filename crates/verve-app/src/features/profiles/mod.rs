@@ -755,6 +755,7 @@ impl Render for ProfileDetailSheet {
             ProfileSource::Remote {
                 url,
                 update_interval_mins,
+                ..
             } => rust_i18n::t!(
                 "profiles.sheet.source_remote",
                 url = url,

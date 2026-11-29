@@ -9,13 +9,22 @@ use crate::schema::{CURRENT_SCHEMA_VERSION, parse_and_migrate_toml, validate_saf
 pub enum ProfileSource {
     /// Profile authored or imported locally from a file.
     Local,
-    /// Remote subscription URL with optional periodic refresh interval.
+    /// Remote subscription URL with optional periodic refresh interval and HTTP options.
     Remote {
         /// Subscription source URL.
         url: String,
         /// Automatic update interval in minutes, if enabled.
         #[serde(default)]
         update_interval_mins: Option<u32>,
+        /// Whether subscription requests should route through the local Verve proxy.
+        #[serde(default)]
+        use_proxy: bool,
+        /// Optional custom HTTP `User-Agent` header for subscription fetches.
+        #[serde(default)]
+        user_agent: Option<String>,
+        /// Optional custom HTTP timeout in seconds (`1..=300`) for subscription fetches.
+        #[serde(default)]
+        timeout_secs: Option<u64>,
     },
 }
 
@@ -233,7 +242,7 @@ impl SyncableConfig {
         }
         self.default_delay_test_url = delay_url;
 
-        for profile in &self.profiles {
+        for profile in &mut self.profiles {
             if profile.id.trim().is_empty() {
                 return Err(ConfigError::InvalidField {
                     field: "profiles.id",
@@ -255,14 +264,35 @@ impl SyncableConfig {
             if let Some(script_file) = &profile.script_file_name {
                 validate_safe_file_name("profiles.script_file_name", script_file)?;
             }
-            if let ProfileSource::Remote { url, .. } = &profile.source
-                && url.trim().is_empty()
+            if let ProfileSource::Remote {
+                url,
+                user_agent,
+                timeout_secs,
+                ..
+            } = &mut profile.source
             {
-                return Err(ConfigError::InvalidField {
-                    field: "profiles.source.url",
-                    value: url.clone(),
-                    reason: "remote profile URL must not be empty".into(),
-                });
+                if url.trim().is_empty() {
+                    return Err(ConfigError::InvalidField {
+                        field: "profiles.source.url",
+                        value: url.clone(),
+                        reason: "remote profile URL must not be empty".into(),
+                    });
+                }
+                if let Some(ua) = user_agent.take() {
+                    let trimmed = ua.trim();
+                    if !trimmed.is_empty() {
+                        *user_agent = Some(trimmed.to_owned());
+                    }
+                }
+                if let Some(timeout) = *timeout_secs
+                    && !(1..=300).contains(&timeout)
+                {
+                    return Err(ConfigError::InvalidField {
+                        field: "profiles.source.timeout_secs",
+                        value: timeout.to_string(),
+                        reason: "timeout_secs must be between 1 and 300 seconds".into(),
+                    });
+                }
             }
         }
 

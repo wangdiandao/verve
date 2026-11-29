@@ -124,6 +124,31 @@ impl StateStore {
         Ok(())
     }
 
+    /// Updates `updated_at_unix_secs` for `profile_id`, preserving any previously
+    /// recorded traffic/expiration fields or inserting a fresh zero-usage row if absent.
+    pub fn touch_profile_updated_at(
+        &self,
+        profile_id: &str,
+        updated_at_unix_secs: i64,
+    ) -> Result<ProfileUsage, ConfigError> {
+        let record = match self.get_profile_usage(profile_id)? {
+            Some(mut existing) => {
+                existing.updated_at_unix_secs = updated_at_unix_secs;
+                existing
+            }
+            None => ProfileUsage {
+                profile_id: profile_id.to_owned(),
+                upload_bytes: 0,
+                download_bytes: 0,
+                total_bytes: None,
+                expire_unix_secs: None,
+                updated_at_unix_secs,
+            },
+        };
+        self.upsert_profile_usage(&record)?;
+        Ok(record)
+    }
+
     /// Fetches traffic and expiration metadata for `profile_id`, if present.
     pub fn get_profile_usage(&self, profile_id: &str) -> Result<Option<ProfileUsage>, ConfigError> {
         let row = self

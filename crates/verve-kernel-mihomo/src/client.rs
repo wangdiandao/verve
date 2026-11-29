@@ -12,14 +12,14 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use verve_kernel::{
     ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, ProviderKind, ProxyKernel,
-    ProxyMode, ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
+    ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
 };
 
 use crate::preflight;
 use crate::schema::{
-    DelayResponse, ErrorMessageResponse, PatchModeRequest, ProxiesResponse, ReloadConfigRequest,
-    RuleProvidersResponse, RulesResponse, SelectProxyRequest, VersionResponse, into_rule_snapshot,
-    parse_telemetry_frame,
+    DelayResponse, ErrorMessageResponse, PatchModeRequest, ProxiesResponse, ProxyProvidersResponse,
+    ReloadConfigRequest, RuleProvidersResponse, RulesResponse, SelectProxyRequest, VersionResponse,
+    into_rule_snapshot, parse_telemetry_frame,
 };
 use crate::transport::{
     HttpResponse, IpcStream, encode_segment, open_websocket, send_http_request,
@@ -263,6 +263,51 @@ impl ProxyKernel for MihomoKernel {
         Ok(raw.into_topology())
     }
 
+    async fn fetch_proxy_providers(&self) -> Result<Vec<ProxyProviderInfo>, KernelError> {
+        let raw = self
+            .request_raw(
+                Method::GET,
+                "/providers/proxies",
+                None::<&()>,
+                self.config.request_timeout,
+            )
+            .await?;
+        if raw.status == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !raw.status.is_success() {
+            return Err(api_status_error(&Method::GET, "/providers/proxies", raw));
+        }
+        let parsed: ProxyProvidersResponse = serde_json::from_slice(&raw.body).map_err(|err| {
+            KernelError::Protocol(format!(
+                "failed to decode JSON response for GET /providers/proxies: {err}"
+            ))
+        })?;
+        Ok(parsed.into_providers())
+    }
+
+    async fn health_check_proxy_provider(
+        &self,
+        name: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<(), KernelError> {
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let path = format!(
+            "/providers/proxies/{}/healthcheck?url={}&timeout={timeout_ms}",
+            encode_segment(name),
+            encode_segment(url)
+        );
+        let http_timeout = self
+            .config
+            .request_timeout
+            .max(timeout.saturating_add(Duration::from_secs(2)));
+        self.request_empty(Method::GET, &path, None::<&()>, http_timeout)
+            .await
+    }
+
     async fn select_proxy(&self, group: &str, name: &str) -> Result<(), KernelError> {
         let path = format!("/proxies/{}", encode_segment(group));
         let body = SelectProxyRequest { name };
@@ -367,7 +412,7 @@ impl ProxyKernel for MihomoKernel {
             TelemetryKind::Traffic => "/traffic",
             TelemetryKind::Memory => "/memory",
             TelemetryKind::Connections => "/connections",
-            TelemetryKind::Logs => "/logs?level=info",
+            TelemetryKind::Logs => "/logs?level=debug",
         };
 
         let ws = open_websocket(

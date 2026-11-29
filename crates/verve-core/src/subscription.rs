@@ -36,6 +36,30 @@ pub struct FetchedSubscription {
     pub usage: Option<SubscriptionUserInfo>,
 }
 
+/// HTTP request options applied when downloading a remote subscription profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchOptions {
+    /// Whether to route the request through the local Verve proxy (`http://127.0.0.1:{proxy_port}`).
+    pub use_proxy: bool,
+    /// Local HTTP/mixed proxy port used when `use_proxy` is `true`.
+    pub proxy_port: u16,
+    /// Optional custom `User-Agent` header overriding the default Verve agent string.
+    pub user_agent: Option<String>,
+    /// Maximum HTTP request duration before timing out.
+    pub timeout: Duration,
+}
+
+impl Default for FetchOptions {
+    fn default() -> Self {
+        Self {
+            use_proxy: false,
+            proxy_port: 7897,
+            user_agent: None,
+            timeout: SUBSCRIPTION_TIMEOUT,
+        }
+    }
+}
+
 /// Async abstraction for downloading and validating remote subscription profiles.
 pub trait SubscriptionFetcher: Send + Sync {
     /// Fetches a remote subscription document from `url`, parses metadata headers, and validates YAML.
@@ -43,6 +67,15 @@ pub trait SubscriptionFetcher: Send + Sync {
         &'a self,
         url: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>>;
+
+    /// Fetches a remote subscription document from `url` using explicit [`FetchOptions`].
+    fn fetch_with_options<'a>(
+        &'a self,
+        url: &'a str,
+        _options: &'a FetchOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
+        self.fetch(url)
+    }
 }
 
 /// Production [`SubscriptionFetcher`] backed by `reqwest` over `rustls-tls`.
@@ -67,12 +100,51 @@ impl ReqwestSubscriptionFetcher {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { client }
     }
+
+    fn build_client(&self, options: &FetchOptions) -> Result<reqwest::Client, CoreError> {
+        let custom_ua = options
+            .user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if !options.use_proxy && custom_ua.is_none() && options.timeout == SUBSCRIPTION_TIMEOUT {
+            return Ok(self.client.clone());
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .timeout(options.timeout)
+            .user_agent(custom_ua.unwrap_or(SUBSCRIPTION_USER_AGENT));
+
+        if options.use_proxy {
+            let proxy_url = format!("http://127.0.0.1:{}", options.proxy_port);
+            let proxy = reqwest::Proxy::all(&proxy_url).map_err(|err| {
+                CoreError::Subscription(format!("invalid local proxy `{proxy_url}`: {err}"))
+            })?;
+            builder = builder.proxy(proxy);
+        }
+
+        builder
+            .build()
+            .map_err(|err| CoreError::Subscription(format!("failed to build HTTP client: {err}")))
+    }
 }
 
 impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
     fn fetch<'a>(
         &'a self,
         url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            let options = FetchOptions::default();
+            self.fetch_with_options(url, &options).await
+        })
+    }
+
+    fn fetch_with_options<'a>(
+        &'a self,
+        url: &'a str,
+        options: &'a FetchOptions,
     ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             let trimmed = url.trim();
@@ -82,8 +154,9 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
                 ));
             }
 
+            let client = self.build_client(options)?;
             let response =
-                self.client.get(trimmed).send().await.map_err(|err| {
+                client.get(trimmed).send().await.map_err(|err| {
                     CoreError::Subscription(format!("HTTP request failed: {err}"))
                 })?;
 
