@@ -40,6 +40,24 @@ pub trait ProxyKernel: Send + Sync + 'static {
     /// Fetches the current proxy group and outbound node topology.
     fn fetch_proxies(&self) -> impl Future<Output = Result<ProxyTopology, KernelError>> + Send;
 
+    /// Fetches external proxy providers registered in the kernel.
+    fn fetch_proxy_providers(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ProxyProviderInfo>, KernelError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Runs a health check across all nodes of external proxy provider `name`.
+    fn health_check_proxy_provider(
+        &self,
+        name: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<(), KernelError>> + Send {
+        let _ = (name, url, timeout);
+        async { Ok(()) }
+    }
+
     /// Selects outbound `name` inside selector group `group`.
     fn select_proxy(
         &self,
@@ -122,6 +140,11 @@ mod tests {
                 host: "example.com".into(),
                 destination_ip: Some("93.184.216.34".into()),
                 destination_port: Some(443),
+                source_ip: "127.0.0.1".into(),
+                source_port: "51234".into(),
+                process: "curl".into(),
+                process_path: "/usr/bin/curl".into(),
+                sniff_host: "example.com".into(),
                 network: "tcp".into(),
                 conn_type: "HTTP".into(),
                 rule: "DOMAIN-SUFFIX".into(),
@@ -129,6 +152,8 @@ mod tests {
                 chains: vec!["Proxy".into(), "tokyo-01".into()],
                 upload_bytes: 512,
                 download_bytes: 2048,
+                upload_bps: 128,
+                download_bps: 512,
                 start_unix_ms: 1_700_000_000_000,
             }],
         };

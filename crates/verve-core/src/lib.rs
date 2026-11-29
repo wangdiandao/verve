@@ -8,7 +8,10 @@ mod snapshot;
 mod subscription;
 mod telemetry;
 
-pub use commands::{AppCommand, BatchDelayResults, CommandBus, ServiceControlAction};
+pub use commands::{
+    AppCommand, BatchDelayResults, BatchRefreshResult, CommandBus, OverrideCompileReport,
+    OverrideTarget, ServiceControlAction,
+};
 pub use coordinator::{
     AppCoordinator, CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder,
 };
@@ -22,8 +25,9 @@ pub use snapshot::{
     Revision, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
-    FetchedSubscription, ReqwestSubscriptionFetcher, SubscriptionFetcher, SubscriptionUserInfo,
-    generate_profile_id, infer_profile_name, parse_subscription_userinfo, validate_profile_yaml,
+    FetchOptions, FetchedSubscription, ReqwestSubscriptionFetcher, SubscriptionFetcher,
+    SubscriptionUserInfo, generate_profile_id, infer_profile_name, parse_subscription_userinfo,
+    validate_profile_yaml,
 };
 pub use telemetry::{
     DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY, TelemetryHub, TelemetryLease,

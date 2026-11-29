@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,16 +11,18 @@ use futures_util::stream::{self, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use verve_compiler::{
-    CommittedConfig, CompileContext, CompilerPipeline, NoopScriptEngine, RuntimeInjectionConfig,
-    ScriptEngine, TunInjectionConfig,
+    CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompilerPipeline,
+    QuickJsScriptEngine, RuntimeInjectionConfig, ScriptEngine, TunInjectionConfig,
+    insert_quick_rule_dedup, normalize_quick_rule,
 };
 use verve_config::{
     ConfigError, ConfigManager, LocalMachineConfig, ProfileEntry, ProfileSource, ProfileUsage,
     StateStore, SyncableConfig, TunConfig,
 };
 use verve_kernel::{
-    ControlEndpoint, DaemonIpcSupervisor, DirectProcessSupervisor, KernelError, KernelSupervisor,
-    LogLevel, ProxyKernel, ProxyMode, ProxyTopology, RuleSnapshot, ServiceIpcClient,
+    ConfigDiagnostic, ControlEndpoint, DaemonIpcSupervisor, DirectProcessSupervisor, KernelError,
+    KernelSupervisor, LogLevel, ProviderKind, ProxyKernel, ProxyMode, ProxyProviderInfo,
+    ProxyTopology, RuleSnapshot, ServiceIpcClient,
 };
 use verve_kernel_mihomo::{
     DEFAULT_PREFLIGHT_TIMEOUT, MihomoKernel, MihomoKernelConfig, discover_mihomo_binary,
@@ -30,15 +32,18 @@ use verve_sys::{
     OsSystemProxyBackend, SysError, SystemProxyBackend, SystemProxyManager, SystemProxySnapshot,
 };
 
-use crate::commands::{AppCommand, CommandBus, ServiceControlAction};
+use crate::commands::{
+    AppCommand, BatchRefreshResult, CommandBus, OverrideCompileReport, OverrideTarget,
+    ServiceControlAction,
+};
 use crate::error::CoreError;
 use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend};
 use crate::snapshot::{
     AppSnapshot, ProfilesSlice, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore,
 };
 use crate::subscription::{
-    ReqwestSubscriptionFetcher, SubscriptionFetcher, generate_profile_id, infer_profile_name,
-    validate_profile_yaml,
+    FetchOptions, ReqwestSubscriptionFetcher, SubscriptionFetcher, generate_profile_id,
+    infer_profile_name, validate_profile_yaml,
 };
 use crate::telemetry::{DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY, TelemetryHub};
 
@@ -46,6 +51,7 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_COMMAND_BUFFER_CAPACITY: usize = 64;
 const MAX_CONCURRENT_DELAY_TESTS: usize = 8;
+const AUTO_UPDATE_TICK_SECS: u64 = 60;
 
 /// Configuration parameters for spawning an [`AppCoordinator`].
 #[derive(Clone)]
@@ -200,7 +206,7 @@ impl MihomoCoordinatorBuilder {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
-            script_engine: Arc::new(NoopScriptEngine),
+            script_engine: Arc::new(QuickJsScriptEngine),
             command_buffer_capacity: DEFAULT_COMMAND_BUFFER_CAPACITY,
             traffic_history_capacity: DEFAULT_TRAFFIC_HISTORY_CAPACITY,
             log_capacity: DEFAULT_LOG_CAPACITY,
@@ -396,7 +402,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     state_store: StateStore,
     syncable: SyncableConfig,
     local: LocalMachineConfig,
-    compiler: CompilerPipeline,
+    compiler: Arc<CompilerPipeline>,
     supervisor: KernelSupervisor,
     kernel: Arc<K>,
     snapshots: Arc<SnapshotStore>,
@@ -492,7 +498,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 active_profile_id: syncable.active_profile_id.clone(),
                 global_merge_enabled: syncable.global_merge_enabled,
                 global_script_enabled: syncable.global_script_enabled,
+                quick_rules: syncable.quick_rules.clone(),
                 last_compile_diagnostic: None,
+                last_compile_diagnostics: Vec::new(),
+                last_compile_logs: Vec::new(),
             }),
             settings: Arc::new(SettingsSlice {
                 revision: 0,
@@ -518,7 +527,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             state_store,
             syncable,
             local,
-            compiler,
+            compiler: Arc::new(compiler),
             supervisor,
             kernel: Arc::clone(&kernel),
             snapshots: Arc::clone(&snapshots),
@@ -542,177 +551,337 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     async fn run_loop(mut self, mut rx: mpsc::Receiver<AppCommand>) {
-        while let Some(command) = rx.recv().await {
-            match command {
-                AppCommand::ImportLocalProfile {
-                    id,
-                    name,
-                    raw_yaml,
-                    merge_yaml,
-                    reply,
-                } => {
-                    let res = self.handle_import_local_profile(id, name, raw_yaml, merge_yaml);
-                    send_reply("import_local_profile", reply, res);
-                }
-                AppCommand::ImportRemoteProfile { url, name, reply } => {
-                    let res = self.handle_import_remote_profile(url, name).await;
-                    send_reply("import_remote_profile", reply, res);
-                }
-                AppCommand::RefreshProfile { profile_id, reply } => {
-                    let res = self.handle_refresh_profile(&profile_id).await;
-                    send_reply("refresh_profile", reply, res);
-                }
-                AppCommand::DeleteProfile { profile_id, reply } => {
-                    let res = self.handle_delete_profile(&profile_id).await;
-                    send_reply("delete_profile", reply, res);
-                }
-                AppCommand::ActivateProfile { profile_id, reply } => {
-                    let res = self.handle_activate_profile(&profile_id).await;
-                    send_reply("activate_profile", reply, res);
-                }
-                AppCommand::StartKernel { reply } => {
-                    let res = self.handle_start_kernel().await;
-                    if let Err(ref err) = res {
-                        let msg = err.to_string();
-                        self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+        let mut auto_update_tick =
+            tokio::time::interval(Duration::from_secs(AUTO_UPDATE_TICK_SECS));
+        auto_update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate t=0 tick so startup is not delayed by network refreshes.
+        auto_update_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                maybe_cmd = rx.recv() => {
+                    let Some(command) = maybe_cmd else {
+                        break;
+                    };
+                    if self.dispatch_command(command).await {
+                        return;
                     }
-                    send_reply("start_kernel", reply, res);
                 }
-                AppCommand::StopKernel { reply } => {
-                    let res = self.handle_stop_kernel().await;
-                    send_reply("stop_kernel", reply, res);
-                }
-                AppCommand::RestartKernel { reply } => {
-                    let res = self.handle_restart_kernel().await;
-                    if let Err(ref err) = res {
-                        let msg = err.to_string();
-                        self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-                    }
-                    send_reply("restart_kernel", reply, res);
-                }
-                AppCommand::RefreshProxies { reply } => {
-                    let res = self.refresh_proxies_internal().await;
-                    send_reply("refresh_proxies", reply, res);
-                }
-                AppCommand::SelectProxy { group, node, reply } => {
-                    let res = self.handle_select_proxy(&group, &node).await;
-                    send_reply("select_proxy", reply, res);
-                }
-                AppCommand::TestDelay {
-                    node,
-                    url,
-                    timeout,
-                    reply,
-                } => {
-                    let res = self.handle_test_delay(&node, &url, timeout).await;
-                    send_reply("test_delay", reply, res);
-                }
-                AppCommand::TestGroupDelay {
-                    group,
-                    url,
-                    timeout,
-                    reply,
-                } => {
-                    let res = self.handle_test_group_delay(&group, &url, timeout).await;
-                    send_reply("test_group_delay", reply, res);
-                }
-                AppCommand::TestAllGroupsDelay {
-                    url,
-                    timeout,
-                    reply,
-                } => {
-                    let res = self.handle_test_all_groups_delay(&url, timeout).await;
-                    send_reply("test_all_groups_delay", reply, res);
-                }
-                AppCommand::SetProxyMode { mode, reply } => {
-                    let res = self.handle_set_proxy_mode(mode).await;
-                    send_reply("set_proxy_mode", reply, res);
-                }
-                AppCommand::SetSystemProxy { enabled, reply } => {
-                    let res = self.handle_set_system_proxy(enabled);
-                    if let Err(ref err) = res {
-                        let msg = err.to_string();
-                        self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-                    }
-                    send_reply("set_system_proxy", reply, res);
-                }
-                AppCommand::SetTunEnabled { enabled, reply } => {
-                    let res = self.handle_set_tun_enabled(enabled).await;
-                    if let Err(ref err) = res {
-                        let msg = err.to_string();
-                        self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-                    }
-                    send_reply("set_tun_enabled", reply, res);
-                }
-                AppCommand::UpdateNetworkSettings {
-                    mixed_port,
-                    allow_lan,
-                    ipv6,
-                    system_proxy_bypass,
-                    reply,
-                } => {
-                    let res = self
-                        .handle_update_network_settings(
-                            mixed_port,
-                            allow_lan,
-                            ipv6,
-                            system_proxy_bypass,
-                        )
-                        .await;
-                    send_reply("update_network_settings", reply, res);
-                }
-                AppCommand::UpdateTunSettings {
-                    tun,
-                    tun_interface_name,
-                    reply,
-                } => {
-                    let res = self
-                        .handle_update_tun_settings(tun, tun_interface_name)
-                        .await;
-                    send_reply("update_tun_settings", reply, res);
-                }
-                AppCommand::SetThemeMode { mode, reply } => {
-                    let res = self.handle_set_theme_mode(mode);
-                    send_reply("set_theme_mode", reply, res);
-                }
-                AppCommand::SetThemeSeedColor { seed_argb, reply } => {
-                    let res = self.handle_set_theme_seed_color(seed_argb);
-                    send_reply("set_theme_seed_color", reply, res);
-                }
-                AppCommand::SetLocale { locale, reply } => {
-                    let res = self.handle_set_locale(locale);
-                    send_reply("set_locale", reply, res);
-                }
-                AppCommand::SetAutoLaunch { enabled, reply } => {
-                    let res = self.handle_set_auto_launch(enabled);
-                    send_reply("set_auto_launch", reply, res);
-                }
-                AppCommand::SetServiceMode { enabled, reply } => {
-                    let res = self.handle_set_service_mode(enabled).await;
-                    if let Err(ref err) = res {
-                        let msg = err.to_string();
-                        self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-                    }
-                    send_reply("set_service_mode", reply, res);
-                }
-                AppCommand::ServiceAction { action, reply } => {
-                    let res = self.handle_service_action(action).await;
-                    send_reply("service_action", reply, res);
-                }
-                AppCommand::RefreshRules { reply } => {
-                    let res = self.handle_refresh_rules().await;
-                    send_reply("refresh_rules", reply, res);
-                }
-                AppCommand::Shutdown { reply } => {
-                    let res = self.handle_shutdown().await;
-                    send_reply("shutdown", reply, res);
-                    return;
+                _ = auto_update_tick.tick() => {
+                    self.check_due_profile_updates().await;
                 }
             }
         }
 
         // Channel closed without explicit Shutdown command: clean up deterministically.
         let _ = self.handle_shutdown().await;
+    }
+
+    async fn dispatch_command(&mut self, command: AppCommand) -> bool {
+        match command {
+            AppCommand::ImportLocalProfile {
+                id,
+                name,
+                raw_yaml,
+                merge_yaml,
+                reply,
+            } => {
+                let res = self.handle_import_local_profile(id, name, raw_yaml, merge_yaml);
+                send_reply("import_local_profile", reply, res);
+            }
+            AppCommand::ImportRemoteProfile { url, name, reply } => {
+                let res = self.handle_import_remote_profile(url, name).await;
+                send_reply("import_remote_profile", reply, res);
+            }
+            AppCommand::RefreshProfile { profile_id, reply } => {
+                let res = self.handle_refresh_profile(&profile_id).await;
+                send_reply("refresh_profile", reply, res);
+            }
+            AppCommand::RefreshAllProfiles { reply } => {
+                let res = self.handle_refresh_all_profiles().await;
+                send_reply("refresh_all_profiles", reply, res);
+            }
+            AppCommand::UpdateProfileMeta {
+                profile_id,
+                name,
+                url,
+                update_interval_mins,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+                reply,
+            } => {
+                let res = self.handle_update_profile_meta(
+                    &profile_id,
+                    name,
+                    url,
+                    update_interval_mins,
+                    use_proxy,
+                    user_agent,
+                    timeout_secs,
+                );
+                send_reply("update_profile_meta", reply, res);
+            }
+            AppCommand::ReadOverrideContent { target, reply } => {
+                let res = self.handle_read_override_content(&target);
+                send_reply("read_override_content", reply, res);
+            }
+            AppCommand::SaveOverrideContent {
+                target,
+                content,
+                reply,
+            } => {
+                let res = self.handle_save_override_content(target, content).await;
+                send_reply("save_override_content", reply, res);
+            }
+            AppCommand::PreviewCompile {
+                profile_id,
+                draft,
+                reply,
+            } => {
+                let res = self.handle_preview_compile(profile_id, draft).await;
+                send_reply("preview_compile", reply, res);
+            }
+            AppCommand::SetGlobalOverridesEnabled {
+                merge_enabled,
+                script_enabled,
+                reply,
+            } => {
+                let res = self
+                    .handle_set_global_overrides_enabled(merge_enabled, script_enabled)
+                    .await;
+                send_reply("set_global_overrides_enabled", reply, res);
+            }
+            AppCommand::ResolveOverrideFilePath { target, reply } => {
+                let res = self.handle_resolve_override_file_path(&target);
+                send_reply("resolve_override_file_path", reply, res);
+            }
+            AppCommand::AddQuickRule { rule, reply } => {
+                let res = self.handle_add_quick_rule(rule).await;
+                send_reply("add_quick_rule", reply, res);
+            }
+            AppCommand::RemoveQuickRule { rule, reply } => {
+                let res = self.handle_remove_quick_rule(rule).await;
+                send_reply("remove_quick_rule", reply, res);
+            }
+            AppCommand::DeleteProfile { profile_id, reply } => {
+                let res = self.handle_delete_profile(&profile_id).await;
+                send_reply("delete_profile", reply, res);
+            }
+            AppCommand::ActivateProfile { profile_id, reply } => {
+                let res = self.handle_activate_profile(&profile_id).await;
+                send_reply("activate_profile", reply, res);
+            }
+            AppCommand::StartKernel { reply } => {
+                let res = self.handle_start_kernel().await;
+                if let Err(ref err) = res {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+                send_reply("start_kernel", reply, res);
+            }
+            AppCommand::StopKernel { reply } => {
+                let res = self.handle_stop_kernel().await;
+                send_reply("stop_kernel", reply, res);
+            }
+            AppCommand::RestartKernel { reply } => {
+                let res = self.handle_restart_kernel().await;
+                if let Err(ref err) = res {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+                send_reply("restart_kernel", reply, res);
+            }
+            AppCommand::RefreshProxies { reply } => {
+                let res = self.refresh_proxies_internal().await;
+                send_reply("refresh_proxies", reply, res);
+            }
+            AppCommand::SelectProxy { group, node, reply } => {
+                let res = self.handle_select_proxy(&group, &node).await;
+                send_reply("select_proxy", reply, res);
+            }
+            AppCommand::TestDelay {
+                node,
+                url,
+                timeout,
+                reply,
+            } => {
+                let res = self.handle_test_delay(&node, &url, timeout).await;
+                send_reply("test_delay", reply, res);
+            }
+            AppCommand::TestGroupDelay {
+                group,
+                url,
+                timeout,
+                reply,
+            } => {
+                let res = self.handle_test_group_delay(&group, &url, timeout).await;
+                send_reply("test_group_delay", reply, res);
+            }
+            AppCommand::TestAllGroupsDelay {
+                url,
+                timeout,
+                reply,
+            } => {
+                let res = self.handle_test_all_groups_delay(&url, timeout).await;
+                send_reply("test_all_groups_delay", reply, res);
+            }
+            AppCommand::SetProxyMode { mode, reply } => {
+                let res = self.handle_set_proxy_mode(mode).await;
+                send_reply("set_proxy_mode", reply, res);
+            }
+            AppCommand::SetSystemProxy { enabled, reply } => {
+                let res = self.handle_set_system_proxy(enabled);
+                if let Err(ref err) = res {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+                send_reply("set_system_proxy", reply, res);
+            }
+            AppCommand::SetTunEnabled { enabled, reply } => {
+                let res = self.handle_set_tun_enabled(enabled).await;
+                if let Err(ref err) = res {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+                send_reply("set_tun_enabled", reply, res);
+            }
+            AppCommand::UpdateNetworkSettings {
+                mixed_port,
+                allow_lan,
+                ipv6,
+                system_proxy_bypass,
+                reply,
+            } => {
+                let res = self
+                    .handle_update_network_settings(
+                        mixed_port,
+                        allow_lan,
+                        ipv6,
+                        system_proxy_bypass,
+                    )
+                    .await;
+                send_reply("update_network_settings", reply, res);
+            }
+            AppCommand::UpdateTunSettings {
+                tun,
+                tun_interface_name,
+                reply,
+            } => {
+                let res = self
+                    .handle_update_tun_settings(tun, tun_interface_name)
+                    .await;
+                send_reply("update_tun_settings", reply, res);
+            }
+            AppCommand::SetThemeMode { mode, reply } => {
+                let res = self.handle_set_theme_mode(mode);
+                send_reply("set_theme_mode", reply, res);
+            }
+            AppCommand::SetThemeSeedColor { seed_argb, reply } => {
+                let res = self.handle_set_theme_seed_color(seed_argb);
+                send_reply("set_theme_seed_color", reply, res);
+            }
+            AppCommand::SetLocale { locale, reply } => {
+                let res = self.handle_set_locale(locale);
+                send_reply("set_locale", reply, res);
+            }
+            AppCommand::SetAutoLaunch { enabled, reply } => {
+                let res = self.handle_set_auto_launch(enabled);
+                send_reply("set_auto_launch", reply, res);
+            }
+            AppCommand::SetServiceMode { enabled, reply } => {
+                let res = self.handle_set_service_mode(enabled).await;
+                if let Err(ref err) = res {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+                send_reply("set_service_mode", reply, res);
+            }
+            AppCommand::ServiceAction { action, reply } => {
+                let res = self.handle_service_action(action).await;
+                send_reply("service_action", reply, res);
+            }
+            AppCommand::RefreshRules { reply } => {
+                let res = self.handle_refresh_rules().await;
+                send_reply("refresh_rules", reply, res);
+            }
+            AppCommand::CloseConnection { id, reply } => {
+                let res = self.handle_close_connection(id).await;
+                send_reply("close_connection", reply, res);
+            }
+            AppCommand::ClearLogs { reply } => {
+                self.handle_clear_logs();
+                send_reply("clear_logs", reply, Ok(()));
+            }
+            AppCommand::UpdateProvider { kind, name, reply } => {
+                let res = self.handle_update_provider(kind, &name).await;
+                send_reply("update_provider", reply, res);
+            }
+            AppCommand::UpdateAllProviders { kind, reply } => {
+                let res = self.handle_update_all_providers(kind).await;
+                send_reply("update_all_providers", reply, res);
+            }
+            AppCommand::RefreshProxyProviders { reply } => {
+                let res = self.handle_refresh_proxy_providers().await;
+                send_reply("refresh_proxy_providers", reply, res);
+            }
+            AppCommand::HealthCheckProxyProvider {
+                name,
+                url,
+                timeout,
+                reply,
+            } => {
+                let res = self
+                    .handle_health_check_proxy_provider(&name, &url, timeout)
+                    .await;
+                send_reply("health_check_proxy_provider", reply, res);
+            }
+            AppCommand::Shutdown { reply } => {
+                let res = self.handle_shutdown().await;
+                send_reply("shutdown", reply, res);
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn check_due_profile_updates(&mut self) {
+        let now = now_unix_secs();
+        let due_ids: Vec<String> = self
+            .syncable
+            .profiles
+            .iter()
+            .filter_map(|profile| match profile.source {
+                ProfileSource::Remote {
+                    update_interval_mins: Some(mins),
+                    ..
+                } if mins > 0 => {
+                    let interval_secs = i64::from(mins).saturating_mul(60);
+                    let last_updated = self
+                        .state_store
+                        .get_profile_usage(&profile.id)
+                        .ok()
+                        .flatten()
+                        .map(|u| u.updated_at_unix_secs);
+                    let is_due = match last_updated {
+                        Some(ts) => now.saturating_sub(ts) >= interval_secs,
+                        None => true,
+                    };
+                    is_due.then(|| profile.id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        for profile_id in due_ids {
+            if let Err(err) = self.handle_refresh_profile(&profile_id).await {
+                tracing::warn!(
+                    profile_id = %profile_id,
+                    error = %err,
+                    "scheduled profile auto-update failed"
+                );
+            }
+        }
     }
 
     fn handle_import_local_profile(
@@ -812,6 +981,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             source: ProfileSource::Remote {
                 url: trimmed_url.to_owned(),
                 update_interval_mins: None,
+                use_proxy: false,
+                user_agent: None,
+                timeout_secs: None,
             },
             file_name: file_name.clone(),
             merge_file_name: None,
@@ -828,6 +1000,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.syncable = candidate_syncable;
         self.config_manager.save_syncable(&self.syncable)?;
 
+        let now = now_unix_secs();
         let usage_record = if let Some(usage) = fetched.usage {
             let record = ProfileUsage {
                 profile_id: id.clone(),
@@ -835,19 +1008,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 download_bytes: usage.download_bytes,
                 total_bytes: usage.total_bytes,
                 expire_unix_secs: usage.expire_unix_secs,
-                updated_at_unix_secs: now_unix_secs(),
+                updated_at_unix_secs: now,
             };
             self.state_store.upsert_profile_usage(&record)?;
-            Some(record)
+            record
         } else {
-            None
+            self.state_store.touch_profile_updated_at(&id, now)?
         };
 
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
-            if let Some(record) = usage_record {
-                profiles.usages.insert(record.profile_id.clone(), record);
-            }
+            profiles
+                .usages
+                .insert(usage_record.profile_id.clone(), usage_record);
         });
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
@@ -868,8 +1041,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .cloned()
             .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
 
-        let url = match &profile.source {
-            ProfileSource::Remote { url, .. } => url.clone(),
+        let (url, use_proxy, user_agent, timeout_secs) = match &profile.source {
+            ProfileSource::Remote {
+                url,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+                ..
+            } => (url.clone(), *use_proxy, user_agent.clone(), *timeout_secs),
             ProfileSource::Local => {
                 return Err(CoreError::InvalidInput(format!(
                     "profile `{profile_id}` is a local profile and has no remote subscription URL"
@@ -877,13 +1056,27 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         };
 
+        let mut fetch_options = FetchOptions {
+            use_proxy,
+            proxy_port: self.syncable.mixed_port,
+            user_agent,
+            ..FetchOptions::default()
+        };
+        if let Some(secs) = timeout_secs {
+            fetch_options.timeout = Duration::from_secs(secs);
+        }
+
         // Fetch and validate YAML BEFORE touching the existing profile file on disk.
-        let fetched = self.subscription_fetcher.fetch(&url).await?;
+        let fetched = self
+            .subscription_fetcher
+            .fetch_with_options(&url, &fetch_options)
+            .await?;
         validate_profile_yaml(&fetched.raw_yaml)?;
 
         self.config_manager
             .write_profile_yaml(&profile.file_name, &fetched.raw_yaml)?;
 
+        let now = now_unix_secs();
         let usage_record = if let Some(usage) = fetched.usage {
             let record = ProfileUsage {
                 profile_id: profile.id.clone(),
@@ -891,12 +1084,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 download_bytes: usage.download_bytes,
                 total_bytes: usage.total_bytes,
                 expire_unix_secs: usage.expire_unix_secs,
-                updated_at_unix_secs: now_unix_secs(),
+                updated_at_unix_secs: now,
             };
             self.state_store.upsert_profile_usage(&record)?;
-            Some(record)
+            record
         } else {
-            None
+            self.state_store
+                .touch_profile_updated_at(&profile.id, now)?
         };
 
         let is_active = self.syncable.active_profile_id.as_deref() == Some(profile_id);
@@ -908,15 +1102,599 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.snapshots.publish_profiles(|profiles| {
-            if let Some(record) = usage_record {
-                profiles.usages.insert(record.profile_id.clone(), record);
-            }
+            profiles
+                .usages
+                .insert(usage_record.profile_id.clone(), usage_record);
             if is_active {
                 profiles.last_compile_diagnostic = None;
+                profiles.last_compile_diagnostics.clear();
             }
         });
 
         Ok(profile)
+    }
+
+    async fn handle_refresh_all_profiles(&mut self) -> Result<BatchRefreshResult, CoreError> {
+        let remote_ids: Vec<String> = self
+            .syncable
+            .profiles
+            .iter()
+            .filter(|entry| matches!(entry.source, ProfileSource::Remote { .. }))
+            .map(|entry| entry.id.clone())
+            .collect();
+
+        let mut result = BatchRefreshResult::default();
+        for id in remote_ids {
+            match self.handle_refresh_profile(&id).await {
+                Ok(_) => result.updated.push(id),
+                Err(err) => result.failed.push((id, err.to_string())),
+            }
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_update_profile_meta(
+        &mut self,
+        profile_id: &str,
+        name: String,
+        url: Option<String>,
+        update_interval_mins: Option<u32>,
+        use_proxy: bool,
+        user_agent: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let trimmed_name = name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "profile name must not be empty".into(),
+            ));
+        }
+
+        let mut candidate = self.syncable.clone();
+        let entry = candidate
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
+
+        entry.name = trimmed_name.clone();
+        if let ProfileSource::Remote {
+            url: cur_url,
+            update_interval_mins: cur_interval,
+            use_proxy: cur_use_proxy,
+            user_agent: cur_ua,
+            timeout_secs: cur_timeout,
+        } = &mut entry.source
+        {
+            if let Some(new_url) = url {
+                let trimmed = new_url.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if !((lower.starts_with("http://") && trimmed.len() > "http://".len())
+                    || (lower.starts_with("https://") && trimmed.len() > "https://".len()))
+                {
+                    return Err(CoreError::InvalidInput(
+                        "subscription URL must start with http:// or https://".into(),
+                    ));
+                }
+                *cur_url = trimmed.to_owned();
+            }
+            *cur_interval = update_interval_mins.filter(|&mins| mins > 0);
+            *cur_use_proxy = use_proxy;
+            *cur_ua = user_agent
+                .map(|ua| ua.trim().to_owned())
+                .filter(|ua| !ua.is_empty());
+            *cur_timeout = timeout_secs;
+        }
+
+        candidate.normalize_and_validate()?;
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.profiles = self.syncable.profiles.clone();
+        });
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        if self.syncable.active_profile_id.as_deref() == Some(profile_id) {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.active_profile_name = Some(trimmed_name);
+            });
+        }
+
+        Ok(())
+    }
+
+    fn handle_read_override_content(&self, target: &OverrideTarget) -> Result<String, CoreError> {
+        match target {
+            OverrideTarget::ActiveRuntimeYaml => {
+                Ok(self.config_manager.read_active_yaml()?.unwrap_or_default())
+            }
+            OverrideTarget::ProfileRaw(profile_id) => {
+                let profile = self.find_profile(profile_id)?;
+                Ok(self.config_manager.read_profile_yaml(&profile.file_name)?)
+            }
+            OverrideTarget::ProfileMerge(profile_id) => {
+                let profile = self.find_profile(profile_id)?;
+                match profile.merge_file_name.as_deref() {
+                    Some(file) => {
+                        Ok(read_optional_override(&self.config_manager, file)?.unwrap_or_default())
+                    }
+                    None => Ok(String::new()),
+                }
+            }
+            OverrideTarget::ProfileScript(profile_id) => {
+                let profile = self.find_profile(profile_id)?;
+                match profile.script_file_name.as_deref() {
+                    Some(file) => {
+                        Ok(read_optional_override(&self.config_manager, file)?.unwrap_or_default())
+                    }
+                    None => Ok(String::new()),
+                }
+            }
+            OverrideTarget::GlobalMerge => Ok(read_optional_override(
+                &self.config_manager,
+                ConfigManager::GLOBAL_MERGE_FILE,
+            )?
+            .unwrap_or_default()),
+            OverrideTarget::GlobalScript => Ok(read_optional_override(
+                &self.config_manager,
+                ConfigManager::GLOBAL_SCRIPT_FILE,
+            )?
+            .unwrap_or_default()),
+        }
+    }
+
+    fn handle_resolve_override_file_path(
+        &mut self,
+        target: &OverrideTarget,
+    ) -> Result<PathBuf, CoreError> {
+        match target {
+            OverrideTarget::ActiveRuntimeYaml => Ok(self.config_manager.active_yaml_path()),
+            OverrideTarget::ProfileRaw(profile_id) => {
+                let profile = self.find_profile(profile_id)?;
+                Ok(self.config_manager.profile_file_path(&profile.file_name)?)
+            }
+            OverrideTarget::ProfileMerge(profile_id) => {
+                let file_name = self.ensure_profile_merge_file_name(profile_id)?;
+                let path = self.config_manager.override_file_path(&file_name)?;
+                ensure_file_exists(&path)?;
+                Ok(path)
+            }
+            OverrideTarget::ProfileScript(profile_id) => {
+                let file_name = self.ensure_profile_script_file_name(profile_id)?;
+                let path = self.config_manager.override_file_path(&file_name)?;
+                ensure_file_exists(&path)?;
+                Ok(path)
+            }
+            OverrideTarget::GlobalMerge => {
+                let path = self
+                    .config_manager
+                    .override_file_path(ConfigManager::GLOBAL_MERGE_FILE)?;
+                ensure_file_exists(&path)?;
+                Ok(path)
+            }
+            OverrideTarget::GlobalScript => {
+                let path = self
+                    .config_manager
+                    .override_file_path(ConfigManager::GLOBAL_SCRIPT_FILE)?;
+                ensure_file_exists(&path)?;
+                Ok(path)
+            }
+        }
+    }
+
+    async fn handle_save_override_content(
+        &mut self,
+        target: OverrideTarget,
+        content: String,
+    ) -> Result<OverrideCompileReport, CoreError> {
+        if matches!(target, OverrideTarget::ActiveRuntimeYaml) {
+            return Err(CoreError::InvalidInput(
+                "active runtime YAML is read-only and cannot be saved directly".into(),
+            ));
+        }
+
+        let affected_profile_id = match &target {
+            OverrideTarget::ProfileRaw(profile_id) => {
+                let file_name = self.find_profile(profile_id)?.file_name.clone();
+                self.config_manager
+                    .write_profile_yaml(&file_name, &content)?;
+                Some(profile_id.clone())
+            }
+            OverrideTarget::ProfileMerge(profile_id) => {
+                let file_name = self.ensure_profile_merge_file_name(profile_id)?;
+                self.config_manager
+                    .write_override_file(&file_name, &content)?;
+                Some(profile_id.clone())
+            }
+            OverrideTarget::ProfileScript(profile_id) => {
+                let file_name = self.ensure_profile_script_file_name(profile_id)?;
+                self.config_manager
+                    .write_override_file(&file_name, &content)?;
+                Some(profile_id.clone())
+            }
+            OverrideTarget::GlobalMerge => {
+                self.config_manager
+                    .write_override_file(ConfigManager::GLOBAL_MERGE_FILE, &content)?;
+                self.syncable.active_profile_id.clone()
+            }
+            OverrideTarget::GlobalScript => {
+                self.config_manager
+                    .write_override_file(ConfigManager::GLOBAL_SCRIPT_FILE, &content)?;
+                self.syncable.active_profile_id.clone()
+            }
+            OverrideTarget::ActiveRuntimeYaml => unreachable!("checked above"),
+        };
+
+        let Some(compile_profile_id) = affected_profile_id else {
+            // No active profile yet: validate global override against a minimal stub document.
+            let mut ctx = CompileContext {
+                profile_name: "global-preview".into(),
+                profile_merge_yaml: None,
+                profile_script: None,
+                global_merge_yaml: matches!(target, OverrideTarget::GlobalMerge)
+                    .then_some(content.clone()),
+                global_script: matches!(target, OverrideTarget::GlobalScript).then_some(content),
+                quick_rules: self.syncable.quick_rules.clone(),
+                runtime: self.build_runtime_injection_config(),
+            };
+            if matches!(target, OverrideTarget::GlobalMerge) && self.syncable.global_script_enabled
+            {
+                ctx.global_script = read_optional_override(
+                    &self.config_manager,
+                    ConfigManager::GLOBAL_SCRIPT_FILE,
+                )?;
+            }
+            if matches!(target, OverrideTarget::GlobalScript) && self.syncable.global_merge_enabled
+            {
+                ctx.global_merge_yaml =
+                    read_optional_override(&self.config_manager, ConfigManager::GLOBAL_MERGE_FILE)?;
+            }
+            let report = self
+                .run_compile_report_blocking("rules:\n  - MATCH,DIRECT\n".to_owned(), ctx)
+                .await?;
+            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
+            return Ok(OverrideCompileReport {
+                valid: report.diagnostics.is_empty(),
+                diagnostics: report.diagnostics,
+                logs: report.logs,
+                compiled_yaml: report.yaml,
+            });
+        };
+
+        let (_profile, raw_yaml, mut ctx) = self.build_compile_inputs(&compile_profile_id)?;
+        let is_active =
+            self.syncable.active_profile_id.as_deref() == Some(compile_profile_id.as_str());
+        let affects_active_runtime = is_active
+            && match &target {
+                OverrideTarget::GlobalMerge => self.syncable.global_merge_enabled,
+                OverrideTarget::GlobalScript => self.syncable.global_script_enabled,
+                _ => true,
+            };
+
+        // Ensure syntax/runtime validation still runs when saving a disabled global override.
+        if matches!(target, OverrideTarget::GlobalMerge) && ctx.global_merge_yaml.is_none() {
+            ctx.global_merge_yaml = Some(content);
+        } else if matches!(target, OverrideTarget::GlobalScript) && ctx.global_script.is_none() {
+            ctx.global_script = Some(content);
+        }
+
+        let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
+        if !report.diagnostics.is_empty() {
+            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
+            return Ok(OverrideCompileReport {
+                valid: false,
+                diagnostics: report.diagnostics,
+                logs: report.logs,
+                compiled_yaml: None,
+            });
+        }
+
+        let compiled_yaml = report.yaml.unwrap_or_default();
+        if affects_active_runtime {
+            let runtime_dir = self.config_manager.runtime_dir();
+            let kernel = Arc::clone(&self.kernel);
+            match CompilerPipeline::commit_yaml(
+                compiled_yaml.clone(),
+                report.logs.clone(),
+                &runtime_dir,
+                |candidate| {
+                    let candidate_path = candidate.to_path_buf();
+                    async move { kernel.validate_config(&candidate_path).await }
+                },
+            )
+            .await
+            {
+                Ok(committed) => {
+                    self.publish_compile_report_to_profiles(&[], &committed.logs);
+                    if self.supervisor.is_running() {
+                        self.kernel.reload_config(&committed.active_path).await?;
+                        self.apply_saved_selections(&compile_profile_id).await;
+                        self.refresh_proxies_internal().await?;
+                    }
+                    Ok(OverrideCompileReport {
+                        valid: true,
+                        diagnostics: Vec::new(),
+                        logs: committed.logs,
+                        compiled_yaml: Some(committed.yaml),
+                    })
+                }
+                Err(diag) => {
+                    let diags = vec![diag];
+                    self.publish_compile_report_to_profiles(&diags, &report.logs);
+                    Ok(OverrideCompileReport {
+                        valid: false,
+                        diagnostics: diags,
+                        logs: report.logs,
+                        compiled_yaml: None,
+                    })
+                }
+            }
+        } else {
+            match self.run_preflight_dry_run(&compiled_yaml).await {
+                Ok(()) => {
+                    self.publish_compile_report_to_profiles(&[], &report.logs);
+                    Ok(OverrideCompileReport {
+                        valid: true,
+                        diagnostics: Vec::new(),
+                        logs: report.logs,
+                        compiled_yaml: Some(compiled_yaml),
+                    })
+                }
+                Err(diags) => {
+                    self.publish_compile_report_to_profiles(&diags, &report.logs);
+                    Ok(OverrideCompileReport {
+                        valid: false,
+                        diagnostics: diags,
+                        logs: report.logs,
+                        compiled_yaml: None,
+                    })
+                }
+            }
+        }
+    }
+
+    async fn handle_preview_compile(
+        &mut self,
+        profile_id: Option<String>,
+        draft: Option<(OverrideTarget, String)>,
+    ) -> Result<OverrideCompileReport, CoreError> {
+        if let Some((OverrideTarget::ActiveRuntimeYaml, _)) = &draft {
+            return Err(CoreError::InvalidInput(
+                "active runtime YAML cannot be supplied as a preview draft".into(),
+            ));
+        }
+
+        let resolved_profile_id = profile_id
+            .or_else(|| match &draft {
+                Some((
+                    OverrideTarget::ProfileRaw(id)
+                    | OverrideTarget::ProfileMerge(id)
+                    | OverrideTarget::ProfileScript(id),
+                    _,
+                )) => Some(id.clone()),
+                _ => None,
+            })
+            .or_else(|| self.syncable.active_profile_id.clone());
+
+        let (mut raw_yaml, mut ctx) = match resolved_profile_id {
+            Some(id) => {
+                let (_profile, raw, ctx) = self.build_compile_inputs(&id)?;
+                (raw, ctx)
+            }
+            None => (
+                "rules:\n  - MATCH,DIRECT\n".to_owned(),
+                CompileContext {
+                    profile_name: "preview".into(),
+                    profile_merge_yaml: None,
+                    profile_script: None,
+                    global_merge_yaml: if self.syncable.global_merge_enabled {
+                        read_optional_override(
+                            &self.config_manager,
+                            ConfigManager::GLOBAL_MERGE_FILE,
+                        )?
+                    } else {
+                        None
+                    },
+                    global_script: if self.syncable.global_script_enabled {
+                        read_optional_override(
+                            &self.config_manager,
+                            ConfigManager::GLOBAL_SCRIPT_FILE,
+                        )?
+                    } else {
+                        None
+                    },
+                    quick_rules: self.syncable.quick_rules.clone(),
+                    runtime: self.build_runtime_injection_config(),
+                },
+            ),
+        };
+
+        if let Some((target, content)) = draft {
+            match target {
+                OverrideTarget::ProfileRaw(_) => raw_yaml = content,
+                OverrideTarget::ProfileMerge(_) => ctx.profile_merge_yaml = Some(content),
+                OverrideTarget::ProfileScript(_) => ctx.profile_script = Some(content),
+                OverrideTarget::GlobalMerge => ctx.global_merge_yaml = Some(content),
+                OverrideTarget::GlobalScript => ctx.global_script = Some(content),
+                OverrideTarget::ActiveRuntimeYaml => unreachable!("checked above"),
+            }
+        }
+
+        let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
+        if !report.diagnostics.is_empty() {
+            return Ok(OverrideCompileReport {
+                valid: false,
+                diagnostics: report.diagnostics,
+                logs: report.logs,
+                compiled_yaml: None,
+            });
+        }
+
+        let compiled_yaml = report.yaml.unwrap_or_default();
+        match self.run_preflight_dry_run(&compiled_yaml).await {
+            Ok(()) => Ok(OverrideCompileReport {
+                valid: true,
+                diagnostics: Vec::new(),
+                logs: report.logs,
+                compiled_yaml: Some(compiled_yaml),
+            }),
+            Err(diags) => Ok(OverrideCompileReport {
+                valid: false,
+                diagnostics: diags,
+                logs: report.logs,
+                compiled_yaml: None,
+            }),
+        }
+    }
+
+    async fn handle_set_global_overrides_enabled(
+        &mut self,
+        merge_enabled: Option<bool>,
+        script_enabled: Option<bool>,
+    ) -> Result<(), CoreError> {
+        if let Some(enabled) = merge_enabled {
+            self.syncable.global_merge_enabled = enabled;
+        }
+        if let Some(enabled) = script_enabled {
+            self.syncable.global_script_enabled = enabled;
+        }
+        self.config_manager.save_syncable(&self.syncable)?;
+
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.global_merge_enabled = self.syncable.global_merge_enabled;
+            profiles.global_script_enabled = self.syncable.global_script_enabled;
+        });
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        self.recompile_and_reload_if_active().await?;
+        Ok(())
+    }
+
+    async fn handle_add_quick_rule(&mut self, rule: String) -> Result<(), CoreError> {
+        let normalized = normalize_quick_rule(&rule).map_err(CoreError::InvalidInput)?;
+        if !insert_quick_rule_dedup(&mut self.syncable.quick_rules, normalized) {
+            return Ok(());
+        }
+
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.quick_rules = self.syncable.quick_rules.clone();
+        });
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        self.recompile_and_reload_if_active().await?;
+        Ok(())
+    }
+
+    async fn handle_remove_quick_rule(&mut self, rule: String) -> Result<(), CoreError> {
+        let trimmed = rule.trim();
+        let before = self.syncable.quick_rules.len();
+        self.syncable
+            .quick_rules
+            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+        if self.syncable.quick_rules.len() == before {
+            return Ok(());
+        }
+
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.quick_rules = self.syncable.quick_rules.clone();
+        });
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        self.recompile_and_reload_if_active().await?;
+        Ok(())
+    }
+
+    async fn recompile_and_reload_if_active(&mut self) -> Result<(), CoreError> {
+        if let Some(active_id) = self.syncable.active_profile_id.clone() {
+            let (_profile, committed) = self.compile_and_commit_profile(&active_id).await?;
+            if self.supervisor.is_running() {
+                self.kernel.reload_config(&committed.active_path).await?;
+                self.apply_saved_selections(&active_id).await;
+                self.refresh_proxies_internal().await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn find_profile(&self, profile_id: &str) -> Result<&ProfileEntry, CoreError> {
+        self.syncable
+            .profiles
+            .iter()
+            .find(|entry| entry.id == profile_id)
+            .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))
+    }
+
+    fn ensure_profile_merge_file_name(&mut self, profile_id: &str) -> Result<String, CoreError> {
+        if let Some(existing) = self.find_profile(profile_id)?.merge_file_name.clone() {
+            return Ok(existing);
+        }
+        let assigned = format!("{profile_id}.merge.yaml");
+        let _ = self.config_manager.override_file_path(&assigned)?;
+        let mut candidate = self.syncable.clone();
+        let entry = candidate
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
+        entry.merge_file_name = Some(assigned.clone());
+        candidate.normalize_and_validate()?;
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.profiles = self.syncable.profiles.clone();
+        });
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        Ok(assigned)
+    }
+
+    fn ensure_profile_script_file_name(&mut self, profile_id: &str) -> Result<String, CoreError> {
+        if let Some(existing) = self.find_profile(profile_id)?.script_file_name.clone() {
+            return Ok(existing);
+        }
+        let assigned = format!("{profile_id}.script.js");
+        let _ = self.config_manager.override_file_path(&assigned)?;
+        let mut candidate = self.syncable.clone();
+        let entry = candidate
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
+        entry.script_file_name = Some(assigned.clone());
+        candidate.normalize_and_validate()?;
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.profiles = self.syncable.profiles.clone();
+        });
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        Ok(assigned)
+    }
+
+    fn publish_compile_report_to_profiles(
+        &self,
+        diagnostics: &[CompileDiagnostic],
+        logs: &[verve_compiler::StageLog],
+    ) {
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.last_compile_diagnostic = diagnostics.first().cloned();
+            profiles.last_compile_diagnostics = diagnostics.to_vec();
+            profiles.last_compile_logs = logs.to_vec();
+        });
     }
 
     async fn handle_delete_profile(&mut self, profile_id: &str) -> Result<(), CoreError> {
@@ -949,6 +1727,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profiles.active_profile_id = self.syncable.active_profile_id.clone();
             if was_active {
                 profiles.last_compile_diagnostic = None;
+                profiles.last_compile_diagnostics.clear();
+                profiles.last_compile_logs.clear();
             }
         });
         self.snapshots.publish_settings(|settings| {
@@ -976,6 +1756,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_profiles(|profiles| {
             profiles.active_profile_id = Some(profile.id.clone());
             profiles.last_compile_diagnostic = None;
+            profiles.last_compile_diagnostics.clear();
+            profiles.last_compile_logs = committed.logs.clone();
         });
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
@@ -999,37 +1781,33 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(committed)
     }
 
-    async fn compile_and_commit_profile(
-        &mut self,
+    fn build_compile_inputs(
+        &self,
         profile_id: &str,
-    ) -> Result<(ProfileEntry, CommittedConfig), CoreError> {
-        let profile = self
-            .syncable
-            .profiles
-            .iter()
-            .find(|entry| entry.id == profile_id)
-            .cloned()
-            .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
+    ) -> Result<(ProfileEntry, String, CompileContext), CoreError> {
+        let profile = self.find_profile(profile_id)?.clone();
 
         let raw_yaml = self.config_manager.read_profile_yaml(&profile.file_name)?;
         let profile_merge_yaml = profile
             .merge_file_name
             .as_deref()
-            .map(|file| self.config_manager.read_override_file(file))
-            .transpose()?;
+            .map(|file| read_optional_override(&self.config_manager, file))
+            .transpose()?
+            .flatten();
         let profile_script = profile
             .script_file_name
             .as_deref()
-            .map(|file| self.config_manager.read_override_file(file))
-            .transpose()?;
+            .map(|file| read_optional_override(&self.config_manager, file))
+            .transpose()?
+            .flatten();
 
         let global_merge_yaml = if self.syncable.global_merge_enabled {
-            read_optional_override(&self.config_manager, "global.merge.yaml")?
+            read_optional_override(&self.config_manager, ConfigManager::GLOBAL_MERGE_FILE)?
         } else {
             None
         };
         let global_script = if self.syncable.global_script_enabled {
-            read_optional_override(&self.config_manager, "global.script.js")?
+            read_optional_override(&self.config_manager, ConfigManager::GLOBAL_SCRIPT_FILE)?
         } else {
             None
         };
@@ -1044,21 +1822,117 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime: self.build_runtime_injection_config(),
         };
 
+        Ok((profile, raw_yaml, ctx))
+    }
+
+    async fn run_compile_report_blocking(
+        &mut self,
+        raw_yaml: String,
+        ctx: CompileContext,
+    ) -> Result<CompileReport, CoreError> {
+        let compiler = Arc::clone(&self.compiler);
+        tokio::task::spawn_blocking(move || compiler.compile_report(&raw_yaml, &ctx))
+            .await
+            .map_err(|err| {
+                CoreError::Compile(CompileDiagnostic {
+                    stage: "compile".into(),
+                    line: None,
+                    column: None,
+                    message: format!("compile worker task failed: {err}"),
+                })
+            })
+    }
+
+    async fn run_preflight_dry_run(&mut self, yaml: &str) -> Result<(), Vec<CompileDiagnostic>> {
+        if let Some(ref bin) = self.config.kernel_binary_path
+            && !bin.is_file()
+        {
+            return Ok(());
+        }
+
+        let runtime_dir = self.config_manager.runtime_dir();
+        if let Err(err) = std::fs::create_dir_all(&runtime_dir) {
+            return Err(vec![CompileDiagnostic {
+                stage: "preflight".into(),
+                line: None,
+                column: None,
+                message: format!("failed to prepare runtime directory: {err}"),
+            }]);
+        }
+
+        let mut candidate = match tempfile::NamedTempFile::new_in(&runtime_dir) {
+            Ok(file) => file,
+            Err(err) => {
+                return Err(vec![CompileDiagnostic {
+                    stage: "preflight".into(),
+                    line: None,
+                    column: None,
+                    message: format!("failed to create preview candidate file: {err}"),
+                }]);
+            }
+        };
+
+        if let Err(err) = candidate.write_all(yaml.as_bytes()) {
+            return Err(vec![CompileDiagnostic {
+                stage: "preflight".into(),
+                line: None,
+                column: None,
+                message: format!("failed to write preview candidate file: {err}"),
+            }]);
+        }
+        if let Err(err) = candidate.as_file().sync_all() {
+            return Err(vec![CompileDiagnostic {
+                stage: "preflight".into(),
+                line: None,
+                column: None,
+                message: format!("failed to flush preview candidate file: {err}"),
+            }]);
+        }
+
+        let temp_path = candidate.into_temp_path();
+        let res = self.kernel.validate_config(&temp_path).await;
+        drop(temp_path);
+
+        res.map_err(config_diagnostics_to_compile_diags)
+    }
+
+    async fn compile_and_commit_profile(
+        &mut self,
+        profile_id: &str,
+    ) -> Result<(ProfileEntry, CommittedConfig), CoreError> {
+        let (profile, raw_yaml, ctx) = self.build_compile_inputs(profile_id)?;
+        let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
+
+        if !report.diagnostics.is_empty() {
+            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
+            let first = report
+                .diagnostics
+                .into_iter()
+                .next()
+                .unwrap_or(CompileDiagnostic {
+                    stage: "compile".into(),
+                    line: None,
+                    column: None,
+                    message: "configuration compilation failed".into(),
+                });
+            return Err(CoreError::Compile(first));
+        }
+
+        let yaml = report.yaml.unwrap_or_default();
         let runtime_dir = self.config_manager.runtime_dir();
         let kernel = Arc::clone(&self.kernel);
-        match self
-            .compiler
-            .compile_and_commit(&raw_yaml, &ctx, &runtime_dir, |candidate| {
-                let candidate_path = candidate.to_path_buf();
-                async move { kernel.validate_config(&candidate_path).await }
-            })
-            .await
+        match CompilerPipeline::commit_yaml(yaml, report.logs.clone(), &runtime_dir, |candidate| {
+            let candidate_path = candidate.to_path_buf();
+            async move { kernel.validate_config(&candidate_path).await }
+        })
+        .await
         {
-            Ok(committed) => Ok((profile, committed)),
+            Ok(committed) => {
+                self.publish_compile_report_to_profiles(&[], &committed.logs);
+                Ok((profile, committed))
+            }
             Err(diag) => {
-                self.snapshots.publish_profiles(|profiles| {
-                    profiles.last_compile_diagnostic = Some(diag.clone());
-                });
+                self.publish_compile_report_to_profiles(std::slice::from_ref(&diag), &report.logs);
                 Err(CoreError::Compile(diag))
             }
         }
@@ -1151,10 +2025,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let mut topology = self.kernel.fetch_proxies().await?;
         let delay_cache = self.state_store.get_delay_cache()?;
         overlay_cached_delays(&mut topology, &delay_cache);
+        let providers = self.kernel.fetch_proxy_providers().await.ok();
 
         self.snapshots.publish_proxies(|proxies| {
             proxies.groups = topology.groups.clone();
             proxies.nodes = topology.nodes.clone();
+            if let Some(providers) = providers {
+                proxies.providers = providers;
+            }
         });
 
         Ok(topology)
@@ -1617,6 +2495,99 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(snapshot)
     }
 
+    async fn handle_close_connection(&mut self, id: Option<String>) -> Result<(), CoreError> {
+        self.kernel.close_connection(id.as_deref()).await?;
+        self.snapshots.publish_activity(|activity| match &id {
+            Some(target_id) => activity.connections.retain(|conn| conn.id != *target_id),
+            None => activity.connections.clear(),
+        });
+        Ok(())
+    }
+
+    fn handle_clear_logs(&self) {
+        self.snapshots.publish_activity(|activity| {
+            activity.logs.clear();
+        });
+    }
+
+    async fn handle_refresh_proxy_providers(
+        &mut self,
+    ) -> Result<Vec<ProxyProviderInfo>, CoreError> {
+        let providers = self.kernel.fetch_proxy_providers().await?;
+        self.snapshots.publish_proxies(|proxies| {
+            proxies.providers = providers.clone();
+        });
+        Ok(providers)
+    }
+
+    async fn handle_update_provider(
+        &mut self,
+        kind: ProviderKind,
+        name: &str,
+    ) -> Result<(), CoreError> {
+        self.kernel.update_provider(kind, name).await?;
+        match kind {
+            ProviderKind::Rule => {
+                let _ = self.handle_refresh_rules().await?;
+            }
+            ProviderKind::Proxy => {
+                let _ = self.refresh_proxies_internal().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_update_all_providers(&mut self, kind: ProviderKind) -> Result<(), CoreError> {
+        let mut first_error: Option<CoreError> = None;
+        match kind {
+            ProviderKind::Rule => {
+                let snapshot = self.kernel.fetch_rules().await?;
+                for provider in &snapshot.providers {
+                    if let Err(err) = self
+                        .kernel
+                        .update_provider(ProviderKind::Rule, &provider.name)
+                        .await
+                        && first_error.is_none()
+                    {
+                        first_error = Some(CoreError::Kernel(err));
+                    }
+                }
+                let _ = self.handle_refresh_rules().await?;
+            }
+            ProviderKind::Proxy => {
+                let providers = self.kernel.fetch_proxy_providers().await?;
+                for provider in &providers {
+                    if let Err(err) = self
+                        .kernel
+                        .update_provider(ProviderKind::Proxy, &provider.name)
+                        .await
+                        && first_error.is_none()
+                    {
+                        first_error = Some(CoreError::Kernel(err));
+                    }
+                }
+                let _ = self.refresh_proxies_internal().await?;
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    async fn handle_health_check_proxy_provider(
+        &mut self,
+        name: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<(), CoreError> {
+        self.kernel
+            .health_check_proxy_provider(name, url, timeout)
+            .await?;
+        self.refresh_proxies_internal().await?;
+        Ok(())
+    }
+
     async fn handle_shutdown(&mut self) -> Result<(), CoreError> {
         self.telemetry.shutdown().await;
         if self.syncable.system_proxy_enabled || self.sysproxy_manager.marker_path().exists() {
@@ -1780,6 +2751,33 @@ fn read_optional_override(
         Err(verve_config::ConfigError::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(CoreError::Config(err)),
     }
+}
+
+fn ensure_file_exists(path: &std::path::Path) -> Result<(), CoreError> {
+    if !path.exists() {
+        verve_config::atomic_write_str(path, "")?;
+    }
+    Ok(())
+}
+
+fn config_diagnostics_to_compile_diags(diags: Vec<ConfigDiagnostic>) -> Vec<CompileDiagnostic> {
+    if diags.is_empty() {
+        return vec![CompileDiagnostic {
+            stage: "preflight".into(),
+            line: None,
+            column: None,
+            message: "kernel preflight validation failed".into(),
+        }];
+    }
+    diags
+        .into_iter()
+        .map(|diag| CompileDiagnostic {
+            stage: "preflight".into(),
+            line: diag.line,
+            column: diag.column,
+            message: diag.message,
+        })
+        .collect()
 }
 
 fn overlay_cached_delays(topology: &mut ProxyTopology, delay_cache: &BTreeMap<String, u16>) {

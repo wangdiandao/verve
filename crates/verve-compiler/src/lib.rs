@@ -7,14 +7,16 @@ mod script;
 mod stages;
 
 pub use model::{
-    CommittedConfig, CompileContext, CompileDiagnostic, CompiledConfig, RuntimeInjectionConfig,
-    StageLog, TunInjectionConfig,
+    CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompiledConfig,
+    RuntimeInjectionConfig, StageLog, TunInjectionConfig,
 };
 pub use pipeline::CompilerPipeline;
-pub use script::{NoopScriptEngine, SandboxLimits, ScriptEngine, ScriptOutput};
+pub use script::{
+    NoopScriptEngine, QuickJsScriptEngine, SandboxLimits, ScriptEngine, ScriptOutput,
+};
 pub use stages::{
     CompilerStage, GlobalMergeStage, GlobalScriptStage, ProfileMergeStage, ProfileScriptStage,
-    QuickRulesStage, RuntimeInjectionStage,
+    QuickRulesStage, RuntimeInjectionStage, insert_quick_rule_dedup, normalize_quick_rule,
 };
 
 #[cfg(test)]
@@ -481,5 +483,186 @@ rules:
             .collect();
         remaining_files.sort();
         assert_eq!(remaining_files, vec!["active.yaml", "last_known_good.yaml"]);
+    }
+
+    #[test]
+    fn quickjs_engine_mutates_config_and_captures_console_logs() {
+        let engine = QuickJsScriptEngine;
+        let script = r#"
+            function main(config, profileName) {
+                console.log("compiling", profileName, { ok: true });
+                console.warn("notice");
+                console.error("err-msg");
+                console.info("info-msg");
+                console.debug("debug-msg");
+                config.dns = { enable: true, nameserver: ["1.1.1.1"] };
+                config["profile-tag"] = profileName;
+                return config;
+            }
+        "#;
+
+        let out = engine
+            .eval_override(
+                script,
+                json!({ "rules": ["MATCH,DIRECT"] }),
+                "work",
+                SandboxLimits::default(),
+            )
+            .expect("valid JS script must succeed");
+
+        assert_eq!(out.config["dns"]["enable"], json!(true));
+        assert_eq!(out.config["profile-tag"], json!("work"));
+        assert_eq!(out.console_logs.len(), 5);
+        assert!(out.console_logs[0].contains("compiling work {\"ok\":true}"));
+        assert!(out.console_logs[1].contains("notice"));
+        assert!(out.console_logs[2].contains("err-msg"));
+        assert!(out.console_logs[3].contains("info-msg"));
+        assert!(out.console_logs[4].contains("debug-msg"));
+    }
+
+    #[test]
+    fn quickjs_engine_enforces_timeout_memory_and_error_reporting() {
+        let engine = QuickJsScriptEngine;
+
+        // 1. Infinite loop timeout interruption.
+        let limits = SandboxLimits {
+            timeout: std::time::Duration::from_millis(80),
+            ..SandboxLimits::default()
+        };
+        let err = engine
+            .eval_override(
+                "function main(c) { while (true) {} return c; }",
+                json!({}),
+                "p",
+                limits,
+            )
+            .expect_err("infinite loop must time out");
+        assert!(
+            err.message.to_ascii_lowercase().contains("timed out"),
+            "unexpected timeout message: {}",
+            err.message
+        );
+
+        // 2. Memory limit enforcement.
+        let mem_limits = SandboxLimits {
+            memory_limit_bytes: 2 * 1024 * 1024,
+            timeout: std::time::Duration::from_secs(2),
+            max_log_entries: 16,
+        };
+        let mem_err = engine
+            .eval_override(
+                "function main(c) { let a = []; while (true) { a.push('x'.repeat(65536)); } return c; }",
+                json!({}),
+                "p",
+                mem_limits,
+            )
+            .expect_err("OOM allocation must fail");
+        assert!(
+            mem_err.message.to_ascii_lowercase().contains("memory"),
+            "unexpected memory error message: {}",
+            mem_err.message
+        );
+
+        // 3. Syntax error reports line/column.
+        let syn_err = engine
+            .eval_override(
+                "function main(c) {\n  let x = ;\n  return c;\n}",
+                json!({}),
+                "p",
+                SandboxLimits::default(),
+            )
+            .expect_err("syntax error must fail");
+        assert!(
+            syn_err.message.contains("SyntaxError") || !syn_err.message.is_empty(),
+            "syntax error message should be populated: {syn_err:?}"
+        );
+        assert!(
+            syn_err.line.is_some(),
+            "syntax error should report line number: {syn_err:?}"
+        );
+
+        // 4. Missing global `main`.
+        let missing_err = engine
+            .eval_override(
+                "const helper = 1;",
+                json!({}),
+                "p",
+                SandboxLimits::default(),
+            )
+            .expect_err("missing main must fail");
+        assert!(missing_err.message.contains("main"));
+
+        // 5. Non-object return value (array / primitive / null).
+        for bad_return in [
+            "return [1, 2];",
+            "return 42;",
+            "return null;",
+            "return 'str';",
+        ] {
+            let script = format!("function main(c) {{ {bad_return} }}");
+            let ret_err = engine
+                .eval_override(&script, json!({}), "p", SandboxLimits::default())
+                .expect_err("non-object return must fail");
+            assert!(
+                ret_err.message.contains("plain object"),
+                "unexpected return error: {}",
+                ret_err.message
+            );
+        }
+    }
+
+    #[test]
+    fn compile_report_preserves_console_logs_on_script_failure() {
+        let pipeline = CompilerPipeline::new(Arc::new(QuickJsScriptEngine));
+        let mut ctx = base_context();
+        ctx.profile_script = Some(
+            r#"
+            function main(config, name) {
+                console.log("about to throw for", name);
+                throw new Error("boom-from-script");
+            }
+            "#
+            .into(),
+        );
+
+        let report = pipeline.compile_report("rules:\n  - MATCH,DIRECT\n", &ctx);
+        assert!(report.yaml.is_none());
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].stage, "profile-script");
+        assert!(report.diagnostics[0].message.contains("boom-from-script"));
+        assert!(
+            report
+                .logs
+                .iter()
+                .any(|l| l.stage == "profile-script"
+                    && l.message.contains("about to throw for work")),
+            "console logs emitted before error must be preserved: {:?}",
+            report.logs
+        );
+    }
+
+    #[test]
+    fn quick_rule_normalization_and_deduplication() {
+        assert_eq!(
+            normalize_quick_rule("  domain , example.com , DIRECT ").unwrap(),
+            "DOMAIN,example.com,DIRECT"
+        );
+        assert_eq!(normalize_quick_rule("match, Proxy").unwrap(), "MATCH,Proxy");
+        assert!(normalize_quick_rule("").is_err());
+        assert!(normalize_quick_rule("DOMAIN").is_err());
+        assert!(normalize_quick_rule("DOMAIN,,DIRECT").is_err());
+        assert!(normalize_quick_rule("DOMAIN,example.com,DIRECT\nMATCH,PROXY").is_err());
+
+        let mut rules = vec!["DOMAIN,existing.com,DIRECT".to_owned()];
+        assert!(insert_quick_rule_dedup(
+            &mut rules,
+            "DOMAIN,new.com,Proxy".to_owned()
+        ));
+        assert_eq!(rules[0], "DOMAIN,new.com,Proxy");
+        assert!(!insert_quick_rule_dedup(
+            &mut rules,
+            "domain,EXISTING.com,direct".to_owned()
+        ));
+        assert_eq!(rules.len(), 2);
     }
 }

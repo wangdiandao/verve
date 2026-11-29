@@ -168,6 +168,18 @@ pub struct ProxyProviderInfo {
     pub proxies: Vec<String>,
     /// Last update timestamp string reported by the kernel, if available.
     pub updated_at: Option<String>,
+    /// Uploaded bytes reported in provider subscription metadata, if available.
+    #[serde(default)]
+    pub subscription_upload: Option<u64>,
+    /// Downloaded bytes reported in provider subscription metadata, if available.
+    #[serde(default)]
+    pub subscription_download: Option<u64>,
+    /// Total traffic quota in bytes reported in provider subscription metadata, if available.
+    #[serde(default)]
+    pub subscription_total: Option<u64>,
+    /// Subscription expiration Unix timestamp in seconds, if available.
+    #[serde(default)]
+    pub subscription_expire: Option<i64>,
 }
 
 /// Metadata summary for an external rule provider.
@@ -216,6 +228,21 @@ pub struct ConnectionInfo {
     pub destination_ip: Option<String>,
     /// Destination port number, if known.
     pub destination_port: Option<u16>,
+    /// Source client IP address, if reported.
+    #[serde(default)]
+    pub source_ip: String,
+    /// Source client port string, if reported.
+    #[serde(default)]
+    pub source_port: String,
+    /// Originating OS process name, if reported.
+    #[serde(default)]
+    pub process: String,
+    /// Originating OS process executable path, if reported.
+    #[serde(default)]
+    pub process_path: String,
+    /// Sniffed TLS/HTTP destination host, if reported.
+    #[serde(default)]
+    pub sniff_host: String,
     /// Transport network (`"tcp"` / `"udp"`).
     pub network: String,
     /// Inbound listener or connection type label.
@@ -230,6 +257,12 @@ pub struct ConnectionInfo {
     pub upload_bytes: u64,
     /// Cumulative downloaded bytes for this connection.
     pub download_bytes: u64,
+    /// Computed instantaneous uplink throughput in bytes per second.
+    #[serde(default)]
+    pub upload_bps: u64,
+    /// Computed instantaneous downlink throughput in bytes per second.
+    #[serde(default)]
+    pub download_bps: u64,
     /// Connection start time in Unix epoch milliseconds.
     pub start_unix_ms: u64,
 }

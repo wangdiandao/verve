@@ -17,6 +17,19 @@ pub trait CompilerStage: Send + Sync {
         ctx: &CompileContext,
         doc: &mut Value,
     ) -> Result<Vec<StageLog>, CompileDiagnostic>;
+
+    /// Applies this stage's transformation to `doc`, appending any logs captured (including
+    /// partial script console logs emitted before an error) into `logs`.
+    fn apply_with_logs(
+        &self,
+        ctx: &CompileContext,
+        doc: &mut Value,
+        logs: &mut Vec<StageLog>,
+    ) -> Result<(), CompileDiagnostic> {
+        let stage_logs = self.apply(ctx, doc)?;
+        logs.extend(stage_logs);
+        Ok(())
+    }
 }
 
 /// Stage 1: applies per-profile declarative Merge YAML (`ctx.profile_merge_yaml`).
@@ -38,7 +51,7 @@ impl CompilerStage for ProfileMergeStage {
         };
         if apply_merge_yaml(doc, merge_yaml, self.name())? {
             Ok(vec![StageLog {
-                stage: self.name(),
+                stage: self.name().to_owned(),
                 message: "applied profile merge overlay".into(),
             }])
         } else {
@@ -70,6 +83,17 @@ impl CompilerStage for ProfileScriptStage {
         ctx: &CompileContext,
         doc: &mut Value,
     ) -> Result<Vec<StageLog>, CompileDiagnostic> {
+        let mut logs = Vec::new();
+        self.apply_with_logs(ctx, doc, &mut logs)?;
+        Ok(logs)
+    }
+
+    fn apply_with_logs(
+        &self,
+        ctx: &CompileContext,
+        doc: &mut Value,
+        logs: &mut Vec<StageLog>,
+    ) -> Result<(), CompileDiagnostic> {
         run_script_stage(
             self.name(),
             ctx.profile_script.as_deref(),
@@ -77,6 +101,7 @@ impl CompilerStage for ProfileScriptStage {
             &*self.engine,
             self.limits,
             doc,
+            logs,
         )
     }
 }
@@ -100,7 +125,7 @@ impl CompilerStage for GlobalMergeStage {
         };
         if apply_merge_yaml(doc, merge_yaml, self.name())? {
             Ok(vec![StageLog {
-                stage: self.name(),
+                stage: self.name().to_owned(),
                 message: "applied global merge overlay".into(),
             }])
         } else {
@@ -132,6 +157,17 @@ impl CompilerStage for GlobalScriptStage {
         ctx: &CompileContext,
         doc: &mut Value,
     ) -> Result<Vec<StageLog>, CompileDiagnostic> {
+        let mut logs = Vec::new();
+        self.apply_with_logs(ctx, doc, &mut logs)?;
+        Ok(logs)
+    }
+
+    fn apply_with_logs(
+        &self,
+        ctx: &CompileContext,
+        doc: &mut Value,
+        logs: &mut Vec<StageLog>,
+    ) -> Result<(), CompileDiagnostic> {
         run_script_stage(
             self.name(),
             ctx.global_script.as_deref(),
@@ -139,8 +175,55 @@ impl CompilerStage for GlobalScriptStage {
             &*self.engine,
             self.limits,
             doc,
+            logs,
         )
     }
+}
+
+/// Normalizes and validates a declarative Mihomo quick rule string.
+///
+/// Trims outer/per-part whitespace, rejects multiline or empty inputs, and ensures at least
+/// two non-empty comma-separated segments (for example `DOMAIN,example.com,DIRECT` or `MATCH,PROXY`).
+pub fn normalize_quick_rule(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("quick rule must not be empty".into());
+    }
+    if trimmed.contains(['\r', '\n']) {
+        return Err("quick rule must be a single line".into());
+    }
+
+    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if parts.len() < 2 {
+        return Err(
+            "quick rule must contain at least 2 comma-separated parts (e.g. DOMAIN,example.com,DIRECT)"
+                .into(),
+        );
+    }
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err("quick rule must not contain empty comma-separated parts".into());
+    }
+
+    let mut normalized = Vec::with_capacity(parts.len());
+    normalized.push(parts[0].to_ascii_uppercase());
+    for part in &parts[1..] {
+        normalized.push((*part).to_owned());
+    }
+    Ok(normalized.join(","))
+}
+
+/// Inserts `rule` at the front of `rules` unless an ASCII-case-insensitive duplicate already exists.
+///
+/// Returns `true` if the rule was inserted, or `false` if it was already present.
+pub fn insert_quick_rule_dedup(rules: &mut Vec<String>, rule: String) -> bool {
+    if rules
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&rule))
+    {
+        return false;
+    }
+    rules.insert(0, rule);
+    true
 }
 
 /// Stage 5: prepends declarative quick rules (`ctx.quick_rules`) ahead of `doc["rules"]`.
@@ -177,7 +260,7 @@ impl CompilerStage for QuickRulesStage {
         prepend_list_items(root_map, "rules", items, self.name())?;
 
         Ok(vec![StageLog {
-            stage: self.name(),
+            stage: self.name().to_owned(),
             message: format!("prepended {count} quick rule(s)"),
         }])
     }
@@ -306,7 +389,7 @@ impl CompilerStage for RuntimeInjectionStage {
         }
 
         Ok(vec![StageLog {
-            stage: self.name(),
+            stage: self.name().to_owned(),
             message: format!(
                 "injected runtime config (mode={}, mixed-port={}, tun={})",
                 proxy_mode_str(runtime.mode),
@@ -324,42 +407,44 @@ fn run_script_stage(
     engine: &dyn ScriptEngine,
     limits: SandboxLimits,
     doc: &mut Value,
-) -> Result<Vec<StageLog>, CompileDiagnostic> {
+    logs: &mut Vec<StageLog>,
+) -> Result<(), CompileDiagnostic> {
     let Some(script) = script else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if script.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    let input = std::mem::replace(doc, Value::Null);
-    let output = engine
-        .eval_override(script, input, profile_name, limits)
-        .map_err(|mut diag| {
+    let input = doc.clone();
+    match engine.eval_override_with_logs(script, input, profile_name, limits) {
+        Ok(output) => {
+            logs.extend(output.console_logs.into_iter().map(|message| StageLog {
+                stage: stage_name.to_owned(),
+                message,
+            }));
+            if !output.config.is_object() {
+                return Err(CompileDiagnostic {
+                    stage: stage_name.to_owned(),
+                    line: None,
+                    column: None,
+                    message: "script override must return a configuration mapping".into(),
+                });
+            }
+            *doc = output.config;
+            Ok(())
+        }
+        Err((mut diag, partial_logs)) => {
+            logs.extend(partial_logs.into_iter().map(|message| StageLog {
+                stage: stage_name.to_owned(),
+                message,
+            }));
             if diag.stage.is_empty() {
                 diag.stage = stage_name.to_owned();
             }
-            diag
-        })?;
-
-    if !output.config.is_object() {
-        return Err(CompileDiagnostic {
-            stage: stage_name.to_owned(),
-            line: None,
-            column: None,
-            message: "script override must return a configuration mapping".into(),
-        });
+            Err(diag)
+        }
     }
-
-    *doc = output.config;
-    Ok(output
-        .console_logs
-        .into_iter()
-        .map(|message| StageLog {
-            stage: stage_name,
-            message,
-        })
-        .collect())
 }
 
 fn proxy_mode_str(mode: ProxyMode) -> &'static str {

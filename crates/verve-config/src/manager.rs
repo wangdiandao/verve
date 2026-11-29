@@ -14,6 +14,12 @@ pub struct ConfigManager {
 }
 
 impl ConfigManager {
+    /// File name for the global declarative Merge YAML overlay inside `overrides/`.
+    pub const GLOBAL_MERGE_FILE: &'static str = "global.merge.yaml";
+
+    /// File name for the global JavaScript override script inside `overrides/`.
+    pub const GLOBAL_SCRIPT_FILE: &'static str = "global.script.js";
+
     /// Initializes a [`ConfigManager`] rooted at `root`, ensuring required
     /// subdirectories (`profiles/`, `overrides/`, `runtime/`) exist.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, ConfigError> {
@@ -72,16 +78,46 @@ impl ConfigManager {
         self.root.join("runtime")
     }
 
+    /// Returns the path to `runtime/active.yaml`.
+    pub fn active_yaml_path(&self) -> PathBuf {
+        self.runtime_dir().join("active.yaml")
+    }
+
+    /// Reads `runtime/active.yaml`, returning `Ok(None)` if it has not been compiled yet.
+    pub fn read_active_yaml(&self) -> Result<Option<String>, ConfigError> {
+        match std::fs::read_to_string(self.active_yaml_path()) {
+            Ok(content) => Ok(Some(content)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(ConfigError::Io(err)),
+        }
+    }
+
     /// Resolves a validated relative profile file name inside `profiles/`.
     pub fn profile_path(&self, file_name: &str) -> Result<PathBuf, ConfigError> {
         validate_safe_file_name("profile_file_name", file_name)?;
         Ok(self.profiles_dir().join(file_name))
     }
 
+    /// Alias for [`Self::profile_path`] resolving a validated relative profile file name inside `profiles/`.
+    pub fn profile_file_path(&self, file_name: &str) -> Result<PathBuf, ConfigError> {
+        self.profile_path(file_name)
+    }
+
     /// Resolves a validated relative override file name inside `overrides/`.
     pub fn override_path(&self, file_name: &str) -> Result<PathBuf, ConfigError> {
         validate_safe_file_name("override_file_name", file_name)?;
         Ok(self.overrides_dir().join(file_name))
+    }
+
+    /// Alias for [`Self::override_path`] resolving a validated relative override file name inside `overrides/`.
+    pub fn override_file_path(&self, file_name: &str) -> Result<PathBuf, ConfigError> {
+        self.override_path(file_name)
+    }
+
+    /// Safely deletes an override file inside `overrides/{file_name}`, ignoring missing files.
+    pub fn remove_override_file(&self, file_name: &str) -> Result<(), ConfigError> {
+        let path = self.override_path(file_name)?;
+        remove_file_if_exists(&path)
     }
 
     /// Loads `settings.toml`, migrating older schemas or returning defaults if absent.

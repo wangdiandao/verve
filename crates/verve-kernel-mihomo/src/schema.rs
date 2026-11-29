@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize};
 use verve_kernel::{
     ConnectionInfo, KernelError, LogEntry, LogLevel, MemorySample, ProxyGroup, ProxyGroupKind,
-    ProxyMode, ProxyNode, ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, TelemetryEvent,
-    TelemetryKind, TrafficSample,
+    ProxyMode, ProxyNode, ProxyProviderInfo, ProxyTopology, RuleEntry, RuleProviderInfo,
+    RuleSnapshot, TelemetryEvent, TelemetryKind, TrafficSample,
 };
 
 fn default_true() -> bool {
@@ -147,6 +147,91 @@ fn map_group_kind(raw: &str) -> ProxyGroupKind {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct ProxyProvidersResponse {
+    #[serde(default)]
+    providers: BTreeMap<String, RawProxyProvider>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProxyProvider {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(rename = "vehicleType", default)]
+    vehicle_type: String,
+    #[serde(default)]
+    proxies: Vec<RawProviderProxy>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
+    #[serde(rename = "subscriptionInfo", default)]
+    subscription_info: Option<RawProviderSubscriptionInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProviderProxy {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawProviderSubscriptionInfo {
+    #[serde(rename = "Upload", alias = "upload", default)]
+    upload: Option<u64>,
+    #[serde(rename = "Download", alias = "download", default)]
+    download: Option<u64>,
+    #[serde(rename = "Total", alias = "total", default)]
+    total: Option<u64>,
+    #[serde(rename = "Expire", alias = "expire", default)]
+    expire: Option<i64>,
+}
+
+impl ProxyProvidersResponse {
+    pub(crate) fn into_providers(self) -> Vec<ProxyProviderInfo> {
+        let mut providers: Vec<ProxyProviderInfo> = self
+            .providers
+            .into_iter()
+            .filter(|(_, raw)| !raw.vehicle_type.eq_ignore_ascii_case("Compatible"))
+            .map(|(key, raw)| {
+                let name = raw.name.filter(|s| !s.is_empty()).unwrap_or(key);
+                let proxies = raw
+                    .proxies
+                    .into_iter()
+                    .map(|p| p.name)
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                let (
+                    subscription_upload,
+                    subscription_download,
+                    subscription_total,
+                    subscription_expire,
+                ) = match raw.subscription_info {
+                    Some(info) => (
+                        info.upload,
+                        info.download,
+                        info.total.filter(|&v| v > 0),
+                        info.expire.filter(|&v| v > 0),
+                    ),
+                    None => (None, None, None, None),
+                };
+
+                ProxyProviderInfo {
+                    name,
+                    vehicle_type: raw.vehicle_type,
+                    proxies,
+                    updated_at: raw.updated_at.filter(|s| !s.is_empty()),
+                    subscription_upload,
+                    subscription_download,
+                    subscription_total,
+                    subscription_expire,
+                }
+            })
+            .collect();
+
+        providers.sort_by(|a, b| a.name.cmp(&b.name));
+        providers
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct RulesResponse {
     #[serde(default)]
     rules: Vec<RawRuleEntry>,
@@ -270,6 +355,20 @@ struct RawConnectionMetadata {
         deserialize_with = "deserialize_opt_port"
     )]
     destination_port: Option<u16>,
+    #[serde(rename = "sourceIP", default)]
+    source_ip: String,
+    #[serde(
+        rename = "sourcePort",
+        default,
+        deserialize_with = "deserialize_port_string"
+    )]
+    source_port: String,
+    #[serde(default)]
+    process: String,
+    #[serde(rename = "processPath", default)]
+    process_path: String,
+    #[serde(rename = "sniffHost", default)]
+    sniff_host: String,
     #[serde(rename = "remoteDestination", default)]
     remote_destination: Option<String>,
     #[serde(default)]
@@ -333,6 +432,11 @@ pub(crate) fn parse_telemetry_frame(
                         host,
                         destination_ip,
                         destination_port: conn.metadata.destination_port,
+                        source_ip: conn.metadata.source_ip,
+                        source_port: conn.metadata.source_port,
+                        process: conn.metadata.process,
+                        process_path: conn.metadata.process_path,
+                        sniff_host: conn.metadata.sniff_host,
                         network: conn.metadata.network,
                         conn_type: conn.metadata.conn_type,
                         rule: conn.rule,
@@ -340,6 +444,8 @@ pub(crate) fn parse_telemetry_frame(
                         chains: conn.chains,
                         upload_bytes: conn.upload,
                         download_bytes: conn.download,
+                        upload_bps: 0,
+                        download_bps: 0,
                         start_unix_ms,
                     }
                 })
@@ -385,6 +491,29 @@ fn now_unix_ms() -> u64 {
         .unwrap_or_default()
         .as_millis();
     u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+fn deserialize_port_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum PortValue {
+        Num(u16),
+        Str(String),
+    }
+
+    let opt = Option::<PortValue>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(String::new()),
+        Some(PortValue::Num(port)) => Ok(if port > 0 {
+            port.to_string()
+        } else {
+            String::new()
+        }),
+        Some(PortValue::Str(s)) => Ok(s.trim().to_owned()),
+    }
 }
 
 fn deserialize_opt_port<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
@@ -601,9 +730,14 @@ mod tests {
                 "metadata": {
                     "network": "tcp",
                     "type": "HTTP",
+                    "sourceIP": "127.0.0.1",
+                    "sourcePort": "54321",
                     "destinationIP": "1.1.1.1",
                     "destinationPort": "443",
-                    "host": "example.com"
+                    "host": "example.com",
+                    "process": "chrome.exe",
+                    "processPath": "C:\\Program Files\\Google\\Chrome\\chrome.exe",
+                    "sniffHost": "sni.example.com"
                 },
                 "upload": 10,
                 "download": 20,
@@ -626,9 +760,70 @@ mod tests {
                 assert_eq!(download_total, 200);
                 assert_eq!(connections.len(), 1);
                 assert_eq!(connections[0].destination_port, Some(443));
+                assert_eq!(connections[0].source_ip, "127.0.0.1");
+                assert_eq!(connections[0].source_port, "54321");
+                assert_eq!(connections[0].process, "chrome.exe");
+                assert_eq!(
+                    connections[0].process_path,
+                    "C:\\Program Files\\Google\\Chrome\\chrome.exe"
+                );
+                assert_eq!(connections[0].sniff_host, "sni.example.com");
+                assert_eq!(connections[0].upload_bps, 0);
+                assert_eq!(connections[0].download_bps, 0);
                 assert_eq!(connections[0].start_unix_ms, 1_700_000_000_000);
             }
             other => panic!("unexpected event variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_proxy_providers_excludes_compatible_and_sorts_deterministically() {
+        let json = r#"{
+            "providers": {
+                "default": {
+                    "name": "default",
+                    "vehicleType": "Compatible",
+                    "proxies": [{"name": "inline-node"}]
+                },
+                "zeta-sub": {
+                    "name": "zeta-sub",
+                    "vehicleType": "HTTP",
+                    "updatedAt": "2026-01-02T03:04:05Z",
+                    "proxies": [{"name": "jp-01"}, {"name": "sg-01"}],
+                    "subscriptionInfo": {
+                        "Upload": 100,
+                        "Download": 200,
+                        "Total": 10000,
+                        "Expire": 1900000000
+                    }
+                },
+                "alpha-file": {
+                    "name": "alpha-file",
+                    "vehicleType": "File",
+                    "proxies": [{"name": "hk-01"}]
+                }
+            }
+        }"#;
+
+        let resp: ProxyProvidersResponse =
+            serde_json::from_str(json).expect("valid proxy providers JSON");
+        let providers = resp.into_providers();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].name, "alpha-file");
+        assert_eq!(providers[0].vehicle_type, "File");
+        assert_eq!(providers[0].proxies, vec!["hk-01"]);
+        assert_eq!(providers[0].subscription_total, None);
+
+        assert_eq!(providers[1].name, "zeta-sub");
+        assert_eq!(providers[1].vehicle_type, "HTTP");
+        assert_eq!(providers[1].proxies, vec!["jp-01", "sg-01"]);
+        assert_eq!(
+            providers[1].updated_at.as_deref(),
+            Some("2026-01-02T03:04:05Z")
+        );
+        assert_eq!(providers[1].subscription_upload, Some(100));
+        assert_eq!(providers[1].subscription_download, Some(200));
+        assert_eq!(providers[1].subscription_total, Some(10000));
+        assert_eq!(providers[1].subscription_expire, Some(1_900_000_000));
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use verve_compiler::CompileDiagnostic;
+use verve_compiler::{CompileDiagnostic, StageLog};
 use verve_config::{LocalMachineConfig, ProfileEntry, ProfileUsage, SyncableConfig};
 use verve_kernel::{
     ConnectionInfo, ControlEndpoint, LogEntry, ProxyGroup, ProxyMode, ProxyNode, ProxyProviderInfo,
@@ -166,8 +166,17 @@ pub struct ProfilesSlice {
     pub global_merge_enabled: bool,
     /// Whether global JS script (`overrides/global.script.js`) is enabled.
     pub global_script_enabled: bool,
+    /// Declarative quick rules prepended ahead of profile rules.
+    #[serde(default)]
+    pub quick_rules: Vec<String>,
     /// Structured compile or preflight diagnostic from the most recent failed activation.
     pub last_compile_diagnostic: Option<CompileDiagnostic>,
+    /// All structured compile or preflight diagnostics from the most recent compile run.
+    #[serde(default)]
+    pub last_compile_diagnostics: Vec<CompileDiagnostic>,
+    /// Stage and JS console logs captured during the most recent compile run.
+    #[serde(default)]
+    pub last_compile_logs: Vec<StageLog>,
 }
 
 /// Active connections, routing rules, rule providers, and bounded log buffer slice.

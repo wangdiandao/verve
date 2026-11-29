@@ -1,18 +1,59 @@
 //! Typed CQRS [`AppCommand`] messages and [`CommandBus`] client handle.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
-use verve_compiler::CommittedConfig;
+use verve_compiler::{CommittedConfig, CompileDiagnostic, StageLog};
 use verve_config::{ProfileEntry, TunConfig};
-use verve_kernel::{ProxyMode, ProxyTopology, RuleSnapshot};
+use verve_kernel::{ProviderKind, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot};
 
 use crate::error::CoreError;
 use crate::snapshot::ServiceStatus;
 
 /// Map of proxy node names to their measured round-trip latency in milliseconds (`None` if failed/timed out).
 pub type BatchDelayResults = BTreeMap<String, Option<u16>>;
+
+/// Target file or runtime artifact for reading, editing, resolving, or previewing overrides.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OverrideTarget {
+    /// Raw profile YAML stored in `profiles/` for the given profile ID.
+    ProfileRaw(String),
+    /// Per-profile declarative Merge YAML stored in `overrides/` for the given profile ID.
+    ProfileMerge(String),
+    /// Per-profile JavaScript override script stored in `overrides/` for the given profile ID.
+    ProfileScript(String),
+    /// Global declarative Merge YAML (`overrides/global.merge.yaml`).
+    GlobalMerge,
+    /// Global JavaScript override script (`overrides/global.script.js`).
+    GlobalScript,
+    /// Read-only compiled runtime artifact (`runtime/active.yaml`).
+    ActiveRuntimeYaml,
+}
+
+/// Structured compilation and preflight report returned by override save/preview commands.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OverrideCompileReport {
+    /// Whether compilation and preflight succeeded without diagnostics.
+    pub valid: bool,
+    /// All diagnostics emitted during compilation or kernel preflight.
+    pub diagnostics: Vec<CompileDiagnostic>,
+    /// Stage and JS console logs captured during compilation (preserved on failure).
+    pub logs: Vec<StageLog>,
+    /// Final rendered YAML when `valid` is `true`.
+    pub compiled_yaml: Option<String>,
+}
+
+/// Result summary returned by [`CommandBus::refresh_all_profiles`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BatchRefreshResult {
+    /// Remote profile IDs that refreshed successfully.
+    pub updated: Vec<String>,
+    /// `(profile_id, error_message)` pairs for remote profiles that failed to refresh.
+    pub failed: Vec<(String, String)>,
+}
 
 /// Lifecycle action dispatched against the privileged `verve-service` daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +97,85 @@ pub enum AppCommand {
         profile_id: String,
         /// Optional reply channel receiving the refreshed [`ProfileEntry`].
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
+    },
+    /// Refreshes all registered remote subscription profiles, returning partial success/failure results.
+    RefreshAllProfiles {
+        /// Optional reply channel receiving [`BatchRefreshResult`].
+        reply: Option<oneshot::Sender<Result<BatchRefreshResult, CoreError>>>,
+    },
+    /// Updates profile metadata (display name and remote subscription options) in `settings.toml`.
+    UpdateProfileMeta {
+        /// Target profile identifier.
+        profile_id: String,
+        /// Updated display name.
+        name: String,
+        /// Optional updated remote subscription URL (applied to remote profiles).
+        url: Option<String>,
+        /// Optional automatic refresh interval in minutes (`None` or `Some(0)` disables).
+        update_interval_mins: Option<u32>,
+        /// Whether remote fetches should route through the local Verve proxy.
+        use_proxy: bool,
+        /// Optional custom HTTP `User-Agent` header for remote fetches.
+        user_agent: Option<String>,
+        /// Optional custom HTTP timeout in seconds (`1..=300`) for remote fetches.
+        timeout_secs: Option<u64>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Reads the raw text of a profile, override file, or `runtime/active.yaml`.
+    ReadOverrideContent {
+        /// Target file or runtime artifact to read.
+        target: OverrideTarget,
+        /// Optional reply channel receiving file contents (empty string if optional override is absent).
+        reply: Option<oneshot::Sender<Result<String, CoreError>>>,
+    },
+    /// Atomically saves an override/profile file, validates compilation, and hot-reloads if active.
+    SaveOverrideContent {
+        /// Editable target file (`ActiveRuntimeYaml` is rejected as read-only).
+        target: OverrideTarget,
+        /// New file content to write.
+        content: String,
+        /// Optional reply channel receiving [`OverrideCompileReport`].
+        reply: Option<oneshot::Sender<Result<OverrideCompileReport, CoreError>>>,
+    },
+    /// Runs an in-memory dry-run compilation (and preflight) substituting an optional unsaved draft.
+    PreviewCompile {
+        /// Explicit profile ID to compile, or `None` to infer from `draft` / active profile.
+        profile_id: Option<String>,
+        /// Optional unsaved `(target, content)` override substituted purely in memory.
+        draft: Option<(OverrideTarget, String)>,
+        /// Optional reply channel receiving [`OverrideCompileReport`].
+        reply: Option<oneshot::Sender<Result<OverrideCompileReport, CoreError>>>,
+    },
+    /// Enables or disables global declarative Merge and/or global JS script overrides.
+    SetGlobalOverridesEnabled {
+        /// Optional new value for `global_merge_enabled`.
+        merge_enabled: Option<bool>,
+        /// Optional new value for `global_script_enabled`.
+        script_enabled: Option<bool>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Resolves (and creates if missing for editable targets) the on-disk path of an override target.
+    ResolveOverrideFilePath {
+        /// Target file or runtime artifact.
+        target: OverrideTarget,
+        /// Optional reply channel receiving the absolute filesystem path.
+        reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
+    },
+    /// Validates, deduplicates, prepends, and persists a declarative quick rule.
+    AddQuickRule {
+        /// Raw Mihomo rule line (for example `"DOMAIN,example.com,DIRECT"`).
+        rule: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Removes a quick rule (ASCII case-insensitive) and recompiles/reloads if active.
+    RemoveQuickRule {
+        /// Quick rule string to remove.
+        rule: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
     /// Deletes a profile from `settings.toml`, removes its files and SQLite metadata, and stops kernel if active.
     DeleteProfile {
@@ -221,6 +341,50 @@ pub enum AppCommand {
         /// Optional reply channel receiving [`RuleSnapshot`].
         reply: Option<oneshot::Sender<Result<RuleSnapshot, CoreError>>>,
     },
+    /// Closes a specific active connection (`Some(id)`) or all active connections (`None`).
+    CloseConnection {
+        /// Target connection identifier, or `None` to close all connections.
+        id: Option<String>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Clears the in-memory `ActivitySlice::logs` ring buffer and bumps its revision.
+    ClearLogs {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Updates a single external proxy or rule provider and refreshes its snapshot slice.
+    UpdateProvider {
+        /// Whether to update a proxy provider or rule provider.
+        kind: ProviderKind,
+        /// Provider name.
+        name: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Updates all external providers of `kind` and refreshes their snapshot slice.
+    UpdateAllProviders {
+        /// Whether to update all proxy providers or all rule providers.
+        kind: ProviderKind,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Fetches external proxy providers from the kernel and updates `ProxiesSlice::providers`.
+    RefreshProxyProviders {
+        /// Optional reply channel receiving the fetched [`ProxyProviderInfo`] list.
+        reply: Option<oneshot::Sender<Result<Vec<ProxyProviderInfo>, CoreError>>>,
+    },
+    /// Runs a health check on external proxy provider `name` and refreshes proxy state.
+    HealthCheckProxyProvider {
+        /// External proxy provider name.
+        name: String,
+        /// Probe URL passed to the kernel health check endpoint.
+        url: String,
+        /// Probe timeout duration.
+        timeout: Duration,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Cancels telemetry streams, stops the kernel if running, and exits the coordinator loop.
     Shutdown {
         /// Optional reply channel receiving completion status.
@@ -293,6 +457,118 @@ impl CommandBus {
     ) -> Result<ProfileEntry, CoreError> {
         self.call(|reply| AppCommand::RefreshProfile {
             profile_id: profile_id.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Refreshes all registered remote subscription profiles, returning per-profile success/failure details.
+    pub async fn refresh_all_profiles(&self) -> Result<BatchRefreshResult, CoreError> {
+        self.call(|reply| AppCommand::RefreshAllProfiles { reply: Some(reply) })
+            .await
+    }
+
+    /// Updates profile metadata (display name and remote subscription HTTP options) in `settings.toml`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_profile_meta(
+        &self,
+        profile_id: impl Into<String>,
+        name: impl Into<String>,
+        url: Option<String>,
+        update_interval_mins: Option<u32>,
+        use_proxy: bool,
+        user_agent: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateProfileMeta {
+            profile_id: profile_id.into(),
+            name: name.into(),
+            url,
+            update_interval_mins,
+            use_proxy,
+            user_agent,
+            timeout_secs,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Reads the text contents of a profile, override file, or compiled `active.yaml`.
+    pub async fn read_override_content(&self, target: OverrideTarget) -> Result<String, CoreError> {
+        self.call(|reply| AppCommand::ReadOverrideContent {
+            target,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Atomically saves an override/profile file, runs compile + preflight, and reloads if active.
+    pub async fn save_override_content(
+        &self,
+        target: OverrideTarget,
+        content: impl Into<String>,
+    ) -> Result<OverrideCompileReport, CoreError> {
+        self.call(|reply| AppCommand::SaveOverrideContent {
+            target,
+            content: content.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Runs a pure in-memory dry-run compilation substituting an optional unsaved draft.
+    pub async fn preview_compile(
+        &self,
+        profile_id: Option<String>,
+        draft: Option<(OverrideTarget, String)>,
+    ) -> Result<OverrideCompileReport, CoreError> {
+        self.call(|reply| AppCommand::PreviewCompile {
+            profile_id,
+            draft,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Enables or disables global Merge YAML and/or global JS override scripts.
+    pub async fn set_global_overrides_enabled(
+        &self,
+        merge_enabled: Option<bool>,
+        script_enabled: Option<bool>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::SetGlobalOverridesEnabled {
+            merge_enabled,
+            script_enabled,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Resolves (creating an empty file for missing editable targets) the path of `target`.
+    pub async fn resolve_override_file_path(
+        &self,
+        target: OverrideTarget,
+    ) -> Result<PathBuf, CoreError> {
+        self.call(|reply| AppCommand::ResolveOverrideFilePath {
+            target,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Validates, deduplicates, prepends, and persists a declarative quick rule.
+    pub async fn add_quick_rule(&self, rule: impl Into<String>) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::AddQuickRule {
+            rule: rule.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Removes a declarative quick rule and recompiles/reloads if active.
+    pub async fn remove_quick_rule(&self, rule: impl Into<String>) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::RemoveQuickRule {
+            rule: rule.into(),
             reply: Some(reply),
         })
         .await
@@ -523,6 +799,66 @@ impl CommandBus {
     pub async fn refresh_rules(&self) -> Result<RuleSnapshot, CoreError> {
         self.call(|reply| AppCommand::RefreshRules { reply: Some(reply) })
             .await
+    }
+
+    /// Closes a specific active connection (`Some(id)`) or all active connections (`None`).
+    pub async fn close_connection(&self, id: Option<String>) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::CloseConnection {
+            id,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Clears the in-memory log buffer in `ActivitySlice`.
+    pub async fn clear_logs(&self) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::ClearLogs { reply: Some(reply) })
+            .await
+    }
+
+    /// Updates a single external proxy or rule provider and refreshes its snapshot slice.
+    pub async fn update_provider(
+        &self,
+        kind: ProviderKind,
+        name: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateProvider {
+            kind,
+            name: name.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Updates all external providers of `kind` and refreshes their snapshot slice.
+    pub async fn update_all_providers(&self, kind: ProviderKind) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateAllProviders {
+            kind,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Fetches external proxy providers from the kernel and updates `ProxiesSlice::providers`.
+    pub async fn refresh_proxy_providers(&self) -> Result<Vec<ProxyProviderInfo>, CoreError> {
+        self.call(|reply| AppCommand::RefreshProxyProviders { reply: Some(reply) })
+            .await
+    }
+
+    /// Runs a health check across all nodes in external proxy provider `name`.
+    pub async fn health_check_proxy_provider(
+        &self,
+        name: impl Into<String>,
+        url: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::HealthCheckProxyProvider {
+            name: name.into(),
+            url: url.into(),
+            timeout,
+            reply: Some(reply),
+        })
+        .await
     }
 
     /// Gracefully shuts down telemetry streams, any running kernel, and the coordinator loop.
