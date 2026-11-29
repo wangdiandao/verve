@@ -10,21 +10,25 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext, Entity, TestAppContext};
+use gpui::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
+    Window, div,
+};
 use gpui_material::MaterialRoot;
 use verve_app::features::proxies::{ProxiesView, ProxySortMode};
 use verve_app::{
-    AppShell, CommandDispatcher, TelemetrySource, UiStore, default_main_window_options,
+    AppShell, CommandDispatcher, SideSheetHost, TelemetrySource, UiStore,
+    default_main_window_options,
 };
 use verve_core::compiler::CompilerPipeline;
 use verve_core::config::ConfigManager;
 use verve_core::kernel::{
     ConfigDiagnostic, ControlEndpoint, DirectProcessSupervisor, KernelCapabilities, KernelError,
     KernelSupervisor, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel, ProxyMode, ProxyNode,
-    ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
+    ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
 };
 use verve_core::sys::InMemorySystemProxyBackend;
-use verve_core::{AppCoordinator, CoordinatorConfig};
+use verve_core::{AppCoordinator, CoordinatorConfig, OverrideTarget};
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, apply_theme, build_material_theme, init_ui_kit,
 };
@@ -35,6 +39,9 @@ static LOCALE_TEST_MUTEX: Mutex<()> = Mutex::new(());
 struct MultiGroupTestKernel {
     selected: Arc<Mutex<BTreeMap<String, String>>>,
     tested_nodes: Arc<Mutex<Vec<String>>>,
+    providers: Arc<Mutex<Vec<ProxyProviderInfo>>>,
+    updated_providers: Arc<Mutex<Vec<(ProviderKind, String)>>>,
+    health_checked_providers: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl Default for MultiGroupTestKernel {
@@ -46,6 +53,9 @@ impl Default for MultiGroupTestKernel {
         Self {
             selected: Arc::new(Mutex::new(selected)),
             tested_nodes: Arc::new(Mutex::new(Vec::new())),
+            providers: Arc::new(Mutex::new(Vec::new())),
+            updated_providers: Arc::new(Mutex::new(Vec::new())),
+            health_checked_providers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -154,6 +164,23 @@ impl ProxyKernel for MultiGroupTestKernel {
         Ok(self.build_topology())
     }
 
+    async fn fetch_proxy_providers(&self) -> Result<Vec<ProxyProviderInfo>, KernelError> {
+        Ok(self.providers.lock().unwrap().clone())
+    }
+
+    async fn health_check_proxy_provider(
+        &self,
+        name: &str,
+        url: &str,
+        _timeout: Duration,
+    ) -> Result<(), KernelError> {
+        self.health_checked_providers
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), url.to_owned()));
+        Ok(())
+    }
+
     async fn select_proxy(&self, group: &str, name: &str) -> Result<(), KernelError> {
         self.selected
             .lock()
@@ -182,7 +209,11 @@ impl ProxyKernel for MultiGroupTestKernel {
         Ok(RuleSnapshot::default())
     }
 
-    async fn update_provider(&self, _kind: ProviderKind, _name: &str) -> Result<(), KernelError> {
+    async fn update_provider(&self, kind: ProviderKind, name: &str) -> Result<(), KernelError> {
+        self.updated_providers
+            .lock()
+            .unwrap()
+            .push((kind, name.to_owned()));
         Ok(())
     }
 
@@ -475,6 +506,288 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         let _ = window.draw(cx);
     })
     .expect("Direct mode empty state must draw cleanly");
+
+    // Restore default locale and shut down cleanly.
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+struct ProxiesWithSheetHost {
+    view: Entity<ProxiesView>,
+    sheet_host: Entity<SideSheetHost>,
+}
+
+impl Render for ProxiesWithSheetHost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.view.clone())
+            .child(self.sheet_host.clone())
+    }
+}
+
+#[gpui::test]
+fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(MultiGroupTestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-providers-sheet"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        verve_editor::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let toast_rx = commands.subscribe_toasts();
+
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let view_ref: Rc<RefCell<Option<Entity<ProxiesView>>>> = Rc::new(RefCell::new(None));
+    let host_ref: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
+    let view_cap = Rc::clone(&view_ref);
+    let host_cap = Rc::clone(&host_ref);
+
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell_entity =
+                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+                let shell = shell_entity.read(cx).shell_handle().clone();
+                let sheet_host = shell_entity.read(cx).sheet_host().clone();
+                let view = cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx));
+                *view_cap.borrow_mut() = Some(view.clone());
+                *host_cap.borrow_mut() = Some(sheet_host.clone());
+                cx.new(|_| ProxiesWithSheetHost { view, sheet_host })
+            })
+        })
+        .expect("open ProxiesWithSheetHost window");
+
+    let view = view_ref.borrow().clone().expect("ProxiesView captured");
+    let sheet_host = host_ref.borrow().clone().expect("SideSheetHost captured");
+
+    // 1. Open providers sheet while providers list is empty & kernel stopped -> draws empty state in zh-CN & en-US.
+    let sheet = cx
+        .update_window(window.into(), |_, window, cx| {
+            let sheet = view.update(cx, |v, cx| v.open_providers_sheet(window, cx));
+            assert!(sheet_host.read(cx).is_open(cx));
+            let _ = window.draw(cx);
+            sheet
+        })
+        .expect("empty providers sheet zh-CN draw must succeed");
+
+    verve_app::i18n::apply_locale("en-US");
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .expect("empty providers sheet en-US draw must succeed");
+
+    // 2. Populate kernel providers (one with subscription quota & expiry, one File provider without quota)
+    //    and mark kernel running; re-open sheet so `open_providers_sheet` triggers `refresh_proxy_providers`.
+    *kernel.providers.lock().unwrap() = vec![
+        ProxyProviderInfo {
+            name: "airport-main".into(),
+            vehicle_type: "HTTP".into(),
+            proxies: vec!["hk-01".into(), "jp-01".into(), "unknown-edge".into()],
+            updated_at: Some("2026-11-29T10:30:00Z".into()),
+            subscription_upload: Some(2 * 1024 * 1024 * 1024),
+            subscription_download: Some(18 * 1024 * 1024 * 1024),
+            subscription_total: Some(100 * 1024 * 1024 * 1024),
+            subscription_expire: Some(1_830_297_600),
+        },
+        ProxyProviderInfo {
+            name: "local-backup".into(),
+            vehicle_type: "File".into(),
+            proxies: vec!["us-01".into()],
+            updated_at: None,
+            subscription_upload: None,
+            subscription_download: None,
+            subscription_total: None,
+            subscription_expire: None,
+        },
+    ];
+
+    let topo = kernel.build_topology();
+    snapshots.publish_proxies(|p| {
+        p.groups = topo.groups;
+        p.nodes = topo.nodes;
+    });
+    snapshots.publish_runtime(|rt_slice| {
+        rt_slice.kernel_running = true;
+        rt_slice.proxy_mode = ProxyMode::Rule;
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore reflects running kernel and topology",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).runtime().kernel_running
+                    && !store.read(cx).proxies().nodes.is_empty()
+            })
+        },
+    );
+
+    let sheet = cx
+        .update_window(window.into(), |_, window, cx| {
+            let next_sheet = view.update(cx, |v, cx| v.open_providers_sheet(window, cx));
+            let _ = window.draw(cx);
+            drop(sheet);
+            next_sheet
+        })
+        .expect("re-opening providers sheet must succeed");
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "open_providers_sheet refreshes proxy providers from kernel",
+        |cx| cx.read(|cx| store.read(cx).proxies().providers.len() == 2),
+    );
+
+    // 3. Draw populated providers sheet across en-US / zh-CN and Light / Dark themes,
+    //    and toggle node list expansion to exercise LatencyBadge resolution (known + unknown).
+    for (locale, mode) in [
+        ("en-US", AppearanceMode::Light),
+        ("zh-CN", AppearanceMode::Dark),
+    ] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update(|cx| {
+            let theme = build_material_theme(
+                mode,
+                Some(DEFAULT_SEED_ARGB),
+                matches!(mode, AppearanceMode::Dark),
+            );
+            apply_theme(theme, cx);
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("populated providers sheet collapsed draw must succeed");
+    }
+
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(!sheet.read(cx).is_provider_expanded("airport-main"));
+        sheet.update(cx, |s, cx| s.toggle_provider_expanded("airport-main", cx));
+        assert!(sheet.read(cx).is_provider_expanded("airport-main"));
+        let _ = window.draw(cx);
+
+        sheet.update(cx, |s, cx| s.toggle_provider_expanded("airport-main", cx));
+        assert!(!sheet.read(cx).is_provider_expanded("airport-main"));
+        let _ = window.draw(cx);
+    })
+    .expect("expand/collapse provider node list draw must succeed");
+
+    // 4. Dispatch health check, single-provider update, and update-all commands.
+    cx.update(|cx| {
+        let s = sheet.read(cx);
+        s.health_check_provider("airport-main", cx);
+        s.update_provider("airport-main");
+        s.update_all_providers();
+    });
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "health check and provider update commands reach kernel",
+        |_| {
+            !kernel.health_checked_providers.lock().unwrap().is_empty()
+                && kernel.updated_providers.lock().unwrap().len() >= 3
+        },
+    );
+
+    let health_calls = kernel.health_checked_providers.lock().unwrap().clone();
+    assert_eq!(health_calls[0].0, "airport-main");
+    assert!(health_calls[0].1.starts_with("http"));
+
+    let update_calls = kernel.updated_providers.lock().unwrap().clone();
+    assert!(update_calls.contains(&(ProviderKind::Proxy, "airport-main".into())));
+    assert!(update_calls.contains(&(ProviderKind::Proxy, "local-backup".into())));
+
+    let mut toasts = Vec::new();
+    while let Ok(t) = toast_rx.try_recv() {
+        toasts.push(t);
+    }
+    assert!(
+        toasts.len() >= 3 && toasts.iter().all(|t| !t.is_error),
+        "expected info toasts for health check, single update, and update all; got {toasts:?}"
+    );
+
+    // 5. Verify CommandDispatcher::notify_error and Tokio request-response helpers from GPUI async task.
+    commands.notify_error("bridge error toast");
+    let err_toast = toast_rx.try_recv().expect("error toast must be delivered");
+    assert!(err_toast.is_error);
+    assert_eq!(err_toast.message, "bridge error toast");
+
+    let resolved_path: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::new(RefCell::new(None));
+    let resolved_cap = Rc::clone(&resolved_path);
+    let cmds_async = commands.clone();
+    cx.update_window(window.into(), |_, window, cx| {
+        window
+            .spawn(cx, async move |_| {
+                let path = cmds_async
+                    .resolve_override_file_path(OverrideTarget::GlobalMerge)
+                    .await
+                    .expect("resolve_override_file_path on Tokio must succeed");
+                let content = cmds_async
+                    .read_override_content(OverrideTarget::GlobalMerge)
+                    .await
+                    .expect("read_override_content on Tokio must succeed");
+                assert!(content.is_empty());
+                *resolved_cap.borrow_mut() = Some(path);
+            })
+            .detach();
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "GPUI window.spawn awaits Tokio request-response helpers",
+        |_| resolved_path.borrow().is_some(),
+    );
 
     // Restore default locale and shut down cleanly.
     verve_app::i18n::apply_locale("zh-CN");

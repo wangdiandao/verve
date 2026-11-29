@@ -1,11 +1,15 @@
 //! Asynchronous command dispatcher bridging GPUI actions to [`CommandBus`] on Tokio.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use verve_core::config::TunConfig;
-use verve_core::kernel::ProxyMode;
-use verve_core::{CommandBus, CoreError, ServiceControlAction};
+use verve_core::kernel::{ProviderKind, ProxyMode};
+use verve_core::{
+    BatchRefreshResult, CommandBus, CoreError, OverrideCompileReport, OverrideTarget,
+    ServiceControlAction,
+};
 
 /// Transient user-facing notification forwarded to shell snackbars.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +64,16 @@ impl CommandDispatcher {
         let _ = self.toast_tx.try_send(ToastNotification {
             message: message.into(),
             is_error: false,
+        });
+    }
+
+    /// Emits an error toast notification to active shell snackbars.
+    pub fn notify_error(&self, message: impl Into<String>) {
+        let message = message.into();
+        let _ = self.error_tx.try_send(message.clone());
+        let _ = self.toast_tx.try_send(ToastNotification {
+            message,
+            is_error: true,
         });
     }
 
@@ -302,9 +316,225 @@ impl CommandDispatcher {
         self.spawn_result("refresh_rules", async move { bus.refresh_rules().await });
     }
 
+    /// Refreshes all registered remote subscription profiles.
+    pub fn refresh_all_profiles(&self) {
+        let bus = self.bus.clone();
+        self.spawn_result("refresh_all_profiles", async move {
+            bus.refresh_all_profiles().await
+        });
+    }
+
+    /// Updates profile metadata (display name and remote subscription HTTP options).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_profile_meta(
+        &self,
+        profile_id: impl Into<String>,
+        name: impl Into<String>,
+        url: Option<String>,
+        update_interval_mins: Option<u32>,
+        use_proxy: bool,
+        user_agent: Option<String>,
+        timeout_secs: Option<u64>,
+    ) {
+        let bus = self.bus.clone();
+        let profile_id = profile_id.into();
+        let name = name.into();
+        self.spawn_unit("update_profile_meta", async move {
+            bus.update_profile_meta(
+                profile_id,
+                name,
+                url,
+                update_interval_mins,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+            )
+            .await
+        });
+    }
+
+    /// Enables or disables global declarative Merge YAML and/or global JS override scripts.
+    pub fn set_global_overrides_enabled(
+        &self,
+        merge_enabled: Option<bool>,
+        script_enabled: Option<bool>,
+    ) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_global_overrides_enabled", async move {
+            bus.set_global_overrides_enabled(merge_enabled, script_enabled)
+                .await
+        });
+    }
+
+    /// Validates, deduplicates, prepends, and persists a declarative quick rule.
+    pub fn add_quick_rule(&self, rule: impl Into<String>) {
+        let bus = self.bus.clone();
+        let rule = rule.into();
+        self.spawn_unit(
+            "add_quick_rule",
+            async move { bus.add_quick_rule(rule).await },
+        );
+    }
+
+    /// Removes a declarative quick rule and recompiles/reloads if active.
+    pub fn remove_quick_rule(&self, rule: impl Into<String>) {
+        let bus = self.bus.clone();
+        let rule = rule.into();
+        self.spawn_unit("remove_quick_rule", async move {
+            bus.remove_quick_rule(rule).await
+        });
+    }
+
+    /// Closes a specific active connection (`Some(id)`) or all active connections (`None`).
+    pub fn close_connection(&self, id: Option<String>) {
+        let bus = self.bus.clone();
+        self.spawn_unit(
+            "close_connection",
+            async move { bus.close_connection(id).await },
+        );
+    }
+
+    /// Clears the in-memory log buffer in `ActivitySlice`.
+    pub fn clear_logs(&self) {
+        let bus = self.bus.clone();
+        self.spawn_unit("clear_logs", async move { bus.clear_logs().await });
+    }
+
+    /// Updates a single external proxy or rule provider and refreshes its snapshot slice.
+    pub fn update_provider(&self, kind: ProviderKind, name: impl Into<String>) {
+        let bus = self.bus.clone();
+        let name = name.into();
+        self.spawn_unit("update_provider", async move {
+            bus.update_provider(kind, name).await
+        });
+    }
+
+    /// Updates all external providers of `kind` and refreshes their snapshot slice.
+    pub fn update_all_providers(&self, kind: ProviderKind) {
+        let bus = self.bus.clone();
+        self.spawn_unit("update_all_providers", async move {
+            bus.update_all_providers(kind).await
+        });
+    }
+
+    /// Fetches external proxy providers from the kernel and updates `ProxiesSlice::providers`.
+    pub fn refresh_proxy_providers(&self) {
+        let bus = self.bus.clone();
+        self.spawn_result("refresh_proxy_providers", async move {
+            bus.refresh_proxy_providers().await
+        });
+    }
+
+    /// Runs a health check across all nodes in external proxy provider `name`.
+    pub fn health_check_proxy_provider(
+        &self,
+        name: impl Into<String>,
+        url: impl Into<String>,
+        timeout: Duration,
+    ) {
+        let bus = self.bus.clone();
+        let name = name.into();
+        let url = url.into();
+        self.spawn_unit("health_check_proxy_provider", async move {
+            bus.health_check_proxy_provider(name, url, timeout).await
+        });
+    }
+
+    /// Reads the raw text of a profile, override file, or `runtime/active.yaml` on Tokio.
+    pub async fn read_override_content(&self, target: OverrideTarget) -> Result<String, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.read_override_content(target).await })
+            .await
+    }
+
+    /// Atomically saves an override/profile file, validates compilation, and reloads if active.
+    pub async fn save_override_content(
+        &self,
+        target: OverrideTarget,
+        content: String,
+    ) -> Result<OverrideCompileReport, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.save_override_content(target, content).await })
+            .await
+    }
+
+    /// Runs a pure in-memory dry-run compilation substituting an optional unsaved draft.
+    pub async fn preview_compile(
+        &self,
+        profile_id: Option<String>,
+        draft: Option<(OverrideTarget, String)>,
+    ) -> Result<OverrideCompileReport, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.preview_compile(profile_id, draft).await })
+            .await
+    }
+
+    /// Resolves (creating an empty file for missing editable targets) the path of `target`.
+    pub async fn resolve_override_file_path(
+        &self,
+        target: OverrideTarget,
+    ) -> Result<PathBuf, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.resolve_override_file_path(target).await })
+            .await
+    }
+
+    /// Refreshes all remote profiles and returns the per-profile [`BatchRefreshResult`].
+    pub async fn request_refresh_all_profiles(&self) -> Result<BatchRefreshResult, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.refresh_all_profiles().await })
+            .await
+    }
+
+    /// Updates profile metadata on Tokio and awaits completion.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_update_profile_meta(
+        &self,
+        profile_id: String,
+        name: String,
+        url: Option<String>,
+        update_interval_mins: Option<u32>,
+        use_proxy: bool,
+        user_agent: Option<String>,
+        timeout_secs: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move {
+            bus.update_profile_meta(
+                profile_id,
+                name,
+                url,
+                update_interval_mins,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Adds a declarative quick rule on Tokio and awaits completion.
+    pub async fn request_add_quick_rule(&self, rule: String) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.add_quick_rule(rule).await })
+            .await
+    }
+
     /// Gracefully shuts down the backend coordinator.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         self.bus.shutdown().await
+    }
+
+    async fn call_on_tokio<T, F>(&self, fut: F) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, CoreError>> + Send + 'static,
+    {
+        self.tokio
+            .spawn(fut)
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
     }
 
     fn spawn_unit<F>(&self, label: &'static str, fut: F)

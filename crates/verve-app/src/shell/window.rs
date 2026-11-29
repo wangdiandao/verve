@@ -277,9 +277,9 @@ impl AppShell {
             RouteId::Profiles => ActiveRouteView::Profiles(
                 cx.new(|cx| ProfilesView::new(store, commands, shell, cx)),
             ),
-            RouteId::Activity => {
-                ActiveRouteView::Activity(cx.new(|cx| ActivityView::new(store, commands, cx)))
-            }
+            RouteId::Activity => ActiveRouteView::Activity(
+                cx.new(|cx| ActivityView::new(store, commands, shell, cx)),
+            ),
             RouteId::Settings => ActiveRouteView::Settings(
                 cx.new(|cx| SettingsView::new(store, commands, shell, cx)),
             ),

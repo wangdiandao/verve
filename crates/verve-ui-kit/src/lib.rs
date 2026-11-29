@@ -16,8 +16,8 @@ pub use chart::{
     normalize_series,
 };
 pub use format::{
-    format_bytes, format_duration_hms, format_throughput_bps, format_unix_date,
-    format_unix_datetime,
+    format_bytes, format_duration_hms, format_elapsed_compact, format_throughput_bps,
+    format_unix_date, format_unix_datetime, format_unix_time_hms_ms,
 };
 pub use primitives::{EmptyState, HealthIndicator, LatencyBadge, MetricTile, SectionCard};
 pub use theme::{

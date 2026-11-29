@@ -36,6 +36,41 @@ pub fn format_duration_hms(secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// Formats an elapsed duration in seconds as a compact human-readable string
+/// (e.g. `"12s"`, `"4m 12s"`, `"2h 05m"`, `"1d 3h"`).
+pub fn format_elapsed_compact(elapsed_secs: u64) -> String {
+    if elapsed_secs < 60 {
+        format!("{elapsed_secs}s")
+    } else if elapsed_secs < 3_600 {
+        let minutes = elapsed_secs / 60;
+        let seconds = elapsed_secs % 60;
+        format!("{minutes}m {seconds:02}s")
+    } else if elapsed_secs < 86_400 {
+        let hours = elapsed_secs / 3_600;
+        let minutes = (elapsed_secs % 3_600) / 60;
+        format!("{hours}h {minutes:02}m")
+    } else {
+        let days = elapsed_secs / 86_400;
+        let hours = (elapsed_secs % 86_400) / 3_600;
+        format!("{days}d {hours}h")
+    }
+}
+
+/// Formats a Unix timestamp in milliseconds as a UTC wall-clock time (`HH:MM:SS.mmm`).
+///
+/// Negative timestamps are clamped to `"00:00:00.000"`.
+pub fn format_unix_time_hms_ms(unix_ms: i64) -> String {
+    if unix_ms <= 0 {
+        return "00:00:00.000".to_owned();
+    }
+    let ms_of_day = (unix_ms as u64) % 86_400_000;
+    let hours = ms_of_day / 3_600_000;
+    let minutes = (ms_of_day % 3_600_000) / 60_000;
+    let seconds = (ms_of_day % 60_000) / 1_000;
+    let millis = ms_of_day % 1_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
+}
+
 /// Formats a Unix timestamp in seconds as a UTC calendar date (`YYYY-MM-DD`).
 pub fn format_unix_date(unix_secs: i64) -> String {
     let days = unix_secs.div_euclid(86_400);
@@ -118,5 +153,29 @@ mod tests {
         // 2026-11-26 08:05:00 UTC
         assert_eq!(format_unix_date(1_795_680_300), "2026-11-26");
         assert_eq!(format_unix_datetime(1_795_680_300), "2026-11-26 08:05");
+    }
+
+    #[test]
+    fn formats_unix_time_hms_ms_utc_and_clamps_negative() {
+        assert_eq!(format_unix_time_hms_ms(-1), "00:00:00.000");
+        assert_eq!(format_unix_time_hms_ms(i64::MIN), "00:00:00.000");
+        assert_eq!(format_unix_time_hms_ms(0), "00:00:00.000");
+        assert_eq!(format_unix_time_hms_ms(3_661_005), "01:01:01.005");
+        // 2024-02-29 23:59:59.123 UTC
+        assert_eq!(format_unix_time_hms_ms(1_709_251_199_123), "23:59:59.123");
+    }
+
+    #[test]
+    fn formats_elapsed_durations_compactly() {
+        assert_eq!(format_elapsed_compact(0), "0s");
+        assert_eq!(format_elapsed_compact(12), "12s");
+        assert_eq!(format_elapsed_compact(59), "59s");
+        assert_eq!(format_elapsed_compact(60), "1m 00s");
+        assert_eq!(format_elapsed_compact(65), "1m 05s");
+        assert_eq!(format_elapsed_compact(252), "4m 12s");
+        assert_eq!(format_elapsed_compact(3_600), "1h 00m");
+        assert_eq!(format_elapsed_compact(7_500), "2h 05m");
+        assert_eq!(format_elapsed_compact(86_400), "1d 0h");
+        assert_eq!(format_elapsed_compact(97_200), "1d 3h");
     }
 }
