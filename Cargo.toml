@@ -57,9 +57,12 @@ hyper = { version = "1.13", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "tokio"] }
 ksni = "0.3"
 libc = "0.2"
+lsp-types = { version = "0.97.0", features = ["proposed"] }
 percent-encoding = "2.3"
 postcard = { version = "1.2", features = ["alloc", "use-std"] }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
+ropey = "=2.0.0-beta.1"
 rquickjs = "0.15"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust-i18n = "4.2"
@@ -69,6 +72,7 @@ serde_yaml_ng = "0.10"
 service-manager = "0.11"
 sha2 = "0.11"
 single-instance = "0.3"
+sum-tree = { package = "gpui-pre-sum-tree", version = "=0.3.14" }
 sysproxy = "0.3"
 tempfile = "3.27"
 thiserror = "2.0"
@@ -79,6 +83,9 @@ toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tray-icon = "0.26"
+tree-sitter = "0.26"
+tree-sitter-javascript = "0.23.1"
+tree-sitter-yaml = "0.7.1"
 windows-service = "0.8"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
 
@@ -97,6 +104,7 @@ gpui-pre-windows = { opt-level = 3 }
 harfrust = { opt-level = 3 }
 image = { opt-level = 3 }
 kurbo = { opt-level = 3 }
+lsp-types = { opt-level = 3 }
 lyon_geom = { opt-level = 3 }
 lyon_path = { opt-level = 3 }
 material-color-utils = { opt-level = 3 }
@@ -109,6 +117,7 @@ skrifa = { opt-level = 3 }
 smol = { opt-level = 3 }
 taffy = { opt-level = 3 }
 tiny-skia = { opt-level = 3 }
+tree-sitter = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 usvg = { opt-level = 3 }
 zune-inflate = { opt-level = 3 }
