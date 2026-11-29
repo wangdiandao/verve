@@ -12,6 +12,7 @@ use gpui::{
     ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
     div, prelude::FluentBuilder, px,
 };
+use gpui_base::TestSupportExt as _;
 use gpui_material::{
     Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, Divider,
     IconButton, IconToggleButton, SemanticTone, Switch,
@@ -711,7 +712,6 @@ impl OverrideWorkbenchSheet {
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
         let profiles = self.store.read(cx).profiles().clone();
         let selected_id = self.active_tab.id_str();
         let scope_for_cb = self.scope.clone();
@@ -772,50 +772,40 @@ impl OverrideWorkbenchSheet {
             .w_full()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(switcher);
+            .child(div().flex_1().min_w_0().child(switcher));
 
         match (&self.scope, self.active_tab) {
             (OverrideWorkbenchScope::Global, OverrideWorkbenchTab::GlobalMerge) => {
                 let cmds = self.commands.clone();
                 row = row.child(
-                    Switch::new(
-                        "workbench-global-merge-switch",
-                        rust_i18n::t!("profiles.workbench.global_merge_toggle").into_owned(),
-                        profiles.global_merge_enabled,
-                    )
-                    .on_change(move |enabled, _, _| {
-                        cmds.set_global_overrides_enabled(Some(enabled), None);
-                    }),
+                    div().flex_none().child(
+                        Switch::new(
+                            "workbench-global-merge-switch",
+                            rust_i18n::t!("profiles.workbench.global_merge_toggle").into_owned(),
+                            profiles.global_merge_enabled,
+                        )
+                        .on_change(move |enabled, _, _| {
+                            cmds.set_global_overrides_enabled(Some(enabled), None);
+                        }),
+                    ),
                 );
             }
             (OverrideWorkbenchScope::Global, OverrideWorkbenchTab::GlobalScript) => {
                 let cmds = self.commands.clone();
                 row = row.child(
-                    Switch::new(
-                        "workbench-global-script-switch",
-                        rust_i18n::t!("profiles.workbench.global_script_toggle").into_owned(),
-                        profiles.global_script_enabled,
-                    )
-                    .on_change(move |enabled, _, _| {
-                        cmds.set_global_overrides_enabled(None, Some(enabled));
-                    }),
-                );
-            }
-            (_, OverrideWorkbenchTab::RuntimePreview) => {
-                row = row.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(999.0))
-                        .bg(tokens.surface_container_high)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_surface_variant)
-                        .child(rust_i18n::t!("profiles.workbench.readonly_badge").into_owned()),
+                    div().flex_none().child(
+                        Switch::new(
+                            "workbench-global-script-switch",
+                            rust_i18n::t!("profiles.workbench.global_script_toggle").into_owned(),
+                            profiles.global_script_enabled,
+                        )
+                        .on_change(move |enabled, _, _| {
+                            cmds.set_global_overrides_enabled(None, Some(enabled));
+                        }),
+                    ),
                 );
             }
             _ => {}
@@ -830,13 +820,29 @@ impl OverrideWorkbenchSheet {
         let controls_disabled = self.busy || self.loading;
 
         let mut left = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(8.0));
 
-        if !readonly {
+        if readonly {
+            left = left.child(
+                div()
+                    .id("workbench-readonly-badge")
+                    .test_support()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(tokens.surface_container_high)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.on_surface_variant)
+                    .child(rust_i18n::t!("profiles.workbench.readonly_badge").into_owned()),
+            );
+        } else {
             let weak_save = cx.weak_entity();
             left = left.child(
                 Button::new(
@@ -894,23 +900,11 @@ impl OverrideWorkbenchSheet {
 
         let weak_wrap = cx.weak_entity();
         let right = div()
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0))
-            .when(self.large_file_mode, |this| {
-                this.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded_full()
-                        .bg(tokens.secondary_container)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_secondary_container)
-                        .child(rust_i18n::t!("profiles.workbench.large_file_badge").into_owned()),
-                )
-            })
             .child(
                 IconToggleButton::standard(
                     "workbench-word-wrap-btn",
@@ -965,7 +959,6 @@ impl OverrideWorkbenchSheet {
             .w_full()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
@@ -1019,7 +1012,12 @@ impl OverrideWorkbenchSheet {
         });
 
         let weak_toggle = cx.weak_entity();
-        let mut right_controls = div().flex().flex_row().items_center().gap(px(4.0));
+        let mut right_controls = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
 
         if self.panel_tab == WorkbenchPanelTab::Console && !self.console_logs.is_empty() {
             let weak_clear = cx.weak_entity();
@@ -1067,7 +1065,7 @@ impl OverrideWorkbenchSheet {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(panel_switcher)
+            .child(div().flex_1().min_w_0().child(panel_switcher))
             .child(right_controls);
 
         let mut container = div()
@@ -1226,8 +1224,9 @@ impl Render for OverrideWorkbenchSheet {
 
         let mut root = div()
             .id("override-workbench-sheet")
+            .test_support()
             .size_full()
-            .p(px(16.0))
+            .pt(px(8.0))
             .flex()
             .flex_col()
             .gap(px(12.0))

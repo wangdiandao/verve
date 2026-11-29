@@ -265,7 +265,6 @@ profiles:
     tab_global_script: "全局脚本"
     tab_runtime: "运行时 YAML"
     readonly_badge: "只读"
-    large_file_badge: "大文件模式"
     global_merge_toggle: "启用全局 Merge"
     global_script_toggle: "启用全局脚本"
     save_apply_btn: "保存并应用"
