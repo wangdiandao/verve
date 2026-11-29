@@ -4,12 +4,12 @@
 
 pub mod terminal_proxy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AppContext, ClipboardItem, Context, ElementId, Entity, FontWeight, InteractiveElement,
+    App, AppContext, ClipboardItem, Context, ElementId, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
@@ -170,6 +170,7 @@ pub struct OverviewView {
     last_profile_display: Option<String>,
     outbound_dropdown: Option<Entity<ExposedDropdownState>>,
     last_outbound_display: Option<String>,
+    pending_refresh_ids: HashSet<String>,
     _telemetry_lease: UiTelemetryLease,
     _store_sub: Subscription,
 }
@@ -207,9 +208,58 @@ impl OverviewView {
             last_profile_display: None,
             outbound_dropdown: None,
             last_outbound_display: None,
+            pending_refresh_ids: HashSet::new(),
             _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns `true` while `profile_id` has an in-flight subscription refresh.
+    #[must_use]
+    pub fn is_profile_refreshing(&self, profile_id: &str, cx: &App) -> bool {
+        self.is_profile_refreshing_in_slice(profile_id, self.store.read(cx).profiles())
+    }
+
+    fn is_profile_refreshing_in_slice(&self, profile_id: &str, profiles: &ProfilesSlice) -> bool {
+        self.pending_refresh_ids.contains(profile_id)
+            || profiles.refreshing_profile_ids.contains(profile_id)
+    }
+
+    /// Refreshes remote profile `profile_id` asynchronously, suppressing duplicate triggers
+    /// while a refresh for that profile is already in flight.
+    ///
+    /// Returns `false` if the profile is already refreshing.
+    pub fn refresh_profile(
+        &mut self,
+        profile_id: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let profile_id = profile_id.into();
+        if self.is_profile_refreshing_in_slice(&profile_id, self.store.read(cx).profiles()) {
+            return false;
+        }
+
+        self.pending_refresh_ids.insert(profile_id.clone());
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let result = commands.request_refresh_profile(profile_id.clone()).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.pending_refresh_ids.remove(&profile_id);
+                        cx.notify();
+                    });
+                    if let Err(err) = result {
+                        commands.notify_error(err.to_string());
+                    }
+                });
+            })
+            .detach();
+        true
     }
 
     /// Returns the currently selected shell for the terminal proxy command quick bar.
@@ -580,15 +630,24 @@ impl OverviewView {
 
             let remote_refresh_btn = active_entry.and_then(|entry| {
                 matches!(entry.source, ProfileSource::Remote { .. }).then(|| {
-                    let refresh_commands = self.commands.clone();
+                    let is_refreshing = self.is_profile_refreshing_in_slice(&entry.id, profiles);
+                    let weak_refresh = cx.weak_entity();
                     let refresh_id = entry.id.clone();
+                    let label = if is_refreshing {
+                        rust_i18n::t!("overview.profile_card.refreshing_tooltip").into_owned()
+                    } else {
+                        rust_i18n::t!("overview.profile_card.refresh_tooltip").into_owned()
+                    };
                     IconButton::tonal(
                         "overview-profile-refresh",
-                        rust_i18n::t!("overview.profile_card.refresh_tooltip").into_owned(),
+                        label,
                         symbol_icon(Symbol::REFRESH),
                     )
-                    .on_activate(move |_, _| {
-                        refresh_commands.refresh_profile(refresh_id.clone());
+                    .loading(is_refreshing)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_refresh.update(cx, |this, cx| {
+                            this.refresh_profile(refresh_id.clone(), window, cx);
+                        });
                     })
                 })
             });

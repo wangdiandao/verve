@@ -84,6 +84,7 @@ overview:
     selector_label: "Active Profile"
     select_placeholder: "Select a profile"
     refresh_tooltip: "Refresh subscription"
+    refreshing_tooltip: "Refreshing subscription..."
     usage: "Down %{down} · Up %{up}"
     quota_used_total: "%{used} / %{total} (%{percent}%)"
     quota_progress_label: "Subscription traffic quota"

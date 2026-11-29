@@ -84,6 +84,7 @@ overview:
     selector_label: "当前配置"
     select_placeholder: "请选择配置"
     refresh_tooltip: "刷新订阅"
+    refreshing_tooltip: "正在刷新订阅…"
     usage: "下行 %{down} · 上行 %{up}"
     quota_used_total: "已用 %{used} / %{total} (%{percent}%)"
     quota_progress_label: "订阅流量配额"

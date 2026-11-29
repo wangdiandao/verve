@@ -496,6 +496,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 profiles: syncable.profiles.clone(),
                 usages,
                 active_profile_id: syncable.active_profile_id.clone(),
+                refreshing_profile_ids: std::collections::BTreeSet::new(),
                 global_merge_enabled: syncable.global_merge_enabled,
                 global_script_enabled: syncable.global_script_enabled,
                 quick_rules: syncable.quick_rules.clone(),
@@ -1066,6 +1067,31 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             fetch_options.timeout = Duration::from_secs(secs);
         }
 
+        // Mark this profile as actively refreshing before the async fetch and always clear
+        // the flag on error, cancellation, or completion.
+        self.snapshots.publish_profiles(|profiles| {
+            profiles
+                .refreshing_profile_ids
+                .insert(profile_id.to_owned());
+        });
+        struct RefreshStateGuard {
+            snapshots: Arc<SnapshotStore>,
+            profile_id: Option<String>,
+        }
+        impl Drop for RefreshStateGuard {
+            fn drop(&mut self) {
+                if let Some(id) = self.profile_id.take() {
+                    self.snapshots.publish_profiles(|profiles| {
+                        profiles.refreshing_profile_ids.remove(&id);
+                    });
+                }
+            }
+        }
+        let mut refresh_guard = RefreshStateGuard {
+            snapshots: Arc::clone(&self.snapshots),
+            profile_id: Some(profile_id.to_owned()),
+        };
+
         // Fetch and validate YAML BEFORE touching the existing profile file on disk.
         let fetched = self
             .subscription_fetcher
@@ -1101,7 +1127,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.refresh_proxies_internal().await?;
         }
 
+        refresh_guard.profile_id = None;
         self.snapshots.publish_profiles(|profiles| {
+            profiles.refreshing_profile_ids.remove(profile_id);
             profiles
                 .usages
                 .insert(usage_record.profile_id.clone(), usage_record);

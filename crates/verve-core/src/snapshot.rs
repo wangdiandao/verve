@@ -1,6 +1,6 @@
 //! Lock-free sliced [`AppSnapshot`] projection and [`SnapshotStore`] broadcaster.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -162,6 +162,9 @@ pub struct ProfilesSlice {
     pub usages: BTreeMap<String, ProfileUsage>,
     /// Identifier of the currently active profile, if selected.
     pub active_profile_id: Option<String>,
+    /// Profile IDs currently undergoing an in-flight remote subscription refresh.
+    #[serde(default)]
+    pub refreshing_profile_ids: BTreeSet<String>,
     /// Whether global declarative Merge (`overrides/global.merge.yaml`) is enabled.
     pub global_merge_enabled: bool,
     /// Whether global JS script (`overrides/global.script.js`) is enabled.

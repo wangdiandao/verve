@@ -2,13 +2,17 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Bounds, Entity, TestAppContext, WeakEntity, WindowBounds, WindowOptions, px, size,
+    AppContext, Bounds, ElementId, Entity, Modifiers, TestAppContext, VisualTestContext,
+    WeakEntity, WindowBounds, WindowOptions, px, size,
 };
 use gpui_material::MaterialRoot;
 use gpui_material::window_chrome::title_bar_window_options_with_height;
@@ -27,7 +31,10 @@ use verve_core::kernel::{
     TrafficSample,
 };
 use verve_core::sys::InMemorySystemProxyBackend;
-use verve_core::{AppCoordinator, CoordinatorConfig, ServiceStatus};
+use verve_core::{
+    AppCoordinator, CoordinatorConfig, CoreError, FetchedSubscription, ServiceStatus,
+    SubscriptionFetcher, SubscriptionUserInfo,
+};
 use verve_ui_kit::{AppearanceMode, DEFAULT_SEED_ARGB, build_material_theme, init_ui_kit};
 
 static LOCALE_MUTEX: Mutex<()> = Mutex::new(());
@@ -576,6 +583,297 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         "narrow AppShell entity must be dropped on window close"
     );
 
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+struct GatedOverviewFetcher {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    next_result: Mutex<Option<Result<FetchedSubscription, CoreError>>>,
+    refresh_calls: AtomicUsize,
+    total_calls: AtomicUsize,
+}
+
+impl GatedOverviewFetcher {
+    fn new() -> Self {
+        Self {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            next_result: Mutex::new(None),
+            refresh_calls: AtomicUsize::new(0),
+            total_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_next(&self, res: Result<FetchedSubscription, CoreError>) {
+        *self.next_result.lock().unwrap() = Some(res);
+    }
+
+    fn refresh_calls(&self) -> usize {
+        self.refresh_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SubscriptionFetcher for GatedOverviewFetcher {
+    fn fetch<'a>(
+        &'a self,
+        _url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            let idx = self.total_calls.fetch_add(1, Ordering::SeqCst);
+            if idx > 0 {
+                self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            self.next_result
+                .lock()
+                .unwrap()
+                .take()
+                .expect("test must set next_result")
+        })
+    }
+}
+
+#[gpui::test]
+fn overview_profile_refresh_shows_spinner_and_blocks_duplicate_clicks(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let fetcher = Arc::new(GatedOverviewFetcher::new());
+    fetcher.set_next(Ok(FetchedSubscription {
+        raw_yaml: "mixed-port: 7897\nproxies:\n  - { name: hk, type: ss, server: v1.example, port: 443 }\n"
+            .into(),
+        usage: Some(SubscriptionUserInfo {
+            upload_bytes: 100,
+            download_bytes: 200,
+            total_bytes: Some(1_000),
+            expire_unix_secs: None,
+        }),
+        suggested_name: Some("iKuuu_V2".into()),
+    }));
+
+    let mut handle = {
+        let _guard = rt.enter();
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(OverviewTestKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("overview-refresh-ui"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                subscription_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn SubscriptionFetcher>),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    };
+
+    let entry = rt.block_on(async {
+        let entry = handle
+            .bus()
+            .import_remote_profile("https://sub.example/ikuuu.yaml", Some("iKuuu_V2".into()))
+            .await
+            .expect("import remote profile");
+        handle
+            .bus()
+            .activate_profile(&entry.id)
+            .await
+            .expect("activate remote profile");
+        entry
+    });
+
+    let snapshots = handle.snapshots();
+    let telemetry_hub = handle.telemetry().clone();
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(telemetry_hub.clone());
+    let bus = handle.bus().clone();
+    let rt_handle = rt.handle().clone();
+
+    cx.update(|cx| {
+        let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+        init_ui_kit(dark, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let store: Entity<UiStore> = cx.new(|cx| {
+        UiStore::new(
+            Arc::clone(snapshots),
+            telemetry_source,
+            rt_handle.clone(),
+            cx,
+        )
+    });
+    let commands = CommandDispatcher::new(bus, rt_handle);
+    let error_rx = commands.subscribe_errors();
+
+    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&shell_ref);
+    let window_handle = cx
+        .update(|cx| {
+            let opts = sized_window_options(1180.0, 760.0, cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *capture.borrow_mut() = Some(shell.downgrade());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+    let shell = shell_ref
+        .borrow()
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .expect("shell entity");
+
+    let refresh_btn_id = ElementId::from("overview-profile-refresh");
+    let spinner_id = ElementId::from((refresh_btn_id.clone(), "loading-spinner"));
+
+    let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+    let refresh_center = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let btn = gpui_base::test_support::find(window, &[], &refresh_btn_id)
+            .expect("overview refresh button must be rendered for remote active profile");
+        assert_eq!(btn.label(), Some("刷新订阅"));
+        assert!(
+            gpui_base::test_support::find(window, &[], &spinner_id).is_none(),
+            "spinner must not render while idle"
+        );
+        btn.bounds().center()
+    });
+
+    // 1. Click refresh button: spinner appears immediately and a duplicate click is ignored.
+    fetcher.set_next(Ok(FetchedSubscription {
+        raw_yaml: "mixed-port: 7897\nproxies:\n  - { name: hk, type: ss, server: v2.example, port: 443 }\n"
+            .into(),
+        usage: Some(SubscriptionUserInfo {
+            upload_bytes: 120,
+            download_bytes: 340,
+            total_bytes: Some(1_000),
+            expire_unix_secs: None,
+        }),
+        suggested_name: None,
+    }));
+
+    visual_cx.simulate_click(refresh_center, Modifiers::default());
+    visual_cx.run_until_parked();
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let btn = gpui_base::test_support::find(window, &[], &refresh_btn_id)
+            .expect("refresh button stays mounted while loading");
+        assert_eq!(btn.label(), Some("正在刷新订阅…"));
+        let spinner = gpui_base::test_support::find(window, &[], &spinner_id)
+            .expect("animated loading spinner must render while refreshing");
+        assert!(spinner.visible(), "loading spinner must be visible");
+    });
+
+    // Wait until backend fetch is actively awaiting the gate, then click again.
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), fetcher.started.notified())
+            .await
+            .expect("first refresh must reach fetcher");
+    });
+    visual_cx.simulate_click(refresh_center, Modifiers::default());
+    visual_cx.run_until_parked();
+
+    // Navigating away and back while in flight preserves loading state via ProfilesSlice.
+    visual_cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.navigate(RouteId::Profiles, window, cx));
+        let _ = window.draw(cx);
+        shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
+        let _ = window.draw(cx);
+        let spinner = gpui_base::test_support::find(window, &[], &spinner_id)
+            .expect("returning to Overview while refresh is in flight must still show spinner");
+        assert!(spinner.visible());
+    });
+
+    // Release first refresh (success): spinner clears and no second fetch ran.
+    fetcher.release.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        visual_cx.run_until_parked();
+        let done = visual_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            gpui_base::test_support::find(window, &[], &spinner_id).is_none()
+        });
+        if done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for refresh spinner to clear after success"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        fetcher.refresh_calls(),
+        1,
+        "duplicate click while refreshing must not trigger a second fetch"
+    );
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let btn = gpui_base::test_support::find(window, &[], &refresh_btn_id).unwrap();
+        assert_eq!(btn.label(), Some("刷新订阅"));
+        assert_eq!(
+            store.read(cx).profiles().usages[&entry.id].download_bytes,
+            340
+        );
+    });
+
+    // 2. Second click after completion succeeds in re-triggering refresh, and error clears spinner + emits toast.
+    fetcher.set_next(Err(CoreError::Subscription(
+        "simulated 502 bad gateway".into(),
+    )));
+    visual_cx.simulate_click(refresh_center, Modifiers::default());
+    visual_cx.run_until_parked();
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &spinner_id).is_some());
+    });
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), fetcher.started.notified())
+            .await
+            .expect("second refresh must reach fetcher");
+    });
+    fetcher.release.notify_one();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        visual_cx.run_until_parked();
+        let done = visual_cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            gpui_base::test_support::find(window, &[], &spinner_id).is_none()
+        });
+        if done {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for refresh spinner to clear after error"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fetcher.refresh_calls(), 2);
+    let err_msg = error_rx
+        .try_recv()
+        .expect("failed refresh from Overview must emit error notification");
+    assert!(err_msg.contains("502"));
+
+    drop(shell);
+    visual_cx.update(|window, _| {
+        window.remove_window();
+    });
     rt.block_on(async {
         handle.shutdown().await.unwrap();
     });

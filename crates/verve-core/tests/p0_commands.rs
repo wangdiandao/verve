@@ -717,3 +717,157 @@ async fn network_tun_seed_autolaunch_restart_and_service_actions() {
 
     handle.shutdown().await.unwrap();
 }
+
+struct GatedSubscriptionFetcher {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    next_result: Mutex<Option<Result<FetchedSubscription, CoreError>>>,
+    calls: AtomicUsize,
+}
+
+impl GatedSubscriptionFetcher {
+    fn new() -> Self {
+        Self {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            next_result: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn set_next(&self, res: Result<FetchedSubscription, CoreError>) {
+        *self.next_result.lock().unwrap() = Some(res);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SubscriptionFetcher for GatedSubscriptionFetcher {
+    fn fetch<'a>(
+        &'a self,
+        _url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call_idx > 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            self.next_result
+                .lock()
+                .unwrap()
+                .take()
+                .expect("test must configure next_result before fetch")
+        })
+    }
+}
+
+#[tokio::test]
+async fn refresh_profile_tracks_in_flight_state_across_success_and_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(P0MockKernel::new());
+    let fetcher = Arc::new(GatedSubscriptionFetcher::new());
+    fetcher.set_next(Ok(FetchedSubscription {
+        raw_yaml:
+            "mixed-port: 7890\nproxies:\n  - { name: a, type: ss, server: v1.example, port: 443 }\n"
+                .into(),
+        usage: None,
+        suggested_name: Some("Gated Sub".into()),
+    }));
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("p0-refresh-state"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            subscription_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn SubscriptionFetcher>),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let entry = handle
+        .bus()
+        .import_remote_profile("https://sub.example/gated.yaml", None)
+        .await
+        .expect("initial import succeeds");
+    assert!(handle.snapshot().profiles.refreshing_profile_ids.is_empty());
+
+    // 1. In-flight refresh inserts profile_id and removes it on success.
+    fetcher.set_next(Ok(FetchedSubscription {
+        raw_yaml:
+            "mixed-port: 7890\nproxies:\n  - { name: b, type: ss, server: v2.example, port: 443 }\n"
+                .into(),
+        usage: Some(SubscriptionUserInfo {
+            upload_bytes: 10,
+            download_bytes: 20,
+            total_bytes: Some(100),
+            expire_unix_secs: None,
+        }),
+        suggested_name: None,
+    }));
+
+    let bus = handle.bus().clone();
+    let refresh_id = entry.id.clone();
+    let refresh_task = tokio::spawn(async move { bus.refresh_profile(refresh_id).await });
+
+    fetcher.started.notified().await;
+    assert!(
+        handle
+            .snapshot()
+            .profiles
+            .refreshing_profile_ids
+            .contains(&entry.id),
+        "ProfilesSlice::refreshing_profile_ids must contain profile_id while fetch is in flight"
+    );
+
+    fetcher.release.notify_one();
+    refresh_task.await.unwrap().expect("gated refresh succeeds");
+    assert!(
+        !handle
+            .snapshot()
+            .profiles
+            .refreshing_profile_ids
+            .contains(&entry.id),
+        "ProfilesSlice::refreshing_profile_ids must clear after successful refresh"
+    );
+    assert_eq!(
+        handle.snapshot().profiles.usages[&entry.id].download_bytes,
+        20
+    );
+
+    // 2. In-flight refresh clears profile_id even when fetch fails.
+    fetcher.set_next(Err(CoreError::Subscription("simulated timeout".into())));
+    let bus = handle.bus().clone();
+    let refresh_id = entry.id.clone();
+    let fail_task = tokio::spawn(async move { bus.refresh_profile(refresh_id).await });
+
+    fetcher.started.notified().await;
+    assert!(
+        handle
+            .snapshot()
+            .profiles
+            .refreshing_profile_ids
+            .contains(&entry.id)
+    );
+
+    fetcher.release.notify_one();
+    let err = fail_task
+        .await
+        .unwrap()
+        .expect_err("gated refresh failure must return Err");
+    assert!(matches!(err, CoreError::Subscription(_)));
+    assert!(
+        handle.snapshot().profiles.refreshing_profile_ids.is_empty(),
+        "ProfilesSlice::refreshing_profile_ids must clear after failed refresh"
+    );
+    assert_eq!(fetcher.calls(), 3);
+
+    handle.shutdown().await.unwrap();
+}
