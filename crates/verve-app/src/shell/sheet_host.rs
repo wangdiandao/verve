@@ -152,7 +152,8 @@ impl Render for SideSheetHost {
         .mode(SheetMode::Modal)
         .placement(SheetPlacement::Docked)
         .extent(width)
-        .close_label(rust_i18n::t!("common.close").into_owned())
+        .max_width(width)
+        .close_label(rust_i18n::t!("shell.close_sheet").into_owned())
         .on_closed(move |_, _, cx| {
             let _ = weak.update(cx, |host, cx| {
                 host.active = None;
