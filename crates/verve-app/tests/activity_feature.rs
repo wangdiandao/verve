@@ -1,0 +1,1028 @@
+//! Headless `#[gpui::test]` integration suite for Verve `0.0.4` Activity Center:
+//! strict RAII `UiTelemetryLease` lifecycle across tabs and view drop,
+//! virtualized Connections table (filter/sort/pause/close/detail/quick-rule),
+//! virtualized Rules list + `RuleProvidersSheet`, virtualized Logs stream
+//! (level/search/pause/clear/copy), and bilingual Light/Dark rendering.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
+    Window, div,
+};
+use gpui_material::MaterialRoot;
+use verve_app::features::activity::{
+    ActivityTab, ActivityView, ConnectionSortColumn, LogLevelFilter, ProtocolFilter, SortDirection,
+};
+use verve_app::{
+    AppShell, CommandDispatcher, ConfirmDialogHost, SideSheetHost, TelemetrySource, UiStore,
+    default_main_window_options,
+};
+use verve_core::compiler::CompilerPipeline;
+use verve_core::config::ConfigManager;
+use verve_core::kernel::{
+    ConfigDiagnostic, ConnectionInfo, ControlEndpoint, DirectProcessSupervisor, KernelCapabilities,
+    KernelError, KernelSupervisor, LogEntry, LogLevel, ProviderKind, ProxyGroup, ProxyGroupKind,
+    ProxyKernel, ProxyMode, ProxyNode, ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot,
+    TelemetryKind, TelemetryStream,
+};
+use verve_core::sys::InMemorySystemProxyBackend;
+use verve_core::{AppCoordinator, CoordinatorConfig};
+use verve_ui_kit::{
+    AppearanceMode, DEFAULT_SEED_ARGB, apply_theme, build_material_theme, init_ui_kit,
+};
+
+static LOCALE_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Default)]
+struct ActivityTestKernel {
+    closed_connections: Arc<Mutex<Vec<Option<String>>>>,
+    updated_providers: Arc<Mutex<Vec<(ProviderKind, String)>>>,
+    rules_snapshot: Arc<Mutex<RuleSnapshot>>,
+    fetch_rules_calls: Arc<Mutex<usize>>,
+}
+
+impl ProxyKernel for ActivityTestKernel {
+    fn capabilities(&self) -> KernelCapabilities {
+        KernelCapabilities {
+            supports_connections_stream: true,
+            supports_logs_stream: true,
+            supports_providers: true,
+            ..Default::default()
+        }
+    }
+
+    async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+        Ok(())
+    }
+
+    async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "hk-01".into(),
+            ProxyNode {
+                name: "hk-01".into(),
+                protocol: "vless".into(),
+                udp: true,
+                latest_delay_ms: Some(36),
+                alive: true,
+            },
+        );
+        Ok(ProxyTopology {
+            groups: vec![
+                ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: ProxyGroupKind::Select,
+                    now: Some("hk-01".into()),
+                    all: vec!["hk-01".into(), "DIRECT".into()],
+                    hidden: false,
+                },
+                ProxyGroup {
+                    name: "Streaming".into(),
+                    kind: ProxyGroupKind::Select,
+                    now: Some("hk-01".into()),
+                    all: vec!["hk-01".into()],
+                    hidden: false,
+                },
+            ],
+            nodes,
+        })
+    }
+
+    async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn test_delay(
+        &self,
+        _name: &str,
+        _url: &str,
+        _timeout: Duration,
+    ) -> Result<u16, KernelError> {
+        Ok(36)
+    }
+
+    async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+        *self.fetch_rules_calls.lock().unwrap() += 1;
+        Ok(self.rules_snapshot.lock().unwrap().clone())
+    }
+
+    async fn update_provider(&self, kind: ProviderKind, name: &str) -> Result<(), KernelError> {
+        self.updated_providers
+            .lock()
+            .unwrap()
+            .push((kind, name.to_owned()));
+        Ok(())
+    }
+
+    async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {
+        self.closed_connections
+            .lock()
+            .unwrap()
+            .push(id.map(str::to_owned));
+        Ok(())
+    }
+
+    async fn open_telemetry(&self, _kind: TelemetryKind) -> Result<TelemetryStream, KernelError> {
+        Ok(Box::pin(futures_util::stream::pending()))
+    }
+}
+
+struct ActivityWithHosts {
+    view: Option<Entity<ActivityView>>,
+    sheet_host: Entity<SideSheetHost>,
+    confirm_host: Entity<ConfirmDialogHost>,
+}
+
+impl Render for ActivityWithHosts {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div().size_full();
+        if let Some(view) = &self.view {
+            root = root.child(view.clone());
+        }
+        root.child(self.sheet_host.clone())
+            .child(self.confirm_host.clone())
+    }
+}
+
+fn wait_until(
+    cx: &mut TestAppContext,
+    timeout: Duration,
+    label: &str,
+    mut pred: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        cx.run_until_parked();
+        if pred(cx) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for async condition: {label}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn sample_connections() -> Vec<ConnectionInfo> {
+    vec![
+        ConnectionInfo {
+            id: "conn-1".into(),
+            host: "140.82.121.4".into(),
+            destination_ip: Some("140.82.121.4".into()),
+            destination_port: Some(443),
+            source_ip: "127.0.0.1".into(),
+            source_port: "51001".into(),
+            process: "chrome.exe".into(),
+            process_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+            sniff_host: "api.github.com".into(),
+            network: "tcp".into(),
+            conn_type: "HTTP".into(),
+            rule: "DOMAIN-SUFFIX".into(),
+            rule_payload: "github.com".into(),
+            chains: vec!["Proxy".into(), "hk-01".into()],
+            upload_bytes: 4_096,
+            download_bytes: 120_000,
+            upload_bps: 1_024,
+            download_bps: 24_576,
+            start_unix_ms: 1_730_000_000_000,
+        },
+        ConnectionInfo {
+            id: "conn-2".into(),
+            host: "dns.google".into(),
+            destination_ip: Some("8.8.8.8".into()),
+            destination_port: Some(443),
+            source_ip: "127.0.0.1".into(),
+            source_port: "51002".into(),
+            process: "firefox.exe".into(),
+            process_path: String::new(),
+            sniff_host: String::new(),
+            network: "udp".into(),
+            conn_type: "TUN".into(),
+            rule: "IP-CIDR".into(),
+            rule_payload: "8.8.8.8/32".into(),
+            chains: vec!["DIRECT".into()],
+            upload_bytes: 512,
+            download_bytes: 1_024,
+            upload_bps: 128,
+            download_bps: 256,
+            start_unix_ms: 1_730_000_040_000,
+        },
+        ConnectionInfo {
+            id: "conn-3".into(),
+            host: "crates.io".into(),
+            destination_ip: Some("2606:4700::1".into()),
+            destination_port: Some(443),
+            source_ip: "::1".into(),
+            source_port: "51003".into(),
+            process: "cargo.exe".into(),
+            process_path: String::new(),
+            sniff_host: String::new(),
+            network: "tcp".into(),
+            conn_type: "SOCKS5".into(),
+            rule: "MATCH".into(),
+            rule_payload: String::new(),
+            chains: vec!["Streaming".into(), "hk-01".into()],
+            upload_bytes: 8_192,
+            download_bytes: 980_000,
+            upload_bps: 512,
+            download_bps: 4_096,
+            start_unix_ms: 1_730_000_020_000,
+        },
+    ]
+}
+
+fn sample_rule_snapshot() -> RuleSnapshot {
+    RuleSnapshot {
+        rules: vec![
+            RuleEntry {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "github.com".into(),
+                proxy: "Proxy".into(),
+            },
+            RuleEntry {
+                kind: "IP-CIDR".into(),
+                payload: "10.0.0.0/8".into(),
+                proxy: "DIRECT".into(),
+            },
+            RuleEntry {
+                kind: "MATCH".into(),
+                payload: String::new(),
+                proxy: "Proxy".into(),
+            },
+        ],
+        providers: vec![
+            RuleProviderInfo {
+                name: "reject-ads".into(),
+                behavior: "domain".into(),
+                vehicle_type: "HTTP".into(),
+                rule_count: 18_420,
+                updated_at: Some("2026-11-29T10:00:00Z".into()),
+            },
+            RuleProviderInfo {
+                name: "cn-cidr".into(),
+                behavior: "ipcidr".into(),
+                vehicle_type: "File".into(),
+                rule_count: 4_200,
+                updated_at: None,
+            },
+        ],
+    }
+}
+
+fn sample_logs() -> VecDeque<LogEntry> {
+    VecDeque::from([
+        LogEntry {
+            level: LogLevel::Debug,
+            payload: "dialing 1.1.1.1:443 via DIRECT".into(),
+            timestamp_unix_ms: 1_730_000_001_000,
+        },
+        LogEntry {
+            level: LogLevel::Info,
+            payload: "matched DOMAIN-SUFFIX github.com -> Proxy".into(),
+            timestamp_unix_ms: 1_730_000_002_000,
+        },
+        LogEntry {
+            level: LogLevel::Warning,
+            payload: "UDP NAT table nearing capacity".into(),
+            timestamp_unix_ms: 1_730_000_003_000,
+        },
+        LogEntry {
+            level: LogLevel::Error,
+            payload: "dial tcp github.com:443 i/o timeout".into(),
+            timestamp_unix_ms: 1_730_000_004_000,
+        },
+    ])
+}
+
+#[gpui::test]
+fn activity_view_telemetry_lease_lifecycle_and_zero_idle_on_drop(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(ActivityTestKernel::default());
+    *kernel.rules_snapshot.lock().unwrap() = sample_rule_snapshot();
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-activity-lease"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    snapshots.publish_runtime(|r| {
+        r.kernel_running = true;
+        r.proxy_mode = ProxyMode::Rule;
+    });
+
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+
+    // Before mounting ActivityView: zero Connections & Logs telemetry leases.
+    cx.read(|cx| {
+        let s = store.read(cx);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Connections), 0);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Logs), 0);
+    });
+
+    let host_ref: Rc<RefCell<Option<Entity<ActivityWithHosts>>>> = Rc::new(RefCell::new(None));
+    let host_cap = Rc::clone(&host_ref);
+
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell_entity =
+                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+                let shell = shell_entity.read(cx).shell_handle().clone();
+                let sheet_host = shell_entity.read(cx).sheet_host().clone();
+                let confirm_host = shell_entity.read(cx).confirm_host().clone();
+                let view = cx.new(|cx| ActivityView::new(store_c, cmds_c, shell, cx));
+                let wrapper = cx.new(|_| ActivityWithHosts {
+                    view: Some(view),
+                    sheet_host,
+                    confirm_host,
+                });
+                *host_cap.borrow_mut() = Some(wrapper.clone());
+                wrapper
+            })
+        })
+        .expect("open ActivityView window");
+
+    let wrapper = host_ref.borrow().clone().expect("wrapper captured");
+    let view = cx.read(|cx| wrapper.read(cx).view.clone().expect("ActivityView"));
+
+    // 1. Mounts on Connections -> connections == 1, logs == 0.
+    cx.read(|cx| {
+        assert_eq!(view.read(cx).active_tab(), ActivityTab::Connections);
+        let s = store.read(cx);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Connections), 1);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Logs), 0);
+    });
+
+    // 2. Switch to Rules -> connections == 0, logs == 0, triggers refresh_rules().
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.switch_tab(ActivityTab::Rules, cx));
+        let _ = window.draw(cx);
+    })
+    .expect("switch to Rules draw");
+
+    cx.read(|cx| {
+        assert_eq!(view.read(cx).active_tab(), ActivityTab::Rules);
+        let s = store.read(cx);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Connections), 0);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Logs), 0);
+    });
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "switching to Rules triggers refresh_rules",
+        |_| *kernel.fetch_rules_calls.lock().unwrap() >= 1,
+    );
+
+    // 3. Switch to Logs -> connections == 0, logs == 1.
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.switch_tab(ActivityTab::Logs, cx));
+        let _ = window.draw(cx);
+    })
+    .expect("switch to Logs draw");
+
+    cx.read(|cx| {
+        assert_eq!(view.read(cx).active_tab(), ActivityTab::Logs);
+        let s = store.read(cx);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Connections), 0);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Logs), 1);
+    });
+
+    // 4. Drop ActivityView -> connections == 0, logs == 0.
+    drop(view);
+    cx.update_window(window.into(), |_, window, cx| {
+        wrapper.update(cx, |w, cx| {
+            w.view = None;
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    })
+    .expect("drop ActivityView draw");
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let s = store.read(cx);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Connections), 0);
+        assert_eq!(s.telemetry_ref_count(TelemetryKind::Logs), 0);
+    });
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(ActivityTestKernel::default());
+    *kernel.rules_snapshot.lock().unwrap() = sample_rule_snapshot();
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-activity-full"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let toast_rx = commands.subscribe_toasts();
+
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let view_ref: Rc<RefCell<Option<Entity<ActivityView>>>> = Rc::new(RefCell::new(None));
+    let sheet_ref: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
+    let confirm_ref: Rc<RefCell<Option<Entity<ConfirmDialogHost>>>> = Rc::new(RefCell::new(None));
+    let view_cap = Rc::clone(&view_ref);
+    let sheet_cap = Rc::clone(&sheet_ref);
+    let confirm_cap = Rc::clone(&confirm_ref);
+
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell_entity =
+                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+                let shell = shell_entity.read(cx).shell_handle().clone();
+                let sheet_host = shell_entity.read(cx).sheet_host().clone();
+                let confirm_host = shell_entity.read(cx).confirm_host().clone();
+                let view = cx.new(|cx| ActivityView::new(store_c, cmds_c, shell, cx));
+                *view_cap.borrow_mut() = Some(view.clone());
+                *sheet_cap.borrow_mut() = Some(sheet_host.clone());
+                *confirm_cap.borrow_mut() = Some(confirm_host.clone());
+                cx.new(|_| ActivityWithHosts {
+                    view: Some(view),
+                    sheet_host,
+                    confirm_host,
+                })
+            })
+        })
+        .expect("open ActivityWithHosts window");
+
+    let view = view_ref.borrow().clone().expect("ActivityView captured");
+    let sheet_host = sheet_ref.borrow().clone().expect("SideSheetHost captured");
+    let confirm_host = confirm_ref
+        .borrow()
+        .clone()
+        .expect("ConfirmDialogHost captured");
+
+    // -------------------------------------------------------------------------
+    // 1. Initial empty states across all 3 tabs + empty RuleProvidersSheet
+    // -------------------------------------------------------------------------
+    for tab in [
+        ActivityTab::Connections,
+        ActivityTab::Rules,
+        ActivityTab::Logs,
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.switch_tab(tab, cx));
+            let _ = window.draw(cx);
+        })
+        .expect("empty tab draw must succeed");
+    }
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _empty_providers = view.update(cx, |v, cx| v.open_rule_providers_sheet(window, cx));
+        assert!(sheet_host.read(cx).is_open(cx));
+        let _ = window.draw(cx);
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .expect("empty RuleProvidersSheet draw must succeed");
+
+    // Populate runtime, proxies (for QuickRuleSheet policy choices), and activity data.
+    snapshots.publish_runtime(|r| {
+        r.kernel_running = true;
+        r.proxy_mode = ProxyMode::Rule;
+    });
+    snapshots.publish_proxies(|p| {
+        p.groups = vec![
+            ProxyGroup {
+                name: "Proxy".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-01".into()),
+                all: vec!["hk-01".into(), "DIRECT".into()],
+                hidden: false,
+            },
+            ProxyGroup {
+                name: "Streaming".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-01".into()),
+                all: vec!["hk-01".into()],
+                hidden: false,
+            },
+        ];
+    });
+    let conns = sample_connections();
+    let rule_snap = sample_rule_snapshot();
+    snapshots.publish_activity(|a| {
+        a.connections = conns.clone();
+        a.rules = rule_snap.rules.clone();
+        a.rule_providers = rule_snap.providers.clone();
+        a.logs = sample_logs();
+    });
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore syncs populated activity + proxies",
+        |cx| {
+            cx.read(|cx| {
+                let s = store.read(cx);
+                s.activity().connections.len() == 3
+                    && s.activity().rules.len() == 3
+                    && s.activity().logs.len() == 4
+                    && s.proxies().groups.len() == 2
+            })
+        },
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Connections tab: filter, protocol, sort, pause freeze, close, detail & quick rule
+    // -------------------------------------------------------------------------
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.switch_tab(ActivityTab::Connections, cx));
+        let _ = window.draw(cx);
+
+        // Default sort is Rate descending: conn-1 (25.6KB/s), conn-3 (4.6KB/s), conn-2 (384B/s)
+        let visible = view.read(cx).visible_connections(cx);
+        assert_eq!(
+            visible.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["conn-1", "conn-3", "conn-2"]
+        );
+
+        // Toggle Host sort -> Ascending: api.github.com (conn-1), crates.io (conn-3), dns.google (conn-2)
+        view.update(cx, |v, cx| {
+            v.toggle_connection_sort(ConnectionSortColumn::Host, cx)
+        });
+        assert_eq!(
+            view.read(cx).connection_sort(),
+            (ConnectionSortColumn::Host, SortDirection::Ascending)
+        );
+        let by_host = view.read(cx).visible_connections(cx);
+        assert_eq!(
+            by_host.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["conn-1", "conn-3", "conn-2"]
+        );
+
+        // Toggle Host again -> Descending
+        view.update(cx, |v, cx| {
+            v.toggle_connection_sort(ConnectionSortColumn::Host, cx)
+        });
+        assert_eq!(
+            view.read(cx).connection_sort(),
+            (ConnectionSortColumn::Host, SortDirection::Descending)
+        );
+        let by_host_desc = view.read(cx).visible_connections(cx);
+        assert_eq!(by_host_desc[0].id, "conn-2");
+
+        // Sort by Total descending -> conn-3 (988KB) first
+        view.update(cx, |v, cx| {
+            v.toggle_connection_sort(ConnectionSortColumn::Total, cx)
+        });
+        let by_total = view.read(cx).visible_connections(cx);
+        assert_eq!(by_total[0].id, "conn-3");
+
+        // Protocol filter UDP -> only conn-2
+        view.update(cx, |v, cx| v.set_protocol_filter(ProtocolFilter::Udp, cx));
+        let udp_only = view.read(cx).visible_connections(cx);
+        assert_eq!(udp_only.len(), 1);
+        assert_eq!(udp_only[0].id, "conn-2");
+        let _ = window.draw(cx);
+
+        // Reset protocol to All, filter by keyword "github" -> conn-1
+        view.update(cx, |v, cx| {
+            v.set_protocol_filter(ProtocolFilter::All, cx);
+            v.set_connections_query("github", window, cx);
+        });
+        assert_eq!(view.read(cx).connections_query(), "github");
+        let gh_only = view.read(cx).visible_connections(cx);
+        assert_eq!(gh_only.len(), 1);
+        assert_eq!(gh_only[0].id, "conn-1");
+        let _ = window.draw(cx);
+
+        // Zero-match search renders search empty state
+        view.update(cx, |v, cx| {
+            v.set_connections_query("no-such-host-xyz", window, cx);
+        });
+        assert!(view.read(cx).visible_connections(cx).is_empty());
+        let _ = window.draw(cx);
+
+        // Clear search
+        view.update(cx, |v, cx| v.set_connections_query("", window, cx));
+        assert_eq!(view.read(cx).visible_connections(cx).len(), 3);
+
+        // Pause freeze
+        view.update(cx, |v, cx| v.toggle_connections_pause(cx));
+        assert!(view.read(cx).is_connections_paused());
+        let _ = window.draw(cx);
+    })
+    .expect("connections filter/sort/pause draw must succeed");
+
+    // Mutate snapshot while paused: visible_connections must remain frozen at 3!
+    snapshots.publish_activity(|a| {
+        a.connections.truncate(1);
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore sees truncated live connections",
+        |cx| cx.read(|cx| store.read(cx).activity().connections.len() == 1),
+    );
+    cx.read(|cx| {
+        assert_eq!(
+            view.read(cx).visible_connections(cx).len(),
+            3,
+            "paused snapshot must freeze displayed connections"
+        );
+    });
+
+    // Resume -> now sees live 1 connection; then restore all 3 for sheet tests.
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_connections_pause(cx));
+        assert!(!view.read(cx).is_connections_paused());
+        assert_eq!(view.read(cx).visible_connections(cx).len(), 1);
+        let _ = window.draw(cx);
+    })
+    .expect("resume connections draw");
+
+    snapshots.publish_activity(|a| {
+        a.connections = conns.clone();
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore restores 3 connections",
+        |cx| cx.read(|cx| store.read(cx).activity().connections.len() == 3),
+    );
+
+    // Close single connection & Close All confirmation dialog
+    cx.update_window(window.into(), |_, window, cx| {
+        view.read(cx).close_connection("conn-2");
+        view.update(cx, |v, cx| v.confirm_close_all_connections(window, cx));
+        assert!(confirm_host.read(cx).is_open(cx));
+        let _ = window.draw(cx);
+        confirm_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .expect("close connection & confirm dialog draw");
+    commands.close_connection(None);
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "single and all close_connection reach kernel",
+        |_| {
+            let calls = kernel.closed_connections.lock().unwrap();
+            calls.contains(&Some("conn-2".into())) && calls.contains(&None)
+        },
+    );
+
+    // Open ConnectionDetailSheet -> transition to QuickRuleSheet -> submit AddQuickRule
+    let quick_sheet = cx
+        .update_window(window.into(), |_, window, cx| {
+            let detail = view.update(cx, |v, cx| {
+                v.open_connection_detail(conns[0].clone(), window, cx)
+            });
+            assert!(sheet_host.read(cx).is_open(cx));
+            let _ = window.draw(cx);
+
+            let qr = detail.update(cx, |d, cx| d.open_quick_rule(window, cx));
+            assert!(sheet_host.read(cx).is_open(cx));
+            assert_eq!(qr.read(cx).candidates().len(), 4);
+            let options = qr.read(cx).policy_options(cx);
+            assert!(options.contains(&"DIRECT".to_owned()));
+            assert!(options.contains(&"REJECT".to_owned()));
+            assert!(options.contains(&"Proxy".to_owned()));
+            assert!(options.contains(&"Streaming".to_owned()));
+
+            qr.update(cx, |s, cx| {
+                s.select_candidate(1, cx); // DOMAIN-SUFFIX, github.com
+                s.select_policy("Proxy", cx);
+            });
+            assert_eq!(
+                qr.read(cx).preview_rule().as_deref(),
+                Some("DOMAIN-SUFFIX,github.com,Proxy")
+            );
+            let _ = window.draw(cx);
+
+            assert!(qr.update(cx, |s, cx| s.submit(window, cx)));
+            qr
+        })
+        .expect("detail sheet & quick rule sheet workflow");
+    drop(quick_sheet);
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "AddQuickRule persists quick rule and closes side sheet",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .profiles()
+                    .quick_rules
+                    .contains(&"DOMAIN-SUFFIX,github.com,Proxy".to_owned())
+                    && !sheet_host.read(cx).is_open(cx)
+            })
+        },
+    );
+
+    let quick_rule_toast = toast_rx
+        .try_recv()
+        .expect("quick rule submission must emit info toast");
+    assert!(!quick_rule_toast.is_error);
+    assert!(
+        quick_rule_toast
+            .message
+            .contains("DOMAIN-SUFFIX,github.com,Proxy")
+    );
+
+    // Verify ConnectionDetailSheet::close_connection closes both connection and sheet.
+    cx.update_window(window.into(), |_, window, cx| {
+        let detail = view.update(cx, |v, cx| {
+            v.open_connection_detail(conns[2].clone(), window, cx)
+        });
+        assert!(sheet_host.read(cx).is_open(cx));
+        let _ = window.draw(cx);
+        detail.update(cx, |d, cx| d.close_connection(window, cx));
+        assert!(!sheet_host.read(cx).is_open(cx));
+    })
+    .expect("ConnectionDetailSheet close_connection draw");
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "ConnectionDetailSheet close_connection reaches kernel",
+        |_| {
+            kernel
+                .closed_connections
+                .lock()
+                .unwrap()
+                .contains(&Some("conn-3".into()))
+        },
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Rules tab: search, copy, RuleProvidersSheet update single & all
+    // -------------------------------------------------------------------------
+    let providers_sheet = cx
+        .update_window(window.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.switch_tab(ActivityTab::Rules, cx));
+            let _ = window.draw(cx);
+
+            view.update(cx, |v, cx| v.set_rules_query("10.0.0.0", window, cx));
+            let filtered = view.read(cx).visible_rules(cx);
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].0, 2); // preserves 1-based original index
+            let _ = window.draw(cx);
+
+            view.update(cx, |v, cx| v.copy_rule(&filtered[0].1, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()),
+                Some("IP-CIDR,10.0.0.0/8,DIRECT".to_owned())
+            );
+
+            // Clear search & open RuleProvidersSheet
+            view.update(cx, |v, cx| v.set_rules_query("", window, cx));
+            let sheet = view.update(cx, |v, cx| v.open_rule_providers_sheet(window, cx));
+            assert!(sheet_host.read(cx).is_open(cx));
+            let _ = window.draw(cx);
+
+            sheet.read(cx).update_provider("reject-ads");
+            sheet.read(cx).update_all_providers();
+            sheet
+        })
+        .expect("rules search, copy, and providers sheet workflow");
+    drop(providers_sheet);
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "rule provider updates reach kernel",
+        |_| {
+            let calls = kernel.updated_providers.lock().unwrap();
+            calls.contains(&(ProviderKind::Rule, "reject-ads".into()))
+                && calls.contains(&(ProviderKind::Rule, "cn-cidr".into()))
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .unwrap();
+
+    // -------------------------------------------------------------------------
+    // 4. Logs tab: level filter, search, reverse order, copy, pause & clear
+    // -------------------------------------------------------------------------
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.switch_tab(ActivityTab::Logs, cx));
+        let _ = window.draw(cx);
+
+        // Reverse chronological order: Error (4000ms) first, Debug (1000ms) last
+        let all_logs = view.read(cx).visible_logs(cx);
+        assert_eq!(all_logs.len(), 4);
+        assert_eq!(all_logs[0].level, LogLevel::Error);
+        assert_eq!(all_logs[3].level, LogLevel::Debug);
+
+        // Copy log line
+        view.update(cx, |v, cx| v.copy_log_entry(&all_logs[0], cx));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()),
+            Some("[ERROR] dial tcp github.com:443 i/o timeout".to_owned())
+        );
+
+        // Level filter Warning
+        view.update(cx, |v, cx| {
+            v.set_log_level_filter(LogLevelFilter::Warning, cx)
+        });
+        let warns = view.read(cx).visible_logs(cx);
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0].level, LogLevel::Warning);
+        let _ = window.draw(cx);
+
+        // Reset level to All, search "github" -> 2 entries (Error + Info)
+        view.update(cx, |v, cx| {
+            v.set_log_level_filter(LogLevelFilter::All, cx);
+            v.set_logs_query("github", window, cx);
+        });
+        assert_eq!(view.read(cx).visible_logs(cx).len(), 2);
+        let _ = window.draw(cx);
+
+        // Clear search and pause
+        view.update(cx, |v, cx| {
+            v.set_logs_query("", window, cx);
+            v.toggle_logs_pause(cx);
+        });
+        assert!(view.read(cx).is_logs_paused());
+    })
+    .expect("logs filter, copy, and pause draw");
+
+    // Push a 5th log while paused -> visible_logs must stay at 4
+    snapshots.publish_activity(|a| {
+        a.logs.push_back(LogEntry {
+            level: LogLevel::Info,
+            payload: "new log while paused".into(),
+            timestamp_unix_ms: 1_730_000_005_000,
+        });
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives 5th log entry",
+        |cx| cx.read(|cx| store.read(cx).activity().logs.len() == 5),
+    );
+    cx.read(|cx| {
+        assert_eq!(view.read(cx).visible_logs(cx).len(), 4);
+    });
+
+    // Clear logs dispatches clear_logs() and clears paused buffer
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.clear_logs(cx));
+        assert!(view.read(cx).visible_logs(cx).is_empty());
+        let _ = window.draw(cx);
+    })
+    .expect("clear logs draw");
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "clear_logs empties ActivitySlice::logs",
+        |cx| cx.read(|cx| store.read(cx).activity().logs.is_empty()),
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. Render all 3 tabs across en-US / zh-CN and Light / Dark themes
+    // -------------------------------------------------------------------------
+    snapshots.publish_activity(|a| {
+        a.connections = conns;
+        a.rules = rule_snap.rules;
+        a.rule_providers = rule_snap.providers;
+        a.logs = sample_logs();
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore repopulates activity for theme/locale matrix",
+        |cx| cx.read(|cx| !store.read(cx).activity().logs.is_empty()),
+    );
+
+    for (locale, mode) in [
+        ("en-US", AppearanceMode::Light),
+        ("en-US", AppearanceMode::Dark),
+        ("zh-CN", AppearanceMode::Light),
+        ("zh-CN", AppearanceMode::Dark),
+    ] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update(|cx| {
+            let theme = build_material_theme(
+                mode,
+                Some(DEFAULT_SEED_ARGB),
+                matches!(mode, AppearanceMode::Dark),
+            );
+            apply_theme(theme, cx);
+        });
+        for tab in [
+            ActivityTab::Connections,
+            ActivityTab::Rules,
+            ActivityTab::Logs,
+        ] {
+            cx.update_window(window.into(), |_, window, cx| {
+                view.update(cx, |v, cx| v.switch_tab(tab, cx));
+                let _ = window.draw(cx);
+            })
+            .expect("bilingual dual-theme draw must succeed");
+        }
+    }
+
+    // Restore default locale and clean up cleanly.
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
