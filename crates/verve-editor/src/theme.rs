@@ -1,6 +1,7 @@
 //! Material Design 3 syntax highlighting theme, monospace font probing, and icon helpers.
 
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{App, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString};
 use gpui_base::TypographyTokens;
@@ -72,6 +73,45 @@ impl MaterialHighlightTheme {
     /// Reads the active [`MaterialTheme`] from `cx` and builds a [`MaterialHighlightTheme`].
     pub fn from_cx(cx: &App) -> Self {
         Self::from_material_theme(material_theme(cx))
+    }
+
+    /// Returns a cached [`Arc<MaterialHighlightTheme>`] for the active [`MaterialTheme`],
+    /// avoiding repeated HCT `harmonize_color` calculations on every render frame.
+    pub fn cached_for_cx(cx: &App) -> Arc<Self> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct CacheKey {
+            is_dark: bool,
+            primary: Argb,
+            tertiary: Argb,
+            on_surface: Argb,
+            on_surface_variant: Argb,
+        }
+
+        let theme = material_theme(cx);
+        let key = CacheKey {
+            is_dark: is_dark_theme(theme),
+            primary: theme.colors.color(ColorRole::Primary),
+            tertiary: theme.colors.color(ColorRole::Tertiary),
+            on_surface: theme.colors.color(ColorRole::OnSurface),
+            on_surface_variant: theme.colors.color(ColorRole::OnSurfaceVariant),
+        };
+
+        thread_local! {
+            static CACHE: RefCell<Option<(CacheKey, Arc<MaterialHighlightTheme>)>> =
+                const { RefCell::new(None) };
+        }
+
+        CACHE.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            if let Some((cached_key, cached_theme)) = slot.as_ref()
+                && *cached_key == key
+            {
+                return Arc::clone(cached_theme);
+            }
+            let built = Arc::new(Self::from_material_theme(theme));
+            *slot = Some((key, Arc::clone(&built)));
+            built
+        })
     }
 
     /// Returns whether this palette was built for a Dark Material theme.

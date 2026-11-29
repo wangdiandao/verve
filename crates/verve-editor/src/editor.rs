@@ -1,7 +1,6 @@
 //! Material Design 3 [`CodeEditor`] element and [`create_editor_state`] factory.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -25,10 +24,20 @@ use crate::theme::{MaterialHighlightTheme, mono_font_family};
 const EDITOR_FONT_SIZE_PX: f32 = 13.0;
 const EDITOR_LINE_HEIGHT_RATIO: f32 = 1.5;
 
+/// Maximum buffer byte length for exposing the full editor text through OS accessibility
+/// (`aria_value` / AccessKit `TextRun`s) on every frame (`32 KiB`).
+///
+/// Larger documents (e.g. 10,000+ line subscription YAMLs) keep full role, label, and focus
+/// accessibility while avoiding per-frame multi-megabyte string clones and Unicode grapheme
+/// segmentation across the entire buffer.
+pub const A11Y_VALUE_EXPOSE_MAX_BYTES: usize = 32 * 1024;
+
 /// Creates a configured [`EditorState`] for YAML or JavaScript editing in Verve.
 ///
-/// Wires up Tree-sitter syntax highlighting, structural folding, static Mihomo/JS completions,
-/// line numbers, search/replace, and read-only policy while leaving `gpui-base`'s interactive
+/// Wires up hybrid Tree-sitter / zero-AST large-YAML syntax highlighting, structural folding,
+/// static Mihomo/JS completions, line numbers, search/replace, horizontal scrolling
+/// (`soft_wrap(false)` by default to avoid O(N) DirectWrite line wrapping stalls on large
+/// subscription profiles), and read-only policy while leaving `gpui-base`'s interactive
 /// scrollbars untouched (`set_scrollbar_renderer(None)`).
 pub fn create_editor_state(
     language: EditorLanguage,
@@ -42,6 +51,7 @@ pub fn create_editor_state(
         let mut state = EditorState::new(window, cx)
             .language(language)
             .default_value(initial)
+            .soft_wrap(false)
             .line_number(true)
             .folding(true)
             .searchable(true)
@@ -55,6 +65,13 @@ pub fn create_editor_state(
         }
         state
     })
+}
+
+/// Enables or disables soft word-wrapping on an existing [`EditorState`].
+pub fn set_soft_wrap(state: &Entity<EditorState>, wrap: bool, window: &mut Window, cx: &mut App) {
+    state.update(cx, |editor, cx| {
+        editor.set_soft_wrap(wrap, window, cx);
+    });
 }
 
 /// Material Design 3 native YAML/JavaScript code editor built directly on `gpui-base`.
@@ -149,7 +166,7 @@ impl Styled for CodeEditor {
 impl RenderOnce for CodeEditor {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let highlight_theme = Arc::new(MaterialHighlightTheme::from_cx(cx));
+        let highlight_theme = MaterialHighlightTheme::cached_for_cx(cx);
         let mono_font = mono_font_family(cx);
 
         let selection_alpha = if tokens.is_dark { 0.34 } else { 0.22 };
@@ -207,11 +224,12 @@ impl RenderOnce for CodeEditor {
                 let raw = state.presentation().placeholder().clone();
                 (!raw.is_empty()).then_some(raw)
             };
+            let expose_value = state.text().len() <= A11Y_VALUE_EXPOSE_MAX_BYTES;
             state.set_accessibility(
                 InputAccessibility::new(Some(Role::MultilineTextInput))
                     .with_label(aria_label.or_else(|| placeholder.clone()))
                     .with_placeholder(placeholder)
-                    .with_value_exposed(true),
+                    .with_value_exposed(expose_value),
             );
         });
 

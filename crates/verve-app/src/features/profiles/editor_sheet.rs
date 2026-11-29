@@ -14,14 +14,15 @@ use gpui::{
 };
 use gpui_material::{
     Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, Divider,
-    IconButton, SemanticTone, Switch,
+    IconButton, IconToggleButton, SemanticTone, Switch,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::{CompileDiagnostic, StageLog};
 use verve_core::{DomainKind, OverrideTarget};
 use verve_editor::{
     CodeEditor, EditorDiagnostic, EditorDiagnosticSeverity, EditorLanguage, EditorState,
-    apply_diagnostics, clear_diagnostics, create_editor_state, jump_to_line,
+    apply_diagnostics, clear_diagnostics, create_editor_state, is_large_document, jump_to_line,
+    set_soft_wrap,
 };
 use verve_ui_kit::theme_tokens;
 
@@ -219,6 +220,8 @@ pub struct OverrideWorkbenchSheet {
     panel_open: bool,
     panel_tab: WorkbenchPanelTab,
     panel_scroll: ScrollHandle,
+    soft_wrap: bool,
+    large_file_mode: bool,
     _store_sub: Subscription,
 }
 
@@ -307,6 +310,8 @@ impl OverrideWorkbenchSheet {
             panel_open: true,
             panel_tab,
             panel_scroll: ScrollHandle::new(),
+            soft_wrap: false,
+            large_file_mode: false,
             _store_sub: store_sub,
         };
         sheet.load_active_tab(window, cx);
@@ -393,6 +398,7 @@ impl OverrideWorkbenchSheet {
         }
         self.active_tab = normalized;
         self.load_error = None;
+        self.large_file_mode = false;
         self.editor_state = create_editor_state(
             normalized.language(),
             "",
@@ -630,6 +636,24 @@ impl OverrideWorkbenchSheet {
         }
     }
 
+    /// Returns `true` when soft word-wrapping is currently enabled in the editor.
+    pub const fn is_soft_wrap(&self) -> bool {
+        self.soft_wrap
+    }
+
+    /// Returns `true` when the active document exceeds large-file thresholds and uses
+    /// zero-AST viewport highlighting.
+    pub const fn is_large_file_mode(&self) -> bool {
+        self.large_file_mode
+    }
+
+    /// Toggles soft word-wrapping in the embedded `verve-editor`.
+    pub fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.soft_wrap = !self.soft_wrap;
+        set_soft_wrap(&self.editor_state, self.soft_wrap, window, cx);
+        cx.notify();
+    }
+
     /// Toggles collapse/expand state of the bottom Diagnostics & Console panel.
     pub fn toggle_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_open = !self.panel_open;
@@ -659,6 +683,10 @@ impl OverrideWorkbenchSheet {
                         this.loading = false;
                         match result {
                             Ok(content) => {
+                                this.large_file_mode = is_large_document(&content);
+                                if this.large_file_mode {
+                                    this.soft_wrap = false;
+                                }
                                 this.editor_state = create_editor_state(
                                     tab.language(),
                                     content,
@@ -666,6 +694,9 @@ impl OverrideWorkbenchSheet {
                                     window,
                                     cx,
                                 );
+                                if this.soft_wrap {
+                                    set_soft_wrap(&this.editor_state, true, window, cx);
+                                }
                                 clear_diagnostics(&this.editor_state, cx);
                             }
                             Err(err) => {
@@ -794,6 +825,7 @@ impl OverrideWorkbenchSheet {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let readonly = self.active_tab.is_readonly();
         let controls_disabled = self.busy || self.loading;
 
@@ -860,11 +892,38 @@ impl OverrideWorkbenchSheet {
         let weak_copy = cx.weak_entity();
         let weak_open = cx.weak_entity();
 
+        let weak_wrap = cx.weak_entity();
         let right = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0))
+            .when(self.large_file_mode, |this| {
+                this.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(tokens.secondary_container)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_secondary_container)
+                        .child(rust_i18n::t!("profiles.workbench.large_file_badge").into_owned()),
+                )
+            })
+            .child(
+                IconToggleButton::standard(
+                    "workbench-word-wrap-btn",
+                    rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned(),
+                    symbol_icon(Symbol::WRAP_TEXT),
+                    self.soft_wrap,
+                )
+                .on_change(move |_, window, cx| {
+                    let _ = weak_wrap.update(cx, |this, cx| {
+                        this.toggle_soft_wrap(window, cx);
+                    });
+                }),
+            )
             .child(
                 IconButton::new(
                     "workbench-search-btn",

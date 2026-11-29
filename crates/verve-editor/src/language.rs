@@ -122,7 +122,7 @@ impl LanguageProvider for VerveLanguageProvider {
 
     fn syntax_context_provider(&self, name: &str) -> Option<Rc<dyn SyntaxContextProvider>> {
         let lang = EditorLanguage::from_name(name)?;
-        TreeSitterSyntaxContext::new(lang.grammar())
+        TreeSitterSyntaxContext::for_language(lang)
             .map(|provider| Rc::new(provider) as Rc<dyn SyntaxContextProvider>)
     }
 }

@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+### UI & UX
+
+- Optimized `verve-editor` for 10,000+ line Mihomo subscription YAMLs: defaulted code editors to horizontal scrolling (`soft_wrap(false)`) with a workbench word-wrap toggle (`IconToggleButton`) and **Large file mode** badge, disabled per-frame full-document OS accessibility value cloning above `32 KiB`, replaced YAML/large-file `SyntaxContext` full reparsing with O(single-line) scanning, cached `MaterialHighlightTheme` and `QueryCursor` + viewport style spans, and added a zero-AST viewport-only `FastYamlHighlighter` with top-level indent folding for large YAML documents (`> 1,500` lines or `> 96 KiB`).
+
 ## 0.0.4 - 2026-11-29
 
 ### Core & Kernel
