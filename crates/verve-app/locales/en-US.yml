@@ -265,7 +265,6 @@ profiles:
     tab_global_script: "Global Script"
     tab_runtime: "Active YAML"
     readonly_badge: "Read-only"
-    large_file_badge: "Large file mode"
     global_merge_toggle: "Enable Global Merge"
     global_script_toggle: "Enable Global Script"
     save_apply_btn: "Save & Apply"

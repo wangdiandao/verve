@@ -509,6 +509,47 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         assert!(sheet.read(cx).console_logs().is_empty());
         assert!(sheet.read(cx).editor_state().read(cx).search_session().open);
         let _ = window.draw(cx);
+
+        // Verify flush sheet header alignment and single-row read-only toolbar alignment.
+        let header = gpui_base::test_support::find(window, &[], &"sheet-header".into())
+            .expect("sheet-header observed");
+        let body = gpui_base::test_support::find(window, &[], &"override-workbench-sheet".into())
+            .expect("override-workbench-sheet observed");
+        let badge = gpui_base::test_support::find(window, &[], &"workbench-readonly-badge".into())
+            .expect("workbench-readonly-badge observed");
+        let wrap_btn =
+            gpui_base::test_support::find(window, &[], &"workbench-word-wrap-btn".into())
+                .expect("workbench-word-wrap-btn observed");
+        let open_btn =
+            gpui_base::test_support::find(window, &[], &"workbench-open-external-btn".into())
+                .expect("workbench-open-external-btn observed");
+
+        assert!(
+            (f32::from(body.bounds().origin.x) - f32::from(header.bounds().origin.x)).abs() <= 1.5,
+            "workbench body left edge ({:?}) must align flush with sheet header ({:?})",
+            body.bounds().origin.x,
+            header.bounds().origin.x
+        );
+        assert!(
+            (f32::from(badge.bounds().origin.x) - f32::from(body.bounds().origin.x)).abs() <= 1.5,
+            "readonly badge left edge ({:?}) must align flush with workbench body ({:?})",
+            badge.bounds().origin.x,
+            body.bounds().origin.x
+        );
+        assert!(
+            (f32::from(badge.bounds().center().y) - f32::from(wrap_btn.bounds().center().y)).abs()
+                <= 4.0,
+            "readonly badge ({:?}) and word-wrap button ({:?}) must share the same toolbar row",
+            badge.bounds().center().y,
+            wrap_btn.bounds().center().y
+        );
+        assert!(
+            open_btn.bounds().origin.x > badge.bounds().origin.x
+                && (f32::from(open_btn.bounds().center().y) - f32::from(badge.bounds().center().y))
+                    .abs()
+                    <= 4.0,
+            "trailing toolbar icons must sit on the same row to the right of the readonly badge"
+        );
     })
     .unwrap();
 
