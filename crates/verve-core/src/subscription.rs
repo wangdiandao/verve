@@ -9,7 +9,7 @@ use percent_encoding::percent_decode_str;
 use crate::error::CoreError;
 
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(20);
-const SUBSCRIPTION_USER_AGENT: &str = "Verve/0.0.3 (clash.meta)";
+const SUBSCRIPTION_USER_AGENT: &str = concat!("Verve/", env!("CARGO_PKG_VERSION"), " (clash.meta)");
 const MAX_PROFILE_ID_LEN: usize = 32;
 
 /// Parsed traffic usage and expiration metadata from the `subscription-userinfo` response header.
