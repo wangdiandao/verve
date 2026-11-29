@@ -4,12 +4,27 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+## 0.0.4 - 2026-11-29
+
 ### Core & Kernel
 
 - Decoupled `mihomo -t` configuration preflight timeout (`DEFAULT_PREFLIGHT_TIMEOUT`, 60s) from the 5s IPC `request_timeout` in `MihomoKernelConfig` and `MihomoCoordinatorBuilder`, and clarified timeout diagnostics so first-time GeoIP/GeoSite database or remote provider downloads do not prematurely fail profile activation.
+- Extended `ProfileSource::Remote` (`verve-config`) with per-profile fetch options (`use_proxy`, `user_agent`, `timeout_secs`), added `ConfigManager` global override and `active.yaml` helpers, and persisted `updated_at_unix_secs` in SQLite even when remote subscriptions omit `subscription-userinfo` headers.
+- Extended `ConnectionInfo` (`source_ip`, `source_port`, `process`, `process_path`, `sniff_host`, instantaneous `upload_bps` / `download_bps`) and `ProxyProviderInfo` (optional subscription quota/expiry), added `ProxyKernel::{fetch_proxy_providers, health_check_proxy_provider}` implemented on `MihomoKernel`, and switched kernel log streaming to `/logs?level=debug` so all four log levels can be filtered live.
+- Fixed `TelemetryHub` clean-EOF reconnect while RAII `TelemetryLease` holders remain active, computed per-connection instantaneous transfer rates, added 60-second periodic auto-update scheduling for remote profiles, and added 15 `AppCoordinator` / `CommandBus` commands (`RefreshAllProfiles`, `UpdateProfileMeta`, `ReadOverrideContent`, `SaveOverrideContent`, `PreviewCompile`, `SetGlobalOverridesEnabled`, `ResolveOverrideFilePath`, `AddQuickRule`, `RemoveQuickRule`, `CloseConnection`, `ClearLogs`, `UpdateProvider`, `UpdateAllProviders`, `RefreshProxyProviders`, and `HealthCheckProxyProvider`).
+
+### Compiler & Overrides
+
+- Implemented the sandboxed `QuickJsScriptEngine` (`verve-compiler`, powered by `rquickjs`) executing `function main(config, profileName)` inside short-lived isolated runtimes with enforced memory/stack limits, wall-clock timeout interruption, bounded `console.{log,info,warn,error,debug}` capture, and line/column diagnostic extraction.
+- Added `CompilerPipeline::compile_report` preserving pre-error console logs and multi-diagnostic output across dry-run and commit paths, added `normalize_quick_rule` / `insert_quick_rule_dedup`, stripped leading UTF-8 BOMs during YAML parsing, and wired `QuickJsScriptEngine` as the default script engine (including the idle bootstrap fallback when Mihomo is not yet installed).
 
 ### UI & UX
 
+- Implemented **`verve-editor`** — a native Material Design 3 YAML/JavaScript code editor modeled directly on `gpui-component`'s `Editor` over `gpui-base` (without depending on `gpui-component`), featuring Rope editing, incremental Tree-sitter YAML/JS syntax highlighting and structural folding, M3-harmonized Light/Dark syntax palettes, baseline-aligned line-number gutter with fold chevrons, M3 search/replace bar, static Mihomo YAML/JS completions (`MihomoCompletionProvider`), and inline diagnostic squiggles, hover popovers, and jump-to-line navigation.
+- Upgraded the **Profiles** view (`verve-app`) with the 720px native `verve-editor` Override Workbench side sheet (raw YAML, per-profile and global Merge & JS Script with inline enable switches, read-only `active.yaml` preview, Save & Apply / dry-run Validate, starter templates, external OS editor launch, and embedded Diagnostics & Script Console panel), profile metadata editor side sheet (including collapsed-by-default advanced `User-Agent`/timeout settings), and batch **Update All** refresh.
+- Implemented the **Activity Center** (`verve-app`) with strict on-demand RAII `TelemetryLease` streaming (zero background idle streams on tab switch or navigation away): virtualized **Connections** table with search, `All`/`TCP`/`UDP` filter, sortable columns, pause/resume, single & batch close, 440px `ConnectionDetailSheet`, and right-click/action 420px `QuickRuleSheet`; virtualized **Rules** list with search, copy, and 460px `RuleProvidersSheet`; and virtualized monospace **Logs** stream with level filtering, search, pause, clear, and click-to-copy.
+- Added the **Proxy Providers** side sheet (`460px`) in the **Proxies** view with vehicle/quota metadata, expandable node latency lists, per-provider Health Check & Update, and Update All.
+- Updated `SideSheetHost` to pass `.max_width(width)` alongside `.extent(width)` with a distinct close-panel accessibility label (`shell.close_sheet`), and added `format_unix_time_hms_ms` and `format_elapsed_compact` helpers to `verve-ui-kit`.
 - Removed explanatory card subtitles, switch/input supporting helper subtexts, empty-state explanatory descriptions, and the static service privilege guidance banner across all desktop views (`Overview`, `Proxies`, `Profiles`, `Activity`, `Settings`) while keeping live status telemetry, validation errors, and destructive confirmation prompts.
 
 ## 0.0.3 - 2026-11-26
