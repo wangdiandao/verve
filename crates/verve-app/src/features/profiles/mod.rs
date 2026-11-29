@@ -1,8 +1,10 @@
 //! Profiles feature slice: remote subscription import, local YAML creation/file import,
-//! profile registry cards with quota & expiry telemetry, activation, refresh, deletion,
-//! and scoped detail / import side sheets.
+//! profile registry cards with quota, expiry & override badges, activation, batch refresh,
+//! deletion, native `verve-editor` override workbench, and profile metadata editor sheets.
 
+pub mod editor_sheet;
 pub mod import_sheet;
+pub mod meta_sheet;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,14 +18,23 @@ use gpui_material::{
     TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::DomainKind;
 use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
+use verve_core::{DomainKind, OverrideTarget};
 use verve_ui_kit::{
     EmptyState, HealthIndicator, KernelHealthState, MetricTile, SectionCard, format_bytes,
     format_unix_date, format_unix_datetime, theme_tokens,
 };
 
+pub use editor_sheet::{
+    OverrideWorkbenchScope, OverrideWorkbenchSheet, OverrideWorkbenchTab,
+    STARTER_JS_SCRIPT_TEMPLATE, STARTER_MERGE_YAML_TEMPLATE, WorkbenchPanelTab,
+    map_compile_diagnostics, open_file_in_os_editor,
+};
 pub use import_sheet::{DEFAULT_LOCAL_YAML_TEMPLATE, LocalImportMode, NewLocalProfileSheet};
+pub use meta_sheet::{
+    MAX_SUBSCRIPTION_TIMEOUT_SECS, MIN_SUBSCRIPTION_TIMEOUT_SECS, ParsedProfileMeta,
+    ProfileMetaFormError, ProfileMetaSheet, parse_profile_meta_form,
+};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
@@ -31,7 +42,9 @@ use crate::shell::sheet_host::{ConfirmDialogSpec, ShellHandle, SideSheetSpec};
 
 const EXPIRING_SOON_WINDOW_SECS: i64 = 7 * 86_400;
 const LOCAL_SHEET_WIDTH_PX: f32 = 440.0;
+const META_SHEET_WIDTH_PX: f32 = 440.0;
 const DETAIL_SHEET_WIDTH_PX: f32 = 420.0;
+const WORKBENCH_SHEET_WIDTH_PX: f32 = 720.0;
 
 /// Subscription expiration classification relative to the current Unix timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +98,15 @@ pub const fn classify_expiration(
     }
 }
 
+/// Formats a positive auto-update interval (in minutes) into a compact pill label (e.g. `60m`, `24h`).
+pub fn format_update_interval(mins: u32) -> String {
+    if mins >= 120 && mins.is_multiple_of(60) {
+        format!("{}h", mins / 60)
+    } else {
+        format!("{mins}m")
+    }
+}
+
 fn quota_tone(fraction: f32) -> SemanticTone {
     if fraction >= 0.95 {
         SemanticTone::Danger
@@ -110,6 +132,7 @@ pub struct ProfilesView {
     scroll: ScrollHandle,
     url_input: Option<Entity<TextFieldState>>,
     url_error: Option<String>,
+    refreshing_all: bool,
     _url_input_sub: Option<Subscription>,
     _store_sub: Subscription,
 }
@@ -137,9 +160,15 @@ impl ProfilesView {
             scroll: ScrollHandle::new(),
             url_input: None,
             url_error: None,
+            refreshing_all: false,
             _url_input_sub: None,
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns `true` while a batch "Update All" remote refresh is in progress.
+    pub const fn is_refreshing_all(&self) -> bool {
+        self.refreshing_all
     }
 
     /// Returns the inline remote URL validation error, if any.
@@ -195,6 +224,211 @@ impl ProfilesView {
             window,
             cx,
         );
+    }
+
+    /// Refreshes all registered remote profiles asynchronously and emits a summary toast.
+    ///
+    /// Returns `false` if no remote profiles exist or a batch refresh is already running.
+    pub fn refresh_all_remote_profiles(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refreshing_all {
+            return false;
+        }
+        let has_remote = self
+            .store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .any(|p| matches!(p.source, ProfileSource::Remote { .. }));
+        if !has_remote {
+            return false;
+        }
+
+        self.refreshing_all = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let result = commands.request_refresh_all_profiles().await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.refreshing_all = false;
+                        cx.notify();
+                    });
+                    match result {
+                        Ok(batch) => {
+                            if batch.failed.is_empty() {
+                                commands.notify_info(
+                                    rust_i18n::t!(
+                                        "profiles.update_all_success_toast",
+                                        updated = batch.updated.len()
+                                    )
+                                    .into_owned(),
+                                );
+                            } else {
+                                commands.notify_error(
+                                    rust_i18n::t!(
+                                        "profiles.update_all_partial_toast",
+                                        updated = batch.updated.len(),
+                                        failed = batch.failed.len()
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            commands.notify_error(err.to_string());
+                        }
+                    }
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Opens the global [`OverrideWorkbenchSheet`] (`720px` wide) in the shell's side sheet host.
+    pub fn open_global_overrides_sheet(
+        &mut self,
+        initial_tab: OverrideWorkbenchTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.clone();
+        let commands = self.commands.clone();
+        let title = rust_i18n::t!("profiles.workbench.global_title").into_owned();
+        let view =
+            cx.new(|cx| OverrideWorkbenchSheet::global(initial_tab, store, commands, window, cx));
+        self.shell.open_sheet(
+            SideSheetSpec::new(title, view.into()).width(px(WORKBENCH_SHEET_WIDTH_PX)),
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the [`OverrideWorkbenchSheet`] (`720px` wide) scoped to `profile_id`.
+    ///
+    /// Returns `false` if no registered profile matches `profile_id`.
+    pub fn open_profile_workbench(
+        &mut self,
+        profile_id: &str,
+        initial_tab: OverrideWorkbenchTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(entry) = self
+            .store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let store = self.store.clone();
+        let commands = self.commands.clone();
+        let title =
+            rust_i18n::t!("profiles.workbench.profile_title", name = entry.name).into_owned();
+        let view = cx.new(|cx| {
+            OverrideWorkbenchSheet::for_profile(
+                entry.id,
+                entry.name,
+                initial_tab,
+                store,
+                commands,
+                window,
+                cx,
+            )
+        });
+        self.shell.open_sheet(
+            SideSheetSpec::new(title, view.into()).width(px(WORKBENCH_SHEET_WIDTH_PX)),
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// Opens the [`ProfileMetaSheet`] (`440px` wide) to edit metadata for `profile_id`.
+    ///
+    /// Returns `false` if no registered profile matches `profile_id`.
+    pub fn open_profile_meta(
+        &mut self,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(entry) = self
+            .store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let commands = self.commands.clone();
+        let shell = self.shell.clone();
+        let title = rust_i18n::t!("profiles.meta_sheet.title", name = entry.name).into_owned();
+        let view = cx.new(|cx| ProfileMetaSheet::new(entry, commands, shell, window, cx));
+        self.shell.open_sheet(
+            SideSheetSpec::new(title, view.into()).width(px(META_SHEET_WIDTH_PX)),
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// Resolves `profile_id`'s raw YAML file path and launches it in the host OS default editor.
+    ///
+    /// Returns `false` if no registered profile matches `profile_id`.
+    pub fn open_profile_externally(
+        &mut self,
+        profile_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let exists = self
+            .store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .any(|p| p.id == profile_id);
+        if !exists {
+            return false;
+        }
+        let commands = self.commands.clone();
+        let target = OverrideTarget::ProfileRaw(profile_id.to_owned());
+        window
+            .spawn(cx, async move |_| {
+                match commands.resolve_override_file_path(target).await {
+                    Ok(path) => {
+                        if let Err(err) = open_file_in_os_editor(&path) {
+                            commands.notify_error(
+                                rust_i18n::t!(
+                                    "profiles.open_external_error",
+                                    error = err.to_string()
+                                )
+                                .into_owned(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        commands.notify_error(err.to_string());
+                    }
+                }
+            })
+            .detach();
+        true
     }
 
     /// Opens the scoped detail side sheet for the profile with `profile_id`.
@@ -307,6 +541,13 @@ impl Render for ProfilesView {
         let profiles = store.profiles().clone();
         let now_unix = current_unix_secs();
 
+        let has_remote_profiles = profiles
+            .profiles
+            .iter()
+            .any(|p| matches!(p.source, ProfileSource::Remote { .. }));
+
+        let weak_update_all = cx.weak_entity();
+        let weak_global_overrides = cx.weak_entity();
         let weak_new = cx.weak_entity();
         let page_header = div()
             .w_full()
@@ -324,17 +565,56 @@ impl Render for ProfilesView {
                     .child(rust_i18n::t!("profiles.title").into_owned()),
             )
             .child(
-                Button::new(
-                    "profiles-new-local-btn",
-                    rust_i18n::t!("profiles.new_local_btn").into_owned(),
-                )
-                .variant(ButtonVariant::FilledTonal)
-                .leading_icon(symbol_icon(Symbol::ADD))
-                .on_activate(move |window, cx| {
-                    let _ = weak_new.update(cx, |this, cx| {
-                        this.open_new_local_sheet(window, cx);
-                    });
-                }),
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new(
+                            "profiles-update-all-btn",
+                            rust_i18n::t!("profiles.update_all_btn").into_owned(),
+                        )
+                        .variant(ButtonVariant::Outlined)
+                        .leading_icon(symbol_icon(Symbol::SYNC))
+                        .disabled(!has_remote_profiles || self.refreshing_all)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_update_all.update(cx, |this, cx| {
+                                this.refresh_all_remote_profiles(window, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        Button::new(
+                            "profiles-global-overrides-btn",
+                            rust_i18n::t!("profiles.global_overrides_btn").into_owned(),
+                        )
+                        .variant(ButtonVariant::Outlined)
+                        .leading_icon(symbol_icon(Symbol::TUNE))
+                        .on_activate(move |window, cx| {
+                            let _ = weak_global_overrides.update(cx, |this, cx| {
+                                this.open_global_overrides_sheet(
+                                    OverrideWorkbenchTab::GlobalMerge,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                    )
+                    .child(
+                        Button::new(
+                            "profiles-new-local-btn",
+                            rust_i18n::t!("profiles.new_local_btn").into_owned(),
+                        )
+                        .variant(ButtonVariant::FilledTonal)
+                        .leading_icon(symbol_icon(Symbol::ADD))
+                        .on_activate(move |window, cx| {
+                            let _ = weak_new.update(cx, |this, cx| {
+                                this.open_new_local_sheet(window, cx);
+                            });
+                        }),
+                    ),
             );
 
         let mut url_field = TextField::outlined(
@@ -437,6 +717,76 @@ impl Render for ProfilesView {
             let header_activate_cmd = self.commands.clone();
             let header_activate_id = entry.id.clone();
 
+            let remote_interval_mins = match &entry.source {
+                ProfileSource::Remote {
+                    update_interval_mins,
+                    ..
+                } => update_interval_mins.filter(|&mins| mins > 0),
+                ProfileSource::Local => None,
+            };
+
+            let mut title_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.on_surface)
+                        .child(entry.name.clone()),
+                );
+
+            if let Some(mins) = remote_interval_mins {
+                title_row = title_row.child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(tokens.surface_container_high)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_surface_variant)
+                        .child(format_update_interval(mins)),
+                );
+            }
+
+            if entry.merge_file_name.is_some() {
+                title_row = title_row.child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(tokens.secondary_container)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_secondary_container)
+                        .child(rust_i18n::t!("profiles.badge.merge").into_owned()),
+                );
+            }
+
+            if entry.script_file_name.is_some() {
+                title_row = title_row.child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(tokens.tertiary_container)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_tertiary_container)
+                        .child(rust_i18n::t!("profiles.badge.script").into_owned()),
+                );
+            }
+
             let header = div()
                 .id(("profile-card-header", idx))
                 .w_full()
@@ -457,15 +807,7 @@ impl Render for ProfilesView {
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_base()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.on_surface)
-                                .child(entry.name.clone()),
-                        )
+                        .child(title_row)
                         .child(
                             div()
                                 .min_w_0()
@@ -535,20 +877,52 @@ impl Render for ProfilesView {
                 );
             }
 
-            let weak_detail = cx.weak_entity();
-            let detail_id = entry.id.clone();
+            let weak_workbench = cx.weak_entity();
+            let workbench_id = entry.id.clone();
             left_actions = left_actions.child(
                 Button::new(
-                    ("profile-inspect", idx),
-                    rust_i18n::t!("profiles.details_btn").into_owned(),
+                    ("profile-overrides", idx),
+                    rust_i18n::t!("profiles.overrides_btn").into_owned(),
                 )
                 .variant(ButtonVariant::Outlined)
+                .leading_icon(symbol_icon(Symbol::CODE))
                 .on_activate(move |window, cx| {
-                    let _ = weak_detail.update(cx, |this, cx| {
-                        this.open_profile_detail(&detail_id, window, cx);
+                    let _ = weak_workbench.update(cx, |this, cx| {
+                        this.open_profile_workbench(
+                            &workbench_id,
+                            OverrideWorkbenchTab::RawYaml,
+                            window,
+                            cx,
+                        );
                     });
                 }),
             );
+
+            let weak_meta = cx.weak_entity();
+            let meta_id = entry.id.clone();
+            let meta_btn = IconButton::new(
+                ("profile-meta", idx),
+                rust_i18n::t!("profiles.meta_btn").into_owned(),
+                symbol_icon(Symbol::EDIT),
+            )
+            .on_activate(move |window, cx| {
+                let _ = weak_meta.update(cx, |this, cx| {
+                    this.open_profile_meta(&meta_id, window, cx);
+                });
+            });
+
+            let weak_external = cx.weak_entity();
+            let external_id = entry.id.clone();
+            let open_external_btn = IconButton::new(
+                ("profile-open-external", idx),
+                rust_i18n::t!("profiles.open_external_btn").into_owned(),
+                symbol_icon(Symbol::OPEN_IN_NEW),
+            )
+            .on_activate(move |window, cx| {
+                let _ = weak_external.update(cx, |this, cx| {
+                    this.open_profile_externally(&external_id, window, cx);
+                });
+            });
 
             let weak_delete = cx.weak_entity();
             let delete_id = entry.id.clone();
@@ -564,6 +938,16 @@ impl Render for ProfilesView {
                 });
             });
 
+            let right_actions = div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(meta_btn)
+                .child(open_external_btn)
+                .child(delete_btn);
+
             let actions = div()
                 .w_full()
                 .flex()
@@ -572,7 +956,7 @@ impl Render for ProfilesView {
                 .justify_between()
                 .gap(px(8.0))
                 .child(left_actions)
-                .child(div().flex_none().child(delete_btn));
+                .child(right_actions);
 
             let mut card = div()
                 .id(("profile-card", idx))
@@ -988,5 +1372,15 @@ mod tests {
             validate_profile_yaml(DEFAULT_LOCAL_YAML_TEMPLATE).is_ok(),
             "DEFAULT_LOCAL_YAML_TEMPLATE must pass verve_core::validate_profile_yaml"
         );
+    }
+
+    #[test]
+    fn format_update_interval_formats_minutes_and_hours() {
+        assert_eq!(format_update_interval(15), "15m");
+        assert_eq!(format_update_interval(60), "60m");
+        assert_eq!(format_update_interval(90), "90m");
+        assert_eq!(format_update_interval(120), "2h");
+        assert_eq!(format_update_interval(1440), "24h");
+        assert_eq!(format_update_interval(150), "150m");
     }
 }
