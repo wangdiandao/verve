@@ -6,10 +6,11 @@ pub mod editor_sheet;
 pub mod import_sheet;
 pub mod meta_sheet;
 
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
     prelude::FluentBuilder, px,
 };
@@ -19,7 +20,7 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
-use verve_core::{DomainKind, OverrideTarget};
+use verve_core::{DomainKind, OverrideTarget, ProfilesSlice};
 use verve_ui_kit::{
     EmptyState, HealthIndicator, KernelHealthState, MetricTile, SectionCard, format_bytes,
     format_unix_date, format_unix_datetime, theme_tokens,
@@ -133,6 +134,7 @@ pub struct ProfilesView {
     url_input: Option<Entity<TextFieldState>>,
     url_error: Option<String>,
     refreshing_all: bool,
+    pending_refresh_ids: HashSet<String>,
     _url_input_sub: Option<Subscription>,
     _store_sub: Subscription,
 }
@@ -161,6 +163,7 @@ impl ProfilesView {
             url_input: None,
             url_error: None,
             refreshing_all: false,
+            pending_refresh_ids: HashSet::new(),
             _url_input_sub: None,
             _store_sub: store_sub,
         }
@@ -169,6 +172,58 @@ impl ProfilesView {
     /// Returns `true` while a batch "Update All" remote refresh is in progress.
     pub const fn is_refreshing_all(&self) -> bool {
         self.refreshing_all
+    }
+
+    /// Returns `true` while `profile_id` has an in-flight subscription refresh.
+    #[must_use]
+    pub fn is_profile_refreshing(&self, profile_id: &str, cx: &App) -> bool {
+        self.is_profile_refreshing_in_slice(profile_id, self.store.read(cx).profiles())
+    }
+
+    fn is_profile_refreshing_in_slice(&self, profile_id: &str, profiles: &ProfilesSlice) -> bool {
+        self.pending_refresh_ids.contains(profile_id)
+            || profiles.refreshing_profile_ids.contains(profile_id)
+    }
+
+    /// Refreshes remote profile `profile_id` asynchronously, suppressing duplicate triggers
+    /// while a refresh for that profile is already in flight.
+    ///
+    /// Returns `false` if the profile is already refreshing.
+    pub fn refresh_profile(
+        &mut self,
+        profile_id: impl Into<String>,
+        profile_name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let profile_id = profile_id.into();
+        if self.is_profile_refreshing_in_slice(&profile_id, self.store.read(cx).profiles()) {
+            return false;
+        }
+
+        self.pending_refresh_ids.insert(profile_id.clone());
+        cx.notify();
+
+        let commands = self.commands.clone();
+        commands.notify_info(
+            rust_i18n::t!("profiles.refreshing_toast", name = profile_name.into()).into_owned(),
+        );
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let result = commands.request_refresh_profile(profile_id.clone()).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.pending_refresh_ids.remove(&profile_id);
+                        cx.notify();
+                    });
+                    if let Err(err) = result {
+                        commands.notify_error(err.to_string());
+                    }
+                });
+            })
+            .detach();
+        true
     }
 
     /// Returns the inline remote URL validation error, if any.
@@ -578,7 +633,8 @@ impl Render for ProfilesView {
                         )
                         .variant(ButtonVariant::Outlined)
                         .leading_icon(symbol_icon(Symbol::SYNC))
-                        .disabled(!has_remote_profiles || self.refreshing_all)
+                        .disabled(!has_remote_profiles)
+                        .loading(self.refreshing_all)
                         .on_activate(move |window, cx| {
                             let _ = weak_update_all.update(cx, |this, cx| {
                                 this.refresh_all_remote_profiles(window, cx);
@@ -857,7 +913,8 @@ impl Render for ProfilesView {
                 });
 
             if is_remote {
-                let refresh_cmd = self.commands.clone();
+                let is_refreshing = self.is_profile_refreshing_in_slice(&entry.id, &profiles);
+                let weak_refresh = cx.weak_entity();
                 let refresh_id = entry.id.clone();
                 let refresh_name = entry.name.clone();
                 left_actions = left_actions.child(
@@ -867,12 +924,16 @@ impl Render for ProfilesView {
                     )
                     .variant(ButtonVariant::Outlined)
                     .leading_icon(symbol_icon(Symbol::REFRESH))
-                    .on_activate(move |_, _| {
-                        refresh_cmd.refresh_profile(refresh_id.clone());
-                        refresh_cmd.notify_info(
-                            rust_i18n::t!("profiles.refreshing_toast", name = refresh_name)
-                                .into_owned(),
-                        );
+                    .loading(is_refreshing)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_refresh.update(cx, |this, cx| {
+                            this.refresh_profile(
+                                refresh_id.clone(),
+                                refresh_name.clone(),
+                                window,
+                                cx,
+                            );
+                        });
                     }),
                 );
             }

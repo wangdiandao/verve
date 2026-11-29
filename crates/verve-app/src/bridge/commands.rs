@@ -4,7 +4,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use verve_core::config::TunConfig;
+use verve_core::config::{ProfileEntry, TunConfig};
 use verve_core::kernel::{ProviderKind, ProxyMode};
 use verve_core::{
     BatchRefreshResult, CommandBus, CoreError, OverrideCompileReport, OverrideTarget,
@@ -476,6 +476,17 @@ impl CommandDispatcher {
     ) -> Result<PathBuf, CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.resolve_override_file_path(target).await })
+            .await
+    }
+
+    /// Re-fetches and validates an existing remote subscription profile on Tokio and awaits completion.
+    pub async fn request_refresh_profile(
+        &self,
+        profile_id: impl Into<String>,
+    ) -> Result<ProfileEntry, CoreError> {
+        let bus = self.bus.clone();
+        let profile_id = profile_id.into();
+        self.call_on_tokio(async move { bus.refresh_profile(profile_id).await })
             .await
     }
 
