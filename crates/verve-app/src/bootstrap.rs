@@ -202,6 +202,7 @@ pub fn run_desktop_app() {
                 ),
                 cx,
             );
+            verve_editor::init(cx);
 
             let store = cx.new(|cx| UiStore::new(snapshots, telemetry, tokio_handle.clone(), cx));
             let commands = CommandDispatcher::new(bus, tokio_handle);

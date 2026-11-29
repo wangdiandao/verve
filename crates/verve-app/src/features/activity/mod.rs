@@ -10,6 +10,7 @@ use verve_core::kernel::TelemetryKind;
 use verve_ui_kit::{EmptyState, SectionCard, format_bytes, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
+use crate::shell::ShellHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityTab {
@@ -32,6 +33,7 @@ impl ActivityTab {
 pub struct ActivityView {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
+    _shell: ShellHandle,
     active_tab: ActivityTab,
     scroll: ScrollHandle,
     active_lease: Option<UiTelemetryLease>,
@@ -43,6 +45,7 @@ impl ActivityView {
     pub fn new(
         store: Entity<UiStore>,
         commands: CommandDispatcher,
+        shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
         let initial_lease = Some(store.read(cx).acquire_telemetry(TelemetryKind::Connections));
@@ -55,6 +58,7 @@ impl ActivityView {
         Self {
             store,
             commands,
+            _shell: shell,
             active_tab: ActivityTab::Connections,
             scroll: ScrollHandle::new(),
             active_lease: initial_lease,

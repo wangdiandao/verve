@@ -1,5 +1,10 @@
 //! Proxies feature slice: routing mode selector, global search, collapsible proxy groups,
-//! per-group sorting/locating/batch latency probing, and adaptive multi-column node grid.
+//! per-group sorting/locating/batch latency probing, adaptive multi-column node grid, and
+//! external proxy providers side sheet.
+
+pub mod providers_sheet;
+
+pub use providers_sheet::ProxyProvidersSheet;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -10,7 +15,7 @@ use gpui::{
     Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_material::{
-    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
+    Badge, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
     IconButton, TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
@@ -19,11 +24,12 @@ use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode};
 use verve_ui_kit::{EmptyState, LatencyBadge, ThemeTokens, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
-use crate::shell::ShellHandle;
 use crate::shell::nav::symbol_icon;
+use crate::shell::{ShellHandle, SideSheetSpec};
 
 const DEFAULT_DELAY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
-const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
+const PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
 
 /// Ordering strategy applied to members within a proxy group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -183,7 +189,7 @@ fn fuzzy_subsequence_match(haystack_lower: &str, needle_lower: &str) -> bool {
     false
 }
 
-fn resolve_delay_test_url(configured: &str) -> String {
+pub(crate) fn resolve_delay_test_url(configured: &str) -> String {
     let trimmed = configured.trim();
     if trimmed.is_empty() {
         DEFAULT_DELAY_TEST_URL.to_owned()
@@ -210,7 +216,7 @@ fn localized_group_kind(kind: &ProxyGroupKind) -> String {
 pub struct ProxiesView {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
-    _shell: ShellHandle,
+    shell: ShellHandle,
     scroll: ScrollHandle,
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
@@ -240,7 +246,7 @@ impl ProxiesView {
         Self {
             store,
             commands,
-            _shell: shell,
+            shell,
             scroll: ScrollHandle::new(),
             search_state: None,
             _search_sub: None,
@@ -250,6 +256,28 @@ impl ProxiesView {
             highlighted_target: None,
             _store_sub: store_sub,
         }
+    }
+
+    /// Opens the scoped [`ProxyProvidersSheet`] in the shell's right-hand side sheet host
+    /// and refreshes external proxy providers if the kernel is running.
+    pub fn open_providers_sheet(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ProxyProvidersSheet> {
+        let store = self.store.clone();
+        let commands = self.commands.clone();
+        let title = rust_i18n::t!("proxies.providers.title").into_owned();
+        let sheet = cx.new(|cx| ProxyProvidersSheet::new(store, commands, cx));
+        self.shell.open_sheet(
+            SideSheetSpec::new(title, sheet.clone().into()).width(px(PROVIDERS_SHEET_WIDTH_PX)),
+            window,
+            cx,
+        );
+        if self.store.read(cx).runtime().kernel_running {
+            self.commands.refresh_proxy_providers();
+        }
+        sheet
     }
 
     /// Returns `true` when the named proxy group is currently collapsed.
@@ -902,6 +930,24 @@ impl Render for ProxiesView {
             .min_height(px(40.0)),
         );
 
+        let provider_count = proxies.providers.len();
+        let providers_view = cx.weak_entity();
+        let mut providers_btn = Button::new(
+            "proxies-providers",
+            rust_i18n::t!("proxies.providers.button").into_owned(),
+        )
+        .variant(ButtonVariant::Outlined)
+        .leading_icon(symbol_icon(Symbol::CLOUD_DOWNLOAD))
+        .on_activate(move |window, cx| {
+            let _ = providers_view.update(cx, |this, cx| {
+                this.open_providers_sheet(window, cx);
+            });
+        });
+        if provider_count > 0 {
+            providers_btn =
+                providers_btn.trailing_icon(Badge::standalone_count(provider_count, 99));
+        }
+
         let test_all_commands = self.commands.clone();
         let test_all_url = delay_url.clone();
         let test_all_btn = Button::new(
@@ -940,6 +986,7 @@ impl Render for ProxiesView {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .child(providers_btn)
                         .child(test_all_btn)
                         .child(refresh_btn),
                 ),
