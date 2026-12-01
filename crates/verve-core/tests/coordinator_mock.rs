@@ -82,6 +82,7 @@ impl Default for MockState {
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("hk-01".into()),
+                fixed: None,
                 all: vec!["hk-01".into(), "jp-01".into(), "DIRECT".into()],
                 hidden: false,
             }],
@@ -351,6 +352,7 @@ async fn snapshot_store_preserves_untouched_arc_pointers_and_revisions() {
             name: "Proxy".into(),
             kind: ProxyGroupKind::Select,
             now: None,
+            fixed: None,
             all: vec!["DIRECT".into()],
             hidden: false,
         });

@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use percent_encoding::percent_decode_str;
@@ -79,9 +80,12 @@ pub trait SubscriptionFetcher: Send + Sync {
 }
 
 /// Production [`SubscriptionFetcher`] backed by `reqwest` over `rustls-tls`.
+///
+/// The default HTTP client is initialized lazily on first use so desktop cold start
+/// pays zero TLS/root-certificate setup cost.
 #[derive(Debug, Clone)]
 pub struct ReqwestSubscriptionFetcher {
-    client: reqwest::Client,
+    client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl Default for ReqwestSubscriptionFetcher {
@@ -91,14 +95,21 @@ impl Default for ReqwestSubscriptionFetcher {
 }
 
 impl ReqwestSubscriptionFetcher {
-    /// Creates a new [`ReqwestSubscriptionFetcher`] with a 20s timeout and Mihomo-compatible User-Agent.
+    /// Creates a new [`ReqwestSubscriptionFetcher`] with a lazy 20s-timeout client and Mihomo-compatible User-Agent.
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(SUBSCRIPTION_TIMEOUT)
-            .user_agent(SUBSCRIPTION_USER_AGENT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        Self {
+            client: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn default_client(&self) -> &reqwest::Client {
+        self.client.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(SUBSCRIPTION_TIMEOUT)
+                .user_agent(SUBSCRIPTION_USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
     }
 
     fn build_client(&self, options: &FetchOptions) -> Result<reqwest::Client, CoreError> {
@@ -109,7 +120,7 @@ impl ReqwestSubscriptionFetcher {
             .filter(|s| !s.is_empty());
 
         if !options.use_proxy && custom_ua.is_none() && options.timeout == SUBSCRIPTION_TIMEOUT {
-            return Ok(self.client.clone());
+            return Ok(self.default_client().clone());
         }
 
         let mut builder = reqwest::Client::builder()

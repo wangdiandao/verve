@@ -34,6 +34,14 @@ pub enum CoreError {
     #[error("update check error: {0}")]
     UpdateCheck(String),
 
+    /// On-demand egress IP lookup failed.
+    #[error("exit IP lookup error: {0}")]
+    ExitIp(String),
+
+    /// Diagnostic preview, redaction, ZIP bundle, or log export error.
+    #[error("diagnostics error: {0}")]
+    Diagnostics(String),
+
     /// Requested profile identifier does not exist in `SyncableConfig`.
     #[error("profile `{0}` not found")]
     ProfileNotFound(String),

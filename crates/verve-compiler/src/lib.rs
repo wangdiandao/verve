@@ -63,6 +63,7 @@ mod tests {
                 tun: TunInjectionConfig::default(),
                 unified_delay: false,
                 dns: verve_config::DnsConfig::default(),
+                external_controller: verve_config::ExternalControllerConfig::default(),
             },
         }
     }
@@ -254,6 +255,7 @@ rules:
             },
             unified_delay: true,
             dns: verve_config::DnsConfig::default(),
+            external_controller: verve_config::ExternalControllerConfig::default(),
         };
 
         let compiled = CompilerPipeline::default()
@@ -751,5 +753,109 @@ rules:
             .expect_err("malformed DNS YAML must fail");
         assert_eq!(err.stage, "runtime-injection");
         assert!(err.line.is_some());
+    }
+
+    #[test]
+    fn runtime_injection_strips_external_controller_when_disabled_and_injects_when_enabled() {
+        let raw_profile = r#"
+external-controller: 0.0.0.0:9090
+secret: leaked-raw-sub-secret
+external-controller-cors:
+  allow-origins:
+    - "*"
+  allow-private-network: true
+rules:
+  - MATCH,DIRECT
+"#;
+
+        // 1. Disabled by default: strips external-controller, secret, and external-controller-cors.
+        let ctx_disabled = base_context();
+        let compiled_disabled = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx_disabled)
+            .expect("disabled external controller must compile");
+        assert!(
+            compiled_disabled
+                .document
+                .get("external-controller")
+                .is_none()
+        );
+        assert!(compiled_disabled.document.get("secret").is_none());
+        assert!(
+            compiled_disabled
+                .document
+                .get("external-controller-cors")
+                .is_none()
+        );
+        assert_eq!(
+            compiled_disabled.document["external-controller-pipe"],
+            json!(r"\\.\pipe\verve-test")
+        );
+
+        // 2. Enabled with valid config: injects external-controller, secret, and CORS alongside pipe.
+        let mut ctx_enabled = base_context();
+        ctx_enabled.runtime.external_controller = verve_config::ExternalControllerConfig {
+            enabled: true,
+            listen_addr: " 127.0.0.1:9095 ".into(),
+            secret: "StrongSecret#2026".into(),
+            cors_allow_origins: vec![
+                "https://metacubex.github.io".into(),
+                "  http://127.0.0.1:3000  ".into(),
+            ],
+            cors_allow_private_network: true,
+        };
+        let compiled_enabled = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx_enabled)
+            .expect("valid external controller must compile");
+        assert_eq!(
+            compiled_enabled.document["external-controller"],
+            json!("127.0.0.1:9095")
+        );
+        assert_eq!(
+            compiled_enabled.document["secret"],
+            json!("StrongSecret#2026")
+        );
+        assert_eq!(
+            compiled_enabled.document["external-controller-cors"]["allow-origins"],
+            json!(["https://metacubex.github.io", "http://127.0.0.1:3000"])
+        );
+        assert_eq!(
+            compiled_enabled.document["external-controller-cors"]["allow-private-network"],
+            json!(true)
+        );
+        assert_eq!(
+            compiled_enabled.document["external-controller-pipe"],
+            json!(r"\\.\pipe\verve-test")
+        );
+
+        // 3. Enabled with invalid secret emits structured CompileDiagnostic without echoing raw secret.
+        let mut ctx_invalid_secret = base_context();
+        ctx_invalid_secret.runtime.external_controller = verve_config::ExternalControllerConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:9090".into(),
+            secret: "short".into(),
+            cors_allow_origins: Vec::new(),
+            cors_allow_private_network: false,
+        };
+        let err = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx_invalid_secret)
+            .expect_err("short external controller secret must fail");
+        assert_eq!(err.stage, "runtime-injection");
+        assert!(err.message.contains("external_controller.secret"));
+        assert!(!err.message.contains("short"));
+
+        // 4. Enabled with invalid listen_addr emits structured CompileDiagnostic.
+        let mut ctx_invalid_addr = base_context();
+        ctx_invalid_addr.runtime.external_controller = verve_config::ExternalControllerConfig {
+            enabled: true,
+            listen_addr: "not-a-socket".into(),
+            secret: "StrongSecret#2026".into(),
+            cors_allow_origins: Vec::new(),
+            cors_allow_private_network: false,
+        };
+        let addr_err = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx_invalid_addr)
+            .expect_err("invalid listen_addr must fail");
+        assert_eq!(addr_err.stage, "runtime-injection");
+        assert!(addr_err.message.contains("external_controller.listen_addr"));
     }
 }

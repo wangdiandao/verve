@@ -74,6 +74,7 @@ fn unique_endpoint(prefix: &str) -> ControlEndpoint {
 #[derive(Debug, Default)]
 struct MockState {
     selected_proxy: String,
+    unfixed_groups: Vec<String>,
     mode: String,
     reloaded_paths: Vec<String>,
     updated_providers: Vec<(String, String)>,
@@ -217,6 +218,14 @@ async fn handle_http_request(
             if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
                 state.lock().expect("lock").selected_proxy = name.to_string();
             }
+            (StatusCode::NO_CONTENT, String::new())
+        }
+        ("DELETE", "/proxies/Proxy%20%E8%8A%82%E7%82%B9") => {
+            state
+                .lock()
+                .expect("lock")
+                .unfixed_groups
+                .push("Proxy 节点".into());
             (StatusCode::NO_CONTENT, String::new())
         }
         ("GET", pq) if pq.starts_with("/proxies/%E9%A6%99%E6%B8%AF%2001%2FVIP/delay?") => {
@@ -570,6 +579,31 @@ async fn mock_ipc_rest_control_plane_round_trip() {
         .await
         .expect("select_proxy succeeds");
     assert_eq!(state.lock().expect("lock").selected_proxy, "tokyo-01");
+
+    kernel
+        .unfix_proxy("Proxy 节点")
+        .await
+        .expect("unfix_proxy succeeds");
+    assert_eq!(
+        state.lock().expect("lock").unfixed_groups,
+        vec!["Proxy 节点".to_string()]
+    );
+
+    // Dynamic secret rotation: wrong secret gets 401, restoring matching secret succeeds again.
+    kernel.set_secret(Some("wrong-secret".into()));
+    let auth_err = kernel
+        .fetch_version()
+        .await
+        .expect_err("wrong rotated secret must fail with 401");
+    assert!(auth_err.to_string().contains("401"));
+    kernel.set_secret(Some("test-secret".into()));
+    assert_eq!(
+        kernel
+            .fetch_version()
+            .await
+            .expect("restored secret succeeds"),
+        "v1.19.33"
+    );
 
     let delay = kernel
         .test_delay(

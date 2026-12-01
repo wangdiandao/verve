@@ -8,10 +8,10 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use model::{
-    ConfigDiagnostic, ConnectionInfo, ControlEndpoint, KernelCapabilities, KernelError, LogEntry,
-    LogLevel, MemorySample, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode,
-    ProxyProviderInfo, ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, TelemetryEvent,
-    TelemetryKind, TelemetryStream, TrafficSample,
+    ClosedConnectionInfo, ConfigDiagnostic, ConnectionInfo, ControlEndpoint, KernelCapabilities,
+    KernelError, LogEntry, LogLevel, MemorySample, ProviderKind, ProxyGroup, ProxyGroupKind,
+    ProxyMode, ProxyNode, ProxyProviderInfo, ProxyTopology, RuleEntry, RuleProviderInfo,
+    RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream, TrafficSample,
 };
 pub use supervisor::{
     DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor, RemoteKernelStatus,
@@ -64,6 +64,17 @@ pub trait ProxyKernel: Send + Sync + 'static {
         group: &str,
         name: &str,
     ) -> impl Future<Output = Result<(), KernelError>> + Send;
+
+    /// Clears a manual pin (`fixed` override) on an automated proxy group.
+    fn unfix_proxy(&self, group: &str) -> impl Future<Output = Result<(), KernelError>> + Send {
+        let _ = group;
+        async { Ok(()) }
+    }
+
+    /// Updates the optional Bearer secret used on subsequent controller IPC requests and streams.
+    fn set_secret(&self, secret: Option<String>) {
+        let _ = secret;
+    }
 
     /// Measures round-trip latency (in milliseconds) of proxy `name` against `url`.
     fn test_delay(
@@ -126,6 +137,7 @@ mod tests {
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("tokyo-01".into()),
+                fixed: None,
                 all: vec!["tokyo-01".into(), "DIRECT".into()],
                 hidden: false,
             }],
@@ -167,6 +179,17 @@ mod tests {
         let decoded_event: TelemetryEvent =
             serde_json::from_str(&event_json).expect("event deserialization must succeed");
         assert_eq!(decoded_event, event);
+
+        if let TelemetryEvent::Connections { connections, .. } = decoded_event {
+            let closed = ClosedConnectionInfo {
+                info: connections[0].clone(),
+                closed_unix_ms: 1_700_000_005_000,
+            };
+            let closed_json = serde_json::to_string(&closed).expect("closed serialization");
+            let decoded_closed: ClosedConnectionInfo =
+                serde_json::from_str(&closed_json).expect("closed deserialization");
+            assert_eq!(decoded_closed, closed);
+        }
     }
 
     #[test]

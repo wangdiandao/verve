@@ -29,6 +29,7 @@ verve-kernel-mihomo.workspace = true
 verve-protocol.workspace = true
 verve-sync.workspace = true
 verve-sys.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

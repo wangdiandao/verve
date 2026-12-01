@@ -1,6 +1,7 @@
 //! `MihomoKernel` control-plane client implementing [`verve_kernel::ProxyKernel`].
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -52,17 +53,45 @@ pub struct MihomoKernelConfig {
 #[derive(Debug, Clone)]
 pub struct MihomoKernel {
     config: MihomoKernelConfig,
+    secret: Arc<RwLock<Option<String>>>,
+}
+
+fn normalize_secret(secret: Option<String>) -> Option<String> {
+    secret.filter(|s| !s.is_empty())
 }
 
 impl MihomoKernel {
     /// Creates a new [`MihomoKernel`] client from the supplied configuration.
     pub fn new(config: MihomoKernelConfig) -> Self {
-        Self { config }
+        let initial_secret = normalize_secret(config.secret.clone());
+        Self {
+            config,
+            secret: Arc::new(RwLock::new(initial_secret)),
+        }
     }
 
     /// Returns a reference to the underlying kernel configuration.
     pub fn config(&self) -> &MihomoKernelConfig {
         &self.config
+    }
+
+    /// Returns the currently active Bearer secret used for controller IPC requests and streams.
+    pub fn current_secret(&self) -> Option<String> {
+        self.secret
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Dynamically updates the Bearer secret sent on subsequent controller IPC requests and streams.
+    ///
+    /// Empty strings are normalized to `None` (no `Authorization` header).
+    pub fn set_secret(&self, secret: Option<String>) {
+        let mut guard = self
+            .secret
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = normalize_secret(secret);
     }
 
     /// Queries `GET /version` and returns Mihomo's reported version string.
@@ -137,9 +166,10 @@ impl MihomoKernel {
             None => None,
         };
 
+        let secret = self.current_secret();
         send_http_request(
             &self.config.endpoint,
-            self.config.secret.as_deref(),
+            secret.as_deref(),
             timeout,
             method,
             path_and_query,
@@ -315,6 +345,21 @@ impl ProxyKernel for MihomoKernel {
             .await
     }
 
+    async fn unfix_proxy(&self, group: &str) -> Result<(), KernelError> {
+        let path = format!("/proxies/{}", encode_segment(group));
+        self.request_empty(
+            Method::DELETE,
+            &path,
+            None::<&()>,
+            self.config.request_timeout,
+        )
+        .await
+    }
+
+    fn set_secret(&self, secret: Option<String>) {
+        MihomoKernel::set_secret(self, secret);
+    }
+
     async fn test_delay(
         &self,
         name: &str,
@@ -424,9 +469,10 @@ impl ProxyKernel for MihomoKernel {
             TelemetryKind::Logs => "/logs?level=debug",
         };
 
+        let secret = self.current_secret();
         let ws = open_websocket(
             &self.config.endpoint,
-            self.config.secret.as_deref(),
+            secret.as_deref(),
             self.config.request_timeout,
             path,
         )
@@ -491,4 +537,33 @@ fn telemetry_stream_from_ws(
         });
 
     Box::pin(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_secret_updates_shared_state_across_clones_and_normalizes_empty() {
+        let kernel = MihomoKernel::new(MihomoKernelConfig {
+            binary_path: PathBuf::from("mihomo"),
+            work_dir: PathBuf::from("."),
+            endpoint: ControlEndpoint::default_for_session("secret-unit"),
+            secret: Some("initial-secret".into()),
+            request_timeout: Duration::from_secs(2),
+            preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
+        });
+        let cloned = kernel.clone();
+        assert_eq!(kernel.current_secret().as_deref(), Some("initial-secret"));
+        assert_eq!(cloned.current_secret().as_deref(), Some("initial-secret"));
+
+        ProxyKernel::set_secret(&kernel, Some("rotated-secret-123".into()));
+        assert_eq!(
+            cloned.current_secret().as_deref(),
+            Some("rotated-secret-123")
+        );
+
+        kernel.set_secret(Some(String::new()));
+        assert_eq!(cloned.current_secret(), None);
+    }
 }

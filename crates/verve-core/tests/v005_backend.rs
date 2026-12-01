@@ -69,6 +69,7 @@ impl ProxyKernel for V005MockKernel {
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("node-a".into()),
+                fixed: None,
                 all: vec!["node-a".into(), "node-b".into(), "DIRECT".into()],
                 hidden: false,
             }],

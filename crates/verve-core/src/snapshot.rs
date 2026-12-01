@@ -9,9 +9,31 @@ use tokio::sync::broadcast;
 use verve_compiler::{CompileDiagnostic, StageLog};
 use verve_config::{LocalMachineConfig, ProfileEntry, ProfileUsage, SyncableConfig};
 use verve_kernel::{
-    ConnectionInfo, ControlEndpoint, LogEntry, ProxyGroup, ProxyMode, ProxyNode, ProxyProviderInfo,
-    RuleEntry, RuleProviderInfo, TrafficSample,
+    ClosedConnectionInfo, ConnectionInfo, ControlEndpoint, LogEntry, ProxyGroup, ProxyMode,
+    ProxyNode, ProxyProviderInfo, RuleEntry, RuleProviderInfo, TrafficSample,
 };
+
+mod serde_arc {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S, T>(value: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        (**value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        T::deserialize(deserializer).map(Arc::new)
+    }
+}
 
 /// Monotonically increasing per-domain slice revision counter.
 pub type Revision = u64;
@@ -182,19 +204,43 @@ pub struct ProfilesSlice {
     pub last_compile_logs: Vec<StageLog>,
 }
 
-/// Active connections, routing rules, rule providers, and bounded log buffer slice.
+/// Active connections, closed connection history, routing rules, rule providers,
+/// and bounded log buffer slice.
+///
+/// Each collection is stored behind an [`Arc`] with a dedicated sub-field revision counter
+/// (`connections_rev`, `closed_connections_rev`, `rules_rev`, `logs_rev`) so high-frequency
+/// mutations to one collection never deep-clone unrelated large collections such as 10,000+ rules.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ActivitySlice {
-    /// Monotonic revision for this slice.
+    /// Monotonic revision for this slice (bumped on any activity mutation).
     pub revision: Revision,
+    /// Monotonic revision bumped whenever `connections` changes.
+    #[serde(default)]
+    pub connections_rev: Revision,
+    /// Monotonic revision bumped whenever `closed_connections` changes.
+    #[serde(default)]
+    pub closed_connections_rev: Revision,
+    /// Monotonic revision bumped whenever `rules` or `rule_providers` changes.
+    #[serde(default)]
+    pub rules_rev: Revision,
+    /// Monotonic revision bumped whenever `logs` changes.
+    #[serde(default)]
+    pub logs_rev: Revision,
     /// Snapshot of currently tracked active connections.
-    pub connections: Vec<ConnectionInfo>,
+    #[serde(with = "serde_arc")]
+    pub connections: Arc<Vec<ConnectionInfo>>,
+    /// Bounded ring buffer of recently closed connections ordered oldest-to-newest (default cap 200).
+    #[serde(default, with = "serde_arc")]
+    pub closed_connections: Arc<VecDeque<ClosedConnectionInfo>>,
     /// Active routing rules loaded in the kernel.
-    pub rules: Vec<RuleEntry>,
+    #[serde(with = "serde_arc")]
+    pub rules: Arc<Vec<RuleEntry>>,
     /// Registered external rule providers.
-    pub rule_providers: Vec<RuleProviderInfo>,
+    #[serde(with = "serde_arc")]
+    pub rule_providers: Arc<Vec<RuleProviderInfo>>,
     /// Bounded ring buffer of recent kernel log entries ordered oldest-to-newest.
-    pub logs: VecDeque<LogEntry>,
+    #[serde(with = "serde_arc")]
+    pub logs: Arc<VecDeque<LogEntry>>,
 }
 
 /// Persisted syncable and machine-local configuration domain slice.
@@ -356,8 +402,9 @@ impl SnapshotStore {
         self.commit_and_notify(next, DomainKind::Profiles, revision)
     }
 
-    /// Mutates only [`ActivitySlice`], increments its revision, preserves the other five `Arc`
-    /// slice pointers, and broadcasts [`DomainKind::Activity`].
+    /// Mutates only [`ActivitySlice`], increments its revision and any changed sub-field revisions,
+    /// preserves untouched `Arc` collections and the other five `Arc` slice pointers, and broadcasts
+    /// [`DomainKind::Activity`].
     pub fn publish_activity(&self, mutate: impl FnOnce(&mut ActivitySlice)) -> Revision {
         let _guard = self
             .write_lock
@@ -366,6 +413,25 @@ impl SnapshotStore {
         let current = self.inner.load_full();
         let mut next_slice = (*current.activity).clone();
         mutate(&mut next_slice);
+
+        if !Arc::ptr_eq(&current.activity.connections, &next_slice.connections) {
+            next_slice.connections_rev += 1;
+        }
+        if !Arc::ptr_eq(
+            &current.activity.closed_connections,
+            &next_slice.closed_connections,
+        ) {
+            next_slice.closed_connections_rev += 1;
+        }
+        if !Arc::ptr_eq(&current.activity.rules, &next_slice.rules)
+            || !Arc::ptr_eq(&current.activity.rule_providers, &next_slice.rule_providers)
+        {
+            next_slice.rules_rev += 1;
+        }
+        if !Arc::ptr_eq(&current.activity.logs, &next_slice.logs) {
+            next_slice.logs_rev += 1;
+        }
+
         let revision = current.activity.revision + 1;
         next_slice.revision = revision;
 

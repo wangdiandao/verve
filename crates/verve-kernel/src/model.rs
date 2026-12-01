@@ -106,6 +106,9 @@ pub struct ProxyGroup {
     pub kind: ProxyGroupKind,
     /// Currently active member proxy or sub-group name, if known.
     pub now: Option<String>,
+    /// Manually pinned member proxy name on automated groups (`URLTest`/`Fallback`/`LoadBalance`), if any.
+    #[serde(default)]
+    pub fixed: Option<String>,
     /// Ordered list of member proxy or sub-group names.
     pub all: Vec<String>,
     /// Whether the group should be hidden from primary UI selectors.
@@ -265,6 +268,15 @@ pub struct ConnectionInfo {
     pub download_bps: u64,
     /// Connection start time in Unix epoch milliseconds.
     pub start_unix_ms: u64,
+}
+
+/// A previously active connection recorded after disappearing from live snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedConnectionInfo {
+    /// Final observed metadata and cumulative counters for the connection (rates zeroed).
+    pub info: ConnectionInfo,
+    /// Timestamp when the connection was observed as closed, in Unix epoch milliseconds.
+    pub closed_unix_ms: u64,
 }
 
 /// Point-in-time aggregate upload/download throughput sample.

@@ -72,6 +72,7 @@ impl Default for V004MockKernel {
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("hk-01".into()),
+                fixed: None,
                 all: vec!["hk-01".into(), "DIRECT".into()],
                 hidden: false,
             }],
@@ -840,11 +841,11 @@ async fn connections_logs_and_provider_commands_work_end_to_end() {
 
     // Seed connections and logs into snapshot, then test CloseConnection & ClearLogs.
     handle.snapshots().publish_activity(|activity| {
-        activity.connections = vec![
+        activity.connections = Arc::new(vec![
             sample_connection("c1", 10, 20),
             sample_connection("c2", 30, 40),
-        ];
-        activity.logs.push_back(LogEntry {
+        ]);
+        Arc::make_mut(&mut activity.logs).push_back(LogEntry {
             level: LogLevel::Debug,
             payload: "debug-entry".into(),
             timestamp_unix_ms: 1,
