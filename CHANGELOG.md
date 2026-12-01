@@ -4,6 +4,36 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+### Core & Kernel
+
+- Extended `SyncableConfig` (`verve-config`) with `HotkeysConfig`, opt-in `ExternalControllerConfig` (with strict secret strength and CORS validation), `confirm_on_exit`, `reorder_profiles`, and diagnostic secret redaction helpers (`to_sanitized_toml_string`, `sanitize_yaml_secrets`, `sanitize_url_credentials_and_query`).
+- Extended `ProxyGroup` (`verve-kernel` / `verve-kernel-mihomo`) with `fixed: Option<String>`, added `ClosedConnectionInfo`, implemented `ProxyKernel::unfix_proxy` (`DELETE /proxies/:group`) and runtime-updatable controller secrets (`ProxyKernel::set_secret`), and added `StateStore::remove_proxy_selection`.
+- Wired 11 new `AppCoordinator` / `CommandBus` commands (`LookupExitIp`, `UpdateExternalControllerSettings`, `UpdateHotkeys`, `ClearClosedConnections`, `BuildDiagnosticPreview`, `ExportDiagnosticBundle`, `ExportLogsText`, `UnfixProxy`, `ReorderProfiles`, `SetConfirmOnExit`, and `TrimIdleMemory`), strictly on-demand egress IP probing (`ExitIpLookup` / `ReqwestExitIpLookup` with zero background polling), sanitized diagnostic preview & atomic `.zip` bundle export (`system-info.json`, redacted `settings.toml` / `local.toml` / `active.yaml`, recent logs tail), and `OsEvent::HotkeyTriggered` dispatch.
+- Eliminated high-frequency `ActivitySlice` deep-cloning by wrapping `connections`, `closed_connections` (bounded 200-entry ring buffer), `rules`, `rule_providers`, and `logs` in `Arc` with dedicated sub-field revisions (`connections_rev`, `closed_connections_rev`, `rules_rev`, `logs_rev`); added batched log telemetry flushes, immediate `connections` release on last `Connections` lease drop, idle reconnect parking when stopped, lazy `reqwest::Client` initialization, and deferred expired-log cleanup.
+
+### Compiler & Overrides
+
+- Extended `RuntimeInjectionConfig` and `RuntimeInjectionStage` (`verve-compiler`) to strip `external-controller`, `secret`, and `external-controller-cors` when disabled, and validate and inject all three when the opt-in external TCP controller is enabled.
+- Deferred `VerveLanguageProvider` regex compilation (`verve-editor`) to lazy on-demand initialization so cold starts that do not open an editor pay zero regex compilation cost.
+
+### UI & UX
+
+- Added on-demand Exit IP lookup (IP, country/city, ISP, Proxy/Direct badge, loading/error states, zero auto-polling) to the **Overview** status bar, pinned/fixed indicator + **Unfix** action to automated **Proxies** group headers, and **Copy Subscription URL** + **Move Up / Move Down** profile reordering to **Profiles** cards.
+- Added **Active / Closed (`N`)** connection history switching (with read-only closed `ConnectionDetailSheet`, Quick Rule support, and Clear History) and **Export Logs (`.txt`)** / **Open Logs Directory** actions to the **Activity Center**, backed by sub-revision-cached index filtering/sorting and zero-clone row rendering for 10,000+ rules and connections.
+- Added collapsed-by-default **Advanced: External TCP Controller** settings (with masked secret + 32-character secret generator and CORS options) under **Kernel & Overrides**, **Confirm Before Exiting** and **Global Hotkeys** (5 core shortcuts with per-action conflict feedback) under **General & Appearance**, and **Preview Diagnostics** (`DiagnosticPreviewSheet` `SideSheet`) + **Export Diagnostic Bundle (`.zip`)** under **Data & Maintenance**, with 1:1 mirrored `en-US` / `zh-CN` localization.
+- Added zero-copy/shared `TrafficChart` & `MiniSparkline` data paths and cached Material theme/status tokens in `verve-ui-kit`, cached `symbol_icon()` SVG bytes, closed `SideSheetHost` on route navigation, filtered `AppShell` Activity repaints to connection-count changes, and scheduled a 300ms debounced `trim_idle_memory()` after window close.
+
+### System & Service
+
+- Implemented Windows global hotkeys (`GlobalHotkeyManager`, `HotkeyAction`, `HotkeySpec`, `HotkeySyncReport` backed by a lazy Win32 `RegisterHotKey` worker thread), sanitized local network interface snapshots (`collect_network_interfaces` via Win32 `GetAdaptersAddresses`), and Windows working-set trimming (`trim_process_working_set` via `SetProcessWorkingSetSize`) in `verve-sys`.
+- Optimized `verve-app` cold start and tray residency: moved `SingleInstanceGuard` acquisition before multi-thread Tokio runtime creation, cached tray icon/state updates in `verve-sys`, wired `HotkeyAction::ToggleWindow`, and added `ConfirmDialogHost` exit confirmation when `confirm_on_exit` is enabled.
+
+### Breaking & Migration
+
+- **Windows-only `0.1.0` delivery scope**: Scoped `0.1.0` deliverables, packaging, and release verification to **Windows** (`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`) while preserving cross-platform architectural boundaries for post-`0.1.0` macOS and Linux support.
+- **Frozen `verve-protocol` v1 IPC contract**: Formalized and froze the v1 length-prefixed `postcard` IPC wire format (`PROTOCOL_VERSION_V1 = 1`, `MIN_SUPPORTED_PROTOCOL_VERSION = 1`, `MAX_SUPPORTED_PROTOCOL_VERSION = 1`, enum discriminants, field ordering, and `UnsupportedVersion` negotiation) in [`crates/verve-protocol/CONTRACT_V1.md`](crates/verve-protocol/CONTRACT_V1.md) with wire-level golden vector tests.
+- **`verve-config` v1 forward migration guarantees**: Added deterministic forward migration guards for `settings.toml`, `local.toml`, and SQLite `state.db` (`PRAGMA user_version`), rejecting unknown future versions with `ConfigError::UnsupportedSchemaVersion` and creating atomic pre-migration `.v<old>.bak` backups before rewriting upgraded configs.
+
 ## 0.0.5 - 2026-12-01
 
 ### Core & Kernel

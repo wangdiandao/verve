@@ -215,7 +215,7 @@ crates/verve-app/src/
   - **可同步域 (`SyncableConfig`, `settings.toml`)**：代理策略、DNS 覆写策略、订阅与覆写源文件、外观/语言/热键偏好。备份与 WebDAV 仅同步此域，杜绝跨操作系统本机配置污染。
   - **本机环境域 (`LocalMachineConfig`, `local.toml`)**：窗口几何、本机内核路径、服务模式状态、TUN 网卡偏好、开机自启开关。
   - **运行元数据 (`state.db`, SQLite WAL)**：订阅流量与到期记录、各配置的节点选择记忆、延迟缓存。
-  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`。
+  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`。`verve-config` v1 向前迁移管线会对未知未来版本返回 `ConfigError::UnsupportedSchemaVersion`，在升级 `settings.toml` / `local.toml` 前原子生成 `.v<old>.bak` 预迁移备份，并通过 SQLite `PRAGMA user_version` 管理 `state.db` 架构迁移。
 
 ### 5.2 可插拔不可变配置编译管线 (`verve-compiler`)
 
@@ -268,7 +268,7 @@ sequenceDiagram
 - **通道鉴权**：Windows Named Pipe 配置严格 SDDL，Unix Domain Socket 限制权限 `0600` + `SO_PEERCRED`/`LOCAL_PEERCRED`。
 - **防僵尸保障**：Windows 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，Linux 使用 `PR_SET_PDEATHSIG` / pidfd，macOS 进程组回收；启动时清理遗留状态。
 - **Linux 免常驻路径**：除 `systemd` 服务外，支持检测与引导配置 `cap_net_admin,cap_net_bind_service+ep`（`setcap`），无需常驻守护进程即可启用 TUN。
-- **协议稳定**：`verve-protocol` 仅保留 `Handshake` / `StartKernel` / `StopKernel` / `RestartKernel` / `QueryStatus` / `ReadStderrTail` 六类原语，主程序常规升级无需重装服务。
+- **协议稳定**：`verve-protocol` 仅保留 `Handshake` / `StartKernel` / `StopKernel` / `RestartKernel` / `QueryStatus` / `ReadStderrTail` 六类原语，主程序常规升级无需重装服务。已冻结的 `v1` 线缆契约（版本边界、枚举判别值、字段顺序与错误码）详见 [`crates/verve-protocol/CONTRACT_V1.md`](../crates/verve-protocol/CONTRACT_V1.md)。
 
 ### 5.5 网络接管、自愈与系统集成 (`verve-sys`)
 
