@@ -1,29 +1,26 @@
 //! Application bootstrap: CLI/env resolution, single-instance lock, Tokio + coordinator
-//! startup, GPUI `QuitMode::Explicit` lifecycle, and tray registration.
+//! startup, OS power/network monitoring, deep-link forwarding, GPUI `QuitMode::Explicit`
+//! lifecycle, and tray registration.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use directories::ProjectDirs;
 use gpui::{App, AppContext, Entity, Global, QuitMode, WindowAppearance};
 use gpui_material::MaterialRoot;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use verve_core::compiler::{CompilerPipeline, QuickJsScriptEngine};
-use verve_core::config::ConfigManager;
-use verve_core::kernel::{
-    ControlEndpoint, DirectProcessSupervisor, KernelSupervisor, ServiceIpcClient,
-};
-use verve_core::kernel_mihomo::{DEFAULT_PREFLIGHT_TIMEOUT, MihomoKernel, MihomoKernelConfig};
+use verve_core::config::{APP_ID, ConfigManager};
+use verve_core::kernel::ServiceIpcClient;
 use verve_core::sys::{
-    ActivationListener, HotkeyAction, OsEvent, OsEventBus, SingleInstanceGuard,
-    create_platform_tray, default_activation_endpoint, notify_primary_instance,
+    ActivationListener, HotkeyAction, OsEvent, OsEventBus, PowerNetMonitor, SingleInstanceGuard,
+    create_platform_tray_with_rich_actions, default_activation_endpoint,
+    extract_deep_link_from_args, notify_primary_instance_with_url,
 };
 use verve_core::{
-    AppCoordinator, CommandBus, CoordinatorConfig, CoreError, MihomoCoordinatorBuilder,
-    ProtocolServiceIpcClient, SnapshotStore, default_service_ipc_endpoint,
+    CommandBus, CoreError, MihomoCoordinatorBuilder, ProtocolServiceIpcClient, SnapshotStore,
+    default_service_ipc_endpoint,
 };
 use verve_ui_kit::{AppearanceMode, DEFAULT_SEED_ARGB, build_material_theme, init_ui_kit};
 
@@ -32,8 +29,6 @@ use crate::shell::{
     AppDataDir, AppShell, TrayController, default_main_window_options_with_size,
     resolve_saved_window_size,
 };
-
-const APP_ID: &str = "io.github.wangdiandao.verve";
 
 /// Application-lifetime GPUI global retaining the strong [`Entity<TrayController>`] handle so
 /// the tray controller, native tray icon, and OS event handlers are never garbage-collected
@@ -68,10 +63,7 @@ where
         return PathBuf::from(env_dir);
     }
 
-    ProjectDirs::from("io.github.wangdiandao", "Verve", "Verve").map_or_else(
-        || std::env::temp_dir().join("verve"),
-        |dirs| dirs.data_local_dir().to_path_buf(),
-    )
+    ConfigManager::default_data_dir().unwrap_or_else(|| std::env::temp_dir().join("verve"))
 }
 
 /// Returns `true` when CLI arguments request silent tray startup (`--silent` or `-s`).
@@ -85,7 +77,7 @@ where
         .any(|arg| matches!(arg.as_ref(), "--silent" | "-s"))
 }
 
-fn init_logging(data_dir: &std::path::Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let logs_dir = data_dir.join("logs");
     if std::fs::create_dir_all(&logs_dir).is_ok() {
@@ -117,73 +109,29 @@ struct BootBackend {
     shutdown_fn: Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>,
 }
 
-fn spawn_backend(data_dir: &PathBuf, os_events: OsEventBus) -> Result<BootBackend, CoreError> {
+fn spawn_backend(data_dir: &Path, os_events: OsEventBus) -> Result<BootBackend, CoreError> {
     let service_ipc_client: Arc<dyn ServiceIpcClient> =
         Arc::new(ProtocolServiceIpcClient::new(default_service_ipc_endpoint()));
-    match MihomoCoordinatorBuilder::new(data_dir)
-        .service_ipc_client(Arc::clone(&service_ipc_client))
-        .os_events(os_events.clone())
-        .spawn()
-    {
-        Ok(mut handle) => {
-            let bus = handle.bus().clone();
-            let snapshots = Arc::clone(handle.snapshots());
-            let telemetry: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
-            let shutdown_fn = Box::new(move |rt: &tokio::runtime::Runtime| {
-                rt.block_on(async move {
-                    let _ = handle.shutdown().await;
-                });
-            });
-            Ok(BootBackend {
-                bus,
-                snapshots,
-                telemetry,
-                shutdown_fn,
-            })
-        }
-        Err(CoreError::KernelBinaryNotFound) => {
-            tracing::warn!(
-                "mihomo binary not found; starting UI shell in idle mode until kernel binary is configured"
-            );
-            let config_manager = ConfigManager::open(data_dir)?;
-            let endpoint = ControlEndpoint::default_for_session("default");
-            let kernel = Arc::new(MihomoKernel::new(MihomoKernelConfig {
-                binary_path: PathBuf::from("mihomo"),
-                work_dir: config_manager.runtime_dir(),
-                endpoint: endpoint.clone(),
-                secret: None,
-                request_timeout: std::time::Duration::from_secs(5),
-                preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
-            }));
-            let mut handle = AppCoordinator::spawn(
-                config_manager,
-                CompilerPipeline::new(Arc::new(QuickJsScriptEngine)),
-                KernelSupervisor::Direct(DirectProcessSupervisor::new()),
-                kernel,
-                CoordinatorConfig {
-                    control_endpoint: endpoint,
-                    service_ipc_client: Some(service_ipc_client),
-                    os_events: Some(os_events),
-                    ..Default::default()
-                },
-            )?;
-            let bus = handle.bus().clone();
-            let snapshots = Arc::clone(handle.snapshots());
-            let telemetry: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
-            let shutdown_fn = Box::new(move |rt: &tokio::runtime::Runtime| {
-                rt.block_on(async move {
-                    let _ = handle.shutdown().await;
-                });
-            });
-            Ok(BootBackend {
-                bus,
-                snapshots,
-                telemetry,
-                shutdown_fn,
-            })
-        }
-        Err(err) => Err(err),
-    }
+    let mut handle = MihomoCoordinatorBuilder::new(data_dir)
+        .service_ipc_client(service_ipc_client)
+        .os_events(os_events)
+        .auto_start_on_boot(true)
+        .spawn_or_idle()?;
+
+    let bus = handle.bus().clone();
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let shutdown_fn = Box::new(move |rt: &tokio::runtime::Runtime| {
+        rt.block_on(async move {
+            let _ = handle.shutdown().await;
+        });
+    });
+    Ok(BootBackend {
+        bus,
+        snapshots,
+        telemetry,
+        shutdown_fn,
+    })
 }
 
 /// Launches the desktop Verve application with single-instance lock, Tokio core, GPUI shell, and tray.
@@ -191,6 +139,7 @@ pub fn run_desktop_app() {
     let args: Vec<String> = std::env::args().collect();
     let data_dir = resolve_data_dir_from_args(&args);
     let cli_silent = resolve_silent_start_from_args(&args);
+    let initial_deep_link = extract_deep_link_from_args(&args);
     let _log_guard = init_logging(&data_dir);
 
     let activation_endpoint = default_activation_endpoint(APP_ID);
@@ -198,13 +147,18 @@ pub fn run_desktop_app() {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
             // Secondary instance: use a single-threaded Tokio runtime solely to notify the
-            // primary instance without spinning up a multi-thread worker pool.
+            // primary instance (forwarding any clash:// deep-link URL) without spinning up a
+            // multi-thread worker pool.
             if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
                 rt.block_on(async {
-                    let _ = notify_primary_instance(&activation_endpoint).await;
+                    let _ = notify_primary_instance_with_url(
+                        &activation_endpoint,
+                        initial_deep_link.as_deref(),
+                    )
+                    .await;
                 });
             }
             return;
@@ -215,13 +169,29 @@ pub fn run_desktop_app() {
         }
     };
 
-    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+    let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("failed to build Tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to build Tokio runtime; exiting");
+            return;
+        }
+    };
 
     let os_events = OsEventBus::default();
     let mut os_rx = os_events.subscribe();
+    let mut deep_link_rx = os_events.subscribe_deep_links();
+
+    let mut power_net_monitor = match PowerNetMonitor::start(os_events.clone()) {
+        Ok(monitor) => Some(monitor),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to start OS power/network monitor");
+            None
+        }
+    };
+
     let activation_listener = tokio_rt.block_on(async {
         match ActivationListener::start(&activation_endpoint, os_events.clone()).await {
             Ok(listener) => Some(listener),
@@ -232,9 +202,23 @@ pub fn run_desktop_app() {
         }
     });
 
-    let backend = tokio_rt
-        .block_on(async { spawn_backend(&data_dir, os_events.clone()) })
-        .expect("failed to initialize Verve backend coordinator");
+    let backend = match tokio_rt.block_on(async { spawn_backend(&data_dir, os_events.clone()) }) {
+        Ok(backend) => backend,
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                data_dir = %data_dir.display(),
+                "failed to initialize Verve backend coordinator; exiting"
+            );
+            if let Some(mut monitor) = power_net_monitor.take() {
+                monitor.shutdown();
+            }
+            if let Some(listener) = activation_listener {
+                tokio_rt.block_on(listener.shutdown());
+            }
+            return;
+        }
+    };
 
     let bus = backend.bus;
     let snapshots = backend.snapshots;
@@ -248,7 +232,8 @@ pub fn run_desktop_app() {
             cx.set_global(AppDataDir(app_data_dir));
             let initial_settings = snapshots.snapshot().settings.clone();
             let syncable = initial_settings.syncable.clone();
-            let start_silently = cli_silent || initial_settings.local.silent_start;
+            let start_silently =
+                (cli_silent || initial_settings.local.silent_start) && initial_deep_link.is_none();
             let initial_window_size = resolve_saved_window_size(&initial_settings.local);
             crate::i18n::apply_locale(&syncable.locale);
             let mode = AppearanceMode::from_config_str(&syncable.theme_mode)
@@ -272,7 +257,8 @@ pub fn run_desktop_app() {
             let commands = CommandDispatcher::new(bus, tokio_handle);
 
             let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
-            let tray_backend = create_platform_tray(tray_tx);
+            let (tray_rich_tx, tray_rich_rx) = tokio::sync::mpsc::unbounded_channel();
+            let tray_backend = create_platform_tray_with_rich_actions(tray_tx, tray_rich_tx);
 
             let open_store = store.clone();
             let open_commands = commands.clone();
@@ -290,11 +276,12 @@ pub fn run_desktop_app() {
             });
 
             let tray = cx.new(|cx| {
-                TrayController::new(
+                TrayController::new_with_rich_actions(
                     tray_backend,
                     tray_rx,
+                    Some(tray_rich_rx),
                     store,
-                    commands,
+                    commands.clone(),
                     open_window,
                     None,
                     cx,
@@ -310,6 +297,12 @@ pub fn run_desktop_app() {
                         tracing::error!(error = %err, "failed to open initial AppShell window");
                     }
                 });
+            }
+
+            if let Some(url) = initial_deep_link {
+                tracing::info!("processing cold-start clash:// deep-link import");
+                commands.notify_info(rust_i18n::t!("profiles.importing_toast").into_owned());
+                commands.import_deep_link(url);
             }
 
             let weak_tray = tray.downgrade();
@@ -350,8 +343,39 @@ pub fn run_desktop_app() {
                 }
             })
             .detach();
+
+            let weak_tray_dl = tray.downgrade();
+            let dl_commands = commands.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    match deep_link_rx.recv().await {
+                        Ok(url) => {
+                            if weak_tray_dl
+                                .update(cx, |ctrl, cx| {
+                                    let _ = ctrl.show_or_focus_window(cx);
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            dl_commands.notify_info(
+                                rust_i18n::t!("profiles.importing_toast").into_owned(),
+                            );
+                            dl_commands.import_deep_link(url);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "deep-link broadcast lagged; continuing");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .detach();
         });
 
+    if let Some(mut monitor) = power_net_monitor.take() {
+        monitor.shutdown();
+    }
     if let Some(listener) = activation_listener {
         tokio_rt.block_on(listener.shutdown());
     }

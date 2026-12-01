@@ -8574,7 +8574,6 @@ name = "verve-app"
 version = "0.0.5"
 dependencies = [
  "async-channel",
- "directories",
  "futures-util",
  "gpui-base",
  "gpui-material",
@@ -8590,7 +8589,6 @@ dependencies = [
  "verve-core",
  "verve-editor",
  "verve-ui-kit",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -6,9 +6,12 @@ use std::time::Duration;
 use gpui::{App, AsyncApp, Context, Entity, Subscription, WeakEntity, WindowHandle};
 use gpui_base::Root;
 use tokio::sync::mpsc;
-use verve_core::DomainKind;
-use verve_core::kernel::ProxyMode;
-use verve_core::sys::{TrayAction, TrayBackend, TrayMenuLabels, TrayMenuState};
+use verve_core::kernel::{ProxyGroupKind, ProxyMode};
+use verve_core::sys::{
+    TrayAction, TrayBackend, TrayDynamicMenu, TrayMenuLabels, TrayMenuState, TrayOutboundGroup,
+    TrayOutboundNodeItem, TrayProfileItem, TrayRichAction,
+};
+use verve_core::{DomainKind, ProfilesSlice, ProxiesSlice, RuntimeSlice};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::sheet_host::ConfirmDialogSpec;
@@ -22,13 +25,15 @@ pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Result<WindowHandle<Root>>>
 /// Callback invoked when the user triggers Quit from the system tray.
 pub type QuitCallback = Rc<dyn Fn(&mut App)>;
 
-/// Application-level tray controller managing menu state, window visibility, and tray actions.
+/// Application-level tray controller managing menu state, dynamic submenus, window visibility,
+/// and tray actions.
 ///
 /// Survives closing the main GPUI window so Verve stays resident in the system tray and can
 /// recreate the window on demand from the latest [`UiStore`] state.
 pub struct TrayController {
     backend: Box<dyn TrayBackend>,
     state: TrayMenuState,
+    dynamic_menu: TrayDynamicMenu,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     main_window: Option<WindowHandle<Root>>,
@@ -38,23 +43,51 @@ pub struct TrayController {
     pending_trim_task: Option<gpui::Task<()>>,
     _store_sub: Subscription,
     _action_task: gpui::Task<()>,
+    _rich_action_task: Option<gpui::Task<()>>,
 }
 
 impl TrayController {
     /// Creates a new [`TrayController`], binds it to `store` and `action_rx`, and syncs initial state.
     pub fn new(
         backend: Box<dyn TrayBackend>,
-        mut action_rx: mpsc::UnboundedReceiver<TrayAction>,
+        action_rx: mpsc::UnboundedReceiver<TrayAction>,
         store: Entity<UiStore>,
         commands: CommandDispatcher,
         open_window: WindowOpener,
         on_quit: Option<QuitCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial_runtime, initial_locale) = {
+        Self::new_with_rich_actions(
+            backend,
+            action_rx,
+            None,
+            store,
+            commands,
+            open_window,
+            on_quit,
+            cx,
+        )
+    }
+
+    /// Creates a new [`TrayController`] listening to both core [`TrayAction`] events and optional
+    /// dynamic [`TrayRichAction`] events (Profiles submenu, primary outbound submenu, Restart Kernel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_rich_actions(
+        backend: Box<dyn TrayBackend>,
+        mut action_rx: mpsc::UnboundedReceiver<TrayAction>,
+        rich_action_rx: Option<mpsc::UnboundedReceiver<TrayRichAction>>,
+        store: Entity<UiStore>,
+        commands: CommandDispatcher,
+        open_window: WindowOpener,
+        on_quit: Option<QuitCallback>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (initial_runtime, initial_profiles, initial_proxies, initial_locale) = {
             let store_ref = store.read(cx);
             (
                 store_ref.runtime().clone(),
+                store_ref.profiles().clone(),
+                store_ref.proxies().clone(),
                 store_ref.settings().syncable.locale.clone(),
             )
         };
@@ -67,9 +100,21 @@ impl TrayController {
             tun_enabled: initial_runtime.tun_enabled,
             labels: tray_labels_for_locale(&initial_locale),
         };
+        let initial_dynamic = build_dynamic_menu(
+            &initial_runtime,
+            &initial_profiles,
+            &initial_proxies,
+            &initial_locale,
+        );
 
         let store_sub = cx.subscribe(&store, |this, _store, ev: &DomainChanged, cx| {
-            if matches!(ev.0, DomainKind::Runtime | DomainKind::Settings) {
+            if matches!(
+                ev.0,
+                DomainKind::Runtime
+                    | DomainKind::Settings
+                    | DomainKind::Profiles
+                    | DomainKind::Proxies
+            ) {
                 this.sync_from_store(cx);
             }
         });
@@ -96,9 +141,29 @@ impl TrayController {
             }
         });
 
+        // Platform and headless rich tray backends forward legacy `TrayAction` values on both
+        // `action_rx` and `rich_action_rx` (`TrayRichAction::Basic`), so we ignore `Basic` here
+        // to avoid double execution while handling all rich-only submenu actions.
+        let rich_action_task = rich_action_rx.map(|mut rx| {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                while let Some(action) = rx.recv().await {
+                    if matches!(action, TrayRichAction::Basic(_)) {
+                        continue;
+                    }
+                    if this
+                        .update(cx, |ctrl, cx| ctrl.handle_rich_action(action, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+
         let mut controller = Self {
             backend,
             state: initial_state,
+            dynamic_menu: initial_dynamic,
             store,
             commands,
             main_window: None,
@@ -108,14 +173,21 @@ impl TrayController {
             pending_trim_task: None,
             _store_sub: store_sub,
             _action_task: action_task,
+            _rich_action_task: rich_action_task,
         };
         controller.push_tray_state();
+        controller.push_dynamic_menu();
         controller
     }
 
     /// Returns the most recently synced [`TrayMenuState`].
     pub fn menu_state(&self) -> &TrayMenuState {
         &self.state
+    }
+
+    /// Returns the most recently synced [`TrayDynamicMenu`].
+    pub fn dynamic_menu(&self) -> &TrayDynamicMenu {
+        &self.dynamic_menu
     }
 
     /// Returns the currently open main window handle, if any.
@@ -246,6 +318,22 @@ impl TrayController {
         }
     }
 
+    /// Processes a rich dynamic [`TrayRichAction`] (profile switch, outbound switch, kernel restart).
+    pub fn handle_rich_action(&mut self, action: TrayRichAction, cx: &mut Context<Self>) {
+        match action {
+            TrayRichAction::Basic(basic) => self.handle_action(basic, cx),
+            TrayRichAction::SelectProfile(profile_id) => {
+                self.commands.activate_profile(profile_id);
+            }
+            TrayRichAction::SelectOutboundNode { group, node } => {
+                self.commands.select_proxy(group, node);
+            }
+            TrayRichAction::RestartKernel => {
+                self.commands.restart_kernel();
+            }
+        }
+    }
+
     fn perform_quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
         self.pending_trim_task = None;
@@ -295,27 +383,117 @@ impl TrayController {
     }
 
     fn sync_from_store(&mut self, cx: &mut Context<Self>) {
-        let (runtime, locale) = {
+        let (runtime, profiles, proxies, locale) = {
             let store_ref = self.store.read(cx);
             (
                 store_ref.runtime().clone(),
+                store_ref.profiles().clone(),
+                store_ref.proxies().clone(),
                 store_ref.settings().syncable.locale.clone(),
             )
         };
 
         crate::i18n::apply_locale(&locale);
-        self.state.proxy_mode = proxy_mode_str(runtime.proxy_mode).to_owned();
-        self.state.system_proxy_enabled = runtime.system_proxy_enabled;
-        self.state.tun_enabled = runtime.tun_enabled;
-        self.state.labels = tray_labels_for_locale(&locale);
-        self.push_tray_state();
-        cx.notify();
+
+        let next_state = TrayMenuState {
+            window_visible: self.state.window_visible,
+            proxy_mode: proxy_mode_str(runtime.proxy_mode).to_owned(),
+            system_proxy_enabled: runtime.system_proxy_enabled,
+            tun_enabled: runtime.tun_enabled,
+            labels: tray_labels_for_locale(&locale),
+        };
+        let next_dynamic = build_dynamic_menu(&runtime, &profiles, &proxies, &locale);
+
+        let state_changed = next_state != self.state;
+        let dynamic_changed = next_dynamic != self.dynamic_menu;
+
+        if state_changed {
+            self.state = next_state;
+            self.push_tray_state();
+        }
+        if dynamic_changed {
+            self.dynamic_menu = next_dynamic;
+            self.push_dynamic_menu();
+        }
+        if state_changed || dynamic_changed {
+            cx.notify();
+        }
     }
 
     fn push_tray_state(&mut self) {
         if let Err(err) = self.backend.update_state(&self.state) {
             tracing::warn!(error = %err, "failed to update tray state");
         }
+    }
+
+    fn push_dynamic_menu(&mut self) {
+        if let Err(err) = self.backend.update_dynamic_menu(&self.dynamic_menu) {
+            tracing::warn!(error = %err, "failed to update dynamic tray menu");
+        }
+    }
+}
+
+fn build_dynamic_menu(
+    runtime: &RuntimeSlice,
+    profiles: &ProfilesSlice,
+    proxies: &ProxiesSlice,
+    locale: &str,
+) -> TrayDynamicMenu {
+    let resolved = crate::i18n::AppLocale::from_config_str(locale)
+        .unwrap_or_default()
+        .as_config_str();
+
+    let active_profile_id = runtime
+        .active_profile_id
+        .as_deref()
+        .or(profiles.active_profile_id.as_deref());
+
+    let profile_items = profiles
+        .profiles
+        .iter()
+        .map(|entry| TrayProfileItem {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            active: active_profile_id == Some(entry.id.as_str()),
+        })
+        .collect();
+
+    let primary_group = proxies
+        .groups
+        .iter()
+        .find(|group| !group.hidden && group.kind == ProxyGroupKind::Select)
+        .map(|group| {
+            let nodes = group
+                .all
+                .iter()
+                .map(|node_name| {
+                    let delay_ms = proxies
+                        .nodes
+                        .get(node_name)
+                        .and_then(|node| node.latest_delay_ms)
+                        .filter(|&ms| ms > 0)
+                        .map(u32::from);
+                    TrayOutboundNodeItem {
+                        name: node_name.clone(),
+                        delay_ms,
+                        active: group.now.as_deref() == Some(node_name.as_str()),
+                    }
+                })
+                .collect();
+            TrayOutboundGroup {
+                name: group.name.clone(),
+                selected: group.now.clone(),
+                nodes,
+            }
+        });
+
+    TrayDynamicMenu {
+        profiles: profile_items,
+        primary_group,
+        profiles_label: rust_i18n::t!("tray.profiles", locale = resolved).into_owned(),
+        outbound_label: rust_i18n::t!("tray.outbound", locale = resolved).into_owned(),
+        restart_kernel_label: rust_i18n::t!("tray.restart_kernel", locale = resolved).into_owned(),
+        show_restart_kernel: true,
     }
 }
 

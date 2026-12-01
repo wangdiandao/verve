@@ -1,15 +1,16 @@
 //! Pure validation, formatting, and projection helpers for the Settings feature slice.
 
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Entity, Focusable, Window};
 use gpui_material::{TextAreaState, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::SettingsSlice;
-use verve_core::config::{MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS};
+pub use verve_core::config::generate_controller_secret;
+use verve_core::config::{
+    MAX_DELAY_TEST_TIMEOUT_MS, MAX_SYSPROXY_GUARD_INTERVAL_SECS, MIN_DELAY_TEST_TIMEOUT_MS,
+    MIN_SYSPROXY_GUARD_INTERVAL_SECS,
+};
 use verve_ui_kit::{DEFAULT_SEED_ARGB, format_hex_seed_color};
 
 /// Minimum valid TUN virtual interface MTU (IPv6 floor).
@@ -227,30 +228,6 @@ impl SettingsFormSnapshot {
     }
 }
 
-/// Generates a strong 32-character URL-safe alphanumeric secret for the external TCP controller.
-#[must_use]
-pub fn generate_controller_secret() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut out = String::with_capacity(32);
-    for round in 0..4u64 {
-        let state = RandomState::new();
-        let mut hasher = state.build_hasher();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        hasher.write_u128(nanos);
-        hasher.write_u64(round.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        hasher.write_u32(std::process::id());
-        let mut bits = hasher.finish();
-        for _ in 0..8 {
-            let idx = (bits as usize) % ALPHABET.len();
-            out.push(ALPHABET[idx] as char);
-            bits = bits.rotate_right(7) ^ 0x517C_C1B7_2722_0A95;
-        }
-    }
-    out
-}
-
 /// Splits comma- or newline-separated list entries, trimming whitespace and dropping blanks.
 pub fn parse_list_entries(raw: &str) -> Vec<String> {
     raw.split([',', '\n', '\r'])
@@ -313,6 +290,14 @@ pub fn validate_tun_mtu(raw: &str) -> Option<u16> {
 pub fn validate_delay_timeout_ms(raw: &str) -> Option<u64> {
     let parsed = raw.trim().parse::<u64>().ok()?;
     (MIN_DELAY_TEST_TIMEOUT_MS..=MAX_DELAY_TEST_TIMEOUT_MS)
+        .contains(&parsed)
+        .then_some(parsed)
+}
+
+/// Validates a System Proxy Guard interval in seconds (`5..=3600`).
+pub fn validate_sysproxy_guard_interval_secs(raw: &str) -> Option<u64> {
+    let parsed = raw.trim().parse::<u64>().ok()?;
+    (MIN_SYSPROXY_GUARD_INTERVAL_SECS..=MAX_SYSPROXY_GUARD_INTERVAL_SECS)
         .contains(&parsed)
         .then_some(parsed)
 }

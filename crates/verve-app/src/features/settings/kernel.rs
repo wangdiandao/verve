@@ -419,7 +419,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Validates kernel delay URL/timeout inputs and dispatches [`CommandDispatcher::update_kernel_settings`].
+    /// Validates kernel delay URL/timeout inputs and dispatches [`crate::bridge::CommandDispatcher::update_kernel_settings`].
     pub fn apply_kernel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let settings = self.store.read(cx).settings().clone();
         let (url_ent, timeout_ent) = {

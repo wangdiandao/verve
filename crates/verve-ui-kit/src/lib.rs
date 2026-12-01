@@ -4,7 +4,6 @@
 //! stateless UI primitives, and GPU Canvas traffic visualizations with zero domain state.
 
 #![warn(missing_docs)]
-#![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod chart;
 pub mod format;

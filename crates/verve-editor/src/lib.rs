@@ -6,7 +6,6 @@
 //! completions, Find & Replace, and inline diagnostics with jump-to-line navigation.
 
 #![warn(missing_docs)]
-#![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod completion;
 pub mod diagnostics;

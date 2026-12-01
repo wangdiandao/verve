@@ -264,7 +264,33 @@ impl ProfilesView {
             });
         });
 
+        let homepage_url = self
+            .store
+            .read(cx)
+            .settings()
+            .syncable
+            .profile_web_page_url(&entry.id)
+            .map(ToOwned::to_owned);
+
         let mut overflow_items: Vec<MenuItem> = Vec::new();
+        if let Some(url) = homepage_url {
+            let homepage_cmds = self.commands.clone();
+            overflow_items.push(
+                MenuItem::new(
+                    format!("profile-open-homepage-{idx}"),
+                    rust_i18n::t!("profiles.open_homepage_btn").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::PUBLIC))
+                .on_activate(move |_, _| {
+                    if let Err(err) = crate::shell::os_open::open_url(&url) {
+                        homepage_cmds.notify_error(
+                            rust_i18n::t!("profiles.open_homepage_error", error = err).into_owned(),
+                        );
+                    }
+                }),
+            );
+        }
+
         if is_remote {
             let weak_copy = cx.weak_entity();
             let copy_id = entry.id.clone();

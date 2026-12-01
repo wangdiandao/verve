@@ -24,6 +24,9 @@ repository = "https://github.com/wangdiandao/verve"
 readme = "README.md"
 publish = false
 
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
 [workspace.dependencies]
 # Internal workspace crates
 verve-app = { version = "=0.0.5", path = "crates/verve-app" }

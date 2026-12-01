@@ -20,7 +20,8 @@ use verve_ui_kit::{
 use super::SettingsView;
 use super::validators::{
     format_list_entries, normalize_optional_text, normalize_tun_stack, parse_list_entries,
-    sync_multiline_input, sync_single_input, validate_mixed_port, validate_tun_mtu,
+    sync_multiline_input, sync_single_input, validate_mixed_port,
+    validate_sysproxy_guard_interval_secs, validate_tun_mtu,
 };
 use crate::shell::ConfirmDialogSpec;
 use crate::shell::nav::symbol_icon;
@@ -28,6 +29,7 @@ use crate::shell::nav::symbol_icon;
 #[derive(Debug, Default)]
 pub(super) struct NetworkDirty {
     pub(super) mixed_port: bool,
+    pub(super) sysproxy_guard_interval: bool,
     pub(super) bypass: bool,
     pub(super) tun_mtu: bool,
     pub(super) tun_dns_hijack: bool,
@@ -37,6 +39,7 @@ pub(super) struct NetworkDirty {
 
 pub(super) struct NetworkInputs {
     pub(super) mixed_port: Entity<TextFieldState>,
+    pub(super) sysproxy_guard_interval: Entity<TextFieldState>,
     pub(super) bypass: Entity<TextAreaState>,
     pub(super) tun_mtu: Entity<TextFieldState>,
     pub(super) tun_dns_hijack: Entity<TextFieldState>,
@@ -51,6 +54,7 @@ pub(super) struct NetworkSectionState {
     inputs: Option<NetworkInputs>,
     pub(super) dirty: NetworkDirty,
     pub(super) mixed_port_error: Option<String>,
+    pub(super) sysproxy_guard_interval_error: Option<String>,
     pub(super) tun_mtu_error: Option<String>,
     synced_revision: Revision,
     synced_locale: String,
@@ -77,6 +81,14 @@ impl NetworkSectionState {
                     .default_value(syncable.mixed_port.to_string())
                     .placeholder(
                         rust_i18n::t!("settings.network.mixed_port_placeholder").into_owned(),
+                    )
+            });
+            let sysproxy_guard_interval = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(syncable.sysproxy_guard_interval_secs.to_string())
+                    .placeholder(
+                        rust_i18n::t!("settings.network.sysproxy_guard_interval_placeholder")
+                            .into_owned(),
                     )
             });
             let bypass = cx.new(|cx| {
@@ -116,6 +128,16 @@ impl NetworkSectionState {
                         cx.notify();
                     }
                 }),
+                cx.subscribe(
+                    &sysproxy_guard_interval,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.network.dirty.sysproxy_guard_interval = true;
+                            this.network.sysproxy_guard_interval_error = None;
+                            cx.notify();
+                        }
+                    },
+                ),
                 cx.subscribe(&bypass, |this, _, ev: &TextFieldEvent, cx| {
                     if matches!(ev, TextFieldEvent::Change) {
                         this.network.dirty.bypass = true;
@@ -153,6 +175,7 @@ impl NetworkSectionState {
             self.synced_locale = current_locale;
             return self.inputs.insert(NetworkInputs {
                 mixed_port,
+                sysproxy_guard_interval,
                 bypass,
                 tun_mtu,
                 tun_dns_hijack,
@@ -168,6 +191,13 @@ impl NetworkSectionState {
                 &inputs.mixed_port,
                 self.dirty.mixed_port,
                 &syncable.mixed_port.to_string(),
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.sysproxy_guard_interval,
+                self.dirty.sysproxy_guard_interval,
+                &syncable.sysproxy_guard_interval_secs.to_string(),
                 window,
                 cx,
             );
@@ -262,6 +292,11 @@ impl SettingsView {
         self.network.mixed_port_error.as_deref()
     }
 
+    /// Returns the inline validation error for System Proxy Guard interval, if any.
+    pub fn sysproxy_guard_interval_error(&self) -> Option<&str> {
+        self.network.sysproxy_guard_interval_error.as_deref()
+    }
+
     /// Returns the inline validation error for TUN MTU, if any.
     pub fn tun_mtu_error(&self) -> Option<&str> {
         self.network.tun_mtu_error.as_deref()
@@ -284,6 +319,26 @@ impl SettingsView {
         field.update(cx, |state, cx| state.set_value(value, window, cx));
         self.network.dirty.mixed_port = true;
         self.network.mixed_port_error = None;
+        cx.notify();
+    }
+
+    /// Updates the System Proxy Guard interval draft input programmatically.
+    pub fn set_sysproxy_guard_interval_draft(
+        &mut self,
+        value: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.store.read(cx).settings().clone();
+        let field = self
+            .network
+            .ensure_inputs(&settings, window, cx)
+            .sysproxy_guard_interval
+            .clone();
+        let value = value.into();
+        field.update(cx, |state, cx| state.set_value(value, window, cx));
+        self.network.dirty.sysproxy_guard_interval = true;
+        self.network.sysproxy_guard_interval_error = None;
         cx.notify();
     }
 
@@ -383,12 +438,16 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Validates inbound port & bypass inputs and dispatches [`CommandDispatcher::update_network_settings`].
+    /// Validates inbound port, guard interval, & bypass inputs and persists network settings.
     pub fn apply_network_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let settings = self.store.read(cx).settings().clone();
-        let (mixed_port_ent, bypass_ent) = {
+        let (mixed_port_ent, guard_interval_ent, bypass_ent) = {
             let inputs = self.network.ensure_inputs(&settings, window, cx);
-            (inputs.mixed_port.clone(), inputs.bypass.clone())
+            (
+                inputs.mixed_port.clone(),
+                inputs.sysproxy_guard_interval.clone(),
+                inputs.bypass.clone(),
+            )
         };
 
         let port_raw = mixed_port_ent.read(cx).value();
@@ -399,18 +458,42 @@ impl SettingsView {
             return false;
         };
 
+        let syncable = &settings.syncable;
+        let parsed_guard_interval = if syncable.sysproxy_guard_enabled {
+            let raw = guard_interval_ent.read(cx).value();
+            let Some(secs) = validate_sysproxy_guard_interval_secs(raw.as_ref()) else {
+                self.network.sysproxy_guard_interval_error = Some(
+                    rust_i18n::t!("settings.network.sysproxy_guard_interval_invalid").into_owned(),
+                );
+                cx.notify();
+                return false;
+            };
+            Some(secs)
+        } else {
+            None
+        };
+
         let bypass_raw = bypass_ent.read(cx).value();
         let bypass = parse_list_entries(bypass_raw.as_ref());
         let formatted_bypass = format_list_entries(&bypass);
 
-        let syncable = &settings.syncable;
         self.network.mixed_port_error = None;
+        self.network.sysproxy_guard_interval_error = None;
         self.network.dirty.mixed_port = false;
+        self.network.dirty.sysproxy_guard_interval = false;
         self.network.dirty.bypass = false;
 
         mixed_port_ent.update(cx, |state, cx| {
             state.set_value(port.to_string(), window, cx)
         });
+        if let Some(secs) = parsed_guard_interval {
+            guard_interval_ent.update(cx, |state, cx| {
+                state.set_value(secs.to_string(), window, cx)
+            });
+            if secs != syncable.sysproxy_guard_interval_secs {
+                self.commands.set_sysproxy_guard(true, Some(secs));
+            }
+        }
         bypass_ent.update(cx, |state, cx| {
             state.set_value(formatted_bypass, window, cx)
         });
@@ -446,7 +529,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Validates TUN form fields and dispatches [`CommandDispatcher::update_tun_settings`].
+    /// Validates TUN form fields and dispatches [`crate::bridge::CommandDispatcher::update_tun_settings`].
     pub fn apply_tun_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let settings = self.store.read(cx).settings().clone();
         let (mtu_ent, hijack_ent, exclude_ent, iface_ent) = {
@@ -634,6 +717,26 @@ impl SettingsView {
             );
         });
 
+        let default_bypass_commands = self.commands.clone();
+        let default_bypass_row = SwitchRow::new(
+            "settings-use-default-bypass",
+            rust_i18n::t!("settings.network.use_default_bypass").into_owned(),
+            syncable.use_default_bypass,
+        )
+        .on_change(move |enabled, _, _| {
+            default_bypass_commands.set_use_default_bypass(enabled);
+        });
+
+        let guard_commands = self.commands.clone();
+        let guard_row = SwitchRow::new(
+            "settings-sysproxy-guard",
+            rust_i18n::t!("settings.network.sysproxy_guard").into_owned(),
+            syncable.sysproxy_guard_enabled,
+        )
+        .on_change(move |enabled, _, _| {
+            guard_commands.set_sysproxy_guard(enabled, None);
+        });
+
         let bypass_field = TextField::multiline(
             "settings-system-proxy-bypass",
             rust_i18n::t!("settings.network.bypass").into_owned(),
@@ -667,21 +770,43 @@ impl SettingsView {
             });
         });
 
-        SectionCard::new()
+        let mut card = SectionCard::new()
             .title(rust_i18n::t!("settings.network.title").into_owned())
             .child(div().w(px(240.0)).max_w_full().child(port_field))
-            .child(SwitchGroup::new().row(allow_lan_row).row(ipv6_row))
-            .child(bypass_field)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(apply_btn)
-                    .child(reset_bypass_btn),
+                SwitchGroup::new()
+                    .row(allow_lan_row)
+                    .row(ipv6_row)
+                    .row(default_bypass_row)
+                    .row(guard_row),
+            );
+
+        if syncable.sysproxy_guard_enabled {
+            let mut interval_field = TextField::outlined(
+                "settings-sysproxy-guard-interval",
+                rust_i18n::t!("settings.network.sysproxy_guard_interval").into_owned(),
+                &inputs.sysproxy_guard_interval,
             )
+            .show_label(false);
+            if let Some(err) = self.network.sysproxy_guard_interval_error.as_ref() {
+                interval_field = interval_field.error(err.clone());
+            }
+            card = card.child(InlineFieldRow::new(
+                rust_i18n::t!("settings.network.sysproxy_guard_interval").into_owned(),
+                div().w(px(140.0)).max_w_full().child(interval_field),
+            ));
+        }
+
+        card.child(bypass_field).child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(apply_btn)
+                .child(reset_bypass_btn),
+        )
     }
 
     fn render_tun_card(
@@ -759,6 +884,16 @@ impl SettingsView {
             strict_route_commands.update_tun_settings(next, strict_route_iface.clone());
         });
 
+        let auto_disable_commands = self.commands.clone();
+        let auto_disable_row = SwitchRow::new(
+            "settings-tun-auto-disable-sysproxy",
+            rust_i18n::t!("settings.tun.auto_disable_sysproxy").into_owned(),
+            settings.syncable.auto_disable_sysproxy_on_tun,
+        )
+        .on_change(move |enabled, _, _| {
+            auto_disable_commands.set_auto_disable_sysproxy_on_tun(enabled);
+        });
+
         let mut mtu_field = TextField::outlined(
             "settings-tun-mtu",
             rust_i18n::t!("settings.tun.mtu_label").into_owned(),
@@ -818,7 +953,12 @@ impl SettingsView {
                 rust_i18n::t!("settings.tun.stack_label").into_owned(),
                 stack_selector,
             ))
-            .child(SwitchGroup::new().row(auto_route_row).row(strict_route_row))
+            .child(
+                SwitchGroup::new()
+                    .row(auto_route_row)
+                    .row(strict_route_row)
+                    .row(auto_disable_row),
+            )
             .child(
                 div()
                     .flex()

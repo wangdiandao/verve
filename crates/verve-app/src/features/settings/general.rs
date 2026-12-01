@@ -299,7 +299,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Applies an [`AppearanceMode`] live and persists it through [`CommandDispatcher`].
+    /// Applies an [`AppearanceMode`] live and persists it through [`crate::bridge::CommandDispatcher`].
     pub fn apply_theme_mode(&self, mode: AppearanceMode, cx: &mut App) {
         let syncable = self.store.read(cx).settings().syncable.clone();
         let active_seed = syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB));
