@@ -196,4 +196,4 @@ flowchart LR
 
 ## Part 3: Versioned delivery plan
 
-Verve delivers strictly by semantic version milestones rather than abstract phases—building the headless kernel loop and UI shell first (`0.0.1` → `0.0.2`), reaching full daily usability at **`0.0.3`**, expanding incrementally through `0.0.4` → `0.0.5` → `0.0.6`, and locking the first public multi-platform release at **`0.1.0`**. See the full milestone table and exit criteria in [Versioning and releases](release.md#versioned-roadmap).
+Verve delivers strictly by semantic version milestones rather than abstract phases—building the headless kernel loop and UI shell first (`0.0.1` → `0.0.2`), reaching full daily usability at **`0.0.3`**, expanding incrementally through `0.0.4` → `0.0.5` → `0.0.6` (P2 capabilities and Windows polish), and locking the first Windows-only stable-contract milestone at **`0.1.0`** (with macOS/Linux support and multi-platform distribution deferred post-`0.1.0`). See the full milestone table and exit criteria in [Versioning and releases](release.md#versioned-roadmap).

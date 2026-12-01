@@ -2,9 +2,9 @@
 
 English | [中文](README.zh.md)
 
-Verve is a cross-platform (Windows / macOS / Linux) native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)**. It targets the **Mihomo** kernel first with decoupled abstractions, native **YAML Merge** and sandboxed **JavaScript** configuration overrides, and a clean Material 3 Expressive interface.
+Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture, currently focused on **Windows** through `0.1.0` (with macOS and Linux planned post-`0.1.0`). It targets the **Mihomo** kernel first with decoupled abstractions, native **YAML Merge** and sandboxed **JavaScript** configuration overrides, and a clean Material 3 Expressive interface.
 
-> **Status:** Early pre-release development (`0.0.x` in progress), reaching daily-usable P0 parity at **`0.0.3`** and the first stable multi-platform release at **`0.1.0`**. See [Versioning and releases](docs/release.md) for the full versioned roadmap.
+> **Status:** Early pre-release development (`0.0.x` in progress, Windows-only through `0.1.0`), with daily-usable P0 parity from **`0.0.3`** and the first Windows-only stable-contract milestone targeted at **`0.1.0`** (macOS/Linux support, installer signing, and automated release publishing deferred post-`0.1.0`). See [Versioning and releases](docs/release.md) for the full versioned roadmap.
 
 ## Design goals
 
@@ -24,8 +24,8 @@ Development proceeds strictly by semantic milestones rather than abstract phases
 | **`0.0.3`** | **First daily-usable milestone (P0 core):** Overview, Proxies, Profiles, essential Network & Appearance Settings, system proxy, and TUN mode. |
 | `0.0.4` | Native `verve-editor` (YAML/JS + diagnostics), QuickJS override sandbox, Activity center (Connections + one-click Add Rule, Rules, Logs), and Proxy/Rule Providers. |
 | `0.0.5` | `verve-sync` (local encrypted archive & WebDAV), DNS override dual-mode, GeoData updates, and full Settings coverage. |
-| `0.0.6` | Global hotkeys, on-demand exit IP lookup, external TCP controller (opt-in), sanitized diagnostics export, and cross-platform polish. |
-| **`0.1.0`** | **First public stable contract & multi-platform release:** Freeze `verve-config` forward migration guarantees, lock `verve-protocol` v1 IPC stability, and finalize signed three-platform automated GitHub Releases. |
+| `0.0.6` | Global hotkeys, on-demand exit IP lookup, external TCP controller (opt-in), closed connection history, sanitized diagnostics export, and Windows performance & polish (cold start, closed-window memory release, 10k+ rules/connections virtual lists). |
+| **`0.1.0`** | **First stable-contract milestone (Windows-only):** Lock `verve-config` forward migration guarantees and freeze the `verve-protocol` v1 IPC contract on Windows (macOS/Linux targets, installer signing, and automated release publishing deferred post-`0.1.0`). |
 
 ## Project documentation
 

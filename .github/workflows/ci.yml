@@ -18,9 +18,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  linux-checks:
-    name: Linux checks
-    runs-on: ubuntu-24.04
+  windows-checks:
+    name: Windows checks
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,29 +28,27 @@ jobs:
           fetch-depth: 0
 
       - name: Check whitespace and conflict markers
-        shell: bash
+        shell: pwsh
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ]; then
-            git diff --check "${{ github.event.pull_request.base.sha }}"...HEAD
-          elif [ "${{ github.event_name }}" = "push" ] && git rev-parse --verify "${{ github.event.before }}^{commit}" >/dev/null 2>&1; then
-            git diff --check "${{ github.event.before }}"...HEAD
-          else
+          if ('${{ github.event_name }}' -eq 'pull_request' -and '${{ github.event.pull_request.base.sha }}') {
+            git diff --check '${{ github.event.pull_request.base.sha }}...HEAD'
+          } elseif ('${{ github.event_name }}' -eq 'push') {
+            git rev-parse --verify '${{ github.event.before }}^{commit}' *> $null
+            if ($LASTEXITCODE -eq 0) {
+              git diff --check '${{ github.event.before }}...HEAD'
+            } else {
+              git diff --check HEAD
+            }
+          } else {
             git diff --check HEAD
-          fi
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install pinned Rust toolchain
-        shell: bash
+        shell: pwsh
         run: |
           rustc --version
           cargo --version
-
-      - name: Install Linux platform dependencies
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang pkg-config libfontconfig-dev libwayland-dev \
-            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev \
-            libvulkan1 libdbus-1-dev
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -65,48 +63,6 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps --all-features
-
-      - name: Install Mihomo binary (Linux)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          dl_dir="$RUNNER_TEMP/mihomo-dl"
-          mkdir -p "$dl_dir"
-          gh release download -R MetaCubeX/mihomo --pattern "mihomo-linux-amd64-compatible-v*.gz" -D "$dl_dir"
-          archive="$(find "$dl_dir" -maxdepth 1 -type f -name '*.gz' | head -n 1)"
-          if [ -z "$archive" ]; then
-            echo "Mihomo Linux archive not found" >&2
-            exit 1
-          fi
-          gzip -dc "$archive" > "$RUNNER_TEMP/mihomo"
-          chmod +x "$RUNNER_TEMP/mihomo"
-          rm -rf "$dl_dir"
-          echo "VERVE_MIHOMO_BIN=$RUNNER_TEMP/mihomo" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/mihomo" -v
-
-      - name: Run workspace tests
-        run: cargo test --locked --workspace --all-features
-
-  windows-checks:
-    name: Windows checks
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install pinned Rust toolchain
-        shell: pwsh
-        run: |
-          rustc --version
-          cargo --version
-
-      - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Install Mihomo binary (Windows)
         shell: pwsh
