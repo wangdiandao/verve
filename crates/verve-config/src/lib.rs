@@ -756,7 +756,46 @@ mod tests {
             normalize_hotkey_shortcut("super+option+0").unwrap(),
             "Win+Alt+0"
         );
-        assert_eq!(normalize_hotkey_shortcut("cmd+esc").unwrap(), "Win+Escape");
+        assert_eq!(
+            normalize_hotkey_shortcut("opt+spacebar").unwrap(),
+            "Alt+Space"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+bs").unwrap(),
+            "Ctrl+Backspace"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+pgdown").unwrap(),
+            "Ctrl+PageDown"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+arrowup").unwrap(),
+            "Ctrl+Up"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+shift+-").unwrap(),
+            "Ctrl+Shift+Minus"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+`").unwrap(),
+            "Ctrl+Backquote"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("cmd+lbracket").unwrap(),
+            "Win+BracketLeft"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("alt+backslash").unwrap(),
+            "Alt+Backslash"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+apostrophe").unwrap(),
+            "Ctrl+Quote"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+dot").unwrap(),
+            "Ctrl+Period"
+        );
 
         for bad in [
             "",
@@ -773,6 +812,8 @@ mod tests {
             "Ctrl+F0",
             "Ctrl+F13",
             "Ctrl+F01",
+            "Ctrl+Esc",
+            "Win+Escape",
             "Ctrl+NotAKey",
         ] {
             assert!(

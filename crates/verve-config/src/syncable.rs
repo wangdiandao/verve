@@ -188,12 +188,15 @@ impl HotkeysConfig {
 /// Validates and normalizes a global hotkey shortcut string into canonical form
 /// (`Win+Ctrl+Alt+Shift+<Key>`, for example `"Ctrl+Alt+V"` or `"Win+Alt+T"`).
 ///
-/// Rules:
-/// - Requires at least one modifier (`Ctrl`, `Alt`, `Shift`, or `Win`).
+/// Rules (aligned 1:1 with `verve-sys::HotkeySpec`):
+/// - Requires at least one modifier (`Win`, `Ctrl`, `Alt`, or `Shift`).
 /// - Rejects duplicate modifiers, empty segments, and missing or multiple primary keys.
-/// - Accepts `A`–`Z`, `0`–`9`, `F1`–`F12`, and standard navigation keys (`Space`, `Tab`,
-///   `Enter`, `Escape`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`,
-///   `PageDown`, `Up`, `Down`, `Left`, `Right`).
+/// - Accepts `A`–`Z`, `0`–`9`, `F1`–`F12`, navigation keys (`Space`, `Tab`, `Enter`,
+///   `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`,
+///   `Left`, `Right`), and OEM punctuation keys (`Minus`, `Equal`, `BracketLeft`,
+///   `BracketRight`, `Backslash`, `Semicolon`, `Quote`, `Comma`, `Period`, `Slash`,
+///   `Backquote`). `Escape` is intentionally disallowed because Windows reserves
+///   `Ctrl+Esc` / `Alt+Esc`.
 pub fn normalize_hotkey_shortcut(raw: &str) -> Result<String, ConfigError> {
     normalize_hotkey_shortcut_for_field("hotkeys", raw)
 }
@@ -239,7 +242,7 @@ fn normalize_hotkey_shortcut_for_field(
                 }
                 has_ctrl = true;
             }
-            "alt" | "option" => {
+            "alt" | "opt" | "option" => {
                 if has_alt {
                     return Err(ConfigError::InvalidField {
                         field,
@@ -329,7 +332,6 @@ fn normalize_primary_key(token: &str) -> Option<String> {
         if ch.is_ascii_digit() {
             return Some(ch.to_string());
         }
-        return None;
     }
 
     let lower = token.to_ascii_lowercase();
@@ -346,21 +348,31 @@ fn normalize_primary_key(token: &str) -> Option<String> {
     }
 
     let named = match lower.as_str() {
-        "space" => "Space",
+        "space" | "spacebar" => "Space",
         "tab" => "Tab",
         "enter" | "return" => "Enter",
-        "esc" | "escape" => "Escape",
-        "backspace" => "Backspace",
+        "backspace" | "bs" => "Backspace",
         "insert" | "ins" => "Insert",
         "delete" | "del" => "Delete",
         "home" => "Home",
         "end" => "End",
         "pageup" | "pgup" => "PageUp",
-        "pagedown" | "pgdn" => "PageDown",
-        "up" => "Up",
-        "down" => "Down",
-        "left" => "Left",
-        "right" => "Right",
+        "pagedown" | "pgdn" | "pgdown" => "PageDown",
+        "up" | "arrowup" => "Up",
+        "down" | "arrowdown" => "Down",
+        "left" | "arrowleft" => "Left",
+        "right" | "arrowright" => "Right",
+        "-" | "minus" | "hyphen" => "Minus",
+        "=" | "equal" | "equals" => "Equal",
+        "[" | "bracketleft" | "lbracket" => "BracketLeft",
+        "]" | "bracketright" | "rbracket" => "BracketRight",
+        "\\" | "backslash" => "Backslash",
+        ";" | "semicolon" => "Semicolon",
+        "'" | "quote" | "apostrophe" => "Quote",
+        "," | "comma" => "Comma",
+        "." | "period" | "dot" => "Period",
+        "/" | "slash" => "Slash",
+        "`" | "backquote" | "grave" | "tilde" => "Backquote",
         _ => return None,
     };
     Some(named.to_owned())
