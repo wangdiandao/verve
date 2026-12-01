@@ -152,6 +152,11 @@ impl SecurityPolicy {
                     "binary SHA-256 digest {digest} is not in allowlist"
                 )));
             }
+        } else if crate::platform::is_unprivileged_user_writable_path(&canon_bin) {
+            return Err(ValidationError::untrusted_binary(format!(
+                "binary '{}' resides in an unprivileged user-writable directory and requires explicit --allow-sha256 pinning",
+                canon_bin.display()
+            )));
         }
 
         Ok(canon_bin)
@@ -342,5 +347,52 @@ mod tests {
             )
             .expect_err("unknown kernel_id must be rejected");
         assert_eq!(bad_kernel.code, ProtocolErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn rejects_unpinned_binary_in_user_writable_directory() {
+        let trusted = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+
+        let bin_path = trusted.path().join("mihomo.exe");
+        std::fs::write(&bin_path, b"user-writable-binary").unwrap();
+
+        let cfg_path = work_dir.path().join("active.yaml");
+        std::fs::write(&cfg_path, b"mixed-port: 7897\n").unwrap();
+
+        // Without SHA-256 pinning, a binary under TempDir (%TEMP% / /tmp) must be rejected.
+        let unpinned = SecurityPolicy {
+            trusted_dirs: vec![trusted.path().to_path_buf()],
+            allowed_sha256_hex: Vec::new(),
+        };
+        let err = unpinned
+            .validate_start(
+                "mihomo",
+                bin_path.to_str().unwrap(),
+                work_dir.path().to_str().unwrap(),
+                cfg_path.to_str().unwrap(),
+                r"\\.\pipe\test",
+            )
+            .expect_err("unpinned binary in user-writable temp directory must be rejected");
+        assert_eq!(err.code, ProtocolErrorCode::UntrustedBinary);
+        assert!(err.message.contains("allow-sha256"));
+
+        // With explicit SHA-256 pinning, the same binary is accepted.
+        let digest = compute_sha256_hex(&bin_path).unwrap();
+        let pinned = SecurityPolicy {
+            trusted_dirs: vec![trusted.path().to_path_buf()],
+            allowed_sha256_hex: vec![digest],
+        };
+        assert!(
+            pinned
+                .validate_start(
+                    "mihomo",
+                    bin_path.to_str().unwrap(),
+                    work_dir.path().to_str().unwrap(),
+                    cfg_path.to_str().unwrap(),
+                    r"\\.\pipe\test",
+                )
+                .is_ok()
+        );
     }
 }

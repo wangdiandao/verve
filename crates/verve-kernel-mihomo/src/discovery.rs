@@ -15,7 +15,14 @@ const CANDIDATE_NAMES: &[&str] = &["mihomo", "verge-mihomo"];
 #[cfg(windows)]
 const STANDARD_INSTALL_PATHS: &[&str] = &[r"C:\Program Files\Clash Verge\verge-mihomo.exe"];
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const STANDARD_INSTALL_PATHS: &[&str] = &[
+    "/opt/homebrew/bin/mihomo",
+    "/usr/local/bin/mihomo",
+    "/usr/bin/mihomo",
+];
+
+#[cfg(all(unix, not(target_os = "macos")))]
 const STANDARD_INSTALL_PATHS: &[&str] = &["/usr/local/bin/mihomo", "/usr/bin/mihomo"];
 
 /// Discovers an executable Mihomo binary path according to precedence rules.
@@ -23,16 +30,21 @@ const STANDARD_INSTALL_PATHS: &[&str] = &["/usr/local/bin/mihomo", "/usr/bin/mih
 /// Lookup order:
 /// 1. `configured` if `Some(path)` and `path.is_file()`.
 /// 2. `VERVE_MIHOMO_BIN` environment variable if set and pointing to a file.
-/// 3. `PATH` entries for `mihomo` or `verge-mihomo` (with `.exe` on Windows).
-/// 4. Platform standard installation paths.
+/// 3. Sibling sidecar binary next to the current executable (`current_exe().parent()`).
+/// 4. `PATH` entries for `mihomo` or `verge-mihomo` (with `.exe` on Windows).
+/// 5. Platform standard installation paths (including `/opt/homebrew/bin/mihomo` on macOS).
 pub fn discover_mihomo_binary(configured: Option<&Path>) -> Option<PathBuf> {
     let env_bin = std::env::var_os(ENV_MIHOMO_BIN);
+    let sibling_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let env_path = std::env::var_os("PATH");
     let standard_paths: Vec<&Path> = STANDARD_INSTALL_PATHS.iter().map(Path::new).collect();
 
     discover_mihomo_binary_with(
         configured,
         env_bin.as_deref(),
+        sibling_dir.as_deref(),
         env_path.as_deref(),
         &standard_paths,
     )
@@ -41,6 +53,7 @@ pub fn discover_mihomo_binary(configured: Option<&Path>) -> Option<PathBuf> {
 fn discover_mihomo_binary_with(
     configured: Option<&Path>,
     env_bin: Option<&OsStr>,
+    sibling_dir: Option<&Path>,
     env_path: Option<&OsStr>,
     standard_paths: &[&Path],
 ) -> Option<PathBuf> {
@@ -56,6 +69,15 @@ fn discover_mihomo_binary_with(
         let path = Path::new(raw);
         if path.is_file() {
             return Some(path.to_path_buf());
+        }
+    }
+
+    if let Some(dir) = sibling_dir {
+        for name in CANDIDATE_NAMES {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
 
@@ -126,6 +148,8 @@ mod tests {
         let dir = TestTempDir::new("precedence");
         let configured = touch(&dir.path().join("configured/mihomo.exe"));
         let env_bin = touch(&dir.path().join("env/mihomo.exe"));
+        let sibling_dir = dir.path().join("sibling-bin");
+        let sibling_bin = touch(&sibling_dir.join(CANDIDATE_NAMES[0]));
         let path_dir = dir.path().join("path-bin");
         let path_bin = touch(&path_dir.join(CANDIDATE_NAMES[1]));
         let standard_bin = touch(&dir.path().join("standard/verge-mihomo.exe"));
@@ -138,6 +162,7 @@ mod tests {
             discover_mihomo_binary_with(
                 Some(&configured),
                 Some(env_bin.as_os_str()),
+                Some(&sibling_dir),
                 Some(path_env.as_os_str()),
                 &standards,
             ),
@@ -150,34 +175,49 @@ mod tests {
             discover_mihomo_binary_with(
                 Some(&missing),
                 Some(env_bin.as_os_str()),
+                Some(&sibling_dir),
                 Some(path_env.as_os_str()),
                 &standards,
             ),
             Some(env_bin)
         );
 
-        // 3. Missing env falls through to PATH lookup (finds verge-mihomo too).
+        // 3. Missing env falls through to sibling sidecar next to current_exe().
         assert_eq!(
             discover_mihomo_binary_with(
                 None,
                 Some(OsStr::new("")),
+                Some(&sibling_dir),
+                Some(path_env.as_os_str()),
+                &standards,
+            ),
+            Some(sibling_bin)
+        );
+
+        // 4. Missing sibling falls through to PATH lookup (finds verge-mihomo too).
+        assert_eq!(
+            discover_mihomo_binary_with(
+                None,
+                Some(OsStr::new("")),
+                None,
                 Some(path_env.as_os_str()),
                 &standards,
             ),
             Some(path_bin)
         );
 
-        // 4. Empty PATH falls through to standard install paths.
+        // 5. Empty PATH falls through to standard install paths.
         assert_eq!(
-            discover_mihomo_binary_with(None, None, Some(OsStr::new("")), &standards),
+            discover_mihomo_binary_with(None, None, None, Some(OsStr::new("")), &standards),
             Some(standard_bin)
         );
 
-        // 5. Directories do not count as files.
+        // 6. Directories do not count as files.
         assert_eq!(
             discover_mihomo_binary_with(
                 Some(dir.path()),
                 Some(OsString::from(dir.path()).as_os_str()),
+                None,
                 None,
                 &[dir.path()],
             ),

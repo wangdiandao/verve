@@ -3,6 +3,7 @@
 mod allowlist;
 mod ipc;
 mod os_service;
+mod platform;
 mod supervisor;
 
 use tracing_subscriber::EnvFilter;

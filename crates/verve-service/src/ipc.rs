@@ -8,8 +8,8 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
 use verve_protocol::{
-    FRAME_HEADER_LEN, IpcRequest, IpcResponse, ProtocolError, ProtocolErrorCode, decode_frame,
-    decode_frame_header, encode_frame,
+    FRAME_HEADER_LEN, IpcRequest, IpcResponse, ProtocolError, ProtocolErrorCode,
+    decode_frame_header, decode_frame_payload, encode_frame,
 };
 
 use crate::supervisor::ServiceSupervisor;
@@ -80,14 +80,11 @@ where
     let payload_len = decode_frame_header(header)?;
 
     let total_len = FRAME_HEADER_LEN + payload_len;
-    let mut frame = vec![0u8; total_len];
-    frame[..FRAME_HEADER_LEN].copy_from_slice(&header);
+    let mut payload = vec![0u8; payload_len];
 
     let mut payload_read = 0usize;
     while payload_read < payload_len {
-        let n = reader
-            .read(&mut frame[FRAME_HEADER_LEN + payload_read..])
-            .await?;
+        let n = reader.read(&mut payload[payload_read..]).await?;
         if n == 0 {
             return Err(IpcError::Protocol(ProtocolError::TruncatedFrame {
                 expected: total_len,
@@ -97,7 +94,7 @@ where
         payload_read += n;
     }
 
-    Ok(Some(decode_frame(&frame)?))
+    Ok(Some(decode_frame_payload(&payload)?))
 }
 
 /// Encodes and writes a single length-prefixed frame to `writer`.
@@ -201,302 +198,6 @@ pub async fn run_ipc_server(
 }
 
 #[cfg(windows)]
-mod windows_security {
-    use std::ffi::{OsStr, c_void};
-    use std::io;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::RawHandle;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenIsAppContainer, TokenUser,
-    };
-    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    /// Well-known SID for Windows `LocalSystem` (`NT AUTHORITY\SYSTEM`).
-    pub(crate) const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
-    /// Well-known SID for `BUILTIN\Administrators`.
-    pub(crate) const BUILTIN_ADMINS_SID: &str = "S-1-5-32-544";
-    /// Well-known SID for `NT AUTHORITY\ANONYMOUS LOGON`.
-    pub(crate) const ANONYMOUS_LOGON_SID: &str = "S-1-5-7";
-
-    /// Verified local peer credentials extracted from a connected Windows Named Pipe client.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct WindowsPeerCredentials {
-        /// Client OS process ID reported by `GetNamedPipeClientProcessId`.
-        pub(crate) pid: u32,
-        /// String form of the client process token's user SID (for example `S-1-5-21-...`).
-        pub(crate) user_sid: String,
-        /// Whether the client process token runs inside an AppContainer sandbox.
-        pub(crate) is_app_container: bool,
-    }
-
-    struct OwnedHandle(HANDLE);
-
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned Win32 handle opened by this module.
-                unsafe { CloseHandle(self.0) };
-            }
-        }
-    }
-
-    struct LocalAllocBuf(*mut c_void);
-
-    impl Drop for LocalAllocBuf {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by a Win32 API requiring `LocalFree`.
-                unsafe { LocalFree(self.0 as HLOCAL) };
-            }
-        }
-    }
-
-    /// Owned Win32 `SECURITY_DESCRIPTOR` parsed from an SDDL string.
-    pub(crate) struct PipeSecurityDescriptor {
-        raw: PSECURITY_DESCRIPTOR,
-    }
-
-    // SAFETY: The immutable security descriptor memory allocated by
-    // `ConvertStringSecurityDescriptorToSecurityDescriptorW` is thread-safe to read and free.
-    unsafe impl Send for PipeSecurityDescriptor {}
-    unsafe impl Sync for PipeSecurityDescriptor {}
-
-    impl PipeSecurityDescriptor {
-        /// Parses `sddl` via `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-        pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
-            let wide: Vec<u16> = OsStr::new(sddl)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            // SAFETY: `wide` is NUL-terminated UTF-16 and `sd` receives the allocated descriptor.
-            let ok = unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    wide.as_ptr(),
-                    SDDL_REVISION_1,
-                    &raw mut sd,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || sd.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self { raw: sd })
-        }
-
-        /// Builds a `SECURITY_ATTRIBUTES` structure pointing to this descriptor.
-        ///
-        /// The returned structure borrows `self.raw` and must not outlive `self`.
-        pub(crate) fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
-            SECURITY_ATTRIBUTES {
-                nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
-                    .expect("SECURITY_ATTRIBUTES size fits in u32"),
-                lpSecurityDescriptor: self.raw,
-                bInheritHandle: 0,
-            }
-        }
-    }
-
-    impl Drop for PipeSecurityDescriptor {
-        fn drop(&mut self) {
-            if !self.raw.is_null() {
-                // SAFETY: `self.raw` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-                unsafe { LocalFree(self.raw as HLOCAL) };
-            }
-        }
-    }
-
-    /// Builds the strict protected Windows SDDL applied to the `verve-service` Named Pipe.
-    ///
-    /// Security policy:
-    /// - `D:P`: Protected DACL (disables inherited ACEs).
-    /// - `(D;;GA;;;NU)`: Explicitly denies Network Users (defense-in-depth with `reject_remote_clients`).
-    /// - `(A;;GA;;;SY)`: Grants `LocalSystem` full pipe control.
-    /// - `(A;;GA;;;BA)`: Grants `BUILTIN\Administrators` full pipe control.
-    /// - `(A;;GA;;;<owner_sid>)`: Grants the service process owner full control (supports user-mode
-    ///   daemons and non-interactive test runners).
-    /// - `(A;;GRGW;;;IU)`: Grants local Interactive desktop users read/write pipe access only (no
-    ///   `WRITE_DAC` / `WRITE_OWNER` rights).
-    pub(crate) fn build_pipe_sddl(owner_sid: Option<&str>) -> String {
-        let mut sddl = String::from("D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)");
-        if let Some(sid) = owner_sid
-            && !sid.is_empty()
-            && sid != LOCAL_SYSTEM_SID
-            && sid != BUILTIN_ADMINS_SID
-        {
-            sddl.push_str("(A;;GA;;;");
-            sddl.push_str(sid);
-            sddl.push(')');
-        }
-        sddl.push_str("(A;;GRGW;;;IU)");
-        sddl
-    }
-
-    /// Evaluates whether a connected Windows Named Pipe client is authorized to talk to the server.
-    pub(crate) fn is_windows_peer_authorized(
-        server_sid: &str,
-        peer: &WindowsPeerCredentials,
-    ) -> bool {
-        if peer.pid == 0 || peer.is_app_container {
-            return false;
-        }
-        if peer.user_sid.is_empty()
-            || peer.user_sid == ANONYMOUS_LOGON_SID
-            || peer.user_sid.ends_with("-501")
-        {
-            return false;
-        }
-        if peer.user_sid == server_sid {
-            return true;
-        }
-        // When running as LocalSystem under Windows SCM, accept local non-anonymous,
-        // non-AppContainer user accounts (further restricted by the pipe's SDDL DACL).
-        if server_sid == LOCAL_SYSTEM_SID {
-            return peer.user_sid.starts_with("S-1-5-");
-        }
-        // Also permit LocalSystem clients talking to a user-mode daemon.
-        peer.user_sid == LOCAL_SYSTEM_SID
-    }
-
-    /// Returns the string SID of the current process's user token.
-    pub(crate) fn current_process_user_sid() -> io::Result<String> {
-        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not need closing.
-        let current_proc = unsafe { GetCurrentProcess() };
-        let (sid, _is_app_container) = query_process_token_info(current_proc)?;
-        Ok(sid)
-    }
-
-    /// Inspects the connected client PID and token credentials for a Windows Named Pipe server handle.
-    pub(crate) fn inspect_pipe_peer_credentials(
-        pipe_handle: RawHandle,
-    ) -> io::Result<WindowsPeerCredentials> {
-        let mut client_pid: u32 = 0;
-        // SAFETY: `pipe_handle` is a valid connected Named Pipe server handle.
-        let ok = unsafe { GetNamedPipeClientProcessId(pipe_handle as HANDLE, &raw mut client_pid) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if client_pid == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "named pipe client reported zero PID",
-            ));
-        }
-
-        // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` opens a read-only process handle for token query.
-        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid) };
-        if proc_handle.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let proc_guard = OwnedHandle(proc_handle);
-
-        let (user_sid, is_app_container) = query_process_token_info(proc_guard.0)?;
-        Ok(WindowsPeerCredentials {
-            pid: client_pid,
-            user_sid,
-            is_app_container,
-        })
-    }
-
-    fn query_process_token_info(process: HANDLE) -> io::Result<(String, bool)> {
-        let mut token_raw: HANDLE = std::ptr::null_mut();
-        // SAFETY: `process` is a valid process handle and `TOKEN_QUERY` is read-only.
-        let open_ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token_raw) };
-        if open_ok == 0 || token_raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let token = OwnedHandle(token_raw);
-
-        let mut needed: u32 = 0;
-        // SAFETY: Initial size query with null buffer returns required byte count in `needed`.
-        unsafe {
-            GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &raw mut needed);
-        }
-        if needed == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
-        let mut aligned_buf = vec![0usize; word_count];
-        // SAFETY: `aligned_buf` has `align_of::<usize>()` alignment and at least `needed` bytes.
-        let info_ok = unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenUser,
-                aligned_buf.as_mut_ptr().cast(),
-                needed,
-                &raw mut needed,
-            )
-        };
-        if info_ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // SAFETY: `GetTokenInformation(TokenUser)` populated a valid `TOKEN_USER` at buffer start.
-        let token_user = unsafe { &*(aligned_buf.as_ptr().cast::<TOKEN_USER>()) };
-        let mut sid_wide_ptr: *mut u16 = std::ptr::null_mut();
-        // SAFETY: `token_user.User.Sid` points into `aligned_buf` which remains live.
-        let sid_ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &raw mut sid_wide_ptr) };
-        if sid_ok == 0 || sid_wide_ptr.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let _sid_guard = LocalAllocBuf(sid_wide_ptr.cast());
-
-        let mut len = 0usize;
-        // SAFETY: `ConvertSidToStringSidW` produces a NUL-terminated UTF-16 string.
-        while unsafe { *sid_wide_ptr.add(len) } != 0 {
-            len += 1;
-        }
-        // SAFETY: `sid_wide_ptr` is valid for `len` `u16` elements.
-        let slice = unsafe { std::slice::from_raw_parts(sid_wide_ptr, len) };
-        let user_sid = String::from_utf16_lossy(slice);
-
-        let mut app_container_flag: u32 = 0;
-        let mut ret_len: u32 = 0;
-        // SAFETY: `app_container_flag` is a valid `u32` output buffer for `TokenIsAppContainer`.
-        let ac_ok = unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenIsAppContainer,
-                (&raw mut app_container_flag).cast(),
-                u32::try_from(std::mem::size_of::<u32>()).expect("u32 size fits in u32"),
-                &raw mut ret_len,
-            )
-        };
-        let is_app_container = ac_ok != 0 && app_container_flag != 0;
-
-        Ok((user_sid, is_app_container))
-    }
-}
-
-#[cfg(windows)]
-fn create_secured_pipe_server(
-    endpoint: &str,
-    first_instance: bool,
-    security_desc: &windows_security::PipeSecurityDescriptor,
-) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    let mut sa = security_desc.security_attributes();
-    let mut opts = ServerOptions::new();
-    opts.first_pipe_instance(first_instance)
-        .reject_remote_clients(true);
-    // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` whose `lpSecurityDescriptor` stays
-    // alive throughout this synchronous `CreateNamedPipeW` call.
-    unsafe { opts.create_with_security_attributes_raw(endpoint, (&raw mut sa).cast()) }
-}
-
-#[cfg(windows)]
 async fn run_windows_server(
     endpoint: &str,
     supervisor: Arc<Mutex<ServiceSupervisor>>,
@@ -504,9 +205,14 @@ async fn run_windows_server(
 ) -> Result<(), IpcError> {
     use std::os::windows::io::AsRawHandle;
 
-    let server_sid = windows_security::current_process_user_sid()?;
-    let sddl = windows_security::build_pipe_sddl(Some(&server_sid));
-    let security_desc = windows_security::PipeSecurityDescriptor::from_sddl(&sddl)?;
+    use crate::platform::{
+        PipeSecurityDescriptor, build_pipe_sddl, create_secured_pipe_server,
+        current_process_user_sid, inspect_pipe_peer_credentials, is_windows_peer_authorized,
+    };
+
+    let server_sid = current_process_user_sid()?;
+    let sddl = build_pipe_sddl(Some(&server_sid));
+    let security_desc = PipeSecurityDescriptor::from_sddl(&sddl)?;
 
     let mut server = create_secured_pipe_server(endpoint, true, &security_desc)?;
     let mut shutdown_rx = shutdown.subscribe();
@@ -523,29 +229,27 @@ async fn run_windows_server(
                 let connected = server;
                 server = create_secured_pipe_server(endpoint, false, &security_desc)?;
 
-                let authorized =
-                    match windows_security::inspect_pipe_peer_credentials(connected.as_raw_handle())
-                    {
-                        Ok(peer) => {
-                            let ok = windows_security::is_windows_peer_authorized(&server_sid, &peer);
-                            if !ok {
-                                tracing::warn!(
-                                    pid = peer.pid,
-                                    user_sid = %peer.user_sid,
-                                    app_container = peer.is_app_container,
-                                    "rejected unauthorized Windows Named Pipe client"
-                                );
-                            }
-                            ok
-                        }
-                        Err(err) => {
+                let authorized = match inspect_pipe_peer_credentials(connected.as_raw_handle()) {
+                    Ok(peer) => {
+                        let ok = is_windows_peer_authorized(&server_sid, &peer);
+                        if !ok {
                             tracing::warn!(
-                                error = %err,
-                                "failed to inspect Windows Named Pipe client credentials"
+                                pid = peer.pid,
+                                user_sid = %peer.user_sid,
+                                app_container = peer.is_app_container,
+                                "rejected unauthorized Windows Named Pipe client"
                             );
-                            false
                         }
-                    };
+                        ok
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to inspect Windows Named Pipe client credentials"
+                        );
+                        false
+                    }
+                };
 
                 if !authorized {
                     tokio::spawn(async move {
@@ -582,7 +286,6 @@ async fn run_unix_server(
     supervisor: Arc<Mutex<ServiceSupervisor>>,
     shutdown: ShutdownSignal,
 ) -> Result<(), IpcError> {
-    use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
 
     let path = std::path::Path::new(endpoint);
@@ -596,7 +299,7 @@ async fn run_unix_server(
     }
 
     let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    crate::platform::apply_unix_socket_permissions(path)?;
     let _cleanup = UnixSocketCleanup(path.to_path_buf());
     let mut shutdown_rx = shutdown.subscribe();
 
@@ -613,9 +316,20 @@ async fn run_unix_server(
                     Ok(cred) => {
                         // SAFETY: `geteuid()` is always safe to call and returns the process effective UID.
                         let euid = unsafe { libc::geteuid() };
-                        cred.uid() == 0 || cred.uid() == euid
+                        let ok = crate::platform::is_unix_peer_authorized(euid, cred.uid());
+                        if !ok {
+                            tracing::warn!(
+                                peer_uid = cred.uid(),
+                                server_euid = euid,
+                                "rejected unauthorized Unix socket client"
+                            );
+                        }
+                        ok
                     }
-                    Err(_) => false,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to read Unix socket peer credentials");
+                        false
+                    }
                 };
 
                 if !authorized {
@@ -934,7 +648,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_pipe_sddl_and_peer_authorization_policy() {
-        use windows_security::{
+        use crate::platform::{
             ANONYMOUS_LOGON_SID, LOCAL_SYSTEM_SID, PipeSecurityDescriptor, WindowsPeerCredentials,
             build_pipe_sddl, current_process_user_sid, is_windows_peer_authorized,
         };
@@ -1028,10 +742,15 @@ mod tests {
     async fn live_windows_named_pipe_verifies_sddl_and_peer_credentials() {
         use std::os::windows::io::AsRawHandle;
 
+        use crate::platform::{
+            PipeSecurityDescriptor, build_pipe_sddl, create_secured_pipe_server,
+            current_process_user_sid, inspect_pipe_peer_credentials, is_windows_peer_authorized,
+        };
+
         let (_dir, endpoint) = unique_test_endpoint("win-cred");
-        let server_sid = windows_security::current_process_user_sid().unwrap();
-        let sddl = windows_security::build_pipe_sddl(Some(&server_sid));
-        let sd = windows_security::PipeSecurityDescriptor::from_sddl(&sddl).unwrap();
+        let server_sid = current_process_user_sid().unwrap();
+        let sddl = build_pipe_sddl(Some(&server_sid));
+        let sd = PipeSecurityDescriptor::from_sddl(&sddl).unwrap();
 
         let server = create_secured_pipe_server(&endpoint, true, &sd)
             .expect("creating SDDL-secured Windows Named Pipe must succeed");
@@ -1045,15 +764,12 @@ mod tests {
             .unwrap()
             .expect("same-user client must connect to SDDL-secured pipe");
 
-        let peer = windows_security::inspect_pipe_peer_credentials(server.as_raw_handle())
+        let peer = inspect_pipe_peer_credentials(server.as_raw_handle())
             .expect("inspecting connected Named Pipe peer credentials must succeed");
         assert_eq!(peer.pid, std::process::id());
         assert_eq!(peer.user_sid, server_sid);
         assert!(!peer.is_app_container);
-        assert!(windows_security::is_windows_peer_authorized(
-            &server_sid,
-            &peer
-        ));
+        assert!(is_windows_peer_authorized(&server_sid, &peer));
     }
 
     #[tokio::test]

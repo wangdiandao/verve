@@ -8616,6 +8616,7 @@ name = "verve-config"
 version = "0.0.5"
 dependencies = [
  "directories",
+ "rand 0.10.4",
  "rusqlite",
  "serde",
  "serde_json",
@@ -8676,6 +8677,7 @@ name = "verve-kernel"
 version = "0.0.5"
 dependencies = [
  "futures-util",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -8763,6 +8765,7 @@ version = "0.0.5"
 dependencies = [
  "auto-launch",
  "ksni",
+ "libc",
  "serde",
  "serde_json",
  "single-instance",

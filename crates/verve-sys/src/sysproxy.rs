@@ -1,5 +1,7 @@
-//! System proxy takeover, atomic snapshot persistence, and crash self-healing.
+//! System proxy takeover, OS-aware default bypass presets, atomic snapshot persistence,
+//! and resilient crash self-healing.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -11,6 +13,44 @@ use crate::SysError;
 
 /// File name of the atomic takeover marker stored inside the runtime directory.
 const TAKEOVER_MARKER_FILE: &str = "sysproxy_takeover.json";
+
+/// Returns the battle-tested default OS system proxy bypass list for the current platform.
+///
+/// - **Windows**: WinINET wildcard list (`localhost`, `127.*`, `10.*`, `172.16.*`–`172.31.*`,
+///   `192.168.*`, `::1`, `<local>`).
+/// - **macOS**: CIDR + local domain list (`127.0.0.1`, `192.168.0.0/16`, `10.0.0.0/8`,
+///   `172.16.0.0/12`, `100.64.0.0/10`, `localhost`, `*.local`, `::1`, `<local>`).
+/// - **Linux**: CIDR + local domain list (`localhost`, `127.0.0.1`, `10.0.0.0/8`,
+///   `172.16.0.0/12`, `192.168.0.0/16`, `::1`, `*.local`).
+pub fn default_sysproxy_bypass() -> Vec<String> {
+    crate::platform::default_sysproxy_bypass()
+}
+
+/// Builds the effective system proxy bypass list by optionally merging
+/// [`default_sysproxy_bypass`] with `custom` entries while trimming whitespace and deduplicating
+/// case-insensitively in order.
+pub fn effective_sysproxy_bypass(custom: &[String], use_default_bypass: bool) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    if use_default_bypass {
+        for entry in default_sysproxy_bypass() {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    for entry in custom {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+
+    out
+}
 
 /// Serializable snapshot of host OS proxy configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,10 +132,7 @@ impl InMemorySystemProxyBackend {
 
     /// Returns a cloned copy of the current in-memory proxy snapshot.
     pub fn snapshot(&self) -> SystemProxySnapshot {
-        self.state
-            .lock()
-            .expect("in-memory system proxy mutex poisoned")
-            .clone()
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -105,10 +142,7 @@ impl SystemProxyBackend for InMemorySystemProxyBackend {
     }
 
     fn apply(&self, snapshot: &SystemProxySnapshot) -> Result<(), SysError> {
-        *self
-            .state
-            .lock()
-            .expect("in-memory system proxy mutex poisoned") = snapshot.clone();
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = snapshot.clone();
         Ok(())
     }
 }
@@ -149,19 +183,23 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
     /// Enables system proxy takeover for `host:port` with `bypass` entries.
     ///
     /// Reads the current system proxy and atomically writes the takeover marker file
-    /// *before* applying the new proxy configuration.
+    /// *before* applying the new proxy configuration. If `backend.apply()` fails, any newly
+    /// created marker is cleaned up (or the previous marker is restored) so no stale marker
+    /// remains on disk. Corrupted marker JSON is recovered gracefully instead of permanently
+    /// blocking future enable/disable operations.
     pub fn enable(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), SysError> {
-        let marker = if self.marker_path.exists() {
-            let mut existing = self.read_marker()?;
-            existing.takeover_host = host.to_owned();
-            existing.takeover_port = port;
-            existing
-        } else {
-            TakeoverMarker {
+        let previous_marker = self.read_marker_lenient()?;
+        let marker = match previous_marker.as_ref() {
+            Some(existing) => TakeoverMarker {
+                original: existing.original.clone(),
+                takeover_host: host.to_owned(),
+                takeover_port: port,
+            },
+            None => TakeoverMarker {
                 original: self.backend.get_current()?,
                 takeover_host: host.to_owned(),
                 takeover_port: port,
-            }
+            },
         };
 
         self.write_marker_atomic(&marker)?;
@@ -173,16 +211,29 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             port,
             bypass: bypass_joined,
         };
-        self.backend.apply(&desired)
+        if let Err(err) = self.backend.apply(&desired) {
+            match previous_marker.as_ref() {
+                Some(prev) => {
+                    let _ = self.write_marker_atomic(prev);
+                }
+                None => {
+                    let _ = remove_file_if_exists(&self.marker_path);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Restores the pre-takeover system proxy snapshot and removes the marker file.
+    ///
+    /// If the crash marker JSON on disk is corrupted, removes the corrupted marker and
+    /// succeeds cleanly instead of permanently bricking system proxy control.
     pub fn disable(&self) -> Result<(), SysError> {
-        if !self.marker_path.exists() {
+        let Some(marker) = self.read_marker_lenient()? else {
             return Ok(());
-        }
+        };
 
-        let marker = self.read_marker()?;
         self.backend.apply(&marker.original)?;
         remove_file_if_exists(&self.marker_path)?;
         Ok(())
@@ -190,13 +241,16 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
 
     /// Checks for a stale takeover marker left by an unclean exit and restores the original proxy.
     ///
-    /// Returns `Ok(true)` if a stale marker was found and cleaned up, or `Ok(false)` otherwise.
+    /// Returns `Ok(true)` if a stale or corrupted marker was found and cleaned up, or `Ok(false)` otherwise.
     pub fn heal_if_crashed(&self) -> Result<bool, SysError> {
         if !self.marker_path.exists() {
             return Ok(false);
         }
 
-        let marker = self.read_marker()?;
+        let Some(marker) = self.read_marker_lenient()? else {
+            return Ok(true);
+        };
+
         let current = self.backend.get_current()?;
         if current.enable
             && current.host == marker.takeover_host
@@ -209,9 +263,27 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
         Ok(true)
     }
 
-    fn read_marker(&self) -> Result<TakeoverMarker, SysError> {
-        let raw = std::fs::read(&self.marker_path)?;
-        Ok(serde_json::from_slice(&raw)?)
+    /// Reads the takeover marker if present; if JSON is corrupted, logs a warning, removes the
+    /// corrupted file, and returns `Ok(None)` so callers recover cleanly.
+    fn read_marker_lenient(&self) -> Result<Option<TakeoverMarker>, SysError> {
+        let raw = match std::fs::read(&self.marker_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(SysError::Io(err)),
+        };
+
+        match serde_json::from_slice::<TakeoverMarker>(&raw) {
+            Ok(marker) => Ok(Some(marker)),
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.marker_path.display(),
+                    error = %err,
+                    "corrupted sysproxy crash marker detected; removing stale marker to recover"
+                );
+                remove_file_if_exists(&self.marker_path)?;
+                Ok(None)
+            }
+        }
     }
 
     fn write_marker_atomic(&self, marker: &TakeoverMarker) -> Result<(), SysError> {
@@ -232,18 +304,13 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
 }
 
 fn join_bypass_list(bypass: &[String]) -> String {
-    #[cfg(windows)]
-    let sep = ";";
-    #[cfg(not(windows))]
-    let sep = ",";
-
     bypass
         .iter()
         .map(String::as_str)
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .collect::<Vec<_>>()
-        .join(sep)
+        .join(crate::platform::SYSPROXY_BYPASS_SEPARATOR)
 }
 
 fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
@@ -259,6 +326,104 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    struct FailingApplyBackend {
+        current: SystemProxySnapshot,
+    }
+
+    impl SystemProxyBackend for FailingApplyBackend {
+        fn get_current(&self) -> Result<SystemProxySnapshot, SysError> {
+            Ok(self.current.clone())
+        }
+
+        fn apply(&self, _snapshot: &SystemProxySnapshot) -> Result<(), SysError> {
+            Err(SysError::Proxy("simulated OS apply failure".into()))
+        }
+    }
+
+    #[test]
+    fn default_bypass_presets_and_merge_dedup() {
+        let defaults = default_sysproxy_bypass();
+        assert!(defaults.iter().any(|e| e == "localhost"));
+        assert!(defaults.iter().any(|e| e == "::1"));
+        #[cfg(windows)]
+        {
+            assert!(defaults.iter().any(|e| e == "<local>"));
+            assert!(defaults.iter().any(|e| e == "192.168.*"));
+            assert!(defaults.iter().any(|e| e == "172.16.*"));
+            assert!(defaults.iter().any(|e| e == "172.31.*"));
+        }
+
+        let merged = effective_sysproxy_bypass(
+            &[
+                " LOCALHOST ".into(),
+                "corp.internal".into(),
+                "".into(),
+                "CORP.INTERNAL".into(),
+            ],
+            true,
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|e| e.eq_ignore_ascii_case("localhost"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|e| e.eq_ignore_ascii_case("corp.internal"))
+                .count(),
+            1
+        );
+
+        let custom_only = effective_sysproxy_bypass(&["custom.lan".into()], false);
+        assert_eq!(custom_only, vec!["custom.lan"]);
+    }
+
+    #[test]
+    fn enable_cleans_up_marker_when_backend_apply_fails() {
+        let tmp = TempDir::new().unwrap();
+        let backend = FailingApplyBackend {
+            current: SystemProxySnapshot::default(),
+        };
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend);
+
+        let err = manager
+            .enable("127.0.0.1", 7897, &["localhost".into()])
+            .expect_err("failing apply must propagate error");
+        assert!(matches!(err, SysError::Proxy(_)));
+        assert!(
+            !manager.marker_path().exists(),
+            "stale crash marker must be removed when apply() fails"
+        );
+    }
+
+    #[test]
+    fn corrupted_crash_marker_recovers_gracefully_across_enable_disable_and_heal() {
+        let tmp = TempDir::new().unwrap();
+        let backend = InMemorySystemProxyBackend::new(SystemProxySnapshot::default());
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+
+        // Corrupted marker during heal_if_crashed().
+        std::fs::write(manager.marker_path(), b"{not-valid-json").unwrap();
+        assert!(manager.heal_if_crashed().unwrap());
+        assert!(!manager.marker_path().exists());
+
+        // Corrupted marker during disable().
+        std::fs::write(manager.marker_path(), b"<<<corrupt>>>").unwrap();
+        manager.disable().unwrap();
+        assert!(!manager.marker_path().exists());
+
+        // Corrupted marker during enable().
+        std::fs::write(manager.marker_path(), b"broken").unwrap();
+        manager
+            .enable("127.0.0.1", 7897, &["localhost".into()])
+            .unwrap();
+        assert!(manager.marker_path().exists());
+        assert!(backend.snapshot().enable);
+    }
 
     #[test]
     fn enable_writes_marker_before_apply_and_disable_restores_original() {
@@ -289,7 +454,6 @@ mod tests {
         assert!(!manager.marker_path().exists());
         assert_eq!(backend.snapshot(), initial);
 
-        // Second disable is a harmless no-op.
         manager
             .disable()
             .expect("idempotent disable should succeed");
@@ -314,7 +478,6 @@ mod tests {
             .unwrap();
         assert!(manager.marker_path().exists());
 
-        // Simulate restart with a fresh manager observing the crash marker still on disk.
         let restarted = SystemProxyManager::with_backend(tmp.path(), backend.clone());
         assert!(restarted.heal_if_crashed().unwrap());
         assert!(!restarted.marker_path().exists());
@@ -330,7 +493,6 @@ mod tests {
 
         manager.enable("127.0.0.1", 7897, &[]).unwrap();
 
-        // User manually switched to a different proxy while crashed.
         let manual = SystemProxySnapshot {
             enable: true,
             host: "10.0.0.2".into(),

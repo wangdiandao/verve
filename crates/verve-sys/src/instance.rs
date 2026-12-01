@@ -1,16 +1,20 @@
-//! Single-instance lock guard and local primary-instance activation signaling.
+//! Single-instance lock guard, primary-instance activation signaling, and `clash://` deep-link forwarding.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use single_instance::SingleInstance;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::{OsEvent, OsEventBus, SysError};
 
-/// Magic activation line sent by secondary launches over local IPC.
-const ACTIVATE_PAYLOAD: &[u8] = b"ACTIVATE\n";
+/// Maximum byte length accepted from a secondary instance activation message.
+const MAX_ACTIVATION_MESSAGE_BYTES: usize = 4096;
+
+/// Read timeout when parsing an incoming activation line from a secondary instance.
+const ACTIVATION_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Cross-platform single-instance mutex/lock guard.
 pub struct SingleInstanceGuard {
@@ -30,7 +34,7 @@ impl SingleInstanceGuard {
     /// Returns `Ok(Some(guard))` when this process is the primary instance, or
     /// `Ok(None)` when another instance already holds the lock.
     pub fn try_acquire(app_id: &str) -> Result<Option<Self>, SysError> {
-        let lock_id = platform_lock_id(app_id);
+        let lock_id = crate::platform::instance::platform_lock_id(app_id);
         let instance = SingleInstance::new(&lock_id)
             .map_err(|err| SysError::SingleInstance(err.to_string()))?;
         if instance.is_single() {
@@ -41,7 +45,7 @@ impl SingleInstanceGuard {
     }
 }
 
-fn sanitize_slug(raw: &str) -> String {
+pub(crate) fn sanitize_slug(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
         .map(|ch| {
@@ -59,42 +63,83 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn platform_lock_id(app_id: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let path = std::path::Path::new(app_id);
-        if path.is_absolute() {
-            app_id.to_owned()
+/// Returns the default local activation endpoint path for `app_id`.
+pub fn default_activation_endpoint(app_id: &str) -> String {
+    crate::platform::instance::default_activation_endpoint(app_id)
+}
+
+/// Extracts the first `clash://` or `clash-verge://` deep-link URL from CLI arguments, if present.
+pub fn extract_deep_link_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).find_map(|arg| {
+        let trimmed = arg.as_ref().trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if (lower.starts_with("clash://") || lower.starts_with("clash-verge://"))
+            && !trimmed.chars().any(char::is_control)
+        {
+            Some(trimmed.to_owned())
         } else {
-            std::env::temp_dir()
-                .join(format!("{}.lock", sanitize_slug(app_id)))
-                .to_string_lossy()
-                .into_owned()
+            None
         }
-    }
-    #[cfg(not(target_os = "macos"))]
+    })
+}
+
+pub(crate) fn format_activation_payload(deep_link_url: Option<&str>) -> String {
+    match deep_link_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && !u.chars().any(char::is_control))
     {
-        app_id.to_owned()
+        Some(url) => format!("ACTIVATE {url}\n"),
+        None => "ACTIVATE\n".to_owned(),
     }
 }
 
-/// Returns the default local activation endpoint path for `app_id`.
-pub fn default_activation_endpoint(app_id: &str) -> String {
-    let slug = sanitize_slug(app_id);
-    #[cfg(windows)]
-    {
-        format!(r"\\.\pipe\verve-activate-{slug}")
+fn parse_activation_line(raw: &str) -> Option<String> {
+    let first_line = raw.lines().next()?.trim();
+    let rest = first_line.strip_prefix("ACTIVATE")?.trim();
+    if rest.is_empty() || rest.chars().any(char::is_control) {
+        None
+    } else {
+        Some(rest.to_owned())
     }
-    #[cfg(not(windows))]
+}
+
+pub(crate) async fn read_and_dispatch_activation<S>(mut stream: S, bus: &OsEventBus)
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    let _ = tokio::time::timeout(ACTIVATION_READ_TIMEOUT, async {
+        while buf.len() < MAX_ACTIVATION_MESSAGE_BYTES {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min(MAX_ACTIVATION_MESSAGE_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if buf.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+
+    bus.emit(OsEvent::ActivatePrimaryInstance);
+    if let Ok(text) = std::str::from_utf8(&buf)
+        && let Some(url) = parse_activation_line(text)
     {
-        std::env::temp_dir()
-            .join(format!("verve-activate-{slug}.sock"))
-            .to_string_lossy()
-            .into_owned()
+        bus.emit_deep_link(url);
     }
 }
 
 /// Lightweight local IPC listener that emits [`OsEvent::ActivatePrimaryInstance`]
+/// (and forwards any attached deep-link URL via [`OsEventBus::emit_deep_link`])
 /// whenever a secondary instance connects.
 #[derive(Debug)]
 pub struct ActivationListener {
@@ -111,12 +156,7 @@ impl ActivationListener {
     pub async fn start(endpoint: impl Into<String>, bus: OsEventBus) -> Result<Self, SysError> {
         let endpoint = endpoint.into();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        #[cfg(windows)]
-        let task = start_windows_listener(endpoint.clone(), bus, shutdown_rx)?;
-
-        #[cfg(unix)]
-        let task = start_unix_listener(endpoint.clone(), bus, shutdown_rx)?;
+        let task = crate::platform::instance::start_listener(endpoint.clone(), bus, shutdown_rx)?;
 
         Ok(Self {
             shutdown_tx,
@@ -150,138 +190,45 @@ impl Drop for ActivationListener {
     }
 }
 
-#[cfg(windows)]
-fn start_windows_listener(
-    endpoint: String,
-    bus: OsEventBus,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<JoinHandle<()>, SysError> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(&endpoint)?;
-
-    Ok(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                res = server.connect() => {
-                    match res {
-                        Ok(()) => {
-                            bus.emit(OsEvent::ActivatePrimaryInstance);
-                            drop(server);
-                            match ServerOptions::new()
-                                .first_pipe_instance(false)
-                                .reject_remote_clients(true)
-                                .create(&endpoint)
-                            {
-                                Ok(next) => server = next,
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "failed to recreate activation named pipe");
-                                    break;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "activation named pipe accept error");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }))
-}
-
-#[cfg(unix)]
-fn start_unix_listener(
-    endpoint: String,
-    bus: OsEventBus,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<JoinHandle<()>, SysError> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::net::UnixListener;
-
-    let path = std::path::Path::new(&endpoint);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(SysError::Io(err)),
-    }
-
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-
-    Ok(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                res = listener.accept() => {
-                    match res {
-                        Ok((_stream, _addr)) => {
-                            bus.emit(OsEvent::ActivatePrimaryInstance);
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "activation unix socket accept error");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }))
-}
-
 /// Signals an already-running primary instance listening on `endpoint` to activate its window.
 pub async fn notify_primary_instance(endpoint: &str) -> Result<(), SysError> {
-    #[cfg(windows)]
-    {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        const ERROR_PIPE_BUSY: i32 = 231;
+    notify_primary_instance_with_url(endpoint, None).await
+}
 
-        let mut attempts = 0u8;
-        let mut client = loop {
-            match ClientOptions::new().open(endpoint) {
-                Ok(client) => break client,
-                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 10 => {
-                    attempts += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                }
-                Err(err) => return Err(SysError::Io(err)),
-            }
-        };
-        let _ = client.write_all(ACTIVATE_PAYLOAD).await;
-        let _ = client.flush().await;
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    {
-        use tokio::net::UnixStream;
-
-        let mut stream = UnixStream::connect(endpoint).await?;
-        let _ = stream.write_all(ACTIVATE_PAYLOAD).await;
-        let _ = stream.flush().await;
-        Ok(())
-    }
+/// Signals an already-running primary instance listening on `endpoint` to activate its window
+/// and optionally forward a deep-link URL (such as `clash://install-config?...`).
+pub async fn notify_primary_instance_with_url(
+    endpoint: &str,
+    deep_link_url: Option<&str>,
+) -> Result<(), SysError> {
+    crate::platform::instance::notify_primary_instance(endpoint, deep_link_url).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_deep_link_from_args_finds_clash_schemes_only() {
+        assert_eq!(
+            extract_deep_link_from_args([
+                "verve.exe",
+                "--silent",
+                "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub.yaml&name=Demo",
+            ]),
+            Some(
+                "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub.yaml&name=Demo".into()
+            )
+        );
+        assert_eq!(
+            extract_deep_link_from_args(["verve", "CLASH-VERGE://install-config?url=foo"]),
+            Some("CLASH-VERGE://install-config?url=foo".into())
+        );
+        assert_eq!(
+            extract_deep_link_from_args(["verve", "https://example.com"]),
+            None
+        );
+    }
 
     #[test]
     fn single_instance_guard_rejects_second_acquire_and_releases_on_drop() {
@@ -310,7 +257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_listener_emits_activate_primary_instance_event() {
+    async fn activation_listener_emits_activate_and_forwards_deep_link_without_pipe_gap() {
         let unique = format!(
             "verve-test-activate-{}-{}",
             std::process::id(),
@@ -322,20 +269,38 @@ mod tests {
         let endpoint = default_activation_endpoint(&unique);
         let bus = OsEventBus::default();
         let mut rx = bus.subscribe();
+        let mut dl_rx = bus.subscribe_deep_links();
 
         let listener = ActivationListener::start(endpoint.clone(), bus)
             .await
             .expect("activation listener should start");
 
+        // 1. Plain activation without URL.
         notify_primary_instance(&endpoint)
             .await
             .expect("notifying primary instance should succeed");
-
-        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("event should arrive before timeout")
             .expect("event channel should stay open");
         assert_eq!(ev, OsEvent::ActivatePrimaryInstance);
+
+        // 2. Immediate second activation with deep-link URL (verifies gap-free pipe rotation).
+        let deep_link = "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub.yaml";
+        notify_primary_instance_with_url(&endpoint, Some(deep_link))
+            .await
+            .expect("deep-link notification should succeed immediately");
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("second activation event should arrive")
+            .expect("channel stays open");
+        assert_eq!(ev2, OsEvent::ActivatePrimaryInstance);
+
+        let received_url = tokio::time::timeout(Duration::from_secs(2), dl_rx.recv())
+            .await
+            .expect("deep-link URL should arrive")
+            .expect("deep-link channel stays open");
+        assert_eq!(received_url, deep_link);
 
         listener.shutdown().await;
     }

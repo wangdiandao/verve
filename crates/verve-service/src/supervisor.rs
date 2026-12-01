@@ -51,133 +51,6 @@ impl StderrRingBuffer {
     }
 }
 
-#[cfg(windows)]
-mod windows_job {
-    use std::os::windows::io::RawHandle;
-
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-
-    #[derive(Debug)]
-    pub(super) struct KillOnCloseJob(HANDLE);
-
-    // SAFETY: Windows Job Object handles are kernel objects safe to send/drop across threads.
-    unsafe impl Send for KillOnCloseJob {}
-    unsafe impl Sync for KillOnCloseJob {}
-
-    impl KillOnCloseJob {
-        pub(super) fn attach(process_handle: RawHandle) -> Result<Self, std::io::Error> {
-            // SAFETY: Null security attributes and unnamed job object are valid for CreateJobObjectW.
-            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-            if job.is_null() {
-                return Err(std::io::Error::last_os_error());
-            }
-
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-
-            // SAFETY: `info` is properly initialized for `JobObjectExtendedLimitInformation`.
-            let set_ok = unsafe {
-                SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const info).cast(),
-                    u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-                        .expect("job info size fits in u32"),
-                )
-            };
-            if set_ok == 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe { CloseHandle(job) };
-                return Err(err);
-            }
-
-            // SAFETY: `job` is valid and `process_handle` belongs to the newly spawned child.
-            let assign_ok = unsafe { AssignProcessToJobObject(job, process_handle as HANDLE) };
-            if assign_ok == 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe { CloseHandle(job) };
-                return Err(err);
-            }
-
-            Ok(Self(job))
-        }
-
-        #[cfg(test)]
-        pub(super) fn is_kill_on_close_enabled(&self) -> Result<bool, std::io::Error> {
-            use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
-
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            let mut returned_len: u32 = 0;
-            // SAFETY: `self.0` is an owned valid job handle and `info` is sized for the query class.
-            let ok = unsafe {
-                QueryInformationJobObject(
-                    self.0,
-                    JobObjectExtendedLimitInformation,
-                    (&raw mut info).cast(),
-                    u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
-                        .expect("job info size fits in u32"),
-                    &raw mut returned_len,
-                )
-            };
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok((info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0)
-        }
-
-        #[cfg(test)]
-        pub(super) fn contains_pid(&self, pid: u32) -> Result<bool, std::io::Error> {
-            use windows_sys::Win32::System::JobObjects::{
-                JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
-                QueryInformationJobObject,
-            };
-
-            #[repr(C)]
-            struct PidListBuffer {
-                header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
-                extra_pids: [usize; 15],
-            }
-
-            let mut buf: PidListBuffer = unsafe { std::mem::zeroed() };
-            let mut returned_len: u32 = 0;
-            // SAFETY: `self.0` is an owned valid job handle and `buf` is large enough for 16 PIDs.
-            let ok = unsafe {
-                QueryInformationJobObject(
-                    self.0,
-                    JobObjectBasicProcessIdList,
-                    (&raw mut buf).cast(),
-                    u32::try_from(std::mem::size_of::<PidListBuffer>())
-                        .expect("pid list buffer size fits in u32"),
-                    &raw mut returned_len,
-                )
-            };
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let count = (buf.header.NumberOfProcessIdsInList as usize).min(16);
-            // SAFETY: `ProcessIdList` in `JOBOBJECT_BASIC_PROCESS_ID_LIST` is a trailing flexible
-            // array member backed by `PidListBuffer` with 16 `usize` slots total.
-            let pids =
-                unsafe { std::slice::from_raw_parts(buf.header.ProcessIdList.as_ptr(), count) };
-            Ok(pids.contains(&(pid as usize)))
-        }
-    }
-
-    impl Drop for KillOnCloseJob {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned Job Object handle from `CreateJobObjectW`.
-                unsafe { CloseHandle(self.0) };
-            }
-        }
-    }
-}
-
 #[derive(Debug)]
 struct SupervisedChild {
     kernel_id: String,
@@ -189,7 +62,9 @@ struct SupervisedChild {
     child: Child,
     stderr_task: Option<JoinHandle<()>>,
     #[cfg(windows)]
-    job: Option<windows_job::KillOnCloseJob>,
+    job: Option<crate::platform::KillOnCloseJob>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
 }
 
 /// Privileged single-kernel process supervisor serving [`IpcRequest`] primitives.
@@ -419,15 +294,17 @@ impl ServiceSupervisor {
         let lines = self
             .stderr_ring
             .lock()
-            .expect("stderr ring mutex poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .tail(max_lines as usize);
         IpcResponse::StderrTail { lines }
     }
 
     fn spawn_validated(&mut self, args: ValidatedStartArgs) -> Result<(u32, String), String> {
-        if let Ok(mut ring) = self.stderr_ring.lock() {
-            ring.lines.clear();
-        }
+        self.stderr_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lines
+            .clear();
 
         let mut cmd = build_kernel_command(&args.bin_path, &args.work_dir, &args.config_path);
         let mut child = cmd
@@ -439,28 +316,32 @@ impl ServiceSupervisor {
             .ok_or_else(|| "spawned kernel process has no PID".to_owned())?;
 
         #[cfg(windows)]
-        let job = child.raw_handle().and_then(|handle| {
-            match windows_job::KillOnCloseJob::attach(handle) {
-                Ok(job) => Some(job),
-                Err(err) => {
-                    tracing::warn!(
-                        pid,
-                        error = %err,
-                        "failed to attach kernel child to Windows kill-on-close Job Object"
-                    );
-                    None
+        let job =
+            child.raw_handle().and_then(|handle| {
+                match crate::platform::KillOnCloseJob::attach(handle) {
+                    Ok(job) => Some(job),
+                    Err(err) => {
+                        tracing::warn!(
+                            pid,
+                            error = %err,
+                            "failed to attach kernel child to Windows kill-on-close Job Object"
+                        );
+                        None
+                    }
                 }
-            }
-        });
+            });
+
+        #[cfg(unix)]
+        let pgid = i32::try_from(pid).ok();
 
         let stderr_task = child.stderr.take().map(|stderr| {
             let ring = Arc::clone(&self.stderr_ring);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Ok(mut guard) = ring.lock() {
-                        guard.push_line(line);
-                    }
+                    ring.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push_line(line);
                 }
             })
         });
@@ -477,6 +358,8 @@ impl ServiceSupervisor {
             stderr_task,
             #[cfg(windows)]
             job,
+            #[cfg(unix)]
+            pgid,
         });
 
         Ok((pid, endpoint))
@@ -486,6 +369,10 @@ impl ServiceSupervisor {
 impl Drop for ServiceSupervisor {
     fn drop(&mut self) {
         if let Some(mut entry) = self.active.take() {
+            #[cfg(unix)]
+            if let Some(pgid) = entry.pgid.take() {
+                crate::platform::terminate_process_group(pgid, libc::SIGKILL);
+            }
             let _ = entry.child.start_kill();
             if let Some(task) = entry.stderr_task.take() {
                 task.abort();
@@ -507,25 +394,16 @@ fn build_kernel_command(bin_path: &Path, work_dir: &Path, config_path: &Path) ->
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGTERM)` is async-signal-safe and ensures the kernel
-        // child receives SIGTERM immediately if `verve-service` terminates unexpectedly.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-
+    crate::platform::configure_kernel_command(&mut cmd);
     cmd
 }
 
 async fn stop_child(mut entry: SupervisedChild) {
     if matches!(entry.child.try_wait(), Ok(None)) {
+        #[cfg(unix)]
+        if let Some(pgid) = entry.pgid.take() {
+            crate::platform::terminate_process_group(pgid, libc::SIGTERM);
+        }
         let _ = entry.child.kill().await;
         let _ = entry.child.wait().await;
     }
@@ -639,7 +517,7 @@ mod tests {
             .expect("must spawn sleeping child process on Windows");
 
         let pid = child.id();
-        let job = windows_job::KillOnCloseJob::attach(child.as_raw_handle())
+        let job = crate::platform::KillOnCloseJob::attach(child.as_raw_handle())
             .expect("attaching child process to KillOnCloseJob must succeed");
 
         assert!(
