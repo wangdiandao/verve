@@ -7,10 +7,11 @@ mod service_ipc;
 mod snapshot;
 mod subscription;
 mod telemetry;
+mod updater;
 
 pub use commands::{
-    AppCommand, BatchDelayResults, BatchRefreshResult, CommandBus, OverrideCompileReport,
-    OverrideTarget, ServiceControlAction,
+    AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
+    OverrideCompileReport, OverrideTarget, ServiceControlAction,
 };
 pub use coordinator::{
     AppCoordinator, CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder,
@@ -31,6 +32,10 @@ pub use subscription::{
 };
 pub use telemetry::{
     DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY, TelemetryHub, TelemetryLease,
+};
+pub use updater::{
+    DEFAULT_GITHUB_RELEASES_PAGE, DEFAULT_GITHUB_RELEASES_URL, GitHubUpdateChecker,
+    StaticUpdateChecker, UpdateCheckResult, UpdateChecker, is_newer_semver,
 };
 pub use {
     verve_compiler as compiler, verve_config as config, verve_kernel as kernel,

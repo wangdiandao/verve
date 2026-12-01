@@ -393,6 +393,15 @@ impl ProxyKernel for MihomoKernel {
             .await
     }
 
+    async fn update_geodata(&self) -> Result<(), KernelError> {
+        let timeout = self
+            .config
+            .preflight_timeout
+            .max(self.config.request_timeout);
+        self.request_empty(Method::POST, "/configs/geo", None::<&()>, timeout)
+            .await
+    }
+
     async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {
         let path = match id {
             Some(conn_id) => format!("/connections/{}", encode_segment(conn_id)),

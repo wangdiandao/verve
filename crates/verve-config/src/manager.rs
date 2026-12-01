@@ -1,5 +1,6 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::schema::validate_safe_file_name;
 use crate::{
@@ -40,6 +41,7 @@ impl ConfigManager {
         std::fs::create_dir_all(self.profiles_dir())?;
         std::fs::create_dir_all(self.overrides_dir())?;
         std::fs::create_dir_all(self.runtime_dir())?;
+        std::fs::create_dir_all(self.logs_dir())?;
         Ok(())
     }
 
@@ -76,6 +78,56 @@ impl ConfigManager {
     /// Returns the `runtime/` directory path.
     pub fn runtime_dir(&self) -> PathBuf {
         self.root.join("runtime")
+    }
+
+    /// Returns the `logs/` directory path for rotated application log files.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    /// Returns the default `backups/` directory path for local encrypted backups.
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+
+    /// Deletes regular log files inside `logs/` whose modification time is older than
+    /// `retention_days` days, returning the number of deleted files.
+    ///
+    /// Passing `0` disables cleanup and immediately returns `Ok(0)`.
+    pub fn cleanup_expired_logs(&self, retention_days: u32) -> Result<usize, ConfigError> {
+        if retention_days == 0 {
+            return Ok(0);
+        }
+        let logs_dir = self.logs_dir();
+        if !logs_dir.is_dir() {
+            return Ok(0);
+        }
+
+        let max_age = Duration::from_secs(u64::from(retention_days).saturating_mul(86_400));
+        let now = SystemTime::now();
+        let mut deleted = 0usize;
+
+        for entry in std::fs::read_dir(&logs_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if let Ok(age) = now.duration_since(modified)
+                && age >= max_age
+                && remove_file_if_exists(&path).is_ok()
+            {
+                deleted += 1;
+            }
+        }
+
+        Ok(deleted)
     }
 
     /// Returns the path to `runtime/active.yaml`.

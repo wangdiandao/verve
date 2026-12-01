@@ -1,0 +1,356 @@
+//! Headless `0.0.5` backend integration tests for `AppCoordinator`:
+//! kernel settings (`log_level`, `unified_delay`, `auto_close_connections`, delay timeout),
+//! dual-mode DNS overrides (`form` & `yaml`), GeoData updates, silent start, log retention,
+//! local encrypted backup/restore, WebDAV snapshot lifecycle, app directories, update check,
+//! and reset default settings.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use verve_compiler::CompilerPipeline;
+use verve_config::{ConfigManager, DnsConfig, WebDavConfig};
+use verve_core::{
+    AppCoordinator, CoordinatorConfig, CoreError, StaticUpdateChecker, UpdateCheckResult,
+};
+use verve_kernel::{
+    ConfigDiagnostic, ControlEndpoint, DirectProcessSupervisor, KernelCapabilities, KernelError,
+    KernelSupervisor, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel, ProxyNode,
+    ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
+};
+use verve_sync::InMemoryBackupBackend;
+use verve_sys::{InMemoryAutoLaunchBackend, InMemorySystemProxyBackend};
+
+#[derive(Default)]
+struct V005MockKernel {
+    close_all_calls: AtomicUsize,
+    geodata_calls: AtomicUsize,
+}
+
+impl ProxyKernel for V005MockKernel {
+    fn capabilities(&self) -> KernelCapabilities {
+        KernelCapabilities::default()
+    }
+
+    async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+        Ok(())
+    }
+
+    async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "node-a".into(),
+            ProxyNode {
+                name: "node-a".into(),
+                protocol: "ss".into(),
+                udp: true,
+                latest_delay_ms: Some(32),
+                alive: true,
+            },
+        );
+        nodes.insert(
+            "node-b".into(),
+            ProxyNode {
+                name: "node-b".into(),
+                protocol: "vless".into(),
+                udp: true,
+                latest_delay_ms: Some(48),
+                alive: true,
+            },
+        );
+        Ok(ProxyTopology {
+            groups: vec![ProxyGroup {
+                name: "Proxy".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("node-a".into()),
+                all: vec!["node-a".into(), "node-b".into(), "DIRECT".into()],
+                hidden: false,
+            }],
+            nodes,
+        })
+    }
+
+    async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn test_delay(
+        &self,
+        _name: &str,
+        _url: &str,
+        _timeout: Duration,
+    ) -> Result<u16, KernelError> {
+        Ok(40)
+    }
+
+    async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+        Ok(RuleSnapshot {
+            rules: Vec::new(),
+            providers: Vec::new(),
+        })
+    }
+
+    async fn update_provider(&self, _kind: ProviderKind, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn update_geodata(&self) -> Result<(), KernelError> {
+        self.geodata_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {
+        if id.is_none() {
+            self.close_all_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    async fn open_telemetry(&self, _kind: TelemetryKind) -> Result<TelemetryStream, KernelError> {
+        Ok(Box::pin(futures_util::stream::pending()))
+    }
+}
+
+fn spawn_test_coordinator(
+    dir: &Path,
+) -> (
+    verve_core::CoordinatorHandle<V005MockKernel>,
+    Arc<V005MockKernel>,
+    Arc<InMemoryBackupBackend>,
+) {
+    let manager = ConfigManager::open(dir).unwrap();
+    let kernel = Arc::new(V005MockKernel::default());
+    let backup = Arc::new(InMemoryBackupBackend::new());
+    let updater = Arc::new(StaticUpdateChecker::new(UpdateCheckResult {
+        current_version: "0.0.4".into(),
+        latest_version: "0.0.5".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.0.5".into(),
+        release_notes: Some("0.0.5 release notes".into()),
+        published_at: Some("2026-12-01T00:00:00Z".into()),
+    }));
+
+    let handle = AppCoordinator::spawn(
+        manager,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v005-test"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::new(false))),
+            backup_backend: Some(backup.clone()),
+            update_checker: Some(updater),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    (handle, kernel, backup)
+}
+
+#[tokio::test]
+async fn kernel_settings_dns_override_geodata_and_auto_close_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut handle, kernel, _backup) = spawn_test_coordinator(dir.path());
+    let bus = handle.bus().clone();
+
+    bus.import_local_profile(
+        "main",
+        "Main",
+        "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n",
+        None,
+    )
+    .await
+    .unwrap();
+    bus.activate_profile("main").await.unwrap();
+
+    // Auto-close disabled by default: select_proxy does not close connections.
+    bus.select_proxy("Proxy", "node-b").await.unwrap();
+    assert_eq!(kernel.close_all_calls.load(Ordering::SeqCst), 0);
+
+    // Enable unified_delay & auto_close_connections + update log_level & delay probe timeout.
+    bus.update_kernel_settings(
+        "debug",
+        true,
+        true,
+        "https://cp.cloudflare.com/generate_204",
+        3_500,
+    )
+    .await
+    .unwrap();
+    let syncable = handle.snapshot().settings.syncable.clone();
+    assert_eq!(syncable.log_level, "debug");
+    assert!(syncable.unified_delay);
+    assert!(syncable.auto_close_connections);
+    assert_eq!(syncable.default_delay_test_timeout_ms, 3_500);
+
+    // Now select_proxy automatically closes active connections.
+    bus.select_proxy("Proxy", "node-a").await.unwrap();
+    assert_eq!(kernel.close_all_calls.load(Ordering::SeqCst), 1);
+
+    // Enable DNS override in curated form mode and verify compiled YAML.
+    let mut dns = DnsConfig::safe_defaults();
+    dns.enabled = true;
+    dns.mode = "form".into();
+    dns.hosts.insert("corp.local".into(), "10.1.2.3".into());
+    bus.update_dns_settings(dns).await.unwrap();
+    let committed = bus.activate_profile("main").await.unwrap();
+    assert!(committed.yaml.contains("unified-delay: true"));
+    assert!(committed.yaml.contains("enhanced-mode: fake-ip"));
+    assert!(committed.yaml.contains("corp.local: 10.1.2.3"));
+
+    // Invalid raw DNS YAML is rejected cleanly without mutating persisted settings.
+    let mut bad_dns = handle.snapshot().settings.syncable.dns.clone();
+    bad_dns.mode = "yaml".into();
+    bad_dns.raw_yaml = "nameserver:\n  - [unclosed".into();
+    let err = bus
+        .update_dns_settings(bad_dns)
+        .await
+        .expect_err("malformed DNS YAML must fail");
+    assert!(matches!(err, CoreError::Compile(_)));
+    assert_eq!(handle.snapshot().settings.syncable.dns.mode, "form");
+
+    // Valid raw DNS YAML mode compiles cleanly.
+    let mut yaml_dns = handle.snapshot().settings.syncable.dns.clone();
+    yaml_dns.mode = "yaml".into();
+    yaml_dns.raw_yaml = "enhanced-mode: redir-host\nnameserver:\n  - 8.8.4.4\n".into();
+    bus.update_dns_settings(yaml_dns).await.unwrap();
+    let committed_yaml = bus.activate_profile("main").await.unwrap();
+    assert!(committed_yaml.yaml.contains("enhanced-mode: redir-host"));
+    assert!(committed_yaml.yaml.contains("8.8.4.4"));
+
+    // GeoData update forwards to ProxyKernel::update_geodata.
+    bus.update_geodata().await.unwrap();
+    assert_eq!(kernel.geodata_calls.load(Ordering::SeqCst), 1);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_start_logs_directories_updater_and_reset_defaults_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut handle, _kernel, _backup) = spawn_test_coordinator(dir.path());
+    let bus = handle.bus().clone();
+
+    bus.set_silent_start(true).await.unwrap();
+    assert!(handle.snapshot().settings.local.silent_start);
+
+    let removed = bus.set_log_retention_days(14).await.unwrap();
+    assert_eq!(removed, 0);
+    assert_eq!(handle.snapshot().settings.syncable.log_retention_days, 14);
+    assert_eq!(bus.cleanup_logs_now().await.unwrap(), 0);
+
+    let dirs = bus.get_app_directories().await.unwrap();
+    assert_eq!(dirs.data_dir, dir.path());
+    assert!(dirs.logs_dir.is_dir());
+    assert!(dirs.runtime_dir.is_dir());
+
+    let update = bus.check_for_updates().await.unwrap();
+    assert!(update.has_update);
+    assert_eq!(update.latest_version, "0.0.5");
+
+    // Mutate settings + import a profile, then reset preserving profiles.
+    bus.import_local_profile("p1", "Profile 1", "mixed-port: 7890\n", None)
+        .await
+        .unwrap();
+    bus.update_network_settings(19000, true, true, vec!["localhost".into()])
+        .await
+        .unwrap();
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 19000);
+
+    bus.reset_default_settings(true).await.unwrap();
+    let after_preserve = handle.snapshot().settings.syncable.clone();
+    assert_eq!(after_preserve.mixed_port, 7897);
+    assert!(!after_preserve.allow_lan);
+    assert_eq!(after_preserve.profiles.len(), 1);
+
+    // Full reset clears profiles too.
+    bus.reset_default_settings(false).await.unwrap();
+    assert!(handle.snapshot().settings.syncable.profiles.is_empty());
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn local_and_webdav_encrypted_backup_and_restore_preserve_local_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let export_dir = tempfile::tempdir().unwrap();
+    let (mut handle, _kernel, backup_backend) = spawn_test_coordinator(dir.path());
+    let bus = handle.bus().clone();
+
+    // Configure syncable state + local machine settings.
+    bus.import_local_profile("p1", "Work", "mixed-port: 7890\n", None)
+        .await
+        .unwrap();
+    bus.update_network_settings(18080, true, false, vec![])
+        .await
+        .unwrap();
+    bus.set_silent_start(true).await.unwrap();
+
+    // 1. Export local backup -> mutate -> restore -> verify restored + local untouched.
+    let archive_path = export_dir.path().join("backup.verve-backup");
+    let meta = bus
+        .export_local_backup(&archive_path, "vault-pass")
+        .await
+        .unwrap();
+    assert!(archive_path.is_file());
+    assert!(meta.size_bytes > 0);
+
+    bus.update_network_settings(9999, false, false, vec![])
+        .await
+        .unwrap();
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 9999);
+
+    // Wrong passphrase fails cleanly.
+    assert!(
+        bus.restore_local_backup(&archive_path, "wrong")
+            .await
+            .is_err()
+    );
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 9999);
+
+    // Correct passphrase restores mixed_port = 18080 and keeps silent_start = true.
+    bus.restore_local_backup(&archive_path, "vault-pass")
+        .await
+        .unwrap();
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 18080);
+    assert!(handle.snapshot().settings.local.silent_start);
+
+    // 2. WebDAV settings + test + backup + list + restore + delete (via injected InMemoryBackupBackend).
+    let webdav = WebDavConfig {
+        enabled: true,
+        url: "https://dav.example.com/dav".into(),
+        username: "alice".into(),
+        password: "pw".into(),
+        remote_dir: "/verve-backups".into(),
+        backup_passphrase: "cloud-pass".into(),
+        auto_sync_interval_mins: Some(30),
+    };
+    bus.update_webdav_settings(webdav.clone()).await.unwrap();
+    bus.test_webdav_connection(webdav).await.unwrap();
+
+    let remote_meta = bus.webdav_backup_now(None).await.unwrap();
+    assert_eq!(backup_backend.len(), 1);
+    let listed = bus.webdav_list_snapshots().await.unwrap();
+    assert_eq!(listed, vec![remote_meta.clone()]);
+
+    bus.update_network_settings(7777, false, false, vec![])
+        .await
+        .unwrap();
+    bus.webdav_restore_snapshot(&remote_meta.id, None)
+        .await
+        .unwrap();
+    assert_eq!(handle.snapshot().settings.syncable.mixed_port, 18080);
+
+    bus.webdav_delete_snapshot(&remote_meta.id).await.unwrap();
+    assert!(bus.webdav_list_snapshots().await.unwrap().is_empty());
+
+    handle.shutdown().await.unwrap();
+}

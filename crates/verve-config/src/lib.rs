@@ -10,13 +10,15 @@ mod syncable;
 
 pub use atomic::{atomic_write_bytes, atomic_write_str};
 pub use error::ConfigError;
-pub use local::LocalMachineConfig;
+pub use local::{DEFAULT_WEBDAV_REMOTE_DIR, LocalMachineConfig, WebDavConfig};
 pub use manager::ConfigManager;
 pub use schema::CURRENT_SCHEMA_VERSION;
 pub use state::{ProfileUsage, StateStore};
 pub use syncable::{
-    DEFAULT_DELAY_TEST_URL, ProfileEntry, ProfileSource, SyncableConfig, TunConfig,
-    normalize_locale,
+    DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, DEFAULT_DNS_RAW_YAML,
+    DEFAULT_FAKE_IP_RANGE, DEFAULT_LOG_RETENTION_DAYS, DnsConfig, MAX_DELAY_TEST_TIMEOUT_MS,
+    MAX_LOG_RETENTION_DAYS, MIN_DELAY_TEST_TIMEOUT_MS, ProfileEntry, ProfileSource, SyncableConfig,
+    TunConfig, normalize_locale,
 };
 
 #[cfg(test)]
@@ -77,6 +79,26 @@ mod tests {
             theme_seed_color: Some(0xFF1A_6585),
             locale: "en-US".into(),
             default_delay_test_url: "  https://cp.cloudflare.com/generate_204  ".into(),
+            default_delay_test_timeout_ms: 4_500,
+            unified_delay: true,
+            auto_close_connections: true,
+            dns: DnsConfig {
+                enabled: true,
+                mode: "FORM".into(),
+                enhanced_mode: "Fake-IP".into(),
+                fake_ip_range: " 198.18.0.1/16 ".into(),
+                fake_ip_filter: vec![" *.lan ".into(), "".into()],
+                default_nameserver: vec![" 223.5.5.5 ".into()],
+                nameserver: vec![" https://doh.pub/dns-query ".into()],
+                direct_nameserver: vec![" 119.29.29.29 ".into()],
+                fallback: vec![" https://1.1.1.1/dns-query ".into()],
+                hosts: std::collections::BTreeMap::from([(
+                    " my.local ".into(),
+                    " 127.0.0.1 ".into(),
+                )]),
+                raw_yaml: DEFAULT_DNS_RAW_YAML.into(),
+            },
+            log_retention_days: 14,
         };
 
         let encoded = syncable
@@ -106,6 +128,16 @@ mod tests {
             service_mode_enabled: true,
             tun_interface_name: Some("verve-tun0".into()),
             auto_launch: true,
+            silent_start: true,
+            webdav: WebDavConfig {
+                enabled: true,
+                url: "https://dav.example.com/dav".into(),
+                username: "alice".into(),
+                password: "secret".into(),
+                remote_dir: "/verve-backups".into(),
+                backup_passphrase: "vault".into(),
+                auto_sync_interval_mins: Some(60),
+            },
             window_width: Some(1280),
             window_height: Some(800),
         };
@@ -614,5 +646,49 @@ mod tests {
         assert_eq!(preserved.total_bytes, Some(1000));
         assert_eq!(preserved.expire_unix_secs, Some(2_000_000_000));
         assert_eq!(preserved.updated_at_unix_secs, 1_700_000_500);
+    }
+
+    #[test]
+    fn dns_and_webdav_validation_and_log_cleanup() {
+        let mut bad_dns = DnsConfig::safe_defaults();
+        bad_dns.mode = "json".into();
+        assert!(matches!(
+            bad_dns.normalize_and_validate(),
+            Err(ConfigError::InvalidField {
+                field: "dns.mode",
+                ..
+            })
+        ));
+
+        let mut bad_enhanced = DnsConfig::safe_defaults();
+        bad_enhanced.enhanced_mode = "magic".into();
+        assert!(matches!(
+            bad_enhanced.normalize_and_validate(),
+            Err(ConfigError::InvalidField {
+                field: "dns.enhanced_mode",
+                ..
+            })
+        ));
+
+        let mut bad_webdav = WebDavConfig {
+            enabled: true,
+            url: "ftp://example.com".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_webdav.normalize_and_validate(),
+            Err(ConfigError::InvalidField {
+                field: "webdav.url",
+                ..
+            })
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::open(dir.path()).unwrap();
+        assert!(manager.logs_dir().is_dir());
+        atomic_write_str(&manager.logs_dir().join("verve.log.2026-12-01"), "fresh\n").unwrap();
+        // Fresh file should not be deleted with retention_days = 7, and 0 disables cleanup.
+        assert_eq!(manager.cleanup_expired_logs(7).unwrap(), 0);
+        assert_eq!(manager.cleanup_expired_logs(0).unwrap(), 0);
     }
 }

@@ -61,6 +61,8 @@ mod tests {
                 control_endpoint: ControlEndpoint::NamedPipe(r"\\.\pipe\verve-test".into()),
                 tun_enabled: false,
                 tun: TunInjectionConfig::default(),
+                unified_delay: false,
+                dns: verve_config::DnsConfig::default(),
             },
         }
     }
@@ -250,6 +252,8 @@ rules:
                 route_exclude_address: vec!["192.168.0.0/16".into()],
                 interface_name: Some("verve-tun0".into()),
             },
+            unified_delay: true,
+            dns: verve_config::DnsConfig::default(),
         };
 
         let compiled = CompilerPipeline::default()
@@ -664,5 +668,88 @@ rules:
             "domain,EXISTING.com,direct".to_owned()
         ));
         assert_eq!(rules.len(), 2);
+    }
+
+    #[test]
+    fn runtime_injection_applies_unified_delay_and_dns_form_and_yaml_modes() {
+        let raw_profile = "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n";
+
+        // 1. Curated form mode + unified-delay.
+        let mut ctx = base_context();
+        ctx.runtime.unified_delay = true;
+        ctx.runtime.dns = verve_config::DnsConfig {
+            enabled: true,
+            mode: "form".into(),
+            enhanced_mode: "fake-ip".into(),
+            fake_ip_range: "198.18.0.1/16".into(),
+            fake_ip_filter: vec!["*.lan".into()],
+            default_nameserver: vec!["223.5.5.5".into()],
+            nameserver: vec!["https://doh.pub/dns-query".into()],
+            direct_nameserver: vec!["119.29.29.29".into()],
+            fallback: vec!["https://1.1.1.1/dns-query".into()],
+            hosts: std::collections::BTreeMap::from([("app.local".into(), "127.0.0.1".into())]),
+            raw_yaml: String::new(),
+        };
+
+        let compiled = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx)
+            .expect("form DNS override must compile");
+        assert_eq!(compiled.document["unified-delay"], serde_json::json!(true));
+        assert_eq!(compiled.document["dns"]["enable"], serde_json::json!(true));
+        assert_eq!(
+            compiled.document["dns"]["enhanced-mode"],
+            serde_json::json!("fake-ip")
+        );
+        assert_eq!(
+            compiled.document["dns"]["direct-nameserver"],
+            serde_json::json!(["119.29.29.29"])
+        );
+        assert_eq!(
+            compiled.document["hosts"]["app.local"],
+            serde_json::json!("127.0.0.1")
+        );
+
+        // 2. Raw YAML mode (direct mapping without outer `dns:` key).
+        ctx.runtime.dns.mode = "yaml".into();
+        ctx.runtime.dns.raw_yaml = "enhanced-mode: redir-host\nnameserver:\n  - 8.8.8.8\n".into();
+        let compiled_yaml = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx)
+            .expect("raw YAML DNS override must compile");
+        assert_eq!(
+            compiled_yaml.document["dns"]["enable"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            compiled_yaml.document["dns"]["enhanced-mode"],
+            serde_json::json!("redir-host")
+        );
+        assert_eq!(
+            compiled_yaml.document["dns"]["nameserver"],
+            serde_json::json!(["8.8.8.8"])
+        );
+
+        // 3. Raw YAML mode with explicit top-level `dns:` and `hosts:` keys.
+        ctx.runtime.dns.raw_yaml =
+            "dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\nhosts:\n  corp.lan: 10.0.0.5\n"
+                .into();
+        let compiled_wrapped = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx)
+            .expect("wrapped raw YAML DNS override must compile");
+        assert_eq!(
+            compiled_wrapped.document["dns"]["nameserver"],
+            serde_json::json!(["1.1.1.1"])
+        );
+        assert_eq!(
+            compiled_wrapped.document["hosts"]["corp.lan"],
+            serde_json::json!("10.0.0.5")
+        );
+
+        // 4. Malformed raw DNS YAML emits structured diagnostic with line/column.
+        ctx.runtime.dns.raw_yaml = "nameserver:\n  - [broken\n".into();
+        let err = CompilerPipeline::default()
+            .compile_to_yaml(raw_profile, &ctx)
+            .expect_err("malformed DNS YAML must fail");
+        assert_eq!(err.stage, "runtime-injection");
+        assert!(err.line.is_some());
     }
 }
