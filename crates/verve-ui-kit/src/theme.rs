@@ -1,8 +1,9 @@
 //! Material 3 theme initialization, appearance modes, and semantic status/latency tokens.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
-use gpui::{App, Global, Hsla};
+use gpui::{App, Global, Hsla, SharedString};
+use gpui_base::TypographyTokens;
 use gpui_material::MaterialTheme;
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::{Appearance, Argb, ColorRole, ColorScheme};
@@ -459,6 +460,57 @@ impl LatencyBand {
             Self::Unavailable => (tokens.surface_container_high, tokens.on_surface_variant),
         }
     }
+}
+
+/// Fallback font name guaranteed to exist in GPUI's text system.
+const SYSTEM_UI_FONT: &str = ".SystemUIFont";
+
+const MONO_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "JetBrains Mono",
+        "SF Mono",
+        "Menlo",
+        "Monaco",
+        "Courier New",
+    ]
+} else if cfg!(target_os = "windows") {
+    &["JetBrains Mono", "Cascadia Mono", "Consolas", "Courier New"]
+} else {
+    &[
+        "JetBrains Mono",
+        "Noto Sans Mono",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Ubuntu Mono",
+    ]
+};
+
+/// Resolves an installed monospace font family once per process, falling back safely to
+/// `".SystemUIFont"` so GPUI text shaping never panics in minimal or headless environments.
+pub fn mono_font_family(cx: &App) -> SharedString {
+    static RESOLVED: OnceLock<SharedString> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            let installed = cx.text_system().all_font_names();
+            let base_default = TypographyTokens::default().mono;
+            first_installed_font(&base_default, MONO_FONT_CANDIDATES, &installed)
+        })
+        .clone()
+}
+
+fn first_installed_font(
+    base_default: &str,
+    candidates: &[&str],
+    installed: &[String],
+) -> SharedString {
+    candidates
+        .iter()
+        .copied()
+        .chain(std::iter::once(base_default))
+        .find(|candidate| installed.iter().any(|name| name == candidate))
+        .unwrap_or(SYSTEM_UI_FONT)
+        .to_string()
+        .into()
 }
 
 #[cfg(test)]

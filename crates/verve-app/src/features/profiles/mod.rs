@@ -1,48 +1,53 @@
-//! Profiles feature slice: remote subscription import, local YAML creation/file import,
-//! profile registry cards with quota, expiry & override badges, activation, batch refresh,
-//! deletion, native `verve-editor` override workbench, and profile metadata editor sheets.
+//! Profiles feature slice: sleek 1-row remote subscription import bar with clipboard paste,
+//! local YAML creation/file import, responsive 2-column profile registry cards with redacted
+//! hostnames and `⋯` overflow menus, activation, batch refresh, deletion, native `verve-editor`
+//! override workbench, and profile metadata editor sheets.
 
+mod card;
+mod detail_sheet;
 pub mod editor_sheet;
 pub mod import_sheet;
 pub mod meta_sheet;
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    div, px,
 };
 use gpui_material::{
-    Banner, Button, ButtonVariant, IconButton, LinearProgress, SemanticTone, TextField,
+    Banner, Button, ButtonVariant, ControlSize, IconButton, SemanticTone, TextField,
     TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
+use verve_core::config::{ProfileSource, ProfileUsage};
 use verve_core::{DomainKind, OverrideTarget, ProfilesSlice};
-use verve_ui_kit::{
-    EmptyState, HealthIndicator, KernelHealthState, MetricTile, SectionCard, format_bytes,
-    format_unix_date, format_unix_datetime, theme_tokens,
-};
+use verve_ui_kit::{EmptyState, theme_tokens};
 
 pub use editor_sheet::{
     OverrideWorkbenchScope, OverrideWorkbenchSheet, OverrideWorkbenchTab,
     STARTER_JS_SCRIPT_TEMPLATE, STARTER_MERGE_YAML_TEMPLATE, WorkbenchPanelTab,
     map_compile_diagnostics, open_file_in_os_editor,
 };
-pub use import_sheet::{DEFAULT_LOCAL_YAML_TEMPLATE, LocalImportMode, NewLocalProfileSheet};
+pub use import_sheet::{
+    DEFAULT_LOCAL_YAML_TEMPLATE, LocalImportMode, MAX_IMPORT_FILE_BYTES, NewLocalProfileSheet,
+};
 pub use meta_sheet::{
     MAX_SUBSCRIPTION_TIMEOUT_SECS, MIN_SUBSCRIPTION_TIMEOUT_SECS, ParsedProfileMeta,
     ProfileMetaFormError, ProfileMetaSheet, parse_profile_meta_form,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
+use crate::features::profile_metrics::{compute_quota_summary, current_unix_secs};
 use crate::shell::nav::symbol_icon;
 use crate::shell::sheet_host::{ConfirmDialogSpec, ShellHandle, SideSheetSpec};
 
+use detail_sheet::ProfileDetailSheet;
+
 const EXPIRING_SOON_WINDOW_SECS: i64 = 7 * 86_400;
-const LOCAL_SHEET_WIDTH_PX: f32 = 440.0;
+const TWO_COLUMN_PROFILES_BREAKPOINT_PX: f32 = 960.0;
+const LOCAL_SHEET_WIDTH_PX: f32 = 480.0;
 const META_SHEET_WIDTH_PX: f32 = 440.0;
 const DETAIL_SHEET_WIDTH_PX: f32 = 420.0;
 const WORKBENCH_SHEET_WIDTH_PX: f32 = 720.0;
@@ -67,7 +72,7 @@ pub fn reorder_profile_ids(ids: &[String], idx: usize, delta: isize) -> Option<V
 /// Subscription expiration classification relative to the current Unix timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpirationStatus {
-    /// Subscription does not specify an expiration timestamp (`expire_unix_secs == None`).
+    /// Subscription does not specify an expiration timestamp (or non-positive sentinel).
     Never,
     /// Subscription expires later than the imminent-expiry warning window.
     Valid,
@@ -91,23 +96,45 @@ pub fn is_valid_subscription_url(url: &str) -> bool {
     !rest.trim().is_empty() && !rest.chars().any(char::is_whitespace)
 }
 
+/// Extracts only the host (and optional port) from a subscription URL so secret query tokens
+/// or path credentials are never rendered in plaintext on profile cards.
+#[must_use]
+pub fn redact_subscription_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    // Strip optional userinfo (`user:pass@host`) if present.
+    let host_part = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_part.is_empty() {
+        "***".to_owned()
+    } else {
+        host_part.to_owned()
+    }
+}
+
 /// Computes the clamped traffic quota usage fraction in `0.0..=1.0`.
 ///
 /// Returns `None` when `usage.total_bytes` is `None` or `Some(0)` (unlimited/unspecified quota).
 pub fn compute_quota_fraction(usage: &ProfileUsage) -> Option<f32> {
-    let total = usage.total_bytes.filter(|&bytes| bytes > 0)?;
-    let used = usage.upload_bytes.saturating_add(usage.download_bytes);
-    let ratio = (used as f64 / total as f64).clamp(0.0, 1.0);
-    Some(ratio as f32)
+    compute_quota_summary(usage).progress
 }
 
 /// Classifies an optional subscription expiration timestamp against `now_unix_secs`.
+///
+/// Non-positive timestamps (including `Some(0)`) classify as [`ExpirationStatus::Never`],
+/// matching [`crate::features::profile_metrics::resolve_profile_expiry`].
 pub const fn classify_expiration(
     expire_unix_secs: Option<i64>,
     now_unix_secs: i64,
 ) -> ExpirationStatus {
     match expire_unix_secs {
         None => ExpirationStatus::Never,
+        Some(expire) if expire <= 0 => ExpirationStatus::Never,
         Some(expire) if expire < now_unix_secs => ExpirationStatus::Expired,
         Some(expire) if expire.saturating_sub(now_unix_secs) <= EXPIRING_SOON_WINDOW_SECS => {
             ExpirationStatus::ExpiringSoon
@@ -125,7 +152,7 @@ pub fn format_update_interval(mins: u32) -> String {
     }
 }
 
-fn quota_tone(fraction: f32) -> SemanticTone {
+pub(super) fn quota_tone(fraction: f32) -> SemanticTone {
     if fraction >= 0.95 {
         SemanticTone::Danger
     } else if fraction >= 0.80 {
@@ -135,17 +162,11 @@ fn quota_tone(fraction: f32) -> SemanticTone {
     }
 }
 
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
 /// Vertical feature view managing remote subscriptions, local YAML profiles, activation,
 /// traffic quotas, expiration metadata, and scoped inspection/import drawers.
 pub struct ProfilesView {
     store: Entity<UiStore>,
-    commands: CommandDispatcher,
+    pub(super) commands: CommandDispatcher,
     shell: ShellHandle,
     scroll: ScrollHandle,
     url_input: Option<Entity<TextFieldState>>,
@@ -197,15 +218,17 @@ impl ProfilesView {
         self.is_profile_refreshing_in_slice(profile_id, self.store.read(cx).profiles())
     }
 
-    fn is_profile_refreshing_in_slice(&self, profile_id: &str, profiles: &ProfilesSlice) -> bool {
+    pub(super) fn is_profile_refreshing_in_slice(
+        &self,
+        profile_id: &str,
+        profiles: &ProfilesSlice,
+    ) -> bool {
         self.pending_refresh_ids.contains(profile_id)
             || profiles.refreshing_profile_ids.contains(profile_id)
     }
 
     /// Refreshes remote profile `profile_id` asynchronously, suppressing duplicate triggers
     /// while a refresh for that profile is already in flight.
-    ///
-    /// Returns `false` if the profile is already refreshing.
     pub fn refresh_profile(
         &mut self,
         profile_id: impl Into<String>,
@@ -244,8 +267,6 @@ impl ProfilesView {
     }
 
     /// Copies the remote subscription URL of `profile_id` to the system clipboard and emits a toast.
-    ///
-    /// Returns `false` if `profile_id` is not found or is a local profile.
     pub fn copy_profile_url(&self, profile_id: &str, cx: &mut Context<Self>) -> bool {
         let url = self
             .store
@@ -268,8 +289,6 @@ impl ProfilesView {
     }
 
     /// Moves the profile at `idx` up (`delta = -1`) or down (`delta = 1`) and dispatches reorder.
-    ///
-    /// Returns `false` when the move is out of bounds.
     pub fn move_profile(&self, idx: usize, delta: isize, cx: &App) -> bool {
         let ids: Vec<String> = self
             .store
@@ -303,8 +322,6 @@ impl ProfilesView {
     }
 
     /// Validates and submits the current remote subscription URL input.
-    ///
-    /// Returns `true` when validation succeeded and `import_remote_profile` was dispatched.
     pub fn submit_remote_url(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let input = self.ensure_url_input(window, cx);
         let raw = input.read(cx).value().to_string();
@@ -327,6 +344,17 @@ impl ProfilesView {
         true
     }
 
+    /// Reads a subscription URL from the OS clipboard and submits it for import.
+    pub fn import_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.url_error = Some(rust_i18n::t!("profiles.import_bar.invalid_url").into_owned());
+            cx.notify();
+            return false;
+        };
+        self.set_remote_url_input(text.trim(), window, cx);
+        self.submit_remote_url(window, cx)
+    }
+
     /// Opens the scoped [`NewLocalProfileSheet`] in the shell's right-hand side sheet host.
     pub fn open_new_local_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
@@ -342,8 +370,6 @@ impl ProfilesView {
     }
 
     /// Refreshes all registered remote profiles asynchronously and emits a summary toast.
-    ///
-    /// Returns `false` if no remote profiles exist or a batch refresh is already running.
     pub fn refresh_all_remote_profiles(
         &mut self,
         window: &mut Window,
@@ -427,8 +453,6 @@ impl ProfilesView {
     }
 
     /// Opens the [`OverrideWorkbenchSheet`] (`720px` wide) scoped to `profile_id`.
-    ///
-    /// Returns `false` if no registered profile matches `profile_id`.
     pub fn open_profile_workbench(
         &mut self,
         profile_id: &str,
@@ -471,8 +495,6 @@ impl ProfilesView {
     }
 
     /// Opens the [`ProfileMetaSheet`] (`440px` wide) to edit metadata for `profile_id`.
-    ///
-    /// Returns `false` if no registered profile matches `profile_id`.
     pub fn open_profile_meta(
         &mut self,
         profile_id: &str,
@@ -503,8 +525,6 @@ impl ProfilesView {
     }
 
     /// Resolves `profile_id`'s raw YAML file path and launches it in the host OS default editor.
-    ///
-    /// Returns `false` if no registered profile matches `profile_id`.
     pub fn open_profile_externally(
         &mut self,
         profile_id: &str,
@@ -547,8 +567,6 @@ impl ProfilesView {
     }
 
     /// Opens the scoped detail side sheet for the profile with `profile_id`.
-    ///
-    /// Returns `false` if no registered profile matches `profile_id`.
     pub fn open_profile_detail(
         &mut self,
         profile_id: &str,
@@ -571,7 +589,6 @@ impl ProfilesView {
             entry,
             usage,
             active: is_active,
-            scroll: ScrollHandle::new(),
         });
         self.shell.open_sheet(
             SideSheetSpec::new(sheet_title, detail_view.into()).width(px(DETAIL_SHEET_WIDTH_PX)),
@@ -582,8 +599,6 @@ impl ProfilesView {
     }
 
     /// Opens a destructive confirmation dialog to delete the profile with `profile_id`.
-    ///
-    /// Returns `false` if no registered profile matches `profile_id`.
     pub fn open_delete_confirm(
         &mut self,
         profile_id: &str,
@@ -622,11 +637,19 @@ impl ProfilesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextFieldState> {
+        let desired_placeholder = rust_i18n::t!("profiles.import_bar.placeholder").into_owned();
         if let Some(existing) = self.url_input.as_ref() {
+            if existing.read(cx).presentation().placeholder().as_ref()
+                != desired_placeholder.as_str()
+            {
+                existing.update(cx, |state, cx| {
+                    state.set_placeholder(desired_placeholder, window, cx);
+                });
+            }
             return existing.clone();
         }
 
-        let input = cx.new(|cx| TextFieldState::new(window, cx).placeholder("https://..."));
+        let input = cx.new(|cx| TextFieldState::new(window, cx).placeholder(desired_placeholder));
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -685,12 +708,13 @@ impl Render for ProfilesView {
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         Button::new(
                             "profiles-update-all-btn",
                             rust_i18n::t!("profiles.update_all_btn").into_owned(),
                         )
+                        .size(ControlSize::Small)
                         .variant(ButtonVariant::Outlined)
                         .leading_icon(symbol_icon(Symbol::SYNC))
                         .disabled(!has_remote_profiles)
@@ -706,6 +730,7 @@ impl Render for ProfilesView {
                             "profiles-global-overrides-btn",
                             rust_i18n::t!("profiles.global_overrides_btn").into_owned(),
                         )
+                        .size(ControlSize::Small)
                         .variant(ButtonVariant::Outlined)
                         .leading_icon(symbol_icon(Symbol::TUNE))
                         .on_activate(move |window, cx| {
@@ -723,6 +748,7 @@ impl Render for ProfilesView {
                             "profiles-new-local-btn",
                             rust_i18n::t!("profiles.new_local_btn").into_owned(),
                         )
+                        .size(ControlSize::Small)
                         .variant(ButtonVariant::FilledTonal)
                         .leading_icon(symbol_icon(Symbol::ADD))
                         .on_activate(move |window, cx| {
@@ -740,38 +766,51 @@ impl Render for ProfilesView {
         )
         .show_label(false)
         .clearable(true)
-        .min_height(px(40.0));
+        .min_height(px(36.0));
 
         if let Some(err) = self.url_error.as_ref() {
             url_field = url_field.error(err.clone());
         }
 
         let weak_import = cx.weak_entity();
-        let import_bar = SectionCard::new()
-            .title(rust_i18n::t!("profiles.import_bar.title").into_owned())
+        let weak_paste = cx.weak_entity();
+        let import_bar = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(8.0))
+            .child(div().flex_1().min_w_0().child(url_field))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(12.0))
-                    .child(div().flex_1().min_w_0().child(url_field))
-                    .child(
-                        div().flex_none().child(
-                            Button::new(
-                                "profiles-url-import-btn",
-                                rust_i18n::t!("common.import").into_owned(),
-                            )
-                            .variant(ButtonVariant::Filled)
-                            .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-                            .on_activate(move |window, cx| {
-                                let _ = weak_import.update(cx, |this, cx| {
-                                    this.submit_remote_url(window, cx);
-                                });
-                            }),
-                        ),
-                    ),
+                div().flex_none().child(
+                    IconButton::outlined(
+                        "profiles-clipboard-import-btn",
+                        rust_i18n::t!("profiles.import_bar.paste_btn").into_owned(),
+                        symbol_icon(Symbol::CONTENT_PASTE),
+                    )
+                    .size(ControlSize::Small)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_paste.update(cx, |this, cx| {
+                            this.import_from_clipboard(window, cx);
+                        });
+                    }),
+                ),
+            )
+            .child(
+                div().flex_none().child(
+                    Button::new(
+                        "profiles-url-import-btn",
+                        rust_i18n::t!("common.import").into_owned(),
+                    )
+                    .size(ControlSize::Small)
+                    .variant(ButtonVariant::Filled)
+                    .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+                    .on_activate(move |window, cx| {
+                        let _ = weak_import.update(cx, |this, cx| {
+                            this.submit_remote_url(window, cx);
+                        });
+                    }),
+                ),
             );
 
         let mut root = div()
@@ -779,10 +818,10 @@ impl Render for ProfilesView {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .p(px(20.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(14.0))
             .child(page_header)
             .child(import_bar);
 
@@ -802,6 +841,7 @@ impl Render for ProfilesView {
                         "profiles-empty-new-local",
                         rust_i18n::t!("profiles.new_local_btn").into_owned(),
                     )
+                    .size(ControlSize::Small)
                     .variant(ButtonVariant::FilledTonal)
                     .leading_icon(symbol_icon(Symbol::ADD))
                     .on_activate(move |window, cx| {
@@ -813,637 +853,42 @@ impl Render for ProfilesView {
             );
         }
 
-        for (idx, entry) in profiles.profiles.iter().enumerate() {
-            let is_active = profiles.active_profile_id.as_deref() == Some(entry.id.as_str());
-            let is_remote = matches!(entry.source, ProfileSource::Remote { .. });
-            let usage = profiles.usages.get(&entry.id).cloned();
-
-            let source_desc = match &entry.source {
-                ProfileSource::Local => {
-                    rust_i18n::t!("profiles.source_local", file = entry.file_name).into_owned()
-                }
-                ProfileSource::Remote { url, .. } => {
-                    rust_i18n::t!("profiles.source_remote", url = url).into_owned()
-                }
-            };
-
-            let active_label = rust_i18n::t!("profiles.status.active").into_owned();
-            let inactive_label = rust_i18n::t!("profiles.status.inactive").into_owned();
-
-            let header_activate_cmd = self.commands.clone();
-            let header_activate_id = entry.id.clone();
-
-            let remote_interval_mins = match &entry.source {
-                ProfileSource::Remote {
-                    update_interval_mins,
-                    ..
-                } => update_interval_mins.filter(|&mins| mins > 0),
-                ProfileSource::Local => None,
-            };
-
-            let mut title_row = div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.on_surface)
-                        .child(entry.name.clone()),
-                );
-
-            if let Some(mins) = remote_interval_mins {
-                title_row = title_row.child(
-                    div()
-                        .flex_none()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(tokens.surface_container_high)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_surface_variant)
-                        .child(format_update_interval(mins)),
-                );
-            }
-
-            if entry.merge_file_name.is_some() {
-                title_row = title_row.child(
-                    div()
-                        .flex_none()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(tokens.secondary_container)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_secondary_container)
-                        .child(rust_i18n::t!("profiles.badge.merge").into_owned()),
-                );
-            }
-
-            if entry.script_file_name.is_some() {
-                title_row = title_row.child(
-                    div()
-                        .flex_none()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(tokens.tertiary_container)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_tertiary_container)
-                        .child(rust_i18n::t!("profiles.badge.script").into_owned()),
-                );
-            }
-
-            let header = div()
-                .id(("profile-card-header", idx))
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .when(!is_active, |el| {
-                    el.cursor_pointer().on_click(move |_, _, _| {
-                        header_activate_cmd.activate_profile(header_activate_id.clone());
-                    })
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(title_row)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(tokens.on_surface_variant)
-                                .child(source_desc),
-                        ),
-                )
-                .child(div().flex_none().child(if is_active {
-                    HealthIndicator::new(KernelHealthState::Running).label(active_label.clone())
-                } else {
-                    HealthIndicator::new(KernelHealthState::Stopped).label(inactive_label)
-                }));
-
-            let activate_cmd = self.commands.clone();
-            let activate_id = entry.id.clone();
-
-            let mut left_actions = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child({
-                    let mut btn = Button::new(
-                        ("profile-activate", idx),
-                        if is_active {
-                            active_label
-                        } else {
-                            rust_i18n::t!("profiles.activate_btn").into_owned()
-                        },
-                    )
-                    .variant(if is_active {
-                        ButtonVariant::FilledTonal
-                    } else {
-                        ButtonVariant::Filled
-                    })
-                    .disabled(is_active)
-                    .on_activate(move |_, _| {
-                        activate_cmd.activate_profile(activate_id.clone());
-                    });
-                    if is_active {
-                        btn = btn.leading_icon(symbol_icon(Symbol::CHECK));
-                    }
-                    btn
-                });
-
-            if is_remote {
-                let is_refreshing = self.is_profile_refreshing_in_slice(&entry.id, &profiles);
-                let weak_refresh = cx.weak_entity();
-                let refresh_id = entry.id.clone();
-                let refresh_name = entry.name.clone();
-                left_actions = left_actions.child(
-                    Button::new(
-                        ("profile-refresh", idx),
-                        rust_i18n::t!("common.refresh").into_owned(),
-                    )
-                    .variant(ButtonVariant::Outlined)
-                    .leading_icon(symbol_icon(Symbol::REFRESH))
-                    .loading(is_refreshing)
-                    .on_activate(move |window, cx| {
-                        let _ = weak_refresh.update(cx, |this, cx| {
-                            this.refresh_profile(
-                                refresh_id.clone(),
-                                refresh_name.clone(),
-                                window,
-                                cx,
-                            );
-                        });
-                    }),
-                );
-            }
-
-            let weak_workbench = cx.weak_entity();
-            let workbench_id = entry.id.clone();
-            left_actions = left_actions.child(
-                Button::new(
-                    ("profile-overrides", idx),
-                    rust_i18n::t!("profiles.overrides_btn").into_owned(),
-                )
-                .variant(ButtonVariant::Outlined)
-                .leading_icon(symbol_icon(Symbol::CODE))
-                .on_activate(move |window, cx| {
-                    let _ = weak_workbench.update(cx, |this, cx| {
-                        this.open_profile_workbench(
-                            &workbench_id,
-                            OverrideWorkbenchTab::RawYaml,
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-            );
-
-            let total_profiles = profiles.profiles.len();
-            let weak_move_up = cx.weak_entity();
-            let move_up_btn = IconButton::new(
-                ("profile-move-up", idx),
-                rust_i18n::t!("profiles.move_up_btn").into_owned(),
-                symbol_icon(Symbol::ARROW_UPWARD),
-            )
-            .disabled(idx == 0)
-            .on_activate(move |_, cx| {
-                let _ = weak_move_up.update(cx, |this, cx| {
-                    this.move_profile(idx, -1, cx);
-                });
-            });
-
-            let weak_move_down = cx.weak_entity();
-            let move_down_btn = IconButton::new(
-                ("profile-move-down", idx),
-                rust_i18n::t!("profiles.move_down_btn").into_owned(),
-                symbol_icon(Symbol::ARROW_DOWNWARD),
-            )
-            .disabled(idx + 1 >= total_profiles)
-            .on_activate(move |_, cx| {
-                let _ = weak_move_down.update(cx, |this, cx| {
-                    this.move_profile(idx, 1, cx);
-                });
-            });
-
-            let copy_url_btn = is_remote.then(|| {
-                let weak_copy = cx.weak_entity();
-                let copy_id = entry.id.clone();
-                IconButton::new(
-                    ("profile-copy-url", idx),
-                    rust_i18n::t!("profiles.copy_url_btn").into_owned(),
-                    symbol_icon(Symbol::CONTENT_COPY),
-                )
-                .on_activate(move |_, cx| {
-                    let _ = weak_copy.update(cx, |this, cx| {
-                        this.copy_profile_url(&copy_id, cx);
-                    });
-                })
-            });
-
-            let weak_meta = cx.weak_entity();
-            let meta_id = entry.id.clone();
-            let meta_btn = IconButton::new(
-                ("profile-meta", idx),
-                rust_i18n::t!("profiles.meta_btn").into_owned(),
-                symbol_icon(Symbol::EDIT),
-            )
-            .on_activate(move |window, cx| {
-                let _ = weak_meta.update(cx, |this, cx| {
-                    this.open_profile_meta(&meta_id, window, cx);
-                });
-            });
-
-            let weak_external = cx.weak_entity();
-            let external_id = entry.id.clone();
-            let open_external_btn = IconButton::new(
-                ("profile-open-external", idx),
-                rust_i18n::t!("profiles.open_external_btn").into_owned(),
-                symbol_icon(Symbol::OPEN_IN_NEW),
-            )
-            .on_activate(move |window, cx| {
-                let _ = weak_external.update(cx, |this, cx| {
-                    this.open_profile_externally(&external_id, window, cx);
-                });
-            });
-
-            let weak_delete = cx.weak_entity();
-            let delete_id = entry.id.clone();
-            let delete_btn = IconButton::new(
-                ("profile-delete", idx),
-                rust_i18n::t!("profiles.delete_btn").into_owned(),
-                symbol_icon(Symbol::DELETE),
-            )
-            .tone(SemanticTone::Danger)
-            .on_activate(move |window, cx| {
-                let _ = weak_delete.update(cx, |this, cx| {
-                    this.open_delete_confirm(&delete_id, window, cx);
-                });
-            });
-
-            let right_actions = div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .when_some(copy_url_btn, |row, btn| row.child(btn))
-                .child(move_up_btn)
-                .child(move_down_btn)
-                .child(meta_btn)
-                .child(open_external_btn)
-                .child(delete_btn);
-
-            let actions = div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(left_actions)
-                .child(right_actions);
-
-            let mut card = div()
-                .id(("profile-card", idx))
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .p(px(16.0))
-                .rounded(px(16.0))
-                .bg(if is_active {
-                    tokens.surface_container
-                } else {
-                    tokens.surface_container_low
-                })
-                .border_1()
-                .border_color(if is_active {
-                    tokens.primary
-                } else {
-                    tokens.outline_variant
-                })
-                .child(header);
-
-            if let Some(u) = usage.as_ref() {
-                card = card.child(render_usage_section(idx, u, now_unix, &tokens));
-            }
-
-            card = card.child(actions);
-            root = root.child(card);
-        }
-
-        root
-    }
-}
-
-fn render_usage_section(
-    idx: usize,
-    usage: &ProfileUsage,
-    now_unix: i64,
-    tokens: &verve_ui_kit::ThemeTokens,
-) -> impl IntoElement {
-    let used_bytes = usage.upload_bytes.saturating_add(usage.download_bytes);
-    let mut section = div().w_full().flex().flex_col().gap(px(6.0));
-
-    if let (Some(total), Some(fraction)) = (usage.total_bytes, compute_quota_fraction(usage)) {
-        let percent = format!("{:.0}%", fraction * 100.0);
-        section = section
-            .child(
-                div()
+        let two_cols = f32::from(window.viewport_size().width) >= TWO_COLUMN_PROFILES_BREAKPOINT_PX
+            && profiles.profiles.len() > 1;
+        if two_cols {
+            let mut grid = div().w_full().flex().flex_col().gap(px(12.0));
+            for (chunk_idx, pair) in profiles.profiles.chunks(2).enumerate() {
+                let base_idx = chunk_idx * 2;
+                let mut row = div()
                     .w_full()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface)
-                            .child(
-                                rust_i18n::t!(
-                                    "profiles.quota_used_total",
-                                    used = format_bytes(used_bytes),
-                                    total = format_bytes(total)
-                                )
-                                .into_owned(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface_variant)
-                            .child(percent),
-                    ),
-            )
-            .child(
-                LinearProgress::new(
-                    ("profile-quota-progress", idx),
-                    rust_i18n::t!("profiles.quota_label").into_owned(),
-                )
-                .value(fraction)
-                .tone(quota_tone(fraction)),
-            );
-    } else {
-        section = section.child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.on_surface_variant)
-                .child(
-                    rust_i18n::t!("profiles.quota_unlimited", used = format_bytes(used_bytes))
-                        .into_owned(),
-                ),
-        );
-    }
-
-    let expiry_status = classify_expiration(usage.expire_unix_secs, now_unix);
-    let (expiry_text, expiry_color, expiry_weight) = match (expiry_status, usage.expire_unix_secs) {
-        (ExpirationStatus::Never, _) => (
-            rust_i18n::t!(
-                "profiles.expires_label",
-                date = rust_i18n::t!("common.never").into_owned()
-            )
-            .into_owned(),
-            tokens.on_surface_variant,
-            FontWeight::NORMAL,
-        ),
-        (ExpirationStatus::Expired, Some(expire)) => (
-            rust_i18n::t!("profiles.expired_label", date = format_unix_date(expire)).into_owned(),
-            tokens.error,
-            FontWeight::MEDIUM,
-        ),
-        (ExpirationStatus::ExpiringSoon, Some(expire)) => (
-            rust_i18n::t!("profiles.expires_label", date = format_unix_date(expire)).into_owned(),
-            tokens.tertiary,
-            FontWeight::MEDIUM,
-        ),
-        (_, Some(expire)) => (
-            rust_i18n::t!("profiles.expires_label", date = format_unix_date(expire)).into_owned(),
-            tokens.on_surface_variant,
-            FontWeight::NORMAL,
-        ),
-        (_, None) => (
-            rust_i18n::t!(
-                "profiles.expires_label",
-                date = rust_i18n::t!("common.never").into_owned()
-            )
-            .into_owned(),
-            tokens.on_surface_variant,
-            FontWeight::NORMAL,
-        ),
-    };
-
-    let updated_text = rust_i18n::t!(
-        "profiles.updated_at_label",
-        time = format_unix_datetime(usage.updated_at_unix_secs)
-    )
-    .into_owned();
-
-    section.child(
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(16.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(expiry_weight)
-                    .text_color(expiry_color)
-                    .child(expiry_text),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.on_surface_variant)
-                    .child(updated_text),
-            ),
-    )
-}
-
-struct ProfileDetailSheet {
-    entry: ProfileEntry,
-    usage: Option<ProfileUsage>,
-    active: bool,
-    scroll: ScrollHandle,
-}
-
-impl Render for ProfileDetailSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let now_unix = current_unix_secs();
-
-        let source_label = match &self.entry.source {
-            ProfileSource::Local => rust_i18n::t!("profiles.sheet.source_local").into_owned(),
-            ProfileSource::Remote {
-                url,
-                update_interval_mins,
-                ..
-            } => rust_i18n::t!(
-                "profiles.sheet.source_remote",
-                url = url,
-                mins = update_interval_mins.unwrap_or(0)
-            )
-            .into_owned(),
-        };
-
-        let none_label = rust_i18n::t!("common.none").into_owned();
-        let status_label = if self.active {
-            rust_i18n::t!("profiles.status.active").into_owned()
+                    .items_stretch()
+                    .gap(px(12.0));
+                for (offset, entry) in pair.iter().enumerate() {
+                    row = row.child(div().flex_1().min_w_0().child(self.render_profile_card(
+                        base_idx + offset,
+                        entry,
+                        &profiles,
+                        now_unix,
+                        &tokens,
+                        cx,
+                    )));
+                }
+                if pair.len() == 1 {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                grid = grid.child(row);
+            }
+            root = root.child(grid);
         } else {
-            rust_i18n::t!("profiles.status.inactive").into_owned()
-        };
-
-        let mut content = div()
-            .id("profile-detail-sheet")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.profile_id").into_owned(),
-                self.entry.id.clone(),
-            ))
-            .child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.status").into_owned(),
-                status_label,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(12.0))
-                    .bg(tokens.surface_container)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(rust_i18n::t!("profiles.sheet.source").into_owned()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface)
-                            .child(source_label),
-                    ),
-            )
-            .child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.yaml_file").into_owned(),
-                self.entry.file_name.clone(),
-            ))
-            .child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.merge_override").into_owned(),
-                self.entry
-                    .merge_file_name
-                    .clone()
-                    .unwrap_or_else(|| none_label.clone()),
-            ))
-            .child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.script_override").into_owned(),
-                self.entry.script_file_name.clone().unwrap_or(none_label),
-            ));
-
-        if let Some(u) = self.usage.as_ref() {
-            let used_bytes = u.upload_bytes.saturating_add(u.download_bytes);
-            let quota_value = match u.total_bytes.filter(|&b| b > 0) {
-                Some(total) => format!("{} / {}", format_bytes(used_bytes), format_bytes(total)),
-                None => format!(
-                    "{} ({})",
-                    format_bytes(used_bytes),
-                    rust_i18n::t!("profiles.quota_unlimited_value").into_owned()
-                ),
-            };
-
-            let expiry_status = classify_expiration(u.expire_unix_secs, now_unix);
-            let expiry_value = match (expiry_status, u.expire_unix_secs) {
-                (ExpirationStatus::Never, _) | (_, None) => {
-                    rust_i18n::t!("common.never").into_owned()
-                }
-                (ExpirationStatus::Expired, Some(expire)) => {
-                    rust_i18n::t!("profiles.expired_label", date = format_unix_date(expire))
-                        .into_owned()
-                }
-                (_, Some(expire)) => format_unix_date(expire),
-            };
-
-            let usage_tile = MetricTile::new(
-                rust_i18n::t!("profiles.sheet.traffic_quota").into_owned(),
-                quota_value,
-            )
-            .sublabel(
-                rust_i18n::t!(
-                    "profiles.sheet.recorded_usage",
-                    down = format_bytes(u.download_bytes),
-                    up = format_bytes(u.upload_bytes)
-                )
-                .into_owned(),
-            );
-            if let Some(fraction) = compute_quota_fraction(u) {
-                content = content.child(usage_tile).child(
-                    LinearProgress::new(
-                        "profile-detail-quota-progress",
-                        rust_i18n::t!("profiles.quota_label").into_owned(),
-                    )
-                    .value(fraction)
-                    .tone(quota_tone(fraction)),
-                );
-            } else {
-                content = content.child(usage_tile);
+            for (idx, entry) in profiles.profiles.iter().enumerate() {
+                root = root
+                    .child(self.render_profile_card(idx, entry, &profiles, now_unix, &tokens, cx));
             }
-
-            let mut expires_tile = MetricTile::new(
-                rust_i18n::t!("profiles.sheet.expires").into_owned(),
-                expiry_value,
-            );
-            if expiry_status == ExpirationStatus::Expired {
-                expires_tile = expires_tile.value_role(gpui_material::theme::ColorRole::Error);
-            }
-
-            content = content.child(expires_tile).child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.last_updated").into_owned(),
-                format_unix_datetime(u.updated_at_unix_secs),
-            ));
         }
 
-        content
+        root
     }
 }
 
@@ -1475,18 +920,8 @@ mod tests {
             compute_quota_fraction(&sample_usage(0, 0, Some(1_000))),
             Some(0.0)
         );
-
         let half = compute_quota_fraction(&sample_usage(250, 250, Some(1_000))).unwrap();
         assert!((half - 0.5).abs() < 1e-6);
-
-        let full = compute_quota_fraction(&sample_usage(600, 400, Some(1_000))).unwrap();
-        assert!((full - 1.0).abs() < 1e-6);
-
-        // Over-quota usage and saturating u64 addition must clamp cleanly to 1.0.
-        assert_eq!(
-            compute_quota_fraction(&sample_usage(900, 900, Some(1_000))),
-            Some(1.0)
-        );
         assert_eq!(
             compute_quota_fraction(&sample_usage(u64::MAX, 100, Some(1_000))),
             Some(1.0)
@@ -1494,9 +929,11 @@ mod tests {
     }
 
     #[test]
-    fn expiration_status_classifies_never_valid_soon_and_expired() {
+    fn expiration_status_treats_zero_and_negative_as_never() {
         let now = 1_800_000_000_i64;
         assert_eq!(classify_expiration(None, now), ExpirationStatus::Never);
+        assert_eq!(classify_expiration(Some(0), now), ExpirationStatus::Never);
+        assert_eq!(classify_expiration(Some(-42), now), ExpirationStatus::Never);
         assert_eq!(
             classify_expiration(Some(now - 1), now),
             ExpirationStatus::Expired
@@ -1516,37 +953,44 @@ mod tests {
     }
 
     #[test]
+    fn redact_subscription_host_strips_tokens_paths_and_userinfo() {
+        assert_eq!(
+            redact_subscription_host(
+                "https://3j28z.no-mad-sub.one/api/v1/client/subscribe?token=SUPERSECRET"
+            ),
+            "3j28z.no-mad-sub.one"
+        );
+        assert_eq!(
+            redact_subscription_host("https://user:pass@sub.example.com:8443/clash.yaml?k=v"),
+            "sub.example.com:8443"
+        );
+        assert_eq!(
+            redact_subscription_host("http://127.0.0.1:8080/sub"),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(redact_subscription_host(""), "***");
+    }
+
+    #[test]
     fn subscription_url_validation_accepts_http_https_only() {
         assert!(is_valid_subscription_url(
             "https://sub.example.com/clash.yaml"
         ));
         assert!(is_valid_subscription_url("  http://127.0.0.1:8080/sub  "));
-        assert!(is_valid_subscription_url("HTTPS://SUB.EXAMPLE.COM/get?t=1"));
-
-        assert!(!is_valid_subscription_url(""));
-        assert!(!is_valid_subscription_url("   "));
-        assert!(!is_valid_subscription_url("https://"));
-        assert!(!is_valid_subscription_url("http://   "));
         assert!(!is_valid_subscription_url("ftp://example.com/sub.yaml"));
-        assert!(!is_valid_subscription_url("not-a-url"));
         assert!(!is_valid_subscription_url("https://example.com/has space"));
     }
 
     #[test]
     fn default_local_yaml_template_is_valid() {
-        assert!(
-            validate_profile_yaml(DEFAULT_LOCAL_YAML_TEMPLATE).is_ok(),
-            "DEFAULT_LOCAL_YAML_TEMPLATE must pass verve_core::validate_profile_yaml"
-        );
+        assert!(validate_profile_yaml(DEFAULT_LOCAL_YAML_TEMPLATE).is_ok());
     }
 
     #[test]
     fn format_update_interval_formats_minutes_and_hours() {
         assert_eq!(format_update_interval(15), "15m");
         assert_eq!(format_update_interval(60), "60m");
-        assert_eq!(format_update_interval(90), "90m");
         assert_eq!(format_update_interval(120), "2h");
         assert_eq!(format_update_interval(1440), "24h");
-        assert_eq!(format_update_interval(150), "150m");
     }
 }

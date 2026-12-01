@@ -1,21 +1,26 @@
 //! Scoped right-hand side sheet for creating a new local YAML profile or importing one from disk.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, Styled, Subscription, Window, div, px,
 };
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant,
-    SemanticTone, TextAreaState, TextField, TextFieldEvent, TextFieldState, TextFieldVariant,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
+    SemanticTone, TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::{generate_profile_id, validate_profile_yaml};
+use verve_editor::{CodeEditor, EditorLanguage, EditorState, InputEvent, create_editor_state};
+use verve_ui_kit::{SheetBody, SheetFooter, segmented_group, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::sheet_host::ShellHandle;
+
+/// Maximum local YAML file size allowed when importing from disk (`16 MiB`).
+pub const MAX_IMPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Minimal valid Mihomo YAML starter template pre-filled when creating a new local profile.
 pub const DEFAULT_LOCAL_YAML_TEMPLATE: &str = "\
@@ -43,6 +48,25 @@ pub enum LocalImportMode {
     ImportFile,
 }
 
+enum FileImportError {
+    TooLarge,
+    Io(String),
+    InvalidYaml(String),
+}
+
+fn read_and_validate_yaml_file(path: &std::path::Path) -> Result<String, FileImportError> {
+    let meta = std::fs::metadata(path).map_err(|err| FileImportError::Io(err.to_string()))?;
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(FileImportError::TooLarge);
+    }
+    let content =
+        std::fs::read_to_string(path).map_err(|err| FileImportError::Io(err.to_string()))?;
+    if let Err(err) = validate_profile_yaml(&content) {
+        return Err(FileImportError::InvalidYaml(err.to_string()));
+    }
+    Ok(content)
+}
+
 /// Scoped side-sheet view handling both "Create New YAML" and "Import Local File" workflows.
 pub struct NewLocalProfileSheet {
     store: Entity<UiStore>,
@@ -50,10 +74,10 @@ pub struct NewLocalProfileSheet {
     shell: ShellHandle,
     mode: LocalImportMode,
     name_input: Entity<TextFieldState>,
-    yaml_input: Entity<TextAreaState>,
+    yaml_editor: Entity<EditorState>,
     file_path_input: Entity<TextFieldState>,
+    importing: bool,
     error_message: Option<String>,
-    scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -67,17 +91,17 @@ impl NewLocalProfileSheet {
         cx: &mut Context<Self>,
     ) -> Self {
         let name_placeholder = rust_i18n::t!("profiles.local_sheet.name_placeholder").into_owned();
-        let yaml_placeholder = rust_i18n::t!("profiles.local_sheet.yaml_placeholder").into_owned();
         let path_placeholder =
             rust_i18n::t!("profiles.local_sheet.file_path_placeholder").into_owned();
 
         let name_input = cx.new(|cx| TextFieldState::new(window, cx).placeholder(name_placeholder));
-        let yaml_input = cx.new(|cx| {
-            TextAreaState::new(window, cx)
-                .placeholder(yaml_placeholder)
-                .default_value(DEFAULT_LOCAL_YAML_TEMPLATE)
-                .rows(10)
-        });
+        let yaml_editor = create_editor_state(
+            EditorLanguage::Yaml,
+            DEFAULT_LOCAL_YAML_TEMPLATE,
+            false,
+            window,
+            cx,
+        );
         let file_path_input =
             cx.new(|cx| TextFieldState::new(window, cx).placeholder(path_placeholder));
 
@@ -86,8 +110,8 @@ impl NewLocalProfileSheet {
                 cx.notify();
             }
         });
-        let yaml_sub = cx.subscribe(&yaml_input, |this, _, ev: &TextFieldEvent, cx| {
-            if matches!(ev, TextFieldEvent::Change) && this.error_message.take().is_some() {
+        let yaml_sub = cx.subscribe(&yaml_editor, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && this.error_message.take().is_some() {
                 cx.notify();
             }
         });
@@ -113,10 +137,10 @@ impl NewLocalProfileSheet {
             shell,
             mode: LocalImportMode::CreateNew,
             name_input,
-            yaml_input,
+            yaml_editor,
             file_path_input,
+            importing: false,
             error_message: None,
-            scroll: ScrollHandle::new(),
             _subs: vec![name_sub, yaml_sub, path_sub],
         }
     }
@@ -133,6 +157,11 @@ impl NewLocalProfileSheet {
             self.error_message = None;
             cx.notify();
         }
+    }
+
+    /// Returns `true` while a local file import is reading/validating on a background thread.
+    pub const fn is_importing(&self) -> bool {
+        self.importing
     }
 
     /// Returns the current inline validation/IO error message, if any.
@@ -153,7 +182,7 @@ impl NewLocalProfileSheet {
     /// Sets the YAML editor text programmatically.
     pub fn set_yaml(&mut self, yaml: &str, window: &mut Window, cx: &mut Context<Self>) {
         let value = yaml.to_owned();
-        self.yaml_input.update(cx, |state, cx| {
+        self.yaml_editor.update(cx, |state, cx| {
             state.set_value(value, window, cx);
         });
         self.error_message = None;
@@ -172,7 +201,7 @@ impl NewLocalProfileSheet {
 
     /// Validates and submits the active mode (`CreateNew` or `ImportFile`).
     ///
-    /// Returns `true` when validation succeeded and `import_local_profile` was dispatched.
+    /// Returns `true` when client-side validation passed and import was dispatched.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.mode {
             LocalImportMode::CreateNew => self.submit_create_new(window, cx),
@@ -244,7 +273,7 @@ impl NewLocalProfileSheet {
             return false;
         }
 
-        let raw_yaml = self.yaml_input.read(cx).value().to_string();
+        let raw_yaml = self.yaml_editor.read(cx).value().to_string();
         if let Err(err) = validate_profile_yaml(&raw_yaml) {
             self.error_message = Some(
                 rust_i18n::t!(
@@ -269,6 +298,9 @@ impl NewLocalProfileSheet {
     }
 
     fn submit_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.importing {
+            return false;
+        }
         let raw_path = self.file_path_input.read(cx).value().trim().to_owned();
         if raw_path.is_empty() {
             self.error_message =
@@ -277,34 +309,7 @@ impl NewLocalProfileSheet {
             return false;
         }
 
-        let path = Path::new(&raw_path);
-        let content = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) => {
-                self.error_message = Some(
-                    rust_i18n::t!(
-                        "profiles.local_sheet.error_read_file",
-                        error = err.to_string()
-                    )
-                    .into_owned(),
-                );
-                cx.notify();
-                return false;
-            }
-        };
-
-        if let Err(err) = validate_profile_yaml(&content) {
-            self.error_message = Some(
-                rust_i18n::t!(
-                    "profiles.local_sheet.error_invalid_yaml",
-                    error = err.to_string()
-                )
-                .into_owned(),
-            );
-            cx.notify();
-            return false;
-        }
-
+        let path = PathBuf::from(&raw_path);
         let entered_name = self.name_input.read(cx).value().trim().to_owned();
         let name = if !entered_name.is_empty() {
             entered_name
@@ -317,14 +322,68 @@ impl NewLocalProfileSheet {
                 .unwrap_or_else(|| rust_i18n::t!("profiles.local_sheet.default_name").into_owned())
         };
 
-        let id = self.next_unique_id(&name, cx);
-        self.commands
-            .import_local_profile(id, name.clone(), content, None);
-        self.commands.notify_info(
-            rust_i18n::t!("profiles.local_sheet.imported_toast", name = name).into_owned(),
-        );
+        self.importing = true;
         self.error_message = None;
-        self.shell.close_sheet(window, cx);
+        cx.notify();
+
+        let weak = cx.weak_entity();
+        let bg = cx.background_executor().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let read_result = bg
+                    .spawn(async move { read_and_validate_yaml_file(&path) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.importing = false;
+                        match read_result {
+                            Ok(content) => {
+                                let id = this.next_unique_id(&name, cx);
+                                this.commands
+                                    .import_local_profile(id, name.clone(), content, None);
+                                this.commands.notify_info(
+                                    rust_i18n::t!(
+                                        "profiles.local_sheet.imported_toast",
+                                        name = name
+                                    )
+                                    .into_owned(),
+                                );
+                                this.error_message = None;
+                                this.shell.close_sheet(window, cx);
+                            }
+                            Err(FileImportError::TooLarge) => {
+                                this.error_message = Some(
+                                    rust_i18n::t!(
+                                        "profiles.local_sheet.error_file_too_large",
+                                        max_mb = MAX_IMPORT_FILE_BYTES / (1024 * 1024)
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(FileImportError::Io(err)) => {
+                                this.error_message = Some(
+                                    rust_i18n::t!(
+                                        "profiles.local_sheet.error_read_file",
+                                        error = err
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(FileImportError::InvalidYaml(err)) => {
+                                this.error_message = Some(
+                                    rust_i18n::t!(
+                                        "profiles.local_sheet.error_invalid_yaml",
+                                        error = err
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
         true
     }
 
@@ -337,49 +396,44 @@ impl NewLocalProfileSheet {
 
 impl Render for NewLocalProfileSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let selected_mode = match self.mode {
             LocalImportMode::CreateNew => "create",
             LocalImportMode::ImportFile => "file",
         };
 
         let weak_mode = cx.weak_entity();
-        let mode_switcher = ButtonGroup::connected(
-            "local-profile-mode-group",
-            rust_i18n::t!("profiles.local_sheet.mode_label").into_owned(),
-            [
-                ButtonGroupItem::new(
-                    "create",
-                    rust_i18n::t!("profiles.local_sheet.mode_create").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "file",
-                    rust_i18n::t!("profiles.local_sheet.mode_file").into_owned(),
-                ),
-            ],
-        )
-        .selection(ButtonGroupSelection::SingleRequired, [selected_mode.into()])
-        .on_change(move |selected, _, cx| {
-            if let Some(first) = selected.first() {
-                let next = match first.as_ref() {
-                    "file" => LocalImportMode::ImportFile,
-                    _ => LocalImportMode::CreateNew,
-                };
-                let _ = weak_mode.update(cx, |this, cx| {
-                    this.set_mode(next, cx);
-                });
-            }
-        });
+        let mode_switcher = segmented_group(
+            ButtonGroup::connected(
+                "local-profile-mode-group",
+                rust_i18n::t!("profiles.local_sheet.mode_label").into_owned(),
+                [
+                    ButtonGroupItem::new(
+                        "create",
+                        rust_i18n::t!("profiles.local_sheet.mode_create").into_owned(),
+                    ),
+                    ButtonGroupItem::new(
+                        "file",
+                        rust_i18n::t!("profiles.local_sheet.mode_file").into_owned(),
+                    ),
+                ],
+            )
+            .size(ControlSize::Small)
+            .selection(ButtonGroupSelection::SingleRequired, [selected_mode.into()])
+            .on_change(move |selected, _, cx| {
+                if let Some(first) = selected.first() {
+                    let next = match first.as_ref() {
+                        "file" => LocalImportMode::ImportFile,
+                        _ => LocalImportMode::CreateNew,
+                    };
+                    let _ = weak_mode.update(cx, |this, cx| {
+                        this.set_mode(next, cx);
+                    });
+                }
+            }),
+        );
 
-        let mut body = div()
-            .id("new-local-profile-sheet")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(mode_switcher);
+        let mut body = SheetBody::new().child(mode_switcher);
 
         if let Some(err) = self.error_message.as_ref() {
             body = body
@@ -401,14 +455,25 @@ impl Render for NewLocalProfileSheet {
 
         match self.mode {
             LocalImportMode::CreateNew => {
-                let yaml_field = TextField::multiline(
-                    "local-profile-yaml",
-                    rust_i18n::t!("profiles.local_sheet.yaml_label").into_owned(),
-                    &self.yaml_input,
-                )
-                .variant(TextFieldVariant::Outlined)
-                .required(true);
-                body = body.child(yaml_field);
+                let yaml_label = rust_i18n::t!("profiles.local_sheet.yaml_label").into_owned();
+                let yaml_section = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.on_surface_variant)
+                            .child(yaml_label.clone()),
+                    )
+                    .child(
+                        CodeEditor::new("local-profile-yaml", &self.yaml_editor)
+                            .aria_label(yaml_label)
+                            .h(px(260.0)),
+                    );
+                body = body.child(yaml_section);
             }
             LocalImportMode::ImportFile => {
                 let weak_browse = cx.weak_entity();
@@ -437,6 +502,7 @@ impl Render for NewLocalProfileSheet {
                             )
                             .variant(ButtonVariant::Outlined)
                             .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
+                            .disabled(self.importing)
                             .on_activate(move |window, cx| {
                                 let _ = weak_browse.update(cx, |this, cx| {
                                     this.browse_local_file(window, cx);
@@ -461,20 +527,14 @@ impl Render for NewLocalProfileSheet {
             ),
         };
 
-        let footer = div()
-            .w_full()
-            .pt(px(8.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(px(8.0))
+        let footer = SheetFooter::new()
             .child(
                 Button::new(
                     "local-profile-cancel-btn",
                     rust_i18n::t!("common.cancel").into_owned(),
                 )
-                .variant(ButtonVariant::Text)
+                .variant(ButtonVariant::Outlined)
+                .disabled(self.importing)
                 .on_activate(move |window, cx| {
                     cancel_shell.close_sheet(window, cx);
                 }),
@@ -483,6 +543,7 @@ impl Render for NewLocalProfileSheet {
                 Button::new("local-profile-submit-btn", submit_label)
                     .variant(ButtonVariant::Filled)
                     .leading_icon(submit_icon)
+                    .loading(self.importing)
                     .on_activate(move |window, cx| {
                         let _ = weak_submit.update(cx, |this, cx| {
                             this.submit(window, cx);
@@ -490,6 +551,9 @@ impl Render for NewLocalProfileSheet {
                     }),
             );
 
-        body.child(footer)
+        div()
+            .id("new-local-profile-sheet")
+            .w_full()
+            .child(body.child(footer))
     }
 }

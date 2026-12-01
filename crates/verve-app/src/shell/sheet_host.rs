@@ -3,12 +3,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, IntoElement, Pixels, Render, SharedString,
+    AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, SharedString, Styled as _,
     WeakEntity, Window, div, px,
 };
 use gpui_material::{
-    Dialog, DialogState, SemanticTone, Sheet, SheetEdge, SheetMode, SheetPlacement,
+    Dialog, DialogState, SemanticTone, Sheet, SheetColors, SheetEdge, SheetMode, SheetPlacement,
 };
+use verve_ui_kit::theme_tokens;
 
 use super::nav::RouteId;
 
@@ -95,8 +97,12 @@ impl ConfirmDialogSpec {
 }
 
 /// Generic right-hand side sheet host retaining no feature-specific enums or state.
+///
+/// Mounted inside the content region below the 40px `TitleBar` so slide-over drawers
+/// never obscure window Minimize/Maximize/Close caption controls.
 pub struct SideSheetHost {
     dialog_state: Entity<DialogState>,
+    focus_handle: FocusHandle,
     active: Option<SideSheetSpec>,
 }
 
@@ -104,8 +110,10 @@ impl SideSheetHost {
     /// Creates a closed [`SideSheetHost`].
     pub fn new(cx: &mut Context<Self>) -> Self {
         let dialog_state = cx.new(DialogState::new);
+        let focus_handle = cx.focus_handle();
         Self {
             dialog_state,
+            focus_handle,
             active: None,
         }
     }
@@ -136,31 +144,69 @@ impl SideSheetHost {
 
 impl Render for SideSheetHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.is_open(cx) {
+            return div().into_any_element();
+        }
         let Some(spec) = self.active.as_ref() else {
             return div().into_any_element();
         };
 
-        let weak = cx.weak_entity();
-        let width = spec.width.unwrap_or(px(380.0));
-        Sheet::new(
+        let tokens = theme_tokens(cx);
+        let weak_close = cx.weak_entity();
+        let weak_scrim = cx.weak_entity();
+        let weak_key = cx.weak_entity();
+        let width = spec.width.unwrap_or(px(400.0));
+
+        let sheet = Sheet::new(
             "verve-side-sheet",
             &self.dialog_state,
             spec.title.clone(),
             spec.view.clone(),
         )
         .edge(SheetEdge::End)
-        .mode(SheetMode::Modal)
+        .mode(SheetMode::Standard)
         .placement(SheetPlacement::Docked)
+        .edge_divider(true)
         .extent(width)
         .max_width(width)
-        .close_label(rust_i18n::t!("shell.close_sheet").into_owned())
-        .on_closed(move |_, _, cx| {
-            let _ = weak.update(cx, |host, cx| {
-                host.active = None;
-                cx.notify();
-            });
+        .colors(SheetColors {
+            container: Some(tokens.surface_container_low),
+            divider: Some(tokens.outline_variant),
+            ..Default::default()
         })
-        .into_any_element()
+        .close_label(rust_i18n::t!("shell.close_sheet").into_owned())
+        .on_closed(move |_, window, cx| {
+            let _ = weak_close.update(cx, |host, cx| {
+                host.close(window, cx);
+            });
+        });
+
+        div()
+            .id("verve-side-sheet-layer")
+            .track_focus(&self.focus_handle)
+            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                    let _ = weak_key.update(cx, |host, cx| host.close(window, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .child(
+                div()
+                    .id("verve-side-sheet-scrim")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::black().opacity(if tokens.is_dark { 0.45 } else { 0.28 }))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = weak_scrim.update(cx, |host, cx| host.close(window, cx));
+                    }),
+            )
+            .child(div().relative().h_full().flex_none().occlude().child(sheet))
+            .into_any_element()
     }
 }
 

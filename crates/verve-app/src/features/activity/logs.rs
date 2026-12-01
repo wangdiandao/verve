@@ -11,18 +11,20 @@ use gpui::{
     uniform_list,
 };
 use gpui_material::{
-    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
-    IconButton, TextField, TextFieldEvent, TextFieldState,
+    ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, IconButton, IconButtonVariant,
+    TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::Revision;
 use verve_core::kernel::{LogEntry, LogLevel};
-use verve_ui_kit::{EmptyState, ThemeTokens, format_unix_time_hms_ms};
+use verve_ui_kit::{
+    EmptyState, ThemeTokens, format_unix_time_hms_ms, mono_font_family, segmented_group,
+};
 
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
-use super::{ActivityView, contains_ignore_case, mono_font_family, prepare_search_needle};
+use super::{ActivityView, contains_ignore_case, prepare_search_needle};
 
 const LOG_ROW_HEIGHT_PX: f32 = 32.0;
 
@@ -359,43 +361,46 @@ pub(crate) fn render_logs_tab(
     let is_paused = view.logs_state.is_paused();
 
     let level_view = cx.weak_entity();
-    let level_group = ButtonGroup::connected(
-        "activity-logs-level",
-        rust_i18n::t!("activity.logs.level_label").into_owned(),
-        [
-            ButtonGroupItem::new("all", rust_i18n::t!("activity.logs.level_all").into_owned()),
-            ButtonGroupItem::new(
-                "debug",
-                rust_i18n::t!("activity.logs.level_debug").into_owned(),
-            ),
-            ButtonGroupItem::new(
-                "info",
-                rust_i18n::t!("activity.logs.level_info").into_owned(),
-            ),
-            ButtonGroupItem::new(
-                "warning",
-                rust_i18n::t!("activity.logs.level_warning").into_owned(),
-            ),
-            ButtonGroupItem::new(
-                "error",
-                rust_i18n::t!("activity.logs.level_error").into_owned(),
-            ),
-        ],
-    )
-    .selection(
-        ButtonGroupSelection::SingleRequired,
-        [level_filter.id_str().into()],
-    )
-    .on_change(move |selected, _, cx| {
-        if let Some(first) = selected.first() {
-            let next = LogLevelFilter::from_id_str(first.as_ref());
-            let _ = level_view.update(cx, |this, cx| {
-                this.set_log_level_filter(next, cx);
-            });
-        }
-    });
+    let level_group = segmented_group(
+        ButtonGroup::connected(
+            "activity-logs-level",
+            rust_i18n::t!("activity.logs.level_label").into_owned(),
+            [
+                ButtonGroupItem::new("all", rust_i18n::t!("activity.logs.level_all").into_owned()),
+                ButtonGroupItem::new(
+                    "debug",
+                    rust_i18n::t!("activity.logs.level_debug").into_owned(),
+                ),
+                ButtonGroupItem::new(
+                    "info",
+                    rust_i18n::t!("activity.logs.level_info").into_owned(),
+                ),
+                ButtonGroupItem::new(
+                    "warning",
+                    rust_i18n::t!("activity.logs.level_warning").into_owned(),
+                ),
+                ButtonGroupItem::new(
+                    "error",
+                    rust_i18n::t!("activity.logs.level_error").into_owned(),
+                ),
+            ],
+        )
+        .size(ControlSize::Small)
+        .selection(
+            ButtonGroupSelection::SingleRequired,
+            [level_filter.id_str().into()],
+        )
+        .on_change(move |selected, _, cx| {
+            if let Some(first) = selected.first() {
+                let next = LogLevelFilter::from_id_str(first.as_ref());
+                let _ = level_view.update(cx, |this, cx| {
+                    this.set_log_level_filter(next, cx);
+                });
+            }
+        }),
+    );
 
-    let search_field = div().flex_1().min_w(px(180.0)).max_w(px(340.0)).child(
+    let search_field = div().flex_1().min_w(px(140.0)).max_w(px(260.0)).child(
         TextField::outlined(
             "activity-logs-search",
             rust_i18n::t!("activity.logs.search_label").into_owned(),
@@ -405,94 +410,8 @@ pub(crate) fn render_logs_tab(
         .leading(symbol_icon(Symbol::SEARCH))
         .clearable(true)
         .clear_label(rust_i18n::t!("activity.logs.clear_search").into_owned())
-        .min_height(px(40.0)),
+        .min_height(px(34.0)),
     );
-
-    let pause_view = cx.weak_entity();
-    let pause_btn = Button::new(
-        "activity-logs-pause",
-        if is_paused {
-            rust_i18n::t!("activity.resume").into_owned()
-        } else {
-            rust_i18n::t!("activity.pause").into_owned()
-        },
-    )
-    .variant(if is_paused {
-        ButtonVariant::FilledTonal
-    } else {
-        ButtonVariant::Outlined
-    })
-    .leading_icon(symbol_icon(if is_paused {
-        Symbol::PLAY_ARROW
-    } else {
-        Symbol::PAUSE
-    }))
-    .on_activate(move |_, cx| {
-        let _ = pause_view.update(cx, |this, cx| {
-            this.toggle_logs_pause(cx);
-        });
-    });
-
-    let export_view = cx.weak_entity();
-    let export_btn = Button::new(
-        "activity-logs-export",
-        rust_i18n::t!("activity.logs.export_btn").into_owned(),
-    )
-    .variant(ButtonVariant::Outlined)
-    .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-    .on_activate(move |window, cx| {
-        let _ = export_view.update(cx, |this, cx| {
-            this.export_logs_text(window, cx);
-        });
-    });
-
-    let open_dir_view = cx.weak_entity();
-    let open_dir_btn = IconButton::new(
-        "activity-logs-open-dir",
-        rust_i18n::t!("activity.logs.open_dir_btn").into_owned(),
-        symbol_icon(Symbol::FOLDER_OPEN),
-    )
-    .on_activate(move |window, cx| {
-        let _ = open_dir_view.update(cx, |this, cx| {
-            this.open_logs_directory(window, cx);
-        });
-    });
-
-    let clear_view = cx.weak_entity();
-    let clear_btn = Button::new(
-        "activity-logs-clear",
-        rust_i18n::t!("activity.logs.clear_btn").into_owned(),
-    )
-    .variant(ButtonVariant::Outlined)
-    .leading_icon(symbol_icon(Symbol::DELETE_SWEEP))
-    .disabled(total_count == 0 && live_is_empty)
-    .on_activate(move |_, cx| {
-        let _ = clear_view.update(cx, |this, cx| {
-            this.clear_logs(cx);
-        });
-    });
-
-    let toolbar = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(level_group)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(search_field)
-                .child(pause_btn)
-                .child(export_btn)
-                .child(open_dir_btn)
-                .child(clear_btn),
-        );
 
     let count_text = if visible_count == total_count {
         rust_i18n::t!("activity.logs.count_total", count = total_count).into_owned()
@@ -505,13 +424,18 @@ pub(crate) fn render_logs_tab(
         .into_owned()
     };
 
-    let summary_row = div()
+    let inline_meta = div()
+        .flex_none()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             div()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(tokens.surface_container_high)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(tokens.on_surface_variant)
@@ -521,7 +445,7 @@ pub(crate) fn render_logs_tab(
             row.child(
                 div()
                     .px(px(8.0))
-                    .py(px(2.0))
+                    .py(px(3.0))
                     .rounded_full()
                     .bg(tokens.warning_container)
                     .text_xs()
@@ -531,6 +455,109 @@ pub(crate) fn render_logs_tab(
             )
         });
 
+    let pause_view = cx.weak_entity();
+    let pause_btn = IconButton::new(
+        "activity-logs-pause",
+        if is_paused {
+            rust_i18n::t!("activity.resume").into_owned()
+        } else {
+            rust_i18n::t!("activity.pause").into_owned()
+        },
+        symbol_icon(if is_paused {
+            Symbol::PLAY_ARROW
+        } else {
+            Symbol::PAUSE
+        }),
+    )
+    .size(ControlSize::Small)
+    .variant(if is_paused {
+        IconButtonVariant::FilledTonal
+    } else {
+        IconButtonVariant::Outlined
+    })
+    .on_activate(move |_, cx| {
+        let _ = pause_view.update(cx, |this, cx| {
+            this.toggle_logs_pause(cx);
+        });
+    });
+
+    let export_view = cx.weak_entity();
+    let export_btn = IconButton::new(
+        "activity-logs-export",
+        rust_i18n::t!("activity.logs.export_btn").into_owned(),
+        symbol_icon(Symbol::DOWNLOAD),
+    )
+    .size(ControlSize::Small)
+    .variant(IconButtonVariant::Outlined)
+    .on_activate(move |window, cx| {
+        let _ = export_view.update(cx, |this, cx| {
+            this.export_logs_text(window, cx);
+        });
+    });
+
+    let open_dir_view = cx.weak_entity();
+    let open_dir_btn = IconButton::new(
+        "activity-logs-open-dir",
+        rust_i18n::t!("activity.logs.open_dir_btn").into_owned(),
+        symbol_icon(Symbol::FOLDER_OPEN),
+    )
+    .size(ControlSize::Small)
+    .variant(IconButtonVariant::Outlined)
+    .on_activate(move |window, cx| {
+        let _ = open_dir_view.update(cx, |this, cx| {
+            this.open_logs_directory(window, cx);
+        });
+    });
+
+    let clear_view = cx.weak_entity();
+    let clear_btn = IconButton::new(
+        "activity-logs-clear",
+        rust_i18n::t!("activity.logs.clear_btn").into_owned(),
+        symbol_icon(Symbol::DELETE_SWEEP),
+    )
+    .size(ControlSize::Small)
+    .variant(IconButtonVariant::Outlined)
+    .disabled(total_count == 0 && live_is_empty)
+    .on_activate(move |_, cx| {
+        let _ = clear_view.update(cx, |this, cx| {
+            this.clear_logs(cx);
+        });
+    });
+
+    let toolbar = div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(280.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(level_group)
+                .child(search_field),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(inline_meta)
+                .child(pause_btn)
+                .child(export_btn)
+                .child(open_dir_btn)
+                .child(clear_btn),
+        );
+
     let stream_body: AnyElement = if total_count == 0 {
         div()
             .flex_1()
@@ -538,10 +565,10 @@ pub(crate) fn render_logs_tab(
             .flex()
             .items_center()
             .justify_center()
-            .child(EmptyState::new(
-                rust_i18n::t!("activity.logs.empty_title").into_owned(),
-                "",
-            ))
+            .child(
+                EmptyState::new(rust_i18n::t!("activity.logs.empty_title").into_owned(), "")
+                    .borderless(),
+            )
             .into_any_element()
     } else if visible_count == 0 {
         div()
@@ -550,10 +577,13 @@ pub(crate) fn render_logs_tab(
             .flex()
             .items_center()
             .justify_center()
-            .child(EmptyState::new(
-                rust_i18n::t!("activity.logs.search_empty_title").into_owned(),
-                "",
-            ))
+            .child(
+                EmptyState::new(
+                    rust_i18n::t!("activity.logs.search_empty_title").into_owned(),
+                    "",
+                )
+                .borderless(),
+            )
             .into_any_element()
     } else {
         let source = Arc::clone(&source_logs);
@@ -611,7 +641,6 @@ pub(crate) fn render_logs_tab(
         .flex_col()
         .gap(px(10.0))
         .child(toolbar)
-        .child(summary_row)
         .child(stream_card)
         .into_any_element()
 }

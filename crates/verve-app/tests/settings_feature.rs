@@ -798,32 +798,30 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
 
     let settings_view = view_cap.borrow().clone().expect("settings view");
 
-    let nav_list_id = ElementId::from("settings-category-nav");
-    let network_opt_id = ElementId::from((nav_list_id.clone(), SharedString::from("network")));
-    let general_opt_id = ElementId::from((nav_list_id.clone(), SharedString::from("general")));
+    let tabs_group_id = ElementId::from("settings-category-tabs");
+    let network_tab_id = ElementId::from((tabs_group_id.clone(), SharedString::from("network")));
+    let general_tab_id = ElementId::from((tabs_group_id.clone(), SharedString::from("general")));
 
-    // 1. Wide category rail exposes ListBox + ListBoxOption controls with localized names and selection.
+    // 1. Horizontal category tab bar exposes Group + toggle button controls with localized names and selection.
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
-        let list = gpui_base::test_support::find(window, &[], &nav_list_id)
-            .expect("settings-category-nav listbox must be observable");
-        assert_eq!(list.role(), Some(Role::ListBox));
-        assert_eq!(list.label(), Some("设置分类"));
+        let group = gpui_base::test_support::find(window, &[], &tabs_group_id)
+            .expect("settings-category-tabs group must be observable");
+        assert_eq!(group.role(), Some(Role::Group));
+        assert_eq!(group.label(), Some("设置分类"));
 
-        let network_opt = gpui_base::test_support::find(window, &[], &network_opt_id)
-            .expect("network category option must be observable");
-        assert_eq!(network_opt.role(), Some(Role::ListBoxOption));
-        assert_eq!(network_opt.label(), Some("网络与接管"));
-        assert_eq!(network_opt.selected(), Some(true));
+        let network_tab = gpui_base::test_support::find(window, &[], &network_tab_id)
+            .expect("network category tab must be observable");
+        assert_eq!(network_tab.label(), Some("网络与接管"));
+        assert_eq!(network_tab.selected(), Some(true));
 
-        let general_opt = gpui_base::test_support::find(window, &[], &general_opt_id)
-            .expect("general category option must be observable");
-        assert_eq!(general_opt.role(), Some(Role::ListBoxOption));
-        assert_eq!(general_opt.label(), Some("常规与外观"));
-        assert_eq!(general_opt.selected(), Some(false));
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
+            .expect("general category tab must be observable");
+        assert_eq!(general_tab.label(), Some("常规与外观"));
+        assert_eq!(general_tab.selected(), Some(false));
 
-        // Clicking the accessible General option switches the active category.
-        click_observed_element(window, general_opt_id.clone(), cx);
+        // Clicking the accessible General tab switches the active category.
+        click_observed_element(window, general_tab_id.clone(), cx);
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -844,9 +842,9 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
 
-        let general_opt = gpui_base::test_support::find(window, &[], &general_opt_id)
-            .expect("general category option must remain observable");
-        assert_eq!(general_opt.selected(), Some(true));
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
+            .expect("general category tab must remain observable");
+        assert_eq!(general_tab.selected(), Some(true));
 
         let group = gpui_base::test_support::find(window, &[], &swatch_group_id)
             .expect("settings-seed-swatches group must be observable");
@@ -898,9 +896,9 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     verve_app::i18n::apply_locale("en-US");
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
-        let general_opt = gpui_base::test_support::find(window, &[], &general_opt_id)
-            .expect("general option in en-US");
-        assert_eq!(general_opt.label(), Some("General & Appearance"));
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
+            .expect("general tab in en-US");
+        assert_eq!(general_tab.label(), Some("General & Appearance"));
 
         let ocean_activate_id = ElementId::from((
             ElementId::from((swatch_group_id.clone(), SharedString::from("ocean_blue"))),

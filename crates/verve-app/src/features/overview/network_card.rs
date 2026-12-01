@@ -1,0 +1,216 @@
+//! Overview left column card: proxy mode + kernel controls, compact grouped switches,
+//! and single-row terminal proxy quick-copy bar.
+
+use gpui::{ClipboardItem, Context, FontWeight, ParentElement, Styled, div, px};
+use gpui_material::{
+    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupVariant, ButtonVariant,
+    ControlSize, Menu, MenuItem, Tooltip,
+};
+use gpui_material_symbols::Symbol;
+use verve_core::RuntimeSlice;
+use verve_core::kernel::ProxyMode;
+use verve_ui_kit::{SectionCard, SwitchGroup, SwitchRow, segmented_group, theme_tokens};
+
+use crate::shell::nav::symbol_icon;
+
+use super::terminal_proxy::{TerminalShell, format_terminal_proxy_command};
+use super::{LOOPBACK_PROXY_HOST, OverviewView};
+
+impl OverviewView {
+    pub(super) fn render_network_card(
+        &self,
+        runtime: &RuntimeSlice,
+        cx: &mut Context<Self>,
+    ) -> SectionCard {
+        let tokens = theme_tokens(cx);
+        let selected_mode = match runtime.proxy_mode {
+            ProxyMode::Rule => "rule",
+            ProxyMode::Global => "global",
+            ProxyMode::Direct => "direct",
+        };
+
+        let mode_commands = self.commands.clone();
+        let mode_group = segmented_group(
+            ButtonGroup::connected(
+                "overview-proxy-mode",
+                rust_i18n::t!("common.proxy_mode_label").into_owned(),
+                [
+                    ButtonGroupItem::new("rule", rust_i18n::t!("mode.rule").into_owned()),
+                    ButtonGroupItem::new("global", rust_i18n::t!("mode.global").into_owned()),
+                    ButtonGroupItem::new("direct", rust_i18n::t!("mode.direct").into_owned()),
+                ],
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonGroupVariant::Connected)
+            .selection(ButtonGroupSelection::SingleRequired, [selected_mode.into()])
+            .on_change(move |selected, _, _| {
+                if let Some(first) = selected.first() {
+                    let mode = match first.as_ref() {
+                        "global" => ProxyMode::Global,
+                        "direct" => ProxyMode::Direct,
+                        _ => ProxyMode::Rule,
+                    };
+                    mode_commands.set_proxy_mode(mode);
+                }
+            }),
+        );
+
+        let kernel_commands = self.commands.clone();
+        let kernel_running = runtime.kernel_running;
+        let kernel_btn = if kernel_running {
+            Button::new(
+                "overview-kernel-toggle",
+                rust_i18n::t!("overview.stop_kernel").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonVariant::Outlined)
+            .leading_icon(symbol_icon(Symbol::STOP))
+            .on_activate(move |_, _| kernel_commands.stop_kernel())
+        } else {
+            Button::new(
+                "overview-kernel-toggle",
+                rust_i18n::t!("overview.start_kernel").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonVariant::Filled)
+            .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
+            .on_activate(move |_, _| kernel_commands.start_kernel())
+        };
+
+        let restart_commands = self.commands.clone();
+        let restart_btn = Button::new(
+            "overview-kernel-restart",
+            rust_i18n::t!("overview.restart_kernel").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .variant(ButtonVariant::FilledTonal)
+        .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+        .disabled(!kernel_running)
+        .on_activate(move |_, _| restart_commands.restart_kernel());
+
+        let sysproxy_commands = self.commands.clone();
+        let tun_commands = self.commands.clone();
+        let switch_group = SwitchGroup::new()
+            .row(
+                SwitchRow::new(
+                    "overview-system-proxy",
+                    rust_i18n::t!("overview.system_proxy.title").into_owned(),
+                    runtime.system_proxy_enabled,
+                )
+                .on_change(move |enabled, _, _| {
+                    sysproxy_commands.set_system_proxy(enabled);
+                }),
+            )
+            .row(
+                SwitchRow::new(
+                    "overview-tun-mode",
+                    rust_i18n::t!("overview.tun.title").into_owned(),
+                    runtime.tun_enabled,
+                )
+                .on_change(move |enabled, _, _| {
+                    tun_commands.set_tun_enabled(enabled);
+                }),
+            );
+
+        let active_shell = self.terminal_shell;
+        let terminal_cmd =
+            format_terminal_proxy_command(active_shell, LOOPBACK_PROXY_HOST, runtime.mixed_port);
+        let copy_cmd = terminal_cmd.clone();
+        let copy_commands = self.commands.clone();
+        let copy_button = Tooltip::plain(
+            "overview-terminal-proxy-tooltip",
+            Button::new(
+                "overview-terminal-proxy-copy",
+                rust_i18n::t!("overview.terminal_proxy.copy").into_owned(),
+            )
+            .size(ControlSize::ExtraSmall)
+            .variant(ButtonVariant::FilledTonal)
+            .leading_icon(symbol_icon(Symbol::CONTENT_COPY))
+            .on_activate(move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
+                copy_commands.notify_info(
+                    rust_i18n::t!(
+                        "overview.terminal_proxy.copied",
+                        shell = active_shell.label()
+                    )
+                    .into_owned(),
+                );
+            }),
+            terminal_cmd.clone(),
+        );
+
+        let shell_menu_items: Vec<MenuItem> = TerminalShell::ALL
+            .into_iter()
+            .map(|shell| {
+                let view = cx.weak_entity();
+                MenuItem::new(
+                    format!("overview-terminal-shell-{}", shell.id_str()),
+                    shell.label(),
+                )
+                .checked(active_shell == shell)
+                .on_activate(move |_, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.set_terminal_shell(shell, cx);
+                    });
+                })
+            })
+            .collect();
+
+        let shell_picker = Menu::new(
+            "overview-terminal-shell-menu",
+            Button::new("overview-terminal-shell-trigger", active_shell.label())
+                .size(ControlSize::ExtraSmall)
+                .variant(ButtonVariant::Outlined)
+                .leading_icon(symbol_icon(Symbol::TERMINAL))
+                .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
+            shell_menu_items,
+        );
+
+        let terminal_row = div()
+            .w_full()
+            .pt(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(div().flex_none().child(shell_picker))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(tokens.on_surface_variant)
+                    .child(terminal_cmd),
+            )
+            .child(div().flex_none().child(copy_button));
+
+        SectionCard::new()
+            .title(rust_i18n::t!("overview.network_card.title").into_owned())
+            .full_height()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(mode_group)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(kernel_btn)
+                            .child(restart_btn),
+                    ),
+            )
+            .child(switch_group)
+            .child(terminal_row)
+    }
+}

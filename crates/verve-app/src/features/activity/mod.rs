@@ -6,18 +6,16 @@ pub mod logs;
 pub mod rules;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, px,
+    Styled, Subscription, Window, div, px,
 };
-use gpui_base::TypographyTokens;
-use gpui_material::{ButtonGroup, ButtonGroupItem, ButtonGroupSelection};
+use gpui_material::{ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize};
 use verve_core::kernel::{ConnectionInfo, LogEntry, RuleEntry, TelemetryKind};
 use verve_core::{ClosedConnectionInfo, DomainKind};
-use verve_ui_kit::theme_tokens;
+use verve_ui_kit::{segmented_group, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::shell::ShellHandle;
@@ -80,48 +78,6 @@ pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     a.chars()
         .flat_map(char::to_lowercase)
         .cmp(b.chars().flat_map(char::to_lowercase))
-}
-
-const SYSTEM_UI_FONT: &str = ".SystemUIFont";
-
-const MONO_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "macos") {
-    &[
-        "JetBrains Mono",
-        "SF Mono",
-        "Menlo",
-        "Monaco",
-        "Courier New",
-    ]
-} else if cfg!(target_os = "windows") {
-    &["JetBrains Mono", "Cascadia Mono", "Consolas", "Courier New"]
-} else {
-    &[
-        "JetBrains Mono",
-        "Noto Sans Mono",
-        "DejaVu Sans Mono",
-        "Liberation Mono",
-        "Ubuntu Mono",
-    ]
-};
-
-/// Resolves an installed monospace font family once per process, falling back safely to
-/// `".SystemUIFont"` so GPUI text shaping never panics in minimal or headless environments.
-pub(crate) fn mono_font_family(cx: &App) -> SharedString {
-    static RESOLVED: OnceLock<SharedString> = OnceLock::new();
-    RESOLVED
-        .get_or_init(|| {
-            let installed = cx.text_system().all_font_names();
-            let base_default = TypographyTokens::default().mono;
-            MONO_FONT_CANDIDATES
-                .iter()
-                .copied()
-                .chain(std::iter::once(base_default.as_str()))
-                .find(|candidate| installed.iter().any(|name| name == candidate))
-                .unwrap_or(SYSTEM_UI_FONT)
-                .to_owned()
-                .into()
-        })
-        .clone()
 }
 
 /// Active sub-view within the Activity Center.
@@ -568,7 +524,7 @@ impl ActivityView {
                 let dirs = commands.request_get_app_directories().await;
                 let _ = cx.update(|_, _| match dirs {
                     Ok(dirs) => {
-                        if let Err(err) = crate::features::settings::open_path_or_url_in_os(
+                        if let Err(err) = crate::shell::os_open::open_path_or_url(
                             &dirs.logs_dir.to_string_lossy(),
                         ) {
                             commands.notify_error(err.to_string());
@@ -602,34 +558,36 @@ impl Render for ActivityView {
         let tokens = theme_tokens(cx);
 
         let view = cx.weak_entity();
-        let switcher = ButtonGroup::connected(
-            "activity-tabs",
-            rust_i18n::t!("activity.tabs_label").into_owned(),
-            [
-                ButtonGroupItem::new(
-                    "connections",
-                    rust_i18n::t!("activity.tab.connections").into_owned(),
-                ),
-                ButtonGroupItem::new("rules", rust_i18n::t!("activity.tab.rules").into_owned()),
-                ButtonGroupItem::new("logs", rust_i18n::t!("activity.tab.logs").into_owned()),
-            ],
-        )
-        .selection(
-            ButtonGroupSelection::SingleRequired,
-            [self.active_tab.id_str().into()],
-        )
-        .on_change(move |selected, _, cx| {
-            if let Some(first) = selected.first() {
-                let next = ActivityTab::from_id_str(first.as_ref());
-                let _ = view.update(cx, |this, cx| this.switch_tab(next, cx));
-            }
-        });
+        let switcher = segmented_group(
+            ButtonGroup::connected(
+                "activity-tabs",
+                rust_i18n::t!("activity.tabs_label").into_owned(),
+                [
+                    ButtonGroupItem::new(
+                        "connections",
+                        rust_i18n::t!("activity.tab.connections").into_owned(),
+                    ),
+                    ButtonGroupItem::new("rules", rust_i18n::t!("activity.tab.rules").into_owned()),
+                    ButtonGroupItem::new("logs", rust_i18n::t!("activity.tab.logs").into_owned()),
+                ],
+            )
+            .size(ControlSize::Small)
+            .selection(
+                ButtonGroupSelection::SingleRequired,
+                [self.active_tab.id_str().into()],
+            )
+            .on_change(move |selected, _, cx| {
+                if let Some(first) = selected.first() {
+                    let next = ActivityTab::from_id_str(first.as_ref());
+                    let _ = view.update(cx, |this, cx| this.switch_tab(next, cx));
+                }
+            }),
+        );
 
         let header = div()
             .flex_none()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
@@ -654,10 +612,10 @@ impl Render for ActivityView {
             .id("activity-page")
             .size_full()
             .overflow_hidden()
-            .p(px(20.0))
+            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .child(header)
             .child(body)
     }

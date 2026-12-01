@@ -279,6 +279,7 @@ impl Render for WebDavHistorySheet {
                 rust_i18n::t!("settings.maintenance.webdav.history_empty").into_owned(),
                 "",
             )
+            .borderless()
             .into_any_element()
         } else {
             let mut list = div()

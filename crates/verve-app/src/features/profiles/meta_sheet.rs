@@ -2,15 +2,14 @@
 
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::{
-    Banner, Button, ButtonVariant, Divider, SemanticTone, SwitchTile, TextField, TextFieldEvent,
-    TextFieldState,
+    Banner, Button, ButtonVariant, Divider, SemanticTone, TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileEntry, ProfileSource};
-use verve_ui_kit::theme_tokens;
+use verve_ui_kit::{SheetBody, SheetFooter, SwitchGroup, SwitchRow, theme_tokens};
 
 use super::is_valid_subscription_url;
 use crate::bridge::CommandDispatcher;
@@ -153,7 +152,6 @@ pub struct ProfileMetaSheet {
     timeout_input: Entity<TextFieldState>,
     saving: bool,
     error_message: Option<String>,
-    scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -271,7 +269,6 @@ impl ProfileMetaSheet {
             timeout_input,
             saving: false,
             error_message: None,
-            scroll: ScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -435,15 +432,7 @@ impl Render for ProfileMetaSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
 
-        let mut body = div()
-            .id("profile-meta-sheet")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(16.0));
+        let mut body = SheetBody::new();
 
         if let Some(err) = self.error_message.as_ref() {
             body = body
@@ -489,16 +478,18 @@ impl Render for ProfileMetaSheet {
                     .clearable(true),
                 )
                 .child(
-                    SwitchTile::new(
-                        "profile-meta-use-proxy",
-                        rust_i18n::t!("profiles.meta_sheet.use_proxy_label").into_owned(),
-                        self.use_proxy,
-                    )
-                    .on_change(move |enabled, _, cx| {
-                        let _ = weak_proxy.update(cx, |this, cx| {
-                            this.set_use_proxy(enabled, cx);
-                        });
-                    }),
+                    SwitchGroup::new().row(
+                        SwitchRow::new(
+                            "profile-meta-use-proxy",
+                            rust_i18n::t!("profiles.meta_sheet.use_proxy_label").into_owned(),
+                            self.use_proxy,
+                        )
+                        .on_change(move |enabled, _, cx| {
+                            let _ = weak_proxy.update(cx, |this, cx| {
+                                this.set_use_proxy(enabled, cx);
+                            });
+                        }),
+                    ),
                 )
                 .child(Divider::horizontal())
                 .child(
@@ -554,14 +545,7 @@ impl Render for ProfileMetaSheet {
 
         let cancel_shell = self.shell.clone();
         let weak_submit = cx.weak_entity();
-        let footer = div()
-            .w_full()
-            .pt(px(8.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(px(8.0))
+        let footer = SheetFooter::new()
             .child(
                 Button::new(
                     "profile-meta-cancel-btn",
@@ -588,7 +572,10 @@ impl Render for ProfileMetaSheet {
                 }),
             );
 
-        body.child(footer)
+        div()
+            .id("profile-meta-sheet")
+            .w_full()
+            .child(body.child(footer))
     }
 }
 
