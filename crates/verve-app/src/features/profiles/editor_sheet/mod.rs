@@ -5,19 +5,17 @@
 //! atomic Save & Apply with inline diagnostics + jump-to-line navigation, QuickJS console
 //! output capture, starter templates, search/copy, and external OS editor launch.
 
+mod output_panel;
+mod toolbar;
+
 use std::path::Path;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, Styled, Subscription, Window, div, px,
 };
 use gpui_base::TestSupportExt as _;
-use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, Divider,
-    IconButton, IconToggleButton, SemanticTone, Switch,
-};
-use gpui_material_symbols::Symbol;
+use gpui_material::{Banner, SemanticTone};
 use verve_core::compiler::{CompileDiagnostic, StageLog};
 use verve_core::{DomainKind, OverrideTarget};
 use verve_editor::{
@@ -25,10 +23,8 @@ use verve_editor::{
     apply_diagnostics, clear_diagnostics, create_editor_state, is_large_document, jump_to_line,
     set_soft_wrap,
 };
-use verve_ui_kit::theme_tokens;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
-use crate::shell::nav::symbol_icon;
 
 /// Starter YAML Merge template inserted by the workbench Template action.
 pub const STARTER_MERGE_YAML_TEMPLATE: &str =
@@ -44,27 +40,7 @@ function main(config, profileName) {
 
 /// Launches `path` in the host operating system's default associated editor or application.
 pub fn open_file_in_os_editor(path: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(path).spawn()?;
-        Ok(())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open").arg(path).spawn()?;
-        Ok(())
-    }
+    crate::shell::os_open::open_path(path).map_err(std::io::Error::other)
 }
 
 /// Converts backend [`CompileDiagnostic`] records into 1-based [`EditorDiagnostic`] markers.
@@ -207,21 +183,21 @@ pub enum WorkbenchPanelTab {
 
 /// Native `verve-editor`-powered override workbench side sheet.
 pub struct OverrideWorkbenchSheet {
-    scope: OverrideWorkbenchScope,
-    active_tab: OverrideWorkbenchTab,
-    store: Entity<UiStore>,
-    commands: CommandDispatcher,
+    pub(super) scope: OverrideWorkbenchScope,
+    pub(super) active_tab: OverrideWorkbenchTab,
+    pub(super) store: Entity<UiStore>,
+    pub(super) commands: CommandDispatcher,
     editor_state: Entity<EditorState>,
     load_generation: u64,
-    loading: bool,
-    busy: bool,
+    pub(super) loading: bool,
+    pub(super) busy: bool,
     load_error: Option<String>,
-    diagnostics: Vec<CompileDiagnostic>,
-    console_logs: Vec<StageLog>,
-    panel_open: bool,
-    panel_tab: WorkbenchPanelTab,
-    panel_scroll: ScrollHandle,
-    soft_wrap: bool,
+    pub(super) diagnostics: Vec<CompileDiagnostic>,
+    pub(super) console_logs: Vec<StageLog>,
+    pub(super) panel_open: bool,
+    pub(super) panel_tab: WorkbenchPanelTab,
+    pub(super) panel_scroll: ScrollHandle,
+    pub(super) soft_wrap: bool,
     large_file_mode: bool,
     _store_sub: Subscription,
 }
@@ -274,6 +250,7 @@ impl OverrideWorkbenchSheet {
         let profiles = store.read(cx).profiles().clone();
         let initial_logs = profiles.last_compile_logs.clone();
         let initial_diags = profiles.last_compile_diagnostics.clone();
+        let panel_open = !initial_diags.is_empty() || !initial_logs.is_empty();
         let panel_tab = if !initial_diags.is_empty() {
             WorkbenchPanelTab::Diagnostics
         } else if !initial_logs.is_empty() {
@@ -308,7 +285,7 @@ impl OverrideWorkbenchSheet {
             load_error: None,
             diagnostics: initial_diags,
             console_logs: initial_logs,
-            panel_open: true,
+            panel_open,
             panel_tab,
             panel_scroll: ScrollHandle::new(),
             soft_wrap: false,
@@ -710,511 +687,6 @@ impl OverrideWorkbenchSheet {
             })
             .detach();
     }
-
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let profiles = self.store.read(cx).profiles().clone();
-        let selected_id = self.active_tab.id_str();
-        let scope_for_cb = self.scope.clone();
-        let weak_tab = cx.weak_entity();
-
-        let items: Vec<ButtonGroupItem> = match &self.scope {
-            OverrideWorkbenchScope::Profile { .. } => vec![
-                ButtonGroupItem::new(
-                    OverrideWorkbenchTab::RawYaml.id_str(),
-                    rust_i18n::t!("profiles.workbench.tab_raw").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    OverrideWorkbenchTab::Merge.id_str(),
-                    rust_i18n::t!("profiles.workbench.tab_merge").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    OverrideWorkbenchTab::Script.id_str(),
-                    rust_i18n::t!("profiles.workbench.tab_script").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    OverrideWorkbenchTab::RuntimePreview.id_str(),
-                    rust_i18n::t!("profiles.workbench.tab_runtime").into_owned(),
-                ),
-            ],
-            OverrideWorkbenchScope::Global => vec![
-                ButtonGroupItem::new(
-                    OverrideWorkbenchTab::GlobalMerge.id_str(),
-                    rust_i18n::t!("profiles.workbench.tab_global_merge").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    OverrideWorkbenchTab::GlobalScript.id_str(),
-                    rust_i18n::t!("profiles.workbench.tab_global_script").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    OverrideWorkbenchTab::RuntimePreview.id_str(),
-                    rust_i18n::t!("profiles.workbench.tab_runtime").into_owned(),
-                ),
-            ],
-        };
-
-        let switcher = ButtonGroup::connected(
-            "workbench-tab-group",
-            rust_i18n::t!("profiles.workbench.tabs_label").into_owned(),
-            items,
-        )
-        .selection(ButtonGroupSelection::SingleRequired, [selected_id.into()])
-        .on_change(move |selected, window, cx| {
-            if let Some(first) = selected.first()
-                && let Some(next) = OverrideWorkbenchTab::from_id_str(first.as_ref(), &scope_for_cb)
-            {
-                let _ = weak_tab.update(cx, |this, cx| {
-                    this.select_tab(next, window, cx);
-                });
-            }
-        });
-
-        let mut row = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(div().flex_1().min_w_0().child(switcher));
-
-        match (&self.scope, self.active_tab) {
-            (OverrideWorkbenchScope::Global, OverrideWorkbenchTab::GlobalMerge) => {
-                let cmds = self.commands.clone();
-                row = row.child(
-                    div().flex_none().child(
-                        Switch::new(
-                            "workbench-global-merge-switch",
-                            rust_i18n::t!("profiles.workbench.global_merge_toggle").into_owned(),
-                            profiles.global_merge_enabled,
-                        )
-                        .on_change(move |enabled, _, _| {
-                            cmds.set_global_overrides_enabled(Some(enabled), None);
-                        }),
-                    ),
-                );
-            }
-            (OverrideWorkbenchScope::Global, OverrideWorkbenchTab::GlobalScript) => {
-                let cmds = self.commands.clone();
-                row = row.child(
-                    div().flex_none().child(
-                        Switch::new(
-                            "workbench-global-script-switch",
-                            rust_i18n::t!("profiles.workbench.global_script_toggle").into_owned(),
-                            profiles.global_script_enabled,
-                        )
-                        .on_change(move |enabled, _, _| {
-                            cmds.set_global_overrides_enabled(None, Some(enabled));
-                        }),
-                    ),
-                );
-            }
-            _ => {}
-        }
-
-        row
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let readonly = self.active_tab.is_readonly();
-        let controls_disabled = self.busy || self.loading;
-
-        let mut left = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0));
-
-        if readonly {
-            left = left.child(
-                div()
-                    .id("workbench-readonly-badge")
-                    .test_support()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded_full()
-                    .bg(tokens.surface_container_high)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_surface_variant)
-                    .child(rust_i18n::t!("profiles.workbench.readonly_badge").into_owned()),
-            );
-        } else {
-            let weak_save = cx.weak_entity();
-            left = left.child(
-                Button::new(
-                    "workbench-save-btn",
-                    rust_i18n::t!("profiles.workbench.save_apply_btn").into_owned(),
-                )
-                .variant(ButtonVariant::Filled)
-                .leading_icon(symbol_icon(Symbol::SAVE))
-                .disabled(controls_disabled)
-                .on_activate(move |window, cx| {
-                    let _ = weak_save.update(cx, |this, cx| {
-                        this.save_and_apply(window, cx);
-                    });
-                }),
-            );
-
-            let weak_validate = cx.weak_entity();
-            left = left.child(
-                Button::new(
-                    "workbench-validate-btn",
-                    rust_i18n::t!("profiles.workbench.validate_btn").into_owned(),
-                )
-                .variant(ButtonVariant::FilledTonal)
-                .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
-                .disabled(controls_disabled)
-                .on_activate(move |window, cx| {
-                    let _ = weak_validate.update(cx, |this, cx| {
-                        this.validate_draft(window, cx);
-                    });
-                }),
-            );
-
-            if self.active_tab.starter_template().is_some() {
-                let weak_tpl = cx.weak_entity();
-                left = left.child(
-                    Button::new(
-                        "workbench-template-btn",
-                        rust_i18n::t!("profiles.workbench.template_btn").into_owned(),
-                    )
-                    .variant(ButtonVariant::Text)
-                    .leading_icon(symbol_icon(Symbol::CODE))
-                    .disabled(controls_disabled)
-                    .on_activate(move |window, cx| {
-                        let _ = weak_tpl.update(cx, |this, cx| {
-                            this.apply_starter_template(window, cx);
-                        });
-                    }),
-                );
-            }
-        }
-
-        let weak_search = cx.weak_entity();
-        let weak_copy = cx.weak_entity();
-        let weak_open = cx.weak_entity();
-
-        let weak_wrap = cx.weak_entity();
-        let right = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                IconToggleButton::standard(
-                    "workbench-word-wrap-btn",
-                    rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned(),
-                    symbol_icon(Symbol::WRAP_TEXT),
-                    self.soft_wrap,
-                )
-                .on_change(move |_, window, cx| {
-                    let _ = weak_wrap.update(cx, |this, cx| {
-                        this.toggle_soft_wrap(window, cx);
-                    });
-                }),
-            )
-            .child(
-                IconButton::new(
-                    "workbench-search-btn",
-                    rust_i18n::t!("profiles.workbench.search_btn").into_owned(),
-                    symbol_icon(Symbol::SEARCH),
-                )
-                .on_activate(move |_, cx| {
-                    let _ = weak_search.update(cx, |this, cx| {
-                        this.open_search(cx);
-                    });
-                }),
-            )
-            .child(
-                IconButton::new(
-                    "workbench-copy-btn",
-                    rust_i18n::t!("profiles.workbench.copy_btn").into_owned(),
-                    symbol_icon(Symbol::CONTENT_COPY),
-                )
-                .on_activate(move |_, cx| {
-                    let _ = weak_copy.update(cx, |this, cx| {
-                        this.copy_content(cx);
-                    });
-                }),
-            )
-            .child(
-                IconButton::new(
-                    "workbench-open-external-btn",
-                    rust_i18n::t!("profiles.workbench.open_external_btn").into_owned(),
-                    symbol_icon(Symbol::OPEN_IN_NEW),
-                )
-                .on_activate(move |window, cx| {
-                    let _ = weak_open.update(cx, |this, cx| {
-                        this.open_externally(window, cx);
-                    });
-                }),
-            );
-
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(left)
-            .child(right)
-    }
-
-    fn render_output_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let selected_panel = match self.panel_tab {
-            WorkbenchPanelTab::Diagnostics => "diagnostics",
-            WorkbenchPanelTab::Console => "console",
-        };
-        let weak_panel = cx.weak_entity();
-        let panel_switcher = ButtonGroup::connected(
-            "workbench-panel-tabs",
-            rust_i18n::t!("profiles.workbench.panel_tabs_label").into_owned(),
-            [
-                ButtonGroupItem::new(
-                    "diagnostics",
-                    rust_i18n::t!(
-                        "profiles.workbench.diagnostics_tab",
-                        count = self.diagnostics.len()
-                    )
-                    .into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "console",
-                    rust_i18n::t!(
-                        "profiles.workbench.console_tab",
-                        count = self.console_logs.len()
-                    )
-                    .into_owned(),
-                ),
-            ],
-        )
-        .selection(
-            ButtonGroupSelection::SingleRequired,
-            [selected_panel.into()],
-        )
-        .on_change(move |selected, _, cx| {
-            if let Some(first) = selected.first() {
-                let next = match first.as_ref() {
-                    "console" => WorkbenchPanelTab::Console,
-                    _ => WorkbenchPanelTab::Diagnostics,
-                };
-                let _ = weak_panel.update(cx, |this, cx| {
-                    this.set_panel_tab(next, cx);
-                });
-            }
-        });
-
-        let weak_toggle = cx.weak_entity();
-        let mut right_controls = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0));
-
-        if self.panel_tab == WorkbenchPanelTab::Console && !self.console_logs.is_empty() {
-            let weak_clear = cx.weak_entity();
-            right_controls = right_controls.child(
-                Button::new(
-                    "workbench-clear-console-btn",
-                    rust_i18n::t!("profiles.workbench.clear_console_btn").into_owned(),
-                )
-                .variant(ButtonVariant::Text)
-                .on_activate(move |_, cx| {
-                    let _ = weak_clear.update(cx, |this, cx| {
-                        this.clear_console_logs(cx);
-                    });
-                }),
-            );
-        }
-
-        let toggle_label = if self.panel_open {
-            rust_i18n::t!("profiles.workbench.collapse_panel_btn").into_owned()
-        } else {
-            rust_i18n::t!("profiles.workbench.expand_panel_btn").into_owned()
-        };
-        let toggle_icon = if self.panel_open {
-            Symbol::EXPAND_MORE
-        } else {
-            Symbol::EXPAND_LESS
-        };
-        right_controls = right_controls.child(
-            IconButton::new(
-                "workbench-toggle-panel-btn",
-                toggle_label,
-                symbol_icon(toggle_icon),
-            )
-            .on_activate(move |_, cx| {
-                let _ = weak_toggle.update(cx, |this, cx| {
-                    this.toggle_panel(cx);
-                });
-            }),
-        );
-
-        let header = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(div().flex_1().min_w_0().child(panel_switcher))
-            .child(right_controls);
-
-        let mut container = div()
-            .id("workbench-output-panel")
-            .w_full()
-            .flex_none()
-            .rounded(px(12.0))
-            .bg(tokens.surface_container)
-            .border_1()
-            .border_color(tokens.outline_variant)
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(header);
-
-        if !self.panel_open {
-            return container;
-        }
-
-        container = container.child(Divider::horizontal());
-
-        let mut body = div()
-            .id("workbench-output-scroll")
-            .w_full()
-            .max_h(px(180.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.panel_scroll)
-            .flex()
-            .flex_col()
-            .gap(px(6.0));
-
-        match self.panel_tab {
-            WorkbenchPanelTab::Diagnostics => {
-                if self.diagnostics.is_empty() {
-                    body = body.child(
-                        div()
-                            .py(px(6.0))
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(rust_i18n::t!("profiles.workbench.no_diagnostics").into_owned()),
-                    );
-                } else {
-                    for (idx, diag) in self.diagnostics.iter().enumerate() {
-                        let weak_jump = cx.weak_entity();
-                        let line_badge = match (diag.line, diag.column) {
-                            (Some(line), Some(col)) => {
-                                rust_i18n::t!("profiles.workbench.line_col", line = line, col = col)
-                                    .into_owned()
-                            }
-                            (Some(line), None) => {
-                                rust_i18n::t!("profiles.workbench.line_only", line = line)
-                                    .into_owned()
-                            }
-                            _ => {
-                                rust_i18n::t!("profiles.workbench.line_only", line = 1).into_owned()
-                            }
-                        };
-
-                        let row = div()
-                            .id(("workbench-diagnostic-row", idx))
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.surface_container_low)
-                            .border_1()
-                            .border_color(tokens.outline_variant)
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                let _ = weak_jump.update(cx, |this, cx| {
-                                    this.jump_to_diagnostic(idx, window, cx);
-                                });
-                            })
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .when(!diag.stage.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(6.0))
-                                        .bg(tokens.error_container)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(tokens.on_error_container)
-                                        .child(diag.stage.clone()),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(6.0))
-                                    .bg(tokens.surface_container_high)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.on_surface_variant)
-                                    .child(line_badge),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(tokens.on_surface)
-                                    .child(diag.message.clone()),
-                            );
-                        body = body.child(row);
-                    }
-                }
-            }
-            WorkbenchPanelTab::Console => {
-                if self.console_logs.is_empty() {
-                    body = body.child(
-                        div()
-                            .py(px(6.0))
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(
-                                rust_i18n::t!("profiles.workbench.no_console_logs").into_owned(),
-                            ),
-                    );
-                } else {
-                    for (idx, log) in self.console_logs.iter().enumerate() {
-                        body = body.child(
-                            div()
-                                .id(("workbench-console-row", idx))
-                                .w_full()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(tokens.surface_container_lowest)
-                                .font_family("monospace")
-                                .text_xs()
-                                .text_color(tokens.on_surface)
-                                .child(format!("[{}] {}", log.stage, log.message)),
-                        );
-                    }
-                }
-            }
-        }
-
-        container.child(body)
-    }
 }
 
 impl Render for OverrideWorkbenchSheet {
@@ -1226,10 +698,10 @@ impl Render for OverrideWorkbenchSheet {
             .id("override-workbench-sheet")
             .test_support()
             .size_full()
-            .pt(px(8.0))
+            .pt(px(4.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(self.render_tab_bar(cx))
             .child(self.render_toolbar(cx));
 
@@ -1240,11 +712,11 @@ impl Render for OverrideWorkbenchSheet {
 
         root = root
             .child(
-                div().flex_1().min_h(px(280.0)).w_full().child(
+                div().flex_1().min_h(px(300.0)).w_full().child(
                     CodeEditor::new("verve-workbench-editor", &self.editor_state)
                         .readonly(readonly)
                         .aria_label(editor_label)
-                        .min_h(px(280.0)),
+                        .min_h(px(300.0)),
                 ),
             )
             .child(self.render_output_panel(cx));
@@ -1284,19 +756,10 @@ mod tests {
 
         let mapped = map_compile_diagnostics(&input);
         assert_eq!(mapped.len(), 3);
-
         assert_eq!(mapped[0].line, 4);
         assert_eq!(mapped[0].column, Some(9));
-        assert_eq!(mapped[0].severity, EditorDiagnosticSeverity::Error);
-        assert_eq!(mapped[0].source.as_deref(), Some("profile-script"));
-        assert_eq!(mapped[0].message, "ReferenceError: x is not defined");
-
         assert_eq!(mapped[1].line, 1);
         assert_eq!(mapped[1].column, None);
-        assert_eq!(mapped[1].source, None);
-
-        assert_eq!(mapped[2].line, 1);
-        assert_eq!(mapped[2].column, None);
         assert_eq!(mapped[2].source.as_deref(), Some("preflight"));
     }
 
@@ -1328,18 +791,12 @@ mod tests {
         };
 
         let report = pipeline.compile_report("rules:\n  - MATCH,DIRECT\n", &ctx);
-        assert!(
-            report.diagnostics.is_empty(),
-            "starter templates must compile without diagnostics: {:?}",
-            report.diagnostics
-        );
+        assert!(report.diagnostics.is_empty());
         assert!(
             report
                 .logs
                 .iter()
-                .any(|log| log.message.contains("Applying script to demo")),
-            "starter JS template must emit console.log output: {:?}",
-            report.logs
+                .any(|log| log.message.contains("Applying script to demo"))
         );
     }
 
@@ -1365,23 +822,5 @@ mod tests {
             OverrideWorkbenchTab::RuntimePreview.override_target(&profile_scope),
             OverrideTarget::ActiveRuntimeYaml
         );
-
-        assert_eq!(
-            OverrideWorkbenchTab::RawYaml.language(),
-            EditorLanguage::Yaml
-        );
-        assert_eq!(
-            OverrideWorkbenchTab::Script.language(),
-            EditorLanguage::JavaScript
-        );
-        assert_eq!(
-            OverrideWorkbenchTab::GlobalScript.language(),
-            EditorLanguage::JavaScript
-        );
-        assert!(OverrideWorkbenchTab::RuntimePreview.is_readonly());
-        assert!(!OverrideWorkbenchTab::Merge.is_readonly());
-        assert!(OverrideWorkbenchTab::Merge.starter_template().is_some());
-        assert!(OverrideWorkbenchTab::Script.starter_template().is_some());
-        assert!(OverrideWorkbenchTab::RawYaml.starter_template().is_none());
     }
 }

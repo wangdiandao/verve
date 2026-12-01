@@ -1,4 +1,4 @@
-//! Material 3 design system thin wrapper for Verve (`0.0.2`).
+//! Material 3 design system thin wrapper for Verve.
 //!
 //! Provides Material 3 theme setup, semantic status/latency tokens, formatting helpers,
 //! stateless UI primitives, and GPU Canvas traffic visualizations with zero domain state.
@@ -21,11 +21,15 @@ pub use format::{
     format_unix_date, format_unix_datetime, format_unix_time_hms_ms, write_bytes,
     write_elapsed_compact, write_throughput_bps,
 };
-pub use primitives::{EmptyState, HealthIndicator, LatencyBadge, MetricTile, SectionCard};
+pub use primitives::{
+    EmptyState, HealthIndicator, InlineFieldRow, LatencyBadge, MetricTile, SectionCard,
+    SegmentedControl, SegmentedItem, SheetBody, SheetFooter, SwitchGroup, SwitchRow,
+    segmented_group,
+};
 pub use theme::{
     AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, LatencyBand, SEED_COLOR_PRESETS,
     ThemeSeedPreset, ThemeTokens, apply_theme, build_material_theme, format_hex_seed_color,
-    init_ui_kit, is_dark_theme, parse_hex_seed_color, role_color, theme_tokens,
+    init_ui_kit, is_dark_theme, mono_font_family, parse_hex_seed_color, role_color, theme_tokens,
 };
 
 #[cfg(test)]
@@ -189,5 +193,88 @@ mod tests {
             gpui_material::set_material_theme(direct, cx);
             assert_eq!(theme_tokens(cx), expected);
         });
+    }
+
+    #[gpui::test]
+    fn segmented_group_shrink_wraps_connected_button_group(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui::{Pixels, canvas};
+        use gpui_material::{ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize};
+
+        cx.update(|cx| {
+            let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+            init_ui_kit(dark, cx);
+            cx.set_reduce_motion(true);
+        });
+
+        struct MeasureView {
+            measured_width: Rc<Cell<Pixels>>,
+        }
+
+        impl Render for MeasureView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let measured = Rc::clone(&self.measured_width);
+                let group = ButtonGroup::connected(
+                    "test-seg",
+                    "Mode",
+                    [
+                        ButtonGroupItem::new("rule", "Rule"),
+                        ButtonGroupItem::new("global", "Global"),
+                        ButtonGroupItem::new("direct", "Direct"),
+                    ],
+                )
+                .size(ControlSize::Small)
+                .selection(ButtonGroupSelection::SingleRequired, ["rule".into()]);
+
+                div()
+                    .w(px(800.0))
+                    .h(px(64.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(div().child("Proxies"))
+                    .child(
+                        segmented_group(group).relative().child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    measured.set(bounds.size.width);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                    )
+            }
+        }
+
+        let measured_width = Rc::new(Cell::new(px(0.0)));
+        let measured_clone = Rc::clone(&measured_width);
+        let window = cx.add_window(|_window, _cx| MeasureView {
+            measured_width: measured_clone,
+        });
+
+        // Draw two frames so ButtonGroup's own canvas measurement settles.
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .expect("draw succeeds");
+            cx.run_until_parked();
+        }
+
+        let w = f32::from(measured_width.get());
+        assert!(
+            w > 80.0 && w < 400.0,
+            "expected shrink-wrapped ButtonGroup width in (80, 400), got {w}px"
+        );
     }
 }

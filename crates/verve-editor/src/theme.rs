@@ -1,15 +1,15 @@
 //! Material Design 3 syntax highlighting theme, monospace font probing, and icon helpers.
 
 use std::cell::RefCell;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use gpui::{App, FontStyle, FontWeight, HighlightStyle, Hsla, SharedString};
-use gpui_base::TypographyTokens;
+use gpui::{App, FontStyle, FontWeight, HighlightStyle, Hsla};
 use gpui_base::input::HighlightStyleResolver;
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::{Argb, ColorRole, harmonize_color};
 use gpui_material::{Icon, MaterialTheme, material_theme};
 use gpui_material_symbols::Symbol;
+pub(crate) use verve_ui_kit::mono_font_family;
 use verve_ui_kit::{is_dark_theme, role_color};
 
 /// Material Design 3 syntax highlight palette derived from the active [`MaterialTheme`].
@@ -183,56 +183,6 @@ impl HighlightStyleResolver for MaterialHighlightTheme {
     }
 }
 
-const SYSTEM_UI_FONT: &str = ".SystemUIFont";
-
-const MONO_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "macos") {
-    &[
-        "JetBrains Mono",
-        "SF Mono",
-        "Menlo",
-        "Monaco",
-        "Courier New",
-    ]
-} else if cfg!(target_os = "windows") {
-    &["JetBrains Mono", "Cascadia Mono", "Consolas", "Courier New"]
-} else {
-    &[
-        "JetBrains Mono",
-        "Noto Sans Mono",
-        "DejaVu Sans Mono",
-        "Liberation Mono",
-        "Ubuntu Mono",
-    ]
-};
-
-/// Resolves an installed monospace font family once per process, falling back safely to
-/// `".SystemUIFont"` so GPUI text shaping never panics in minimal or headless environments.
-pub(crate) fn mono_font_family(cx: &App) -> SharedString {
-    static RESOLVED: OnceLock<SharedString> = OnceLock::new();
-    RESOLVED
-        .get_or_init(|| {
-            let installed = cx.text_system().all_font_names();
-            let base_default = TypographyTokens::default().mono;
-            first_installed_font(&base_default, MONO_FONT_CANDIDATES, &installed)
-        })
-        .clone()
-}
-
-fn first_installed_font(
-    base_default: &str,
-    candidates: &[&str],
-    installed: &[String],
-) -> SharedString {
-    candidates
-        .iter()
-        .copied()
-        .chain(std::iter::once(base_default))
-        .find(|candidate| installed.iter().any(|name| name == candidate))
-        .unwrap_or(SYSTEM_UI_FONT)
-        .to_string()
-        .into()
-}
-
 /// Converts a Material Symbol into a theme-tinted [`gpui_material::Icon`].
 pub(crate) fn symbol_icon(symbol: Symbol) -> Icon {
     let svg = symbol
@@ -294,20 +244,6 @@ mod tests {
         assert_ne!(
             light_teal.style("string").unwrap().color,
             light_terracotta.style("string").unwrap().color
-        );
-    }
-
-    #[test]
-    fn font_probe_falls_back_cleanly() {
-        let installed = vec!["Consolas".to_string(), ".SystemUIFont".to_string()];
-        assert_eq!(
-            first_installed_font("Menlo", &["JetBrains Mono", "Consolas"], &installed).as_ref(),
-            "Consolas"
-        );
-        let empty: Vec<String> = Vec::new();
-        assert_eq!(
-            first_installed_font("Menlo", &["JetBrains Mono"], &empty).as_ref(),
-            ".SystemUIFont"
         );
     }
 }

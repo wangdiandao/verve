@@ -6,18 +6,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, SharedString, Styled, Window, div, px,
 };
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, Divider,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
     SemanticTone,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DiagnosticPreview;
-use verve_ui_kit::{EmptyState, ThemeTokens, theme_tokens};
+use verve_ui_kit::{
+    EmptyState, SheetBody, SheetFooter, ThemeTokens, mono_font_family, segmented_group,
+    theme_tokens,
+};
 
 use crate::bridge::CommandDispatcher;
-use crate::features::activity::mono_font_family;
 use crate::shell::nav::symbol_icon;
 
 /// Active section displayed inside [`DiagnosticPreviewSheet`].
@@ -68,7 +70,6 @@ pub struct DiagnosticPreviewSheet {
     exporting: bool,
     error_message: Option<String>,
     active_section: DiagnosticSection,
-    scroll: ScrollHandle,
 }
 
 impl DiagnosticPreviewSheet {
@@ -81,7 +82,6 @@ impl DiagnosticPreviewSheet {
             exporting: false,
             error_message: None,
             active_section: DiagnosticSection::Summary,
-            scroll: ScrollHandle::new(),
         };
         sheet.reload_preview(window, cx);
         sheet
@@ -219,12 +219,12 @@ impl DiagnosticPreviewSheet {
     ) -> AnyElement {
         if content.trim().is_empty() {
             return div()
-                .p(px(16.0))
+                .p(px(12.0))
                 .rounded(px(12.0))
                 .bg(tokens.surface_container_low)
                 .border_1()
                 .border_color(tokens.outline_variant)
-                .child(EmptyState::new(empty_label, ""))
+                .child(EmptyState::new(empty_label, "").borderless())
                 .into_any_element();
         }
 
@@ -249,44 +249,48 @@ impl Render for DiagnosticPreviewSheet {
         let mono_font = mono_font_family(cx);
 
         let sec_view = cx.weak_entity();
-        let section_switcher = ButtonGroup::connected(
-            "diagnostics-preview-sections",
-            rust_i18n::t!("settings.maintenance.diagnostics.preview_title").into_owned(),
-            [
-                ButtonGroupItem::new(
-                    "summary",
-                    rust_i18n::t!("settings.maintenance.diagnostics.tab_summary").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "settings",
-                    rust_i18n::t!("settings.maintenance.diagnostics.tab_settings").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "local",
-                    rust_i18n::t!("settings.maintenance.diagnostics.tab_local").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "active_yaml",
-                    rust_i18n::t!("settings.maintenance.diagnostics.tab_active_yaml").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "recent_logs",
-                    rust_i18n::t!("settings.maintenance.diagnostics.tab_logs").into_owned(),
-                ),
-            ],
-        )
-        .selection(
-            ButtonGroupSelection::SingleRequired,
-            [self.active_section.id_str().into()],
-        )
-        .on_change(move |selected, _, cx| {
-            if let Some(first) = selected.first() {
-                let next = DiagnosticSection::from_id_str(first.as_ref());
-                let _ = sec_view.update(cx, |this, cx| {
-                    this.set_section(next, cx);
-                });
-            }
-        });
+        let section_switcher = segmented_group(
+            ButtonGroup::connected(
+                "diagnostics-preview-sections",
+                rust_i18n::t!("settings.maintenance.diagnostics.preview_title").into_owned(),
+                [
+                    ButtonGroupItem::new(
+                        "summary",
+                        rust_i18n::t!("settings.maintenance.diagnostics.tab_summary").into_owned(),
+                    ),
+                    ButtonGroupItem::new(
+                        "settings",
+                        rust_i18n::t!("settings.maintenance.diagnostics.tab_settings").into_owned(),
+                    ),
+                    ButtonGroupItem::new(
+                        "local",
+                        rust_i18n::t!("settings.maintenance.diagnostics.tab_local").into_owned(),
+                    ),
+                    ButtonGroupItem::new(
+                        "active_yaml",
+                        rust_i18n::t!("settings.maintenance.diagnostics.tab_active_yaml")
+                            .into_owned(),
+                    ),
+                    ButtonGroupItem::new(
+                        "recent_logs",
+                        rust_i18n::t!("settings.maintenance.diagnostics.tab_logs").into_owned(),
+                    ),
+                ],
+            )
+            .size(ControlSize::Small)
+            .selection(
+                ButtonGroupSelection::SingleRequired,
+                [self.active_section.id_str().into()],
+            )
+            .on_change(move |selected, _, cx| {
+                if let Some(first) = selected.first() {
+                    let next = DiagnosticSection::from_id_str(first.as_ref());
+                    let _ = sec_view.update(cx, |this, cx| {
+                        this.set_section(next, cx);
+                    });
+                }
+            }),
+        );
 
         let body: AnyElement = if self.loading && self.preview.is_none() {
             div()
@@ -446,6 +450,7 @@ impl Render for DiagnosticPreviewSheet {
                 rust_i18n::t!("settings.maintenance.diagnostics.empty_section").into_owned(),
                 "",
             )
+            .borderless()
             .into_any_element()
         };
 
@@ -496,45 +501,13 @@ impl Render for DiagnosticPreviewSheet {
 
         div()
             .id("diagnostics-preview-sheet")
-            .size_full()
+            .w_full()
             .flex()
             .flex_col()
+            .gap(px(14.0))
+            .child(SheetBody::new().child(section_switcher).child(body))
             .child(
-                div()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(section_switcher),
-            )
-            .child(Divider::horizontal())
-            .child(
-                div()
-                    .id("diagnostics-preview-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .p(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(body),
-            )
-            .child(Divider::horizontal())
-            .child(
-                div()
-                    .p(px(14.0))
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
+                SheetFooter::new()
                     .child(refresh_btn)
                     .child(copy_btn)
                     .child(export_btn),

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use directories::ProjectDirs;
-use gpui::{App, AppContext, QuitMode, WindowAppearance};
+use gpui::{App, AppContext, Entity, Global, QuitMode, WindowAppearance};
 use gpui_material::MaterialRoot;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -28,9 +28,19 @@ use verve_core::{
 use verve_ui_kit::{AppearanceMode, DEFAULT_SEED_ARGB, build_material_theme, init_ui_kit};
 
 use crate::bridge::{CommandDispatcher, TelemetrySource, UiStore};
-use crate::shell::{AppShell, TrayController, default_main_window_options};
+use crate::shell::{
+    AppDataDir, AppShell, TrayController, default_main_window_options_with_size,
+    resolve_saved_window_size,
+};
 
 const APP_ID: &str = "io.github.wangdiandao.verve";
+
+/// Application-lifetime GPUI global retaining the strong [`Entity<TrayController>`] handle so
+/// the tray controller, native tray icon, and OS event handlers are never garbage-collected
+/// after the startup callback returns.
+struct AppTray(#[allow(dead_code)] Entity<TrayController>);
+
+impl Global for AppTray {}
 
 /// Resolves the application data directory from `--data-dir`, `VERVE_DATA_DIR`, or platform defaults.
 pub fn resolve_data_dir_from_args<I, S>(args: I) -> PathBuf
@@ -231,12 +241,15 @@ pub fn run_desktop_app() {
     let telemetry = backend.telemetry;
     let tokio_handle = tokio_rt.handle().clone();
 
+    let app_data_dir = data_dir.clone();
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            cx.set_global(AppDataDir(app_data_dir));
             let initial_settings = snapshots.snapshot().settings.clone();
             let syncable = initial_settings.syncable.clone();
             let start_silently = cli_silent || initial_settings.local.silent_start;
+            let initial_window_size = resolve_saved_window_size(&initial_settings.local);
             crate::i18n::apply_locale(&syncable.locale);
             let mode = AppearanceMode::from_config_str(&syncable.theme_mode)
                 .unwrap_or(AppearanceMode::System);
@@ -253,6 +266,7 @@ pub fn run_desktop_app() {
                 cx,
             );
             verve_editor::init(cx);
+            crate::i18n::sync_editor_labels(cx);
 
             let store = cx.new(|cx| UiStore::new(snapshots, telemetry, tokio_handle.clone(), cx));
             let commands = CommandDispatcher::new(bus, tokio_handle);
@@ -263,7 +277,11 @@ pub fn run_desktop_app() {
             let open_store = store.clone();
             let open_commands = commands.clone();
             let open_window = Rc::new(move |cx: &mut App| {
-                let opts = default_main_window_options(cx);
+                let remembered = cx
+                    .try_global::<crate::shell::window::LastWindowSize>()
+                    .and_then(|g| g.0)
+                    .or(initial_window_size);
+                let opts = default_main_window_options_with_size(cx, remembered);
                 let store = open_store.clone();
                 let commands = open_commands.clone();
                 MaterialRoot::open_window(opts, cx, move |window, cx| {
@@ -282,6 +300,7 @@ pub fn run_desktop_app() {
                     cx,
                 )
             });
+            cx.set_global(AppTray(tray.clone()));
 
             if start_silently {
                 tracing::info!("silent start active; staying resident in system tray");
@@ -295,9 +314,9 @@ pub fn run_desktop_app() {
 
             let weak_tray = tray.downgrade();
             cx.spawn(async move |cx| {
-                while let Ok(ev) = os_rx.recv().await {
-                    match ev {
-                        OsEvent::ActivatePrimaryInstance => {
+                loop {
+                    match os_rx.recv().await {
+                        Ok(OsEvent::ActivatePrimaryInstance) => {
                             if weak_tray
                                 .update(cx, |ctrl, cx| {
                                     let _ = ctrl.show_or_focus_window(cx);
@@ -307,7 +326,7 @@ pub fn run_desktop_app() {
                                 break;
                             }
                         }
-                        OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow) => {
+                        Ok(OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow)) => {
                             if weak_tray
                                 .update(cx, |ctrl, cx| {
                                     ctrl.handle_action(
@@ -320,8 +339,13 @@ pub fn run_desktop_app() {
                                 break;
                             }
                         }
-                        OsEvent::HotkeyTriggered(_) | OsEvent::WakeUp | OsEvent::NetworkChanged => {
+                        Ok(
+                            OsEvent::HotkeyTriggered(_) | OsEvent::WakeUp | OsEvent::NetworkChanged,
+                        ) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "OS event broadcast lagged; continuing");
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             })

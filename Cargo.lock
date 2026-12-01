@@ -8573,7 +8573,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "verve-app"
 version = "0.0.5"
 dependencies = [
- "arc-swap",
  "async-channel",
  "directories",
  "futures-util",
@@ -8583,18 +8582,15 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "rust-i18n",
- "serde",
- "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
  "verve-core",
  "verve-editor",
  "verve-ui-kit",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

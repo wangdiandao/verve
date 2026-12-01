@@ -2,24 +2,24 @@
 //! external proxy providers (`ProxiesSlice::providers`).
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, LinearProgress, SemanticTone};
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::kernel::{ProviderKind, ProxyNode, ProxyProviderInfo};
 use verve_ui_kit::{
-    EmptyState, LatencyBadge, ThemeTokens, format_bytes, format_unix_date, theme_tokens,
+    EmptyState, LatencyBadge, SheetBody, ThemeTokens, format_bytes, format_unix_date, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 
-use super::{DEFAULT_DELAY_TIMEOUT, resolve_delay_test_url};
+use super::model::{resolve_delay_test_timeout, resolve_delay_test_url};
 
 fn quota_tone(fraction: f32) -> SemanticTone {
     if fraction >= 0.95 {
@@ -43,8 +43,13 @@ fn dispatch_update_provider(commands: &CommandDispatcher, name: String) {
     );
 }
 
-fn dispatch_health_check_provider(commands: &CommandDispatcher, name: String, delay_url: String) {
-    commands.health_check_proxy_provider(name.clone(), delay_url, DEFAULT_DELAY_TIMEOUT);
+fn dispatch_health_check_provider(
+    commands: &CommandDispatcher,
+    name: String,
+    delay_url: String,
+    delay_timeout: Duration,
+) {
+    commands.health_check_proxy_provider(name.clone(), delay_url, delay_timeout);
     commands.notify_info(
         rust_i18n::t!(
             "proxies.providers.health_checking_toast",
@@ -59,7 +64,6 @@ fn dispatch_health_check_provider(commands: &CommandDispatcher, name: String, de
 pub struct ProxyProvidersSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
-    scroll: ScrollHandle,
     expanded_providers: HashSet<String>,
     _store_sub: Subscription,
 }
@@ -82,7 +86,6 @@ impl ProxyProvidersSheet {
         Self {
             store,
             commands,
-            scroll: ScrollHandle::new(),
             expanded_providers: HashSet::new(),
             _store_sub: store_sub,
         }
@@ -118,15 +121,10 @@ impl ProxyProvidersSheet {
 
     /// Dispatches a health check for a single external proxy provider and emits a toast.
     pub fn health_check_provider(&self, name: impl Into<String>, cx: &App) {
-        let delay_url = resolve_delay_test_url(
-            &self
-                .store
-                .read(cx)
-                .settings()
-                .syncable
-                .default_delay_test_url,
-        );
-        dispatch_health_check_provider(&self.commands, name.into(), delay_url);
+        let syncable = &self.store.read(cx).settings().syncable;
+        let delay_url = resolve_delay_test_url(&syncable.default_delay_test_url);
+        let delay_timeout = resolve_delay_test_timeout(syncable.default_delay_test_timeout_ms);
+        dispatch_health_check_provider(&self.commands, name.into(), delay_url, delay_timeout);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -137,6 +135,7 @@ impl ProxyProvidersSheet {
         nodes: &std::collections::BTreeMap<String, ProxyNode>,
         kernel_running: bool,
         delay_url: &str,
+        delay_timeout: Duration,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -158,7 +157,12 @@ impl ProxyProvidersSheet {
         .size(ControlSize::ExtraSmall)
         .disabled(!kernel_running)
         .on_activate(move |_, _| {
-            dispatch_health_check_provider(&health_cmd, health_name.clone(), health_url.clone());
+            dispatch_health_check_provider(
+                &health_cmd,
+                health_name.clone(),
+                health_url.clone(),
+                delay_timeout,
+            );
         });
 
         let update_cmd = self.commands.clone();
@@ -244,7 +248,7 @@ impl ProxyProvidersSheet {
             .gap(px(10.0))
             .p(px(14.0))
             .rounded(px(16.0))
-            .bg(tokens.surface_container_low)
+            .bg(tokens.surface_container)
             .border_1()
             .border_color(tokens.outline_variant)
             .child(top_row);
@@ -384,7 +388,7 @@ impl ProxyProvidersSheet {
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(8.0))
-                            .bg(tokens.surface_container)
+                            .bg(tokens.surface_container_low)
                             .flex()
                             .flex_row()
                             .items_center()
@@ -419,12 +423,15 @@ impl Render for ProxyProvidersSheet {
         let proxies = store.proxies().clone();
         let settings = store.settings().clone();
         let delay_url = resolve_delay_test_url(&settings.syncable.default_delay_test_url);
+        let delay_timeout =
+            resolve_delay_test_timeout(settings.syncable.default_delay_test_timeout_ms);
 
         let update_all_cmd = self.commands.clone();
         let update_all_btn = Button::new(
             "proxy-providers-update-all",
             rust_i18n::t!("proxies.providers.update_all").into_owned(),
         )
+        .size(ControlSize::Small)
         .variant(ButtonVariant::FilledTonal)
         .leading_icon(symbol_icon(Symbol::REFRESH))
         .disabled(proxies.providers.is_empty() || !runtime.kernel_running)
@@ -453,36 +460,30 @@ impl Render for ProxyProvidersSheet {
             )
             .child(update_all_btn);
 
-        let mut root = div()
-            .id("proxy-providers-sheet")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(header);
+        let mut body = SheetBody::new().child(header);
 
         if proxies.providers.is_empty() {
-            return root.child(EmptyState::new(
-                rust_i18n::t!("proxies.providers.empty").into_owned(),
-                "",
-            ));
+            return div().id("proxy-providers-sheet").w_full().child(
+                body.child(
+                    EmptyState::new(rust_i18n::t!("proxies.providers.empty").into_owned(), "")
+                        .borderless(),
+                ),
+            );
         }
 
         for (idx, provider) in proxies.providers.iter().enumerate() {
-            root = root.child(self.render_provider_card(
+            body = body.child(self.render_provider_card(
                 idx,
                 provider,
                 &proxies.nodes,
                 runtime.kernel_running,
                 &delay_url,
+                delay_timeout,
                 &tokens,
                 cx,
             ));
         }
 
-        root
+        div().id("proxy-providers-sheet").w_full().child(body)
     }
 }
