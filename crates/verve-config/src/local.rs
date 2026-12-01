@@ -5,6 +5,91 @@ use serde::{Deserialize, Serialize};
 use crate::ConfigError;
 use crate::schema::{CURRENT_SCHEMA_VERSION, parse_and_migrate_toml};
 
+/// Default remote collection directory used by WebDAV sync.
+pub const DEFAULT_WEBDAV_REMOTE_DIR: &str = "/verve-backups";
+
+/// Machine-local WebDAV backup synchronization settings stored in `local.toml`.
+///
+/// Kept strictly in the machine-local domain so server credentials and backup
+/// encryption passphrases are never leaked into exported syncable archives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebDavConfig {
+    /// Whether scheduled WebDAV automatic backup sync is enabled.
+    pub enabled: bool,
+    /// Base WebDAV server URL (`http://` or `https://`).
+    pub url: String,
+    /// HTTP Basic Auth username.
+    pub username: String,
+    /// HTTP Basic Auth password or app token.
+    pub password: String,
+    /// Remote directory path storing encrypted Verve snapshots.
+    pub remote_dir: String,
+    /// Encryption passphrase used for automatic and one-click WebDAV backups.
+    pub backup_passphrase: String,
+    /// Optional automatic backup interval in minutes (`None` or `Some(0)` disables).
+    pub auto_sync_interval_mins: Option<u32>,
+}
+
+impl Default for WebDavConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            remote_dir: DEFAULT_WEBDAV_REMOTE_DIR.into(),
+            backup_passphrase: String::new(),
+            auto_sync_interval_mins: None,
+        }
+    }
+}
+
+impl WebDavConfig {
+    /// Normalizes fields and validates WebDAV invariants when enabled or URL is set.
+    pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
+        self.url = self.url.trim().trim_end_matches('/').to_owned();
+        self.username = self.username.trim().to_owned();
+        let remote = self.remote_dir.trim();
+        if remote.is_empty() {
+            self.remote_dir = DEFAULT_WEBDAV_REMOTE_DIR.to_owned();
+        } else {
+            if remote.split(['/', '\\']).any(|seg| seg == "..") {
+                return Err(ConfigError::InvalidField {
+                    field: "webdav.remote_dir",
+                    value: self.remote_dir.clone(),
+                    reason: "remote_dir must not contain `..`".into(),
+                });
+            }
+            self.remote_dir = remote.to_owned();
+        }
+
+        if let Some(0) = self.auto_sync_interval_mins {
+            self.auto_sync_interval_mins = None;
+        }
+
+        if !self.url.is_empty()
+            && !(self.url.starts_with("http://") || self.url.starts_with("https://"))
+        {
+            return Err(ConfigError::InvalidField {
+                field: "webdav.url",
+                value: self.url.clone(),
+                reason: "WebDAV URL must start with http:// or https://".into(),
+            });
+        }
+
+        if self.enabled && self.url.is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "webdav.url",
+                value: String::new(),
+                reason: "WebDAV URL must not be empty when WebDAV sync is enabled".into(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
 /// Machine-local configuration domain persisted to `local.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +104,10 @@ pub struct LocalMachineConfig {
     pub tun_interface_name: Option<String>,
     /// Whether Verve should launch automatically on user login.
     pub auto_launch: bool,
+    /// Whether Verve should start silently in the system tray without opening the main window.
+    pub silent_start: bool,
+    /// Machine-local WebDAV backup synchronization settings.
+    pub webdav: WebDavConfig,
     /// Remembered main window width in logical pixels.
     pub window_width: Option<u32>,
     /// Remembered main window height in logical pixels.
@@ -33,6 +122,8 @@ impl Default for LocalMachineConfig {
             service_mode_enabled: false,
             tun_interface_name: None,
             auto_launch: false,
+            silent_start: false,
+            webdav: WebDavConfig::default(),
             window_width: None,
             window_height: None,
         }
@@ -65,6 +156,7 @@ impl LocalMachineConfig {
                 self.tun_interface_name = Some(trimmed.to_owned());
             }
         }
+        self.webdav.normalize_and_validate()?;
         Ok(())
     }
 }

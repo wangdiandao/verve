@@ -83,6 +83,11 @@ pub trait ProxyKernel: Send + Sync + 'static {
         name: &str,
     ) -> impl Future<Output = Result<(), KernelError>> + Send;
 
+    /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
+    fn update_geodata(&self) -> impl Future<Output = Result<(), KernelError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Closes a specific connection by `id`, or all active connections when `None`.
     fn close_connection(
         &self,

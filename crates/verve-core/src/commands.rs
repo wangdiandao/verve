@@ -7,11 +7,30 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use verve_compiler::{CommittedConfig, CompileDiagnostic, StageLog};
-use verve_config::{ProfileEntry, TunConfig};
+use verve_config::{DnsConfig, ProfileEntry, TunConfig, WebDavConfig};
 use verve_kernel::{ProviderKind, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot};
+use verve_sync::BackupMeta;
 
 use crate::error::CoreError;
 use crate::snapshot::ServiceStatus;
+use crate::updater::UpdateCheckResult;
+
+/// Filesystem paths for Verve's managed application directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppDirectories {
+    /// Root application data directory containing `settings.toml` and `local.toml`.
+    pub data_dir: PathBuf,
+    /// Rotated application log files directory (`logs/`).
+    pub logs_dir: PathBuf,
+    /// Compiled runtime artifacts and kernel working directory (`runtime/`).
+    pub runtime_dir: PathBuf,
+    /// Imported profile YAML directory (`profiles/`).
+    pub profiles_dir: PathBuf,
+    /// Merge YAML and JS override scripts directory (`overrides/`).
+    pub overrides_dir: PathBuf,
+    /// Default directory for local encrypted backups (`backups/`).
+    pub backups_dir: PathBuf,
+}
 
 /// Map of proxy node names to their measured round-trip latency in milliseconds (`None` if failed/timed out).
 pub type BatchDelayResults = BTreeMap<String, Option<u16>>;
@@ -382,6 +401,130 @@ pub enum AppCommand {
         url: String,
         /// Probe timeout duration.
         timeout: Duration,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Updates kernel behavior settings (`log_level`, `unified_delay`, `auto_close_connections`,
+    /// default delay probe URL & timeout), reloading the running kernel if active.
+    UpdateKernelSettings {
+        /// Kernel log severity (`"debug"`, `"info"`, `"warning"`, or `"error"`).
+        log_level: String,
+        /// Whether Mihomo `unified-delay` is enabled.
+        unified_delay: bool,
+        /// Whether switching proxy nodes automatically closes active connections.
+        auto_close_connections: bool,
+        /// Default HTTP URL used for proxy latency probes.
+        default_delay_test_url: String,
+        /// Default latency probe timeout in milliseconds (`500..=30000`).
+        default_delay_test_timeout_ms: u64,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Validates and persists DNS override settings (`form` or `yaml` mode) and reloads if active.
+    UpdateDnsSettings {
+        /// Updated syncable DNS override configuration.
+        dns: DnsConfig,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
+    UpdateGeoData {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Toggles silent tray startup (`local.silent_start`) and updates login auto-launch arguments.
+    SetSilentStart {
+        /// Target silent start state.
+        enabled: bool,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Persists automatic log file retention days (`0` disables auto-cleanup) and runs cleanup.
+    SetLogRetentionDays {
+        /// Retention period in days (`0..=365`).
+        days: u32,
+        /// Optional reply channel receiving the count of immediately deleted expired log files.
+        reply: Option<oneshot::Sender<Result<usize, CoreError>>>,
+    },
+    /// Immediately prunes rotated log files older than the configured retention period.
+    CleanupLogsNow {
+        /// Optional reply channel receiving the count of deleted expired log files.
+        reply: Option<oneshot::Sender<Result<usize, CoreError>>>,
+    },
+    /// Exports an encrypted backup archive of the syncable domain to `dest_path`.
+    ExportLocalBackup {
+        /// Destination `.verve-backup` file path.
+        dest_path: PathBuf,
+        /// Encryption passphrase used for Argon2id + AES-256-GCM.
+        passphrase: String,
+        /// Optional reply channel receiving [`BackupMeta`].
+        reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
+    },
+    /// Decrypts and restores a local `.verve-backup` archive into the syncable domain.
+    RestoreLocalBackup {
+        /// Source `.verve-backup` file path.
+        src_path: PathBuf,
+        /// Decryption passphrase.
+        passphrase: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Validates and persists machine-local WebDAV configuration in `local.toml`.
+    UpdateWebDavSettings {
+        /// Updated machine-local WebDAV settings.
+        webdav: WebDavConfig,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Tests connectivity and authentication against the supplied WebDAV endpoint.
+    TestWebDavConnection {
+        /// Candidate WebDAV settings to probe.
+        webdav: WebDavConfig,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Creates an encrypted syncable backup snapshot and uploads it to the WebDAV backend.
+    WebDavBackupNow {
+        /// Optional passphrase overriding `local.webdav.backup_passphrase`.
+        passphrase: Option<String>,
+        /// Optional reply channel receiving the uploaded [`BackupMeta`].
+        reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
+    },
+    /// Lists remote backup snapshots from the configured WebDAV backend sorted newest-first.
+    WebDavListSnapshots {
+        /// Optional reply channel receiving available [`BackupMeta`] entries.
+        reply: Option<oneshot::Sender<Result<Vec<BackupMeta>, CoreError>>>,
+    },
+    /// Downloads, decrypts, and restores a remote WebDAV backup snapshot by `id`.
+    WebDavRestoreSnapshot {
+        /// Remote snapshot identifier to restore.
+        id: String,
+        /// Optional passphrase overriding `local.webdav.backup_passphrase`.
+        passphrase: Option<String>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Deletes a remote WebDAV backup snapshot by `id`.
+    WebDavDeleteSnapshot {
+        /// Remote snapshot identifier to delete.
+        id: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Returns managed application directory paths (`data`, `logs`, `runtime`, `profiles`, etc.).
+    GetAppDirectories {
+        /// Optional reply channel receiving [`AppDirectories`].
+        reply: Option<oneshot::Sender<Result<AppDirectories, CoreError>>>,
+    },
+    /// Checks upstream GitHub Releases for a newer version of Verve.
+    CheckForUpdates {
+        /// Optional reply channel receiving [`UpdateCheckResult`].
+        reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
+    },
+    /// Resets syncable settings to safe defaults (optionally preserving registered profiles).
+    ResetDefaultSettings {
+        /// When `true`, keeps registered `profiles` and `active_profile_id` while resetting settings.
+        preserve_profiles: bool,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
@@ -856,6 +999,174 @@ impl CommandBus {
             name: name.into(),
             url: url.into(),
             timeout,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Updates kernel behavior settings (`log_level`, `unified_delay`, `auto_close_connections`,
+    /// default delay probe URL and timeout) and hot-reloads the running kernel if active.
+    pub async fn update_kernel_settings(
+        &self,
+        log_level: impl Into<String>,
+        unified_delay: bool,
+        auto_close_connections: bool,
+        default_delay_test_url: impl Into<String>,
+        default_delay_test_timeout_ms: u64,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateKernelSettings {
+            log_level: log_level.into(),
+            unified_delay,
+            auto_close_connections,
+            default_delay_test_url: default_delay_test_url.into(),
+            default_delay_test_timeout_ms,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Validates and persists DNS override settings (`form` or `yaml` mode) and reloads if active.
+    pub async fn update_dns_settings(&self, dns: DnsConfig) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateDnsSettings {
+            dns,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
+    pub async fn update_geodata(&self) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateGeoData { reply: Some(reply) })
+            .await
+    }
+
+    /// Toggles silent startup (`local.silent_start`) and synchronizes auto-launch args.
+    pub async fn set_silent_start(&self, enabled: bool) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::SetSilentStart {
+            enabled,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Updates automatic log file retention days (`0` disables) and immediately prunes expired logs.
+    pub async fn set_log_retention_days(&self, days: u32) -> Result<usize, CoreError> {
+        self.call(|reply| AppCommand::SetLogRetentionDays {
+            days,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Prunes rotated log files older than the configured retention period.
+    pub async fn cleanup_logs_now(&self) -> Result<usize, CoreError> {
+        self.call(|reply| AppCommand::CleanupLogsNow { reply: Some(reply) })
+            .await
+    }
+
+    /// Exports an encrypted backup archive of the syncable domain to `dest_path`.
+    pub async fn export_local_backup(
+        &self,
+        dest_path: impl Into<PathBuf>,
+        passphrase: impl Into<String>,
+    ) -> Result<BackupMeta, CoreError> {
+        self.call(|reply| AppCommand::ExportLocalBackup {
+            dest_path: dest_path.into(),
+            passphrase: passphrase.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Decrypts and restores a local `.verve-backup` archive into the syncable domain.
+    pub async fn restore_local_backup(
+        &self,
+        src_path: impl Into<PathBuf>,
+        passphrase: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::RestoreLocalBackup {
+            src_path: src_path.into(),
+            passphrase: passphrase.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Validates and persists machine-local WebDAV configuration in `local.toml`.
+    pub async fn update_webdav_settings(&self, webdav: WebDavConfig) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateWebDavSettings {
+            webdav,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Probes WebDAV server connectivity and authentication.
+    pub async fn test_webdav_connection(&self, webdav: WebDavConfig) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::TestWebDavConnection {
+            webdav,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Packs, encrypts, and uploads a new backup snapshot to WebDAV.
+    pub async fn webdav_backup_now(
+        &self,
+        passphrase: Option<String>,
+    ) -> Result<BackupMeta, CoreError> {
+        self.call(|reply| AppCommand::WebDavBackupNow {
+            passphrase,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Lists available remote snapshots from the configured WebDAV backend.
+    pub async fn webdav_list_snapshots(&self) -> Result<Vec<BackupMeta>, CoreError> {
+        self.call(|reply| AppCommand::WebDavListSnapshots { reply: Some(reply) })
+            .await
+    }
+
+    /// Downloads, decrypts, and restores a remote WebDAV snapshot by `id`.
+    pub async fn webdav_restore_snapshot(
+        &self,
+        id: impl Into<String>,
+        passphrase: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::WebDavRestoreSnapshot {
+            id: id.into(),
+            passphrase,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Deletes a remote WebDAV snapshot by `id`.
+    pub async fn webdav_delete_snapshot(&self, id: impl Into<String>) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::WebDavDeleteSnapshot {
+            id: id.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Queries Verve's managed application directory paths.
+    pub async fn get_app_directories(&self) -> Result<AppDirectories, CoreError> {
+        self.call(|reply| AppCommand::GetAppDirectories { reply: Some(reply) })
+            .await
+    }
+
+    /// Checks upstream GitHub Releases for a newer Verve version.
+    pub async fn check_for_updates(&self) -> Result<UpdateCheckResult, CoreError> {
+        self.call(|reply| AppCommand::CheckForUpdates { reply: Some(reply) })
+            .await
+    }
+
+    /// Resets syncable settings to defaults (preserving registered profiles when `preserve_profiles` is `true`).
+    pub async fn reset_default_settings(&self, preserve_profiles: bool) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::ResetDefaultSettings {
+            preserve_profiles,
             reply: Some(reply),
         })
         .await

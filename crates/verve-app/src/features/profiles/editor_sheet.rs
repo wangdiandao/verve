@@ -1321,6 +1321,8 @@ mod tests {
                 ),
                 tun_enabled: false,
                 tun: verve_core::compiler::TunInjectionConfig::default(),
+                unified_delay: false,
+                dns: verve_core::config::DnsConfig::default(),
             },
         };
 

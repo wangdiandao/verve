@@ -16,8 +16,8 @@ use verve_compiler::{
     insert_quick_rule_dedup, normalize_quick_rule,
 };
 use verve_config::{
-    ConfigError, ConfigManager, LocalMachineConfig, ProfileEntry, ProfileSource, ProfileUsage,
-    StateStore, SyncableConfig, TunConfig,
+    ConfigError, ConfigManager, DnsConfig, LocalMachineConfig, ProfileEntry, ProfileSource,
+    ProfileUsage, StateStore, SyncableConfig, TunConfig, WebDavConfig,
 };
 use verve_kernel::{
     ConfigDiagnostic, ControlEndpoint, DaemonIpcSupervisor, DirectProcessSupervisor, KernelError,
@@ -27,14 +27,19 @@ use verve_kernel::{
 use verve_kernel_mihomo::{
     DEFAULT_PREFLIGHT_TIMEOUT, MihomoKernel, MihomoKernelConfig, discover_mihomo_binary,
 };
+use verve_sync::{
+    BackupMeta, DynBackupBackend, WebDavBackend, WebDavEndpoint, create_encrypted_archive,
+    export_encrypted_archive_to_file, restore_encrypted_archive,
+    restore_encrypted_archive_from_file,
+};
 use verve_sys::{
     AutoLaunchBackend, InMemoryAutoLaunchBackend, InMemorySystemProxyBackend, OsAutoLaunchBackend,
     OsSystemProxyBackend, SysError, SystemProxyBackend, SystemProxyManager, SystemProxySnapshot,
 };
 
 use crate::commands::{
-    AppCommand, BatchRefreshResult, CommandBus, OverrideCompileReport, OverrideTarget,
-    ServiceControlAction,
+    AppCommand, AppDirectories, BatchRefreshResult, CommandBus, OverrideCompileReport,
+    OverrideTarget, ServiceControlAction,
 };
 use crate::error::CoreError;
 use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend};
@@ -46,6 +51,7 @@ use crate::subscription::{
     infer_profile_name, validate_profile_yaml,
 };
 use crate::telemetry::{DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY, TelemetryHub};
+use crate::updater::{GitHubUpdateChecker, UpdateCheckResult, UpdateChecker};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,6 +86,10 @@ pub struct CoordinatorConfig {
     pub auto_launch_backend: Option<Arc<dyn AutoLaunchBackend>>,
     /// Optional override service install/uninstall backend (defaults to [`OsServiceControlBackend`]).
     pub service_control_backend: Option<Arc<dyn ServiceControlBackend>>,
+    /// Optional override backup/sync backend for WebDAV commands (useful for deterministic tests).
+    pub backup_backend: Option<Arc<dyn DynBackupBackend>>,
+    /// Optional override release update checker (defaults to [`GitHubUpdateChecker`]).
+    pub update_checker: Option<Arc<dyn UpdateChecker>>,
 }
 
 impl fmt::Debug for CoordinatorConfig {
@@ -108,6 +118,8 @@ impl fmt::Debug for CoordinatorConfig {
                 "has_custom_service_control_backend",
                 &self.service_control_backend.is_some(),
             )
+            .field("has_custom_backup_backend", &self.backup_backend.is_some())
+            .field("has_custom_update_checker", &self.update_checker.is_some())
             .finish()
     }
 }
@@ -126,6 +138,8 @@ impl Default for CoordinatorConfig {
             subscription_fetcher: None,
             auto_launch_backend: None,
             service_control_backend: None,
+            backup_backend: None,
+            update_checker: None,
         }
     }
 }
@@ -193,6 +207,8 @@ pub struct MihomoCoordinatorBuilder {
     subscription_fetcher: Option<Arc<dyn SubscriptionFetcher>>,
     auto_launch_backend: Option<Arc<dyn AutoLaunchBackend>>,
     service_control_backend: Option<Arc<dyn ServiceControlBackend>>,
+    backup_backend: Option<Arc<dyn DynBackupBackend>>,
+    update_checker: Option<Arc<dyn UpdateChecker>>,
 }
 
 impl MihomoCoordinatorBuilder {
@@ -215,6 +231,8 @@ impl MihomoCoordinatorBuilder {
             subscription_fetcher: None,
             auto_launch_backend: None,
             service_control_backend: None,
+            backup_backend: None,
+            update_checker: None,
         }
     }
 
@@ -302,6 +320,18 @@ impl MihomoCoordinatorBuilder {
         self
     }
 
+    /// Overrides the backup/sync backend used by WebDAV commands.
+    pub fn backup_backend(mut self, backend: Arc<dyn DynBackupBackend>) -> Self {
+        self.backup_backend = Some(backend);
+        self
+    }
+
+    /// Overrides the release update checker used by `CheckForUpdates`.
+    pub fn update_checker(mut self, checker: Arc<dyn UpdateChecker>) -> Self {
+        self.update_checker = Some(checker);
+        self
+    }
+
     /// Overrides the OS service install/uninstall backend.
     pub fn service_control_backend(mut self, backend: Arc<dyn ServiceControlBackend>) -> Self {
         self.service_control_backend = Some(backend);
@@ -355,6 +385,8 @@ impl MihomoCoordinatorBuilder {
             subscription_fetcher: self.subscription_fetcher,
             auto_launch_backend: self.auto_launch_backend,
             service_control_backend: self.service_control_backend,
+            backup_backend: self.backup_backend,
+            update_checker: self.update_checker,
         };
 
         AppCoordinator::spawn(config_manager, compiler, supervisor, kernel, coord_config)
@@ -387,12 +419,15 @@ fn default_system_proxy_backend() -> Arc<dyn SystemProxyBackend> {
     }
 }
 
-fn default_auto_launch_backend() -> Result<Arc<dyn AutoLaunchBackend>, CoreError> {
+fn default_auto_launch_backend(
+    silent_start: bool,
+) -> Result<Arc<dyn AutoLaunchBackend>, CoreError> {
     if is_dry_run_env() {
         return Ok(Arc::new(InMemoryAutoLaunchBackend::default()));
     }
     let exe = std::env::current_exe().map_err(|err| CoreError::Sys(SysError::Io(err)))?;
-    let backend = OsAutoLaunchBackend::new("Verve", &exe, &[])?;
+    let args: &[&str] = if silent_start { &["--silent"] } else { &[] };
+    let backend = OsAutoLaunchBackend::new("Verve", &exe, args)?;
     Ok(Arc::new(backend))
 }
 
@@ -410,7 +445,12 @@ pub struct AppCoordinator<K: ProxyKernel> {
     sysproxy_manager: SystemProxyManager<SharedSystemProxyBackend>,
     subscription_fetcher: Arc<dyn SubscriptionFetcher>,
     auto_launch_backend: Option<Arc<dyn AutoLaunchBackend>>,
+    has_custom_auto_launch_backend: bool,
     service_control_backend: Arc<dyn ServiceControlBackend>,
+    backup_backend: Option<Arc<dyn DynBackupBackend>>,
+    update_checker: Arc<dyn UpdateChecker>,
+    last_webdav_sync_unix_secs: Option<i64>,
+    last_log_cleanup_unix_secs: Option<i64>,
     config: CoordinatorConfig,
 }
 
@@ -440,10 +480,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .clone()
             .unwrap_or_else(|| Arc::new(ReqwestSubscriptionFetcher::default()));
         let auto_launch_backend = config.auto_launch_backend.clone();
+        let has_custom_auto_launch_backend = auto_launch_backend.is_some();
         let service_control_backend = config
             .service_control_backend
             .clone()
             .unwrap_or_else(|| Arc::new(OsServiceControlBackend));
+        let backup_backend = config.backup_backend.clone();
+        let update_checker = config
+            .update_checker
+            .clone()
+            .unwrap_or_else(|| Arc::new(GitHubUpdateChecker::default()));
+
+        if syncable.log_retention_days > 0
+            && let Err(err) = config_manager.cleanup_expired_logs(syncable.log_retention_days)
+        {
+            tracing::warn!(error = %err, "startup expired log cleanup failed");
+        }
 
         match sysproxy_manager.heal_if_crashed() {
             Ok(true) => {
@@ -536,7 +588,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             sysproxy_manager,
             subscription_fetcher,
             auto_launch_backend,
+            has_custom_auto_launch_backend,
             service_control_backend,
+            backup_backend,
+            update_checker,
+            last_webdav_sync_unix_secs: None,
+            last_log_cleanup_unix_secs: Some(now_unix_secs()),
             config,
         };
 
@@ -570,6 +627,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 _ = auto_update_tick.tick() => {
                     self.check_due_profile_updates().await;
+                    self.check_due_log_cleanup();
+                    self.check_due_webdav_sync().await;
                 }
             }
         }
@@ -836,6 +895,104 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     .handle_health_check_proxy_provider(&name, &url, timeout)
                     .await;
                 send_reply("health_check_proxy_provider", reply, res);
+            }
+            AppCommand::UpdateKernelSettings {
+                log_level,
+                unified_delay,
+                auto_close_connections,
+                default_delay_test_url,
+                default_delay_test_timeout_ms,
+                reply,
+            } => {
+                let res = self
+                    .handle_update_kernel_settings(
+                        log_level,
+                        unified_delay,
+                        auto_close_connections,
+                        default_delay_test_url,
+                        default_delay_test_timeout_ms,
+                    )
+                    .await;
+                send_reply("update_kernel_settings", reply, res);
+            }
+            AppCommand::UpdateDnsSettings { dns, reply } => {
+                let res = self.handle_update_dns_settings(dns).await;
+                send_reply("update_dns_settings", reply, res);
+            }
+            AppCommand::UpdateGeoData { reply } => {
+                let res = self.handle_update_geodata().await;
+                send_reply("update_geodata", reply, res);
+            }
+            AppCommand::SetSilentStart { enabled, reply } => {
+                let res = self.handle_set_silent_start(enabled);
+                send_reply("set_silent_start", reply, res);
+            }
+            AppCommand::SetLogRetentionDays { days, reply } => {
+                let res = self.handle_set_log_retention_days(days);
+                send_reply("set_log_retention_days", reply, res);
+            }
+            AppCommand::CleanupLogsNow { reply } => {
+                let res = self.handle_cleanup_logs_now();
+                send_reply("cleanup_logs_now", reply, res);
+            }
+            AppCommand::ExportLocalBackup {
+                dest_path,
+                passphrase,
+                reply,
+            } => {
+                let res = self.handle_export_local_backup(dest_path, passphrase).await;
+                send_reply("export_local_backup", reply, res);
+            }
+            AppCommand::RestoreLocalBackup {
+                src_path,
+                passphrase,
+                reply,
+            } => {
+                let res = self.handle_restore_local_backup(src_path, passphrase).await;
+                send_reply("restore_local_backup", reply, res);
+            }
+            AppCommand::UpdateWebDavSettings { webdav, reply } => {
+                let res = self.handle_update_webdav_settings(webdav);
+                send_reply("update_webdav_settings", reply, res);
+            }
+            AppCommand::TestWebDavConnection { webdav, reply } => {
+                let res = self.handle_test_webdav_connection(webdav).await;
+                send_reply("test_webdav_connection", reply, res);
+            }
+            AppCommand::WebDavBackupNow { passphrase, reply } => {
+                let res = self.handle_webdav_backup_now(passphrase).await;
+                send_reply("webdav_backup_now", reply, res);
+            }
+            AppCommand::WebDavListSnapshots { reply } => {
+                let res = self.handle_webdav_list_snapshots().await;
+                send_reply("webdav_list_snapshots", reply, res);
+            }
+            AppCommand::WebDavRestoreSnapshot {
+                id,
+                passphrase,
+                reply,
+            } => {
+                let res = self.handle_webdav_restore_snapshot(id, passphrase).await;
+                send_reply("webdav_restore_snapshot", reply, res);
+            }
+            AppCommand::WebDavDeleteSnapshot { id, reply } => {
+                let res = self.handle_webdav_delete_snapshot(id).await;
+                send_reply("webdav_delete_snapshot", reply, res);
+            }
+            AppCommand::GetAppDirectories { reply } => {
+                let res = Ok(self.handle_get_app_directories());
+                send_reply("get_app_directories", reply, res);
+            }
+            AppCommand::CheckForUpdates { reply } => {
+                let res = self.handle_check_for_updates().await;
+                send_reply("check_for_updates", reply, res);
+            }
+            AppCommand::ResetDefaultSettings {
+                preserve_profiles,
+                reply,
+            } => {
+                let res = self.handle_reset_default_settings(preserve_profiles).await;
+                send_reply("reset_default_settings", reply, res);
             }
             AppCommand::Shutdown { reply } => {
                 let res = self.handle_shutdown().await;
@@ -2068,6 +2225,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     async fn handle_select_proxy(&mut self, group: &str, node: &str) -> Result<(), CoreError> {
         self.kernel.select_proxy(group, node).await?;
+        if self.syncable.auto_close_connections {
+            if let Err(err) = self.kernel.close_connection(None).await {
+                tracing::warn!(
+                    group = %group,
+                    node = %node,
+                    error = %err,
+                    "auto-close connections after proxy switch failed"
+                );
+            } else {
+                self.snapshots.publish_activity(|activity| {
+                    activity.connections.clear();
+                });
+            }
+        }
         if let Some(active_id) = self.syncable.active_profile_id.as_deref() {
             self.state_store
                 .set_proxy_selection(active_id, group, node)?;
@@ -2421,9 +2592,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     fn handle_set_auto_launch(&mut self, enabled: bool) -> Result<(), CoreError> {
         let backend = match &self.auto_launch_backend {
-            Some(backend) => Arc::clone(backend),
-            None => {
-                let resolved = default_auto_launch_backend()?;
+            Some(backend) if self.has_custom_auto_launch_backend => Arc::clone(backend),
+            _ => {
+                let resolved = default_auto_launch_backend(self.local.silent_start)?;
                 self.auto_launch_backend = Some(Arc::clone(&resolved));
                 resolved
             }
@@ -2616,6 +2787,398 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
+    fn check_due_log_cleanup(&mut self) {
+        let days = self.syncable.log_retention_days;
+        if days == 0 {
+            return;
+        }
+        let now = now_unix_secs();
+        let should_run = match self.last_log_cleanup_unix_secs {
+            Some(last) => now.saturating_sub(last) >= 86_400,
+            None => true,
+        };
+        if !should_run {
+            return;
+        }
+        self.last_log_cleanup_unix_secs = Some(now);
+        if let Err(err) = self.config_manager.cleanup_expired_logs(days) {
+            tracing::warn!(error = %err, "scheduled log cleanup failed");
+        }
+    }
+
+    async fn check_due_webdav_sync(&mut self) {
+        if !self.local.webdav.enabled {
+            return;
+        }
+        let Some(mins) = self.local.webdav.auto_sync_interval_mins else {
+            return;
+        };
+        if mins == 0 || self.local.webdav.backup_passphrase.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        let interval_secs = i64::from(mins).saturating_mul(60);
+        let due = match self.last_webdav_sync_unix_secs {
+            Some(last) => now.saturating_sub(last) >= interval_secs,
+            None => true,
+        };
+        if !due {
+            return;
+        }
+        self.last_webdav_sync_unix_secs = Some(now);
+        if let Err(err) = self.handle_webdav_backup_now(None).await {
+            tracing::warn!(error = %err, "scheduled WebDAV auto-backup failed");
+        }
+    }
+
+    async fn handle_update_kernel_settings(
+        &mut self,
+        log_level: String,
+        unified_delay: bool,
+        auto_close_connections: bool,
+        default_delay_test_url: String,
+        default_delay_test_timeout_ms: u64,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.log_level = log_level;
+        candidate.unified_delay = unified_delay;
+        candidate.auto_close_connections = auto_close_connections;
+        candidate.default_delay_test_url = default_delay_test_url;
+        candidate.default_delay_test_timeout_ms = default_delay_test_timeout_ms;
+        candidate.normalize_and_validate()?;
+
+        let requires_reload = candidate.log_level != self.syncable.log_level
+            || candidate.unified_delay != self.syncable.unified_delay;
+
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        if requires_reload
+            && self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+        {
+            let (_profile, committed) = self.compile_and_commit_profile(&active_id).await?;
+            self.kernel.reload_config(&committed.active_path).await?;
+            self.apply_saved_selections(&active_id).await;
+            self.refresh_proxies_internal().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_update_dns_settings(&mut self, dns: DnsConfig) -> Result<(), CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.dns = dns;
+        candidate.normalize_and_validate()?;
+
+        // Validate raw DNS YAML eagerly so invalid YAML is rejected before persisting.
+        if candidate.dns.enabled && candidate.dns.mode == "yaml" {
+            let stripped = candidate
+                .dns
+                .raw_yaml
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&candidate.dns.raw_yaml);
+            let parsed: serde_json::Value = serde_yaml_ng::from_str(stripped).map_err(|err| {
+                let loc = err.location();
+                CoreError::Compile(CompileDiagnostic {
+                    stage: "dns-override".into(),
+                    line: loc.as_ref().map(serde_yaml_ng::Location::line),
+                    column: loc.as_ref().map(serde_yaml_ng::Location::column),
+                    message: format!("invalid DNS override YAML: {err}"),
+                })
+            })?;
+            if !parsed.is_object() {
+                return Err(CoreError::Compile(CompileDiagnostic {
+                    stage: "dns-override".into(),
+                    line: Some(1),
+                    column: Some(1),
+                    message: "DNS raw YAML override must be a YAML mapping".into(),
+                }));
+            }
+        }
+
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        if self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+        {
+            let (_profile, committed) = self.compile_and_commit_profile(&active_id).await?;
+            self.kernel.reload_config(&committed.active_path).await?;
+            self.apply_saved_selections(&active_id).await;
+            self.refresh_proxies_internal().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn handle_update_geodata(&mut self) -> Result<(), CoreError> {
+        self.kernel.update_geodata().await?;
+        Ok(())
+    }
+
+    fn handle_set_silent_start(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.local.silent_start = enabled;
+        self.config_manager.save_local(&self.local)?;
+
+        // Refresh OS auto-launch registration args (`--silent`) when auto-launch is enabled.
+        if self.local.auto_launch && !self.has_custom_auto_launch_backend {
+            let resolved = default_auto_launch_backend(enabled)?;
+            resolved.set_enabled(true)?;
+            self.auto_launch_backend = Some(resolved);
+        }
+
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    fn handle_set_log_retention_days(&mut self, days: u32) -> Result<usize, CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.log_retention_days = days;
+        candidate.normalize_and_validate()?;
+
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        let deleted = self.config_manager.cleanup_expired_logs(days)?;
+        self.last_log_cleanup_unix_secs = Some(now_unix_secs());
+        Ok(deleted)
+    }
+
+    fn handle_cleanup_logs_now(&mut self) -> Result<usize, CoreError> {
+        let deleted = self
+            .config_manager
+            .cleanup_expired_logs(self.syncable.log_retention_days)?;
+        self.last_log_cleanup_unix_secs = Some(now_unix_secs());
+        Ok(deleted)
+    }
+
+    async fn handle_export_local_backup(
+        &mut self,
+        dest_path: PathBuf,
+        passphrase: String,
+    ) -> Result<BackupMeta, CoreError> {
+        let manager = self.config_manager.clone();
+        let meta = tokio::task::spawn_blocking(move || {
+            export_encrypted_archive_to_file(&manager, &passphrase, &dest_path)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        Ok(meta)
+    }
+
+    async fn handle_restore_local_backup(
+        &mut self,
+        src_path: PathBuf,
+        passphrase: String,
+    ) -> Result<(), CoreError> {
+        let manager = self.config_manager.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            restore_encrypted_archive_from_file(&manager, &passphrase, &src_path)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        self.apply_restored_syncable(restored).await
+    }
+
+    fn handle_update_webdav_settings(&mut self, webdav: WebDavConfig) -> Result<(), CoreError> {
+        let mut candidate = self.local.clone();
+        candidate.webdav = webdav;
+        candidate.normalize_and_validate()?;
+
+        self.local = candidate;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    async fn handle_test_webdav_connection(
+        &mut self,
+        mut webdav: WebDavConfig,
+    ) -> Result<(), CoreError> {
+        webdav.normalize_and_validate()?;
+        if let Some(ref custom) = self.backup_backend {
+            let _ = custom.list_snapshots_boxed().await?;
+            return Ok(());
+        }
+        let backend = build_webdav_backend(&webdav)?;
+        backend.test_connection().await?;
+        Ok(())
+    }
+
+    async fn handle_webdav_backup_now(
+        &mut self,
+        passphrase: Option<String>,
+    ) -> Result<BackupMeta, CoreError> {
+        let resolved_pass =
+            resolve_backup_passphrase(passphrase.as_deref(), &self.local.webdav.backup_passphrase)?;
+        let backend = self.resolve_backup_backend()?;
+        let manager = self.config_manager.clone();
+        let (archive, meta) =
+            tokio::task::spawn_blocking(move || create_encrypted_archive(&manager, &resolved_pass))
+                .await
+                .map_err(|_| CoreError::ChannelClosed)??;
+
+        backend.push_snapshot_boxed(&archive, &meta).await?;
+        self.last_webdav_sync_unix_secs = Some(now_unix_secs());
+        Ok(meta)
+    }
+
+    async fn handle_webdav_list_snapshots(&mut self) -> Result<Vec<BackupMeta>, CoreError> {
+        let backend = self.resolve_backup_backend()?;
+        let snapshots = backend.list_snapshots_boxed().await?;
+        Ok(snapshots)
+    }
+
+    async fn handle_webdav_restore_snapshot(
+        &mut self,
+        id: String,
+        passphrase: Option<String>,
+    ) -> Result<(), CoreError> {
+        let resolved_pass =
+            resolve_backup_passphrase(passphrase.as_deref(), &self.local.webdav.backup_passphrase)?;
+        let backend = self.resolve_backup_backend()?;
+        let archive = backend.pull_snapshot_boxed(&id).await?;
+        let manager = self.config_manager.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            restore_encrypted_archive(&manager, &archive, &resolved_pass)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        self.apply_restored_syncable(restored).await
+    }
+
+    async fn handle_webdav_delete_snapshot(&mut self, id: String) -> Result<(), CoreError> {
+        let backend = self.resolve_backup_backend()?;
+        backend.delete_snapshot_boxed(&id).await?;
+        Ok(())
+    }
+
+    fn handle_get_app_directories(&self) -> AppDirectories {
+        AppDirectories {
+            data_dir: self.config_manager.root_dir().to_path_buf(),
+            logs_dir: self.config_manager.logs_dir(),
+            runtime_dir: self.config_manager.runtime_dir(),
+            profiles_dir: self.config_manager.profiles_dir(),
+            overrides_dir: self.config_manager.overrides_dir(),
+            backups_dir: self.config_manager.backups_dir(),
+        }
+    }
+
+    async fn handle_check_for_updates(&mut self) -> Result<UpdateCheckResult, CoreError> {
+        self.update_checker
+            .check_latest(env!("CARGO_PKG_VERSION"))
+            .await
+    }
+
+    async fn handle_reset_default_settings(
+        &mut self,
+        preserve_profiles: bool,
+    ) -> Result<(), CoreError> {
+        let mut next = SyncableConfig::default();
+        if preserve_profiles {
+            next.profiles = self.syncable.profiles.clone();
+            next.active_profile_id = self.syncable.active_profile_id.clone();
+        } else {
+            let old_profiles = self.syncable.profiles.clone();
+            for entry in &old_profiles {
+                let _ = self.config_manager.remove_profile_files(entry);
+                let _ = self.state_store.remove_profile_metadata(&entry.id);
+            }
+            if self.supervisor.is_running() {
+                let _ = self.handle_stop_kernel().await;
+            }
+        }
+
+        if self.syncable.system_proxy_enabled {
+            let _ = self.sysproxy_manager.disable();
+        }
+
+        self.config_manager.save_syncable(&next)?;
+        self.apply_restored_syncable(next).await
+    }
+
+    fn resolve_backup_backend(&self) -> Result<Arc<dyn DynBackupBackend>, CoreError> {
+        if let Some(ref custom) = self.backup_backend {
+            return Ok(Arc::clone(custom));
+        }
+        let backend = build_webdav_backend(&self.local.webdav)?;
+        Ok(Arc::new(backend))
+    }
+
+    async fn apply_restored_syncable(&mut self, restored: SyncableConfig) -> Result<(), CoreError> {
+        self.syncable = restored;
+
+        // Reconcile OS system proxy with restored config.
+        if self.syncable.system_proxy_enabled {
+            if let Err(err) = self.sysproxy_manager.enable(
+                "127.0.0.1",
+                self.syncable.mixed_port,
+                &self.syncable.system_proxy_bypass,
+            ) {
+                tracing::warn!(error = %err, "failed to re-apply system proxy after config restore");
+            }
+        } else if self.sysproxy_manager.marker_path().exists() {
+            let _ = self.sysproxy_manager.disable();
+        }
+
+        let active_profile_name =
+            self.syncable
+                .active_profile_id
+                .as_deref()
+                .and_then(|active_id| {
+                    self.syncable
+                        .profiles
+                        .iter()
+                        .find(|entry| entry.id == active_id)
+                        .map(|entry| entry.name.clone())
+                });
+
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.profiles = self.syncable.profiles.clone();
+            profiles.active_profile_id = self.syncable.active_profile_id.clone();
+            profiles.global_merge_enabled = self.syncable.global_merge_enabled;
+            profiles.global_script_enabled = self.syncable.global_script_enabled;
+            profiles.quick_rules = self.syncable.quick_rules.clone();
+        });
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
+            runtime.mixed_port = self.syncable.mixed_port;
+            runtime.system_proxy_enabled = self.syncable.system_proxy_enabled;
+            runtime.tun_enabled = self.syncable.tun_enabled;
+            runtime.active_profile_id = self.syncable.active_profile_id.clone();
+            runtime.active_profile_name = active_profile_name;
+        });
+
+        if self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+            && self.syncable.profiles.iter().any(|p| p.id == active_id)
+        {
+            let (_profile, committed) = self.compile_and_commit_profile(&active_id).await?;
+            self.kernel.reload_config(&committed.active_path).await?;
+            self.apply_saved_selections(&active_id).await;
+            self.refresh_proxies_internal().await?;
+        }
+
+        Ok(())
+    }
+
     async fn handle_shutdown(&mut self) -> Result<(), CoreError> {
         self.telemetry.shutdown().await;
         if self.syncable.system_proxy_enabled || self.sysproxy_manager.marker_path().exists() {
@@ -2739,6 +3302,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 route_exclude_address: self.syncable.tun.route_exclude_address.clone(),
                 interface_name: self.local.tun_interface_name.clone(),
             },
+            unified_delay: self.syncable.unified_delay,
+            dns: self.syncable.dns.clone(),
         }
     }
 
@@ -2768,6 +3333,36 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn build_webdav_backend(cfg: &WebDavConfig) -> Result<WebDavBackend, CoreError> {
+    if cfg.url.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "WebDAV server URL must be configured first".into(),
+        ));
+    }
+    let endpoint = WebDavEndpoint::new(
+        cfg.url.clone(),
+        cfg.username.clone(),
+        cfg.password.clone(),
+        cfg.remote_dir.clone(),
+    );
+    Ok(WebDavBackend::new(endpoint)?)
+}
+
+fn resolve_backup_passphrase(
+    override_pass: Option<&str>,
+    configured_pass: &str,
+) -> Result<String, CoreError> {
+    let chosen = override_pass
+        .filter(|s| !s.is_empty())
+        .unwrap_or(configured_pass);
+    if chosen.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "backup encryption passphrase must not be empty".into(),
+        ));
+    }
+    Ok(chosen.to_owned())
 }
 
 fn read_optional_override(

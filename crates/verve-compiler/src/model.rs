@@ -111,6 +111,12 @@ pub struct RuntimeInjectionConfig {
     /// Detailed TUN settings injected when `tun_enabled` is `true`.
     #[serde(default)]
     pub tun: TunInjectionConfig,
+    /// Whether Mihomo unified delay measurement (`unified-delay`) is enabled.
+    #[serde(default)]
+    pub unified_delay: bool,
+    /// Optional DNS override configuration (curated form or raw YAML dual-mode).
+    #[serde(default)]
+    pub dns: verve_config::DnsConfig,
 }
 
 /// Immutable inputs consumed across all stages of [`crate::CompilerPipeline`].

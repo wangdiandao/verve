@@ -295,6 +295,7 @@ impl CompilerStage for RuntimeInjectionStage {
         );
         root_map.insert("allow-lan".into(), Value::Bool(runtime.allow_lan));
         root_map.insert("ipv6".into(), Value::Bool(runtime.ipv6));
+        root_map.insert("unified-delay".into(), Value::Bool(runtime.unified_delay));
         root_map.insert(
             "mode".into(),
             Value::String(proxy_mode_str(runtime.mode).into()),
@@ -388,16 +389,160 @@ impl CompilerStage for RuntimeInjectionStage {
             tun_map.insert("enable".into(), Value::Bool(false));
         }
 
+        if runtime.dns.enabled {
+            apply_dns_override(root_map, &runtime.dns, self.name())?;
+        }
+
         Ok(vec![StageLog {
             stage: self.name().to_owned(),
             message: format!(
-                "injected runtime config (mode={}, mixed-port={}, tun={})",
+                "injected runtime config (mode={}, mixed-port={}, tun={}, dns_override={})",
                 proxy_mode_str(runtime.mode),
                 runtime.mixed_port,
-                runtime.tun_enabled
+                runtime.tun_enabled,
+                runtime.dns.enabled
             ),
         }])
     }
+}
+
+fn apply_dns_override(
+    root_map: &mut Map<String, Value>,
+    dns: &verve_config::DnsConfig,
+    stage: &str,
+) -> Result<(), CompileDiagnostic> {
+    if dns.mode.eq_ignore_ascii_case("yaml") {
+        let stripped = dns
+            .raw_yaml
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&dns.raw_yaml);
+        if stripped.trim().is_empty() {
+            return Err(CompileDiagnostic {
+                stage: stage.to_owned(),
+                line: Some(1),
+                column: Some(1),
+                message: "DNS raw YAML override must not be empty".into(),
+            });
+        }
+        let parsed: Value = serde_yaml_ng::from_str(stripped).map_err(|err| {
+            let loc = err.location();
+            CompileDiagnostic {
+                stage: stage.to_owned(),
+                line: loc.as_ref().map(serde_yaml_ng::Location::line),
+                column: loc.as_ref().map(serde_yaml_ng::Location::column),
+                message: format!("invalid DNS override YAML: {err}"),
+            }
+        })?;
+        let mut parsed_map = match parsed {
+            Value::Object(map) => map,
+            _ => {
+                return Err(CompileDiagnostic {
+                    stage: stage.to_owned(),
+                    line: Some(1),
+                    column: Some(1),
+                    message: "DNS raw YAML override must be a YAML mapping".into(),
+                });
+            }
+        };
+
+        if let Some(dns_section) = parsed_map.remove("dns") {
+            if !dns_section.is_object() {
+                return Err(CompileDiagnostic {
+                    stage: stage.to_owned(),
+                    line: None,
+                    column: None,
+                    message: "`dns` section in raw DNS override YAML must be a mapping".into(),
+                });
+            }
+            root_map.insert("dns".into(), dns_section);
+            if let Some(hosts_section) = parsed_map.remove("hosts") {
+                if !hosts_section.is_object() {
+                    return Err(CompileDiagnostic {
+                        stage: stage.to_owned(),
+                        line: None,
+                        column: None,
+                        message: "`hosts` section in raw DNS override YAML must be a mapping"
+                            .into(),
+                    });
+                }
+                root_map.insert("hosts".into(), hosts_section);
+            }
+        } else {
+            parsed_map
+                .entry("enable".to_owned())
+                .or_insert(Value::Bool(true));
+            root_map.insert("dns".into(), Value::Object(parsed_map));
+        }
+        return Ok(());
+    }
+
+    // Curated form mode: synthesize a clean Mihomo `dns` mapping and optional `hosts`.
+    let mut dns_map = Map::new();
+    dns_map.insert("enable".into(), Value::Bool(true));
+    dns_map.insert(
+        "enhanced-mode".into(),
+        Value::String(dns.enhanced_mode.clone()),
+    );
+    if dns.enhanced_mode.eq_ignore_ascii_case("fake-ip") {
+        if !dns.fake_ip_range.trim().is_empty() {
+            dns_map.insert(
+                "fake-ip-range".into(),
+                Value::String(dns.fake_ip_range.trim().to_owned()),
+            );
+        }
+        if !dns.fake_ip_filter.is_empty() {
+            dns_map.insert(
+                "fake-ip-filter".into(),
+                string_list_value(&dns.fake_ip_filter),
+            );
+        }
+    }
+    if !dns.default_nameserver.is_empty() {
+        dns_map.insert(
+            "default-nameserver".into(),
+            string_list_value(&dns.default_nameserver),
+        );
+    }
+    if !dns.nameserver.is_empty() {
+        dns_map.insert("nameserver".into(), string_list_value(&dns.nameserver));
+    }
+    if !dns.direct_nameserver.is_empty() {
+        dns_map.insert(
+            "direct-nameserver".into(),
+            string_list_value(&dns.direct_nameserver),
+        );
+    }
+    if !dns.fallback.is_empty() {
+        dns_map.insert("fallback".into(), string_list_value(&dns.fallback));
+    }
+    root_map.insert("dns".into(), Value::Object(dns_map));
+
+    if !dns.hosts.is_empty() {
+        let hosts_map = match root_map.get_mut("hosts") {
+            Some(Value::Object(existing)) => existing,
+            _ => {
+                root_map.insert("hosts".into(), Value::Object(Map::new()));
+                match root_map.get_mut("hosts") {
+                    Some(Value::Object(existing)) => existing,
+                    _ => unreachable!("inserted hosts object"),
+                }
+            }
+        };
+        for (host, target) in &dns.hosts {
+            hosts_map.insert(host.clone(), Value::String(target.clone()));
+        }
+    }
+
+    Ok(())
+}
+
+fn string_list_value(items: &[String]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|entry| Value::String(entry.clone()))
+            .collect(),
+    )
 }
 
 fn run_script_stage(

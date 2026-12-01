@@ -7,6 +7,12 @@ See [versioning and releases](docs/release.md) for the version progression polic
 ### Core & Kernel
 
 - Tracked in-flight remote profile refreshes in `ProfilesSlice::refreshing_profile_ids` via an RAII guard in `AppCoordinator::handle_refresh_profile`, keeping refresh state synchronized across views and error/cancellation paths.
+- Extended `SyncableConfig` (`verve-config`) with `DnsConfig` (curated form + raw YAML dual-mode), `unified_delay`, `auto_close_connections`, `default_delay_test_timeout_ms`, and `log_retention_days`, extended `LocalMachineConfig` with `silent_start` and machine-local `WebDavConfig`, and added `ConfigManager::{logs_dir, backups_dir, cleanup_expired_logs}`.
+- Added `ProxyKernel::update_geodata` implemented in `MihomoKernel` (`POST /configs/geo`) and wired 17 new `AppCoordinator` / `CommandBus` commands (`UpdateKernelSettings`, `UpdateDnsSettings`, `UpdateGeoData`, `SetSilentStart`, `SetLogRetentionDays`, `CleanupLogsNow`, `ExportLocalBackup`, `RestoreLocalBackup`, `UpdateWebDavSettings`, `TestWebDavConnection`, `WebDavBackupNow`, `WebDavListSnapshots`, `WebDavRestoreSnapshot`, `WebDavDeleteSnapshot`, `GetAppDirectories`, `CheckForUpdates`, and `ResetDefaultSettings`), automatic connection closing on proxy switch, scheduled log cleanup & WebDAV auto-sync, and a pluggable `GitHubUpdateChecker`.
+
+### Compiler & Overrides
+
+- Extended `RuntimeInjectionConfig` and `RuntimeInjectionStage` (`verve-compiler`) to inject `unified-delay` and dual-mode DNS overrides (synthesizing Mihomo `dns` + `hosts` in curated form mode or parsing/validating raw YAML with line/column diagnostics in YAML mode).
 
 ### Sync & Backup
 

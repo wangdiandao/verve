@@ -4,6 +4,7 @@ use thiserror::Error;
 use verve_compiler::CompileDiagnostic;
 use verve_config::ConfigError;
 use verve_kernel::KernelError;
+use verve_sync::SyncError;
 use verve_sys::SysError;
 
 /// Errors produced by core orchestration, configuration compilation, and kernel control.
@@ -24,6 +25,14 @@ pub enum CoreError {
     /// OS integration error (system proxy takeover, tray, single-instance, or auto-launch).
     #[error("system integration error: {0}")]
     Sys(#[from] SysError),
+
+    /// Backup encryption, archive validation, or WebDAV synchronization error.
+    #[error("sync error: {0}")]
+    Sync(#[from] SyncError),
+
+    /// Application update check failed.
+    #[error("update check error: {0}")]
+    UpdateCheck(String),
 
     /// Requested profile identifier does not exist in `SyncableConfig`.
     #[error("profile `{0}` not found")]
