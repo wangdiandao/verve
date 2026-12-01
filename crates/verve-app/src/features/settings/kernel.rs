@@ -3,8 +3,8 @@
 //! `verve-editor` SideSheet), GeoData update, active runtime preview, and kernel restart.
 
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_material::{
     Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, SemanticTone, SwitchTile,
@@ -491,41 +491,25 @@ impl SettingsView {
         };
 
         let toggle_view = cx.weak_entity();
+        let toggle_btn = Button::text(
+            "settings-ext-ctrl-header",
+            rust_i18n::t!("settings.external_controller.title").into_owned(),
+        )
+        .leading_icon(symbol_icon(chevron))
+        .on_activate(move |_, cx| {
+            let _ = toggle_view.update(cx, |this, cx| {
+                this.toggle_external_controller_expanded(cx);
+            });
+        });
+
         let header = div()
-            .id("settings-ext-ctrl-header")
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .cursor_pointer()
-            .on_click(move |_, _, cx| {
-                let _ = toggle_view.update(cx, |this, cx| {
-                    this.toggle_external_controller_expanded(cx);
-                });
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_color(tokens.on_surface_variant)
-                            .child(symbol_icon(chevron).size(px(20.0))),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.on_surface)
-                            .child(
-                                rust_i18n::t!("settings.external_controller.title").into_owned(),
-                            ),
-                    ),
-            )
+            .child(toggle_btn)
             .child(
                 div()
                     .px(px(10.0))
