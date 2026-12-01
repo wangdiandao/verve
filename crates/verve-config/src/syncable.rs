@@ -1,9 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
-use crate::schema::{CURRENT_SCHEMA_VERSION, parse_and_migrate_toml, validate_safe_file_name};
+use crate::sanitize::{
+    REDACTED_PLACEHOLDER, sanitize_url_credentials_and_query, sanitize_yaml_secrets,
+};
+use crate::schema::{
+    CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain, parse_and_migrate_toml,
+    validate_safe_file_name,
+};
 
 /// Origin metadata for an imported or local proxy profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +77,12 @@ pub const MAX_LOG_RETENTION_DAYS: u32 = 365;
 /// Default Fake-IP CIDR range injected by curated DNS override mode.
 pub const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
 
+/// Default TCP socket address for the opt-in Mihomo external controller.
+pub const DEFAULT_EXTERNAL_CONTROLLER_ADDR: &str = "127.0.0.1:9090";
+
+/// Minimum required character length for [`ExternalControllerConfig::secret`] when enabled.
+pub const MIN_EXTERNAL_CONTROLLER_SECRET_LEN: usize = 8;
+
 /// Default curated DNS override YAML template used when switching to raw YAML mode.
 pub const DEFAULT_DNS_RAW_YAML: &str = "\
 enable: true
@@ -88,6 +101,428 @@ fallback:
 
 /// Minimum permitted IPv6/TUN interface MTU.
 const MIN_TUN_MTU: u16 = 1280;
+
+/// Trivially weak placeholder secrets rejected when the external TCP controller is enabled.
+const WEAK_CONTROLLER_SECRETS: &[&str] = &[
+    "12345678",
+    "123456789",
+    "1234567890",
+    "password",
+    "changeme",
+    "qwertyui",
+    "admin123",
+];
+
+/// Global desktop shortcut bindings persisted in `settings.toml`.
+///
+/// All action bindings default to `None` and `enabled` defaults to `false` so a fresh
+/// installation registers zero global hotkeys and never conflicts with OS or user shortcuts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    /// Whether global OS hotkeys are active.
+    pub enabled: bool,
+    /// Shortcut to show or hide the main Verve window (for example `"Ctrl+Alt+V"`).
+    pub toggle_window: Option<String>,
+    /// Shortcut to toggle OS system proxy on or off.
+    pub toggle_system_proxy: Option<String>,
+    /// Shortcut to toggle TUN virtual interface capture on or off.
+    pub toggle_tun: Option<String>,
+    /// Shortcut to cycle proxy routing mode (`rule -> global -> direct -> rule`).
+    pub cycle_proxy_mode: Option<String>,
+    /// Shortcut to restart the managed Mihomo kernel.
+    pub restart_kernel: Option<String>,
+}
+
+impl HotkeysConfig {
+    /// Returns all currently assigned `(action_key, canonical_shortcut)` pairs in stable order.
+    pub fn bindings(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        for (name, binding) in [
+            ("toggle_window", self.toggle_window.as_deref()),
+            ("toggle_system_proxy", self.toggle_system_proxy.as_deref()),
+            ("toggle_tun", self.toggle_tun.as_deref()),
+            ("cycle_proxy_mode", self.cycle_proxy_mode.as_deref()),
+            ("restart_kernel", self.restart_kernel.as_deref()),
+        ] {
+            if let Some(shortcut) = binding {
+                out.push((name, shortcut));
+            }
+        }
+        out
+    }
+
+    /// Normalizes all configured shortcuts to canonical form (`Win+Ctrl+Alt+Shift+<Key>`),
+    /// clears blank bindings to `None`, validates syntax, and rejects duplicate bindings
+    /// across distinct actions.
+    pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
+        let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
+        for (field, slot) in [
+            ("hotkeys.toggle_window", &mut self.toggle_window),
+            ("hotkeys.toggle_system_proxy", &mut self.toggle_system_proxy),
+            ("hotkeys.toggle_tun", &mut self.toggle_tun),
+            ("hotkeys.cycle_proxy_mode", &mut self.cycle_proxy_mode),
+            ("hotkeys.restart_kernel", &mut self.restart_kernel),
+        ] {
+            if let Some(raw) = slot.take() {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let canonical = normalize_hotkey_shortcut_for_field(field, &raw)?;
+                if let Some(existing) = seen.insert(canonical.clone(), field) {
+                    return Err(ConfigError::InvalidField {
+                        field,
+                        value: canonical,
+                        reason: format!(
+                            "duplicate hotkey binding already assigned to `{existing}`"
+                        ),
+                    });
+                }
+                *slot = Some(canonical);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates and normalizes a global hotkey shortcut string into canonical form
+/// (`Win+Ctrl+Alt+Shift+<Key>`, for example `"Ctrl+Alt+V"` or `"Win+Alt+T"`).
+///
+/// Rules:
+/// - Requires at least one modifier (`Ctrl`, `Alt`, `Shift`, or `Win`).
+/// - Rejects duplicate modifiers, empty segments, and missing or multiple primary keys.
+/// - Accepts `A`–`Z`, `0`–`9`, `F1`–`F12`, and standard navigation keys (`Space`, `Tab`,
+///   `Enter`, `Escape`, `Backspace`, `Insert`, `Delete`, `Home`, `End`, `PageUp`,
+///   `PageDown`, `Up`, `Down`, `Left`, `Right`).
+pub fn normalize_hotkey_shortcut(raw: &str) -> Result<String, ConfigError> {
+    normalize_hotkey_shortcut_for_field("hotkeys", raw)
+}
+
+fn normalize_hotkey_shortcut_for_field(
+    field: &'static str,
+    raw: &str,
+) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: raw.to_owned(),
+            reason: "hotkey shortcut must not be empty".into(),
+        });
+    }
+
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_win = false;
+    let mut primary_key: Option<String> = None;
+
+    for segment in trimmed.split('+') {
+        let token = segment.trim();
+        if token.is_empty() {
+            return Err(ConfigError::InvalidField {
+                field,
+                value: raw.to_owned(),
+                reason: "hotkey shortcut contains an empty '+' segment".into(),
+            });
+        }
+
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => {
+                if has_ctrl {
+                    return Err(ConfigError::InvalidField {
+                        field,
+                        value: raw.to_owned(),
+                        reason: "duplicate modifier `Ctrl`".into(),
+                    });
+                }
+                has_ctrl = true;
+            }
+            "alt" | "option" => {
+                if has_alt {
+                    return Err(ConfigError::InvalidField {
+                        field,
+                        value: raw.to_owned(),
+                        reason: "duplicate modifier `Alt`".into(),
+                    });
+                }
+                has_alt = true;
+            }
+            "shift" => {
+                if has_shift {
+                    return Err(ConfigError::InvalidField {
+                        field,
+                        value: raw.to_owned(),
+                        reason: "duplicate modifier `Shift`".into(),
+                    });
+                }
+                has_shift = true;
+            }
+            "win" | "super" | "meta" | "cmd" | "command" => {
+                if has_win {
+                    return Err(ConfigError::InvalidField {
+                        field,
+                        value: raw.to_owned(),
+                        reason: "duplicate modifier `Win`".into(),
+                    });
+                }
+                has_win = true;
+            }
+            _ => {
+                if primary_key.is_some() {
+                    return Err(ConfigError::InvalidField {
+                        field,
+                        value: raw.to_owned(),
+                        reason: "hotkey shortcut must contain exactly one primary key".into(),
+                    });
+                }
+                let canonical_key =
+                    normalize_primary_key(token).ok_or_else(|| ConfigError::InvalidField {
+                        field,
+                        value: raw.to_owned(),
+                        reason: format!("unsupported hotkey key `{token}`"),
+                    })?;
+                primary_key = Some(canonical_key);
+            }
+        }
+    }
+
+    if !(has_ctrl || has_alt || has_shift || has_win) {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: raw.to_owned(),
+            reason: "hotkey shortcut must include at least one modifier (Ctrl, Alt, Shift, or Win)"
+                .into(),
+        });
+    }
+
+    let key = primary_key.ok_or_else(|| ConfigError::InvalidField {
+        field,
+        value: raw.to_owned(),
+        reason: "hotkey shortcut must include a primary key after modifiers".into(),
+    })?;
+
+    let mut parts = Vec::with_capacity(5);
+    if has_win {
+        parts.push("Win".to_owned());
+    }
+    if has_ctrl {
+        parts.push("Ctrl".to_owned());
+    }
+    if has_alt {
+        parts.push("Alt".to_owned());
+    }
+    if has_shift {
+        parts.push("Shift".to_owned());
+    }
+    parts.push(key);
+    Ok(parts.join("+"))
+}
+
+fn normalize_primary_key(token: &str) -> Option<String> {
+    if token.len() == 1 {
+        let ch = token.chars().next()?;
+        if ch.is_ascii_alphabetic() {
+            return Some(ch.to_ascii_uppercase().to_string());
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch.to_string());
+        }
+        return None;
+    }
+
+    let lower = token.to_ascii_lowercase();
+    if let Some(num_str) = lower.strip_prefix('f') {
+        if !num_str.is_empty()
+            && !num_str.starts_with('0')
+            && num_str.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(num) = num_str.parse::<u8>()
+            && (1..=12).contains(&num)
+        {
+            return Some(format!("F{num}"));
+        }
+        return None;
+    }
+
+    let named = match lower.as_str() {
+        "space" => "Space",
+        "tab" => "Tab",
+        "enter" | "return" => "Enter",
+        "esc" | "escape" => "Escape",
+        "backspace" => "Backspace",
+        "insert" | "ins" => "Insert",
+        "delete" | "del" => "Delete",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "pgup" => "PageUp",
+        "pagedown" | "pgdn" => "PageDown",
+        "up" => "Up",
+        "down" => "Down",
+        "left" => "Left",
+        "right" => "Right",
+        _ => return None,
+    };
+    Some(named.to_owned())
+}
+
+/// Opt-in Mihomo external TCP controller settings persisted in `settings.toml`.
+///
+/// By default Verve controls Mihomo strictly over a local Named Pipe / UDS control
+/// socket and leaves TCP external control disabled (`enabled = false`). When enabled,
+/// a non-empty strong `secret` (at least [`MIN_EXTERNAL_CONTROLLER_SECRET_LEN`] characters)
+/// and valid `host:port` socket address are enforced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalControllerConfig {
+    /// Whether Mihomo exposes an external HTTP/WebSocket TCP controller.
+    pub enabled: bool,
+    /// Socket address (`IP:port`, for example `"127.0.0.1:9090"` or `"[::1]:9090"`).
+    pub listen_addr: String,
+    /// Shared bearer secret required on TCP controller requests when `enabled` is `true`.
+    pub secret: String,
+    /// Allowed CORS origins (`"*"` or `http(s)://...`) injected into `external-controller-cors`.
+    pub cors_allow_origins: Vec<String>,
+    /// Whether `external-controller-cors.allow-private-network` is enabled.
+    pub cors_allow_private_network: bool,
+}
+
+impl Default for ExternalControllerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: DEFAULT_EXTERNAL_CONTROLLER_ADDR.into(),
+            secret: String::new(),
+            cors_allow_origins: Vec::new(),
+            cors_allow_private_network: false,
+        }
+    }
+}
+
+impl ExternalControllerConfig {
+    /// Normalizes fields and validates socket address, CORS origins, and secret strength.
+    pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
+        let trimmed_addr = self.listen_addr.trim();
+        let effective_addr = if trimmed_addr.is_empty() {
+            DEFAULT_EXTERNAL_CONTROLLER_ADDR
+        } else {
+            trimmed_addr
+        };
+        let parsed: SocketAddr = effective_addr
+            .parse()
+            .map_err(|_| ConfigError::InvalidField {
+                field: "external_controller.listen_addr",
+                value: self.listen_addr.clone(),
+                reason: "expected a valid IP:port socket address (for example 127.0.0.1:9090)"
+                    .into(),
+            })?;
+        if parsed.port() == 0 {
+            return Err(ConfigError::InvalidField {
+                field: "external_controller.listen_addr",
+                value: self.listen_addr.clone(),
+                reason: "external controller port must be greater than 0".into(),
+            });
+        }
+        self.listen_addr = parsed.to_string();
+
+        if self.secret.chars().any(|ch| ch.is_control()) {
+            return Err(ConfigError::InvalidField {
+                field: "external_controller.secret",
+                value: format!("<redacted len={}>", self.secret.chars().count()),
+                reason: "secret must not contain control characters".into(),
+            });
+        }
+
+        if self.enabled {
+            validate_controller_secret(&self.secret)?;
+        }
+
+        let cleaned_origins = clean_string_list(&self.cors_allow_origins);
+        for origin in &cleaned_origins {
+            if !is_valid_cors_origin(origin) {
+                return Err(ConfigError::InvalidField {
+                    field: "external_controller.cors_allow_origins",
+                    value: origin.clone(),
+                    reason: "CORS origin must be `*` or start with `http://` or `https://`".into(),
+                });
+            }
+        }
+        self.cors_allow_origins = cleaned_origins;
+
+        Ok(())
+    }
+
+    /// Returns a diagnostic-safe copy with any non-empty `secret` replaced by [`REDACTED_PLACEHOLDER`].
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        if !copy.secret.is_empty() {
+            copy.secret = REDACTED_PLACEHOLDER.to_owned();
+        }
+        copy
+    }
+}
+
+fn validate_controller_secret(secret: &str) -> Result<(), ConfigError> {
+    let char_count = secret.chars().count();
+    let redacted_len = format!("<redacted len={char_count}>");
+
+    if secret.trim().is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "external_controller.secret",
+            value: redacted_len,
+            reason: "secret must not be empty when external controller is enabled".into(),
+        });
+    }
+    if secret.trim() != secret {
+        return Err(ConfigError::InvalidField {
+            field: "external_controller.secret",
+            value: redacted_len,
+            reason: "secret must not have leading or trailing whitespace".into(),
+        });
+    }
+    if char_count < MIN_EXTERNAL_CONTROLLER_SECRET_LEN {
+        return Err(ConfigError::InvalidField {
+            field: "external_controller.secret",
+            value: redacted_len,
+            reason: format!(
+                "secret must be at least {MIN_EXTERNAL_CONTROLLER_SECRET_LEN} characters when external controller is enabled"
+            ),
+        });
+    }
+    let unique_chars: HashSet<char> = secret.chars().collect();
+    if unique_chars.len() < 2 {
+        return Err(ConfigError::InvalidField {
+            field: "external_controller.secret",
+            value: redacted_len,
+            reason: "secret is too weak (must contain at least 2 distinct characters)".into(),
+        });
+    }
+    let lower = secret.to_ascii_lowercase();
+    if WEAK_CONTROLLER_SECRETS.contains(&lower.as_str()) {
+        return Err(ConfigError::InvalidField {
+            field: "external_controller.secret",
+            value: redacted_len,
+            reason: "secret is too weak (common placeholder value rejected)".into(),
+        });
+    }
+    Ok(())
+}
+
+fn is_valid_cors_origin(origin: &str) -> bool {
+    if origin == "*" {
+        return true;
+    }
+    if origin.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    {
+        return !rest.is_empty();
+    }
+    false
+}
 
 /// DNS override configuration persisted in `settings.toml`.
 ///
@@ -213,6 +648,33 @@ impl DnsConfig {
 
         Ok(())
     }
+
+    /// Returns a diagnostic-safe copy with credentials/tokens scrubbed from DNS URLs and `raw_yaml`.
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.default_nameserver = copy
+            .default_nameserver
+            .iter()
+            .map(|entry| sanitize_url_credentials_and_query(entry))
+            .collect();
+        copy.nameserver = copy
+            .nameserver
+            .iter()
+            .map(|entry| sanitize_url_credentials_and_query(entry))
+            .collect();
+        copy.direct_nameserver = copy
+            .direct_nameserver
+            .iter()
+            .map(|entry| sanitize_url_credentials_and_query(entry))
+            .collect();
+        copy.fallback = copy
+            .fallback
+            .iter()
+            .map(|entry| sanitize_url_credentials_and_query(entry))
+            .collect();
+        copy.raw_yaml = sanitize_yaml_secrets(&copy.raw_yaml);
+        copy
+    }
 }
 
 fn clean_string_list(items: &[String]) -> Vec<String> {
@@ -328,7 +790,7 @@ pub struct SyncableConfig {
     pub tun: TunConfig,
     /// Identifier of the currently selected active profile, if any.
     pub active_profile_id: Option<String>,
-    /// Registered user profiles.
+    /// Registered user profiles (stored in display order).
     pub profiles: Vec<ProfileEntry>,
     /// Whether global declarative Merge (`overrides/global.merge.yaml`) is enabled.
     pub global_merge_enabled: bool,
@@ -354,12 +816,18 @@ pub struct SyncableConfig {
     pub dns: DnsConfig,
     /// Number of days to retain rotated application log files (`0` disables auto-cleanup).
     pub log_retention_days: u32,
+    /// Optional global desktop hotkey bindings (all unbound and disabled by default).
+    pub hotkeys: HotkeysConfig,
+    /// Opt-in Mihomo external TCP controller configuration (disabled by default).
+    pub external_controller: ExternalControllerConfig,
+    /// Whether exiting from the system tray or menu prompts for confirmation.
+    pub confirm_on_exit: bool,
 }
 
 impl Default for SyncableConfig {
     fn default() -> Self {
         Self {
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: CURRENT_SYNCABLE_SCHEMA_VERSION,
             proxy_mode: "rule".into(),
             mixed_port: 7897,
             allow_lan: false,
@@ -383,6 +851,9 @@ impl Default for SyncableConfig {
             auto_close_connections: false,
             dns: DnsConfig::default(),
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
+            hotkeys: HotkeysConfig::default(),
+            external_controller: ExternalControllerConfig::default(),
+            confirm_on_exit: false,
         }
     }
 }
@@ -390,9 +861,21 @@ impl Default for SyncableConfig {
 impl SyncableConfig {
     /// Parses `settings.toml`, migrating older schema versions forward if necessary.
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
-        let mut config: Self = parse_and_migrate_toml(raw, migrate_syncable_v0)?;
-        config.normalize_and_validate()?;
+        let (config, _report) = Self::from_toml_str_with_report(raw)?;
         Ok(config)
+    }
+
+    /// Parses `settings.toml`, migrating older schema versions forward step-by-step and
+    /// returning both the validated configuration and its [`MigrationReport`].
+    pub fn from_toml_str_with_report(raw: &str) -> Result<(Self, MigrationReport), ConfigError> {
+        let (mut config, report): (Self, MigrationReport) = parse_and_migrate_toml(
+            SchemaDomain::Syncable,
+            raw,
+            CURRENT_SYNCABLE_SCHEMA_VERSION,
+            migrate_syncable_step,
+        )?;
+        config.normalize_and_validate()?;
+        Ok((config, report))
     }
 
     /// Validates and serializes this configuration into a TOML string.
@@ -402,9 +885,83 @@ impl SyncableConfig {
         Ok(toml::to_string_pretty(&normalized)?)
     }
 
+    /// Reorders `self.profiles` in place to match `ordered_ids`.
+    ///
+    /// `ordered_ids` must be an exact permutation of existing profile identifiers (no duplicates,
+    /// no unknown identifiers, and no missing identifiers).
+    pub fn reorder_profiles(&mut self, ordered_ids: &[String]) -> Result<(), ConfigError> {
+        let mut seen = HashSet::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            if !seen.insert(id.as_str()) {
+                return Err(ConfigError::InvalidField {
+                    field: "ordered_ids",
+                    value: id.clone(),
+                    reason: "ordered_ids contains duplicate profile identifiers".into(),
+                });
+            }
+        }
+
+        let existing: HashSet<&str> = self.profiles.iter().map(|p| p.id.as_str()).collect();
+        for id in ordered_ids {
+            if !existing.contains(id.as_str()) {
+                return Err(ConfigError::InvalidField {
+                    field: "ordered_ids",
+                    value: id.clone(),
+                    reason: "ordered_ids references an unknown profile identifier".into(),
+                });
+            }
+        }
+
+        if ordered_ids.len() != self.profiles.len() {
+            return Err(ConfigError::InvalidField {
+                field: "ordered_ids",
+                value: format!("{} of {} profiles", ordered_ids.len(), self.profiles.len()),
+                reason: "ordered_ids must include every existing profile identifier exactly once"
+                    .into(),
+            });
+        }
+
+        let mut by_id: HashMap<String, ProfileEntry> = self
+            .profiles
+            .drain(..)
+            .map(|entry| (entry.id.clone(), entry))
+            .collect();
+        for id in ordered_ids {
+            if let Some(entry) = by_id.remove(id) {
+                self.profiles.push(entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a diagnostic-safe copy of this configuration with secrets, tokens, and
+    /// subscription URLs replaced by [`REDACTED_PLACEHOLDER`].
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.external_controller = self.external_controller.sanitized();
+        copy.dns = self.dns.sanitized();
+        copy.default_delay_test_url =
+            sanitize_url_credentials_and_query(&self.default_delay_test_url);
+        for profile in &mut copy.profiles {
+            if let ProfileSource::Remote { url, .. } = &mut profile.source
+                && !url.is_empty()
+            {
+                *url = REDACTED_PLACEHOLDER.to_owned();
+            }
+        }
+        copy
+    }
+
+    /// Serializes a redacted diagnostic TOML representation of this configuration without
+    /// leaking controller secrets, subscription URLs, or DNS credentials.
+    pub fn to_sanitized_toml_string(&self) -> Result<String, ConfigError> {
+        let sanitized = self.sanitized();
+        Ok(toml::to_string_pretty(&sanitized)?)
+    }
+
     /// Normalizes canonical string fields and validates invariants.
     pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
-        self.schema_version = CURRENT_SCHEMA_VERSION;
+        self.schema_version = CURRENT_SYNCABLE_SCHEMA_VERSION;
         self.proxy_mode = normalize_proxy_mode(&self.proxy_mode)?;
         if self.mixed_port == 0 {
             return Err(ConfigError::InvalidField {
@@ -445,6 +1002,8 @@ impl SyncableConfig {
                 reason: format!("log_retention_days must be at most {MAX_LOG_RETENTION_DAYS}"),
             });
         }
+        self.hotkeys.normalize_and_validate()?;
+        self.external_controller.normalize_and_validate()?;
 
         for profile in &mut self.profiles {
             if profile.id.trim().is_empty() {
@@ -504,10 +1063,19 @@ impl SyncableConfig {
     }
 }
 
-fn migrate_syncable_v0(_table: &mut toml::Table) -> Result<(), ConfigError> {
-    // v0 -> v1: missing fields fall back to SyncableConfig::default() during deserialization,
-    // and `schema_version` is upgraded deterministically to CURRENT_SCHEMA_VERSION.
-    Ok(())
+fn migrate_syncable_step(from_version: u32, _table: &mut toml::Table) -> Result<(), ConfigError> {
+    match from_version {
+        0 => {
+            // v0 -> v1: missing fields fall back to SyncableConfig::default() during
+            // deserialization, and `schema_version` is upgraded deterministically to 1.
+            Ok(())
+        }
+        other => Err(ConfigError::UnsupportedSchemaVersion {
+            domain: SchemaDomain::Syncable,
+            found: other,
+            max_supported: CURRENT_SYNCABLE_SCHEMA_VERSION,
+        }),
+    }
 }
 
 fn normalize_proxy_mode(raw: &str) -> Result<String, ConfigError> {
