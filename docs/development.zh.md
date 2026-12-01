@@ -77,6 +77,27 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 在并行 Git worktree 中开发时，将 `CARGO_TARGET_DIR` 指向主检出的 `target` 目录以复用增量构建缓存。
 
+<a id="mihomo-sidecar"></a>
+
+## 锁定版本的 Mihomo 侧车
+
+Verve 在 [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json) 中统一锁定官方 `MetaCubeX/mihomo` 发布版本、各平台产物与 SHA-256 校验和。本地运行桌面端前，先拉取并校验同目录侧车到 `target/debug`：
+
+```powershell
+# Windows (PowerShell)
+./scripts/fetch-mihomo.ps1
+# 指定输出目录或仅校验已有侧车版本
+./scripts/fetch-mihomo.ps1 -OutDir target/release
+./scripts/fetch-mihomo.ps1 -VerifyOnly
+```
+
+```sh
+# macOS / Linux
+./scripts/fetch-mihomo.sh
+```
+
+拉取脚本会在解压前严格校验下载归档的 SHA-256 摘要，原子落盘后通过 `mihomo -v` 验证版本。发布打包复用同一脚本并将 `mihomo.exe` / `mihomo` 与 `verve-app` 同目录打包作为内置侧车。运行时内核探测优先级为：（1）`local.mihomo_binary_path` 显式路径（可在 **设置 > 内核与覆写** 配置）、（2）`VERVE_MIHOMO_BIN` 环境变量、（3）当前可执行文件同目录的内置侧车、（4）系统 `PATH` 与平台默认安装路径。
+
 <a id="local-checks"></a>
 
 ## 本地检查

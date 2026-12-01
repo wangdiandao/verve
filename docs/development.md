@@ -77,6 +77,27 @@ Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in 
 
 When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main checkout's `target` directory to reuse incremental build artifacts.
 
+<a id="mihomo-sidecar"></a>
+
+## Pinned Mihomo sidecar
+
+Verve pins official `MetaCubeX/mihomo` release assets and SHA-256 checksums in [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json). Fetch and verify the sibling sidecar into `target/debug` before local desktop runs:
+
+```powershell
+# Windows (PowerShell)
+./scripts/fetch-mihomo.ps1
+# Custom output directory or verification-only check
+./scripts/fetch-mihomo.ps1 -OutDir target/release
+./scripts/fetch-mihomo.ps1 -VerifyOnly
+```
+
+```sh
+# macOS / Linux
+./scripts/fetch-mihomo.sh
+```
+
+Both scripts strictly verify the downloaded archive's SHA-256 digest against `scripts/mihomo-sidecar.json` before extraction, install atomically, and check `mihomo -v`. Release packaging invokes the same script with the release output directory so `mihomo.exe` / `mihomo` ships alongside `verve-app` as a sibling sidecar. At runtime, binary resolution prioritizes: (1) explicit `local.mihomo_binary_path` (configurable in **Settings > Kernel & Overrides**), (2) `VERVE_MIHOMO_BIN`, (3) the sibling sidecar next to the executable, and (4) `PATH` / platform standard install paths.
+
 <a id="local-checks"></a>
 
 ## Local checks

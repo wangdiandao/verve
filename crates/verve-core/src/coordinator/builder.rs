@@ -603,7 +603,7 @@ impl MihomoCoordinatorBuilder {
         );
         let coord_config = CoordinatorConfig {
             control_endpoint,
-            kernel_binary_path: discovered,
+            kernel_binary_path: self.binary_path,
             startup_timeout: self.startup_timeout,
             command_buffer_capacity: self.command_buffer_capacity,
             traffic_history_capacity: self.traffic_history_capacity,

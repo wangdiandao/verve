@@ -562,6 +562,15 @@ settings:
     apply: "应用外部控制设置"
     saved_toast: "外部 TCP 控制器设置已保存"
   kernel:
+    binary_title: "内核可执行文件"
+    binary_path_label: "自定义 Mihomo 路径"
+    binary_path_placeholder: "留空则自动探测"
+    binary_apply: "应用路径"
+    binary_reset: "恢复自动探测"
+    binary_source_custom: "自定义"
+    binary_source_sidecar: "内置侧车"
+    binary_source_system: "系统 PATH"
+    binary_source_missing: "未找到"
     title: "内核行为与测速"
     log_level_label: "内核日志等级"
     log_level:

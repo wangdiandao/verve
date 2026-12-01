@@ -526,27 +526,64 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    /// Persists `local.mihomo_binary_path` and updates the live preflight binary path dynamically.
+    /// Validates and persists `local.mihomo_binary_path`, updates the live preflight binary
+    /// path dynamically, and publishes updated `SettingsSlice` and `RuntimeSlice`.
     pub(super) fn handle_set_mihomo_binary_path(
         &mut self,
         binary_path: Option<PathBuf>,
     ) -> Result<(), CoreError> {
+        let normalized = match binary_path {
+            Some(raw) => {
+                let trimmed = match raw.to_str() {
+                    Some(s) => PathBuf::from(s.trim()),
+                    None => raw,
+                };
+                if trimmed.as_os_str().is_empty() {
+                    None
+                } else {
+                    if !trimmed.exists() {
+                        return Err(CoreError::InvalidInput(format!(
+                            "mihomo binary path does not exist: {}",
+                            trimmed.display()
+                        )));
+                    }
+                    if !trimmed.is_file() {
+                        return Err(CoreError::InvalidInput(format!(
+                            "mihomo binary path is not a file: {}",
+                            trimmed.display()
+                        )));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => None,
+        };
+
         let mut candidate = self.local.clone();
-        candidate.mihomo_binary_path = binary_path;
+        candidate.mihomo_binary_path = normalized;
         candidate.normalize_and_validate()?;
 
         self.local = candidate;
         self.config_manager.save_local(&self.local)?;
 
-        if let Some(resolved) = self.resolve_kernel_binary() {
-            self.config.kernel_binary_path = Some(resolved.clone());
-            self.notify_binary_path_updated(&resolved);
+        // Clear any previous startup/override path when resetting to auto-detect so discovery
+        // evaluates sibling sidecar and system PATH freshly.
+        if self.local.mihomo_binary_path.is_none() {
+            self.config.kernel_binary_path = None;
+        }
+
+        let resolution = self.resolve_kernel_binary_resolution();
+        if let Some(resolved) = resolution.path() {
+            self.notify_binary_path_updated(resolved);
         } else {
-            self.config.kernel_binary_path = self.local.mihomo_binary_path.clone();
+            self.notify_binary_path_updated(std::path::Path::new("mihomo"));
         }
 
         self.snapshots.publish_settings(|settings| {
             settings.local = self.local.clone();
+        });
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.kernel_binary = resolution;
         });
         Ok(())
     }

@@ -33,8 +33,8 @@ use verve_core::kernel::{
 use verve_core::sync::InMemoryBackupBackend;
 use verve_core::sys::{AutoLaunchBackend, InMemoryAutoLaunchBackend, InMemorySystemProxyBackend};
 use verve_core::{
-    AppCoordinator, CoordinatorConfig, CoreError, ServiceControlAction, ServiceControlBackend,
-    ServiceStatus, StaticUpdateChecker, UpdateCheckResult,
+    AppCoordinator, CoordinatorConfig, CoreError, MihomoBinaryResolution, ServiceControlAction,
+    ServiceControlBackend, ServiceStatus, StaticUpdateChecker, UpdateCheckResult,
 };
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, SEED_COLOR_PRESETS, build_material_theme, init_ui_kit,
@@ -1060,6 +1060,72 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
                     .syncable
                     .default_delay_test_timeout_ms
                     == 3_500
+            })
+        },
+    );
+
+    // 1b. Kernel Binary card: missing path surfaces inline error; valid file persists Custom
+    //     resolution; reset reverts to auto-detect.
+    let missing_bin = export_dir.path().join("missing-mihomo.exe");
+    let custom_bin = export_dir.path().join("custom-mihomo.exe");
+    std::fs::write(&custom_bin, b"stub-mihomo").expect("write custom stub binary");
+
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| {
+            v.set_kernel_binary_path_draft(missing_bin.to_string_lossy().into_owned(), window, cx);
+            v.apply_kernel_binary_path(window, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "missing kernel binary path reports inline error",
+        |cx| cx.read(|cx| settings_view.read(cx).kernel_binary_error().is_some()),
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| {
+            v.set_kernel_binary_path_draft(custom_bin.to_string_lossy().into_owned(), window, cx);
+            v.apply_kernel_binary_path(window, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "valid custom kernel binary path persisted and reflected in runtime slice",
+        |cx| {
+            cx.read(|cx| {
+                settings_view.read(cx).kernel_binary_error().is_none()
+                    && store.read(cx).settings().local.mihomo_binary_path.as_ref()
+                        == Some(&custom_bin)
+                    && store.read(cx).runtime().kernel_binary
+                        == MihomoBinaryResolution::Custom(custom_bin.clone())
+            })
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        settings_view.update(cx, |v, cx| v.reset_kernel_binary_path(window, cx));
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "kernel binary path reset back to auto-detect",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).settings().local.mihomo_binary_path.is_none()
+                    && store.read(cx).runtime().kernel_binary
+                        != MihomoBinaryResolution::Custom(custom_bin.clone())
             })
         },
     );

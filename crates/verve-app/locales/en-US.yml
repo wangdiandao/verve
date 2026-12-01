@@ -562,6 +562,15 @@ settings:
     apply: "Apply Controller Settings"
     saved_toast: "External controller settings saved"
   kernel:
+    binary_title: "Kernel Binary"
+    binary_path_label: "Custom Mihomo Path"
+    binary_path_placeholder: "Auto-detect when empty"
+    binary_apply: "Apply Path"
+    binary_reset: "Auto-Detect"
+    binary_source_custom: "Custom"
+    binary_source_sidecar: "Bundled Sidecar"
+    binary_source_system: "System PATH"
+    binary_source_missing: "Not Found"
     title: "Kernel Behavior & Probing"
     log_level_label: "Kernel Log Level"
     log_level:

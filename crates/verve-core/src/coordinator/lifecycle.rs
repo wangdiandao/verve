@@ -1,16 +1,17 @@
 //! Kernel process lifecycle, transactional reload/rollback, crash watchdog, boot sequence, and shutdown.
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use verve_compiler::{CommittedConfig, CompilerPipeline};
+use verve_config::LocalMachineConfig;
 use verve_kernel::{
     DaemonIpcSupervisor, DirectProcessSupervisor, KernelError, KernelSupervisor, ProxyKernel,
     ProxyTopology,
 };
-use verve_kernel_mihomo::discover_mihomo_binary;
+use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 
 use crate::coordinator::network::probe_service_status;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
@@ -50,8 +51,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.local = local.clone();
         self.sync_supervisor_kind(local.service_mode_enabled);
 
-        let bin_path = self
-            .resolve_kernel_binary()
+        let resolution = self.resolve_kernel_binary_resolution();
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.kernel_binary = resolution.clone();
+        });
+        let bin_path = resolution
+            .into_path()
             .ok_or(CoreError::KernelBinaryNotFound)?;
         self.notify_binary_path_updated(&bin_path);
 
@@ -362,18 +367,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         };
     }
 
+    pub(super) fn resolve_kernel_binary_resolution(&self) -> MihomoBinaryResolution {
+        resolve_kernel_binary_resolution_for(&self.local, self.config.kernel_binary_path.as_deref())
+    }
+
     pub(super) fn resolve_kernel_binary(&self) -> Option<PathBuf> {
-        if let Some(ref local_bin) = self.local.mihomo_binary_path
-            && local_bin.is_file()
-        {
-            return Some(local_bin.clone());
-        }
-        if let Some(ref explicit) = self.config.kernel_binary_path
-            && explicit.is_file()
-        {
-            return Some(explicit.clone());
-        }
-        discover_mihomo_binary(self.local.mihomo_binary_path.as_deref())
+        self.resolve_kernel_binary_resolution().into_path()
     }
 
     pub(super) fn notify_binary_path_updated(&self, path: &std::path::Path) {
@@ -421,6 +420,25 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
         Ok(())
     }
+}
+
+/// Resolves the effective Mihomo binary path and source tier for `local` + optional explicit
+/// coordinator override.
+pub(super) fn resolve_kernel_binary_resolution_for(
+    local: &LocalMachineConfig,
+    explicit_override: Option<&Path>,
+) -> MihomoBinaryResolution {
+    if let Some(ref local_bin) = local.mihomo_binary_path
+        && local_bin.is_file()
+    {
+        return MihomoBinaryResolution::Custom(local_bin.clone());
+    }
+    if let Some(explicit) = explicit_override
+        && explicit.is_file()
+    {
+        return MihomoBinaryResolution::Custom(explicit.to_path_buf());
+    }
+    resolve_mihomo_binary(local.mihomo_binary_path.as_deref())
 }
 
 /// Checks whether `mixed_port` is currently bindable on TCP before starting the kernel or

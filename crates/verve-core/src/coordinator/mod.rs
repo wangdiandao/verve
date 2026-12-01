@@ -199,6 +199,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
 
         let initial_running = supervisor.is_running();
+        let initial_kernel_binary = lifecycle::resolve_kernel_binary_resolution_for(
+            &local,
+            config.kernel_binary_path.as_deref(),
+        );
         let initial_snapshot = AppSnapshot {
             runtime: Arc::new(RuntimeSlice {
                 revision: 0,
@@ -214,6 +218,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 tun_enabled: syncable.tun_enabled,
                 control_endpoint: Some(config.control_endpoint.clone()),
                 service_status: ServiceStatus::Unknown,
+                kernel_binary: initial_kernel_binary,
                 last_error: None,
             }),
             profiles: Arc::new(ProfilesSlice {

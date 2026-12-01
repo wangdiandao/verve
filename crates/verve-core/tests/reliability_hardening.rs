@@ -1012,3 +1012,98 @@ async fn port_precheck_fast_mode_switch_deep_link_sha256_service_dynamic_binary_
     assert_eq!(idle_handle.kernel().binary_path(), dummy_bin);
     idle_handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn set_mihomo_binary_path_validates_updates_dynamic_kernel_and_resets_to_auto_detect() {
+    use verve_core::MihomoBinaryResolution;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_bin = dir.path().join("custom-mihomo.exe");
+    std::fs::write(&custom_bin, b"stub-mihomo-binary").expect("write stub binary");
+    let missing_bin = dir.path().join("does-not-exist-mihomo.exe");
+
+    let mut handle = MihomoCoordinatorBuilder::new(dir.path())
+        .system_proxy_backend(Arc::new(InMemorySystemProxyBackend::default()))
+        .spawn_or_idle()
+        .expect("spawn_or_idle must succeed");
+
+    // 1. Non-existent path must be rejected with InvalidInput and leave local.toml untouched.
+    let err = handle
+        .bus()
+        .set_mihomo_binary_path(Some(missing_bin))
+        .await
+        .expect_err("non-existent path must fail validation");
+    assert!(
+        matches!(err, CoreError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+    assert!(
+        handle
+            .snapshot()
+            .settings
+            .local
+            .mihomo_binary_path
+            .is_none()
+    );
+
+    // 2. Directory path must also be rejected.
+    let dir_err = handle
+        .bus()
+        .set_mihomo_binary_path(Some(dir.path().to_path_buf()))
+        .await
+        .expect_err("directory path must fail validation");
+    assert!(
+        matches!(dir_err, CoreError::InvalidInput(_)),
+        "expected InvalidInput for directory, got {dir_err:?}"
+    );
+
+    // 3. Valid file path persists to local.toml, updates DynamicMihomoKernel, and publishes snapshots.
+    handle
+        .bus()
+        .set_mihomo_binary_path(Some(custom_bin.clone()))
+        .await
+        .expect("valid custom binary path must succeed");
+    assert_eq!(handle.kernel().binary_path(), custom_bin);
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.settings.local.mihomo_binary_path.as_ref(),
+        Some(&custom_bin)
+    );
+    assert_eq!(
+        snap.runtime.kernel_binary,
+        MihomoBinaryResolution::Custom(custom_bin.clone())
+    );
+
+    let reloaded = ConfigManager::open(dir.path())
+        .expect("reopen config")
+        .load_local()
+        .expect("load local");
+    assert_eq!(reloaded.mihomo_binary_path.as_ref(), Some(&custom_bin));
+
+    // 4. Resetting with None clears local.toml and reverts runtime resolution to auto-detect.
+    handle
+        .bus()
+        .set_mihomo_binary_path(None)
+        .await
+        .expect("resetting binary path to auto-detect must succeed");
+    let snap_after = handle.snapshot();
+    assert!(snap_after.settings.local.mihomo_binary_path.is_none());
+    assert_ne!(
+        snap_after.runtime.kernel_binary,
+        MihomoBinaryResolution::Custom(custom_bin.clone()),
+        "resetting to auto-detect must no longer resolve to cleared custom path"
+    );
+    assert_ne!(
+        handle.kernel().binary_path(),
+        custom_bin,
+        "DynamicMihomoKernel must no longer retain cleared custom path"
+    );
+
+    let reloaded_after = ConfigManager::open(dir.path())
+        .expect("reopen config")
+        .load_local()
+        .expect("load local");
+    assert!(reloaded_after.mihomo_binary_path.is_none());
+
+    handle.shutdown().await.unwrap();
+}

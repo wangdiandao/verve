@@ -308,6 +308,16 @@ impl CommandDispatcher {
         });
     }
 
+    /// Validates and persists an explicit Mihomo kernel binary path override on Tokio and awaits completion.
+    pub async fn request_set_mihomo_binary_path(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_mihomo_binary_path(path).await })
+            .await
+    }
+
     /// Validates and persists TUN parameters and device interface name.
     pub fn update_tun_settings(&self, tun: TunConfig, tun_interface_name: Option<String>) {
         let bus = self.bus.clone();

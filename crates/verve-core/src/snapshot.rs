@@ -12,6 +12,7 @@ use verve_kernel::{
     ClosedConnectionInfo, ConnectionInfo, ControlEndpoint, LogEntry, ProxyGroup, ProxyMode,
     ProxyNode, ProxyProviderInfo, RuleEntry, RuleProviderInfo, TrafficSample,
 };
+use verve_kernel_mihomo::MihomoBinaryResolution;
 
 mod serde_arc {
     use std::sync::Arc;
@@ -115,6 +116,9 @@ pub struct RuntimeSlice {
     pub control_endpoint: Option<ControlEndpoint>,
     /// Last probed availability status of the privileged `verve-service` daemon.
     pub service_status: ServiceStatus,
+    /// Resolved Mihomo kernel executable path and discovery source tier.
+    #[serde(default)]
+    pub kernel_binary: MihomoBinaryResolution,
     /// Most recent runtime/lifecycle error message, if any.
     pub last_error: Option<String>,
 }
@@ -136,6 +140,7 @@ impl Default for RuntimeSlice {
             tun_enabled: defaults.tun_enabled,
             control_endpoint: None,
             service_status: ServiceStatus::Unknown,
+            kernel_binary: MihomoBinaryResolution::NotFound,
             last_error: None,
         }
     }

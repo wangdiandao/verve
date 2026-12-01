@@ -52,6 +52,7 @@ pub use updater::{
     StaticUpdateChecker, UpdateCheckResult, UpdateChecker, is_newer_semver,
 };
 pub use verve_kernel::ClosedConnectionInfo;
+pub use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 pub use {
     verve_compiler as compiler, verve_config as config, verve_kernel as kernel,
     verve_kernel_mihomo as kernel_mihomo, verve_protocol as protocol, verve_sync as sync,
