@@ -840,6 +840,11 @@ impl OverviewView {
             } else {
                 settings.syncable.default_delay_test_url.clone()
             };
+            let delay_timeout = if settings.syncable.default_delay_test_timeout_ms > 0 {
+                Duration::from_millis(settings.syncable.default_delay_test_timeout_ms)
+            } else {
+                DEFAULT_DELAY_TIMEOUT
+            };
 
             let probe_commands = self.commands.clone();
             let probe_target = current_now.clone();
@@ -856,11 +861,7 @@ impl OverviewView {
             .disabled(probe_target.is_none() || !runtime.kernel_running)
             .on_activate(move |_, _| {
                 if let Some(node) = probe_target.as_ref() {
-                    probe_commands.test_delay(
-                        node.clone(),
-                        delay_url.clone(),
-                        DEFAULT_DELAY_TIMEOUT,
-                    );
+                    probe_commands.test_delay(node.clone(), delay_url.clone(), delay_timeout);
                 }
             });
 

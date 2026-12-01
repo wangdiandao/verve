@@ -18,7 +18,7 @@ use gpui::{
     Styled, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_material::MaterialRoot;
-use verve_app::features::settings::{SettingsCategory, SettingsView};
+use verve_app::features::settings::{SettingsCategory, SettingsView, WebDavTestState};
 use verve_app::{
     AppShell, CommandDispatcher, ConfirmDialogHost, ShellHandle, SideSheetHost, TelemetrySource,
     UiStore,
@@ -30,10 +30,11 @@ use verve_core::kernel::{
     KernelSupervisor, ProviderKind, ProxyKernel, ProxyTopology, RemoteKernelStatus, RuleSnapshot,
     ServiceIpcClient, TelemetryKind, TelemetryStream,
 };
+use verve_core::sync::InMemoryBackupBackend;
 use verve_core::sys::{AutoLaunchBackend, InMemoryAutoLaunchBackend, InMemorySystemProxyBackend};
 use verve_core::{
     AppCoordinator, CoordinatorConfig, CoreError, ServiceControlAction, ServiceControlBackend,
-    ServiceStatus,
+    ServiceStatus, StaticUpdateChecker, UpdateCheckResult,
 };
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, SEED_COLOR_PRESETS, build_material_theme, init_ui_kit,
@@ -922,6 +923,200 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     .unwrap();
 
     cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let export_dir = tempfile::tempdir().expect("export tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let backup_backend = Arc::new(InMemoryBackupBackend::new());
+    let updater = Arc::new(StaticUpdateChecker::new(UpdateCheckResult {
+        current_version: "0.0.4".into(),
+        latest_version: "0.0.5".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.0.5".into(),
+        release_notes: Some("0.0.5 release".into()),
+        published_at: None,
+    }));
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-v005"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                service_control_backend: Some(Arc::new(MockServiceControlBackend::default())),
+                service_ipc_client: Some(Arc::new(MockServiceIpcClient::new(true))),
+                backup_backend: Some(backup_backend.clone()),
+                update_checker: Some(updater),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        verve_editor::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
+    let sheet_slot: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
+    let confirm_slot: Rc<RefCell<Option<Entity<ConfirmDialogHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let sheet_slot_init = Rc::clone(&sheet_slot);
+    let confirm_slot_init = Rc::clone(&confirm_slot);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+
+    let window = cx
+        .update(|cx| {
+            let opts = window_options_with_size(1100.0, 760.0, cx);
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+                let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
+                let sheet_host = shell.read(cx).sheet_host().clone();
+                let confirm_host = shell.read(cx).confirm_host().clone();
+                let settings = cx
+                    .new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
+                *view_slot_init.borrow_mut() = Some(settings.clone());
+                *sheet_slot_init.borrow_mut() = Some(sheet_host.clone());
+                *confirm_slot_init.borrow_mut() = Some(confirm_host.clone());
+                cx.new(|_| SettingsTestHost {
+                    settings,
+                    sheet_host,
+                    confirm_host,
+                })
+            })
+        })
+        .expect("open settings test window");
+
+    let settings_view = view_slot.borrow().clone().expect("settings view");
+    let sheet_host = sheet_slot.borrow().clone().expect("sheet host");
+    let confirm_host = confirm_slot.borrow().clone().expect("confirm host");
+
+    // 1. Render all 4 categories cleanly and verify Kernel form validation + DNS YAML sheet.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
+        let _ = window.draw(cx);
+
+        settings_view.update(cx, |v, cx| {
+            v.set_delay_timeout_draft("100", window, cx);
+            assert!(!v.apply_kernel_form(window, cx));
+            assert!(v.delay_timeout_error().is_some());
+
+            v.set_delay_timeout_draft("3500", window, cx);
+            assert!(v.apply_kernel_form(window, cx));
+            assert!(v.delay_timeout_error().is_none());
+
+            v.apply_dns_safe_defaults(window, cx);
+            v.open_dns_yaml_sheet(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(sheet_host.read(cx).is_open(cx));
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "delay timeout 3500 persisted",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .settings()
+                    .syncable
+                    .default_delay_test_timeout_ms
+                    == 3_500
+            })
+        },
+    );
+
+    // 2. General category with silent start + Maintenance category with local backup, WebDAV, updates, reset.
+    let backup_file = export_dir.path().join("ui-export.verve-backup");
+    let backup_file_str = backup_file.to_string_lossy().into_owned();
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::General, cx));
+        let _ = window.draw(cx);
+
+        settings_view.update(cx, |v, cx| {
+            v.select_category(SettingsCategory::Maintenance, cx)
+        });
+        let _ = window.draw(cx);
+
+        settings_view.update(cx, |v, cx| {
+            v.set_local_backup_drafts("ui-vault-pass", backup_file_str.clone(), window, cx);
+            assert!(v.export_local_backup(window, cx));
+
+            v.set_webdav_drafts("https://dav.example.com/dav", "cloud-pass", window, cx);
+            assert!(v.test_webdav_connection(window, cx));
+            assert!(v.backup_webdav_now(window, cx));
+            v.check_for_updates(window, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "local backup file exported, WebDAV tested & backed up, update check completed",
+        |cx| {
+            backup_file.is_file()
+                && backup_backend.len() == 1
+                && cx.read(|cx| {
+                    let view = settings_view.read(cx);
+                    *view.webdav_test_state() == WebDavTestState::Ok
+                        && view.update_check_result().is_some_and(|r| r.has_update)
+                })
+        },
+    );
+
+    // 3. Open WebDAV History SideSheet and Reset Default Settings confirmation dialog.
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.open_webdav_history_sheet(window, cx));
+        let _ = window.draw(cx);
+        assert!(sheet_host.read(cx).is_open(cx));
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+
+        settings_view.update(cx, |v, cx| v.request_reset_default_settings(window, cx));
+        let _ = window.draw(cx);
+        assert!(confirm_host.read(cx).is_open(cx));
+
         window.remove_window();
     })
     .unwrap();

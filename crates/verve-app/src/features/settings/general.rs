@@ -270,6 +270,16 @@ impl SettingsView {
             autolaunch_commands.set_auto_launch(enabled);
         });
 
+        let silent_commands = self.commands.clone();
+        let silent_start_switch = SwitchTile::new(
+            "settings-silent-start",
+            rust_i18n::t!("settings.machine.silent_start").into_owned(),
+            local.silent_start,
+        )
+        .on_change(move |enabled, _, _| {
+            silent_commands.set_silent_start(enabled);
+        });
+
         verve_ui_kit::SectionCard::new()
             .title(rust_i18n::t!("settings.general.title").into_owned())
             .child(
@@ -287,5 +297,6 @@ impl SettingsView {
                     .child(locale_selector),
             )
             .child(auto_launch_switch)
+            .child(silent_start_switch)
     }
 }

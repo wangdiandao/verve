@@ -4,11 +4,12 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use verve_core::config::{ProfileEntry, TunConfig};
+use verve_core::config::{DnsConfig, ProfileEntry, TunConfig, WebDavConfig};
 use verve_core::kernel::{ProviderKind, ProxyMode};
+use verve_core::sync::BackupMeta;
 use verve_core::{
-    BatchRefreshResult, CommandBus, CoreError, OverrideCompileReport, OverrideTarget,
-    ServiceControlAction,
+    AppDirectories, BatchRefreshResult, CommandBus, CoreError, OverrideCompileReport,
+    OverrideTarget, ServiceControlAction, UpdateCheckResult,
 };
 
 /// Transient user-facing notification forwarded to shell snackbars.
@@ -529,6 +530,184 @@ impl CommandDispatcher {
     pub async fn request_add_quick_rule(&self, rule: String) -> Result<(), CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.add_quick_rule(rule).await })
+            .await
+    }
+
+    /// Updates kernel behavior settings (`log_level`, `unified_delay`, `auto_close_connections`,
+    /// default delay probe URL and timeout).
+    pub fn update_kernel_settings(
+        &self,
+        log_level: impl Into<String>,
+        unified_delay: bool,
+        auto_close_connections: bool,
+        default_delay_test_url: impl Into<String>,
+        default_delay_test_timeout_ms: u64,
+    ) {
+        let bus = self.bus.clone();
+        let log_level = log_level.into();
+        let default_delay_test_url = default_delay_test_url.into();
+        self.spawn_unit("update_kernel_settings", async move {
+            bus.update_kernel_settings(
+                log_level,
+                unified_delay,
+                auto_close_connections,
+                default_delay_test_url,
+                default_delay_test_timeout_ms,
+            )
+            .await
+        });
+    }
+
+    /// Validates and persists DNS override settings (`form` or `yaml` mode).
+    pub fn update_dns_settings(&self, dns: DnsConfig) {
+        let bus = self.bus.clone();
+        self.spawn_unit("update_dns_settings", async move {
+            bus.update_dns_settings(dns).await
+        });
+    }
+
+    /// Validates and persists DNS override settings on Tokio and awaits completion.
+    pub async fn request_update_dns_settings(&self, dns: DnsConfig) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.update_dns_settings(dns).await })
+            .await
+    }
+
+    /// Triggers a kernel GeoIP/GeoSite database refresh and awaits completion.
+    pub async fn request_update_geodata(&self) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.update_geodata().await })
+            .await
+    }
+
+    /// Toggles silent tray startup (`local.silent_start`) and refreshes auto-launch args.
+    pub fn set_silent_start(&self, enabled: bool) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_silent_start", async move {
+            bus.set_silent_start(enabled).await
+        });
+    }
+
+    /// Updates automatic log retention days and immediately prunes expired logs.
+    pub async fn request_set_log_retention_days(&self, days: u32) -> Result<usize, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_log_retention_days(days).await })
+            .await
+    }
+
+    /// Immediately prunes expired rotated log files.
+    pub async fn request_cleanup_logs_now(&self) -> Result<usize, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.cleanup_logs_now().await })
+            .await
+    }
+
+    /// Exports an encrypted backup archive of the syncable domain to `dest_path`.
+    pub async fn request_export_local_backup(
+        &self,
+        dest_path: PathBuf,
+        passphrase: String,
+    ) -> Result<BackupMeta, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.export_local_backup(dest_path, passphrase).await })
+            .await
+    }
+
+    /// Decrypts and restores a local encrypted backup archive from `src_path`.
+    pub async fn request_restore_local_backup(
+        &self,
+        src_path: PathBuf,
+        passphrase: String,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.restore_local_backup(src_path, passphrase).await })
+            .await
+    }
+
+    /// Validates and persists machine-local WebDAV settings in `local.toml`.
+    pub fn update_webdav_settings(&self, webdav: WebDavConfig) {
+        let bus = self.bus.clone();
+        self.spawn_unit("update_webdav_settings", async move {
+            bus.update_webdav_settings(webdav).await
+        });
+    }
+
+    /// Validates and persists machine-local WebDAV settings on Tokio and awaits completion.
+    pub async fn request_update_webdav_settings(
+        &self,
+        webdav: WebDavConfig,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.update_webdav_settings(webdav).await })
+            .await
+    }
+
+    /// Tests connectivity and authentication against `webdav`.
+    pub async fn request_test_webdav_connection(
+        &self,
+        webdav: WebDavConfig,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.test_webdav_connection(webdav).await })
+            .await
+    }
+
+    /// Encrypts and uploads a new backup snapshot to the configured WebDAV backend.
+    pub async fn request_webdav_backup_now(
+        &self,
+        passphrase: Option<String>,
+    ) -> Result<BackupMeta, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.webdav_backup_now(passphrase).await })
+            .await
+    }
+
+    /// Lists available remote snapshots from WebDAV sorted newest-first.
+    pub async fn request_webdav_list_snapshots(&self) -> Result<Vec<BackupMeta>, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.webdav_list_snapshots().await })
+            .await
+    }
+
+    /// Downloads, decrypts, and restores a remote WebDAV snapshot by `id`.
+    pub async fn request_webdav_restore_snapshot(
+        &self,
+        id: String,
+        passphrase: Option<String>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.webdav_restore_snapshot(id, passphrase).await })
+            .await
+    }
+
+    /// Deletes a remote WebDAV snapshot by `id`.
+    pub async fn request_webdav_delete_snapshot(&self, id: String) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.webdav_delete_snapshot(id).await })
+            .await
+    }
+
+    /// Queries managed application directory paths (`data`, `logs`, `runtime`, `profiles`, etc.).
+    pub async fn request_get_app_directories(&self) -> Result<AppDirectories, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.get_app_directories().await })
+            .await
+    }
+
+    /// Checks GitHub Releases for a newer Verve version.
+    pub async fn request_check_for_updates(&self) -> Result<UpdateCheckResult, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.check_for_updates().await })
+            .await
+    }
+
+    /// Resets syncable settings to defaults (preserving profiles when `preserve_profiles` is `true`).
+    pub async fn request_reset_default_settings(
+        &self,
+        preserve_profiles: bool,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.reset_default_settings(preserve_profiles).await })
             .await
     }
 
