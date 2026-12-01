@@ -83,6 +83,7 @@ impl ProxyKernel for ActivityTestKernel {
                     name: "Proxy".into(),
                     kind: ProxyGroupKind::Select,
                     now: Some("hk-01".into()),
+                    fixed: None,
                     all: vec!["hk-01".into(), "DIRECT".into()],
                     hidden: false,
                 },
@@ -90,6 +91,7 @@ impl ProxyKernel for ActivityTestKernel {
                     name: "Streaming".into(),
                     kind: ProxyGroupKind::Select,
                     now: Some("hk-01".into()),
+                    fixed: None,
                     all: vec!["hk-01".into()],
                     hidden: false,
                 },
@@ -581,6 +583,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("hk-01".into()),
+                fixed: None,
                 all: vec!["hk-01".into(), "DIRECT".into()],
                 hidden: false,
             },
@@ -588,6 +591,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
                 name: "Streaming".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("hk-01".into()),
+                fixed: None,
                 all: vec!["hk-01".into()],
                 hidden: false,
             },
@@ -596,10 +600,10 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     let conns = sample_connections();
     let rule_snap = sample_rule_snapshot();
     snapshots.publish_activity(|a| {
-        a.connections = conns.clone();
-        a.rules = rule_snap.rules.clone();
-        a.rule_providers = rule_snap.providers.clone();
-        a.logs = sample_logs();
+        a.connections = Arc::new(conns.clone());
+        a.rules = Arc::new(rule_snap.rules.clone());
+        a.rule_providers = Arc::new(rule_snap.providers.clone());
+        a.logs = Arc::new(sample_logs());
     });
 
     wait_until(
@@ -701,7 +705,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
 
     // Mutate snapshot while paused: visible_connections must remain frozen at 3!
     snapshots.publish_activity(|a| {
-        a.connections.truncate(1);
+        Arc::make_mut(&mut a.connections).truncate(1);
     });
     wait_until(
         cx,
@@ -727,7 +731,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     .expect("resume connections draw");
 
     snapshots.publish_activity(|a| {
-        a.connections = conns.clone();
+        a.connections = Arc::new(conns.clone());
     });
     wait_until(
         cx,
@@ -939,7 +943,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
 
     // Push a 5th log while paused -> visible_logs must stay at 4
     snapshots.publish_activity(|a| {
-        a.logs.push_back(LogEntry {
+        Arc::make_mut(&mut a.logs).push_back(LogEntry {
             level: LogLevel::Info,
             payload: "new log while paused".into(),
             timestamp_unix_ms: 1_730_000_005_000,
@@ -974,10 +978,10 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     // 5. Render all 3 tabs across en-US / zh-CN and Light / Dark themes
     // -------------------------------------------------------------------------
     snapshots.publish_activity(|a| {
-        a.connections = conns;
-        a.rules = rule_snap.rules;
-        a.rule_providers = rule_snap.providers;
-        a.logs = sample_logs();
+        a.connections = Arc::new(conns);
+        a.rules = Arc::new(rule_snap.rules);
+        a.rule_providers = Arc::new(rule_snap.providers);
+        a.logs = Arc::new(sample_logs());
     });
     wait_until(
         cx,

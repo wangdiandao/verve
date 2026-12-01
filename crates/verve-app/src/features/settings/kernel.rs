@@ -3,12 +3,12 @@
 //! `verve-editor` SideSheet), GeoData update, active runtime preview, and kernel restart.
 
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div,
-    prelude::FluentBuilder, px,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_material::{
-    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, SwitchTile, TextField,
-    TextFieldVariant,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, SemanticTone, SwitchTile,
+    TextField, TextFieldVariant,
 };
 use gpui_material_symbols::Symbol;
 use verve_ui_kit::{SectionCard, theme_tokens};
@@ -26,6 +26,7 @@ impl SettingsView {
             .child(self.render_kernel_behavior_card(cx))
             .child(self.render_dns_override_card(cx))
             .child(self.render_geodata_runtime_card(cx))
+            .child(self.render_external_controller_card(cx))
     }
 
     fn render_kernel_behavior_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -460,5 +461,211 @@ impl SettingsView {
                     .child(preview_btn)
                     .child(restart_btn),
             )
+    }
+
+    fn render_external_controller_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
+        let saved_enabled = self
+            .store
+            .read(cx)
+            .settings()
+            .syncable
+            .external_controller
+            .enabled;
+        let expanded = self.external_controller_expanded;
+        let chevron = if expanded {
+            Symbol::EXPAND_MORE
+        } else {
+            Symbol::CHEVRON_RIGHT
+        };
+
+        let status_label = if saved_enabled {
+            rust_i18n::t!("settings.external_controller.status_enabled").into_owned()
+        } else {
+            rust_i18n::t!("settings.external_controller.status_disabled").into_owned()
+        };
+        let (badge_bg, badge_fg) = if saved_enabled {
+            (tokens.primary_container, tokens.on_primary_container)
+        } else {
+            (tokens.surface_container_high, tokens.on_surface_variant)
+        };
+
+        let toggle_view = cx.weak_entity();
+        let header = div()
+            .id("settings-ext-ctrl-header")
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                let _ = toggle_view.update(cx, |this, cx| {
+                    this.toggle_external_controller_expanded(cx);
+                });
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_color(tokens.on_surface_variant)
+                            .child(symbol_icon(chevron).size(px(20.0))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.on_surface)
+                            .child(
+                                rust_i18n::t!("settings.external_controller.title").into_owned(),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(badge_bg)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(badge_fg)
+                    .child(status_label),
+            );
+
+        let mut card = div()
+            .id("settings-ext-ctrl-card")
+            .w_full()
+            .p(px(16.0))
+            .rounded(px(16.0))
+            .bg(tokens.surface_container_low)
+            .border_1()
+            .border_color(tokens.outline_variant)
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(header);
+
+        if !expanded {
+            return card;
+        }
+
+        let inputs = self
+            .inputs
+            .as_ref()
+            .expect("settings inputs must be initialized before render");
+
+        let enable_view = cx.weak_entity();
+        let enable_switch = SwitchTile::new(
+            "settings-ext-ctrl-enabled",
+            rust_i18n::t!("settings.external_controller.enabled").into_owned(),
+            self.ext_ctrl_enabled_draft,
+        )
+        .on_change(move |enabled, _, cx| {
+            let _ = enable_view.update(cx, |this, cx| {
+                this.set_external_controller_enabled_draft(enabled, cx);
+            });
+        });
+
+        let listen_addr_field = TextField::outlined(
+            "settings-ext-ctrl-listen-addr",
+            rust_i18n::t!("settings.external_controller.listen_addr_label").into_owned(),
+            &inputs.ext_ctrl_listen_addr,
+        );
+
+        let secret_field = TextField::secure(
+            "settings-ext-ctrl-secret",
+            rust_i18n::t!("settings.external_controller.secret_label").into_owned(),
+            &inputs.ext_ctrl_secret,
+        )
+        .variant(TextFieldVariant::Outlined);
+
+        let gen_view = cx.weak_entity();
+        let gen_secret_btn = Button::outlined(
+            "settings-ext-ctrl-generate-secret",
+            rust_i18n::t!("settings.external_controller.generate_secret_btn").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::KEY))
+        .on_activate(move |window, cx| {
+            let _ = gen_view.update(cx, |this, cx| {
+                this.generate_external_controller_secret(window, cx);
+            });
+        });
+
+        let cors_origins_field = TextField::outlined(
+            "settings-ext-ctrl-cors-origins",
+            rust_i18n::t!("settings.external_controller.cors_origins_label").into_owned(),
+            &inputs.ext_ctrl_cors_origins,
+        );
+
+        let private_view = cx.weak_entity();
+        let cors_private_switch = SwitchTile::new(
+            "settings-ext-ctrl-cors-private",
+            rust_i18n::t!("settings.external_controller.cors_private_network").into_owned(),
+            self.ext_ctrl_cors_private_draft,
+        )
+        .on_change(move |enabled, _, cx| {
+            let _ = private_view.update(cx, |this, cx| {
+                this.set_external_controller_cors_private_draft(enabled, cx);
+            });
+        });
+
+        let apply_view = cx.weak_entity();
+        let apply_btn = Button::filled(
+            "settings-ext-ctrl-apply",
+            rust_i18n::t!("settings.external_controller.apply").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::CHECK))
+        .loading(self.ext_ctrl_saving)
+        .on_activate(move |window, cx| {
+            let _ = apply_view.update(cx, |this, cx| {
+                this.apply_external_controller_form(window, cx);
+            });
+        });
+
+        card = card
+            .child(
+                Banner::new(
+                    "settings-ext-ctrl-warning",
+                    rust_i18n::t!("settings.external_controller.warning").into_owned(),
+                )
+                .icon(symbol_icon(Symbol::SHIELD)),
+            )
+            .child(enable_switch)
+            .child(div().w(px(280.0)).max_w_full().child(listen_addr_field))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w(px(260.0)).child(secret_field))
+                    .child(div().pt(px(6.0)).child(gen_secret_btn)),
+            )
+            .child(cors_origins_field)
+            .child(cors_private_switch);
+
+        if let Some(err) = self.ext_ctrl_error.as_ref() {
+            card = card.child(
+                Banner::new("settings-ext-ctrl-error", err.clone())
+                    .tone(SemanticTone::Danger)
+                    .icon(symbol_icon(Symbol::ERROR)),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(apply_btn),
+        )
     }
 }

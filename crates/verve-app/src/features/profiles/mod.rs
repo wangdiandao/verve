@@ -10,9 +10,9 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, prelude::FluentBuilder, px,
 };
 use gpui_material::{
     Banner, Button, ButtonVariant, IconButton, LinearProgress, SemanticTone, TextField,
@@ -46,6 +46,23 @@ const LOCAL_SHEET_WIDTH_PX: f32 = 440.0;
 const META_SHEET_WIDTH_PX: f32 = 440.0;
 const DETAIL_SHEET_WIDTH_PX: f32 = 420.0;
 const WORKBENCH_SHEET_WIDTH_PX: f32 = 720.0;
+
+/// Computes a reordered profile ID list by moving the entry at `idx` by `delta` (`-1` or `+1`).
+///
+/// Returns `None` when `idx` or `idx + delta` is out of bounds or `delta == 0`.
+#[must_use]
+pub fn reorder_profile_ids(ids: &[String], idx: usize, delta: isize) -> Option<Vec<String>> {
+    if delta == 0 || idx >= ids.len() {
+        return None;
+    }
+    let target = idx.checked_add_signed(delta)?;
+    if target >= ids.len() {
+        return None;
+    }
+    let mut next = ids.to_vec();
+    next.swap(idx, target);
+    Some(next)
+}
 
 /// Subscription expiration classification relative to the current Unix timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +240,49 @@ impl ProfilesView {
                 });
             })
             .detach();
+        true
+    }
+
+    /// Copies the remote subscription URL of `profile_id` to the system clipboard and emits a toast.
+    ///
+    /// Returns `false` if `profile_id` is not found or is a local profile.
+    pub fn copy_profile_url(&self, profile_id: &str, cx: &mut Context<Self>) -> bool {
+        let url = self
+            .store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .and_then(|p| match &p.source {
+                ProfileSource::Remote { url, .. } => Some(url.clone()),
+                ProfileSource::Local => None,
+            });
+        let Some(url) = url else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.commands
+            .notify_info(rust_i18n::t!("profiles.copy_url_toast").into_owned());
+        true
+    }
+
+    /// Moves the profile at `idx` up (`delta = -1`) or down (`delta = 1`) and dispatches reorder.
+    ///
+    /// Returns `false` when the move is out of bounds.
+    pub fn move_profile(&self, idx: usize, delta: isize, cx: &App) -> bool {
+        let ids: Vec<String> = self
+            .store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let Some(next) = reorder_profile_ids(&ids, idx, delta) else {
+            return false;
+        };
+        self.commands.reorder_profiles(next);
         true
     }
 
@@ -959,6 +1019,48 @@ impl Render for ProfilesView {
                 }),
             );
 
+            let total_profiles = profiles.profiles.len();
+            let weak_move_up = cx.weak_entity();
+            let move_up_btn = IconButton::new(
+                ("profile-move-up", idx),
+                rust_i18n::t!("profiles.move_up_btn").into_owned(),
+                symbol_icon(Symbol::ARROW_UPWARD),
+            )
+            .disabled(idx == 0)
+            .on_activate(move |_, cx| {
+                let _ = weak_move_up.update(cx, |this, cx| {
+                    this.move_profile(idx, -1, cx);
+                });
+            });
+
+            let weak_move_down = cx.weak_entity();
+            let move_down_btn = IconButton::new(
+                ("profile-move-down", idx),
+                rust_i18n::t!("profiles.move_down_btn").into_owned(),
+                symbol_icon(Symbol::ARROW_DOWNWARD),
+            )
+            .disabled(idx + 1 >= total_profiles)
+            .on_activate(move |_, cx| {
+                let _ = weak_move_down.update(cx, |this, cx| {
+                    this.move_profile(idx, 1, cx);
+                });
+            });
+
+            let copy_url_btn = is_remote.then(|| {
+                let weak_copy = cx.weak_entity();
+                let copy_id = entry.id.clone();
+                IconButton::new(
+                    ("profile-copy-url", idx),
+                    rust_i18n::t!("profiles.copy_url_btn").into_owned(),
+                    symbol_icon(Symbol::CONTENT_COPY),
+                )
+                .on_activate(move |_, cx| {
+                    let _ = weak_copy.update(cx, |this, cx| {
+                        this.copy_profile_url(&copy_id, cx);
+                    });
+                })
+            });
+
             let weak_meta = cx.weak_entity();
             let meta_id = entry.id.clone();
             let meta_btn = IconButton::new(
@@ -1005,6 +1107,9 @@ impl Render for ProfilesView {
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
+                .when_some(copy_url_btn, |row, btn| row.child(btn))
+                .child(move_up_btn)
+                .child(move_down_btn)
                 .child(meta_btn)
                 .child(open_external_btn)
                 .child(delete_btn);

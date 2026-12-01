@@ -5,7 +5,9 @@ pub mod connections;
 pub mod logs;
 pub mod rules;
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
@@ -13,20 +15,72 @@ use gpui::{
 };
 use gpui_base::TypographyTokens;
 use gpui_material::{ButtonGroup, ButtonGroupItem, ButtonGroupSelection};
-use verve_core::DomainKind;
 use verve_core::kernel::{ConnectionInfo, LogEntry, RuleEntry, TelemetryKind};
+use verve_core::{ClosedConnectionInfo, DomainKind};
 use verve_ui_kit::theme_tokens;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::shell::ShellHandle;
 
 pub use connections::{
-    ConnectionDetailSheet, ConnectionSortColumn, ProtocolFilter, QuickRuleCandidate,
-    QuickRuleSheet, SortDirection, build_quick_rule_candidates, extract_domain_suffix,
-    filter_and_sort_connections,
+    ConnectionDetailSheet, ConnectionSortColumn, ConnectionsViewMode, ProtocolFilter,
+    QuickRuleCandidate, QuickRuleSheet, SortDirection, build_quick_rule_candidates,
+    extract_domain_suffix, filter_and_sort_connections,
 };
 pub use logs::{LogLevelFilter, filter_logs, format_log_copy_line, log_level_tag};
 pub use rules::{RuleProvidersSheet, filter_rules, format_rule_line};
+
+/// Zero-allocation ASCII case-insensitive substring matcher with Unicode fallback only when
+/// `needle_lower_non_ascii` is `Some(...)`.
+#[inline]
+pub(crate) fn contains_ignore_case(
+    haystack: &str,
+    needle_trimmed: &str,
+    needle_lower_non_ascii: Option<&str>,
+) -> bool {
+    if needle_trimmed.is_empty() {
+        return true;
+    }
+    if let Some(lower_needle) = needle_lower_non_ascii {
+        return haystack.to_lowercase().contains(lower_needle);
+    }
+    let needle_bytes = needle_trimmed.as_bytes();
+    let hay_bytes = haystack.as_bytes();
+    if needle_bytes.len() > hay_bytes.len() {
+        return false;
+    }
+    hay_bytes
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
+/// Prepares a trimmed needle and optional lowercased Unicode fallback string once per query.
+#[inline]
+pub(crate) fn prepare_search_needle(query: &str) -> (&str, Option<String>) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.is_ascii() {
+        (trimmed, None)
+    } else {
+        (trimmed, Some(trimmed.to_lowercase()))
+    }
+}
+
+/// Zero-allocation case-insensitive string comparator with an ASCII fast path.
+#[inline]
+pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
 
 const SYSTEM_UI_FONT: &str = ".SystemUIFont";
 
@@ -225,23 +279,52 @@ impl ActivityView {
         cx.notify();
     }
 
+    /// Returns the active [`ConnectionsViewMode`] (`Active` or `Closed`).
+    pub fn connections_view_mode(&self) -> ConnectionsViewMode {
+        self.connections_state.view_mode()
+    }
+
+    /// Switches between [`ConnectionsViewMode::Active`] and [`ConnectionsViewMode::Closed`].
+    pub fn set_connections_view_mode(&mut self, mode: ConnectionsViewMode, cx: &mut Context<Self>) {
+        if self.connections_state.view_mode() != mode {
+            self.connections_state.set_view_mode(mode);
+            cx.notify();
+        }
+    }
+
+    /// Clears the bounded closed connection history ring buffer in `verve-core`.
+    pub fn clear_closed_connections(&self) {
+        self.commands.clear_closed_connections();
+    }
+
     /// Returns `true` when live Connections updates are currently paused.
     pub fn is_connections_paused(&self) -> bool {
         self.connections_state.is_paused()
     }
 
-    /// Toggles the Connections pause freeze, snapshotting current rows when pausing.
+    /// Toggles the Connections pause freeze, snapshotting current rows in O(1) via `Arc::clone`.
     pub fn toggle_connections_pause(&mut self, cx: &mut Context<Self>) {
         let live = self.store.read(cx).activity().connections.clone();
-        self.connections_state.toggle_pause(&live);
+        self.connections_state.toggle_pause(live);
         cx.notify();
     }
 
-    /// Returns the currently visible filtered & sorted connections (respecting pause state).
+    /// Returns the currently visible filtered & sorted active connections (respecting pause state).
     pub fn visible_connections(&self, cx: &App) -> Vec<ConnectionInfo> {
         let live = &self.store.read(cx).activity().connections;
         self.connections_state
             .visible_connections(live, connections::current_unix_ms())
+    }
+
+    /// Returns the currently visible filtered & sorted closed connections.
+    pub fn visible_closed_connections(&self, cx: &App) -> Vec<ClosedConnectionInfo> {
+        let closed = &self.store.read(cx).activity().closed_connections;
+        self.connections_state.visible_closed_connections(closed)
+    }
+
+    /// Returns the number of times the Connections filter/sort index cache has been rebuilt.
+    pub fn connections_cache_rebuilds(&self) -> usize {
+        self.connections_state.cache_rebuilds()
     }
 
     /// Closes a single active connection by ID.
@@ -254,7 +337,7 @@ impl ActivityView {
         connections::open_close_all_confirm(self.commands.clone(), &self.shell, window, cx);
     }
 
-    /// Opens the `440px` [`ConnectionDetailSheet`] for `conn`.
+    /// Opens the `440px` [`ConnectionDetailSheet`] for an active `conn`.
     pub fn open_connection_detail(
         &self,
         conn: ConnectionInfo,
@@ -263,6 +346,25 @@ impl ActivityView {
     ) -> Entity<ConnectionDetailSheet> {
         connections::open_connection_detail_sheet(
             conn,
+            None,
+            self.store.clone(),
+            self.commands.clone(),
+            self.shell.clone(),
+            window,
+            cx,
+        )
+    }
+
+    /// Opens the read-only `440px` [`ConnectionDetailSheet`] for a closed connection record.
+    pub fn open_closed_connection_detail(
+        &self,
+        closed: ClosedConnectionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConnectionDetailSheet> {
+        connections::open_connection_detail_sheet(
+            closed.info,
+            Some(closed.closed_unix_ms),
             self.store.clone(),
             self.commands.clone(),
             self.shell.clone(),
@@ -312,6 +414,11 @@ impl ActivityView {
     pub fn visible_rules(&self, cx: &App) -> Vec<(usize, RuleEntry)> {
         self.rules_state
             .visible_rules(&self.store.read(cx).activity().rules)
+    }
+
+    /// Returns the number of times the Rules filter index cache has been rebuilt.
+    pub fn rules_cache_rebuilds(&self) -> usize {
+        self.rules_state.cache_rebuilds()
     }
 
     /// Copies `rule` to the clipboard and emits an informational toast.
@@ -372,17 +479,10 @@ impl ActivityView {
         self.logs_state.is_paused()
     }
 
-    /// Toggles the Logs pause freeze, snapshotting current entries when pausing.
+    /// Toggles the Logs pause freeze, snapshotting current entries in O(1) via `Arc::clone`.
     pub fn toggle_logs_pause(&mut self, cx: &mut Context<Self>) {
-        let live: Vec<LogEntry> = self
-            .store
-            .read(cx)
-            .activity()
-            .logs
-            .iter()
-            .cloned()
-            .collect();
-        self.logs_state.toggle_pause(&live);
+        let live = self.store.read(cx).activity().logs.clone();
+        self.logs_state.toggle_pause(live);
         cx.notify();
     }
 
@@ -393,6 +493,93 @@ impl ActivityView {
         cx.notify();
     }
 
+    /// Exports in-memory kernel logs to a timestamped `.txt` file inside the managed logs directory.
+    pub fn export_logs_text(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let result = async {
+                    let dirs = commands.request_get_app_directories().await?;
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let dest = dirs.logs_dir.join(format!("verve-logs-{ts}.txt"));
+                    let count = commands.export_logs_text(dest.clone()).await?;
+                    Ok::<(usize, PathBuf), verve_core::CoreError>((count, dest))
+                }
+                .await;
+
+                let _ = cx.update(|_, _| match result {
+                    Ok((count, dest)) => {
+                        let path_display = dest.display().to_string();
+                        commands.notify_info(
+                            rust_i18n::t!(
+                                "activity.logs.export_success_toast",
+                                count = count,
+                                path = path_display.as_str()
+                            )
+                            .into_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        commands.notify_error(err.to_string());
+                    }
+                });
+            })
+            .detach();
+    }
+
+    /// Exports in-memory kernel logs to an explicit destination file path and emits a toast.
+    pub fn export_logs_text_to(
+        &self,
+        dest_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let result = commands.export_logs_text(dest_path.clone()).await;
+                let _ = cx.update(|_, _| match result {
+                    Ok(count) => {
+                        let path_display = dest_path.display().to_string();
+                        commands.notify_info(
+                            rust_i18n::t!(
+                                "activity.logs.export_success_toast",
+                                count = count,
+                                path = path_display.as_str()
+                            )
+                            .into_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        commands.notify_error(err.to_string());
+                    }
+                });
+            })
+            .detach();
+    }
+
+    /// Opens the managed application logs directory in the OS file manager.
+    pub fn open_logs_directory(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let dirs = commands.request_get_app_directories().await;
+                let _ = cx.update(|_, _| match dirs {
+                    Ok(dirs) => {
+                        if let Err(err) = crate::features::settings::open_path_or_url_in_os(
+                            &dirs.logs_dir.to_string_lossy(),
+                        ) {
+                            commands.notify_error(err.to_string());
+                        }
+                    }
+                    Err(err) => commands.notify_error(err.to_string()),
+                });
+            })
+            .detach();
+    }
+
     /// Copies `entry` (`[LEVEL] payload`) to the clipboard and emits an informational toast.
     pub fn copy_log_entry(&self, entry: &LogEntry, cx: &mut App) {
         logs::copy_log_to_clipboard(entry, &self.commands, cx);
@@ -400,15 +587,13 @@ impl ActivityView {
 
     /// Returns the currently visible filtered logs in reverse chronological order.
     pub fn visible_logs(&self, cx: &App) -> Vec<LogEntry> {
-        let live: Vec<LogEntry> = self
-            .store
-            .read(cx)
-            .activity()
-            .logs
-            .iter()
-            .cloned()
-            .collect();
-        self.logs_state.visible_logs(&live)
+        let live = &self.store.read(cx).activity().logs;
+        self.logs_state.visible_logs(live)
+    }
+
+    /// Returns the number of times the Logs filter index cache has been rebuilt.
+    pub fn logs_cache_rebuilds(&self) -> usize {
+        self.logs_state.cache_rebuilds()
     }
 }
 

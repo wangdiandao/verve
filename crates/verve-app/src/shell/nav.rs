@@ -1,5 +1,8 @@
 //! Declarative 5-route navigation registry for [`crate::shell::AppShell`].
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use gpui_material::Icon;
 use gpui_material_symbols::Symbol;
 
@@ -63,13 +66,33 @@ pub const fn route_registry() -> &'static [RouteDescriptor] {
     &ROUTES
 }
 
-/// Converts a Material Symbol into a theme-tinted [`gpui_material::Icon`].
-pub(crate) fn symbol_icon(symbol: Symbol) -> Icon {
-    let svg = symbol
+fn cached_symbol_svg_bytes(symbol: Symbol) -> Arc<[u8]> {
+    static CACHE: OnceLock<Mutex<HashMap<Symbol, Arc<[u8]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(bytes) = guard.get(&symbol)
+    {
+        return Arc::clone(bytes);
+    }
+
+    let rendered: Arc<[u8]> = symbol
         .icon()
         .to_svg()
-        .expect("embedded Material Symbol must render SVG");
-    Icon::svg_data(svg.into_bytes())
+        .expect("embedded Material Symbol must render SVG")
+        .into_bytes()
+        .into();
+
+    if let Ok(mut guard) = cache.lock() {
+        Arc::clone(guard.entry(symbol).or_insert_with(|| Arc::clone(&rendered)))
+    } else {
+        rendered
+    }
+}
+
+/// Converts a Material Symbol into a theme-tinted [`gpui_material::Icon`], caching rendered SVG
+/// bytes once per symbol for the lifetime of the process.
+pub(crate) fn symbol_icon(symbol: Symbol) -> Icon {
+    Icon::svg_data(cached_symbol_svg_bytes(symbol))
 }
 
 impl RouteId {
@@ -142,5 +165,21 @@ impl RouteId {
             Self::Settings => Symbol::SETTINGS,
         };
         symbol_icon(symbol)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_icon_cache_reuses_same_arc_allocation() {
+        let first = cached_symbol_svg_bytes(Symbol::DASHBOARD);
+        let second = cached_symbol_svg_bytes(Symbol::DASHBOARD);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!first.is_empty());
+
+        let other = cached_symbol_svg_bytes(Symbol::SETTINGS);
+        assert!(!Arc::ptr_eq(&first, &other));
     }
 }

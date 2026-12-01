@@ -1,9 +1,9 @@
 //! Main desktop application window root ([`AppShell`]).
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement,
-    Render, Styled, Subscription, Window, WindowAppearance, WindowBounds, WindowOptions, div, px,
-    size,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Global, IntoElement,
+    ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowAppearance,
+    WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_material::theme::LogicalEdges;
 use gpui_material::window_chrome::{TitleBar, title_bar_window_options_with_height};
@@ -15,9 +15,9 @@ use gpui_material::{
 use verve_core::DomainKind;
 use verve_core::kernel::TelemetryKind;
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, HealthIndicator, KernelHealthState, MiniSparkline,
-    TrafficDataPoint, apply_theme, build_material_theme, format_bytes, format_throughput_bps,
-    theme_tokens,
+    AppearanceMode, ChartWindow, DEFAULT_SEED_ARGB, HealthIndicator, KernelHealthState,
+    MiniSparkline, TrafficDataPoint, apply_theme, build_material_theme, format_bytes,
+    format_throughput_bps, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
@@ -81,6 +81,13 @@ impl ActiveRouteView {
     }
 }
 
+/// Crate-internal global weak reference to the most recently mounted [`AppShell`],
+/// allowing [`crate::shell::TrayController`] to surface a quit confirmation dialog
+/// via `AppShell`'s scoped [`ConfirmDialogHost`] without creating reference cycles.
+pub(crate) struct ActiveAppShell(pub(crate) WeakEntity<AppShell>);
+
+impl Global for ActiveAppShell {}
+
 /// Root window view hosting the 40px TitleBar, animated expandable/collapsible NavigationRail,
 /// bottom telemetry pod, active feature outlet, scoped sheet/dialog hosts, and error Snackbar.
 pub struct AppShell {
@@ -89,6 +96,7 @@ pub struct AppShell {
     active_route: RouteId,
     active_view: ActiveRouteView,
     sidebar_collapsed: bool,
+    last_conn_count: usize,
     rail_state: Entity<NavigationRailState>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
@@ -118,6 +126,7 @@ impl AppShell {
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
+        cx.set_global(ActiveAppShell(weak_shell.clone()));
         let shell_handle = ShellHandle::new(
             sheet_host.downgrade(),
             confirm_host.downgrade(),
@@ -131,11 +140,19 @@ impl AppShell {
         let initial_route = RouteId::Overview;
         let active_view =
             Self::build_route_view(initial_route, &store, &commands, &shell_handle, cx);
+        let initial_conn_count = store.read(cx).activity().connections.len();
         let telemetry_lease = store.read(cx).acquire_telemetry(TelemetryKind::Traffic);
 
         let store_sub = cx.subscribe(&store, |this, store, ev: &DomainChanged, cx| match ev.0 {
-            DomainKind::Runtime | DomainKind::Telemetry | DomainKind::Activity => {
+            DomainKind::Runtime | DomainKind::Telemetry => {
                 cx.notify();
+            }
+            DomainKind::Activity => {
+                let next_count = store.read(cx).activity().connections.len();
+                if next_count != this.last_conn_count {
+                    this.last_conn_count = next_count;
+                    cx.notify();
+                }
             }
             DomainKind::Settings => {
                 let syncable = store.read(cx).settings().syncable.clone();
@@ -188,6 +205,7 @@ impl AppShell {
             active_route: initial_route,
             active_view,
             sidebar_collapsed: false,
+            last_conn_count: initial_conn_count,
             rail_state,
             sheet_host,
             confirm_host,
@@ -225,11 +243,15 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Switches the active route, dropping the previous feature entity (and its telemetry leases).
-    pub fn navigate(&mut self, route: RouteId, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Switches the active route, closing any open side sheet and dropping the previous feature
+    /// entity (and its telemetry leases).
+    pub fn navigate(&mut self, route: RouteId, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_route == route {
             return;
         }
+        self.sheet_host.update(cx, |host, cx| {
+            host.close(window, cx);
+        });
         self.active_route = route;
         self.active_view =
             Self::build_route_view(route, &self.store, &self.commands, &self.shell_handle, cx);
@@ -315,15 +337,6 @@ impl AppShell {
                 .into_any_element();
         }
 
-        let points: Vec<TrafficDataPoint> = telemetry
-            .traffic_history
-            .iter()
-            .map(|s| TrafficDataPoint {
-                up_bps: s.up_bps,
-                down_bps: s.down_bps,
-            })
-            .collect();
-
         div()
             .w_full()
             .p(px(10.0))
@@ -354,7 +367,16 @@ impl AppShell {
                             .child(format!("↑ {up_text}")),
                     ),
             )
-            .child(MiniSparkline::new(points).height(px(40.0)))
+            .child(
+                MiniSparkline::from_iter_window(
+                    telemetry.traffic_history.iter().map(|s| TrafficDataPoint {
+                        up_bps: s.up_bps,
+                        down_bps: s.down_bps,
+                    }),
+                    ChartWindow::OneMinute,
+                )
+                .height(px(40.0)),
+            )
             .child(
                 div().text_xs().text_color(tokens.on_surface_variant).child(
                     rust_i18n::t!(

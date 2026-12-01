@@ -15,15 +15,15 @@ use gpui::{
 };
 use gpui_material::{
     Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupVariant, ButtonVariant,
-    Chip, Divider, DropdownAnchor, DropdownOption, ExposedDropdown, ExposedDropdownState,
-    IconButton, LinearProgress, SemanticTone, SwitchTile,
+    Chip, ControlSize, Divider, DropdownAnchor, DropdownOption, ExposedDropdown,
+    ExposedDropdownState, IconButton, LinearProgress, SemanticTone, SwitchTile,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{DEFAULT_DELAY_TEST_URL, ProfileSource, ProfileUsage};
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
-    DomainKind, ProfilesSlice, ProxiesSlice, RuntimeSlice, ServiceStatus, SettingsSlice,
-    TelemetrySlice,
+    DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, RuntimeSlice, ServiceStatus,
+    SettingsSlice, TelemetrySlice,
 };
 use verve_ui_kit::{
     ChartWindow, EmptyState, HealthIndicator, KernelHealthState, LatencyBadge, MetricTile,
@@ -158,6 +158,40 @@ struct OverviewSnapshot<'a> {
     now_unix_secs: i64,
 }
 
+/// Formats a compact human-readable exit IP summary combining IP, country/city, and ISP.
+#[must_use]
+pub fn format_exit_ip_summary(info: &ExitIpInfo) -> String {
+    let mut meta_parts: Vec<&str> = Vec::new();
+    if let Some(country) = info
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        meta_parts.push(country);
+    }
+    if let Some(city) = info
+        .city
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && meta_parts
+            .last()
+            .is_none_or(|prev| !prev.eq_ignore_ascii_case(city))
+    {
+        meta_parts.push(city);
+    }
+    if let Some(isp) = info.isp.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        meta_parts.push(isp);
+    }
+
+    if meta_parts.is_empty() {
+        info.ip.clone()
+    } else {
+        format!("{} ({})", info.ip, meta_parts.join(" · "))
+    }
+}
+
 /// Vertical feature view for the Overview dashboard route.
 pub struct OverviewView {
     store: Entity<UiStore>,
@@ -171,6 +205,9 @@ pub struct OverviewView {
     outbound_dropdown: Option<Entity<ExposedDropdownState>>,
     last_outbound_display: Option<String>,
     pending_refresh_ids: HashSet<String>,
+    exit_ip: Option<ExitIpInfo>,
+    exit_ip_loading: bool,
+    exit_ip_error: Option<String>,
     _telemetry_lease: UiTelemetryLease,
     _store_sub: Subscription,
 }
@@ -209,6 +246,9 @@ impl OverviewView {
             outbound_dropdown: None,
             last_outbound_display: None,
             pending_refresh_ids: HashSet::new(),
+            exit_ip: None,
+            exit_ip_loading: false,
+            exit_ip_error: None,
             _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
         }
@@ -256,6 +296,62 @@ impl OverviewView {
                     if let Err(err) = result {
                         commands.notify_error(err.to_string());
                     }
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Returns the most recent on-demand egress IP lookup result, if checked.
+    #[must_use]
+    pub fn exit_ip(&self) -> Option<&ExitIpInfo> {
+        self.exit_ip.as_ref()
+    }
+
+    /// Returns `true` while an on-demand egress IP lookup is in flight.
+    #[must_use]
+    pub const fn is_exit_ip_loading(&self) -> bool {
+        self.exit_ip_loading
+    }
+
+    /// Returns the latest egress IP lookup error message, if the last probe failed.
+    #[must_use]
+    pub fn exit_ip_error(&self) -> Option<&str> {
+        self.exit_ip_error.as_deref()
+    }
+
+    /// Triggers an on-demand egress IP probe without any background polling.
+    ///
+    /// Returns `false` if a lookup is already in flight.
+    pub fn refresh_exit_ip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.exit_ip_loading {
+            return false;
+        }
+        self.exit_ip_loading = true;
+        self.exit_ip_error = None;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let result = commands.lookup_exit_ip().await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.exit_ip_loading = false;
+                        match result {
+                            Ok(info) => {
+                                this.exit_ip = Some(info);
+                                this.exit_ip_error = None;
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.exit_ip_error = Some(msg.clone());
+                                commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
                 });
             })
             .detach();
@@ -989,15 +1085,6 @@ impl OverviewView {
         telemetry: &TelemetrySlice,
         cx: &mut Context<Self>,
     ) -> SectionCard {
-        let chart_points: Vec<TrafficDataPoint> = telemetry
-            .traffic_history
-            .iter()
-            .map(|s| TrafficDataPoint {
-                up_bps: s.up_bps,
-                down_bps: s.down_bps,
-            })
-            .collect();
-
         let view = cx.weak_entity();
         let selected_window = match self.chart_window {
             ChartWindow::OneMinute => "1m",
@@ -1064,7 +1151,13 @@ impl OverviewView {
                         format_bytes(telemetry.memory_bytes),
                     )),
             )
-            .child(TrafficChart::new(chart_points).window(self.chart_window))
+            .child(TrafficChart::from_iter_window(
+                telemetry.traffic_history.iter().map(|s| TrafficDataPoint {
+                    up_bps: s.up_bps,
+                    down_bps: s.down_bps,
+                }),
+                self.chart_window,
+            ))
     }
 
     fn render_status_bar(
@@ -1185,6 +1278,101 @@ impl OverviewView {
                             .child(service_label),
                     ),
             )
+            .child({
+                let exit_view = cx.weak_entity();
+                let mut exit_row = div()
+                    .id("overview-exit-ip-section")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.on_surface_variant)
+                            .child(rust_i18n::t!("overview.status_bar.exit_ip").into_owned()),
+                    );
+
+                if self.exit_ip_loading {
+                    exit_row = exit_row.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.on_surface_variant)
+                            .child(
+                                rust_i18n::t!("overview.status_bar.exit_ip_checking").into_owned(),
+                            ),
+                    );
+                } else if self.exit_ip_error.is_some() {
+                    exit_row = exit_row.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.error)
+                            .child(
+                                rust_i18n::t!("overview.status_bar.exit_ip_failed").into_owned(),
+                            ),
+                    );
+                } else if let Some(info) = &self.exit_ip {
+                    let route_badge_bg = if info.via_proxy {
+                        tokens.primary_container
+                    } else {
+                        tokens.surface_container_high
+                    };
+                    let route_badge_fg = if info.via_proxy {
+                        tokens.on_primary_container
+                    } else {
+                        tokens.on_surface_variant
+                    };
+                    let route_badge_text = if info.via_proxy {
+                        rust_i18n::t!("overview.status_bar.exit_ip_proxy").into_owned()
+                    } else {
+                        rust_i18n::t!("overview.status_bar.exit_ip_direct").into_owned()
+                    };
+                    exit_row = exit_row
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.on_surface)
+                                .child(format_exit_ip_summary(info)),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(route_badge_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(route_badge_fg)
+                                .child(route_badge_text),
+                        );
+                } else {
+                    exit_row = exit_row.child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.on_surface_variant)
+                            .child("--"),
+                    );
+                }
+
+                exit_row.child(
+                    IconButton::new(
+                        "overview-exit-ip-refresh",
+                        rust_i18n::t!("overview.status_bar.exit_ip_refresh").into_owned(),
+                        symbol_icon(Symbol::REFRESH),
+                    )
+                    .size(ControlSize::ExtraSmall)
+                    .disabled(self.exit_ip_loading)
+                    .on_activate(move |window, cx| {
+                        let _ = exit_view.update(cx, |this, cx| {
+                            this.refresh_exit_ip(window, cx);
+                        });
+                    }),
+                )
+            })
     }
 }
 
@@ -1357,6 +1545,7 @@ mod tests {
             name: "Hidden".into(),
             kind: ProxyGroupKind::Select,
             now: Some("hk-01".into()),
+            fixed: None,
             all: vec!["hk-01".into()],
             hidden: true,
         };
@@ -1364,6 +1553,7 @@ mod tests {
             name: "Auto".into(),
             kind: ProxyGroupKind::UrlTest,
             now: Some("sg-01".into()),
+            fixed: None,
             all: vec!["sg-01".into()],
             hidden: false,
         };
@@ -1371,6 +1561,7 @@ mod tests {
             name: "Proxy".into(),
             kind: ProxyGroupKind::Select,
             now: Some("hk-01".into()),
+            fixed: None,
             all: vec!["hk-01".into(), "jp-01".into()],
             hidden: false,
         };

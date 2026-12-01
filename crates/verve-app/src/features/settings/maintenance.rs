@@ -25,6 +25,7 @@ impl SettingsView {
             .child(self.render_local_backup_card(cx))
             .child(self.render_webdav_card(cx))
             .child(self.render_logs_and_directories_card(cx))
+            .child(self.render_diagnostics_card(cx))
             .child(self.render_updates_and_reset_card(cx))
     }
 
@@ -407,6 +408,46 @@ impl SettingsView {
                     .child(open_data_btn)
                     .child(open_logs_btn)
                     .child(open_runtime_btn),
+            )
+    }
+
+    fn render_diagnostics_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview_view = cx.weak_entity();
+        let preview_btn = Button::tonal(
+            "settings-diagnostics-preview",
+            rust_i18n::t!("settings.maintenance.diagnostics.preview_btn").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::DESCRIPTION))
+        .on_activate(move |window, cx| {
+            let _ = preview_view.update(cx, |this, cx| {
+                let _ = this.open_diagnostic_preview_sheet(window, cx);
+            });
+        });
+
+        let export_view = cx.weak_entity();
+        let export_btn = Button::outlined(
+            "settings-diagnostics-export",
+            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+        .loading(self.diagnostics_exporting)
+        .on_activate(move |window, cx| {
+            let _ = export_view.update(cx, |this, cx| {
+                this.export_diagnostic_bundle(window, cx);
+            });
+        });
+
+        SectionCard::new()
+            .title(rust_i18n::t!("settings.maintenance.diagnostics.title").into_owned())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(preview_btn)
+                    .child(export_btn),
             )
     }
 

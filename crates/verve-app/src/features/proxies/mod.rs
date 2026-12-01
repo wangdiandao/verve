@@ -93,6 +93,16 @@ pub const fn is_group_selectable(kind: &ProxyGroupKind) -> bool {
     matches!(kind, ProxyGroupKind::Select)
 }
 
+/// Returns `true` when an automated proxy group currently has a manually pinned (`fixed`) node.
+#[must_use]
+pub fn is_group_fixed(group: &ProxyGroup) -> bool {
+    !is_group_selectable(&group.kind)
+        && group
+            .fixed
+            .as_deref()
+            .is_some_and(|node| !node.trim().is_empty())
+}
+
 /// Filters `members` using default case-insensitive substring/fuzzy matching against
 /// node name, protocol label, and UDP capability.
 ///
@@ -458,6 +468,11 @@ impl ProxiesView {
         let is_collapsed = self.is_group_collapsed(&group_name);
         let sort_mode = self.group_sort_mode(&group_name);
         let is_selectable = is_group_selectable(&group.kind);
+        let fixed_node = if is_group_fixed(group) {
+            group.fixed.clone()
+        } else {
+            None
+        };
 
         let selected_delay = active_now
             .as_deref()
@@ -549,7 +564,34 @@ impl ProxiesView {
                                     .text_xs()
                                     .text_color(tokens.on_surface_variant)
                                     .child(count_label),
-                            ),
+                            )
+                            .when_some(fixed_node.clone(), |row, pinned| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "proxy-group-fixed-{group_idx}"
+                                        )))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(tokens.tertiary_container)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.on_tertiary_container)
+                                        .child(symbol_icon(Symbol::PUSH_PIN).size(px(12.0)))
+                                        .child(
+                                            rust_i18n::t!(
+                                                "proxies.fixed_badge",
+                                                node = pinned.as_str()
+                                            )
+                                            .into_owned(),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -648,6 +690,23 @@ impl ProxiesView {
             );
         });
 
+        let unfix_btn = fixed_node.as_ref().map(|_| {
+            let unfix_cmd = self.commands.clone();
+            let unfix_group = group_name.clone();
+            IconButton::new(
+                SharedString::from(format!("proxy-group-unfix-{group_idx}")),
+                rust_i18n::t!("proxies.unfix_tooltip", group = group_name.as_str()).into_owned(),
+                symbol_icon(Symbol::UNDO),
+            )
+            .size(ControlSize::ExtraSmall)
+            .on_activate(move |_, _| {
+                unfix_cmd.unfix_proxy(unfix_group.clone());
+                unfix_cmd.notify_info(
+                    rust_i18n::t!("proxies.unfix_toast", group = unfix_group.as_str()).into_owned(),
+                );
+            })
+        });
+
         let header = div()
             .flex()
             .flex_row()
@@ -664,6 +723,7 @@ impl ProxiesView {
                     .items_center()
                     .gap(px(4.0))
                     .child(sort_control)
+                    .when_some(unfix_btn, |row, btn| row.child(btn))
                     .child(locate_btn)
                     .child(group_test_btn),
             );

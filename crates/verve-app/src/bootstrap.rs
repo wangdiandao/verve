@@ -18,8 +18,8 @@ use verve_core::kernel::{
 };
 use verve_core::kernel_mihomo::{DEFAULT_PREFLIGHT_TIMEOUT, MihomoKernel, MihomoKernelConfig};
 use verve_core::sys::{
-    ActivationListener, OsEvent, OsEventBus, SingleInstanceGuard, create_platform_tray,
-    default_activation_endpoint, notify_primary_instance,
+    ActivationListener, HotkeyAction, OsEvent, OsEventBus, SingleInstanceGuard,
+    create_platform_tray, default_activation_endpoint, notify_primary_instance,
 };
 use verve_core::{
     AppCoordinator, CommandBus, CoordinatorConfig, CoreError, MihomoCoordinatorBuilder,
@@ -107,11 +107,12 @@ struct BootBackend {
     shutdown_fn: Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>,
 }
 
-fn spawn_backend(data_dir: &PathBuf) -> Result<BootBackend, CoreError> {
+fn spawn_backend(data_dir: &PathBuf, os_events: OsEventBus) -> Result<BootBackend, CoreError> {
     let service_ipc_client: Arc<dyn ServiceIpcClient> =
         Arc::new(ProtocolServiceIpcClient::new(default_service_ipc_endpoint()));
     match MihomoCoordinatorBuilder::new(data_dir)
         .service_ipc_client(Arc::clone(&service_ipc_client))
+        .os_events(os_events.clone())
         .spawn()
     {
         Ok(mut handle) => {
@@ -152,6 +153,7 @@ fn spawn_backend(data_dir: &PathBuf) -> Result<BootBackend, CoreError> {
                 CoordinatorConfig {
                     control_endpoint: endpoint,
                     service_ipc_client: Some(service_ipc_client),
+                    os_events: Some(os_events),
                     ..Default::default()
                 },
             )?;
@@ -181,18 +183,20 @@ pub fn run_desktop_app() {
     let cli_silent = resolve_silent_start_from_args(&args);
     let _log_guard = init_logging(&data_dir);
 
-    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to build Tokio runtime");
-
     let activation_endpoint = default_activation_endpoint(APP_ID);
     let _instance_guard = match SingleInstanceGuard::try_acquire(APP_ID) {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
-            tokio_rt.block_on(async {
-                let _ = notify_primary_instance(&activation_endpoint).await;
-            });
+            // Secondary instance: use a single-threaded Tokio runtime solely to notify the
+            // primary instance without spinning up a multi-thread worker pool.
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async {
+                    let _ = notify_primary_instance(&activation_endpoint).await;
+                });
+            }
             return;
         }
         Err(err) => {
@@ -200,6 +204,11 @@ pub fn run_desktop_app() {
             None
         }
     };
+
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
 
     let os_events = OsEventBus::default();
     let mut os_rx = os_events.subscribe();
@@ -214,7 +223,7 @@ pub fn run_desktop_app() {
     });
 
     let backend = tokio_rt
-        .block_on(async { spawn_backend(&data_dir) })
+        .block_on(async { spawn_backend(&data_dir, os_events.clone()) })
         .expect("failed to initialize Verve backend coordinator");
 
     let bus = backend.bus;
@@ -287,14 +296,32 @@ pub fn run_desktop_app() {
             let weak_tray = tray.downgrade();
             cx.spawn(async move |cx| {
                 while let Ok(ev) = os_rx.recv().await {
-                    if ev == OsEvent::ActivatePrimaryInstance
-                        && weak_tray
-                            .update(cx, |ctrl, cx| {
-                                let _ = ctrl.show_or_focus_window(cx);
-                            })
-                            .is_err()
-                    {
-                        break;
+                    match ev {
+                        OsEvent::ActivatePrimaryInstance => {
+                            if weak_tray
+                                .update(cx, |ctrl, cx| {
+                                    let _ = ctrl.show_or_focus_window(cx);
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow) => {
+                            if weak_tray
+                                .update(cx, |ctrl, cx| {
+                                    ctrl.handle_action(
+                                        verve_core::sys::TrayAction::ToggleWindow,
+                                        cx,
+                                    );
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        OsEvent::HotkeyTriggered(_) | OsEvent::WakeUp | OsEvent::NetworkChanged => {
+                        }
                     }
                 }
             })

@@ -1,6 +1,7 @@
 //! Application-level system tray controller living independently of GPUI windows.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{App, AsyncApp, Context, Entity, Subscription, WeakEntity, WindowHandle};
 use gpui_base::Root;
@@ -10,6 +11,10 @@ use verve_core::kernel::ProxyMode;
 use verve_core::sys::{TrayAction, TrayBackend, TrayMenuLabels, TrayMenuState};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
+use crate::shell::sheet_host::ConfirmDialogSpec;
+use crate::shell::window::ActiveAppShell;
+
+const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_millis(300);
 
 /// Factory opening a fresh main [`crate::shell::AppShell`] window.
 pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Result<WindowHandle<Root>>>;
@@ -29,6 +34,8 @@ pub struct TrayController {
     main_window: Option<WindowHandle<Root>>,
     open_window: WindowOpener,
     on_quit: QuitCallback,
+    quitting: bool,
+    pending_trim_task: Option<gpui::Task<()>>,
     _store_sub: Subscription,
     _action_task: gpui::Task<()>,
 }
@@ -69,8 +76,11 @@ impl TrayController {
 
         let weak = cx.weak_entity();
         cx.on_window_closed(move |cx, closed_id| {
-            let _ = weak.update(cx, |ctrl, cx| {
-                ctrl.handle_window_closed(closed_id, cx);
+            let weak = weak.clone();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |ctrl, cx| {
+                    ctrl.handle_window_closed(closed_id, cx);
+                });
             });
         })
         .detach();
@@ -94,6 +104,8 @@ impl TrayController {
             main_window: None,
             open_window,
             on_quit: on_quit.unwrap_or_else(|| Rc::new(|cx| cx.quit())),
+            quitting: false,
+            pending_trim_task: None,
             _store_sub: store_sub,
             _action_task: action_task,
         };
@@ -113,6 +125,7 @@ impl TrayController {
 
     /// Attaches an externally opened main window and updates `window_visible = true`.
     pub fn attach_window(&mut self, handle: WindowHandle<Root>, cx: &mut Context<Self>) {
+        self.pending_trim_task = None;
         self.main_window = Some(handle);
         self.state.window_visible = true;
         self.push_tray_state();
@@ -192,18 +205,78 @@ impl TrayController {
                 self.commands.set_tun_enabled(next);
             }
             TrayAction::Quit => {
-                self.hide_window(cx);
-                let commands = self.commands.clone();
-                let on_quit = Rc::clone(&self.on_quit);
-                cx.spawn(async move |_, cx| {
-                    if let Err(err) = commands.shutdown().await {
-                        tracing::warn!(error = %err, "coordinator shutdown error during tray quit");
+                let confirm_on_exit = self.store.read(cx).settings().syncable.confirm_on_exit;
+                if !confirm_on_exit {
+                    self.perform_quit(cx);
+                    return;
+                }
+
+                match self.show_or_focus_window(cx) {
+                    Ok(window_handle) => {
+                        let active_shell = cx
+                            .try_global::<ActiveAppShell>()
+                            .and_then(|global| global.0.upgrade());
+                        if let Some(shell) = active_shell {
+                            let weak_tray = cx.weak_entity();
+                            let shell_handle = shell.read(cx).shell_handle().clone();
+                            let spec = ConfirmDialogSpec::new(
+                                rust_i18n::t!("tray.quit_confirm_title").into_owned(),
+                                rust_i18n::t!("tray.quit_confirm_desc").into_owned(),
+                                rust_i18n::t!("tray.quit_confirm_btn").into_owned(),
+                                move |_, cx| {
+                                    let _ = weak_tray.update(cx, |ctrl, cx| {
+                                        ctrl.perform_quit(cx);
+                                    });
+                                },
+                            )
+                            .destructive(true);
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                shell_handle.open_confirm(spec, window, cx);
+                            });
+                        } else {
+                            self.perform_quit(cx);
+                        }
                     }
-                    cx.update(|cx| on_quit(cx));
-                })
-                .detach();
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to open window for quit confirmation; quitting immediately");
+                        self.perform_quit(cx);
+                    }
+                }
             }
         }
+    }
+
+    fn perform_quit(&mut self, cx: &mut Context<Self>) {
+        self.quitting = true;
+        self.pending_trim_task = None;
+        self.hide_window(cx);
+        let commands = self.commands.clone();
+        let on_quit = Rc::clone(&self.on_quit);
+        cx.spawn(async move |_, cx| {
+            if let Err(err) = commands.shutdown().await {
+                tracing::warn!(error = %err, "coordinator shutdown error during tray quit");
+            }
+            cx.update(|cx| on_quit(cx));
+        })
+        .detach();
+    }
+
+    fn schedule_idle_memory_trim(&mut self, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        let commands = self.commands.clone();
+        self.pending_trim_task = Some(cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor().timer(IDLE_MEMORY_TRIM_DELAY).await;
+                let _ = this.update(cx, |ctrl, cx| {
+                    ctrl.pending_trim_task = None;
+                    if !ctrl.quitting && cx.windows().is_empty() {
+                        commands.trim_idle_memory();
+                    }
+                });
+            },
+        ));
     }
 
     fn handle_window_closed(&mut self, closed_id: gpui::WindowId, cx: &mut Context<Self>) {
@@ -215,6 +288,9 @@ impl TrayController {
             self.state.window_visible = false;
             self.push_tray_state();
             cx.notify();
+        }
+        if !self.quitting && cx.windows().is_empty() {
+            self.schedule_idle_memory_trim(cx);
         }
     }
 
