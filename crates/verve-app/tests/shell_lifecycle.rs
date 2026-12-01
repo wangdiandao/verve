@@ -296,20 +296,35 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
         assert_eq!(cx.read(|cx| shell.read(cx).active_route()), route);
     }
 
-    // Verify sidebar collapse and re-expand toggle through retained NavigationRailState.
+    // Verify sidebar collapse and re-expand toggle through retained NavigationRailState,
+    // including active width animation when reduced motion is disabled.
+    cx.update(|cx| cx.set_reduce_motion(false));
     cx.update_window(window.into(), |_, window, cx| {
         shell.update(cx, |s, cx| s.toggle_sidebar(cx));
         let _ = window.draw(cx);
     })
     .unwrap();
     assert!(cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
+    assert_eq!(
+        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
+        gpui_material::RailMode::Collapsed
+    );
+    assert!(
+        cx.read(|cx| shell.read(cx).rail_state().read(cx).is_animating()),
+        "collapsing sidebar must trigger NavigationRailState width transition"
+    );
 
+    cx.update(|cx| cx.set_reduce_motion(true));
     cx.update_window(window.into(), |_, window, cx| {
         shell.update(cx, |s, cx| s.toggle_sidebar(cx));
         let _ = window.draw(cx);
     })
     .unwrap();
     assert!(!cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
+    assert_eq!(
+        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
+        gpui_material::RailMode::Expanded
+    );
 
     // Toggle Light -> Dark theme and verify surface tokens flip.
     let light_surface = cx.read(|cx| theme_tokens(cx).surface);

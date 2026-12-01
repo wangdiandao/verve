@@ -2,19 +2,19 @@
 
 use std::path::PathBuf;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Global,
-    InteractiveElement as _, IntoElement, ParentElement, Render, Role,
-    StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window, WindowAppearance,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Global, IntoElement,
+    ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowAppearance,
     WindowBounds, WindowOptions, div, px, size,
 };
-use gpui_material::theme::ColorRole;
+use gpui_material::theme::LogicalEdges;
 use gpui_material::window_chrome::{
     CaptionButtonLabels, TitleBar, title_bar_window_options_with_height,
 };
 use gpui_material::{
-    Badge, ControlSize, Icon, IconButton, IconName, Scaffold, SemanticTone, Snackbar, SnackbarHost,
+    Badge, ControlSize, Icon, IconButton, IconName, NavigationItem, NavigationItems,
+    NavigationRail, NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone,
+    Snackbar, SnackbarHost,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
@@ -42,8 +42,10 @@ const MIN_WINDOW_WIDTH_PX: f32 = 760.0;
 const MIN_WINDOW_HEIGHT_PX: f32 = 520.0;
 const MAX_WINDOW_WIDTH_PX: f32 = 3840.0;
 const MAX_WINDOW_HEIGHT_PX: f32 = 2160.0;
-const SIDEBAR_EXPANDED_WIDTH_PX: f32 = 196.0;
-const SIDEBAR_COLLAPSED_WIDTH_PX: f32 = 68.0;
+/// Narrowest expanded rail width accepted by [`NavigationRail::expanded_width`] (`220..=360` px).
+const SIDEBAR_EXPANDED_WIDTH_PX: f32 = 220.0;
+/// `TypeRole::TitleMedium` line-height reserved by `NavigationRail`'s empty expanded title slot.
+const RAIL_EMPTY_TITLE_OFFSET_PX: f32 = -24.0;
 
 /// Global storing the application data directory so [`AppShell`] can persist window geometry
 /// into `local.toml` on close without requiring backend command churn.
@@ -145,7 +147,7 @@ pub(crate) struct ActiveAppShell(pub(crate) WeakEntity<AppShell>);
 
 impl Global for ActiveAppShell {}
 
-/// Root window view hosting the 40px TitleBar, collapsible 196px/68px sidebar navigation,
+/// Root window view hosting the 40px TitleBar, animated expandable/collapsible [`NavigationRail`],
 /// bottom telemetry pod, active feature outlet, scoped sheet/dialog hosts, and error Snackbar.
 pub struct AppShell {
     store: Entity<UiStore>,
@@ -154,12 +156,14 @@ pub struct AppShell {
     active_view: ActiveRouteView,
     sidebar_collapsed: bool,
     last_conn_count: usize,
+    rail_state: Entity<NavigationRailState>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
     _telemetry_lease: UiTelemetryLease,
     _store_sub: Subscription,
+    _rail_obs: Subscription,
     _error_task: gpui::Task<()>,
 }
 
@@ -200,6 +204,9 @@ impl AppShell {
             }
             true
         });
+
+        let rail_state = cx.new(|_| NavigationRailState::new(RailMode::Expanded));
+        let rail_obs = cx.observe(&rail_state, |_, _, cx| cx.notify());
 
         let sheet_host = cx.new(SideSheetHost::new);
         let confirm_host = cx.new(ConfirmDialogHost::new);
@@ -287,12 +294,14 @@ impl AppShell {
             active_view,
             sidebar_collapsed: false,
             last_conn_count: initial_conn_count,
+            rail_state,
             sheet_host,
             confirm_host,
             snackbar_host,
             shell_handle,
             _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
+            _rail_obs: rail_obs,
             _error_task: error_task,
         }
     }
@@ -302,14 +311,28 @@ impl AppShell {
         self.active_route
     }
 
-    /// Returns `true` when the sidebar is collapsed into compact icon-rail mode.
+    /// Returns `true` when the sidebar is collapsed into compact [`NavigationRail`] mode.
     pub fn is_sidebar_collapsed(&self) -> bool {
         self.sidebar_collapsed
     }
 
-    /// Toggles the sidebar between expanded (`196px`) and collapsed (`68px`) widths.
+    /// Returns the retained [`NavigationRailState`] driving sidebar width transitions.
+    pub fn rail_state(&self) -> &Entity<NavigationRailState> {
+        &self.rail_state
+    }
+
+    /// Toggles [`NavigationRail`] between [`RailMode::Expanded`] and [`RailMode::Collapsed`]
+    /// with a smooth Material 3 width transition.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        let target = if self.sidebar_collapsed {
+            RailMode::Collapsed
+        } else {
+            RailMode::Expanded
+        };
+        self.rail_state.update(cx, |state, cx| {
+            state.animate_to(target, cx);
+        });
         cx.notify();
     }
 
@@ -463,126 +486,79 @@ impl AppShell {
     fn render_sidebar(&self, conn_count: usize, cx: &mut Context<Self>) -> AnyElement {
         let tokens = theme_tokens(cx);
         let collapsed = self.sidebar_collapsed;
-        let width = if collapsed {
-            px(SIDEBAR_COLLAPSED_WIDTH_PX)
-        } else {
-            px(SIDEBAR_EXPANDED_WIDTH_PX)
-        };
 
-        let nav_list = div()
-            .id("verve-primary-nav")
-            .role(Role::Navigation)
-            .aria_label(rust_i18n::t!("shell.primary_nav").into_owned())
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .px(if collapsed { px(8.0) } else { px(10.0) })
-            .pt(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .children(route_registry().iter().map(|desc| {
-                let route = desc.route;
-                let selected = self.active_route == route;
-                let label = route.localized_label();
-                let icon_role = if selected {
-                    ColorRole::OnSecondaryContainer
+        let nav_items_vec: Vec<NavigationItem> = route_registry()
+            .iter()
+            .map(|desc| {
+                let icon = if collapsed {
+                    desc.route.icon().size(px(24.0))
                 } else {
-                    ColorRole::OnSurfaceVariant
+                    desc.route.icon()
                 };
-                let text_color = if selected {
-                    tokens.on_secondary_container
-                } else {
-                    tokens.on_surface
-                };
-                let pill_bg = if selected {
-                    tokens.secondary_container
-                } else {
-                    gpui::transparent_black()
-                };
-                let hover_bg = if selected {
-                    tokens.secondary_container
-                } else {
-                    tokens.surface_container_high
-                };
+                let mut item =
+                    NavigationItem::new(desc.id, desc.route.localized_label()).icon(icon);
+                if collapsed {
+                    item = item.label_content(div()).indicator_padding(
+                        LogicalEdges::symmetric(16.0, 8.0),
+                        LogicalEdges::symmetric(16.0, 0.0),
+                    );
+                }
+                if desc.route == RouteId::Activity && conn_count > 0 {
+                    item = item.badge(Badge::standalone_count(conn_count, 99));
+                }
+                item
+            })
+            .collect();
 
-                let weak = cx.weak_entity();
-                div()
-                    .id(gpui::ElementId::Name(
-                        format!("verve-nav-item-{}", desc.id).into(),
-                    ))
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(40.0))
-                    .px(if collapsed { px(0.0) } else { px(12.0) })
-                    .rounded_full()
-                    .bg(pill_bg)
-                    .hover(move |style| style.bg(hover_bg))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .when(collapsed, Styled::justify_center)
-                    .when(!collapsed, |row| row.justify_between())
-                    .on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |shell, cx| {
-                            shell.navigate(route, window, cx);
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                route
-                                    .icon()
-                                    .size(if collapsed { px(22.0) } else { px(20.0) })
-                                    .color(icon_role),
-                            )
-                            .when(!collapsed, |row| {
-                                row.child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(if selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(text_color)
-                                        .child(label),
-                                )
-                            }),
-                    )
-                    .when(
-                        !collapsed && route == RouteId::Activity && conn_count > 0,
-                        |row| row.child(Badge::standalone_count(conn_count, 99)),
-                    )
-            }));
+        let nav_entity = cx.weak_entity();
+        let nav_items = NavigationItems::new(
+            "verve-primary-nav",
+            rust_i18n::t!("shell.primary_nav").into_owned(),
+            nav_items_vec,
+        )
+        .selected(self.active_route.id_str())
+        .on_select(move |id, window, cx| {
+            if let Some(route) = RouteId::from_id_str(id.as_ref()) {
+                let _ = nav_entity.update(cx, |shell, cx| {
+                    shell.navigate(route, window, cx);
+                });
+            }
+        });
 
         let footer = div()
             .w_full()
-            .flex_none()
-            .px(if collapsed { px(4.0) } else { px(10.0) })
-            .pb(px(10.0))
-            .pt(px(6.0))
+            .px(if collapsed { px(0.0) } else { px(8.0) })
+            .pb(if collapsed { px(0.0) } else { px(4.0) })
             .child(self.render_telemetry_pod(collapsed, cx));
 
+        let mut rail_slot = div().flex_1().min_h_0();
+        if !collapsed {
+            rail_slot = rail_slot.mt(px(RAIL_EMPTY_TITLE_OFFSET_PX));
+        }
+
         div()
-            .id("verve-nav-rail")
-            .w(width)
             .h_full()
             .flex()
             .flex_col()
             .flex_none()
             .overflow_hidden()
-            .bg(tokens.surface_container_low)
             .border_r_1()
             .border_color(tokens.outline_variant)
-            .child(nav_list)
-            .child(footer)
+            .child(
+                rail_slot.child(
+                    NavigationRail::new("verve-nav-rail", nav_items)
+                        .state(&self.rail_state)
+                        .expanded_width(px(SIDEBAR_EXPANDED_WIDTH_PX))
+                        .content_padding(LogicalEdges::new(8.0, 4.0, 8.0, 4.0))
+                        .header_spacing(px(0.0))
+                        .title("")
+                        .colors(NavigationRailColors {
+                            container: Some(tokens.surface_container_low),
+                            ..Default::default()
+                        })
+                        .footer(footer),
+                ),
+            )
             .into_any_element()
     }
 }
