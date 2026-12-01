@@ -341,5 +341,5 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **System proxy & OS** | `sysproxy`, `tray-icon` / `ksni`, `auto-launch`, `global-hotkey`, `single-instance`, `notify-debouncer-mini` | Takeover snapshot/self-heal, unified `TrayAdapter`, normalized `OsEvent` |
 | **Config & storage** | `serde_yaml_ng` + `toml` + `rusqlite` (bundled WAL) + `tempfile` + `directories` | Dual-domain schema, version migrations, atomic writes |
 | **JS override sandbox** | `rquickjs` (QuickJS-NG) | `ScriptEngine` memory/timeout sandbox & console capture |
-| **Fetch & encrypted sync** | `reqwest` + `opendal` (`services-webdav`) + `argon2` + `aes-gcm` + `zip` | `BackupBackend` implementations & encrypted syncable archive |
+| **Fetch & encrypted sync** | `reqwest` (HTTP / WebDAV) + `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` implementations & encrypted syncable archive |
 | **Observability & i18n** | `tracing` + `tracing-subscriber` + `tracing-appender` + `rust-i18n` | Sanitized diagnostics export & log rotation/cleanup |

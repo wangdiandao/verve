@@ -341,5 +341,5 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **系统代理与 OS 集成** | `sysproxy`、`tray-icon` / `ksni`、`auto-launch`、`global-hotkey`、`single-instance`、`notify-debouncer-mini` | 代理接管快照与异常自愈、跨平台 `TrayAdapter`、`OsEvent` 归一化 |
 | **配置与持久化** | `serde_yaml_ng` + `toml` + `rusqlite` (bundled WAL) + `tempfile` + `directories` | 双域配置 Schema、版本迁移与原子落盘 |
 | **JS 覆写沙箱** | `rquickjs` (QuickJS-NG) | `ScriptEngine` 内存/超时沙箱隔离与日志捕获 |
-| **订阅拉取与加密同步** | `reqwest` + `opendal` (`services-webdav`) + `argon2` + `aes-gcm` + `zip` | `BackupBackend` 实现与同步域加密归档 |
+| **订阅拉取与加密同步** | `reqwest`（HTTP / WebDAV）+ `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` 实现与同步域加密归档 |
 | **观测与多语言** | `tracing` + `tracing-subscriber` + `tracing-appender` + `rust-i18n` | 结构化诊断包导出与自动日志轮转清理 |

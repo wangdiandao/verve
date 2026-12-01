@@ -1,0 +1,161 @@
+//! Local filesystem directory [`BackupBackend`] storing encrypted `.verve-backup`
+//! archives alongside `.meta.json` sidecar descriptors via atomic writes.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use verve_config::{atomic_write_bytes, atomic_write_str};
+
+use crate::{BackupBackend, BackupMeta, SyncError, sha256_hex, validate_snapshot_id};
+
+const ARCHIVE_EXT: &str = ".verve-backup";
+const META_EXT: &str = ".meta.json";
+
+/// Local directory backup store implementing [`BackupBackend`].
+#[derive(Debug, Clone)]
+pub struct LocalDirectoryBackend {
+    root: PathBuf,
+}
+
+impl LocalDirectoryBackend {
+    /// Creates a [`LocalDirectoryBackend`] rooted at `root`.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Returns the local directory path where encrypted archives are stored.
+    pub fn root_dir(&self) -> &Path {
+        &self.root
+    }
+
+    fn archive_path(&self, id: &str) -> Result<PathBuf, SyncError> {
+        validate_snapshot_id(id)?;
+        Ok(self.root.join(format!("{id}{ARCHIVE_EXT}")))
+    }
+
+    fn meta_path(&self, id: &str) -> Result<PathBuf, SyncError> {
+        validate_snapshot_id(id)?;
+        Ok(self.root.join(format!("{id}{META_EXT}")))
+    }
+}
+
+impl BackupBackend for LocalDirectoryBackend {
+    async fn list_snapshots(&self) -> Result<Vec<BackupMeta>, SyncError> {
+        if !self.root.exists() {
+            return Ok(Vec::new());
+        }
+
+        let mut snapshots = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(id) = name.strip_suffix(ARCHIVE_EXT) else {
+                continue;
+            };
+            if validate_snapshot_id(id).is_err() {
+                continue;
+            }
+
+            let meta_path = self.root.join(format!("{id}{META_EXT}"));
+            let meta = match std::fs::read_to_string(&meta_path) {
+                Ok(raw) => serde_json::from_str::<BackupMeta>(&raw).ok(),
+                Err(_) => None,
+            };
+
+            let meta = match meta {
+                Some(parsed) => parsed,
+                None => {
+                    let bytes = std::fs::read(&path)?;
+                    let modified_secs = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    BackupMeta {
+                        id: id.to_owned(),
+                        created_at_unix_secs: modified_secs,
+                        size_bytes: bytes.len() as u64,
+                        checksum_sha256: sha256_hex(&bytes),
+                    }
+                }
+            };
+            snapshots.push(meta);
+        }
+
+        snapshots.sort_by(|a, b| {
+            b.created_at_unix_secs
+                .cmp(&a.created_at_unix_secs)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(snapshots)
+    }
+
+    async fn push_snapshot(&self, archive: &[u8], meta: &BackupMeta) -> Result<(), SyncError> {
+        let archive_path = self.archive_path(&meta.id)?;
+        let meta_path = self.meta_path(&meta.id)?;
+        std::fs::create_dir_all(&self.root)?;
+
+        atomic_write_bytes(&archive_path, archive)?;
+        let meta_json = serde_json::to_string_pretty(meta).map_err(|err| {
+            SyncError::Backend(format!("failed to serialize snapshot metadata: {err}"))
+        })?;
+        atomic_write_str(&meta_path, &meta_json)?;
+        Ok(())
+    }
+
+    async fn pull_snapshot(&self, id: &str) -> Result<Vec<u8>, SyncError> {
+        let archive_path = self.archive_path(id)?;
+        let bytes = match std::fs::read(&archive_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(SyncError::NotFound(id.to_owned()));
+            }
+            Err(err) => return Err(SyncError::Io(err)),
+        };
+
+        let meta_path = self.meta_path(id)?;
+        if let Ok(raw) = std::fs::read_to_string(&meta_path)
+            && let Ok(meta) = serde_json::from_str::<BackupMeta>(&raw)
+            && !meta.checksum_sha256.is_empty()
+        {
+            let actual = sha256_hex(&bytes);
+            if !actual.eq_ignore_ascii_case(&meta.checksum_sha256) {
+                return Err(SyncError::InvalidPassphraseOrCorrupt(format!(
+                    "checksum mismatch for snapshot `{id}`"
+                )));
+            }
+        }
+
+        Ok(bytes)
+    }
+
+    async fn delete_snapshot(&self, id: &str) -> Result<(), SyncError> {
+        let archive_path = self.archive_path(id)?;
+        let meta_path = self.meta_path(id)?;
+
+        match std::fs::remove_file(&archive_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(SyncError::NotFound(id.to_owned()));
+            }
+            Err(err) => return Err(SyncError::Io(err)),
+        }
+
+        if let Err(err) = std::fs::remove_file(&meta_path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(SyncError::Io(err));
+        }
+
+        Ok(())
+    }
+}

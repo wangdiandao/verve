@@ -40,7 +40,9 @@ verve-sys = { version = "=0.0.4", path = "crates/verve-sys" }
 verve-ui-kit = { version = "=0.0.4", path = "crates/verve-ui-kit" }
 
 # Shared external crates for the workspace stack
+aes-gcm = "0.11"
 arc-swap = "1.9"
+argon2 = "0.6"
 async-channel = "2.5"
 auto-launch = "0.6"
 bytes = "1.12"
@@ -60,6 +62,8 @@ libc = "0.2"
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 percent-encoding = "2.3"
 postcard = { version = "1.2", features = ["alloc", "use-std"] }
+quick-xml = "0.42"
+rand = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "charset", "http2"] }
 ropey = "=2.0.0-beta.1"
@@ -81,6 +85,7 @@ tokio-tungstenite = "0.30"
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1.2"
 tracing = "0.1"
+tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tray-icon = "0.26"
 tree-sitter = "0.26"
@@ -88,6 +93,7 @@ tree-sitter-javascript = "0.23.1"
 tree-sitter-yaml = "0.7.1"
 windows-service = "0.8"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.dev]
 debug = 0
