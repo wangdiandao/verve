@@ -6,7 +6,8 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 
-use crate::theme::{KernelHealthState, LatencyBand, role_color, theme_tokens};
+use crate::format::push_u64;
+use crate::theme::{KernelHealthState, LatencyBand, role_color, theme_tokens, with_theme_tokens};
 
 /// Rounded Material 3 section container (`surface_container_low`, `16px` radius, `1px` outline).
 #[derive(IntoElement)]
@@ -141,11 +142,11 @@ impl HealthIndicator {
 
 impl RenderOnce for HealthIndicator {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let (dot_color, bg_color, text_color) = self.state.pill_colors(&tokens);
+        let (dot_color, bg_color, text_color) =
+            with_theme_tokens(cx, |tokens| self.state.pill_colors(tokens));
         let text = self
             .label
-            .unwrap_or_else(|| SharedString::from(self.state.default_label()));
+            .unwrap_or_else(|| SharedString::new_static(self.state.default_label()));
 
         div()
             .flex()
@@ -175,7 +176,7 @@ pub struct LatencyBadge {
 
 impl LatencyBadge {
     /// Creates a latency badge for an optional delay measurement in milliseconds.
-    pub fn new(delay_ms: Option<u16>) -> Self {
+    pub const fn new(delay_ms: Option<u16>) -> Self {
         Self { delay_ms }
     }
 
@@ -192,16 +193,29 @@ impl LatencyBadge {
     /// Formats the badge display string (`"<ms> ms"` or `"--"`).
     pub fn formatted_text(&self) -> String {
         match self.delay_ms {
-            Some(ms) => format!("{ms} ms"),
+            Some(ms) => {
+                let mut out = String::with_capacity(8);
+                push_u64(&mut out, u64::from(ms));
+                out.push_str(" ms");
+                out
+            }
             None => "--".to_owned(),
+        }
+    }
+
+    /// Formats the badge display text as a [`SharedString`], avoiding heap allocation for `None`.
+    pub fn formatted_shared_text(&self) -> SharedString {
+        match self.delay_ms {
+            Some(_) => self.formatted_text().into(),
+            None => SharedString::new_static("--"),
         }
     }
 }
 
 impl RenderOnce for LatencyBadge {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let (bg_color, text_color) = self.band().badge_colors(&tokens);
+        let (bg_color, text_color) =
+            with_theme_tokens(cx, |tokens| self.band().badge_colors(tokens));
 
         div()
             .flex()
@@ -215,7 +229,7 @@ impl RenderOnce for LatencyBadge {
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(text_color)
-            .child(self.formatted_text())
+            .child(self.formatted_shared_text())
     }
 }
 

@@ -13,11 +13,13 @@ pub mod theme;
 
 pub use chart::{
     ChartWindow, MiniSparkline, NormalizedTrafficSeries, TrafficChart, TrafficDataPoint,
-    normalize_series,
+    normalize_series, normalize_series_from_iter,
 };
 pub use format::{
-    format_bytes, format_duration_hms, format_elapsed_compact, format_throughput_bps,
-    format_unix_date, format_unix_datetime, format_unix_time_hms_ms,
+    format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
+    format_elapsed_compact_shared, format_throughput_bps, format_throughput_bps_shared,
+    format_unix_date, format_unix_datetime, format_unix_time_hms_ms, write_bytes,
+    write_elapsed_compact, write_throughput_bps,
 };
 pub use primitives::{EmptyState, HealthIndicator, LatencyBadge, MetricTile, SectionCard};
 pub use theme::{
@@ -28,6 +30,8 @@ pub use theme::{
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use gpui::{
         AppContext, Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
         div, px,
@@ -37,6 +41,9 @@ mod tests {
 
     struct UiKitShowcase {
         samples: Vec<TrafficDataPoint>,
+        shared_samples: Arc<[TrafficDataPoint]>,
+        shared_vec: Arc<Vec<TrafficDataPoint>>,
+        normalized: Arc<NormalizedTrafficSeries>,
     }
 
     impl Render for UiKitShowcase {
@@ -76,12 +83,23 @@ mod tests {
                         )
                         .child(TrafficChart::new(self.samples.clone()))
                         .child(
-                            TrafficChart::new(self.samples.clone())
+                            TrafficChart::from_shared(Arc::clone(&self.shared_samples))
                                 .window(ChartWindow::FiveMinutes)
                                 .height(px(96.0))
                                 .show_peak_label(false),
                         )
-                        .child(MiniSparkline::new(self.samples.clone())),
+                        .child(TrafficChart::from_arc_vec(Arc::clone(&self.shared_vec)))
+                        .child(TrafficChart::from_slice(
+                            &self.samples,
+                            ChartWindow::OneMinute,
+                        ))
+                        .child(TrafficChart::from_normalized(Arc::clone(&self.normalized)))
+                        .child(MiniSparkline::new(self.samples.clone()))
+                        .child(MiniSparkline::from_shared(Arc::clone(&self.shared_samples)))
+                        .child(MiniSparkline::from_iter_window(
+                            self.samples.iter().copied(),
+                            ChartWindow::OneMinute,
+                        )),
                 )
                 .child(
                     EmptyState::new("No active rules", "Add a rule to inspect traffic.")
@@ -98,21 +116,32 @@ mod tests {
             cx.set_reduce_motion(true);
         });
 
+        let samples = vec![
+            TrafficDataPoint {
+                up_bps: 1_024,
+                down_bps: 8_192,
+            },
+            TrafficDataPoint {
+                up_bps: 2_048,
+                down_bps: 24_576,
+            },
+            TrafficDataPoint {
+                up_bps: 4_096,
+                down_bps: 16_384,
+            },
+        ];
+        let shared_samples: Arc<[TrafficDataPoint]> = Arc::from(samples.as_slice());
+        let shared_vec = Arc::new(samples.clone());
+        let normalized = Arc::new(normalize_series(
+            &samples,
+            ChartWindow::OneMinute.sample_count(),
+        ));
+
         let window = cx.add_window(|_window, _cx| UiKitShowcase {
-            samples: vec![
-                TrafficDataPoint {
-                    up_bps: 1_024,
-                    down_bps: 8_192,
-                },
-                TrafficDataPoint {
-                    up_bps: 2_048,
-                    down_bps: 24_576,
-                },
-                TrafficDataPoint {
-                    up_bps: 4_096,
-                    down_bps: 16_384,
-                },
-            ],
+            samples,
+            shared_samples,
+            shared_vec,
+            normalized,
         });
 
         let light_surface = cx
@@ -141,6 +170,24 @@ mod tests {
 
         assert_ne!(light_surface, dark_surface);
         assert_eq!(LatencyBadge::new(Some(42)).formatted_text(), "42 ms");
+        assert_eq!(LatencyBadge::new(Some(0)).formatted_text(), "0 ms");
+        assert_eq!(LatencyBadge::new(Some(65535)).formatted_text(), "65535 ms");
         assert_eq!(LatencyBadge::new(None).formatted_text(), "--");
+        assert_eq!(
+            LatencyBadge::new(None).formatted_shared_text().as_ref(),
+            "--"
+        );
+        assert_eq!(
+            LatencyBadge::new(Some(42)).formatted_shared_text().as_ref(),
+            "42 ms"
+        );
+
+        // Verify theme_tokens fallback stays accurate even if gpui_material theme changes directly.
+        cx.update(|cx| {
+            let direct = build_material_theme(AppearanceMode::Light, Some(0xFF9C_413D), false);
+            let expected = ThemeTokens::from_theme(&direct);
+            gpui_material::set_material_theme(direct, cx);
+            assert_eq!(theme_tokens(cx), expected);
+        });
     }
 }
