@@ -9,6 +9,8 @@ use directories::ProjectDirs;
 use gpui::{App, AppContext, QuitMode, WindowAppearance};
 use gpui_material::MaterialRoot;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use verve_core::compiler::{CompilerPipeline, QuickJsScriptEngine};
 use verve_core::config::ConfigManager;
 use verve_core::kernel::{
@@ -60,6 +62,42 @@ where
         || std::env::temp_dir().join("verve"),
         |dirs| dirs.data_local_dir().to_path_buf(),
     )
+}
+
+/// Returns `true` when CLI arguments request silent tray startup (`--silent` or `-s`).
+pub fn resolve_silent_start_from_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|arg| matches!(arg.as_ref(), "--silent" | "-s"))
+}
+
+fn init_logging(data_dir: &std::path::Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let logs_dir = data_dir.join("logs");
+    if std::fs::create_dir_all(&logs_dir).is_ok() {
+        let appender = tracing_appender::rolling::daily(&logs_dir, "verve.log");
+        let (file_writer, guard) = tracing_appender::non_blocking(appender);
+        let stderr_layer = tracing_subscriber::fmt::layer();
+        let file_layer = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(file_writer);
+        if tracing_subscriber::registry()
+            .with(filter)
+            .with(stderr_layer)
+            .with(file_layer)
+            .try_init()
+            .is_ok()
+        {
+            return Some(guard);
+        }
+    } else {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
+    None
 }
 
 struct BootBackend {
@@ -138,10 +176,11 @@ fn spawn_backend(data_dir: &PathBuf) -> Result<BootBackend, CoreError> {
 
 /// Launches the desktop Verve application with single-instance lock, Tokio core, GPUI shell, and tray.
 pub fn run_desktop_app() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let args: Vec<String> = std::env::args().collect();
+    let data_dir = resolve_data_dir_from_args(&args);
+    let cli_silent = resolve_silent_start_from_args(&args);
+    let _log_guard = init_logging(&data_dir);
 
-    let data_dir = resolve_data_dir_from_args(std::env::args().collect::<Vec<_>>());
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -186,7 +225,9 @@ pub fn run_desktop_app() {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
-            let syncable = snapshots.snapshot().settings.syncable.clone();
+            let initial_settings = snapshots.snapshot().settings.clone();
+            let syncable = initial_settings.syncable.clone();
+            let start_silently = cli_silent || initial_settings.local.silent_start;
             crate::i18n::apply_locale(&syncable.locale);
             let mode = AppearanceMode::from_config_str(&syncable.theme_mode)
                 .unwrap_or(AppearanceMode::System);
@@ -233,11 +274,15 @@ pub fn run_desktop_app() {
                 )
             });
 
-            tray.update(cx, |ctrl, cx| {
-                if let Err(err) = ctrl.show_or_focus_window(cx) {
-                    tracing::error!(error = %err, "failed to open initial AppShell window");
-                }
-            });
+            if start_silently {
+                tracing::info!("silent start active; staying resident in system tray");
+            } else {
+                tray.update(cx, |ctrl, cx| {
+                    if let Err(err) = ctrl.show_or_focus_window(cx) {
+                        tracing::error!(error = %err, "failed to open initial AppShell window");
+                    }
+                });
+            }
 
             let weak_tray = tray.downgrade();
             cx.spawn(async move |cx| {
@@ -260,4 +305,22 @@ pub fn run_desktop_app() {
         tokio_rt.block_on(listener.shutdown());
     }
     (backend.shutdown_fn)(&tokio_rt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_silent_start_flag_from_cli_args() {
+        assert!(!resolve_silent_start_from_args(["verve"]));
+        assert!(resolve_silent_start_from_args(["verve", "--silent"]));
+        assert!(resolve_silent_start_from_args(["verve", "-s"]));
+        assert!(resolve_silent_start_from_args([
+            "verve",
+            "--data-dir",
+            "/tmp/verve",
+            "--silent"
+        ]));
+    }
 }
