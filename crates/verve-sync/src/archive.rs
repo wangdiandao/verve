@@ -1,0 +1,527 @@
+//! Encrypted ZIP + Argon2id + AES-256-GCM archive packing and restoration for Verve's
+//! syncable configuration domain (`settings.toml`, `profiles/`, and `overrides/`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use argon2::{Algorithm, Argon2, Params, Version};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use verve_config::{ConfigManager, SyncableConfig, atomic_write_bytes};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::{BackupMeta, SyncError};
+
+/// Magic header prefix identifying Verve encrypted backup archives.
+pub const ARCHIVE_MAGIC: [u8; 4] = *b"VRVB";
+
+/// Current binary envelope version for Verve encrypted backup archives.
+pub const ARCHIVE_FORMAT_VERSION: u8 = 1;
+
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+const KEY_LEN: usize = 32;
+const GCM_TAG_LEN: usize = 16;
+const HEADER_LEN: usize = 4 + 1 + 4 + 4 + 4 + SALT_LEN + NONCE_LEN;
+
+const MAX_KDF_MEMORY_KIB: u32 = 262_144; // 256 MiB safety cap
+const MIN_KDF_MEMORY_KIB: u32 = 8;
+const MAX_KDF_ITERATIONS: u32 = 16;
+const MAX_KDF_PARALLELISM: u32 = 16;
+
+const MAX_ARCHIVE_ENTRIES: usize = 1_024;
+const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+
+/// Argon2id key derivation parameters embedded into each encrypted backup archive header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveKdfParams {
+    /// Memory cost in KiB (default: `19_456` KiB / ~19 MiB).
+    pub memory_kib: u32,
+    /// Time cost / iteration count (default: `2`).
+    pub iterations: u32,
+    /// Degree of parallelism (default: `1`).
+    pub parallelism: u32,
+}
+
+impl Default for ArchiveKdfParams {
+    fn default() -> Self {
+        Self {
+            memory_kib: 19_456,
+            iterations: 2,
+            parallelism: 1,
+        }
+    }
+}
+
+impl ArchiveKdfParams {
+    /// Lightweight Argon2id parameters suitable for unit/integration tests.
+    pub const fn fast_for_tests() -> Self {
+        Self {
+            memory_kib: 1_024,
+            iterations: 1,
+            parallelism: 1,
+        }
+    }
+
+    fn validate(self) -> Result<Params, SyncError> {
+        if !(MIN_KDF_MEMORY_KIB..=MAX_KDF_MEMORY_KIB).contains(&self.memory_kib) {
+            return Err(SyncError::InvalidArchive(format!(
+                "unsupported Argon2id memory parameter: {} KiB",
+                self.memory_kib
+            )));
+        }
+        if !(1..=MAX_KDF_ITERATIONS).contains(&self.iterations) {
+            return Err(SyncError::InvalidArchive(format!(
+                "unsupported Argon2id iteration parameter: {}",
+                self.iterations
+            )));
+        }
+        if !(1..=MAX_KDF_PARALLELISM).contains(&self.parallelism) {
+            return Err(SyncError::InvalidArchive(format!(
+                "unsupported Argon2id parallelism parameter: {}",
+                self.parallelism
+            )));
+        }
+        Params::new(
+            self.memory_kib,
+            self.iterations,
+            self.parallelism,
+            Some(KEY_LEN),
+        )
+        .map_err(|err| SyncError::InvalidArchive(format!("invalid Argon2id params: {err}")))
+    }
+}
+
+/// Metadata manifest stored inside the encrypted ZIP payload at `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveManifest {
+    /// Logical archive schema version.
+    pub format_version: u32,
+    /// Creation timestamp as Unix epoch seconds.
+    pub created_at_unix_secs: u64,
+    /// Verve package version that created this backup.
+    pub app_version: String,
+    /// Sorted list of relative syncable file paths included in the archive.
+    pub files: Vec<String>,
+}
+
+/// Computes the lowercase hex-encoded SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Validates that a snapshot identifier contains only safe filename characters (`A-Za-z0-9._-`)
+/// and cannot traverse directories.
+pub fn validate_snapshot_id(id: &str) -> Result<(), SyncError> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(SyncError::InvalidConfig(
+            "snapshot id must be between 1 and 128 characters".into(),
+        ));
+    }
+    if id.starts_with('.') || id.contains("..") {
+        return Err(SyncError::InvalidConfig(format!(
+            "unsafe snapshot id `{id}`"
+        )));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(SyncError::InvalidConfig(format!(
+            "snapshot id `{id}` contains invalid characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Packs and encrypts Verve's syncable domain (`settings.toml`, `profiles/`, `overrides/`)
+/// using default OWASP Argon2id + AES-256-GCM parameters.
+pub fn create_encrypted_archive(
+    manager: &ConfigManager,
+    passphrase: &str,
+) -> Result<(Vec<u8>, BackupMeta), SyncError> {
+    create_encrypted_archive_with_params(manager, passphrase, ArchiveKdfParams::default())
+}
+
+/// Packs and encrypts Verve's syncable domain using explicit [`ArchiveKdfParams`].
+pub fn create_encrypted_archive_with_params(
+    manager: &ConfigManager,
+    passphrase: &str,
+    kdf_params: ArchiveKdfParams,
+) -> Result<(Vec<u8>, BackupMeta), SyncError> {
+    if passphrase.is_empty() {
+        return Err(SyncError::InvalidConfig(
+            "backup encryption passphrase must not be empty".into(),
+        ));
+    }
+
+    let syncable = manager.load_syncable()?;
+    let settings_toml = syncable.to_toml_string()?;
+
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert("settings.toml".to_owned(), settings_toml.into_bytes());
+
+    let mut profile_names = BTreeSet::new();
+    let mut override_names = BTreeSet::new();
+    for entry in &syncable.profiles {
+        profile_names.insert(entry.file_name.clone());
+        if let Some(ref merge_file) = entry.merge_file_name {
+            override_names.insert(merge_file.clone());
+        }
+        if let Some(ref script_file) = entry.script_file_name {
+            override_names.insert(script_file.clone());
+        }
+    }
+    override_names.insert(ConfigManager::GLOBAL_MERGE_FILE.to_owned());
+    override_names.insert(ConfigManager::GLOBAL_SCRIPT_FILE.to_owned());
+
+    for file_name in profile_names {
+        let path = manager.profile_path(&file_name)?;
+        if path.is_file() {
+            files.insert(format!("profiles/{file_name}"), std::fs::read(&path)?);
+        }
+    }
+
+    for file_name in override_names {
+        let path = manager.override_path(&file_name)?;
+        if path.is_file() {
+            files.insert(format!("overrides/{file_name}"), std::fs::read(&path)?);
+        }
+    }
+
+    let created_at_unix_secs = now_unix_secs();
+    let manifest = ArchiveManifest {
+        format_version: u32::from(ARCHIVE_FORMAT_VERSION),
+        created_at_unix_secs,
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        files: files.keys().cloned().collect(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| SyncError::InvalidArchive(format!("failed to serialize manifest: {err}")))?;
+
+    let mut zip_buf = Vec::new();
+    {
+        let mut writer = ZipWriter::new(Cursor::new(&mut zip_buf));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        writer
+            .start_file("manifest.json", options)
+            .map_err(|err| SyncError::InvalidArchive(format!("zip write error: {err}")))?;
+        writer.write_all(&manifest_bytes)?;
+
+        for (rel_path, content) in &files {
+            writer
+                .start_file(rel_path, options)
+                .map_err(|err| SyncError::InvalidArchive(format!("zip write error: {err}")))?;
+            writer.write_all(content)?;
+        }
+
+        writer
+            .finish()
+            .map_err(|err| SyncError::InvalidArchive(format!("zip finalize error: {err}")))?;
+    }
+
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::fill(&mut salt);
+    rand::fill(&mut nonce_bytes);
+
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(&ARCHIVE_MAGIC);
+    header.push(ARCHIVE_FORMAT_VERSION);
+    header.extend_from_slice(&kdf_params.memory_kib.to_be_bytes());
+    header.extend_from_slice(&kdf_params.iterations.to_be_bytes());
+    header.extend_from_slice(&kdf_params.parallelism.to_be_bytes());
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce_bytes);
+    debug_assert_eq!(header.len(), HEADER_LEN);
+
+    let key_bytes = derive_key(passphrase, &salt, kdf_params)?;
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key_bytes));
+    let nonce = Nonce::from(nonce_bytes);
+
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &zip_buf,
+                aad: &header,
+            },
+        )
+        .map_err(|err| SyncError::Backend(format!("AES-256-GCM encryption failed: {err}")))?;
+
+    let mut archive = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+    archive.extend_from_slice(&header);
+    archive.extend_from_slice(&ciphertext);
+
+    let checksum_sha256 = sha256_hex(&archive);
+    let short_hash = &checksum_sha256[..8];
+    let id = format!("verve-backup-{created_at_unix_secs}-{short_hash}");
+    let meta = BackupMeta {
+        id,
+        created_at_unix_secs,
+        size_bytes: archive.len() as u64,
+        checksum_sha256,
+    };
+
+    Ok((archive, meta))
+}
+
+/// Decrypts, validates, and atomically restores an encrypted Verve syncable backup archive
+/// into `manager`, leaving `local.toml`, `state.db`, `runtime/`, and `logs/` untouched.
+pub fn restore_encrypted_archive(
+    manager: &ConfigManager,
+    archive: &[u8],
+    passphrase: &str,
+) -> Result<SyncableConfig, SyncError> {
+    if passphrase.is_empty() {
+        return Err(SyncError::InvalidConfig(
+            "backup decryption passphrase must not be empty".into(),
+        ));
+    }
+
+    if archive.len() < HEADER_LEN + GCM_TAG_LEN {
+        return Err(SyncError::InvalidPassphraseOrCorrupt(
+            "archive is too short to contain a valid header and authentication tag".into(),
+        ));
+    }
+
+    let header = &archive[..HEADER_LEN];
+    if header[0..4] != ARCHIVE_MAGIC {
+        return Err(SyncError::InvalidArchive(
+            "unrecognized backup archive magic header".into(),
+        ));
+    }
+    let version = header[4];
+    if version != ARCHIVE_FORMAT_VERSION {
+        return Err(SyncError::InvalidArchive(format!(
+            "unsupported backup archive version {version} (expected {ARCHIVE_FORMAT_VERSION})"
+        )));
+    }
+
+    let memory_kib = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+    let iterations = u32::from_be_bytes([header[9], header[10], header[11], header[12]]);
+    let parallelism = u32::from_be_bytes([header[13], header[14], header[15], header[16]]);
+    let mut salt = [0u8; SALT_LEN];
+    salt.copy_from_slice(&header[17..33]);
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&header[33..45]);
+
+    let kdf_params = ArchiveKdfParams {
+        memory_kib,
+        iterations,
+        parallelism,
+    };
+    let key_bytes = derive_key(passphrase, &salt, kdf_params)?;
+    let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(key_bytes));
+    let nonce = Nonce::from(nonce_bytes);
+
+    let zip_bytes = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &archive[HEADER_LEN..],
+                aad: header,
+            },
+        )
+        .map_err(|_| {
+            SyncError::InvalidPassphraseOrCorrupt(
+                "authentication failed; check the passphrase or archive integrity".into(),
+            )
+        })?;
+
+    let mut zip = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|err| SyncError::InvalidArchive(format!("invalid ZIP payload: {err}")))?;
+
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(SyncError::InvalidArchive(format!(
+            "archive contains {} entries, exceeding safety limit {MAX_ARCHIVE_ENTRIES}",
+            zip.len()
+        )));
+    }
+
+    let mut settings_raw: Option<String> = None;
+    let mut profiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_uncompressed: u64 = 0;
+
+    for idx in 0..zip.len() {
+        let mut entry = zip
+            .by_index(idx)
+            .map_err(|err| SyncError::InvalidArchive(format!("failed to read zip entry: {err}")))?;
+
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|err| SyncError::InvalidArchive(format!("invalid zip entry name: {err}")))?
+            .replace('\\', "/");
+        if name.starts_with('/') || name.contains("..") {
+            return Err(SyncError::InvalidArchive(format!(
+                "unsafe archive entry path `{name}`"
+            )));
+        }
+
+        let mut buf = Vec::new();
+        let remaining = MAX_UNCOMPRESSED_TOTAL_BYTES.saturating_sub(total_uncompressed);
+        entry
+            .by_ref()
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        total_uncompressed = total_uncompressed.saturating_add(buf.len() as u64);
+        if total_uncompressed > MAX_UNCOMPRESSED_TOTAL_BYTES {
+            return Err(SyncError::InvalidArchive(
+                "uncompressed archive payload exceeds 64 MiB safety limit".into(),
+            ));
+        }
+
+        if name == "manifest.json" {
+            let _: ArchiveManifest = serde_json::from_slice(&buf).map_err(|err| {
+                SyncError::InvalidArchive(format!("malformed manifest.json: {err}"))
+            })?;
+        } else if name == "settings.toml" {
+            let text = String::from_utf8(buf).map_err(|err| {
+                SyncError::InvalidArchive(format!("settings.toml is not valid UTF-8: {err}"))
+            })?;
+            settings_raw = Some(text);
+        } else if let Some(file_name) = name.strip_prefix("profiles/") {
+            validate_single_segment("profiles", file_name)?;
+            // Also validate through ConfigManager's path sanitizer.
+            let _ = manager.profile_path(file_name)?;
+            profiles.insert(file_name.to_owned(), buf);
+        } else if let Some(file_name) = name.strip_prefix("overrides/") {
+            validate_single_segment("overrides", file_name)?;
+            let _ = manager.override_path(file_name)?;
+            overrides.insert(file_name.to_owned(), buf);
+        } else {
+            return Err(SyncError::InvalidArchive(format!(
+                "unexpected file `{name}` outside Verve syncable domain"
+            )));
+        }
+    }
+
+    let settings_toml = settings_raw.ok_or_else(|| {
+        SyncError::InvalidArchive("backup archive is missing required `settings.toml`".into())
+    })?;
+    let restored = SyncableConfig::from_toml_str(&settings_toml)?;
+
+    // Validate all referenced profile YAMLs exist before touching disk.
+    for entry in &restored.profiles {
+        if !profiles.contains_key(&entry.file_name) {
+            return Err(SyncError::InvalidArchive(format!(
+                "backup archive is missing profile YAML `profiles/{}` referenced by `{}`",
+                entry.file_name, entry.id
+            )));
+        }
+    }
+
+    // Write restored profile files atomically, then prune unreferenced profile files.
+    let mut restored_profile_names = BTreeSet::new();
+    for (file_name, bytes) in &profiles {
+        let dest = manager.profile_path(file_name)?;
+        atomic_write_bytes(&dest, bytes)?;
+        restored_profile_names.insert(file_name.clone());
+    }
+    prune_unlisted_files(&manager.profiles_dir(), &restored_profile_names)?;
+
+    // Write restored override files atomically, then prune unreferenced override files.
+    let mut restored_override_names = BTreeSet::new();
+    for (file_name, bytes) in &overrides {
+        let dest = manager.override_path(file_name)?;
+        atomic_write_bytes(&dest, bytes)?;
+        restored_override_names.insert(file_name.clone());
+    }
+    prune_unlisted_files(&manager.overrides_dir(), &restored_override_names)?;
+
+    // Finally commit settings.toml atomically.
+    manager.save_syncable(&restored)?;
+
+    Ok(restored)
+}
+
+/// Creates an encrypted backup archive and atomically writes it to `dest_path`.
+pub fn export_encrypted_archive_to_file(
+    manager: &ConfigManager,
+    passphrase: &str,
+    dest_path: &Path,
+) -> Result<BackupMeta, SyncError> {
+    let (archive, meta) = create_encrypted_archive(manager, passphrase)?;
+    atomic_write_bytes(dest_path, &archive)?;
+    Ok(meta)
+}
+
+/// Reads an encrypted backup archive from `src_path`, decrypts it, and restores it into `manager`.
+pub fn restore_encrypted_archive_from_file(
+    manager: &ConfigManager,
+    passphrase: &str,
+    src_path: &Path,
+) -> Result<SyncableConfig, SyncError> {
+    let bytes = std::fs::read(src_path)?;
+    restore_encrypted_archive(manager, &bytes, passphrase)
+}
+
+fn derive_key(
+    passphrase: &str,
+    salt: &[u8; SALT_LEN],
+    params: ArchiveKdfParams,
+) -> Result<[u8; KEY_LEN], SyncError> {
+    let argon2_params = params.validate()?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
+    let mut key = [0u8; KEY_LEN];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|err| SyncError::Backend(format!("Argon2id key derivation failed: {err}")))?;
+    Ok(key)
+}
+
+fn validate_single_segment(dir: &str, file_name: &str) -> Result<(), SyncError> {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name == "."
+        || file_name == ".."
+    {
+        return Err(SyncError::InvalidArchive(format!(
+            "invalid {dir} file name `{file_name}`"
+        )));
+    }
+    Ok(())
+}
+
+fn prune_unlisted_files(dir: &Path, keep: &BTreeSet<String>) -> Result<(), SyncError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && !keep.contains(name)
+        {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}

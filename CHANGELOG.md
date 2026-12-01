@@ -8,6 +8,10 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 - Tracked in-flight remote profile refreshes in `ProfilesSlice::refreshing_profile_ids` via an RAII guard in `AppCoordinator::handle_refresh_profile`, keeping refresh state synchronized across views and error/cancellation paths.
 
+### Sync & Backup
+
+- Implemented the `verve-sync` backup and synchronization subsystem: syncable-domain-only (`settings.toml`, `profiles/`, `overrides/`) encrypted archive packing and atomic restoration using ZIP Deflate + Argon2id + AES-256-GCM (with AAD header authentication, path-traversal/zip-bomb guards, and strict preservation of machine-local `local.toml`), alongside `LocalDirectoryBackend`, RFC 4918 `WebDavBackend` (`test_connection`, `MKCOL`, `PROPFIND`, `PUT`, `GET`, `DELETE`), and `InMemoryBackupBackend`.
+
 ### UI & UX
 
 - Optimized `verve-editor` for 10,000+ line Mihomo subscription YAMLs: defaulted code editors to horizontal scrolling (`soft_wrap(false)`) with a workbench word-wrap toggle (`IconToggleButton`), disabled per-frame full-document OS accessibility value cloning above `32 KiB`, replaced YAML/large-file `SyntaxContext` full reparsing with O(single-line) scanning, cached `MaterialHighlightTheme` and `QueryCursor` + viewport style spans, and added a zero-AST viewport-only `FastYamlHighlighter` with top-level indent folding for large YAML documents (`> 1,500` lines or `> 96 KiB`).
