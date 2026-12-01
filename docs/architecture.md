@@ -2,7 +2,7 @@
 
 English | [中文](architecture.zh.md)
 
-Verve is a cross-platform (Windows / macOS / Linux) native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)**. It targets the **Mihomo** kernel first through decoupled domain abstractions and natively supports both declarative **YAML Merge** and sandboxed **JavaScript** configuration overrides.
+Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture. Through `0.1.0`, delivery focuses on **Windows** and the **Mihomo** kernel (preserving cross-platform architectural abstractions for post-`0.1.0` macOS and Linux support), natively supporting both declarative **YAML Merge** and sandboxed **JavaScript** configuration overrides.
 
 This architecture eliminates legacy client baggage to prioritize **strong modularity, low coupling, independent rewritability, safe incremental updates, and clean extensibility**. Any individual UI view, kernel adapter, compiler stage, or sync backend can be replaced or evolved without cascading changes across the rest of the system.
 
@@ -146,7 +146,7 @@ flowchart BT
 | `verve-kernel` | lib | Proxy domain types (nodes, groups, providers, rules, connections, telemetry) and `ProxyKernel` / `KernelSupervisor` abstractions. | Contains no kernel-specific (e.g., Mihomo) wire schemas or transport details. |
 | `verve-kernel-mihomo` | lib | Mihomo adapter: Pipe/UDS HTTP+WS client, preflight config check (`mihomo -t`), GeoData updates. | Sole module aware of Mihomo raw API schemas; exposes only `verve-kernel` types. |
 | `verve-compiler` | lib | Immutable layered config compilation: pluggable `CompilerStage`, YAML Merge engine, `ScriptEngine` trait, and QuickJS sandbox. | Pure transformation and validation; no global state or network I/O. |
-| `verve-sys` | lib | Cross-platform OS adapters: system proxy (pre-takeover snapshot & self-heal), auto-launch, tray backend, global hotkeys, power/network observers, single instance. | Normalizes platform differences into unified `OsEvent` and command handles. |
+| `verve-sys` | lib | OS native adapters (Windows-first through `0.1.0`, preserving cross-platform abstractions for post-`0.1.0` macOS / Linux): system proxy (pre-takeover snapshot & self-heal), auto-launch, tray backend, global hotkeys, power/network observers, single instance. | Normalizes platform differences into unified `OsEvent` and command handles. |
 | `verve-sync` | lib | Backup and synchronization: `BackupBackend` trait, local encrypted archive (ZIP + Argon2 + AES-GCM), and WebDAV backend. | Operates solely on `verve-config` syncable domain; extensible to S3/Git/cloud backends. |
 | `verve-core` | lib | Core orchestration: `AppCoordinator`, `TelemetryHub`, subscription fetch & scheduling, domain-sliced `AppSnapshot` publisher. | **Strictly forbids** any GPUI crate dependency; 100% headless-testable. |
 | `verve-service` | bin | Minimal privileged daemon: peer credential auth, kernel path & SHA-256 allowlist verification, anti-zombie process supervision. | Depends only on `verve-protocol` and OS primitives; **forbids** config parsing, JS engines, or business logic. |
@@ -215,7 +215,7 @@ crates/verve-app/src/
   - **Syncable domain (`SyncableConfig`, `settings.toml`)**: Proxy policy, DNS override settings, subscription/override sources, appearance/language/hotkeys. Backups and WebDAV sync operate exclusively on this domain.
   - **Local machine domain (`LocalMachineConfig`, `local.toml`)**: Window geometry, local kernel path, service mode preference, TUN interface binding, auto-launch state.
   - **Runtime metadata (`state.db`, SQLite WAL)**: Subscription quota/expiry history, per-profile node selections, cached latency metadata.
-  - All config files carry `schema_version` for deterministic forward migrations and write via same-directory `tempfile -> sync_all -> atomic rename`.
+  - All config files carry `schema_version` for deterministic forward migrations and write via same-directory `tempfile -> sync_all -> atomic rename`. The `verve-config` v1 forward-migration pipeline rejects unknown future versions with `ConfigError::UnsupportedSchemaVersion`, writes atomic pre-migration `.v<old>.bak` backups before upgrading `settings.toml` / `local.toml`, and tracks `state.db` schema evolution via SQLite `PRAGMA user_version` migrations.
 
 ### 5.2 Pluggable immutable compiler pipeline (`verve-compiler`)
 
@@ -268,7 +268,7 @@ sequenceDiagram
 - **Channel authentication**: Strict SDDL on Windows Named Pipes; `0600` permissions + `SO_PEERCRED` / `LOCAL_PEERCRED` verification on Unix Domain Sockets.
 - **Anti-zombie guarantees**: Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Linux `PR_SET_PDEATHSIG` / pidfd, macOS process-group cleanup.
 - **Linux daemonless option**: Detects and guides `setcap cap_net_admin,cap_net_bind_service+ep` for TUN without a background privileged service.
-- **Stable minimal protocol**: Length-prefixed `postcard` frames limited to `Handshake`, `StartKernel`, `StopKernel`, `RestartKernel`, `QueryStatus`, and `ReadStderrTail`.
+- **Stable minimal protocol**: Length-prefixed `postcard` frames limited to `Handshake`, `StartKernel`, `StopKernel`, `RestartKernel`, `QueryStatus`, and `ReadStderrTail`. The frozen `v1` wire specification (version bounds, enum discriminants, field order, and error codes) is documented in [`crates/verve-protocol/CONTRACT_V1.md`](../crates/verve-protocol/CONTRACT_V1.md).
 
 ### 5.5 Network takeover, self-healing & OS integration (`verve-sys`)
 

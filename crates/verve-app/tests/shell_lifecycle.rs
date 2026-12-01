@@ -85,6 +85,7 @@ impl ProxyKernel for TestKernel {
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("hk-01".into()),
+                fixed: None,
                 all: vec!["hk-01".into(), "DIRECT".into()],
                 hidden: false,
             }],

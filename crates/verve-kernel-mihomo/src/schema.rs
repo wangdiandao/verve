@@ -64,6 +64,8 @@ struct RawProxyEntry {
     #[serde(default)]
     now: Option<String>,
     #[serde(default)]
+    fixed: Option<String>,
+    #[serde(default)]
     all: Option<Vec<String>>,
     #[serde(default)]
     hidden: bool,
@@ -93,6 +95,7 @@ impl ProxiesResponse {
                     name,
                     kind: map_group_kind(&raw.kind),
                     now: raw.now.filter(|s| !s.is_empty()),
+                    fixed: raw.fixed.filter(|s| !s.is_empty()),
                     all,
                     hidden: raw.hidden,
                 });
@@ -644,6 +647,7 @@ mod tests {
                     "name": "Auto",
                     "type": "URLTest",
                     "now": "香港 01",
+                    "fixed": "香港 01",
                     "all": ["香港 01", "tokyo-01"],
                     "hidden": true
                 },
@@ -651,6 +655,7 @@ mod tests {
                     "name": "Proxy",
                     "type": "Select",
                     "now": "香港 01",
+                    "fixed": "",
                     "all": ["Auto", "香港 01", "DIRECT"]
                 },
                 "香港 01": {
@@ -681,7 +686,9 @@ mod tests {
         let group_names: Vec<&str> = topology.groups.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(group_names, vec!["Proxy", "Auto", "GLOBAL"]);
         assert_eq!(topology.groups[0].kind, ProxyGroupKind::Select);
+        assert_eq!(topology.groups[0].fixed, None);
         assert_eq!(topology.groups[1].kind, ProxyGroupKind::UrlTest);
+        assert_eq!(topology.groups[1].fixed.as_deref(), Some("香港 01"));
         assert!(topology.groups[1].hidden);
 
         let hk = &topology.nodes["香港 01"];

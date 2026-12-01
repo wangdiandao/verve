@@ -4,12 +4,15 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use verve_core::config::{DnsConfig, ProfileEntry, TunConfig, WebDavConfig};
+use verve_core::config::{
+    DnsConfig, ExternalControllerConfig, HotkeysConfig, ProfileEntry, TunConfig, WebDavConfig,
+};
 use verve_core::kernel::{ProviderKind, ProxyMode};
 use verve_core::sync::BackupMeta;
+use verve_core::sys::HotkeySyncReport;
 use verve_core::{
-    AppDirectories, BatchRefreshResult, CommandBus, CoreError, OverrideCompileReport,
-    OverrideTarget, ServiceControlAction, UpdateCheckResult,
+    AppDirectories, BatchRefreshResult, CommandBus, CoreError, DiagnosticPreview, ExitIpInfo,
+    OverrideCompileReport, OverrideTarget, ServiceControlAction, UpdateCheckResult,
 };
 
 /// Transient user-facing notification forwarded to shell snackbars.
@@ -708,6 +711,135 @@ impl CommandDispatcher {
     ) -> Result<(), CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.reset_default_settings(preserve_profiles).await })
+            .await
+    }
+
+    /// Performs an on-demand egress IP lookup (via local proxy if kernel is running and mode != Direct).
+    pub async fn lookup_exit_ip(&self) -> Result<ExitIpInfo, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.lookup_exit_ip().await })
+            .await
+    }
+
+    /// Clears a manual pin (`fixed` override) on an automated proxy group and clears any persisted choice.
+    pub fn unfix_proxy(&self, group: impl Into<String>) {
+        let bus = self.bus.clone();
+        let group = group.into();
+        self.spawn_unit("unfix_proxy", async move { bus.unfix_proxy(group).await });
+    }
+
+    /// Clears a manual pin (`fixed` override) on an automated proxy group and awaits completion.
+    pub async fn request_unfix_proxy(&self, group: impl Into<String>) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        let group = group.into();
+        self.call_on_tokio(async move { bus.unfix_proxy(group).await })
+            .await
+    }
+
+    /// Reorders registered profiles in `settings.toml` to match `ordered_ids`.
+    pub fn reorder_profiles(&self, ordered_ids: Vec<String>) {
+        let bus = self.bus.clone();
+        self.spawn_unit("reorder_profiles", async move {
+            bus.reorder_profiles(ordered_ids).await
+        });
+    }
+
+    /// Reorders registered profiles in `settings.toml` on Tokio and awaits completion.
+    pub async fn request_reorder_profiles(
+        &self,
+        ordered_ids: Vec<String>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.reorder_profiles(ordered_ids).await })
+            .await
+    }
+
+    /// Clears the bounded `ActivitySlice::closed_connections` history ring buffer.
+    pub fn clear_closed_connections(&self) {
+        let bus = self.bus.clone();
+        self.spawn_unit("clear_closed_connections", async move {
+            bus.clear_closed_connections().await
+        });
+    }
+
+    /// Atomically exports in-memory kernel logs as plain text (`[HH:MM:SS.mmm] [LEVEL] payload`).
+    pub async fn export_logs_text(
+        &self,
+        output_path: impl Into<PathBuf>,
+    ) -> Result<usize, CoreError> {
+        let bus = self.bus.clone();
+        let output_path = output_path.into();
+        self.call_on_tokio(async move { bus.export_logs_text(output_path).await })
+            .await
+    }
+
+    /// Validates, persists, and applies opt-in Mihomo external TCP controller settings.
+    pub fn update_external_controller_settings(&self, config: ExternalControllerConfig) {
+        let bus = self.bus.clone();
+        self.spawn_unit("update_external_controller_settings", async move {
+            bus.update_external_controller_settings(config).await
+        });
+    }
+
+    /// Validates, persists, and applies opt-in external TCP controller settings on Tokio and awaits completion.
+    pub async fn request_update_external_controller_settings(
+        &self,
+        config: ExternalControllerConfig,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.update_external_controller_settings(config).await })
+            .await
+    }
+
+    /// Validates, persists, and synchronizes global OS hotkey bindings, returning per-action conflict info.
+    pub async fn update_hotkeys(
+        &self,
+        hotkeys: HotkeysConfig,
+    ) -> Result<HotkeySyncReport, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.update_hotkeys(hotkeys).await })
+            .await
+    }
+
+    /// Persists `syncable.confirm_on_exit` in `settings.toml` and publishes `SettingsSlice`.
+    pub fn set_confirm_on_exit(&self, enabled: bool) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_confirm_on_exit", async move {
+            bus.set_confirm_on_exit(enabled).await
+        });
+    }
+
+    /// Builds a sanitized in-memory diagnostic preview for user inspection prior to export.
+    pub async fn build_diagnostic_preview(&self) -> Result<DiagnosticPreview, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.build_diagnostic_preview().await })
+            .await
+    }
+
+    /// Atomically builds and writes a sanitized diagnostic `.zip` bundle to `output_path`.
+    pub async fn export_diagnostic_bundle(
+        &self,
+        output_path: impl Into<PathBuf>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        let output_path = output_path.into();
+        self.call_on_tokio(async move { bus.export_diagnostic_bundle(output_path).await })
+            .await
+    }
+
+    /// Clears transient active connections and rules caches and hints the OS to trim the working set.
+    pub fn trim_idle_memory(&self) {
+        let bus = self.bus.clone();
+        self.spawn_result(
+            "trim_idle_memory",
+            async move { bus.trim_idle_memory().await },
+        );
+    }
+
+    /// Clears transient caches and hints the OS to trim the working set, awaiting the boolean result.
+    pub async fn request_trim_idle_memory(&self) -> Result<bool, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.trim_idle_memory().await })
             .await
     }
 

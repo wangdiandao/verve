@@ -1,6 +1,7 @@
 //! Logs tab: virtualized reverse-chronological monospace log stream with severity level filter,
 //! keyword search, pause buffer freeze, clear dispatch, and one-click clipboard copy.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui::{
@@ -14,13 +15,14 @@ use gpui_material::{
     IconButton, TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
+use verve_core::Revision;
 use verve_core::kernel::{LogEntry, LogLevel};
 use verve_ui_kit::{EmptyState, ThemeTokens, format_unix_time_hms_ms};
 
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
-use super::{ActivityView, mono_font_family};
+use super::{ActivityView, contains_ignore_case, mono_font_family, prepare_search_needle};
 
 const LOG_ROW_HEIGHT_PX: f32 = 32.0;
 
@@ -90,21 +92,26 @@ pub fn format_log_copy_line(entry: &LogEntry) -> String {
     format!("[{}] {}", log_level_tag(entry.level), entry.payload)
 }
 
+fn log_matches(
+    entry: &LogEntry,
+    level_filter: LogLevelFilter,
+    needle: &str,
+    needle_lower: Option<&str>,
+) -> bool {
+    if !level_filter.matches(entry.level) {
+        return false;
+    }
+    needle.is_empty() || contains_ignore_case(&entry.payload, needle, needle_lower)
+}
+
 /// Filters `logs` by severity level and case-insensitive substring query on `payload`,
 /// returning entries in reverse chronological order (newest first).
 pub fn filter_logs(logs: &[LogEntry], level_filter: LogLevelFilter, query: &str) -> Vec<LogEntry> {
-    let needle = query.trim().to_lowercase();
+    let (needle, needle_lower) = prepare_search_needle(query);
+    let needle_lower = needle_lower.as_deref();
     logs.iter()
         .rev()
-        .filter(|entry| {
-            if !level_filter.matches(entry.level) {
-                return false;
-            }
-            if needle.is_empty() {
-                return true;
-            }
-            entry.payload.to_lowercase().contains(&needle)
-        })
+        .filter(|entry| log_matches(entry, level_filter, needle, needle_lower))
         .cloned()
         .collect()
 }
@@ -124,13 +131,29 @@ fn level_pill_colors(level: LogLevel, tokens: &ThemeTokens) -> (Hsla, Hsla) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogsCacheKey {
+    source_rev: Revision,
+    paused: bool,
+    level_filter: LogLevelFilter,
+    query: String,
+}
+
+struct LogsFilterCache {
+    key: LogsCacheKey,
+    filtered_indices: Arc<Vec<usize>>,
+}
+
 /// Scoped UI state owned by [`ActivityView`] for the Logs tab.
 pub(crate) struct LogsTabState {
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
     level_filter: LogLevelFilter,
-    paused_logs: Option<Vec<LogEntry>>,
+    paused_logs: Option<Arc<VecDeque<LogEntry>>>,
+    pause_generation: Revision,
+    cache: Option<LogsFilterCache>,
+    cache_rebuilds: usize,
     list_scroll: UniformListScrollHandle,
 }
 
@@ -142,6 +165,9 @@ impl LogsTabState {
             search_query: String::new(),
             level_filter: LogLevelFilter::All,
             paused_logs: None,
+            pause_generation: 0,
+            cache: None,
+            cache_rebuilds: 0,
             list_scroll: UniformListScrollHandle::new(),
         }
     }
@@ -158,31 +184,100 @@ impl LogsTabState {
         self.paused_logs.is_some()
     }
 
+    pub(crate) fn cache_rebuilds(&self) -> usize {
+        self.cache_rebuilds
+    }
+
     pub(crate) fn set_level_filter(&mut self, filter: LogLevelFilter) {
         self.level_filter = filter;
     }
 
-    pub(crate) fn toggle_pause(&mut self, live_logs: &[LogEntry]) {
+    pub(crate) fn toggle_pause(&mut self, live_logs: Arc<VecDeque<LogEntry>>) {
+        self.pause_generation = self.pause_generation.saturating_add(1);
         if self.paused_logs.is_some() {
             self.paused_logs = None;
         } else {
-            self.paused_logs = Some(live_logs.to_vec());
+            self.paused_logs = Some(live_logs);
         }
     }
 
     pub(crate) fn clear_paused_buffer(&mut self) {
-        if let Some(buf) = &mut self.paused_logs {
-            buf.clear();
+        if self.paused_logs.is_some() {
+            self.pause_generation = self.pause_generation.saturating_add(1);
+            self.paused_logs = Some(Arc::new(VecDeque::new()));
         }
     }
 
-    pub(crate) fn visible_logs(&self, live_logs: &[LogEntry]) -> Vec<LogEntry> {
-        let source = self.paused_logs.as_deref().unwrap_or(live_logs);
-        filter_logs(source, self.level_filter, &self.search_query)
+    pub(crate) fn source_logs(
+        &self,
+        live_logs: &Arc<VecDeque<LogEntry>>,
+    ) -> Arc<VecDeque<LogEntry>> {
+        self.paused_logs
+            .as_ref()
+            .map_or_else(|| Arc::clone(live_logs), Arc::clone)
     }
 
-    pub(crate) fn source_len(&self, live_logs: &[LogEntry]) -> usize {
-        self.paused_logs.as_deref().unwrap_or(live_logs).len()
+    pub(crate) fn visible_logs(&self, live_logs: &Arc<VecDeque<LogEntry>>) -> Vec<LogEntry> {
+        let source = self.source_logs(live_logs);
+        let (needle, needle_lower) = prepare_search_needle(&self.search_query);
+        let needle_lower = needle_lower.as_deref();
+        source
+            .iter()
+            .rev()
+            .filter(|entry| log_matches(entry, self.level_filter, needle, needle_lower))
+            .cloned()
+            .collect()
+    }
+
+    /// Returns `None` when unfiltered (`LogLevelFilter::All` and empty query), allowing
+    /// zero-allocation reverse indexing into `source[len - 1 - ix]`. Otherwise returns a
+    /// cached `Arc<Vec<usize>>` of reverse-chronological indices into `source`.
+    pub(crate) fn filtered_indices(
+        &mut self,
+        source: &VecDeque<LogEntry>,
+        logs_rev: Revision,
+    ) -> Option<Arc<Vec<usize>>> {
+        let trimmed = self.search_query.trim();
+        if self.level_filter == LogLevelFilter::All && trimmed.is_empty() {
+            return None;
+        }
+        let paused = self.paused_logs.is_some();
+        let source_rev = if paused {
+            self.pause_generation
+        } else {
+            logs_rev
+        };
+        if let Some(cache) = &self.cache
+            && cache.key.source_rev == source_rev
+            && cache.key.paused == paused
+            && cache.key.level_filter == self.level_filter
+            && cache.key.query == trimmed
+        {
+            return Some(Arc::clone(&cache.filtered_indices));
+        }
+
+        let (needle, needle_lower) = prepare_search_needle(trimmed);
+        let needle_lower = needle_lower.as_deref();
+        let indices: Vec<usize> = source
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(idx, entry)| {
+                log_matches(entry, self.level_filter, needle, needle_lower).then_some(idx)
+            })
+            .collect();
+        let indices = Arc::new(indices);
+        self.cache = Some(LogsFilterCache {
+            key: LogsCacheKey {
+                source_rev,
+                paused,
+                level_filter: self.level_filter,
+                query: trimmed.to_owned(),
+            },
+            filtered_indices: Arc::clone(&indices),
+        });
+        self.cache_rebuilds = self.cache_rebuilds.saturating_add(1);
+        Some(indices)
     }
 
     pub(crate) fn set_query(
@@ -250,17 +345,16 @@ pub(crate) fn render_logs_tab(
 ) -> AnyElement {
     let search_state = view.logs_state.ensure_search_state(window, cx);
     let mono_font = mono_font_family(cx);
-    let live_logs: Vec<LogEntry> = view
-        .store
-        .read(cx)
-        .activity()
-        .logs
-        .iter()
-        .cloned()
-        .collect();
-    let total_count = view.logs_state.source_len(&live_logs);
-    let filtered = Arc::new(view.logs_state.visible_logs(&live_logs));
-    let visible_count = filtered.len();
+    let activity = view.store.read(cx).activity().clone();
+    let live_is_empty = activity.logs.is_empty();
+    let source_logs = view.logs_state.source_logs(&activity.logs);
+    let total_count = source_logs.len();
+    let filtered_indices = view
+        .logs_state
+        .filtered_indices(&source_logs, activity.logs_rev);
+    let visible_count = filtered_indices
+        .as_ref()
+        .map_or(total_count, |indices| indices.len());
     let level_filter = view.logs_state.level_filter();
     let is_paused = view.logs_state.is_paused();
 
@@ -339,6 +433,31 @@ pub(crate) fn render_logs_tab(
         });
     });
 
+    let export_view = cx.weak_entity();
+    let export_btn = Button::new(
+        "activity-logs-export",
+        rust_i18n::t!("activity.logs.export_btn").into_owned(),
+    )
+    .variant(ButtonVariant::Outlined)
+    .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+    .on_activate(move |window, cx| {
+        let _ = export_view.update(cx, |this, cx| {
+            this.export_logs_text(window, cx);
+        });
+    });
+
+    let open_dir_view = cx.weak_entity();
+    let open_dir_btn = IconButton::new(
+        "activity-logs-open-dir",
+        rust_i18n::t!("activity.logs.open_dir_btn").into_owned(),
+        symbol_icon(Symbol::FOLDER_OPEN),
+    )
+    .on_activate(move |window, cx| {
+        let _ = open_dir_view.update(cx, |this, cx| {
+            this.open_logs_directory(window, cx);
+        });
+    });
+
     let clear_view = cx.weak_entity();
     let clear_btn = Button::new(
         "activity-logs-clear",
@@ -346,7 +465,7 @@ pub(crate) fn render_logs_tab(
     )
     .variant(ButtonVariant::Outlined)
     .leading_icon(symbol_icon(Symbol::DELETE_SWEEP))
-    .disabled(total_count == 0 && live_logs.is_empty())
+    .disabled(total_count == 0 && live_is_empty)
     .on_activate(move |_, cx| {
         let _ = clear_view.update(cx, |this, cx| {
             this.clear_logs(cx);
@@ -370,6 +489,8 @@ pub(crate) fn render_logs_tab(
                 .gap(px(8.0))
                 .child(search_field)
                 .child(pause_btn)
+                .child(export_btn)
+                .child(open_dir_btn)
                 .child(clear_btn),
         );
 
@@ -422,7 +543,7 @@ pub(crate) fn render_logs_tab(
                 "",
             ))
             .into_any_element()
-    } else if filtered.is_empty() {
+    } else if visible_count == 0 {
         div()
             .flex_1()
             .min_h(px(200.0))
@@ -435,7 +556,8 @@ pub(crate) fn render_logs_tab(
             ))
             .into_any_element()
     } else {
-        let items = Arc::clone(&filtered);
+        let source = Arc::clone(&source_logs);
+        let indices = filtered_indices;
         let row_tokens = *tokens;
         let row_mono = mono_font;
         let row_commands = view.commands.clone();
@@ -445,10 +567,21 @@ pub(crate) fn render_logs_tab(
             .min_h_0()
             .w_full()
             .child(
-                uniform_list("activity-logs-list", items.len(), move |range, _, _| {
+                uniform_list("activity-logs-list", visible_count, move |range, _, _| {
+                    let source_len = source.len();
                     range
                         .map(|ix| {
-                            render_log_row(ix, &items[ix], &row_tokens, &row_mono, &row_commands)
+                            let src_idx = indices
+                                .as_ref()
+                                .map_or_else(|| source_len.saturating_sub(1 + ix), |v| v[ix]);
+                            render_log_row(
+                                ix,
+                                src_idx,
+                                &source,
+                                &row_tokens,
+                                &row_mono,
+                                &row_commands,
+                            )
                         })
                         .collect::<Vec<AnyElement>>()
                 })
@@ -485,20 +618,22 @@ pub(crate) fn render_logs_tab(
 
 fn render_log_row(
     ix: usize,
-    entry: &LogEntry,
+    src_idx: usize,
+    source: &Arc<VecDeque<LogEntry>>,
     tokens: &ThemeTokens,
     mono_font: &SharedString,
     commands: &CommandDispatcher,
 ) -> AnyElement {
+    let entry = &source[src_idx];
     let (pill_bg, pill_fg) = level_pill_colors(entry.level, tokens);
     let ts_text = format_unix_time_hms_ms(entry.timestamp_unix_ms as i64);
     let level_tag = log_level_tag(entry.level);
     let hover_bg = tokens.surface_container;
 
-    let row_entry = entry.clone();
+    let row_source = Arc::clone(source);
     let row_cmd = commands.clone();
 
-    let btn_entry = entry.clone();
+    let btn_source = Arc::clone(source);
     let btn_cmd = commands.clone();
     let copy_btn = IconButton::new(
         SharedString::from(format!("activity-log-copy-{ix}")),
@@ -507,7 +642,9 @@ fn render_log_row(
     )
     .size(ControlSize::ExtraSmall)
     .on_activate(move |_, cx| {
-        copy_log_to_clipboard(&btn_entry, &btn_cmd, cx);
+        if let Some(entry) = btn_source.get(src_idx) {
+            copy_log_to_clipboard(entry, &btn_cmd, cx);
+        }
     });
 
     div()
@@ -524,7 +661,9 @@ fn render_log_row(
         .items_center()
         .gap(px(10.0))
         .on_click(move |_, _, cx| {
-            copy_log_to_clipboard(&row_entry, &row_cmd, cx);
+            if let Some(entry) = row_source.get(src_idx) {
+                copy_log_to_clipboard(entry, &row_cmd, cx);
+            }
         })
         .child(
             div()

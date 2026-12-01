@@ -2,7 +2,7 @@
 
 [English](architecture.md) | 中文
 
-Verve 是一款基于 **Rust** 与 **GPUI (`gpui-material`)** 构建的跨平台（Windows / macOS / Linux）原生桌面代理客户端。首期聚焦 **Mihomo** 内核，原生支持 **声明式 Merge** 与 **JavaScript 脚本** 双配置覆写体系。
+Verve 是一款基于 **Rust** 与 **GPUI (`gpui-material`)**、按跨平台架构设计的原生桌面代理客户端。首期（截至 `0.1.0`）聚焦 **Windows** 平台与 **Mihomo** 内核（macOS / Linux 适配作为 `0.1.0` 之后的扩展目标，底层保留跨平台抽象边界），原生支持 **声明式 Merge** 与 **JavaScript 脚本** 双配置覆写体系。
 
 本架构在剔除旧版客户端历史包袱后重构，核心目标为：**强模块化、低耦合、可独立重写、易于增量更新与按需扩展**。任何单个页面、内核适配器、编译阶段或同步后端都可以在不影响其余子系统的前提下独立替换或演进。
 
@@ -146,7 +146,7 @@ flowchart BT
 | `verve-kernel` | lib | 代理领域模型（节点、分组、提供者、规则、连接、遥测）与 `ProxyKernel` / `KernelSupervisor` 抽象 | 不含任何具体内核（如 Mihomo）原始字段或传输细节 |
 | `verve-kernel-mihomo` | lib | Mihomo 适配器：Pipe/UDS HTTP+WS 客户端、配置预检（`mihomo -t`）、GeoData 更新 | 唯一知晓 Mihomo API Schema 的模块，对外仅输出 `verve-kernel` 领域类型 |
 | `verve-compiler` | lib | 不可变分层配置编译管线：可插拔 `CompilerStage`、YAML Merge 引擎、`ScriptEngine` Trait 与 QuickJS 沙箱 | 纯函数式转换与校验，无全局状态、无网络 I/O |
-| `verve-sys` | lib | 三端 OS 原生能力封装：系统代理（含接管前快照与自愈）、开机自启、托盘底层、全局热键、电源/网卡监听、单实例 | 屏蔽平台差异，向上输出统一 `OsEvent` 与命令句柄 |
+| `verve-sys` | lib | OS 原生能力封装（截至 `0.1.0` 优先交付 Windows 实现，保留 macOS / Linux 跨平台抽象）：系统代理（含接管前快照与自愈）、开机自启、托盘底层、全局热键、电源/网卡监听、单实例 | 屏蔽平台差异，向上输出统一 `OsEvent` 与命令句柄 |
 | `verve-sync` | lib | 备份与同步子系统：`BackupBackend` 抽象、本地加密归档（ZIP + Argon2 + AES-GCM）与 WebDAV 实现 | 仅操作 `verve-config` 同步域，可独立替换或扩展 S3/Git/云盘后端 |
 | `verve-core` | lib | 业务核心编排：`AppCoordinator`、`TelemetryHub`、订阅拉取/定时更新、按域拆分的 `AppSnapshot` 发布 | **严禁依赖任何 GPUI Crate**；支持 100% headless 集成测试 |
 | `verve-service` | bin | 极简特权守护进程：对端凭据鉴权、内核二进制路径与哈希白名单校验、进程托管与防僵尸 | 仅依赖 `verve-protocol` 与 OS 原语；**严禁引入**配置解析、JS 引擎或业务逻辑 |
@@ -215,7 +215,7 @@ crates/verve-app/src/
   - **可同步域 (`SyncableConfig`, `settings.toml`)**：代理策略、DNS 覆写策略、订阅与覆写源文件、外观/语言/热键偏好。备份与 WebDAV 仅同步此域，杜绝跨操作系统本机配置污染。
   - **本机环境域 (`LocalMachineConfig`, `local.toml`)**：窗口几何、本机内核路径、服务模式状态、TUN 网卡偏好、开机自启开关。
   - **运行元数据 (`state.db`, SQLite WAL)**：订阅流量与到期记录、各配置的节点选择记忆、延迟缓存。
-  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`。
+  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`。`verve-config` v1 向前迁移管线会对未知未来版本返回 `ConfigError::UnsupportedSchemaVersion`，在升级 `settings.toml` / `local.toml` 前原子生成 `.v<old>.bak` 预迁移备份，并通过 SQLite `PRAGMA user_version` 管理 `state.db` 架构迁移。
 
 ### 5.2 可插拔不可变配置编译管线 (`verve-compiler`)
 
@@ -268,7 +268,7 @@ sequenceDiagram
 - **通道鉴权**：Windows Named Pipe 配置严格 SDDL，Unix Domain Socket 限制权限 `0600` + `SO_PEERCRED`/`LOCAL_PEERCRED`。
 - **防僵尸保障**：Windows 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，Linux 使用 `PR_SET_PDEATHSIG` / pidfd，macOS 进程组回收；启动时清理遗留状态。
 - **Linux 免常驻路径**：除 `systemd` 服务外，支持检测与引导配置 `cap_net_admin,cap_net_bind_service+ep`（`setcap`），无需常驻守护进程即可启用 TUN。
-- **协议稳定**：`verve-protocol` 仅保留 `Handshake` / `StartKernel` / `StopKernel` / `RestartKernel` / `QueryStatus` / `ReadStderrTail` 六类原语，主程序常规升级无需重装服务。
+- **协议稳定**：`verve-protocol` 仅保留 `Handshake` / `StartKernel` / `StopKernel` / `RestartKernel` / `QueryStatus` / `ReadStderrTail` 六类原语，主程序常规升级无需重装服务。已冻结的 `v1` 线缆契约（版本边界、枚举判别值、字段顺序与错误码）详见 [`crates/verve-protocol/CONTRACT_V1.md`](../crates/verve-protocol/CONTRACT_V1.md)。
 
 ### 5.5 网络接管、自愈与系统集成 (`verve-sys`)
 

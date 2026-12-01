@@ -1,0 +1,542 @@
+//! Sanitized diagnostic preview, ZIP bundle export, and formatted log export.
+
+use std::collections::VecDeque;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use verve_config::{
+    LocalMachineConfig, REDACTED_PLACEHOLDER, SyncableConfig, atomic_write_bytes, atomic_write_str,
+    sanitize_url_credentials_and_query, sanitize_yaml_secrets,
+};
+use verve_kernel::{LogEntry, LogLevel, ProxyMode};
+use verve_sys::{NetworkInterfaceSummary, collect_network_interfaces};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::error::CoreError;
+use crate::snapshot::ServiceStatus;
+
+/// Maximum number of lines retained from the newest rotated log file on disk.
+const MAX_DISK_LOG_TAIL_LINES: usize = 300;
+
+/// Maximum raw byte budget read from the tail of the newest rotated log file on disk.
+const MAX_DISK_LOG_TAIL_BYTES: usize = 256 * 1024;
+
+/// Sanitized diagnostic snapshot suitable for in-app preview and `.zip` bundle export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticPreview {
+    /// Concise human-readable summary header (version, OS/arch, runtime status, counts).
+    pub summary_text: String,
+    /// Pretty-printed JSON of sanitized system, runtime, and network interface metadata.
+    pub system_info_json: String,
+    /// Sanitized local network interface summaries collected from `verve-sys`.
+    pub network_interfaces: Vec<NetworkInterfaceSummary>,
+    /// Redacted `settings.toml` contents.
+    pub redacted_settings_toml: String,
+    /// Redacted `local.toml` contents.
+    pub redacted_local_toml: String,
+    /// Redacted `runtime/active.yaml` contents (empty if no compiled runtime YAML exists).
+    pub redacted_active_yaml: String,
+    /// Redacted tail of in-memory and rotated application logs.
+    pub recent_logs_tail: String,
+}
+
+/// Snapshot inputs captured on the coordinator loop before running blocking I/O and ZIP creation.
+pub(crate) struct DiagnosticBuildInput {
+    pub syncable: SyncableConfig,
+    pub local: LocalMachineConfig,
+    pub runtime_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub kernel_running: bool,
+    pub kernel_version: Option<String>,
+    pub proxy_mode: ProxyMode,
+    pub mixed_port: u16,
+    pub system_proxy_enabled: bool,
+    pub tun_enabled: bool,
+    pub service_status: ServiceStatus,
+    pub active_profile_id: Option<String>,
+    pub active_profile_name: Option<String>,
+    pub has_control_endpoint: bool,
+    pub active_connections_count: usize,
+    pub closed_connections_count: usize,
+    pub rules_count: usize,
+    pub logs: VecDeque<LogEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct SystemInfoDocument {
+    app_version: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    generated_at_unix_secs: i64,
+    runtime: RuntimeDiagnosticInfo,
+    counts: CountsDiagnosticInfo,
+    network_interfaces: Vec<NetworkInterfaceSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct RuntimeDiagnosticInfo {
+    kernel_running: bool,
+    kernel_version: Option<String>,
+    proxy_mode: ProxyMode,
+    mixed_port: u16,
+    system_proxy_enabled: bool,
+    tun_enabled: bool,
+    service_status: ServiceStatus,
+    active_profile_id: Option<String>,
+    active_profile_name: Option<String>,
+    has_control_endpoint: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CountsDiagnosticInfo {
+    profiles: usize,
+    active_connections: usize,
+    closed_connections: usize,
+    rules: usize,
+    in_memory_logs: usize,
+}
+
+/// Builds a fully sanitized [`DiagnosticPreview`] from coordinator state and on-disk artifacts.
+pub(crate) fn build_diagnostic_preview(
+    input: DiagnosticBuildInput,
+) -> Result<DiagnosticPreview, CoreError> {
+    let redacted_settings_toml = input.syncable.to_sanitized_toml_string()?;
+    let redacted_local_toml = input.local.to_sanitized_toml_string()?;
+
+    let active_yaml_path = input.runtime_dir.join("active.yaml");
+    let redacted_active_yaml = match std::fs::read_to_string(&active_yaml_path) {
+        Ok(raw) => sanitize_yaml_secrets(&raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(CoreError::Diagnostics(format!(
+                "failed to read `{}`: {err}",
+                active_yaml_path.display()
+            )));
+        }
+    };
+
+    let network_interfaces = collect_network_interfaces();
+
+    let literal_secrets = collect_known_secrets(&input.syncable, &input.local);
+    let recent_logs_tail =
+        build_sanitized_logs_tail(&input.logs, &input.logs_dir, &literal_secrets);
+
+    let generated_at_unix_secs = now_unix_secs();
+    let doc = SystemInfoDocument {
+        app_version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        generated_at_unix_secs,
+        runtime: RuntimeDiagnosticInfo {
+            kernel_running: input.kernel_running,
+            kernel_version: input.kernel_version.clone(),
+            proxy_mode: input.proxy_mode,
+            mixed_port: input.mixed_port,
+            system_proxy_enabled: input.system_proxy_enabled,
+            tun_enabled: input.tun_enabled,
+            service_status: input.service_status.clone(),
+            active_profile_id: input.active_profile_id.clone(),
+            active_profile_name: input.active_profile_name.clone(),
+            has_control_endpoint: input.has_control_endpoint,
+        },
+        counts: CountsDiagnosticInfo {
+            profiles: input.syncable.profiles.len(),
+            active_connections: input.active_connections_count,
+            closed_connections: input.closed_connections_count,
+            rules: input.rules_count,
+            in_memory_logs: input.logs.len(),
+        },
+        network_interfaces: network_interfaces.clone(),
+    };
+
+    let system_info_json = serde_json::to_string_pretty(&doc).map_err(|err| {
+        CoreError::Diagnostics(format!("failed to serialize system-info.json: {err}"))
+    })?;
+
+    let summary_text = format!(
+        "Verve {} ({}/{})\nKernel: {} ({})\nMode: {:?} | Mixed Port: {} | System Proxy: {} | TUN: {}\nProfiles: {} | Active Connections: {} | Closed History: {} | Rules: {} | Interfaces: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if input.kernel_running {
+            "running"
+        } else {
+            "stopped"
+        },
+        input.kernel_version.as_deref().unwrap_or("unknown"),
+        input.proxy_mode,
+        input.mixed_port,
+        input.system_proxy_enabled,
+        input.tun_enabled,
+        input.syncable.profiles.len(),
+        input.active_connections_count,
+        input.closed_connections_count,
+        input.rules_count,
+        network_interfaces.len(),
+    );
+
+    Ok(DiagnosticPreview {
+        summary_text,
+        system_info_json,
+        network_interfaces,
+        redacted_settings_toml,
+        redacted_local_toml,
+        redacted_active_yaml,
+        recent_logs_tail,
+    })
+}
+
+/// Atomically writes a deflated diagnostic `.zip` bundle to `output_path`.
+pub(crate) fn write_diagnostic_bundle_zip(
+    preview: &DiagnosticPreview,
+    output_path: &Path,
+) -> Result<(), CoreError> {
+    let mut cursor = Cursor::new(Vec::with_capacity(16 * 1024));
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let entries = [
+            ("system-info.json", preview.system_info_json.as_bytes()),
+            (
+                "settings.redacted.toml",
+                preview.redacted_settings_toml.as_bytes(),
+            ),
+            (
+                "local.redacted.toml",
+                preview.redacted_local_toml.as_bytes(),
+            ),
+            (
+                "active.redacted.yaml",
+                preview.redacted_active_yaml.as_bytes(),
+            ),
+            ("recent-logs.txt", preview.recent_logs_tail.as_bytes()),
+        ];
+
+        for (name, bytes) in entries {
+            writer.start_file(name, options).map_err(|err| {
+                CoreError::Diagnostics(format!("zip start `{name}` failed: {err}"))
+            })?;
+            writer.write_all(bytes).map_err(|err| {
+                CoreError::Diagnostics(format!("zip write `{name}` failed: {err}"))
+            })?;
+        }
+
+        writer
+            .finish()
+            .map_err(|err| CoreError::Diagnostics(format!("zip finalize failed: {err}")))?;
+    }
+
+    let archive_bytes = cursor.into_inner();
+    atomic_write_bytes(output_path, &archive_bytes)?;
+    Ok(())
+}
+
+/// Formats log entries as `[HH:MM:SS.mmm] [LEVEL] payload` lines.
+pub fn format_logs_text(logs: &VecDeque<LogEntry>) -> String {
+    let mut out = String::new();
+    for entry in logs {
+        let time = format_utc_hms_millis(entry.timestamp_unix_ms);
+        let level = match entry.level {
+            LogLevel::Debug => "DEBUG",
+            LogLevel::Info => "INFO",
+            LogLevel::Warning => "WARN",
+            LogLevel::Error => "ERROR",
+        };
+        out.push('[');
+        out.push_str(&time);
+        out.push_str("] [");
+        out.push_str(level);
+        out.push_str("] ");
+        out.push_str(&entry.payload);
+        out.push('\n');
+    }
+    out
+}
+
+/// Atomically exports formatted log lines to `output_path` and returns the number of lines written.
+pub(crate) fn write_logs_text_file(
+    logs: &VecDeque<LogEntry>,
+    output_path: &Path,
+) -> Result<usize, CoreError> {
+    let text = format_logs_text(logs);
+    atomic_write_str(output_path, &text)?;
+    Ok(logs.len())
+}
+
+/// Scrubs credentials, bearer tokens, sensitive key/value pairs, URL tokens, and known literal
+/// secrets from diagnostic log text.
+pub fn sanitize_log_text(raw: &str, literal_secrets: &[String]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        out.push_str(&sanitize_log_line(line, literal_secrets));
+        out.push('\n');
+    }
+    out
+}
+
+fn sanitize_log_line(line: &str, literal_secrets: &[String]) -> String {
+    let mut scrubbed = line.to_owned();
+
+    for secret in literal_secrets {
+        if !secret.is_empty() && scrubbed.contains(secret.as_str()) {
+            scrubbed = scrubbed.replace(secret.as_str(), REDACTED_PLACEHOLDER);
+        }
+    }
+
+    // Scrub `Bearer <token>` tokens (case-insensitive).
+    scrubbed = redact_bearer_tokens(&scrubbed);
+
+    // Scrub whitespace-delimited tokens containing URLs or sensitive `key=value` / `key: value` pairs.
+    let mut tokens: Vec<String> = Vec::new();
+    for token in scrubbed.split_whitespace() {
+        if token.contains("://") {
+            tokens.push(sanitize_url_token(token));
+        } else if let Some(redacted) = redact_sensitive_kv_token(token) {
+            tokens.push(redacted);
+        } else {
+            tokens.push(token.to_owned());
+        }
+    }
+
+    tokens.join(" ")
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("bearer ") {
+        return input.to_owned();
+    }
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let bytes = input.as_bytes();
+    while let Some(rel) = lower[cursor..].find("bearer ") {
+        let start = cursor + rel;
+        let prefix_end = start + "bearer ".len();
+        result.push_str(&input[cursor..prefix_end]);
+        let mut tok_end = prefix_end;
+        while tok_end < bytes.len()
+            && !bytes[tok_end].is_ascii_whitespace()
+            && !matches!(bytes[tok_end], b',' | b';' | b'"' | b'\'' | b')' | b']')
+        {
+            tok_end += 1;
+        }
+        result.push_str(REDACTED_PLACEHOLDER);
+        cursor = tok_end;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn sanitize_url_token(token: &str) -> String {
+    let leading_trim = token.trim_start_matches(['"', '\'', '(', '[', '<']);
+    let prefix_len = token.len() - leading_trim.len();
+    let trimmed = leading_trim.trim_end_matches(['"', '\'', ')', ']', '>', ',', ';']);
+    let suffix_len = leading_trim.len() - trimmed.len();
+    let prefix = &token[..prefix_len];
+    let suffix = &token[token.len() - suffix_len..];
+    format!(
+        "{prefix}{}{suffix}",
+        sanitize_url_credentials_and_query(trimmed)
+    )
+}
+
+fn redact_sensitive_kv_token(token: &str) -> Option<String> {
+    let sep = if token.contains('=') { '=' } else { ':' };
+    let (lhs, rhs) = token.split_once(sep)?;
+    if rhs.trim_matches(['"', '\'', ',', ';']).is_empty() {
+        return None;
+    }
+    let key_lower = lhs
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    let sensitive = matches!(
+        key_lower.as_str(),
+        "secret"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "token"
+            | "uuid"
+            | "psk"
+            | "authorization"
+            | "cookie"
+            | "api-key"
+            | "api_key"
+            | "access_token"
+            | "access-token"
+            | "private_key"
+            | "private-key"
+            | "auth"
+    ) || key_lower.contains("secret")
+        || key_lower.contains("password")
+        || key_lower.contains("passphrase")
+        || key_lower.contains("token");
+
+    if !sensitive {
+        return None;
+    }
+
+    let trailing = rhs
+        .chars()
+        .rev()
+        .take_while(|c| matches!(c, ',' | ';' | ')' | ']' | '}'))
+        .count();
+    let suffix = &rhs[rhs.len() - trailing..];
+    Some(format!("{lhs}{sep}{REDACTED_PLACEHOLDER}{suffix}"))
+}
+
+fn collect_known_secrets(syncable: &SyncableConfig, local: &LocalMachineConfig) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut push_if_non_empty = |val: &str| {
+        let trimmed = val.trim();
+        if trimmed.len() >= 4 {
+            secrets.push(trimmed.to_owned());
+        }
+    };
+
+    push_if_non_empty(&syncable.external_controller.secret);
+    push_if_non_empty(&local.webdav.password);
+    push_if_non_empty(&local.webdav.backup_passphrase);
+    push_if_non_empty(&local.webdav.url);
+    for profile in &syncable.profiles {
+        if let verve_config::ProfileSource::Remote { url, .. } = &profile.source {
+            push_if_non_empty(url);
+        }
+    }
+    // Scrub longer literals first so substrings never partially match ahead of full URLs/secrets.
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    secrets
+}
+
+fn build_sanitized_logs_tail(
+    in_memory_logs: &VecDeque<LogEntry>,
+    logs_dir: &Path,
+    literal_secrets: &[String],
+) -> String {
+    let mut sections = Vec::new();
+
+    if !in_memory_logs.is_empty() {
+        let formatted = format_logs_text(in_memory_logs);
+        let sanitized = sanitize_log_text(&formatted, literal_secrets);
+        sections.push(format!("=== In-Memory Kernel Logs ===\n{sanitized}"));
+    }
+
+    if let Some((file_name, disk_tail)) = read_latest_rotated_log_tail(logs_dir)
+        && !disk_tail.trim().is_empty()
+    {
+        let sanitized = sanitize_log_text(&disk_tail, literal_secrets);
+        sections.push(format!(
+            "=== Application Log Tail ({file_name}) ===\n{sanitized}"
+        ));
+    }
+
+    if sections.is_empty() {
+        "No recent logs captured.\n".to_owned()
+    } else {
+        sections.join("\n")
+    }
+}
+
+fn read_latest_rotated_log_tail(logs_dir: &Path) -> Option<(String, String)> {
+    let entries = std::fs::read_dir(logs_dir).ok()?;
+    let mut newest: Option<(SystemTime, PathBuf, String)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if newest
+            .as_ref()
+            .is_none_or(|(best_t, _, _)| modified > *best_t)
+        {
+            newest = Some((modified, path, file_name));
+        }
+    }
+
+    let (_, path, file_name) = newest?;
+    let bytes = std::fs::read(&path).ok()?;
+    let slice = if bytes.len() > MAX_DISK_LOG_TAIL_BYTES {
+        &bytes[bytes.len() - MAX_DISK_LOG_TAIL_BYTES..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(MAX_DISK_LOG_TAIL_LINES);
+    Some((file_name, lines[start..].join("\n")))
+}
+
+fn format_utc_hms_millis(timestamp_unix_ms: u64) -> String {
+    let total_secs = timestamp_unix_ms / 1_000;
+    let millis = timestamp_unix_ms % 1_000;
+    let secs_of_day = total_secs % 86_400;
+    let hours = secs_of_day / 3_600;
+    let minutes = (secs_of_day % 3_600) / 60;
+    let seconds = secs_of_day % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}.{millis:03}")
+}
+
+fn now_unix_secs() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_logs_text_uses_expected_hms_millis_format() {
+        let mut logs = VecDeque::new();
+        // 01:02:03.456 UTC
+        let ts = (3600 + (2 * 60) + 3) * 1000 + 456;
+        logs.push_back(LogEntry {
+            level: LogLevel::Warning,
+            payload: "proxy timeout".into(),
+            timestamp_unix_ms: ts,
+        });
+        let text = format_logs_text(&logs);
+        assert_eq!(text, "[01:02:03.456] [WARN] proxy timeout\n");
+    }
+
+    #[test]
+    fn sanitize_log_text_scrubs_bearer_urls_kv_and_known_secrets() {
+        let raw = concat!(
+            "2026-12-01 INFO GET https://user:pw123@sub.example.com/get?token=topsecret#frag\n",
+            "2026-12-01 DEBUG Authorization: Bearer MySuperBearerToken999\n",
+            "2026-12-01 WARN failed with password=hidden_pass secret=ctrl_secret_888\n",
+            "2026-12-01 ERROR echoed literal MyExactVaultPassphrase\n",
+        );
+        let scrubbed = sanitize_log_text(raw, &["MyExactVaultPassphrase".into()]);
+        for forbidden in [
+            "pw123",
+            "topsecret",
+            "frag",
+            "MySuperBearerToken999",
+            "hidden_pass",
+            "ctrl_secret_888",
+            "MyExactVaultPassphrase",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "scrubbed log leaked `{forbidden}`:\n{scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains(REDACTED_PLACEHOLDER));
+        assert!(scrubbed.contains("sub.example.com/get"));
+    }
+}

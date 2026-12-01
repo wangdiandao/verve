@@ -13,15 +13,15 @@ use gpui_material::{
     TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::DomainKind;
 use verve_core::kernel::{ProviderKind, RuleEntry, RuleProviderInfo};
+use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{EmptyState, ThemeTokens, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
-use super::{ActivityView, mono_font_family};
+use super::{ActivityView, contains_ignore_case, mono_font_family, prepare_search_needle};
 
 const RULE_ROW_HEIGHT_PX: f32 = 40.0;
 const RULE_PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
@@ -41,21 +41,21 @@ pub fn format_rule_line(rule: &RuleEntry) -> String {
     }
 }
 
+fn rule_matches(rule: &RuleEntry, needle: &str, needle_lower: Option<&str>) -> bool {
+    contains_ignore_case(&rule.kind, needle, needle_lower)
+        || contains_ignore_case(&rule.payload, needle, needle_lower)
+        || contains_ignore_case(&rule.proxy, needle, needle_lower)
+}
+
 /// Filters `rules` using case-insensitive substring matching against `kind`, `payload`,
 /// and `proxy`, preserving each entry's 1-based original rule index.
 pub fn filter_rules(rules: &[RuleEntry], query: &str) -> Vec<(usize, RuleEntry)> {
-    let needle = query.trim().to_lowercase();
+    let (needle, needle_lower) = prepare_search_needle(query);
+    let needle_lower = needle_lower.as_deref();
     rules
         .iter()
         .enumerate()
-        .filter(|(_, rule)| {
-            if needle.is_empty() {
-                return true;
-            }
-            rule.kind.to_lowercase().contains(&needle)
-                || rule.payload.to_lowercase().contains(&needle)
-                || rule.proxy.to_lowercase().contains(&needle)
-        })
+        .filter(|(_, rule)| needle.is_empty() || rule_matches(rule, needle, needle_lower))
         .map(|(idx, rule)| (idx + 1, rule.clone()))
         .collect()
 }
@@ -85,11 +85,24 @@ fn dispatch_update_rule_provider(commands: &CommandDispatcher, name: String) {
     );
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RulesCacheKey {
+    rules_rev: Revision,
+    query: String,
+}
+
+struct RulesFilterCache {
+    key: RulesCacheKey,
+    filtered_indices: Arc<Vec<usize>>,
+}
+
 /// Scoped UI state owned by [`ActivityView`] for the Rules tab.
 pub(crate) struct RulesTabState {
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
+    cache: Option<RulesFilterCache>,
+    cache_rebuilds: usize,
     list_scroll: UniformListScrollHandle,
 }
 
@@ -99,6 +112,8 @@ impl RulesTabState {
             search_state: None,
             _search_sub: None,
             search_query: String::new(),
+            cache: None,
+            cache_rebuilds: 0,
             list_scroll: UniformListScrollHandle::new(),
         }
     }
@@ -107,8 +122,49 @@ impl RulesTabState {
         &self.search_query
     }
 
+    pub(crate) fn cache_rebuilds(&self) -> usize {
+        self.cache_rebuilds
+    }
+
     pub(crate) fn visible_rules(&self, rules: &[RuleEntry]) -> Vec<(usize, RuleEntry)> {
         filter_rules(rules, &self.search_query)
+    }
+
+    /// Returns `None` when the search query is empty (allowing zero-allocation direct indexing
+    /// into `activity.rules[ix]`), or a cached `Arc<Vec<usize>>` of matching indices keyed by
+    /// `(rules_rev, query)`.
+    pub(crate) fn filtered_indices(
+        &mut self,
+        rules: &[RuleEntry],
+        rules_rev: Revision,
+    ) -> Option<Arc<Vec<usize>>> {
+        let trimmed = self.search_query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(cache) = &self.cache
+            && cache.key.rules_rev == rules_rev
+            && cache.key.query == trimmed
+        {
+            return Some(Arc::clone(&cache.filtered_indices));
+        }
+        let (needle, needle_lower) = prepare_search_needle(trimmed);
+        let needle_lower = needle_lower.as_deref();
+        let indices: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, rule)| rule_matches(rule, needle, needle_lower).then_some(idx))
+            .collect();
+        let indices = Arc::new(indices);
+        self.cache = Some(RulesFilterCache {
+            key: RulesCacheKey {
+                rules_rev,
+                query: trimmed.to_owned(),
+            },
+            filtered_indices: Arc::clone(&indices),
+        });
+        self.cache_rebuilds = self.cache_rebuilds.saturating_add(1);
+        Some(indices)
     }
 
     pub(crate) fn set_query(
@@ -199,8 +255,12 @@ pub(crate) fn render_rules_tab(
     let activity = store.activity().clone();
     let total_count = activity.rules.len();
     let provider_count = activity.rule_providers.len();
-    let filtered = Arc::new(view.rules_state.visible_rules(&activity.rules));
-    let visible_count = filtered.len();
+    let filtered_indices = view
+        .rules_state
+        .filtered_indices(&activity.rules, activity.rules_rev);
+    let visible_count = filtered_indices
+        .as_ref()
+        .map_or(total_count, |indices| indices.len());
 
     let search_field = div().flex_1().min_w(px(200.0)).max_w(px(400.0)).child(
         TextField::outlined(
@@ -303,7 +363,7 @@ pub(crate) fn render_rules_tab(
                 "",
             ))
             .into_any_element()
-    } else if filtered.is_empty() {
+    } else if visible_count == 0 {
         div()
             .flex_1()
             .min_h(px(200.0))
@@ -316,7 +376,8 @@ pub(crate) fn render_rules_tab(
             ))
             .into_any_element()
     } else {
-        let items = Arc::clone(&filtered);
+        let rules = Arc::clone(&activity.rules);
+        let indices = filtered_indices;
         let row_tokens = *tokens;
         let row_mono = mono_font;
         let row_commands = view.commands.clone();
@@ -326,14 +387,14 @@ pub(crate) fn render_rules_tab(
             .min_h_0()
             .w_full()
             .child(
-                uniform_list("activity-rules-list", items.len(), move |range, _, _| {
+                uniform_list("activity-rules-list", visible_count, move |range, _, _| {
                     range
                         .map(|ix| {
-                            let (rule_num, rule) = &items[ix];
+                            let src_idx = indices.as_ref().map_or(ix, |v| v[ix]);
                             render_rule_row(
                                 ix,
-                                *rule_num,
-                                rule,
+                                src_idx,
+                                &rules,
                                 &row_tokens,
                                 &row_mono,
                                 &row_commands,
@@ -373,13 +434,15 @@ pub(crate) fn render_rules_tab(
 
 fn render_rule_row(
     ix: usize,
-    rule_num: usize,
-    rule: &RuleEntry,
+    src_idx: usize,
+    rules: &Arc<Vec<RuleEntry>>,
     tokens: &ThemeTokens,
     mono_font: &SharedString,
     commands: &CommandDispatcher,
 ) -> AnyElement {
-    let copy_rule = rule.clone();
+    let rule = &rules[src_idx];
+    let rule_num = src_idx + 1;
+    let copy_rules = Arc::clone(rules);
     let copy_cmd = commands.clone();
     let copy_btn = IconButton::new(
         SharedString::from(format!("activity-rule-copy-{ix}")),
@@ -388,7 +451,9 @@ fn render_rule_row(
     )
     .size(ControlSize::ExtraSmall)
     .on_activate(move |_, cx| {
-        copy_rule_to_clipboard(&copy_rule, &copy_cmd, cx);
+        if let Some(rule) = copy_rules.get(src_idx) {
+            copy_rule_to_clipboard(rule, &copy_cmd, cx);
+        }
     });
 
     let hover_bg = tokens.surface_container;

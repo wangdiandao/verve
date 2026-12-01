@@ -2,9 +2,13 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::schema::validate_safe_file_name;
+use crate::schema::{
+    CURRENT_LOCAL_SCHEMA_VERSION, CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain,
+    backup_path_for_version, validate_safe_file_name,
+};
 use crate::{
-    ConfigError, LocalMachineConfig, ProfileEntry, StateStore, SyncableConfig, atomic_write_str,
+    ConfigError, LocalMachineConfig, ProfileEntry, StateStore, SyncableConfig, atomic_write_bytes,
+    atomic_write_str,
 };
 
 /// Coordinates the on-disk layout of Verve's dual-domain configuration,
@@ -22,7 +26,7 @@ impl ConfigManager {
     pub const GLOBAL_SCRIPT_FILE: &'static str = "global.script.js";
 
     /// Initializes a [`ConfigManager`] rooted at `root`, ensuring required
-    /// subdirectories (`profiles/`, `overrides/`, `runtime/`) exist.
+    /// subdirectories (`profiles/`, `overrides/`, `runtime/`, `logs/`) exist.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         let root = root.into();
         let manager = Self { root };
@@ -172,11 +176,42 @@ impl ConfigManager {
         remove_file_if_exists(&path)
     }
 
-    /// Loads `settings.toml`, migrating older schemas or returning defaults if absent.
+    /// Loads `settings.toml`, migrating older schemas forward (with an atomic pre-migration
+    /// backup at `settings.toml.v<old>.bak`) or returning defaults if absent.
     pub fn load_syncable(&self) -> Result<SyncableConfig, ConfigError> {
-        match std::fs::read_to_string(self.settings_path()) {
-            Ok(raw) => SyncableConfig::from_toml_str(&raw),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(SyncableConfig::default()),
+        let (config, _report) = self.load_syncable_with_report()?;
+        Ok(config)
+    }
+
+    /// Loads `settings.toml` and returns both the validated [`SyncableConfig`] and its
+    /// [`MigrationReport`].
+    ///
+    /// Whenever an older schema version (`< CURRENT_SYNCABLE_SCHEMA_VERSION`) is migrated on disk,
+    /// the original raw file bytes are first written atomically to `settings.toml.v<old>.bak`
+    /// before committing the migrated `settings.toml`.
+    pub fn load_syncable_with_report(
+        &self,
+    ) -> Result<(SyncableConfig, MigrationReport), ConfigError> {
+        let path = self.settings_path();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let (config, mut report) = SyncableConfig::from_toml_str_with_report(&raw)?;
+                if report.migrated {
+                    let backup_path = backup_path_for_version(&path, report.original_version);
+                    atomic_write_bytes(&backup_path, raw.as_bytes())?;
+                    let migrated_toml = config.to_toml_string()?;
+                    atomic_write_str(&path, &migrated_toml)?;
+                    report.backup_path = Some(backup_path);
+                }
+                Ok((config, report))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok((
+                SyncableConfig::default(),
+                MigrationReport::up_to_date(
+                    SchemaDomain::Syncable,
+                    CURRENT_SYNCABLE_SCHEMA_VERSION,
+                ),
+            )),
             Err(err) => Err(ConfigError::Io(err)),
         }
     }
@@ -187,11 +222,48 @@ impl ConfigManager {
         atomic_write_str(&self.settings_path(), &toml)
     }
 
-    /// Loads `local.toml`, migrating older schemas or returning defaults if absent.
+    /// Loads `settings.toml`, reorders its profiles to match `ordered_ids`, atomically persists
+    /// the updated configuration, and returns it.
+    pub fn reorder_profiles(&self, ordered_ids: &[String]) -> Result<SyncableConfig, ConfigError> {
+        let mut config = self.load_syncable()?;
+        config.reorder_profiles(ordered_ids)?;
+        self.save_syncable(&config)?;
+        Ok(config)
+    }
+
+    /// Loads `local.toml`, migrating older schemas forward (with an atomic pre-migration
+    /// backup at `local.toml.v<old>.bak`) or returning defaults if absent.
     pub fn load_local(&self) -> Result<LocalMachineConfig, ConfigError> {
-        match std::fs::read_to_string(self.local_path()) {
-            Ok(raw) => LocalMachineConfig::from_toml_str(&raw),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(LocalMachineConfig::default()),
+        let (config, _report) = self.load_local_with_report()?;
+        Ok(config)
+    }
+
+    /// Loads `local.toml` and returns both the validated [`LocalMachineConfig`] and its
+    /// [`MigrationReport`].
+    ///
+    /// Whenever an older schema version (`< CURRENT_LOCAL_SCHEMA_VERSION`) is migrated on disk,
+    /// the original raw file bytes are first written atomically to `local.toml.v<old>.bak`
+    /// before committing the migrated `local.toml`.
+    pub fn load_local_with_report(
+        &self,
+    ) -> Result<(LocalMachineConfig, MigrationReport), ConfigError> {
+        let path = self.local_path();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let (config, mut report) = LocalMachineConfig::from_toml_str_with_report(&raw)?;
+                if report.migrated {
+                    let backup_path = backup_path_for_version(&path, report.original_version);
+                    atomic_write_bytes(&backup_path, raw.as_bytes())?;
+                    let migrated_toml = config.to_toml_string()?;
+                    atomic_write_str(&path, &migrated_toml)?;
+                    report.backup_path = Some(backup_path);
+                }
+                Ok((config, report))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok((
+                LocalMachineConfig::default(),
+                MigrationReport::up_to_date(SchemaDomain::Local, CURRENT_LOCAL_SCHEMA_VERSION),
+            )),
             Err(err) => Err(ConfigError::Io(err)),
         }
     }
@@ -248,6 +320,14 @@ impl ConfigManager {
     /// Opens the SQLite WAL runtime metadata store at `state.db`.
     pub fn open_state_store(&self) -> Result<StateStore, ConfigError> {
         StateStore::open(&self.state_db_path())
+    }
+
+    /// Opens the SQLite WAL runtime metadata store at `state.db`, returning both the store
+    /// and its [`MigrationReport`].
+    pub fn open_state_store_with_report(
+        &self,
+    ) -> Result<(StateStore, MigrationReport), ConfigError> {
+        StateStore::open_with_report(&self.state_db_path())
     }
 }
 

@@ -55,6 +55,7 @@ impl ProxyKernel for SimpleMockKernel {
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
                 now: Some("DIRECT".into()),
+                fixed: None,
                 all: vec!["DIRECT".into()],
                 hidden: false,
             }],

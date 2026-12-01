@@ -67,11 +67,13 @@ Testing guidelines:
 
 Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in `rust-toolchain.toml` (once initialized in `0.0.1`).
 
-| Platform | Prerequisites |
-| --- | --- |
-| Windows 11 x64 | Visual Studio Build Tools ("Desktop development with C++" workload: MSVC x64 + Windows SDK). |
-| macOS (Apple Silicon / x64) | Xcode Command Line Tools. |
-| Linux (Ubuntu 24.04 x64) | Standard Rust/C build essentials, Wayland/X11 development headers required by GPUI, and `dbus` / `libcap` tooling for tray/TUN checks. |
+> Through `0.1.0`, **Windows** is the active development and CI target; macOS and Linux platform support are deferred post-`0.1.0`.
+
+| Platform | Status | Prerequisites |
+| --- | --- | --- |
+| Windows 11 x64 | Active (`0.0.x`–`0.1.0`) | Visual Studio Build Tools ("Desktop development with C++" workload: MSVC x64 + Windows SDK). |
+| macOS (Apple Silicon / x64) | Planned (post-`0.1.0`) | Xcode Command Line Tools. |
+| Linux (Ubuntu 24.04 x64) | Planned (post-`0.1.0`) | Standard Rust/C build essentials, Wayland/X11 development headers required by GPUI, and `dbus` / `libcap` tooling for tray/TUN checks. |
 
 When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main checkout's `target` directory to reuse incremental build artifacts.
 

@@ -117,6 +117,9 @@ pub struct RuntimeInjectionConfig {
     /// Optional DNS override configuration (curated form or raw YAML dual-mode).
     #[serde(default)]
     pub dns: verve_config::DnsConfig,
+    /// Opt-in Mihomo external TCP controller configuration (disabled by default).
+    #[serde(default)]
+    pub external_controller: verve_config::ExternalControllerConfig,
 }
 
 /// Immutable inputs consumed across all stages of [`crate::CompilerPipeline`].

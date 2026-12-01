@@ -305,8 +305,36 @@ impl CompilerStage for RuntimeInjectionStage {
             Value::String(log_level_str(runtime.log_level).into()),
         );
 
-        // TCP external controller is disabled unless explicitly added in a future opt-in stage.
-        root_map.remove("external-controller");
+        if runtime.external_controller.enabled {
+            let mut ext = runtime.external_controller.clone();
+            ext.normalize_and_validate()
+                .map_err(|err| CompileDiagnostic {
+                    stage: self.name().into(),
+                    line: None,
+                    column: None,
+                    message: format!("invalid external controller configuration: {err}"),
+                })?;
+
+            root_map.insert("external-controller".into(), Value::String(ext.listen_addr));
+            root_map.insert("secret".into(), Value::String(ext.secret));
+
+            let mut cors_map = Map::new();
+            cors_map.insert(
+                "allow-origins".into(),
+                string_list_value(&ext.cors_allow_origins),
+            );
+            cors_map.insert(
+                "allow-private-network".into(),
+                Value::Bool(ext.cors_allow_private_network),
+            );
+            root_map.insert("external-controller-cors".into(), Value::Object(cors_map));
+        } else {
+            // Strip any TCP external controller, secret, and CORS keys from raw subscriptions
+            // so the local Named Pipe / UDS control plane stays default and secure.
+            root_map.remove("external-controller");
+            root_map.remove("secret");
+            root_map.remove("external-controller-cors");
+        }
 
         match &runtime.control_endpoint {
             ControlEndpoint::NamedPipe(pipe) => {
@@ -396,11 +424,12 @@ impl CompilerStage for RuntimeInjectionStage {
         Ok(vec![StageLog {
             stage: self.name().to_owned(),
             message: format!(
-                "injected runtime config (mode={}, mixed-port={}, tun={}, dns_override={})",
+                "injected runtime config (mode={}, mixed-port={}, tun={}, dns_override={}, external_controller={})",
                 proxy_mode_str(runtime.mode),
                 runtime.mixed_port,
                 runtime.tun_enabled,
-                runtime.dns.enabled
+                runtime.dns.enabled,
+                runtime.external_controller.enabled
             ),
         }])
     }

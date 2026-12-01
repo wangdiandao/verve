@@ -8,10 +8,11 @@ use gpui::{
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::Argb;
 use gpui_material::{
-    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ChipGroup, ChipGroupItem,
-    ChipGroupSelection, SwitchTile, TextField,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ChipGroup, ChipGroupItem,
+    ChipGroupSelection, SemanticTone, SwitchTile, TextField,
 };
 use gpui_material_symbols::Symbol;
+use verve_core::sys::HotkeyAction;
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, SEED_COLOR_PRESETS, ThemeSeedPreset, theme_tokens,
 };
@@ -42,6 +43,7 @@ impl SettingsView {
             .gap(px(16.0))
             .child(self.render_appearance_card(cx))
             .child(self.render_language_startup_card(cx))
+            .child(self.render_hotkeys_card(cx))
     }
 
     fn render_appearance_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -280,6 +282,16 @@ impl SettingsView {
             silent_commands.set_silent_start(enabled);
         });
 
+        let confirm_exit_commands = self.commands.clone();
+        let confirm_on_exit_switch = SwitchTile::new(
+            "settings-confirm-on-exit",
+            rust_i18n::t!("settings.machine.confirm_on_exit").into_owned(),
+            syncable.confirm_on_exit,
+        )
+        .on_change(move |enabled, _, _| {
+            confirm_exit_commands.set_confirm_on_exit(enabled);
+        });
+
         verve_ui_kit::SectionCard::new()
             .title(rust_i18n::t!("settings.general.title").into_owned())
             .child(
@@ -298,5 +310,136 @@ impl SettingsView {
             )
             .child(auto_launch_switch)
             .child(silent_start_switch)
+            .child(confirm_on_exit_switch)
+    }
+
+    fn render_hotkeys_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hotkeys = self.store.read(cx).settings().syncable.hotkeys.clone();
+        let inputs = self
+            .inputs
+            .as_ref()
+            .expect("settings inputs must be initialized before render");
+
+        let toggle_view = cx.weak_entity();
+        let enable_switch = SwitchTile::new(
+            "settings-hotkeys-enabled",
+            rust_i18n::t!("settings.hotkeys.enabled").into_owned(),
+            hotkeys.enabled,
+        )
+        .on_change(move |enabled, window, cx| {
+            let _ = toggle_view.update(cx, |this, cx| {
+                this.apply_hotkeys_with_enabled(enabled, window, cx);
+            });
+        });
+
+        let build_hotkey_field = |id: &'static str,
+                                  label_key: &'static str,
+                                  state: &gpui::Entity<gpui_material::TextFieldState>,
+                                  action: HotkeyAction| {
+            let mut field = TextField::outlined(id, rust_i18n::t!(label_key).into_owned(), state);
+            if let Some(err) = self.hotkey_action_error(action) {
+                field = field.error(err.to_owned());
+            }
+            field
+        };
+
+        let f_toggle_window = build_hotkey_field(
+            "settings-hotkey-toggle-window",
+            "settings.hotkeys.toggle_window",
+            &inputs.hotkey_toggle_window,
+            HotkeyAction::ToggleWindow,
+        );
+        let f_toggle_sysproxy = build_hotkey_field(
+            "settings-hotkey-toggle-system-proxy",
+            "settings.hotkeys.toggle_system_proxy",
+            &inputs.hotkey_toggle_system_proxy,
+            HotkeyAction::ToggleSystemProxy,
+        );
+        let f_toggle_tun = build_hotkey_field(
+            "settings-hotkey-toggle-tun",
+            "settings.hotkeys.toggle_tun",
+            &inputs.hotkey_toggle_tun,
+            HotkeyAction::ToggleTun,
+        );
+        let f_cycle_mode = build_hotkey_field(
+            "settings-hotkey-cycle-proxy-mode",
+            "settings.hotkeys.cycle_proxy_mode",
+            &inputs.hotkey_cycle_proxy_mode,
+            HotkeyAction::CycleProxyMode,
+        );
+        let f_restart_kernel = build_hotkey_field(
+            "settings-hotkey-restart-kernel",
+            "settings.hotkeys.restart_kernel",
+            &inputs.hotkey_restart_kernel,
+            HotkeyAction::RestartKernel,
+        );
+
+        let apply_view = cx.weak_entity();
+        let apply_btn = Button::filled(
+            "settings-hotkeys-apply",
+            rust_i18n::t!("settings.hotkeys.apply").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::CHECK))
+        .loading(self.hotkeys_saving)
+        .on_activate(move |window, cx| {
+            let _ = apply_view.update(cx, |this, cx| {
+                this.apply_hotkeys_form(window, cx);
+            });
+        });
+
+        let clear_view = cx.weak_entity();
+        let clear_btn = Button::outlined(
+            "settings-hotkeys-clear",
+            rust_i18n::t!("settings.hotkeys.clear_all").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::DELETE_SWEEP))
+        .disabled(self.hotkeys_saving)
+        .on_activate(move |window, cx| {
+            let _ = clear_view.update(cx, |this, cx| {
+                this.clear_hotkeys(window, cx);
+            });
+        });
+
+        let mut card = verve_ui_kit::SectionCard::new()
+            .title(rust_i18n::t!("settings.hotkeys.title").into_owned())
+            .child(enable_switch)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(12.0))
+                    .child(div().flex_1().min_w(px(220.0)).child(f_toggle_window))
+                    .child(div().flex_1().min_w(px(220.0)).child(f_toggle_sysproxy)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(12.0))
+                    .child(div().flex_1().min_w(px(220.0)).child(f_toggle_tun))
+                    .child(div().flex_1().min_w(px(220.0)).child(f_cycle_mode)),
+            )
+            .child(div().w(px(300.0)).max_w_full().child(f_restart_kernel));
+
+        if let Some(err) = self.hotkeys_form_error.as_ref() {
+            card = card.child(
+                Banner::new("settings-hotkeys-error", err.clone())
+                    .tone(SemanticTone::Danger)
+                    .icon(symbol_icon(Symbol::ERROR)),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(apply_btn)
+                .child(clear_btn),
+        )
     }
 }

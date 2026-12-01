@@ -9,8 +9,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use verve_protocol::{
-    IpcRequest, IpcResponse, KernelServiceStatus, PROTOCOL_VERSION, ProtocolErrorCode,
-    ServiceCapabilities, check_protocol_version,
+    IpcRequest, IpcResponse, KernelServiceStatus, MAX_SUPPORTED_PROTOCOL_VERSION,
+    MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolErrorCode, ServiceCapabilities, negotiate_version,
 };
 
 use crate::allowlist::{SecurityPolicy, ValidatedStartArgs};
@@ -105,6 +105,66 @@ mod windows_job {
             }
 
             Ok(Self(job))
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_kill_on_close_enabled(&self) -> Result<bool, std::io::Error> {
+            use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut returned_len: u32 = 0;
+            // SAFETY: `self.0` is an owned valid job handle and `info` is sized for the query class.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw mut info).cast(),
+                    u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                        .expect("job info size fits in u32"),
+                    &raw mut returned_len,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok((info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0)
+        }
+
+        #[cfg(test)]
+        pub(super) fn contains_pid(&self, pid: u32) -> Result<bool, std::io::Error> {
+            use windows_sys::Win32::System::JobObjects::{
+                JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
+                QueryInformationJobObject,
+            };
+
+            #[repr(C)]
+            struct PidListBuffer {
+                header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                extra_pids: [usize; 15],
+            }
+
+            let mut buf: PidListBuffer = unsafe { std::mem::zeroed() };
+            let mut returned_len: u32 = 0;
+            // SAFETY: `self.0` is an owned valid job handle and `buf` is large enough for 16 PIDs.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    (&raw mut buf).cast(),
+                    u32::try_from(std::mem::size_of::<PidListBuffer>())
+                        .expect("pid list buffer size fits in u32"),
+                    &raw mut returned_len,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let count = (buf.header.NumberOfProcessIdsInList as usize).min(16);
+            // SAFETY: `ProcessIdList` in `JOBOBJECT_BASIC_PROCESS_ID_LIST` is a trailing flexible
+            // array member backed by `PidListBuffer` with 16 `usize` slots total.
+            let pids =
+                unsafe { std::slice::from_raw_parts(buf.header.ProcessIdList.as_ptr(), count) };
+            Ok(pids.contains(&(pid as usize)))
         }
     }
 
@@ -208,20 +268,21 @@ impl ServiceSupervisor {
     }
 
     fn handle_handshake(&mut self, client_proto_ver: u16) -> IpcResponse {
-        if let Err(err) = check_protocol_version(client_proto_ver) {
-            return IpcResponse::Error {
-                code: ProtocolErrorCode::UnsupportedVersion,
-                message: err.to_string(),
-            };
-        }
+        let server_proto_ver = match negotiate_version(client_proto_ver) {
+            Ok(version) => version,
+            Err(err) => {
+                return IpcResponse::Error {
+                    code: ProtocolErrorCode::UnsupportedVersion,
+                    message: format!(
+                        "{err} (supported protocol versions: {MIN_SUPPORTED_PROTOCOL_VERSION}..={MAX_SUPPORTED_PROTOCOL_VERSION})"
+                    ),
+                };
+            }
+        };
 
         IpcResponse::HandshakeAck {
-            server_proto_ver: PROTOCOL_VERSION,
-            capabilities: ServiceCapabilities {
-                supports_tun: true,
-                supports_restart: true,
-                supports_stderr_tail: true,
-            },
+            server_proto_ver,
+            capabilities: ServiceCapabilities::v1_all(),
             running_pid: self.running_pid(),
         }
     }
@@ -485,37 +546,133 @@ async fn stop_child(mut entry: SupervisedChild) {
 
 #[cfg(test)]
 mod tests {
+    use verve_protocol::PROTOCOL_VERSION_V1;
+
     use super::*;
 
     #[tokio::test]
-    async fn handshake_validates_protocol_version() {
+    async fn handshake_negotiates_v1_and_rejects_incompatible_versions() {
         let mut sup = ServiceSupervisor::new(SecurityPolicy::default());
 
         let ack = sup
             .handle_request(IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION,
+                client_proto_ver: PROTOCOL_VERSION_V1,
             })
             .await;
-        assert!(matches!(
+        assert_eq!(
             ack,
             IpcResponse::HandshakeAck {
-                server_proto_ver: PROTOCOL_VERSION,
+                server_proto_ver: PROTOCOL_VERSION_V1,
+                capabilities: ServiceCapabilities::v1_all(),
                 running_pid: None,
-                ..
             }
-        ));
+        );
 
-        let err = sup
-            .handle_request(IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION + 1,
-            })
-            .await;
+        for unsupported in [0u16, PROTOCOL_VERSION_V1 + 1, u16::MAX] {
+            let err = sup
+                .handle_request(IpcRequest::Handshake {
+                    client_proto_ver: unsupported,
+                })
+                .await;
+            assert!(
+                matches!(
+                    err,
+                    IpcResponse::Error {
+                        code: ProtocolErrorCode::UnsupportedVersion,
+                        ref message,
+                    } if message.contains(&unsupported.to_string()) && message.contains("1..=1")
+                ),
+                "unexpected response for unsupported version {unsupported}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_and_restart_when_idle_return_not_running() {
+        let mut sup = ServiceSupervisor::new(SecurityPolicy::default());
+
         assert!(matches!(
-            err,
+            sup.handle_request(IpcRequest::StopKernel).await,
             IpcResponse::Error {
-                code: ProtocolErrorCode::UnsupportedVersion,
+                code: ProtocolErrorCode::NotRunning,
                 ..
             }
         ));
+        assert!(matches!(
+            sup.handle_request(IpcRequest::RestartKernel { config_path: None })
+                .await,
+            IpcResponse::Error {
+                code: ProtocolErrorCode::NotRunning,
+                ..
+            }
+        ));
+        assert_eq!(
+            sup.handle_request(IpcRequest::QueryStatus).await,
+            IpcResponse::Status(KernelServiceStatus::default())
+        );
+    }
+
+    #[test]
+    fn stderr_ring_buffer_bounds_capacity_and_tail_counts() {
+        let mut ring = StderrRingBuffer::new(3);
+        assert!(ring.tail(5).is_empty());
+
+        for idx in 1..=5 {
+            ring.push_line(format!("line-{idx}"));
+        }
+        assert!(ring.tail(0).is_empty());
+        assert_eq!(ring.tail(2), vec!["line-4", "line-5"]);
+        assert_eq!(ring.tail(10), vec!["line-3", "line-4", "line-5"]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_kill_on_close_job_terminates_child_on_drop() {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("must spawn sleeping child process on Windows");
+
+        let pid = child.id();
+        let job = windows_job::KillOnCloseJob::attach(child.as_raw_handle())
+            .expect("attaching child process to KillOnCloseJob must succeed");
+
+        assert!(
+            job.is_kill_on_close_enabled()
+                .expect("querying job limit flags must succeed"),
+            "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE must be enabled"
+        );
+        assert!(
+            job.contains_pid(pid)
+                .expect("querying job PID list must succeed"),
+            "child PID {pid} must be registered in the Job Object"
+        );
+
+        // Drop the Job Object handle WITHOUT calling `child.kill()`. Windows must immediately
+        // terminate the child process to prevent orphaned/zombie processes.
+        drop(job);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let exited = loop {
+            if let Some(status) = child.try_wait().expect("try_wait must succeed") {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        };
+
+        assert!(
+            exited.is_some(),
+            "dropping KillOnCloseJob must cause Windows to terminate child PID {pid}"
+        );
     }
 }

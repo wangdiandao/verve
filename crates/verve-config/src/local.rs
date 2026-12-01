@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
-use crate::schema::{CURRENT_SCHEMA_VERSION, parse_and_migrate_toml};
+use crate::sanitize::REDACTED_PLACEHOLDER;
+use crate::schema::{
+    CURRENT_LOCAL_SCHEMA_VERSION, MigrationReport, SchemaDomain, parse_and_migrate_toml,
+};
 
 /// Default remote collection directory used by WebDAV sync.
 pub const DEFAULT_WEBDAV_REMOTE_DIR: &str = "/verve-backups";
@@ -88,6 +91,25 @@ impl WebDavConfig {
 
         Ok(())
     }
+
+    /// Returns a diagnostic-safe copy with WebDAV URL, username, password, and backup
+    /// passphrase redacted whenever non-empty.
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        if !copy.url.is_empty() {
+            copy.url = REDACTED_PLACEHOLDER.to_owned();
+        }
+        if !copy.username.is_empty() {
+            copy.username = REDACTED_PLACEHOLDER.to_owned();
+        }
+        if !copy.password.is_empty() {
+            copy.password = REDACTED_PLACEHOLDER.to_owned();
+        }
+        if !copy.backup_passphrase.is_empty() {
+            copy.backup_passphrase = REDACTED_PLACEHOLDER.to_owned();
+        }
+        copy
+    }
 }
 
 /// Machine-local configuration domain persisted to `local.toml`.
@@ -117,7 +139,7 @@ pub struct LocalMachineConfig {
 impl Default for LocalMachineConfig {
     fn default() -> Self {
         Self {
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: CURRENT_LOCAL_SCHEMA_VERSION,
             mihomo_binary_path: None,
             service_mode_enabled: false,
             tun_interface_name: None,
@@ -133,9 +155,21 @@ impl Default for LocalMachineConfig {
 impl LocalMachineConfig {
     /// Parses `local.toml`, migrating older schema versions forward if necessary.
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
-        let mut config: Self = parse_and_migrate_toml(raw, migrate_local_v0)?;
-        config.normalize_and_validate()?;
+        let (config, _report) = Self::from_toml_str_with_report(raw)?;
         Ok(config)
+    }
+
+    /// Parses `local.toml`, migrating older schema versions forward step-by-step and
+    /// returning both the validated configuration and its [`MigrationReport`].
+    pub fn from_toml_str_with_report(raw: &str) -> Result<(Self, MigrationReport), ConfigError> {
+        let (mut config, report): (Self, MigrationReport) = parse_and_migrate_toml(
+            SchemaDomain::Local,
+            raw,
+            CURRENT_LOCAL_SCHEMA_VERSION,
+            migrate_local_step,
+        )?;
+        config.normalize_and_validate()?;
+        Ok((config, report))
     }
 
     /// Validates and serializes this configuration into a TOML string.
@@ -145,9 +179,24 @@ impl LocalMachineConfig {
         Ok(toml::to_string_pretty(&normalized)?)
     }
 
+    /// Returns a diagnostic-safe copy with all machine-local secrets and WebDAV credentials
+    /// replaced by [`REDACTED_PLACEHOLDER`].
+    pub fn sanitized(&self) -> Self {
+        let mut copy = self.clone();
+        copy.webdav = self.webdav.sanitized();
+        copy
+    }
+
+    /// Serializes a redacted diagnostic TOML representation of this configuration without
+    /// leaking WebDAV URLs, usernames, passwords, or backup passphrases.
+    pub fn to_sanitized_toml_string(&self) -> Result<String, ConfigError> {
+        let sanitized = self.sanitized();
+        Ok(toml::to_string_pretty(&sanitized)?)
+    }
+
     /// Normalizes canonical fields and validates invariants.
     pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
-        self.schema_version = CURRENT_SCHEMA_VERSION;
+        self.schema_version = CURRENT_LOCAL_SCHEMA_VERSION;
         if let Some(name) = &self.tun_interface_name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -161,8 +210,17 @@ impl LocalMachineConfig {
     }
 }
 
-fn migrate_local_v0(_table: &mut toml::Table) -> Result<(), ConfigError> {
-    // v0 -> v1: missing fields fall back to LocalMachineConfig::default() during deserialization,
-    // and `schema_version` is upgraded deterministically to CURRENT_SCHEMA_VERSION.
-    Ok(())
+fn migrate_local_step(from_version: u32, _table: &mut toml::Table) -> Result<(), ConfigError> {
+    match from_version {
+        0 => {
+            // v0 -> v1: missing fields fall back to LocalMachineConfig::default() during
+            // deserialization, and `schema_version` is upgraded deterministically to 1.
+            Ok(())
+        }
+        other => Err(ConfigError::UnsupportedSchemaVersion {
+            domain: SchemaDomain::Local,
+            found: other,
+            max_supported: CURRENT_LOCAL_SCHEMA_VERSION,
+        }),
+    }
 }

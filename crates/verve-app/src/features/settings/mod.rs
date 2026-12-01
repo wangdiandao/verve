@@ -3,6 +3,7 @@
 //! General & Appearance (with silent start), and Data & Maintenance (encrypted local/WebDAV
 //! backup, log retention, app directories, update checks, and reset defaults).
 
+mod diagnostics_sheet;
 mod dns_sheet;
 mod general;
 mod kernel;
@@ -11,7 +12,10 @@ mod network;
 mod webdav_sheet;
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, AppContext, Context, Entity, Focusable, FontWeight, InteractiveElement, IntoElement,
@@ -26,15 +30,17 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{
-    DEFAULT_WEBDAV_REMOTE_DIR, DnsConfig, MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS,
-    TunConfig, WebDavConfig,
+    DEFAULT_WEBDAV_REMOTE_DIR, DnsConfig, ExternalControllerConfig, HotkeysConfig,
+    MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS, TunConfig, WebDavConfig,
 };
+use verve_core::sys::{HotkeyAction, HotkeySyncReport};
 use verve_core::{DomainKind, Revision, ServiceControlAction, SettingsSlice, UpdateCheckResult};
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, apply_theme, build_material_theme, format_bytes,
     format_hex_seed_color, parse_hex_seed_color, theme_tokens,
 };
 
+pub use diagnostics_sheet::{DiagnosticPreviewSheet, DiagnosticSection};
 pub use dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};
 pub use webdav_sheet::WebDavHistorySheet;
 
@@ -183,6 +189,22 @@ pub struct SettingsFormSnapshot {
     pub webdav_passphrase: String,
     /// Machine-local WebDAV automatic sync interval in minutes (empty when disabled).
     pub webdav_interval_mins: String,
+    /// Opt-in external TCP controller listen socket address.
+    pub ext_ctrl_listen_addr: String,
+    /// Opt-in external TCP controller shared bearer secret.
+    pub ext_ctrl_secret: String,
+    /// Opt-in external TCP controller CORS allow origins (comma-separated).
+    pub ext_ctrl_cors_origins: String,
+    /// Global hotkey shortcut for toggling the main window.
+    pub hotkey_toggle_window: String,
+    /// Global hotkey shortcut for toggling system proxy.
+    pub hotkey_toggle_system_proxy: String,
+    /// Global hotkey shortcut for toggling TUN mode.
+    pub hotkey_toggle_tun: String,
+    /// Global hotkey shortcut for cycling proxy mode.
+    pub hotkey_cycle_proxy_mode: String,
+    /// Global hotkey shortcut for restarting the kernel.
+    pub hotkey_restart_kernel: String,
 }
 
 impl SettingsFormSnapshot {
@@ -219,8 +241,50 @@ impl SettingsFormSnapshot {
                 .auto_sync_interval_mins
                 .map(|m| m.to_string())
                 .unwrap_or_default(),
+            ext_ctrl_listen_addr: syncable.external_controller.listen_addr.clone(),
+            ext_ctrl_secret: syncable.external_controller.secret.clone(),
+            ext_ctrl_cors_origins: format_list_entries(
+                &syncable.external_controller.cors_allow_origins,
+            ),
+            hotkey_toggle_window: syncable.hotkeys.toggle_window.clone().unwrap_or_default(),
+            hotkey_toggle_system_proxy: syncable
+                .hotkeys
+                .toggle_system_proxy
+                .clone()
+                .unwrap_or_default(),
+            hotkey_toggle_tun: syncable.hotkeys.toggle_tun.clone().unwrap_or_default(),
+            hotkey_cycle_proxy_mode: syncable
+                .hotkeys
+                .cycle_proxy_mode
+                .clone()
+                .unwrap_or_default(),
+            hotkey_restart_kernel: syncable.hotkeys.restart_kernel.clone().unwrap_or_default(),
         }
     }
+}
+
+/// Generates a strong 32-character URL-safe alphanumeric secret for the external TCP controller.
+#[must_use]
+pub fn generate_controller_secret() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(32);
+    for round in 0..4u64 {
+        let state = RandomState::new();
+        let mut hasher = state.build_hasher();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        hasher.write_u128(nanos);
+        hasher.write_u64(round.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        hasher.write_u32(std::process::id());
+        let mut bits = hasher.finish();
+        for _ in 0..8 {
+            let idx = (bits as usize) % ALPHABET.len();
+            out.push(ALPHABET[idx] as char);
+            bits = bits.rotate_right(7) ^ 0x517C_C1B7_2722_0A95;
+        }
+    }
+    out
 }
 
 /// Splits comma- or newline-separated list entries, trimming whitespace and dropping blanks.
@@ -388,6 +452,16 @@ struct FieldDirtyFlags {
     webdav_remote_dir: bool,
     webdav_passphrase: bool,
     webdav_interval_mins: bool,
+    ext_ctrl_enabled: bool,
+    ext_ctrl_listen_addr: bool,
+    ext_ctrl_secret: bool,
+    ext_ctrl_cors_origins: bool,
+    ext_ctrl_cors_private_network: bool,
+    hotkey_toggle_window: bool,
+    hotkey_toggle_system_proxy: bool,
+    hotkey_toggle_tun: bool,
+    hotkey_cycle_proxy_mode: bool,
+    hotkey_restart_kernel: bool,
 }
 
 pub(super) struct SettingsFormInputs {
@@ -415,6 +489,14 @@ pub(super) struct SettingsFormInputs {
     pub(super) webdav_remote_dir: Entity<TextFieldState>,
     pub(super) webdav_passphrase: Entity<TextFieldState>,
     pub(super) webdav_interval_mins: Entity<TextFieldState>,
+    pub(super) ext_ctrl_listen_addr: Entity<TextFieldState>,
+    pub(super) ext_ctrl_secret: Entity<TextFieldState>,
+    pub(super) ext_ctrl_cors_origins: Entity<TextFieldState>,
+    pub(super) hotkey_toggle_window: Entity<TextFieldState>,
+    pub(super) hotkey_toggle_system_proxy: Entity<TextFieldState>,
+    pub(super) hotkey_toggle_tun: Entity<TextFieldState>,
+    pub(super) hotkey_cycle_proxy_mode: Entity<TextFieldState>,
+    pub(super) hotkey_restart_kernel: Entity<TextFieldState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -439,6 +521,16 @@ pub struct SettingsView {
     local_backup_path_error: Option<String>,
     webdav_url_error: Option<String>,
     webdav_interval_error: Option<String>,
+    external_controller_expanded: bool,
+    ext_ctrl_enabled_draft: bool,
+    ext_ctrl_cors_private_draft: bool,
+    ext_ctrl_error: Option<String>,
+    ext_ctrl_saving: bool,
+    hotkeys_saving: bool,
+    hotkeys_form_error: Option<String>,
+    hotkey_sync_report: Option<HotkeySyncReport>,
+    hotkey_action_errors: BTreeMap<HotkeyAction, String>,
+    diagnostics_exporting: bool,
     geodata_updating: bool,
     local_backup_busy: bool,
     webdav_testing: bool,
@@ -462,6 +554,12 @@ impl SettingsView {
                 cx.notify();
             }
         });
+        let initial_ext_ctrl = store
+            .read(cx)
+            .settings()
+            .syncable
+            .external_controller
+            .clone();
         Self {
             store,
             commands,
@@ -481,6 +579,16 @@ impl SettingsView {
             local_backup_path_error: None,
             webdav_url_error: None,
             webdav_interval_error: None,
+            external_controller_expanded: false,
+            ext_ctrl_enabled_draft: initial_ext_ctrl.enabled,
+            ext_ctrl_cors_private_draft: initial_ext_ctrl.cors_allow_private_network,
+            ext_ctrl_error: None,
+            ext_ctrl_saving: false,
+            hotkeys_saving: false,
+            hotkeys_form_error: None,
+            hotkey_sync_report: None,
+            hotkey_action_errors: BTreeMap::new(),
+            diagnostics_exporting: false,
             geodata_updating: false,
             local_backup_busy: false,
             webdav_testing: false,
@@ -1788,6 +1896,489 @@ impl SettingsView {
         true
     }
 
+    // -------------------------------------------------------------------------
+    // External TCP Controller (0.0.6, collapsed by default)
+    // -------------------------------------------------------------------------
+
+    /// Returns `true` when the Advanced External TCP Controller section is expanded.
+    #[must_use]
+    pub const fn is_external_controller_expanded(&self) -> bool {
+        self.external_controller_expanded
+    }
+
+    /// Toggles the collapsed/expanded state of the External TCP Controller section.
+    pub fn toggle_external_controller_expanded(&mut self, cx: &mut Context<Self>) {
+        self.external_controller_expanded = !self.external_controller_expanded;
+        cx.notify();
+    }
+
+    /// Returns the latest external controller validation/apply error message, if any.
+    #[must_use]
+    pub fn external_controller_error(&self) -> Option<&str> {
+        self.ext_ctrl_error.as_deref()
+    }
+
+    /// Updates the draft external controller enable switch state.
+    pub fn set_external_controller_enabled_draft(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ext_ctrl_enabled_draft = enabled;
+        self.dirty.ext_ctrl_enabled = true;
+        self.ext_ctrl_error = None;
+        cx.notify();
+    }
+
+    /// Updates the draft external controller CORS private-network switch state.
+    pub fn set_external_controller_cors_private_draft(
+        &mut self,
+        allow_private: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_ctrl_cors_private_draft = allow_private;
+        self.dirty.ext_ctrl_cors_private_network = true;
+        self.ext_ctrl_error = None;
+        cx.notify();
+    }
+
+    /// Programmatically updates the external controller form fields (for tests or helpers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_external_controller_inputs(
+        &mut self,
+        enabled: bool,
+        listen_addr: &str,
+        secret: &str,
+        cors_origins: &str,
+        cors_private: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_inputs(window, cx);
+        self.ext_ctrl_enabled_draft = enabled;
+        self.ext_ctrl_cors_private_draft = cors_private;
+        self.dirty.ext_ctrl_enabled = true;
+        self.dirty.ext_ctrl_cors_private_network = true;
+        if let Some(inputs) = &self.inputs {
+            inputs.ext_ctrl_listen_addr.update(cx, |state, cx| {
+                state.set_value(listen_addr.to_owned(), window, cx)
+            });
+            inputs.ext_ctrl_secret.update(cx, |state, cx| {
+                state.set_value(secret.to_owned(), window, cx)
+            });
+            inputs.ext_ctrl_cors_origins.update(cx, |state, cx| {
+                state.set_value(cors_origins.to_owned(), window, cx)
+            });
+            self.dirty.ext_ctrl_listen_addr = true;
+            self.dirty.ext_ctrl_secret = true;
+            self.dirty.ext_ctrl_cors_origins = true;
+        }
+        self.ext_ctrl_error = None;
+        cx.notify();
+    }
+
+    /// Generates a strong random bearer secret and populates the secret input field.
+    pub fn generate_external_controller_secret(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.ensure_inputs(window, cx);
+        let secret = generate_controller_secret();
+        if let Some(inputs) = &self.inputs {
+            inputs.ext_ctrl_secret.update(cx, |state, cx| {
+                state.set_value(secret.clone(), window, cx);
+            });
+            self.dirty.ext_ctrl_secret = true;
+        }
+        self.ext_ctrl_error = None;
+        cx.notify();
+        secret
+    }
+
+    /// Validates and persists the opt-in external TCP controller form settings.
+    pub fn apply_external_controller_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_inputs(window, cx);
+        let Some(inputs) = &self.inputs else {
+            return false;
+        };
+
+        let mut cfg = ExternalControllerConfig {
+            enabled: self.ext_ctrl_enabled_draft,
+            listen_addr: inputs.ext_ctrl_listen_addr.read(cx).value().to_string(),
+            secret: inputs.ext_ctrl_secret.read(cx).value().to_string(),
+            cors_allow_origins: parse_list_entries(
+                inputs.ext_ctrl_cors_origins.read(cx).value().as_ref(),
+            ),
+            cors_allow_private_network: self.ext_ctrl_cors_private_draft,
+        };
+
+        if let Err(err) = cfg.normalize_and_validate() {
+            self.ext_ctrl_error = Some(err.to_string());
+            cx.notify();
+            return false;
+        }
+
+        self.ext_ctrl_error = None;
+        self.ext_ctrl_saving = true;
+        self.dirty.ext_ctrl_enabled = false;
+        self.dirty.ext_ctrl_listen_addr = false;
+        self.dirty.ext_ctrl_secret = false;
+        self.dirty.ext_ctrl_cors_origins = false;
+        self.dirty.ext_ctrl_cors_private_network = false;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_update_external_controller_settings(cfg)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.ext_ctrl_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.ext_ctrl_error = None;
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.external_controller.saved_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.ext_ctrl_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hotkeys (0.0.6)
+    // -------------------------------------------------------------------------
+
+    /// Returns the most recent [`HotkeySyncReport`] returned by `update_hotkeys`, if any.
+    #[must_use]
+    pub fn hotkey_sync_report(&self) -> Option<&HotkeySyncReport> {
+        self.hotkey_sync_report.as_ref()
+    }
+
+    /// Returns the per-action registration error message for `action`, if any.
+    #[must_use]
+    pub fn hotkey_action_error(&self, action: HotkeyAction) -> Option<&str> {
+        self.hotkey_action_errors.get(&action).map(String::as_str)
+    }
+
+    /// Returns the general hotkey validation error message, if any.
+    #[must_use]
+    pub fn hotkeys_form_error(&self) -> Option<&str> {
+        self.hotkeys_form_error.as_deref()
+    }
+
+    /// Programmatically sets the 5 hotkey text fields (for tests or presets).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_hotkey_inputs(
+        &mut self,
+        toggle_window: &str,
+        toggle_system_proxy: &str,
+        toggle_tun: &str,
+        cycle_proxy_mode: &str,
+        restart_kernel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_inputs(window, cx);
+        if let Some(inputs) = &self.inputs {
+            inputs.hotkey_toggle_window.update(cx, |state, cx| {
+                state.set_value(toggle_window.to_owned(), window, cx)
+            });
+            inputs.hotkey_toggle_system_proxy.update(cx, |state, cx| {
+                state.set_value(toggle_system_proxy.to_owned(), window, cx)
+            });
+            inputs.hotkey_toggle_tun.update(cx, |state, cx| {
+                state.set_value(toggle_tun.to_owned(), window, cx)
+            });
+            inputs.hotkey_cycle_proxy_mode.update(cx, |state, cx| {
+                state.set_value(cycle_proxy_mode.to_owned(), window, cx)
+            });
+            inputs.hotkey_restart_kernel.update(cx, |state, cx| {
+                state.set_value(restart_kernel.to_owned(), window, cx)
+            });
+            self.dirty.hotkey_toggle_window = true;
+            self.dirty.hotkey_toggle_system_proxy = true;
+            self.dirty.hotkey_toggle_tun = true;
+            self.dirty.hotkey_cycle_proxy_mode = true;
+            self.dirty.hotkey_restart_kernel = true;
+        }
+        self.hotkeys_form_error = None;
+        self.hotkey_action_errors.clear();
+        cx.notify();
+    }
+
+    /// Applies the current hotkey form inputs, preserving or overriding `enabled`.
+    pub fn apply_hotkeys_with_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.ensure_inputs(window, cx);
+        let Some(inputs) = &self.inputs else {
+            return false;
+        };
+
+        let mut cfg = HotkeysConfig {
+            enabled,
+            toggle_window: normalize_optional_text(
+                inputs.hotkey_toggle_window.read(cx).value().as_ref(),
+            ),
+            toggle_system_proxy: normalize_optional_text(
+                inputs.hotkey_toggle_system_proxy.read(cx).value().as_ref(),
+            ),
+            toggle_tun: normalize_optional_text(inputs.hotkey_toggle_tun.read(cx).value().as_ref()),
+            cycle_proxy_mode: normalize_optional_text(
+                inputs.hotkey_cycle_proxy_mode.read(cx).value().as_ref(),
+            ),
+            restart_kernel: normalize_optional_text(
+                inputs.hotkey_restart_kernel.read(cx).value().as_ref(),
+            ),
+        };
+
+        if let Err(err) = cfg.normalize_and_validate() {
+            self.hotkeys_form_error = Some(err.to_string());
+            cx.notify();
+            return false;
+        }
+
+        self.hotkeys_form_error = None;
+        self.hotkey_action_errors.clear();
+        self.hotkeys_saving = true;
+        self.dirty.hotkey_toggle_window = false;
+        self.dirty.hotkey_toggle_system_proxy = false;
+        self.dirty.hotkey_toggle_tun = false;
+        self.dirty.hotkey_cycle_proxy_mode = false;
+        self.dirty.hotkey_restart_kernel = false;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.update_hotkeys(cfg).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.hotkeys_saving = false;
+                        match res {
+                            Ok(report) => {
+                                this.hotkey_action_errors.clear();
+                                for err in &report.errors {
+                                    this.hotkey_action_errors
+                                        .insert(err.action, err.message.clone());
+                                }
+                                let err_count = report.errors.len();
+                                this.hotkey_sync_report = Some(report);
+                                this.hotkeys_form_error = None;
+                                if err_count == 0 {
+                                    this.commands.notify_info(
+                                        rust_i18n::t!("settings.hotkeys.saved_toast").into_owned(),
+                                    );
+                                } else {
+                                    this.commands.notify_error(
+                                        rust_i18n::t!(
+                                            "settings.hotkeys.partial_conflict_toast",
+                                            count = err_count
+                                        )
+                                        .into_owned(),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.hotkeys_form_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Validates, persists, and synchronizes global hotkeys using the current `enabled` state.
+    pub fn apply_hotkeys_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let enabled = self.store.read(cx).settings().syncable.hotkeys.enabled;
+        self.apply_hotkeys_with_enabled(enabled, window, cx)
+    }
+
+    /// Clears all 5 global hotkey bindings and disables global hotkeys.
+    pub fn clear_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_inputs(window, cx);
+        if let Some(inputs) = &self.inputs {
+            for field in [
+                &inputs.hotkey_toggle_window,
+                &inputs.hotkey_toggle_system_proxy,
+                &inputs.hotkey_toggle_tun,
+                &inputs.hotkey_cycle_proxy_mode,
+                &inputs.hotkey_restart_kernel,
+            ] {
+                field.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+        }
+        self.dirty.hotkey_toggle_window = false;
+        self.dirty.hotkey_toggle_system_proxy = false;
+        self.dirty.hotkey_toggle_tun = false;
+        self.dirty.hotkey_cycle_proxy_mode = false;
+        self.dirty.hotkey_restart_kernel = false;
+        self.hotkeys_form_error = None;
+        self.hotkey_action_errors.clear();
+        self.hotkeys_saving = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.update_hotkeys(HotkeysConfig::default()).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.hotkeys_saving = false;
+                        match res {
+                            Ok(report) => {
+                                this.hotkey_sync_report = Some(report);
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.hotkeys.cleared_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.hotkeys_form_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    // -------------------------------------------------------------------------
+    // Sanitized Diagnostics (0.0.6)
+    // -------------------------------------------------------------------------
+
+    /// Opens the scoped `640px` [`DiagnosticPreviewSheet`] in the shell's right-hand side sheet host.
+    pub fn open_diagnostic_preview_sheet(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<DiagnosticPreviewSheet> {
+        let title = rust_i18n::t!("settings.maintenance.diagnostics.preview_title").into_owned();
+        let commands = self.commands.clone();
+        let sheet = cx.new(|cx| DiagnosticPreviewSheet::new(commands, window, cx));
+        self.shell.open_sheet(
+            SideSheetSpec::new(title, sheet.clone().into()).width(px(640.0)),
+            window,
+            cx,
+        );
+        sheet
+    }
+
+    /// Exports a sanitized `.zip` diagnostic bundle to the managed app data directory.
+    pub fn export_diagnostic_bundle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diagnostics_exporting {
+            return;
+        }
+        self.diagnostics_exporting = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = async {
+                    let dirs = commands.request_get_app_directories().await?;
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let dest = dirs.data_dir.join(format!("verve-diagnostics-{ts}.zip"));
+                    commands.export_diagnostic_bundle(dest.clone()).await?;
+                    Ok::<PathBuf, verve_core::CoreError>(dest)
+                }
+                .await;
+
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.diagnostics_exporting = false;
+                        cx.notify();
+                    });
+                    match res {
+                        Ok(dest) => {
+                            let path_display = dest.display().to_string();
+                            commands.notify_info(
+                                rust_i18n::t!(
+                                    "settings.maintenance.diagnostics.export_success_toast",
+                                    path = path_display.as_str()
+                                )
+                                .into_owned(),
+                            );
+                        }
+                        Err(err) => commands.notify_error(err.to_string()),
+                    }
+                });
+            })
+            .detach();
+    }
+
+    /// Exports a sanitized `.zip` diagnostic bundle to an explicit destination file path.
+    pub fn export_diagnostic_bundle_to(
+        &mut self,
+        dest_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.diagnostics_exporting {
+            return;
+        }
+        self.diagnostics_exporting = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.export_diagnostic_bundle(dest_path.clone()).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.diagnostics_exporting = false;
+                        cx.notify();
+                    });
+                    match res {
+                        Ok(()) => {
+                            let path_display = dest_path.display().to_string();
+                            commands.notify_info(
+                                rust_i18n::t!(
+                                    "settings.maintenance.diagnostics.export_success_toast",
+                                    path = path_display.as_str()
+                                )
+                                .into_owned(),
+                            );
+                        }
+                        Err(err) => commands.notify_error(err.to_string()),
+                    }
+                });
+            })
+            .detach();
+    }
+
     pub(super) fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.store.read(cx).settings().clone();
         let draft = SettingsFormSnapshot::from_slice(&settings);
@@ -1950,6 +2541,58 @@ impl SettingsView {
                         rust_i18n::t!("settings.maintenance.webdav.interval_placeholder")
                             .into_owned(),
                     )
+            });
+            let ext_ctrl_listen_addr = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(draft.ext_ctrl_listen_addr.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.external_controller.listen_addr_placeholder")
+                            .into_owned(),
+                    )
+            });
+            let ext_ctrl_secret = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .masked(true)
+                    .default_value(draft.ext_ctrl_secret.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.external_controller.secret_placeholder")
+                            .into_owned(),
+                    )
+            });
+            let ext_ctrl_cors_origins = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(draft.ext_ctrl_cors_origins.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.external_controller.cors_origins_placeholder")
+                            .into_owned(),
+                    )
+            });
+            let shortcut_placeholder =
+                rust_i18n::t!("settings.hotkeys.shortcut_placeholder").into_owned();
+            let hotkey_toggle_window = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(draft.hotkey_toggle_window.clone())
+                    .placeholder(shortcut_placeholder.clone())
+            });
+            let hotkey_toggle_system_proxy = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(draft.hotkey_toggle_system_proxy.clone())
+                    .placeholder(shortcut_placeholder.clone())
+            });
+            let hotkey_toggle_tun = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(draft.hotkey_toggle_tun.clone())
+                    .placeholder(shortcut_placeholder.clone())
+            });
+            let hotkey_cycle_proxy_mode = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(draft.hotkey_cycle_proxy_mode.clone())
+                    .placeholder(shortcut_placeholder.clone())
+            });
+            let hotkey_restart_kernel = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(draft.hotkey_restart_kernel.clone())
+                    .placeholder(shortcut_placeholder)
             });
 
             let subscriptions = vec![
@@ -2117,6 +2760,83 @@ impl SettingsView {
                         cx.notify();
                     }
                 }),
+                cx.subscribe(&ext_ctrl_listen_addr, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.dirty.ext_ctrl_listen_addr = true;
+                        this.ext_ctrl_error = None;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&ext_ctrl_secret, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.dirty.ext_ctrl_secret = true;
+                        this.ext_ctrl_error = None;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(
+                    &ext_ctrl_cors_origins,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.dirty.ext_ctrl_cors_origins = true;
+                            this.ext_ctrl_error = None;
+                            cx.notify();
+                        }
+                    },
+                ),
+                cx.subscribe(&hotkey_toggle_window, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.dirty.hotkey_toggle_window = true;
+                        this.hotkeys_form_error = None;
+                        this.hotkey_action_errors
+                            .remove(&HotkeyAction::ToggleWindow);
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(
+                    &hotkey_toggle_system_proxy,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.dirty.hotkey_toggle_system_proxy = true;
+                            this.hotkeys_form_error = None;
+                            this.hotkey_action_errors
+                                .remove(&HotkeyAction::ToggleSystemProxy);
+                            cx.notify();
+                        }
+                    },
+                ),
+                cx.subscribe(&hotkey_toggle_tun, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.dirty.hotkey_toggle_tun = true;
+                        this.hotkeys_form_error = None;
+                        this.hotkey_action_errors.remove(&HotkeyAction::ToggleTun);
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(
+                    &hotkey_cycle_proxy_mode,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.dirty.hotkey_cycle_proxy_mode = true;
+                            this.hotkeys_form_error = None;
+                            this.hotkey_action_errors
+                                .remove(&HotkeyAction::CycleProxyMode);
+                            cx.notify();
+                        }
+                    },
+                ),
+                cx.subscribe(
+                    &hotkey_restart_kernel,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.dirty.hotkey_restart_kernel = true;
+                            this.hotkeys_form_error = None;
+                            this.hotkey_action_errors
+                                .remove(&HotkeyAction::RestartKernel);
+                            cx.notify();
+                        }
+                    },
+                ),
             ];
 
             self.inputs = Some(SettingsFormInputs {
@@ -2144,8 +2864,21 @@ impl SettingsView {
                 webdav_remote_dir,
                 webdav_passphrase,
                 webdav_interval_mins,
+                ext_ctrl_listen_addr,
+                ext_ctrl_secret,
+                ext_ctrl_cors_origins,
+                hotkey_toggle_window,
+                hotkey_toggle_system_proxy,
+                hotkey_toggle_tun,
+                hotkey_cycle_proxy_mode,
+                hotkey_restart_kernel,
                 _subscriptions: subscriptions,
             });
+            self.ext_ctrl_enabled_draft = settings.syncable.external_controller.enabled;
+            self.ext_ctrl_cors_private_draft = settings
+                .syncable
+                .external_controller
+                .cors_allow_private_network;
             self.synced_settings_revision = settings.revision;
             self.synced_locale = current_locale;
             return;
@@ -2298,6 +3031,71 @@ impl SettingsView {
                     &inputs.webdav_interval_mins,
                     self.dirty.webdav_interval_mins,
                     &draft.webdav_interval_mins,
+                    window,
+                    cx,
+                );
+                if !self.dirty.ext_ctrl_enabled {
+                    self.ext_ctrl_enabled_draft = settings.syncable.external_controller.enabled;
+                }
+                if !self.dirty.ext_ctrl_cors_private_network {
+                    self.ext_ctrl_cors_private_draft = settings
+                        .syncable
+                        .external_controller
+                        .cors_allow_private_network;
+                }
+                sync_single_input(
+                    &inputs.ext_ctrl_listen_addr,
+                    self.dirty.ext_ctrl_listen_addr,
+                    &draft.ext_ctrl_listen_addr,
+                    window,
+                    cx,
+                );
+                sync_single_input(
+                    &inputs.ext_ctrl_secret,
+                    self.dirty.ext_ctrl_secret,
+                    &draft.ext_ctrl_secret,
+                    window,
+                    cx,
+                );
+                sync_single_input(
+                    &inputs.ext_ctrl_cors_origins,
+                    self.dirty.ext_ctrl_cors_origins,
+                    &draft.ext_ctrl_cors_origins,
+                    window,
+                    cx,
+                );
+                sync_single_input(
+                    &inputs.hotkey_toggle_window,
+                    self.dirty.hotkey_toggle_window,
+                    &draft.hotkey_toggle_window,
+                    window,
+                    cx,
+                );
+                sync_single_input(
+                    &inputs.hotkey_toggle_system_proxy,
+                    self.dirty.hotkey_toggle_system_proxy,
+                    &draft.hotkey_toggle_system_proxy,
+                    window,
+                    cx,
+                );
+                sync_single_input(
+                    &inputs.hotkey_toggle_tun,
+                    self.dirty.hotkey_toggle_tun,
+                    &draft.hotkey_toggle_tun,
+                    window,
+                    cx,
+                );
+                sync_single_input(
+                    &inputs.hotkey_cycle_proxy_mode,
+                    self.dirty.hotkey_cycle_proxy_mode,
+                    &draft.hotkey_cycle_proxy_mode,
+                    window,
+                    cx,
+                );
+                sync_single_input(
+                    &inputs.hotkey_restart_kernel,
+                    self.dirty.hotkey_restart_kernel,
+                    &draft.hotkey_restart_kernel,
                     window,
                     cx,
                 );

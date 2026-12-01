@@ -367,6 +367,9 @@ mod native_desktop {
             system_proxy,
             tun,
             quit,
+            last_state: None,
+            last_icon_state: TrayIconState::Idle,
+            last_tooltip: "Verve".to_owned(),
         })
     }
 
@@ -379,40 +382,68 @@ mod native_desktop {
         system_proxy: CheckMenuItem,
         tun: CheckMenuItem,
         quit: MenuItem,
+        last_state: Option<TrayMenuState>,
+        last_icon_state: TrayIconState,
+        last_tooltip: String,
     }
 
     impl TrayObjects {
-        fn apply_state(&self, state: &TrayMenuState) -> Result<(), SysError> {
-            self.toggle_window.set_text(if state.window_visible {
-                &state.labels.hide_window
-            } else {
-                &state.labels.show_window
-            });
-            self.mode_rule.set_text(&state.labels.mode_rule);
-            self.mode_global.set_text(&state.labels.mode_global);
-            self.mode_direct.set_text(&state.labels.mode_direct);
-            self.system_proxy.set_text(&state.labels.system_proxy);
-            self.tun.set_text(&state.labels.tun_mode);
-            self.quit.set_text(&state.labels.quit);
+        fn apply_state(&mut self, state: &TrayMenuState) -> Result<(), SysError> {
+            if self.last_state.as_ref() == Some(state) {
+                return Ok(());
+            }
 
-            self.mode_rule
-                .set_checked(state.proxy_mode.eq_ignore_ascii_case("rule"));
-            self.mode_global
-                .set_checked(state.proxy_mode.eq_ignore_ascii_case("global"));
-            self.mode_direct
-                .set_checked(state.proxy_mode.eq_ignore_ascii_case("direct"));
-            self.system_proxy.set_checked(state.system_proxy_enabled);
-            self.tun.set_checked(state.tun_enabled);
+            let prev = self.last_state.as_ref();
+            if prev.is_none_or(|p| {
+                p.window_visible != state.window_visible
+                    || p.labels.hide_window != state.labels.hide_window
+                    || p.labels.show_window != state.labels.show_window
+            }) {
+                self.toggle_window.set_text(if state.window_visible {
+                    &state.labels.hide_window
+                } else {
+                    &state.labels.show_window
+                });
+            }
 
-            let icon = Icon::from_rgba(
-                render_tray_icon_rgba(state.icon_state(), ICON_SIZE),
-                ICON_SIZE,
-                ICON_SIZE,
-            )
-            .map_err(|err| SysError::Tray(err.to_string()))?;
-            self.tray_icon
-                .set_icon(Some(icon))
+            if prev.is_none_or(|p| p.labels != state.labels) {
+                self.mode_rule.set_text(&state.labels.mode_rule);
+                self.mode_global.set_text(&state.labels.mode_global);
+                self.mode_direct.set_text(&state.labels.mode_direct);
+                self.system_proxy.set_text(&state.labels.system_proxy);
+                self.tun.set_text(&state.labels.tun_mode);
+                self.quit.set_text(&state.labels.quit);
+            }
+
+            if prev.is_none_or(|p| !p.proxy_mode.eq_ignore_ascii_case(&state.proxy_mode)) {
+                self.mode_rule
+                    .set_checked(state.proxy_mode.eq_ignore_ascii_case("rule"));
+                self.mode_global
+                    .set_checked(state.proxy_mode.eq_ignore_ascii_case("global"));
+                self.mode_direct
+                    .set_checked(state.proxy_mode.eq_ignore_ascii_case("direct"));
+            }
+
+            if prev.is_none_or(|p| p.system_proxy_enabled != state.system_proxy_enabled) {
+                self.system_proxy.set_checked(state.system_proxy_enabled);
+            }
+            if prev.is_none_or(|p| p.tun_enabled != state.tun_enabled) {
+                self.tun.set_checked(state.tun_enabled);
+            }
+
+            let next_icon_state = state.icon_state();
+            if next_icon_state != self.last_icon_state {
+                let icon = Icon::from_rgba(
+                    render_tray_icon_rgba(next_icon_state, ICON_SIZE),
+                    ICON_SIZE,
+                    ICON_SIZE,
+                )
                 .map_err(|err| SysError::Tray(err.to_string()))?;
+                self.tray_icon
+                    .set_icon(Some(icon))
+                    .map_err(|err| SysError::Tray(err.to_string()))?;
+                self.last_icon_state = next_icon_state;
+            }
 
             let tooltip = format!(
                 "Verve ({}{}{})",
@@ -428,7 +459,12 @@ mod native_desktop {
                     String::new()
                 }
             );
-            let _ = self.tray_icon.set_tooltip(Some(tooltip));
+            if tooltip != self.last_tooltip {
+                let _ = self.tray_icon.set_tooltip(Some(&tooltip));
+                self.last_tooltip = tooltip;
+            }
+
+            self.last_state = Some(state.clone());
             Ok(())
         }
     }
@@ -515,7 +551,7 @@ mod native_desktop {
                         }
                         let tid = unsafe { GetCurrentThreadId() };
 
-                        let objects = match build_tray_objects() {
+                        let mut objects = match build_tray_objects() {
                             Ok(obj) => {
                                 let _ = init_tx.send(Ok(tid));
                                 obj

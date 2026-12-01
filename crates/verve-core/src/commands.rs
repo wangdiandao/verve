@@ -7,11 +7,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use verve_compiler::{CommittedConfig, CompileDiagnostic, StageLog};
-use verve_config::{DnsConfig, ProfileEntry, TunConfig, WebDavConfig};
+use verve_config::{
+    DnsConfig, ExternalControllerConfig, HotkeysConfig, ProfileEntry, TunConfig, WebDavConfig,
+};
 use verve_kernel::{ProviderKind, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot};
 use verve_sync::BackupMeta;
+use verve_sys::HotkeySyncReport;
 
+use crate::diagnostics::DiagnosticPreview;
 use crate::error::CoreError;
+use crate::exit_ip::ExitIpInfo;
 use crate::snapshot::ServiceStatus;
 use crate::updater::UpdateCheckResult;
 
@@ -203,6 +208,13 @@ pub enum AppCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Reorders registered profiles in `settings.toml` to match `ordered_ids`.
+    ReorderProfiles {
+        /// Exact permutation of existing profile identifiers in desired display order.
+        ordered_ids: Vec<String>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Compiles, preflight-validates, and commits the target profile as active.
     ActivateProfile {
         /// Target profile identifier.
@@ -236,6 +248,13 @@ pub enum AppCommand {
         group: String,
         /// Outbound proxy or sub-group name.
         node: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Clears a manual pin (`fixed` override) on an automated proxy group and removes any persisted selection.
+    UnfixProxy {
+        /// Automated proxy group name.
+        group: String,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
@@ -371,6 +390,18 @@ pub enum AppCommand {
     ClearLogs {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Clears the bounded `ActivitySlice::closed_connections` history ring buffer.
+    ClearClosedConnections {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Atomically exports the in-memory `ActivitySlice::logs` buffer as plain text to `output_path`.
+    ExportLogsText {
+        /// Destination `.txt` file path.
+        output_path: PathBuf,
+        /// Optional reply channel receiving the number of exported log lines.
+        reply: Option<oneshot::Sender<Result<usize, CoreError>>>,
     },
     /// Updates a single external proxy or rule provider and refreshes its snapshot slice.
     UpdateProvider {
@@ -527,6 +558,50 @@ pub enum AppCommand {
         preserve_profiles: bool,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Performs an on-demand egress IP lookup (via local proxy when running in non-Direct mode, else direct).
+    LookupExitIp {
+        /// Optional reply channel receiving [`ExitIpInfo`].
+        reply: Option<oneshot::Sender<Result<ExitIpInfo, CoreError>>>,
+    },
+    /// Validates, persists, and applies opt-in Mihomo external TCP controller settings.
+    UpdateExternalControllerSettings {
+        /// Updated external controller configuration.
+        config: ExternalControllerConfig,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Validates, persists, and synchronizes global OS hotkey bindings, returning per-action conflict info.
+    UpdateHotkeys {
+        /// Updated global hotkey configuration.
+        hotkeys: HotkeysConfig,
+        /// Optional reply channel receiving [`HotkeySyncReport`].
+        reply: Option<oneshot::Sender<Result<HotkeySyncReport, CoreError>>>,
+    },
+    /// Persists `syncable.confirm_on_exit` in `settings.toml` and publishes `SettingsSlice`.
+    SetConfirmOnExit {
+        /// Whether quitting prompts for confirmation.
+        enabled: bool,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Builds a sanitized in-memory diagnostic preview without writing to disk.
+    BuildDiagnosticPreview {
+        /// Optional reply channel receiving [`DiagnosticPreview`].
+        reply: Option<oneshot::Sender<Result<DiagnosticPreview, CoreError>>>,
+    },
+    /// Atomically exports a sanitized diagnostic `.zip` bundle to `output_path`.
+    ExportDiagnosticBundle {
+        /// Destination `.zip` archive path.
+        output_path: PathBuf,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Releases transient `ActivitySlice::connections` and `ActivitySlice::rules` caches
+    /// (preserving closed connection history) and hints the OS to trim the process working set.
+    TrimIdleMemory {
+        /// Optional reply channel receiving whether the OS accepted the working-set trim request.
+        reply: Option<oneshot::Sender<Result<bool, CoreError>>>,
     },
     /// Cancels telemetry streams, stops the kernel if running, and exits the coordinator loop.
     Shutdown {
@@ -1170,6 +1245,105 @@ impl CommandBus {
             reply: Some(reply),
         })
         .await
+    }
+
+    /// Reorders registered profiles in `settings.toml` to match `ordered_ids`.
+    pub async fn reorder_profiles(&self, ordered_ids: Vec<String>) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::ReorderProfiles {
+            ordered_ids,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Clears a manual pin (`fixed` override) on an automated proxy group and clears any persisted choice.
+    pub async fn unfix_proxy(&self, group: impl Into<String>) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UnfixProxy {
+            group: group.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Clears the bounded `ActivitySlice::closed_connections` history ring buffer.
+    pub async fn clear_closed_connections(&self) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::ClearClosedConnections { reply: Some(reply) })
+            .await
+    }
+
+    /// Atomically exports in-memory kernel logs as plain text (`[HH:MM:SS.mmm] [LEVEL] payload`).
+    pub async fn export_logs_text(
+        &self,
+        output_path: impl Into<PathBuf>,
+    ) -> Result<usize, CoreError> {
+        self.call(|reply| AppCommand::ExportLogsText {
+            output_path: output_path.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Performs an on-demand egress IP lookup (via local proxy if kernel is running and mode != Direct).
+    pub async fn lookup_exit_ip(&self) -> Result<ExitIpInfo, CoreError> {
+        self.call(|reply| AppCommand::LookupExitIp { reply: Some(reply) })
+            .await
+    }
+
+    /// Validates, persists, and applies opt-in Mihomo external TCP controller settings.
+    pub async fn update_external_controller_settings(
+        &self,
+        config: ExternalControllerConfig,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::UpdateExternalControllerSettings {
+            config,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Validates, persists, and synchronizes global OS hotkey bindings, returning per-action conflict info.
+    pub async fn update_hotkeys(
+        &self,
+        hotkeys: HotkeysConfig,
+    ) -> Result<HotkeySyncReport, CoreError> {
+        self.call(|reply| AppCommand::UpdateHotkeys {
+            hotkeys,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Persists `syncable.confirm_on_exit` in `settings.toml` and publishes `SettingsSlice`.
+    pub async fn set_confirm_on_exit(&self, enabled: bool) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::SetConfirmOnExit {
+            enabled,
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Builds a sanitized in-memory diagnostic preview for user inspection prior to export.
+    pub async fn build_diagnostic_preview(&self) -> Result<DiagnosticPreview, CoreError> {
+        self.call(|reply| AppCommand::BuildDiagnosticPreview { reply: Some(reply) })
+            .await
+    }
+
+    /// Atomically builds and writes a sanitized diagnostic `.zip` bundle to `output_path`.
+    pub async fn export_diagnostic_bundle(
+        &self,
+        output_path: impl Into<PathBuf>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::ExportDiagnosticBundle {
+            output_path: output_path.into(),
+            reply: Some(reply),
+        })
+        .await
+    }
+
+    /// Clears transient active connections and rules caches and hints the OS to trim the working set.
+    pub async fn trim_idle_memory(&self) -> Result<bool, CoreError> {
+        self.call(|reply| AppCommand::TrimIdleMemory { reply: Some(reply) })
+            .await
     }
 
     /// Gracefully shuts down telemetry streams, any running kernel, and the coordinator loop.

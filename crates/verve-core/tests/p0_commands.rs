@@ -61,6 +61,7 @@ impl P0MockKernel {
                     name: "Proxy".into(),
                     kind: ProxyGroupKind::Select,
                     now: Some("hk-01".into()),
+                    fixed: None,
                     all: vec![
                         "Auto".into(),
                         "hk-01".into(),
@@ -76,6 +77,7 @@ impl P0MockKernel {
                     name: "Auto".into(),
                     kind: ProxyGroupKind::UrlTest,
                     now: Some("sg-01".into()),
+                    fixed: None,
                     all: vec!["sg-01".into(), "us-fail".into(), "hk-01".into()],
                     hidden: false,
                 },
@@ -83,6 +85,7 @@ impl P0MockKernel {
                     name: "HiddenGroup".into(),
                     kind: ProxyGroupKind::Select,
                     now: Some("hk-01".into()),
+                    fixed: None,
                     all: vec!["hk-01".into()],
                     hidden: true,
                 },

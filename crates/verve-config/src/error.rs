@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::SchemaDomain;
+
 /// Domain errors produced by configuration persistence, migration, and metadata operations.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -31,13 +33,15 @@ pub enum ConfigError {
     #[error("SQLite metadata store error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    /// Configuration file declares a schema version newer than this binary supports.
-    #[error("unsupported schema_version {found} (maximum supported is {supported})")]
+    /// Configuration file or metadata database declares a schema version newer than this binary supports.
+    #[error("unsupported {domain} schema_version {found} (maximum supported is {max_supported})")]
     UnsupportedSchemaVersion {
+        /// Configuration domain whose schema version is newer than supported.
+        domain: SchemaDomain,
         /// Schema version read from disk.
         found: u32,
         /// Highest schema version understood by this build.
-        supported: u32,
+        max_supported: u32,
     },
 
     /// A configuration field or parameter failed validation.

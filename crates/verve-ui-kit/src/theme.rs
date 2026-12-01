@@ -1,6 +1,8 @@
 //! Material 3 theme initialization, appearance modes, and semantic status/latency tokens.
 
-use gpui::{App, Hsla};
+use std::sync::LazyLock;
+
+use gpui::{App, Global, Hsla};
 use gpui_material::MaterialTheme;
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::{Appearance, Argb, ColorRole, ColorScheme};
@@ -92,11 +94,15 @@ pub enum AppearanceMode {
 impl AppearanceMode {
     /// Parses a persisted configuration string (`"light"`, `"dark"`, or `"system"`, case-insensitive).
     pub fn from_config_str(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "light" => Some(Self::Light),
-            "dark" => Some(Self::Dark),
-            "system" => Some(Self::System),
-            _ => None,
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("light") {
+            Some(Self::Light)
+        } else if trimmed.eq_ignore_ascii_case("dark") {
+            Some(Self::Dark)
+        } else if trimmed.eq_ignore_ascii_case("system") {
+            Some(Self::System)
+        } else {
+            None
         }
     }
 
@@ -145,12 +151,16 @@ pub fn build_material_theme(
 ///
 /// Must be called once at application startup before opening windows.
 pub fn init_ui_kit(theme: MaterialTheme, cx: &mut App) {
+    let cached = CachedThemeTokens::from_theme(&theme);
     gpui_material::init(theme, cx);
+    cx.set_global(cached);
 }
 
 /// Replaces the active application-wide [`MaterialTheme`].
 pub fn apply_theme(theme: MaterialTheme, cx: &mut App) {
+    let cached = CachedThemeTokens::from_theme(&theme);
     gpui_material::set_material_theme(theme, cx);
+    cx.set_global(cached);
 }
 
 /// Converts a single [`ColorRole`] from `theme` into a GPUI [`Hsla`] color.
@@ -263,9 +273,84 @@ impl ThemeTokens {
     }
 }
 
+struct CachedThemeTokens {
+    is_dark: bool,
+    primary: Argb,
+    secondary: Argb,
+    surface: Argb,
+    error: Argb,
+    tokens: ThemeTokens,
+}
+
+impl Global for CachedThemeTokens {}
+
+impl CachedThemeTokens {
+    fn from_theme(theme: &MaterialTheme) -> Self {
+        Self {
+            is_dark: is_dark_theme(theme),
+            primary: theme.colors.color(ColorRole::Primary),
+            secondary: theme.colors.color(ColorRole::Secondary),
+            surface: theme.colors.color(ColorRole::Surface),
+            error: theme.colors.color(ColorRole::Error),
+            tokens: ThemeTokens::from_theme(theme),
+        }
+    }
+
+    fn matches(&self, theme: &MaterialTheme) -> bool {
+        self.is_dark == is_dark_theme(theme)
+            && self.primary == theme.colors.color(ColorRole::Primary)
+            && self.secondary == theme.colors.color(ColorRole::Secondary)
+            && self.surface == theme.colors.color(ColorRole::Surface)
+            && self.error == theme.colors.color(ColorRole::Error)
+    }
+}
+
+/// Runs `f` with a reference to the active [`ThemeTokens`], avoiding per-row ARGB->HSLA
+/// conversions and struct copies when the theme was installed via [`init_ui_kit`] / [`apply_theme`].
+pub(crate) fn with_theme_tokens<R>(cx: &App, f: impl FnOnce(&ThemeTokens) -> R) -> R {
+    let theme = gpui_material::material_theme(cx);
+    if let Some(cached) = cx.try_global::<CachedThemeTokens>()
+        && cached.matches(theme)
+    {
+        return f(&cached.tokens);
+    }
+    let tokens = ThemeTokens::from_theme(theme);
+    f(&tokens)
+}
+
 /// Reads the current application [`MaterialTheme`] and extracts [`ThemeTokens`].
+///
+/// When the theme was initialized or updated through [`init_ui_kit`] or [`apply_theme`],
+/// this returns the pre-resolved tokens in O(1) without recomputing ARGB-to-HSLA conversions.
 pub fn theme_tokens(cx: &App) -> ThemeTokens {
-    ThemeTokens::from_theme(gpui_material::material_theme(cx))
+    with_theme_tokens(cx, |tokens| *tokens)
+}
+
+struct BaselineStatusColors {
+    success: Hsla,
+    warning: Hsla,
+    on_surface_variant: Hsla,
+    error: Hsla,
+}
+
+impl BaselineStatusColors {
+    fn from_appearance(appearance: Appearance) -> Self {
+        let scheme = ColorScheme::baseline(appearance);
+        Self {
+            success: argb_to_hsla(scheme.color(ColorRole::Success)),
+            warning: argb_to_hsla(scheme.color(ColorRole::Warning)),
+            on_surface_variant: argb_to_hsla(scheme.color(ColorRole::OnSurfaceVariant)),
+            error: argb_to_hsla(scheme.color(ColorRole::Error)),
+        }
+    }
+}
+
+fn baseline_status_colors(is_dark: bool) -> &'static BaselineStatusColors {
+    static LIGHT: LazyLock<BaselineStatusColors> =
+        LazyLock::new(|| BaselineStatusColors::from_appearance(Appearance::Light));
+    static DARK: LazyLock<BaselineStatusColors> =
+        LazyLock::new(|| BaselineStatusColors::from_appearance(Appearance::Dark));
+    if is_dark { &DARK } else { &LIGHT }
 }
 
 /// High-level proxy kernel runtime state rendered by status indicators.
@@ -294,18 +379,13 @@ impl KernelHealthState {
 
     /// Returns the semantic indicator dot color for Light or Dark appearance.
     pub fn color(&self, is_dark: bool) -> Hsla {
-        let scheme = ColorScheme::baseline(if is_dark {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        });
-        let role = match self {
-            Self::Running => ColorRole::Success,
-            Self::Starting => ColorRole::Warning,
-            Self::Stopped => ColorRole::OnSurfaceVariant,
-            Self::Fault => ColorRole::Error,
-        };
-        argb_to_hsla(scheme.color(role))
+        let colors = baseline_status_colors(is_dark);
+        match self {
+            Self::Running => colors.success,
+            Self::Starting => colors.warning,
+            Self::Stopped => colors.on_surface_variant,
+            Self::Fault => colors.error,
+        }
     }
 
     /// Resolves `(dot_color, pill_background, pill_foreground)` from the active [`ThemeTokens`].
@@ -361,18 +441,13 @@ impl LatencyBand {
 
     /// Returns the semantic accent color for this latency band in Light or Dark mode.
     pub fn color(&self, is_dark: bool) -> Hsla {
-        let scheme = ColorScheme::baseline(if is_dark {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        });
-        let role = match self {
-            Self::Good => ColorRole::Success,
-            Self::Fair => ColorRole::Warning,
-            Self::Poor => ColorRole::Error,
-            Self::Unavailable => ColorRole::OnSurfaceVariant,
-        };
-        argb_to_hsla(scheme.color(role))
+        let colors = baseline_status_colors(is_dark);
+        match self {
+            Self::Good => colors.success,
+            Self::Fair => colors.warning,
+            Self::Poor => colors.error,
+            Self::Unavailable => colors.on_surface_variant,
+        }
     }
 
     /// Resolves `(badge_background, badge_foreground)` from the active [`ThemeTokens`].

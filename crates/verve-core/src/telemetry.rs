@@ -2,14 +2,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use verve_kernel::{ProxyKernel, TelemetryEvent, TelemetryKind};
+use verve_kernel::{
+    ClosedConnectionInfo, ConnectionInfo, LogEntry, ProxyKernel, TelemetryEvent, TelemetryKind,
+};
 
-use crate::snapshot::SnapshotStore;
+use crate::snapshot::{DomainKind, SnapshotStore};
 
 /// Default bounded capacity for [`crate::TelemetrySlice::traffic_history`].
 pub const DEFAULT_TRAFFIC_HISTORY_CAPACITY: usize = 300;
@@ -17,9 +19,15 @@ pub const DEFAULT_TRAFFIC_HISTORY_CAPACITY: usize = 300;
 /// Default bounded capacity for [`crate::ActivitySlice::logs`].
 pub const DEFAULT_LOG_CAPACITY: usize = 1000;
 
+/// Default bounded capacity for [`crate::ActivitySlice::closed_connections`].
+pub const DEFAULT_CLOSED_CONNECTIONS_CAPACITY: usize = 200;
+
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+const IDLE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+const LOG_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(60);
+const LOG_BATCH_MAX_SIZE: usize = 128;
 
 trait LeaseReleaser: Send + Sync {
     fn release(&self, kind: TelemetryKind);
@@ -28,7 +36,10 @@ trait LeaseReleaser: Send + Sync {
 /// RAII lease keeping a [`TelemetryKind`] stream active while held.
 ///
 /// Dropping the last lease for a given [`TelemetryKind`] cancels the underlying
-/// background stream task and closes its WebSocket connection.
+/// background stream task and closes its WebSocket connection. When the last
+/// [`TelemetryKind::Connections`] lease drops, transient active connections are
+/// cleared from [`crate::ActivitySlice::connections`] so large connection tables
+/// are not pinned in memory while idle.
 pub struct TelemetryLease {
     kind: TelemetryKind,
     releaser: Arc<dyn LeaseReleaser>,
@@ -68,6 +79,7 @@ struct TelemetryHubInner<K> {
     snapshots: Arc<SnapshotStore>,
     traffic_capacity: usize,
     log_capacity: usize,
+    closed_connections_capacity: usize,
     root_token: CancellationToken,
     slots: Mutex<[StreamSlot; 4]>,
 }
@@ -80,13 +92,24 @@ impl<K> Drop for TelemetryHubInner<K> {
 
 impl<K: ProxyKernel> LeaseReleaser for TelemetryHubInner<K> {
     fn release(&self, kind: TelemetryKind) {
-        let mut slots = self.slots.lock().expect("telemetry slots mutex poisoned");
-        let slot = &mut slots[kind_index(kind)];
-        slot.ref_count = slot.ref_count.saturating_sub(1);
-        if slot.ref_count == 0
-            && let Some(cancel) = slot.cancel.take()
-        {
-            cancel.cancel();
+        let should_clear_connections = {
+            let mut slots = self.slots.lock().expect("telemetry slots mutex poisoned");
+            let slot = &mut slots[kind_index(kind)];
+            slot.ref_count = slot.ref_count.saturating_sub(1);
+            if slot.ref_count == 0 {
+                if let Some(cancel) = slot.cancel.take() {
+                    cancel.cancel();
+                }
+                kind == TelemetryKind::Connections
+            } else {
+                false
+            }
+        };
+
+        if should_clear_connections && !self.snapshots.snapshot().activity.connections.is_empty() {
+            self.snapshots.publish_activity(|activity| {
+                activity.connections = Arc::new(Vec::new());
+            });
         }
     }
 }
@@ -109,27 +132,51 @@ impl<K: ProxyKernel> std::fmt::Debug for TelemetryHub<K> {
         f.debug_struct("TelemetryHub")
             .field("traffic_capacity", &self.inner.traffic_capacity)
             .field("log_capacity", &self.inner.log_capacity)
+            .field(
+                "closed_connections_capacity",
+                &self.inner.closed_connections_capacity,
+            )
             .finish()
     }
 }
 
 impl<K: ProxyKernel> TelemetryHub<K> {
-    /// Creates a new [`TelemetryHub`] with default ring buffer capacities (`300` traffic, `1000` logs).
+    /// Creates a new [`TelemetryHub`] with default ring buffer capacities
+    /// (`300` traffic, `1000` logs, `200` closed connections).
     pub fn new(kernel: Arc<K>, snapshots: Arc<SnapshotStore>) -> Self {
-        Self::with_capacities(
+        Self::with_all_capacities(
             kernel,
             snapshots,
             DEFAULT_TRAFFIC_HISTORY_CAPACITY,
             DEFAULT_LOG_CAPACITY,
+            DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
         )
     }
 
-    /// Creates a new [`TelemetryHub`] with explicit ring buffer capacities.
+    /// Creates a new [`TelemetryHub`] with explicit traffic and log ring buffer capacities
+    /// and the default closed-connection history capacity (`200`).
     pub fn with_capacities(
         kernel: Arc<K>,
         snapshots: Arc<SnapshotStore>,
         traffic_capacity: usize,
         log_capacity: usize,
+    ) -> Self {
+        Self::with_all_capacities(
+            kernel,
+            snapshots,
+            traffic_capacity,
+            log_capacity,
+            DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
+        )
+    }
+
+    /// Creates a new [`TelemetryHub`] with explicit traffic, log, and closed-connection capacities.
+    pub fn with_all_capacities(
+        kernel: Arc<K>,
+        snapshots: Arc<SnapshotStore>,
+        traffic_capacity: usize,
+        log_capacity: usize,
+        closed_connections_capacity: usize,
     ) -> Self {
         Self {
             inner: Arc::new(TelemetryHubInner {
@@ -137,6 +184,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                 snapshots,
                 traffic_capacity,
                 log_capacity,
+                closed_connections_capacity,
                 root_token: CancellationToken::new(),
                 slots: Mutex::new(Default::default()),
             }),
@@ -232,7 +280,8 @@ async fn run_stream_loop<K: ProxyKernel>(
     cancel: CancellationToken,
 ) {
     let mut backoff = INITIAL_RETRY_BACKOFF;
-    let mut prev_conn_rates: HashMap<String, (u64, u64, Instant)> = HashMap::new();
+    let mut prev_conns: HashMap<String, (ConnectionInfo, Instant)> = HashMap::new();
+    let mut pending_logs: Vec<LogEntry> = Vec::new();
 
     loop {
         if cancel.is_cancelled() {
@@ -257,25 +306,61 @@ async fn run_stream_loop<K: ProxyKernel>(
                     error = %err,
                     "failed to open telemetry stream; retrying"
                 );
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    _ = tokio::time::sleep(backoff) => {}
+                if !inner.snapshots.snapshot().runtime.kernel_running {
+                    // Kernel is stopped: park quietly until Runtime reports kernel_running == true
+                    // or the slow idle fallback expires, avoiding aggressive Named Pipe retries.
+                    if wait_for_kernel_running_or_idle(
+                        &inner.snapshots,
+                        &cancel,
+                        IDLE_RETRY_BACKOFF,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    backoff = INITIAL_RETRY_BACKOFF;
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
                 }
-                backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
                 continue;
             }
         };
 
         let mut should_reconnect = false;
+        let mut log_flush_deadline: Option<tokio::time::Instant> = None;
+
         loop {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => break,
+                _ = cancel.cancelled() => {
+                    flush_pending_logs(&inner, &mut pending_logs);
+                    break;
+                }
+                _ = wait_optional_deadline(log_flush_deadline), if log_flush_deadline.is_some() => {
+                    flush_pending_logs(&inner, &mut pending_logs);
+                    log_flush_deadline = None;
+                }
                 item = stream.next() => {
                     match item {
-                        Some(Ok(event)) => apply_telemetry_event(&inner, event, &mut prev_conn_rates),
+                        Some(Ok(TelemetryEvent::Log(entry))) => {
+                            pending_logs.push(entry);
+                            if pending_logs.len() >= LOG_BATCH_MAX_SIZE {
+                                flush_pending_logs(&inner, &mut pending_logs);
+                                log_flush_deadline = None;
+                            } else if log_flush_deadline.is_none() {
+                                log_flush_deadline = Some(
+                                    tokio::time::Instant::now() + LOG_BATCH_FLUSH_INTERVAL,
+                                );
+                            }
+                        }
+                        Some(Ok(event)) => apply_telemetry_event(&inner, event, &mut prev_conns),
                         Some(Err(err)) => {
+                            flush_pending_logs(&inner, &mut pending_logs);
                             tracing::debug!(
                                 ?kind,
                                 generation,
@@ -286,6 +371,7 @@ async fn run_stream_loop<K: ProxyKernel>(
                             break;
                         }
                         None => {
+                            flush_pending_logs(&inner, &mut pending_logs);
                             tracing::debug!(
                                 ?kind,
                                 generation,
@@ -310,12 +396,79 @@ async fn run_stream_loop<K: ProxyKernel>(
         }
         backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
     }
+
+    flush_pending_logs(&inner, &mut pending_logs);
+}
+
+async fn wait_optional_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Waits until `cancel` triggers (returns `true`), `RuntimeSlice::kernel_running` becomes `true`
+/// (returns `false`), or `idle_timeout` elapses (returns `false`).
+async fn wait_for_kernel_running_or_idle(
+    snapshots: &SnapshotStore,
+    cancel: &CancellationToken,
+    idle_timeout: Duration,
+) -> bool {
+    let mut dirty_rx = snapshots.subscribe();
+    if snapshots.snapshot().runtime.kernel_running {
+        return false;
+    }
+
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return true,
+            _ = &mut sleep => return false,
+            ev = dirty_rx.recv() => {
+                match ev {
+                    Ok(dirty) if dirty.domain == DomainKind::Runtime => {
+                        if snapshots.snapshot().runtime.kernel_running {
+                            return false;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if snapshots.snapshot().runtime.kernel_running {
+                            return false;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                }
+            }
+        }
+    }
+}
+
+fn flush_pending_logs<K: ProxyKernel>(
+    inner: &TelemetryHubInner<K>,
+    pending_logs: &mut Vec<LogEntry>,
+) {
+    if pending_logs.is_empty() || inner.log_capacity == 0 {
+        pending_logs.clear();
+        return;
+    }
+
+    let batch = std::mem::take(pending_logs);
+    inner.snapshots.publish_activity(|activity| {
+        let ring = Arc::make_mut(&mut activity.logs);
+        for entry in batch {
+            push_bounded(ring, entry, inner.log_capacity);
+        }
+    });
 }
 
 fn apply_telemetry_event<K: ProxyKernel>(
     inner: &TelemetryHubInner<K>,
     event: TelemetryEvent,
-    prev_conn_rates: &mut HashMap<String, (u64, u64, Instant)>,
+    prev_conns: &mut HashMap<String, (ConnectionInfo, Instant)>,
 ) {
     match event {
         TelemetryEvent::Traffic(sample) => {
@@ -340,26 +493,52 @@ fn apply_telemetry_event<K: ProxyKernel>(
             mut connections,
         } => {
             let now = Instant::now();
-            let mut next_rates = HashMap::with_capacity(connections.len());
+            let mut next_conns = HashMap::with_capacity(connections.len());
             for conn in &mut connections {
-                if let Some(&(prev_up, prev_down, prev_at)) = prev_conn_rates.get(&conn.id) {
+                if let Some((prev_info, prev_at)) = prev_conns.remove(&conn.id) {
                     let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
                     if elapsed > 0.0 {
-                        let dup = conn.upload_bytes.saturating_sub(prev_up);
-                        let ddown = conn.download_bytes.saturating_sub(prev_down);
+                        let dup = conn.upload_bytes.saturating_sub(prev_info.upload_bytes);
+                        let ddown = conn.download_bytes.saturating_sub(prev_info.download_bytes);
                         conn.upload_bps = (dup as f64 / elapsed).round() as u64;
                         conn.download_bps = (ddown as f64 / elapsed).round() as u64;
                     }
                 }
-                next_rates.insert(
-                    conn.id.clone(),
-                    (conn.upload_bytes, conn.download_bytes, now),
-                );
+                next_conns.insert(conn.id.clone(), (conn.clone(), now));
             }
-            *prev_conn_rates = next_rates;
+
+            let mut newly_closed: Vec<ClosedConnectionInfo> = Vec::new();
+            if !prev_conns.is_empty() && inner.closed_connections_capacity > 0 {
+                let closed_at = now_unix_ms();
+                newly_closed.reserve(prev_conns.len());
+                for (_, (mut closed_info, _)) in prev_conns.drain() {
+                    closed_info.upload_bps = 0;
+                    closed_info.download_bps = 0;
+                    newly_closed.push(ClosedConnectionInfo {
+                        info: closed_info,
+                        closed_unix_ms: closed_at,
+                    });
+                }
+                newly_closed.sort_by(|a, b| {
+                    a.info
+                        .start_unix_ms
+                        .cmp(&b.info.start_unix_ms)
+                        .then_with(|| a.info.id.cmp(&b.info.id))
+                });
+            } else {
+                prev_conns.clear();
+            }
+
+            *prev_conns = next_conns;
 
             inner.snapshots.publish_activity(|activity| {
-                activity.connections = connections;
+                activity.connections = Arc::new(connections);
+                if !newly_closed.is_empty() && inner.closed_connections_capacity > 0 {
+                    let ring = Arc::make_mut(&mut activity.closed_connections);
+                    for item in newly_closed {
+                        push_bounded(ring, item, inner.closed_connections_capacity);
+                    }
+                }
             });
 
             let current = inner.snapshots.snapshot();
@@ -374,7 +553,8 @@ fn apply_telemetry_event<K: ProxyKernel>(
         }
         TelemetryEvent::Log(entry) => {
             inner.snapshots.publish_activity(|activity| {
-                push_bounded(&mut activity.logs, entry, inner.log_capacity);
+                let ring = Arc::make_mut(&mut activity.logs);
+                push_bounded(ring, entry, inner.log_capacity);
             });
         }
     }
@@ -388,6 +568,14 @@ fn push_bounded<T>(ring: &mut VecDeque<T>, item: T, capacity: usize) {
         ring.pop_front();
     }
     ring.push_back(item);
+}
+
+fn now_unix_ms() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 const fn kind_index(kind: TelemetryKind) -> usize {

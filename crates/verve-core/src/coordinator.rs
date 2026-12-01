@@ -1,6 +1,6 @@
 //! Single-writer CQRS [`AppCoordinator`] and [`MihomoCoordinatorBuilder`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::stream::{self, StreamExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use verve_compiler::{
     CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompilerPipeline,
@@ -16,8 +16,9 @@ use verve_compiler::{
     insert_quick_rule_dedup, normalize_quick_rule,
 };
 use verve_config::{
-    ConfigError, ConfigManager, DnsConfig, LocalMachineConfig, ProfileEntry, ProfileSource,
-    ProfileUsage, StateStore, SyncableConfig, TunConfig, WebDavConfig,
+    ConfigError, ConfigManager, DnsConfig, ExternalControllerConfig, HotkeysConfig,
+    LocalMachineConfig, ProfileEntry, ProfileSource, ProfileUsage, StateStore, SyncableConfig,
+    TunConfig, WebDavConfig,
 };
 use verve_kernel::{
     ConfigDiagnostic, ControlEndpoint, DaemonIpcSupervisor, DirectProcessSupervisor, KernelError,
@@ -33,15 +34,22 @@ use verve_sync::{
     restore_encrypted_archive_from_file,
 };
 use verve_sys::{
-    AutoLaunchBackend, InMemoryAutoLaunchBackend, InMemorySystemProxyBackend, OsAutoLaunchBackend,
-    OsSystemProxyBackend, SysError, SystemProxyBackend, SystemProxyManager, SystemProxySnapshot,
+    AutoLaunchBackend, GlobalHotkeyManager, HotkeyAction, HotkeySpec, HotkeySyncReport,
+    InMemoryAutoLaunchBackend, InMemorySystemProxyBackend, OsAutoLaunchBackend, OsEvent,
+    OsEventBus, OsSystemProxyBackend, SysError, SystemProxyBackend, SystemProxyManager,
+    SystemProxySnapshot, trim_process_working_set,
 };
 
 use crate::commands::{
     AppCommand, AppDirectories, BatchRefreshResult, CommandBus, OverrideCompileReport,
     OverrideTarget, ServiceControlAction,
 };
+use crate::diagnostics::{
+    DiagnosticBuildInput, DiagnosticPreview, build_diagnostic_preview, write_diagnostic_bundle_zip,
+    write_logs_text_file,
+};
 use crate::error::CoreError;
+use crate::exit_ip::{ExitIpLookup, ReqwestExitIpLookup};
 use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend};
 use crate::snapshot::{
     AppSnapshot, ProfilesSlice, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore,
@@ -50,7 +58,10 @@ use crate::subscription::{
     FetchOptions, ReqwestSubscriptionFetcher, SubscriptionFetcher, generate_profile_id,
     infer_profile_name, validate_profile_yaml,
 };
-use crate::telemetry::{DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY, TelemetryHub};
+use crate::telemetry::{
+    DEFAULT_CLOSED_CONNECTIONS_CAPACITY, DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY,
+    TelemetryHub,
+};
 use crate::updater::{GitHubUpdateChecker, UpdateCheckResult, UpdateChecker};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,6 +85,8 @@ pub struct CoordinatorConfig {
     pub traffic_history_capacity: usize,
     /// Maximum number of log entries retained in [`crate::ActivitySlice::logs`].
     pub log_capacity: usize,
+    /// Maximum number of closed connections retained in [`crate::ActivitySlice::closed_connections`].
+    pub closed_connections_capacity: usize,
     /// Optional override backend for OS system proxy takeover (defaults to [`OsSystemProxyBackend`]
     /// or [`InMemorySystemProxyBackend`] when `VERVE_DRY_RUN_SYSPROXY=1`).
     pub system_proxy_backend: Option<Arc<dyn SystemProxyBackend>>,
@@ -90,6 +103,10 @@ pub struct CoordinatorConfig {
     pub backup_backend: Option<Arc<dyn DynBackupBackend>>,
     /// Optional override release update checker (defaults to [`GitHubUpdateChecker`]).
     pub update_checker: Option<Arc<dyn UpdateChecker>>,
+    /// Optional override on-demand exit IP lookup client (defaults to [`ReqwestExitIpLookup`]).
+    pub exit_ip_lookup: Option<Arc<dyn ExitIpLookup>>,
+    /// Optional shared OS event bus for global hotkey registration and event dispatch.
+    pub os_events: Option<OsEventBus>,
 }
 
 impl fmt::Debug for CoordinatorConfig {
@@ -101,6 +118,10 @@ impl fmt::Debug for CoordinatorConfig {
             .field("command_buffer_capacity", &self.command_buffer_capacity)
             .field("traffic_history_capacity", &self.traffic_history_capacity)
             .field("log_capacity", &self.log_capacity)
+            .field(
+                "closed_connections_capacity",
+                &self.closed_connections_capacity,
+            )
             .field(
                 "has_custom_system_proxy_backend",
                 &self.system_proxy_backend.is_some(),
@@ -120,6 +141,8 @@ impl fmt::Debug for CoordinatorConfig {
             )
             .field("has_custom_backup_backend", &self.backup_backend.is_some())
             .field("has_custom_update_checker", &self.update_checker.is_some())
+            .field("has_custom_exit_ip_lookup", &self.exit_ip_lookup.is_some())
+            .field("has_os_events", &self.os_events.is_some())
             .finish()
     }
 }
@@ -133,6 +156,7 @@ impl Default for CoordinatorConfig {
             command_buffer_capacity: DEFAULT_COMMAND_BUFFER_CAPACITY,
             traffic_history_capacity: DEFAULT_TRAFFIC_HISTORY_CAPACITY,
             log_capacity: DEFAULT_LOG_CAPACITY,
+            closed_connections_capacity: DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
             system_proxy_backend: None,
             service_ipc_client: None,
             subscription_fetcher: None,
@@ -140,6 +164,8 @@ impl Default for CoordinatorConfig {
             service_control_backend: None,
             backup_backend: None,
             update_checker: None,
+            exit_ip_lookup: None,
+            os_events: None,
         }
     }
 }
@@ -202,6 +228,7 @@ pub struct MihomoCoordinatorBuilder {
     command_buffer_capacity: usize,
     traffic_history_capacity: usize,
     log_capacity: usize,
+    closed_connections_capacity: usize,
     system_proxy_backend: Option<Arc<dyn SystemProxyBackend>>,
     service_ipc_client: Option<Arc<dyn ServiceIpcClient>>,
     subscription_fetcher: Option<Arc<dyn SubscriptionFetcher>>,
@@ -209,6 +236,8 @@ pub struct MihomoCoordinatorBuilder {
     service_control_backend: Option<Arc<dyn ServiceControlBackend>>,
     backup_backend: Option<Arc<dyn DynBackupBackend>>,
     update_checker: Option<Arc<dyn UpdateChecker>>,
+    exit_ip_lookup: Option<Arc<dyn ExitIpLookup>>,
+    os_events: Option<OsEventBus>,
 }
 
 impl MihomoCoordinatorBuilder {
@@ -226,6 +255,7 @@ impl MihomoCoordinatorBuilder {
             command_buffer_capacity: DEFAULT_COMMAND_BUFFER_CAPACITY,
             traffic_history_capacity: DEFAULT_TRAFFIC_HISTORY_CAPACITY,
             log_capacity: DEFAULT_LOG_CAPACITY,
+            closed_connections_capacity: DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
             system_proxy_backend: None,
             service_ipc_client: None,
             subscription_fetcher: None,
@@ -233,6 +263,8 @@ impl MihomoCoordinatorBuilder {
             service_control_backend: None,
             backup_backend: None,
             update_checker: None,
+            exit_ip_lookup: None,
+            os_events: None,
         }
     }
 
@@ -338,13 +370,32 @@ impl MihomoCoordinatorBuilder {
         self
     }
 
+    /// Sets the bounded capacity of [`crate::ActivitySlice::closed_connections`].
+    pub fn closed_connections_capacity(mut self, capacity: usize) -> Self {
+        self.closed_connections_capacity = capacity;
+        self
+    }
+
+    /// Overrides the on-demand exit IP lookup client used by `LookupExitIp`.
+    pub fn exit_ip_lookup(mut self, lookup: Arc<dyn ExitIpLookup>) -> Self {
+        self.exit_ip_lookup = Some(lookup);
+        self
+    }
+
+    /// Shares an [`OsEventBus`] with the coordinator for global hotkey registration and dispatch.
+    pub fn os_events(mut self, bus: OsEventBus) -> Self {
+        self.os_events = Some(bus);
+        self
+    }
+
     /// Opens configuration storage, resolves the Mihomo binary, and spawns [`AppCoordinator`].
     pub fn spawn(self) -> Result<CoordinatorHandle<MihomoKernel>, CoreError> {
         let config_manager = ConfigManager::open(&self.root_dir)?;
+        let syncable = config_manager.load_syncable()?;
         let local = config_manager.load_local()?;
         let binary_path = self
             .binary_path
-            .or(local.mihomo_binary_path)
+            .or_else(|| local.mihomo_binary_path.clone())
             .or_else(|| discover_mihomo_binary(None))
             .ok_or(CoreError::KernelBinaryNotFound)?;
 
@@ -352,11 +403,17 @@ impl MihomoCoordinatorBuilder {
             .control_endpoint
             .unwrap_or_else(|| ControlEndpoint::default_for_session("default"));
 
+        let initial_secret = self.secret.or_else(|| {
+            (syncable.external_controller.enabled
+                && !syncable.external_controller.secret.is_empty())
+            .then(|| syncable.external_controller.secret.clone())
+        });
+
         let kernel = Arc::new(MihomoKernel::new(MihomoKernelConfig {
             binary_path: binary_path.clone(),
             work_dir: config_manager.runtime_dir(),
             endpoint: control_endpoint.clone(),
-            secret: self.secret,
+            secret: initial_secret,
             request_timeout: self.request_timeout,
             preflight_timeout: self.preflight_timeout,
         }));
@@ -380,6 +437,7 @@ impl MihomoCoordinatorBuilder {
             command_buffer_capacity: self.command_buffer_capacity,
             traffic_history_capacity: self.traffic_history_capacity,
             log_capacity: self.log_capacity,
+            closed_connections_capacity: self.closed_connections_capacity,
             system_proxy_backend: self.system_proxy_backend,
             service_ipc_client: self.service_ipc_client,
             subscription_fetcher: self.subscription_fetcher,
@@ -387,9 +445,19 @@ impl MihomoCoordinatorBuilder {
             service_control_backend: self.service_control_backend,
             backup_backend: self.backup_backend,
             update_checker: self.update_checker,
+            exit_ip_lookup: self.exit_ip_lookup,
+            os_events: self.os_events,
         };
 
-        AppCoordinator::spawn(config_manager, compiler, supervisor, kernel, coord_config)
+        AppCoordinator::spawn_with_loaded(
+            config_manager,
+            syncable,
+            local,
+            compiler,
+            supervisor,
+            kernel,
+            coord_config,
+        )
     }
 }
 
@@ -449,6 +517,9 @@ pub struct AppCoordinator<K: ProxyKernel> {
     service_control_backend: Arc<dyn ServiceControlBackend>,
     backup_backend: Option<Arc<dyn DynBackupBackend>>,
     update_checker: Arc<dyn UpdateChecker>,
+    exit_ip_lookup: Arc<dyn ExitIpLookup>,
+    os_events: Option<OsEventBus>,
+    hotkey_manager: Option<GlobalHotkeyManager>,
     last_webdav_sync_unix_secs: Option<i64>,
     last_log_cleanup_unix_secs: Option<i64>,
     config: CoordinatorConfig,
@@ -463,8 +534,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         kernel: Arc<K>,
         config: CoordinatorConfig,
     ) -> Result<CoordinatorHandle<K>, CoreError> {
-        let mut syncable = config_manager.load_syncable()?;
+        let syncable = config_manager.load_syncable()?;
         let local = config_manager.load_local()?;
+        Self::spawn_with_loaded(
+            config_manager,
+            syncable,
+            local,
+            compiler,
+            supervisor,
+            kernel,
+            config,
+        )
+    }
+
+    fn spawn_with_loaded(
+        config_manager: ConfigManager,
+        mut syncable: SyncableConfig,
+        local: LocalMachineConfig,
+        compiler: CompilerPipeline,
+        supervisor: KernelSupervisor,
+        kernel: Arc<K>,
+        config: CoordinatorConfig,
+    ) -> Result<CoordinatorHandle<K>, CoreError> {
         let state_store = config_manager.open_state_store()?;
         let sysproxy_backend = config
             .system_proxy_backend
@@ -490,11 +581,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .update_checker
             .clone()
             .unwrap_or_else(|| Arc::new(GitHubUpdateChecker::default()));
+        let exit_ip_lookup = config
+            .exit_ip_lookup
+            .clone()
+            .unwrap_or_else(|| Arc::new(ReqwestExitIpLookup::default()));
+        let os_events = config.os_events.clone();
 
-        if syncable.log_retention_days > 0
-            && let Err(err) = config_manager.cleanup_expired_logs(syncable.log_retention_days)
-        {
-            tracing::warn!(error = %err, "startup expired log cleanup failed");
+        if syncable.external_controller.enabled && !syncable.external_controller.secret.is_empty() {
+            kernel.set_secret(Some(syncable.external_controller.secret.clone()));
         }
 
         match sysproxy_manager.heal_if_crashed() {
@@ -565,17 +659,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         };
 
         let snapshots = Arc::new(SnapshotStore::new(initial_snapshot));
-        let telemetry = TelemetryHub::with_capacities(
+        let telemetry = TelemetryHub::with_all_capacities(
             Arc::clone(&kernel),
             Arc::clone(&snapshots),
             config.traffic_history_capacity,
             config.log_capacity,
+            config.closed_connections_capacity,
         );
 
         let (tx, rx) = mpsc::channel(config.command_buffer_capacity.max(1));
         let bus = CommandBus::new(tx);
 
-        let coordinator = Self {
+        let mut coordinator = Self {
             config_manager,
             state_store,
             syncable,
@@ -592,10 +687,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             service_control_backend,
             backup_backend,
             update_checker,
+            exit_ip_lookup,
+            os_events,
+            hotkey_manager: None,
             last_webdav_sync_unix_secs: None,
-            last_log_cleanup_unix_secs: Some(now_unix_secs()),
+            last_log_cleanup_unix_secs: None,
             config,
         };
+
+        if coordinator.syncable.hotkeys.enabled {
+            match coordinator.sync_hotkeys_with_os() {
+                Ok(report) if !report.is_ok() => {
+                    tracing::warn!(
+                        errors = ?report.errors,
+                        "some startup global hotkeys could not be registered"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "startup global hotkey initialization failed");
+                }
+            }
+        }
 
         let task = tokio::spawn(coordinator.run_loop(rx));
 
@@ -609,6 +722,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     async fn run_loop(mut self, mut rx: mpsc::Receiver<AppCommand>) {
+        // Defer startup expired-log cleanup off the synchronous spawn path into a blocking task.
+        if self.syncable.log_retention_days > 0 {
+            self.last_log_cleanup_unix_secs = Some(now_unix_secs());
+            let manager = self.config_manager.clone();
+            let days = self.syncable.log_retention_days;
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = manager.cleanup_expired_logs(days) {
+                    tracing::warn!(error = %err, "background startup expired log cleanup failed");
+                }
+            });
+        }
+
+        let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
         let mut auto_update_tick =
             tokio::time::interval(Duration::from_secs(AUTO_UPDATE_TICK_SECS));
         auto_update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -623,6 +749,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     };
                     if self.dispatch_command(command).await {
                         return;
+                    }
+                }
+                os_event = recv_optional_os_event(&mut os_rx), if os_rx.is_some() => {
+                    match os_event {
+                        Ok(OsEvent::HotkeyTriggered(action)) => {
+                            self.handle_hotkey_triggered(action).await;
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "coordinator os_events subscriber lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            os_rx = None;
+                        }
                     }
                 }
                 _ = auto_update_tick.tick() => {
@@ -728,6 +868,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_delete_profile(&profile_id).await;
                 send_reply("delete_profile", reply, res);
             }
+            AppCommand::ReorderProfiles { ordered_ids, reply } => {
+                let res = self.handle_reorder_profiles(ordered_ids);
+                send_reply("reorder_profiles", reply, res);
+            }
             AppCommand::ActivateProfile { profile_id, reply } => {
                 let res = self.handle_activate_profile(&profile_id).await;
                 send_reply("activate_profile", reply, res);
@@ -759,6 +903,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             AppCommand::SelectProxy { group, node, reply } => {
                 let res = self.handle_select_proxy(&group, &node).await;
                 send_reply("select_proxy", reply, res);
+            }
+            AppCommand::UnfixProxy { group, reply } => {
+                let res = self.handle_unfix_proxy(&group).await;
+                send_reply("unfix_proxy", reply, res);
             }
             AppCommand::TestDelay {
                 node,
@@ -872,6 +1020,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             AppCommand::ClearLogs { reply } => {
                 self.handle_clear_logs();
                 send_reply("clear_logs", reply, Ok(()));
+            }
+            AppCommand::ClearClosedConnections { reply } => {
+                self.handle_clear_closed_connections();
+                send_reply("clear_closed_connections", reply, Ok(()));
+            }
+            AppCommand::ExportLogsText { output_path, reply } => {
+                let res = self.handle_export_logs_text(output_path).await;
+                send_reply("export_logs_text", reply, res);
             }
             AppCommand::UpdateProvider { kind, name, reply } => {
                 let res = self.handle_update_provider(kind, &name).await;
@@ -993,6 +1149,35 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             } => {
                 let res = self.handle_reset_default_settings(preserve_profiles).await;
                 send_reply("reset_default_settings", reply, res);
+            }
+            AppCommand::LookupExitIp { reply } => {
+                self.handle_lookup_exit_ip(reply);
+            }
+            AppCommand::UpdateExternalControllerSettings { config, reply } => {
+                let res = self
+                    .handle_update_external_controller_settings(config)
+                    .await;
+                send_reply("update_external_controller_settings", reply, res);
+            }
+            AppCommand::UpdateHotkeys { hotkeys, reply } => {
+                let res = self.handle_update_hotkeys(hotkeys);
+                send_reply("update_hotkeys", reply, res);
+            }
+            AppCommand::SetConfirmOnExit { enabled, reply } => {
+                let res = self.handle_set_confirm_on_exit(enabled);
+                send_reply("set_confirm_on_exit", reply, res);
+            }
+            AppCommand::BuildDiagnosticPreview { reply } => {
+                let res = self.handle_build_diagnostic_preview().await;
+                send_reply("build_diagnostic_preview", reply, res);
+            }
+            AppCommand::ExportDiagnosticBundle { output_path, reply } => {
+                let res = self.handle_export_diagnostic_bundle(output_path).await;
+                send_reply("export_diagnostic_bundle", reply, res);
+            }
+            AppCommand::TrimIdleMemory { reply } => {
+                let res = Ok(self.handle_trim_idle_memory());
+                send_reply("trim_idle_memory", reply, res);
             }
             AppCommand::Shutdown { reply } => {
                 let res = self.handle_shutdown().await;
@@ -2146,6 +2331,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .resolve_kernel_binary()
             .ok_or(CoreError::KernelBinaryNotFound)?;
 
+        if self.syncable.external_controller.enabled
+            && !self.syncable.external_controller.secret.is_empty()
+        {
+            self.kernel
+                .set_secret(Some(self.syncable.external_controller.secret.clone()));
+        }
+
         self.remove_stale_unix_socket();
 
         let runtime_dir = self.config_manager.runtime_dir();
@@ -2235,7 +2427,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 );
             } else {
                 self.snapshots.publish_activity(|activity| {
-                    activity.connections.clear();
+                    activity.connections = Arc::new(Vec::new());
                 });
             }
         }
@@ -2244,6 +2436,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .set_proxy_selection(active_id, group, node)?;
         }
         self.refresh_proxies_internal().await?;
+        Ok(())
+    }
+
+    async fn handle_unfix_proxy(&mut self, group: &str) -> Result<(), CoreError> {
+        self.kernel.unfix_proxy(group).await?;
+        if let Some(active_id) = self.syncable.active_profile_id.as_deref() {
+            self.state_store.remove_proxy_selection(active_id, group)?;
+        }
+        self.refresh_proxies_internal().await?;
+        Ok(())
+    }
+
+    fn handle_reorder_profiles(&mut self, ordered_ids: Vec<String>) -> Result<(), CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.reorder_profiles(&ordered_ids)?;
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.profiles = self.syncable.profiles.clone();
+        });
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
         Ok(())
     }
 
@@ -2688,8 +2903,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     async fn handle_refresh_rules(&mut self) -> Result<RuleSnapshot, CoreError> {
         let snapshot = self.kernel.fetch_rules().await?;
         self.snapshots.publish_activity(|activity| {
-            activity.rules = snapshot.rules.clone();
-            activity.rule_providers = snapshot.providers.clone();
+            activity.rules = Arc::new(snapshot.rules.clone());
+            activity.rule_providers = Arc::new(snapshot.providers.clone());
         });
         Ok(snapshot)
     }
@@ -2697,16 +2912,39 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     async fn handle_close_connection(&mut self, id: Option<String>) -> Result<(), CoreError> {
         self.kernel.close_connection(id.as_deref()).await?;
         self.snapshots.publish_activity(|activity| match &id {
-            Some(target_id) => activity.connections.retain(|conn| conn.id != *target_id),
-            None => activity.connections.clear(),
+            Some(target_id) => {
+                let filtered: Vec<_> = activity
+                    .connections
+                    .iter()
+                    .filter(|conn| conn.id != *target_id)
+                    .cloned()
+                    .collect();
+                activity.connections = Arc::new(filtered);
+            }
+            None => {
+                activity.connections = Arc::new(Vec::new());
+            }
         });
         Ok(())
     }
 
     fn handle_clear_logs(&self) {
         self.snapshots.publish_activity(|activity| {
-            activity.logs.clear();
+            activity.logs = Arc::new(VecDeque::new());
         });
+    }
+
+    fn handle_clear_closed_connections(&self) {
+        self.snapshots.publish_activity(|activity| {
+            activity.closed_connections = Arc::new(VecDeque::new());
+        });
+    }
+
+    async fn handle_export_logs_text(&mut self, output_path: PathBuf) -> Result<usize, CoreError> {
+        let logs = Arc::clone(&self.snapshots.snapshot().activity.logs);
+        tokio::task::spawn_blocking(move || write_logs_text_file(&logs, &output_path))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
     }
 
     async fn handle_refresh_proxy_providers(
@@ -2801,9 +3039,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         }
         self.last_log_cleanup_unix_secs = Some(now);
-        if let Err(err) = self.config_manager.cleanup_expired_logs(days) {
-            tracing::warn!(error = %err, "scheduled log cleanup failed");
-        }
+        let manager = self.config_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = manager.cleanup_expired_logs(days) {
+                tracing::warn!(error = %err, "scheduled log cleanup failed");
+            }
+        });
     }
 
     async fn check_due_webdav_sync(&mut self) {
@@ -3166,20 +3407,237 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.active_profile_name = active_profile_name;
         });
 
+        let new_secret = (self.syncable.external_controller.enabled
+            && !self.syncable.external_controller.secret.is_empty())
+        .then(|| self.syncable.external_controller.secret.clone());
+
+        if let Err(err) = self.sync_hotkeys_with_os() {
+            tracing::warn!(error = %err, "failed to re-sync global hotkeys after config restore");
+        }
+
         if self.supervisor.is_running()
             && let Some(active_id) = self.syncable.active_profile_id.clone()
             && self.syncable.profiles.iter().any(|p| p.id == active_id)
         {
             let (_profile, committed) = self.compile_and_commit_profile(&active_id).await?;
             self.kernel.reload_config(&committed.active_path).await?;
+            self.kernel.set_secret(new_secret);
             self.apply_saved_selections(&active_id).await;
             self.refresh_proxies_internal().await?;
+        } else {
+            self.kernel.set_secret(new_secret);
         }
 
         Ok(())
     }
 
+    fn handle_lookup_exit_ip(
+        &self,
+        reply: Option<oneshot::Sender<Result<crate::exit_ip::ExitIpInfo, CoreError>>>,
+    ) {
+        let proxy_port = if self.supervisor.is_running()
+            && parse_proxy_mode(&self.syncable.proxy_mode) != ProxyMode::Direct
+        {
+            Some(self.syncable.mixed_port)
+        } else {
+            None
+        };
+        let lookup = Arc::clone(&self.exit_ip_lookup);
+        tokio::spawn(async move {
+            let res = lookup.lookup(proxy_port).await;
+            send_reply("lookup_exit_ip", reply, res);
+        });
+    }
+
+    async fn handle_update_external_controller_settings(
+        &mut self,
+        config: ExternalControllerConfig,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.external_controller = config;
+        candidate.normalize_and_validate()?;
+
+        let new_secret = (candidate.external_controller.enabled
+            && !candidate.external_controller.secret.is_empty())
+        .then(|| candidate.external_controller.secret.clone());
+
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        if self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+        {
+            let (_profile, committed) = self.compile_and_commit_profile(&active_id).await?;
+            // Reload authenticates against the currently loaded secret, then Mihomo switches
+            // to the newly loaded secret immediately after reload succeeds.
+            self.kernel.reload_config(&committed.active_path).await?;
+            self.kernel.set_secret(new_secret);
+            self.apply_saved_selections(&active_id).await;
+            self.refresh_proxies_internal().await?;
+        } else {
+            self.kernel.set_secret(new_secret);
+        }
+
+        Ok(())
+    }
+
+    fn handle_update_hotkeys(
+        &mut self,
+        hotkeys: HotkeysConfig,
+    ) -> Result<HotkeySyncReport, CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.hotkeys = hotkeys;
+        candidate.normalize_and_validate()?;
+
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        self.sync_hotkeys_with_os()
+    }
+
+    fn sync_hotkeys_with_os(&mut self) -> Result<HotkeySyncReport, CoreError> {
+        if !self.syncable.hotkeys.enabled {
+            if let Some(ref mgr) = self.hotkey_manager {
+                return Ok(mgr.sync_bindings(&BTreeMap::new())?);
+            }
+            return Ok(HotkeySyncReport::default());
+        }
+
+        let desired = parse_hotkeys_map(&self.syncable.hotkeys)?;
+        if self.hotkey_manager.is_none() {
+            let Some(ref bus) = self.os_events else {
+                return Ok(HotkeySyncReport::default());
+            };
+            self.hotkey_manager = Some(GlobalHotkeyManager::new(bus.clone())?);
+        }
+
+        match self.hotkey_manager {
+            Some(ref mgr) => Ok(mgr.sync_bindings(&desired)?),
+            None => Ok(HotkeySyncReport::default()),
+        }
+    }
+
+    async fn handle_hotkey_triggered(&mut self, action: HotkeyAction) {
+        match action {
+            HotkeyAction::ToggleWindow => {
+                // Handled directly by the desktop shell (`verve-app`) subscribing to `os_events`.
+            }
+            HotkeyAction::ToggleSystemProxy => {
+                let target = !self.syncable.system_proxy_enabled;
+                if let Err(err) = self.handle_set_system_proxy(target) {
+                    tracing::warn!(error = %err, target, "hotkey ToggleSystemProxy failed");
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+            }
+            HotkeyAction::ToggleTun => {
+                let target = !self.syncable.tun_enabled;
+                if let Err(err) = self.handle_set_tun_enabled(target).await {
+                    tracing::warn!(error = %err, target, "hotkey ToggleTun failed");
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+            }
+            HotkeyAction::CycleProxyMode => {
+                let next_mode = match parse_proxy_mode(&self.syncable.proxy_mode) {
+                    ProxyMode::Rule => ProxyMode::Global,
+                    ProxyMode::Global => ProxyMode::Direct,
+                    ProxyMode::Direct => ProxyMode::Rule,
+                };
+                if let Err(err) = self.handle_set_proxy_mode(next_mode).await {
+                    tracing::warn!(error = %err, ?next_mode, "hotkey CycleProxyMode failed");
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+            }
+            HotkeyAction::RestartKernel => {
+                if let Err(err) = self.handle_restart_kernel().await {
+                    tracing::warn!(error = %err, "hotkey RestartKernel failed");
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+            }
+        }
+    }
+
+    fn handle_set_confirm_on_exit(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.syncable.confirm_on_exit = enabled;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        Ok(())
+    }
+
+    fn capture_diagnostic_input(&self) -> DiagnosticBuildInput {
+        let snap = self.snapshots.snapshot();
+        DiagnosticBuildInput {
+            syncable: self.syncable.clone(),
+            local: self.local.clone(),
+            runtime_dir: self.config_manager.runtime_dir(),
+            logs_dir: self.config_manager.logs_dir(),
+            kernel_running: snap.runtime.kernel_running,
+            kernel_version: snap.runtime.kernel_version.clone(),
+            proxy_mode: snap.runtime.proxy_mode,
+            mixed_port: snap.runtime.mixed_port,
+            system_proxy_enabled: snap.runtime.system_proxy_enabled,
+            tun_enabled: snap.runtime.tun_enabled,
+            service_status: snap.runtime.service_status.clone(),
+            active_profile_id: snap.runtime.active_profile_id.clone(),
+            active_profile_name: snap.runtime.active_profile_name.clone(),
+            has_control_endpoint: snap.runtime.control_endpoint.is_some(),
+            active_connections_count: snap.activity.connections.len(),
+            closed_connections_count: snap.activity.closed_connections.len(),
+            rules_count: snap.activity.rules.len(),
+            logs: (*snap.activity.logs).clone(),
+        }
+    }
+
+    async fn handle_build_diagnostic_preview(&mut self) -> Result<DiagnosticPreview, CoreError> {
+        let input = self.capture_diagnostic_input();
+        tokio::task::spawn_blocking(move || build_diagnostic_preview(input))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
+    }
+
+    async fn handle_export_diagnostic_bundle(
+        &mut self,
+        output_path: PathBuf,
+    ) -> Result<(), CoreError> {
+        let input = self.capture_diagnostic_input();
+        tokio::task::spawn_blocking(move || {
+            let preview = build_diagnostic_preview(input)?;
+            write_diagnostic_bundle_zip(&preview, &output_path)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)?
+    }
+
+    fn handle_trim_idle_memory(&self) -> bool {
+        let snap = self.snapshots.snapshot();
+        if !snap.activity.connections.is_empty() || !snap.activity.rules.is_empty() {
+            self.snapshots.publish_activity(|activity| {
+                if !activity.connections.is_empty() {
+                    activity.connections = Arc::new(Vec::new());
+                }
+                if !activity.rules.is_empty() {
+                    activity.rules = Arc::new(Vec::new());
+                }
+            });
+        }
+        trim_process_working_set()
+    }
+
     async fn handle_shutdown(&mut self) -> Result<(), CoreError> {
+        if let Some(ref mgr) = self.hotkey_manager {
+            mgr.shutdown();
+        }
         self.telemetry.shutdown().await;
         if self.syncable.system_proxy_enabled || self.sysproxy_manager.marker_path().exists() {
             if let Err(err) = self.sysproxy_manager.disable() {
@@ -3276,12 +3734,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         {
             return Some(explicit.clone());
         }
-        let configured = self
-            .config_manager
-            .load_local()
-            .ok()
-            .and_then(|local| local.mihomo_binary_path);
-        discover_mihomo_binary(configured.as_deref())
+        discover_mihomo_binary(self.local.mihomo_binary_path.as_deref())
     }
 
     fn build_runtime_injection_config(&self) -> RuntimeInjectionConfig {
@@ -3304,6 +3757,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             },
             unified_delay: self.syncable.unified_delay,
             dns: self.syncable.dns.clone(),
+            external_controller: self.syncable.external_controller.clone(),
         }
     }
 
@@ -3484,4 +3938,38 @@ fn send_reply<T>(
             }
         }
     }
+}
+
+async fn recv_optional_os_event(
+    rx: &mut Option<broadcast::Receiver<OsEvent>>,
+) -> Result<OsEvent, broadcast::error::RecvError> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn parse_hotkeys_map(cfg: &HotkeysConfig) -> Result<BTreeMap<HotkeyAction, HotkeySpec>, CoreError> {
+    let mut map = BTreeMap::new();
+    for (action, raw) in [
+        (HotkeyAction::ToggleWindow, cfg.toggle_window.as_deref()),
+        (
+            HotkeyAction::ToggleSystemProxy,
+            cfg.toggle_system_proxy.as_deref(),
+        ),
+        (HotkeyAction::ToggleTun, cfg.toggle_tun.as_deref()),
+        (
+            HotkeyAction::CycleProxyMode,
+            cfg.cycle_proxy_mode.as_deref(),
+        ),
+        (HotkeyAction::RestartKernel, cfg.restart_kernel.as_deref()),
+    ] {
+        if let Some(shortcut) = raw {
+            let spec = HotkeySpec::parse(shortcut).map_err(|err| {
+                CoreError::InvalidInput(format!("invalid hotkey for `{action}`: {err}"))
+            })?;
+            map.insert(action, spec);
+        }
+    }
+    Ok(map)
 }
