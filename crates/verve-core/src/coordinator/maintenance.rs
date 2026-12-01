@@ -1,0 +1,816 @@
+//! Activity, settings, backups, WebDAV sync, log retention, updates, diagnostics, and memory trim.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::oneshot;
+use verve_config::{ConfigError, SyncableConfig, WebDavConfig};
+use verve_kernel::{KernelSupervisor, ProxyKernel, ProxyMode, RuleSnapshot};
+use verve_sync::{
+    BackupMeta, DynBackupBackend, WebDavBackend, WebDavEndpoint, create_encrypted_archive,
+    export_encrypted_archive_to_file, restore_encrypted_archive,
+    restore_encrypted_archive_from_file,
+};
+use verve_sys::trim_process_working_set;
+
+use crate::commands::{ActivityCommand, AppDirectories, MaintenanceCommand, SettingsCommand};
+use crate::coordinator::builder::default_auto_launch_backend;
+use crate::coordinator::{
+    AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
+};
+use crate::diagnostics::{
+    DiagnosticBuildInput, DiagnosticPreview, build_diagnostic_preview, write_diagnostic_bundle_zip,
+    write_logs_text_file,
+};
+use crate::error::CoreError;
+use crate::exit_ip::ExitIpInfo;
+use crate::updater::UpdateCheckResult;
+
+impl<K: ProxyKernel> AppCoordinator<K> {
+    pub(super) async fn dispatch_activity_command(&mut self, command: ActivityCommand) {
+        match command {
+            ActivityCommand::RefreshRules { reply } => {
+                let res = self.handle_refresh_rules().await;
+                send_reply("refresh_rules", reply, res);
+            }
+            ActivityCommand::CloseConnection { id, reply } => {
+                let res = self.handle_close_connection(id).await;
+                send_reply("close_connection", reply, res);
+            }
+            ActivityCommand::ClearLogs { reply } => {
+                self.handle_clear_logs();
+                send_reply("clear_logs", reply, Ok(()));
+            }
+            ActivityCommand::ClearClosedConnections { reply } => {
+                self.handle_clear_closed_connections();
+                send_reply("clear_closed_connections", reply, Ok(()));
+            }
+            ActivityCommand::ExportLogsText { output_path, reply } => {
+                let res = self.handle_export_logs_text(output_path).await;
+                send_reply("export_logs_text", reply, res);
+            }
+            ActivityCommand::LookupExitIp { reply } => {
+                self.handle_lookup_exit_ip(reply);
+            }
+        }
+    }
+
+    pub(super) async fn dispatch_settings_command(&mut self, command: SettingsCommand) {
+        match command {
+            SettingsCommand::SetThemeMode { mode, reply } => {
+                let res = self.handle_set_theme_mode(mode);
+                send_reply("set_theme_mode", reply, res);
+            }
+            SettingsCommand::SetThemeSeedColor { seed_argb, reply } => {
+                let res = self.handle_set_theme_seed_color(seed_argb);
+                send_reply("set_theme_seed_color", reply, res);
+            }
+            SettingsCommand::SetLocale { locale, reply } => {
+                let res = self.handle_set_locale(locale);
+                send_reply("set_locale", reply, res);
+            }
+            SettingsCommand::SetAutoLaunch { enabled, reply } => {
+                let res = self.handle_set_auto_launch(enabled);
+                send_reply("set_auto_launch", reply, res);
+            }
+            SettingsCommand::SetServiceMode { enabled, reply } => {
+                let res = self.handle_set_service_mode(enabled).await;
+                if let Err(ref err) = res {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
+                send_reply("set_service_mode", reply, res);
+            }
+            SettingsCommand::ServiceAction { action, reply } => {
+                let res = self.handle_service_action(action).await;
+                send_reply("service_action", reply, res);
+            }
+            SettingsCommand::SetSilentStart { enabled, reply } => {
+                let res = self.handle_set_silent_start(enabled);
+                send_reply("set_silent_start", reply, res);
+            }
+            SettingsCommand::SetLogRetentionDays { days, reply } => {
+                let res = self.handle_set_log_retention_days(days).await;
+                send_reply("set_log_retention_days", reply, res);
+            }
+            SettingsCommand::UpdateHotkeys { hotkeys, reply } => {
+                let res = self.handle_update_hotkeys(hotkeys);
+                send_reply("update_hotkeys", reply, res);
+            }
+            SettingsCommand::SetConfirmOnExit { enabled, reply } => {
+                let res = self.handle_set_confirm_on_exit(enabled);
+                send_reply("set_confirm_on_exit", reply, res);
+            }
+            SettingsCommand::ResetDefaultSettings {
+                preserve_profiles,
+                reply,
+            } => {
+                let res = self.handle_reset_default_settings(preserve_profiles).await;
+                send_reply("reset_default_settings", reply, res);
+            }
+        }
+    }
+
+    pub(super) async fn dispatch_maintenance_command(
+        &mut self,
+        command: MaintenanceCommand,
+    ) -> bool {
+        match command {
+            MaintenanceCommand::CleanupLogsNow { reply } => {
+                let res = self.handle_cleanup_logs_now().await;
+                send_reply("cleanup_logs_now", reply, res);
+            }
+            MaintenanceCommand::ExportLocalBackup {
+                dest_path,
+                passphrase,
+                reply,
+            } => {
+                let res = self.handle_export_local_backup(dest_path, passphrase).await;
+                send_reply("export_local_backup", reply, res);
+            }
+            MaintenanceCommand::RestoreLocalBackup {
+                src_path,
+                passphrase,
+                reply,
+            } => {
+                let res = self.handle_restore_local_backup(src_path, passphrase).await;
+                send_reply("restore_local_backup", reply, res);
+            }
+            MaintenanceCommand::UpdateWebDavSettings { webdav, reply } => {
+                let res = self.handle_update_webdav_settings(webdav);
+                send_reply("update_webdav_settings", reply, res);
+            }
+            MaintenanceCommand::TestWebDavConnection { webdav, reply } => {
+                let res = self.handle_test_webdav_connection(webdav).await;
+                send_reply("test_webdav_connection", reply, res);
+            }
+            MaintenanceCommand::WebDavBackupNow { passphrase, reply } => {
+                self.spawn_webdav_backup_now(passphrase, reply);
+            }
+            MaintenanceCommand::WebDavListSnapshots { reply } => {
+                let res = self.handle_webdav_list_snapshots().await;
+                send_reply("webdav_list_snapshots", reply, res);
+            }
+            MaintenanceCommand::WebDavRestoreSnapshot {
+                id,
+                passphrase,
+                reply,
+            } => {
+                let res = self.handle_webdav_restore_snapshot(id, passphrase).await;
+                send_reply("webdav_restore_snapshot", reply, res);
+            }
+            MaintenanceCommand::WebDavDeleteSnapshot { id, reply } => {
+                let res = self.handle_webdav_delete_snapshot(id).await;
+                send_reply("webdav_delete_snapshot", reply, res);
+            }
+            MaintenanceCommand::GetAppDirectories { reply } => {
+                let res = Ok(self.handle_get_app_directories());
+                send_reply("get_app_directories", reply, res);
+            }
+            MaintenanceCommand::CheckForUpdates { reply } => {
+                self.spawn_check_for_updates(reply);
+            }
+            MaintenanceCommand::BuildDiagnosticPreview { reply } => {
+                let res = self.handle_build_diagnostic_preview().await;
+                send_reply("build_diagnostic_preview", reply, res);
+            }
+            MaintenanceCommand::ExportDiagnosticBundle { output_path, reply } => {
+                let res = self.handle_export_diagnostic_bundle(output_path).await;
+                send_reply("export_diagnostic_bundle", reply, res);
+            }
+            MaintenanceCommand::TrimIdleMemory { reply } => {
+                let res = Ok(self.handle_trim_idle_memory());
+                send_reply("trim_idle_memory", reply, res);
+            }
+            MaintenanceCommand::Shutdown { reply } => {
+                let res = self.handle_shutdown().await;
+                send_reply("shutdown", reply, res);
+                return true;
+            }
+        }
+        false
+    }
+    pub(super) async fn handle_refresh_rules(&mut self) -> Result<RuleSnapshot, CoreError> {
+        let snapshot = self.kernel.fetch_rules().await?;
+        self.snapshots.publish_activity(|activity| {
+            activity.rules = Arc::new(snapshot.rules.clone());
+            activity.rule_providers = Arc::new(snapshot.providers.clone());
+        });
+        Ok(snapshot)
+    }
+
+    pub(super) async fn handle_close_connection(
+        &mut self,
+        id: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.kernel.close_connection(id.as_deref()).await?;
+        self.snapshots.publish_activity(|activity| match &id {
+            Some(target_id) => {
+                let filtered: Vec<_> = activity
+                    .connections
+                    .iter()
+                    .filter(|conn| conn.id != *target_id)
+                    .cloned()
+                    .collect();
+                activity.connections = Arc::new(filtered);
+            }
+            None => {
+                activity.connections = Arc::new(Vec::new());
+            }
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_clear_logs(&self) {
+        self.snapshots.publish_activity(|activity| {
+            activity.logs = Arc::new(VecDeque::new());
+        });
+    }
+
+    pub(super) fn handle_clear_closed_connections(&self) {
+        self.snapshots.publish_activity(|activity| {
+            activity.closed_connections = Arc::new(VecDeque::new());
+        });
+    }
+
+    pub(super) async fn handle_export_logs_text(
+        &mut self,
+        output_path: PathBuf,
+    ) -> Result<usize, CoreError> {
+        let logs = Arc::clone(&self.snapshots.snapshot().activity.logs);
+        tokio::task::spawn_blocking(move || write_logs_text_file(&logs, &output_path))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
+    }
+
+    pub(super) fn handle_lookup_exit_ip(
+        &self,
+        reply: Option<oneshot::Sender<Result<ExitIpInfo, CoreError>>>,
+    ) {
+        let proxy_port = if self.supervisor.is_running()
+            && parse_proxy_mode(&self.syncable.proxy_mode) != ProxyMode::Direct
+        {
+            Some(self.syncable.mixed_port)
+        } else {
+            None
+        };
+        let lookup = Arc::clone(&self.exit_ip_lookup);
+        tokio::spawn(async move {
+            let res = lookup.lookup(proxy_port).await;
+            send_reply("lookup_exit_ip", reply, res);
+        });
+    }
+
+    pub(super) fn handle_set_theme_mode(&mut self, mode: String) -> Result<(), CoreError> {
+        let normalized = mode.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "light" | "dark" | "system" => {}
+            _ => {
+                return Err(CoreError::Config(ConfigError::InvalidField {
+                    field: "theme_mode",
+                    value: mode,
+                    reason: "expected one of \"light\", \"dark\", or \"system\"".into(),
+                }));
+            }
+        }
+
+        self.syncable.theme_mode = normalized;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_theme_seed_color(
+        &mut self,
+        seed_argb: Option<u32>,
+    ) -> Result<(), CoreError> {
+        self.syncable.theme_seed_color = seed_argb;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_locale(&mut self, locale: String) -> Result<(), CoreError> {
+        let normalized = verve_config::normalize_locale(&locale)?;
+        self.syncable.locale = normalized;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_auto_launch(&mut self, enabled: bool) -> Result<(), CoreError> {
+        let backend = match &self.auto_launch_backend {
+            Some(backend) if self.has_custom_auto_launch_backend => Arc::clone(backend),
+            _ => {
+                let resolved = default_auto_launch_backend(self.local.silent_start)?;
+                self.auto_launch_backend = Some(Arc::clone(&resolved));
+                resolved
+            }
+        };
+        backend.set_enabled(enabled)?;
+
+        self.local.auto_launch = enabled;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) async fn handle_set_service_mode(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.local.service_mode_enabled = enabled;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+
+        let want_service = enabled && self.config.service_ipc_client.is_some();
+        let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
+        if self.supervisor.is_running() {
+            if want_service != is_service {
+                self.handle_stop_kernel().await?;
+                self.sync_supervisor_kind(enabled);
+                self.handle_start_kernel().await?;
+            }
+        } else {
+            self.sync_supervisor_kind(enabled);
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn handle_set_silent_start(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.local.silent_start = enabled;
+        self.config_manager.save_local(&self.local)?;
+
+        if self.local.auto_launch && !self.has_custom_auto_launch_backend {
+            let resolved = default_auto_launch_backend(enabled)?;
+            resolved.set_enabled(true)?;
+            self.auto_launch_backend = Some(resolved);
+        }
+
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_confirm_on_exit(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.syncable.confirm_on_exit = enabled;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) async fn handle_set_log_retention_days(
+        &mut self,
+        days: u32,
+    ) -> Result<usize, CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.log_retention_days = days;
+        candidate.normalize_and_validate()?;
+
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        let manager = self.config_manager.clone();
+        let deleted = tokio::task::spawn_blocking(move || manager.cleanup_expired_logs(days))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)??;
+        self.last_log_cleanup_unix_secs = Some(now_unix_secs());
+        Ok(deleted)
+    }
+
+    pub(super) async fn handle_cleanup_logs_now(&mut self) -> Result<usize, CoreError> {
+        let manager = self.config_manager.clone();
+        let days = self.syncable.log_retention_days;
+        let deleted = tokio::task::spawn_blocking(move || manager.cleanup_expired_logs(days))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)??;
+        self.last_log_cleanup_unix_secs = Some(now_unix_secs());
+        Ok(deleted)
+    }
+
+    pub(super) fn check_due_log_cleanup(&mut self) {
+        let days = self.syncable.log_retention_days;
+        if days == 0 {
+            return;
+        }
+        let now = now_unix_secs();
+        let should_run = match self.last_log_cleanup_unix_secs {
+            Some(last) => now.saturating_sub(last) >= 86_400,
+            None => true,
+        };
+        if !should_run {
+            return;
+        }
+        self.last_log_cleanup_unix_secs = Some(now);
+        let manager = self.config_manager.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = manager.cleanup_expired_logs(days) {
+                tracing::warn!(error = %err, "scheduled log cleanup failed");
+            }
+        });
+    }
+
+    /// Schedules a non-blocking periodic WebDAV backup if enabled and due.
+    pub(super) fn schedule_due_webdav_sync(&mut self) {
+        if !self.local.webdav.enabled {
+            return;
+        }
+        let Some(mins) = self.local.webdav.auto_sync_interval_mins else {
+            return;
+        };
+        if mins == 0 || self.local.webdav.backup_passphrase.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        let interval_secs = i64::from(mins).saturating_mul(60);
+        let due = match self.last_webdav_sync_unix_secs {
+            Some(last) => now.saturating_sub(last) >= interval_secs,
+            None => true,
+        };
+        if !due {
+            return;
+        }
+        self.last_webdav_sync_unix_secs = Some(now);
+        self.spawn_webdav_backup_now(None, None);
+    }
+
+    pub(super) async fn handle_export_local_backup(
+        &mut self,
+        dest_path: PathBuf,
+        passphrase: String,
+    ) -> Result<BackupMeta, CoreError> {
+        let manager = self.config_manager.clone();
+        let meta = tokio::task::spawn_blocking(move || {
+            export_encrypted_archive_to_file(&manager, &passphrase, &dest_path)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        Ok(meta)
+    }
+
+    pub(super) async fn handle_restore_local_backup(
+        &mut self,
+        src_path: PathBuf,
+        passphrase: String,
+    ) -> Result<(), CoreError> {
+        let manager = self.config_manager.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            restore_encrypted_archive_from_file(&manager, &passphrase, &src_path)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        self.apply_restored_syncable(restored).await
+    }
+
+    pub(super) fn handle_update_webdav_settings(
+        &mut self,
+        webdav: WebDavConfig,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.local.clone();
+        candidate.webdav = webdav;
+        candidate.normalize_and_validate()?;
+
+        self.local = candidate;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) async fn handle_test_webdav_connection(
+        &mut self,
+        mut webdav: WebDavConfig,
+    ) -> Result<(), CoreError> {
+        webdav.normalize_and_validate()?;
+        if let Some(ref custom) = self.backup_backend {
+            let _ = custom.list_snapshots_boxed().await?;
+            return Ok(());
+        }
+        let backend = build_webdav_backend(&webdav)?;
+        backend.test_connection().await?;
+        Ok(())
+    }
+
+    /// Spawns encrypted archive creation & WebDAV upload off `run_loop`.
+    pub(super) fn spawn_webdav_backup_now(
+        &self,
+        passphrase: Option<String>,
+        reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
+    ) {
+        let resolved_pass = match resolve_backup_passphrase(
+            passphrase.as_deref(),
+            &self.local.webdav.backup_passphrase,
+        ) {
+            Ok(pass) => pass,
+            Err(err) => {
+                send_reply("webdav_backup_now", reply, Err(err));
+                return;
+            }
+        };
+        let backend = match self.resolve_backup_backend() {
+            Ok(backend) => backend,
+            Err(err) => {
+                send_reply("webdav_backup_now", reply, Err(err));
+                return;
+            }
+        };
+
+        let manager = self.config_manager.clone();
+        let tx = self.internal_tx.clone();
+        let cancel = self.shutdown_token.child_token();
+
+        tokio::spawn(async move {
+            let work = async move {
+                let (archive, meta) = tokio::task::spawn_blocking(move || {
+                    create_encrypted_archive(&manager, &resolved_pass)
+                })
+                .await
+                .map_err(|_| CoreError::ChannelClosed)??;
+
+                backend.push_snapshot_boxed(&archive, &meta).await?;
+                Ok(meta)
+            };
+
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = work => res,
+            };
+
+            let _ = tx.send(InternalEvent::WebDavBackup { result, reply });
+        });
+    }
+
+    pub(super) async fn handle_webdav_list_snapshots(
+        &mut self,
+    ) -> Result<Vec<BackupMeta>, CoreError> {
+        let backend = self.resolve_backup_backend()?;
+        let snapshots = backend.list_snapshots_boxed().await?;
+        Ok(snapshots)
+    }
+
+    pub(super) async fn handle_webdav_restore_snapshot(
+        &mut self,
+        id: String,
+        passphrase: Option<String>,
+    ) -> Result<(), CoreError> {
+        let resolved_pass =
+            resolve_backup_passphrase(passphrase.as_deref(), &self.local.webdav.backup_passphrase)?;
+        let backend = self.resolve_backup_backend()?;
+        let archive = backend.pull_snapshot_boxed(&id).await?;
+        let manager = self.config_manager.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            restore_encrypted_archive(&manager, &archive, &resolved_pass)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        self.apply_restored_syncable(restored).await
+    }
+
+    pub(super) async fn handle_webdav_delete_snapshot(
+        &mut self,
+        id: String,
+    ) -> Result<(), CoreError> {
+        let backend = self.resolve_backup_backend()?;
+        backend.delete_snapshot_boxed(&id).await?;
+        Ok(())
+    }
+
+    pub(super) fn handle_get_app_directories(&self) -> AppDirectories {
+        AppDirectories {
+            data_dir: self.config_manager.root_dir().to_path_buf(),
+            logs_dir: self.config_manager.logs_dir(),
+            runtime_dir: self.config_manager.runtime_dir(),
+            profiles_dir: self.config_manager.profiles_dir(),
+            overrides_dir: self.config_manager.overrides_dir(),
+            backups_dir: self.config_manager.backups_dir(),
+        }
+    }
+
+    /// Spawns GitHub release check off `run_loop`.
+    pub(super) fn spawn_check_for_updates(
+        &self,
+        reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
+    ) {
+        let checker = Arc::clone(&self.update_checker);
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                checked = checker.check_latest(env!("CARGO_PKG_VERSION")) => checked,
+            };
+            send_reply("check_for_updates", reply, res);
+        });
+    }
+
+    pub(super) async fn handle_reset_default_settings(
+        &mut self,
+        preserve_profiles: bool,
+    ) -> Result<(), CoreError> {
+        let mut next = SyncableConfig::default();
+        if preserve_profiles {
+            next.profiles = self.syncable.profiles.clone();
+            next.active_profile_id = self.syncable.active_profile_id.clone();
+            next.profile_web_page_urls = self.syncable.profile_web_page_urls.clone();
+        } else {
+            let old_profiles = self.syncable.profiles.clone();
+            for entry in &old_profiles {
+                let _ = self.config_manager.remove_profile_files(entry);
+                let _ = self.state_store.remove_profile_metadata(&entry.id);
+            }
+            if self.supervisor.is_running() {
+                let _ = self.handle_stop_kernel().await;
+            }
+        }
+
+        if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
+            let _ = self.disable_os_sysproxy();
+        }
+
+        self.config_manager.save_syncable(&next)?;
+        self.apply_restored_syncable(next).await
+    }
+
+    fn resolve_backup_backend(&self) -> Result<Arc<dyn DynBackupBackend>, CoreError> {
+        if let Some(ref custom) = self.backup_backend {
+            return Ok(Arc::clone(custom));
+        }
+        let backend = build_webdav_backend(&self.local.webdav)?;
+        Ok(Arc::new(backend))
+    }
+
+    pub(super) async fn apply_restored_syncable(
+        &mut self,
+        restored: SyncableConfig,
+    ) -> Result<(), CoreError> {
+        self.syncable = restored;
+
+        if self.syncable.system_proxy_enabled {
+            if let Err(err) = self.apply_os_sysproxy_enabled() {
+                tracing::warn!(error = %err, "failed to re-apply system proxy after config restore");
+            }
+        } else if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
+            let _ = self.disable_os_sysproxy();
+        }
+
+        let active_profile_name =
+            self.syncable
+                .active_profile_id
+                .as_deref()
+                .and_then(|active_id| {
+                    self.syncable
+                        .profiles
+                        .iter()
+                        .find(|entry| entry.id == active_id)
+                        .map(|entry| entry.name.clone())
+                });
+
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+        self.snapshots.publish_profiles(|profiles| {
+            profiles.profiles = self.syncable.profiles.clone();
+            profiles.active_profile_id = self.syncable.active_profile_id.clone();
+            profiles.global_merge_enabled = self.syncable.global_merge_enabled;
+            profiles.global_script_enabled = self.syncable.global_script_enabled;
+            profiles.quick_rules = self.syncable.quick_rules.clone();
+        });
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
+            runtime.mixed_port = self.syncable.mixed_port;
+            runtime.system_proxy_enabled = self.sysproxy_applied;
+            runtime.tun_enabled = self.syncable.tun_enabled;
+            runtime.active_profile_id = self.syncable.active_profile_id.clone();
+            runtime.active_profile_name = active_profile_name;
+        });
+
+        let new_secret = (self.syncable.external_controller.enabled
+            && !self.syncable.external_controller.secret.is_empty())
+        .then(|| self.syncable.external_controller.secret.clone());
+
+        if let Err(err) = self.sync_hotkeys_with_os() {
+            tracing::warn!(error = %err, "failed to re-sync global hotkeys after config restore");
+        }
+
+        if self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+            && self.syncable.profiles.iter().any(|p| p.id == active_id)
+        {
+            let _ = self
+                .compile_reload_and_refresh_active(&active_id, Some(new_secret))
+                .await?;
+        } else {
+            self.kernel.set_secret(new_secret);
+        }
+
+        Ok(())
+    }
+
+    fn capture_diagnostic_input(&self) -> DiagnosticBuildInput {
+        let snap = self.snapshots.snapshot();
+        DiagnosticBuildInput {
+            syncable: self.syncable.clone(),
+            local: self.local.clone(),
+            runtime_dir: self.config_manager.runtime_dir(),
+            logs_dir: self.config_manager.logs_dir(),
+            kernel_running: snap.runtime.kernel_running,
+            kernel_version: snap.runtime.kernel_version.clone(),
+            proxy_mode: snap.runtime.proxy_mode,
+            mixed_port: snap.runtime.mixed_port,
+            system_proxy_enabled: snap.runtime.system_proxy_enabled,
+            tun_enabled: snap.runtime.tun_enabled,
+            service_status: snap.runtime.service_status.clone(),
+            active_profile_id: snap.runtime.active_profile_id.clone(),
+            active_profile_name: snap.runtime.active_profile_name.clone(),
+            has_control_endpoint: snap.runtime.control_endpoint.is_some(),
+            active_connections_count: snap.activity.connections.len(),
+            closed_connections_count: snap.activity.closed_connections.len(),
+            rules_count: snap.activity.rules.len(),
+            logs: (*snap.activity.logs).clone(),
+        }
+    }
+
+    pub(super) async fn handle_build_diagnostic_preview(
+        &mut self,
+    ) -> Result<DiagnosticPreview, CoreError> {
+        let input = self.capture_diagnostic_input();
+        tokio::task::spawn_blocking(move || build_diagnostic_preview(input))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
+    }
+
+    pub(super) async fn handle_export_diagnostic_bundle(
+        &mut self,
+        output_path: PathBuf,
+    ) -> Result<(), CoreError> {
+        let input = self.capture_diagnostic_input();
+        tokio::task::spawn_blocking(move || {
+            let preview = build_diagnostic_preview(input)?;
+            write_diagnostic_bundle_zip(&preview, &output_path)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)?
+    }
+
+    pub(super) fn handle_trim_idle_memory(&self) -> bool {
+        let snap = self.snapshots.snapshot();
+        if !snap.activity.connections.is_empty() || !snap.activity.rules.is_empty() {
+            self.snapshots.publish_activity(|activity| {
+                if !activity.connections.is_empty() {
+                    activity.connections = Arc::new(Vec::new());
+                }
+                if !activity.rules.is_empty() {
+                    activity.rules = Arc::new(Vec::new());
+                }
+            });
+        }
+        trim_process_working_set()
+    }
+}
+
+fn build_webdav_backend(cfg: &WebDavConfig) -> Result<WebDavBackend, CoreError> {
+    if cfg.url.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "WebDAV server URL must be configured first".into(),
+        ));
+    }
+    let endpoint = WebDavEndpoint::new(
+        cfg.url.clone(),
+        cfg.username.clone(),
+        cfg.password.clone(),
+        cfg.remote_dir.clone(),
+    );
+    Ok(WebDavBackend::new(endpoint)?)
+}
+
+fn resolve_backup_passphrase(
+    override_pass: Option<&str>,
+    configured_pass: &str,
+) -> Result<String, CoreError> {
+    let chosen = override_pass
+        .filter(|s| !s.is_empty())
+        .unwrap_or(configured_pass);
+    if chosen.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "backup encryption passphrase must not be empty".into(),
+        ));
+    }
+    Ok(chosen.to_owned())
+}

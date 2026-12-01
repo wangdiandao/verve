@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::subscription::read_response_bytes_capped;
 
 const EXIT_IP_TIMEOUT: Duration = Duration::from_secs(8);
 const EXIT_IP_USER_AGENT: &str = concat!("Verve/", env!("CARGO_PKG_VERSION"));
+const MAX_EXIT_IP_BODY_BYTES: usize = 1024 * 1024;
 
 /// Default ordered HTTPS endpoints probed on-demand until one yields a valid egress IP.
 pub const DEFAULT_EXIT_IP_ENDPOINTS: &[&str] = &[
@@ -171,8 +173,7 @@ async fn probe_single_endpoint(
         ));
     }
 
-    let bytes = resp
-        .bytes()
+    let bytes = read_response_bytes_capped(resp, MAX_EXIT_IP_BODY_BYTES)
         .await
         .map_err(|err| format!("failed to read response body from `{endpoint}`: {err}"))?;
 

@@ -156,7 +156,10 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
     assert_eq!(backend.snapshot(), original);
     assert!(!runtime_dir.join("sysproxy_takeover.json").exists());
     assert!(!handle_2.snapshot().runtime.system_proxy_enabled);
-    assert!(!handle_2.snapshot().settings.syncable.system_proxy_enabled);
+    assert!(
+        handle_2.snapshot().settings.syncable.system_proxy_enabled,
+        "desired system_proxy_enabled intent must survive crash heal while applied OS state is false"
+    );
 
     // Cleanly stop coordinator 1 before testing clean shutdown on coordinator 2.
     bus_keepalive
@@ -164,7 +167,8 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
         .await
         .expect("clean up coordinator 1");
 
-    // Enabling and cleanly shutting down must also restore original proxy settings.
+    // Enabling and cleanly shutting down must restore original OS proxy settings WITHOUT
+    // erasing the user's persisted `syncable.system_proxy_enabled = true` intent on disk.
     handle_2
         .bus()
         .set_system_proxy(true)
@@ -175,6 +179,14 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
     handle_2.shutdown().await.expect("clean shutdown");
     assert_eq!(backend.snapshot(), original);
     assert!(!runtime_dir.join("sysproxy_takeover.json").exists());
+    let persisted = ConfigManager::open(dir.path())
+        .expect("reopen config manager")
+        .load_syncable()
+        .expect("reload syncable");
+    assert!(
+        persisted.system_proxy_enabled,
+        "clean shutdown must preserve desired system_proxy_enabled intent on disk"
+    );
 }
 
 #[tokio::test]

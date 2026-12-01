@@ -1,4 +1,4 @@
-//! Remote subscription fetching, response header parsing, and YAML validation.
+//! Remote subscription fetching, response header parsing, deep-link parsing, and YAML validation.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,6 +12,9 @@ use crate::error::CoreError;
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(20);
 const SUBSCRIPTION_USER_AGENT: &str = concat!("Verve/", env!("CARGO_PKG_VERSION"), " (clash.meta)");
 const MAX_PROFILE_ID_LEN: usize = 32;
+
+/// Maximum permitted HTTP response body size when downloading a remote subscription (`16 MiB`).
+pub const MAX_SUBSCRIPTION_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parsed traffic usage and expiration metadata from the `subscription-userinfo` response header.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -35,6 +38,36 @@ pub struct FetchedSubscription {
     pub suggested_name: Option<String>,
     /// Optional subscription traffic/expiration metadata extracted from `subscription-userinfo`.
     pub usage: Option<SubscriptionUserInfo>,
+}
+
+/// Extended remote subscription fetch result carrying optional CVR-compatible header metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedSubscriptionDetails {
+    /// Core validated YAML payload, name hint, and traffic usage.
+    pub subscription: FetchedSubscription,
+    /// Optional automatic update interval in minutes converted from `profile-update-interval` (hours).
+    pub update_interval_mins: Option<u32>,
+    /// Optional provider homepage URL extracted from `profile-web-page-url`.
+    pub web_page_url: Option<String>,
+}
+
+impl From<FetchedSubscription> for FetchedSubscriptionDetails {
+    fn from(subscription: FetchedSubscription) -> Self {
+        Self {
+            subscription,
+            update_interval_mins: None,
+            web_page_url: None,
+        }
+    }
+}
+
+/// Parsed `clash://` or `clash-verge://` deep-link subscription import request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepLinkImportRequest {
+    /// Target `http://` or `https://` subscription URL decoded from the `url` query parameter.
+    pub url: String,
+    /// Optional human-readable profile display name decoded from the `name` query parameter.
+    pub name: Option<String>,
 }
 
 /// HTTP request options applied when downloading a remote subscription profile.
@@ -77,12 +110,27 @@ pub trait SubscriptionFetcher: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
         self.fetch(url)
     }
+
+    /// Fetches a remote subscription document along with extended CVR metadata headers
+    /// (`profile-update-interval`, `profile-web-page-url`).
+    fn fetch_detailed_with_options<'a>(
+        &'a self,
+        url: &'a str,
+        options: &'a FetchOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscriptionDetails, CoreError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let subscription = self.fetch_with_options(url, options).await?;
+            Ok(FetchedSubscriptionDetails::from(subscription))
+        })
+    }
 }
 
 /// Production [`SubscriptionFetcher`] backed by `reqwest` over `rustls-tls`.
 ///
-/// The default HTTP client is initialized lazily on first use so desktop cold start
-/// pays zero TLS/root-certificate setup cost.
+/// The default direct HTTP client is initialized lazily on first use with `.no_proxy()` so
+/// desktop cold start pays zero TLS/root-certificate setup cost and direct fetches never loop
+/// through the OS system proxy.
 #[derive(Debug, Clone)]
 pub struct ReqwestSubscriptionFetcher {
     client: Arc<OnceLock<reqwest::Client>>,
@@ -95,7 +143,7 @@ impl Default for ReqwestSubscriptionFetcher {
 }
 
 impl ReqwestSubscriptionFetcher {
-    /// Creates a new [`ReqwestSubscriptionFetcher`] with a lazy 20s-timeout client and Mihomo-compatible User-Agent.
+    /// Creates a new [`ReqwestSubscriptionFetcher`] with a lazy 20s-timeout direct client and Mihomo-compatible User-Agent.
     pub fn new() -> Self {
         Self {
             client: Arc::new(OnceLock::new()),
@@ -107,6 +155,7 @@ impl ReqwestSubscriptionFetcher {
             reqwest::Client::builder()
                 .timeout(SUBSCRIPTION_TIMEOUT)
                 .user_agent(SUBSCRIPTION_USER_AGENT)
+                .no_proxy()
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
@@ -133,6 +182,8 @@ impl ReqwestSubscriptionFetcher {
                 CoreError::Subscription(format!("invalid local proxy `{proxy_url}`: {err}"))
             })?;
             builder = builder.proxy(proxy);
+        } else {
+            builder = builder.no_proxy();
         }
 
         builder
@@ -158,8 +209,20 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
         options: &'a FetchOptions,
     ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
         Box::pin(async move {
+            let detailed = self.fetch_detailed_with_options(url, options).await?;
+            Ok(detailed.subscription)
+        })
+    }
+
+    fn fetch_detailed_with_options<'a>(
+        &'a self,
+        url: &'a str,
+        options: &'a FetchOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscriptionDetails, CoreError>> + Send + 'a>>
+    {
+        Box::pin(async move {
             let trimmed = url.trim();
-            if !is_supported_subscription_url(trimmed) {
+            if !is_supported_http_url(trimmed) {
                 return Err(CoreError::InvalidInput(
                     "subscription URL must start with http:// or https://".into(),
                 ));
@@ -179,27 +242,74 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
             }
 
             let headers = response.headers();
-            let userinfo_header = header_to_str(headers, "subscription-userinfo");
+            let userinfo_header = header_to_str(headers, "subscription-userinfo")
+                .or_else(|| header_to_str(headers, "x-oss-meta-subscription-userinfo"));
             let profile_title = header_to_str(headers, "profile-title");
             let content_disposition = header_to_str(headers, "content-disposition");
+            let update_interval_mins = header_to_str(headers, "profile-update-interval")
+                .and_then(parse_profile_update_interval_mins);
+            let web_page_url =
+                header_to_str(headers, "profile-web-page-url").and_then(parse_profile_web_page_url);
 
             let usage = userinfo_header.and_then(parse_subscription_userinfo);
             let suggested_name = infer_profile_name(trimmed, profile_title, content_disposition);
 
-            let raw_yaml = response
-                .text()
+            let bytes = read_response_bytes_capped(response, MAX_SUBSCRIPTION_BODY_BYTES)
                 .await
-                .map_err(|err| CoreError::Subscription(format!("failed to read body: {err}")))?;
+                .map_err(CoreError::Subscription)?;
+            let raw_yaml = String::from_utf8(bytes).map_err(|err| {
+                CoreError::Subscription(format!("subscription response is not valid UTF-8: {err}"))
+            })?;
 
             validate_profile_yaml(&raw_yaml)?;
 
-            Ok(FetchedSubscription {
-                raw_yaml,
-                suggested_name,
-                usage,
+            Ok(FetchedSubscriptionDetails {
+                subscription: FetchedSubscription {
+                    raw_yaml,
+                    suggested_name,
+                    usage,
+                },
+                update_interval_mins,
+                web_page_url,
             })
         })
     }
+}
+
+/// Reads an HTTP response body incrementally while enforcing a strict maximum byte ceiling.
+pub(crate) async fn read_response_bytes_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(declared_len) = response.content_length()
+        && declared_len > max_bytes as u64
+    {
+        return Err(format!(
+            "response body size ({declared_len} bytes) exceeds limit of {max_bytes} bytes"
+        ));
+    }
+
+    let initial_cap = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| format!("failed to read response body: {err}"))?
+    {
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(format!(
+                "response body exceeded maximum allowed size of {max_bytes} bytes"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
 }
 
 fn header_to_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
@@ -210,10 +320,92 @@ fn header_to_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Opt
         .filter(|s| !s.is_empty())
 }
 
-fn is_supported_subscription_url(url: &str) -> bool {
+pub(crate) fn is_supported_http_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     (lower.starts_with("http://") && url.len() > "http://".len())
         || (lower.starts_with("https://") && url.len() > "https://".len())
+}
+
+/// Parses a `profile-update-interval` header (integer hours) into update interval minutes.
+pub fn parse_profile_update_interval_mins(header: &str) -> Option<u32> {
+    let hours = header.trim().parse::<u32>().ok()?;
+    if hours == 0 {
+        return None;
+    }
+    hours.checked_mul(60)
+}
+
+/// Validates and normalizes a `profile-web-page-url` HTTP header value (`http://` or `https://`).
+pub fn parse_profile_web_page_url(header: &str) -> Option<String> {
+    let trimmed = header.trim();
+    is_supported_http_url(trimmed).then(|| trimmed.to_owned())
+}
+
+/// Parses a `clash://install-config?url=...&name=...` or `clash-verge://install-config?...`
+/// deep-link URL into a validated [`DeepLinkImportRequest`].
+pub fn parse_deep_link_import_url(raw: &str) -> Result<DeepLinkImportRequest, CoreError> {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(CoreError::InvalidInput(
+            "deep-link URL must include a scheme (`clash://` or `clash-verge://`)".into(),
+        ));
+    };
+
+    if !scheme.eq_ignore_ascii_case("clash") && !scheme.eq_ignore_ascii_case("clash-verge") {
+        return Err(CoreError::InvalidInput(format!(
+            "unsupported deep-link scheme `{scheme}`"
+        )));
+    }
+
+    let (authority_and_path, query) = rest.split_once('?').ok_or_else(|| {
+        CoreError::InvalidInput("deep-link URL is missing query parameters".into())
+    })?;
+    let action = authority_and_path.trim_matches('/');
+    if !action.eq_ignore_ascii_case("install-config") {
+        return Err(CoreError::InvalidInput(format!(
+            "unsupported deep-link action `{action}` (expected `install-config`)"
+        )));
+    }
+
+    let query = query.split('#').next().unwrap_or(query);
+    let mut subscription_url: Option<String> = None;
+    let mut name: Option<String> = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_query_component(raw_key);
+        let val = decode_query_component(raw_val);
+        let val_trimmed = val.trim();
+        if val_trimmed.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("url") {
+            subscription_url = Some(val_trimmed.to_owned());
+        } else if key.eq_ignore_ascii_case("name") {
+            name = Some(val_trimmed.to_owned());
+        }
+    }
+
+    let url = subscription_url.ok_or_else(|| {
+        CoreError::InvalidInput("deep-link URL is missing required `url` parameter".into())
+    })?;
+    if !is_supported_http_url(&url) {
+        return Err(CoreError::InvalidInput(
+            "deep-link `url` parameter must start with http:// or https://".into(),
+        ));
+    }
+
+    Ok(DeepLinkImportRequest { url, name })
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let plus_as_space = raw.replace('+', " ");
+    percent_decode_str(&plus_as_space)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// Parses a Clash/Mihomo `subscription-userinfo` HTTP header value.
@@ -504,6 +696,44 @@ mod tests {
         assert_eq!(unlimited.expire_unix_secs, None);
 
         assert_eq!(parse_subscription_userinfo("unrelated=abc"), None);
+    }
+
+    #[test]
+    fn parses_cvr_update_interval_and_web_page_url_headers() {
+        assert_eq!(parse_profile_update_interval_mins("24"), Some(1440));
+        assert_eq!(parse_profile_update_interval_mins(" 6 "), Some(360));
+        assert_eq!(parse_profile_update_interval_mins("0"), None);
+        assert_eq!(parse_profile_update_interval_mins("abc"), None);
+
+        assert_eq!(
+            parse_profile_web_page_url(" https://panel.example.com/user "),
+            Some("https://panel.example.com/user".into())
+        );
+        assert_eq!(parse_profile_web_page_url("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn parses_clash_and_clash_verge_deep_link_urls() {
+        let req = parse_deep_link_import_url(
+            "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fsub%3Ftoken%3Dabc&name=Work%20VPN",
+        )
+        .expect("valid clash:// deep link must parse");
+        assert_eq!(req.url, "https://sub.example.com/sub?token=abc");
+        assert_eq!(req.name.as_deref(), Some("Work VPN"));
+
+        let req2 = parse_deep_link_import_url(
+            "CLASH-VERGE://install-config?url=http%3A%2F%2Flocal.sub%2Fcfg.yaml",
+        )
+        .expect("valid clash-verge:// deep link must parse");
+        assert_eq!(req2.url, "http://local.sub/cfg.yaml");
+        assert_eq!(req2.name, None);
+
+        assert!(parse_deep_link_import_url("https://example.com").is_err());
+        assert!(parse_deep_link_import_url("clash://unknown?url=https://a.example").is_err());
+        assert!(
+            parse_deep_link_import_url("clash://install-config?url=file:///etc/passwd").is_err()
+        );
+        assert!(parse_deep_link_import_url("clash://install-config?name=NoUrl").is_err());
     }
 
     #[test]

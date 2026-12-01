@@ -1,0 +1,284 @@
+//! Local backup, WebDAV sync, log cleanup, updates, diagnostics, memory trim, and shutdown commands.
+
+use std::path::PathBuf;
+
+use tokio::sync::oneshot;
+use verve_config::WebDavConfig;
+use verve_sync::BackupMeta;
+
+use crate::commands::{AppCommand, AppDirectories, CommandBus};
+use crate::diagnostics::DiagnosticPreview;
+use crate::error::CoreError;
+use crate::updater::UpdateCheckResult;
+
+/// Maintenance, backup, sync, diagnostics, and shutdown commands processed by [`crate::AppCoordinator`].
+#[derive(Debug)]
+pub enum MaintenanceCommand {
+    /// Immediately prunes rotated log files older than the configured retention period.
+    CleanupLogsNow {
+        /// Optional reply channel receiving the count of deleted expired log files.
+        reply: Option<oneshot::Sender<Result<usize, CoreError>>>,
+    },
+    /// Exports an encrypted backup archive of the syncable domain to `dest_path`.
+    ExportLocalBackup {
+        /// Destination `.verve-backup` file path.
+        dest_path: PathBuf,
+        /// Encryption passphrase used for Argon2id + AES-256-GCM.
+        passphrase: String,
+        /// Optional reply channel receiving [`BackupMeta`].
+        reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
+    },
+    /// Decrypts and restores a local `.verve-backup` archive into the syncable domain.
+    RestoreLocalBackup {
+        /// Source `.verve-backup` file path.
+        src_path: PathBuf,
+        /// Decryption passphrase.
+        passphrase: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Validates and persists machine-local WebDAV configuration in `local.toml`.
+    UpdateWebDavSettings {
+        /// Updated machine-local WebDAV settings.
+        webdav: WebDavConfig,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Tests connectivity and authentication against the supplied WebDAV endpoint.
+    TestWebDavConnection {
+        /// Candidate WebDAV settings to probe.
+        webdav: WebDavConfig,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Creates an encrypted syncable backup snapshot and uploads it to the WebDAV backend.
+    WebDavBackupNow {
+        /// Optional passphrase overriding `local.webdav.backup_passphrase`.
+        passphrase: Option<String>,
+        /// Optional reply channel receiving the uploaded [`BackupMeta`].
+        reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
+    },
+    /// Lists remote backup snapshots from the configured WebDAV backend sorted newest-first.
+    WebDavListSnapshots {
+        /// Optional reply channel receiving available [`BackupMeta`] entries.
+        reply: Option<oneshot::Sender<Result<Vec<BackupMeta>, CoreError>>>,
+    },
+    /// Downloads, decrypts, and restores a remote WebDAV backup snapshot by `id`.
+    WebDavRestoreSnapshot {
+        /// Remote snapshot identifier to restore.
+        id: String,
+        /// Optional passphrase overriding `local.webdav.backup_passphrase`.
+        passphrase: Option<String>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Deletes a remote WebDAV backup snapshot by `id`.
+    WebDavDeleteSnapshot {
+        /// Remote snapshot identifier to delete.
+        id: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Returns managed application directory paths (`data`, `logs`, `runtime`, `profiles`, etc.).
+    GetAppDirectories {
+        /// Optional reply channel receiving [`AppDirectories`].
+        reply: Option<oneshot::Sender<Result<AppDirectories, CoreError>>>,
+    },
+    /// Checks upstream GitHub Releases for a newer version of Verve.
+    CheckForUpdates {
+        /// Optional reply channel receiving [`UpdateCheckResult`].
+        reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
+    },
+    /// Builds a sanitized in-memory diagnostic preview without writing to disk.
+    BuildDiagnosticPreview {
+        /// Optional reply channel receiving [`DiagnosticPreview`].
+        reply: Option<oneshot::Sender<Result<DiagnosticPreview, CoreError>>>,
+    },
+    /// Atomically exports a sanitized diagnostic `.zip` bundle to `output_path`.
+    ExportDiagnosticBundle {
+        /// Destination `.zip` archive path.
+        output_path: PathBuf,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Releases transient `ActivitySlice::connections` and `ActivitySlice::rules` caches
+    /// (preserving closed connection history) and hints the OS to trim the process working set.
+    TrimIdleMemory {
+        /// Optional reply channel receiving whether the OS accepted the working-set trim request.
+        reply: Option<oneshot::Sender<Result<bool, CoreError>>>,
+    },
+    /// Cancels telemetry streams, stops the kernel if running, and exits the coordinator loop.
+    Shutdown {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+}
+
+impl CommandBus {
+    /// Prunes rotated log files older than the configured retention period.
+    pub async fn cleanup_logs_now(&self) -> Result<usize, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::CleanupLogsNow { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Exports an encrypted backup archive of the syncable domain to `dest_path`.
+    pub async fn export_local_backup(
+        &self,
+        dest_path: impl Into<PathBuf>,
+        passphrase: impl Into<String>,
+    ) -> Result<BackupMeta, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::ExportLocalBackup {
+                dest_path: dest_path.into(),
+                passphrase: passphrase.into(),
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Decrypts and restores a local `.verve-backup` archive into the syncable domain.
+    pub async fn restore_local_backup(
+        &self,
+        src_path: impl Into<PathBuf>,
+        passphrase: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::RestoreLocalBackup {
+                src_path: src_path.into(),
+                passphrase: passphrase.into(),
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Validates and persists machine-local WebDAV configuration in `local.toml`.
+    pub async fn update_webdav_settings(&self, webdav: WebDavConfig) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::UpdateWebDavSettings {
+                webdav,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Probes WebDAV server connectivity and authentication.
+    pub async fn test_webdav_connection(&self, webdav: WebDavConfig) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::TestWebDavConnection {
+                webdav,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Packs, encrypts, and uploads a new backup snapshot to WebDAV.
+    pub async fn webdav_backup_now(
+        &self,
+        passphrase: Option<String>,
+    ) -> Result<BackupMeta, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::WebDavBackupNow {
+                passphrase,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Lists available remote snapshots from the configured WebDAV backend.
+    pub async fn webdav_list_snapshots(&self) -> Result<Vec<BackupMeta>, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::WebDavListSnapshots { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Downloads, decrypts, and restores a remote WebDAV snapshot by `id`.
+    pub async fn webdav_restore_snapshot(
+        &self,
+        id: impl Into<String>,
+        passphrase: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::WebDavRestoreSnapshot {
+                id: id.into(),
+                passphrase,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Deletes a remote WebDAV snapshot by `id`.
+    pub async fn webdav_delete_snapshot(&self, id: impl Into<String>) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::WebDavDeleteSnapshot {
+                id: id.into(),
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Queries Verve's managed application directory paths.
+    pub async fn get_app_directories(&self) -> Result<AppDirectories, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::GetAppDirectories { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Checks upstream GitHub Releases for a newer Verve version.
+    pub async fn check_for_updates(&self) -> Result<UpdateCheckResult, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::CheckForUpdates { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Builds a sanitized in-memory diagnostic preview for user inspection prior to export.
+    pub async fn build_diagnostic_preview(&self) -> Result<DiagnosticPreview, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::BuildDiagnosticPreview {
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Atomically builds and writes a sanitized diagnostic `.zip` bundle to `output_path`.
+    pub async fn export_diagnostic_bundle(
+        &self,
+        output_path: impl Into<PathBuf>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::ExportDiagnosticBundle {
+                output_path: output_path.into(),
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Clears transient active connections and rules caches and hints the OS to trim the working set.
+    pub async fn trim_idle_memory(&self) -> Result<bool, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::TrimIdleMemory { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Gracefully shuts down telemetry streams, any running kernel, and the coordinator loop.
+    pub async fn shutdown(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::Shutdown { reply: Some(reply) })
+        })
+        .await
+    }
+}

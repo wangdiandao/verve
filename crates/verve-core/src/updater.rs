@@ -2,11 +2,13 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::subscription::read_response_bytes_capped;
 
 /// Default GitHub Releases API endpoint for Verve.
 pub const DEFAULT_GITHUB_RELEASES_URL: &str =
@@ -16,6 +18,8 @@ pub const DEFAULT_GITHUB_RELEASES_URL: &str =
 pub const DEFAULT_GITHUB_RELEASES_PAGE: &str = "https://github.com/wangdiandao/verve/releases";
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_UPDATE_BODY_BYTES: usize = 1024 * 1024;
+const DEFAULT_UPDATE_USER_AGENT: &str = concat!("verve/", env!("CARGO_PKG_VERSION"));
 
 /// Result of checking for a newer Verve release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,11 +48,15 @@ pub trait UpdateChecker: Send + Sync + 'static {
 }
 
 /// Production [`UpdateChecker`] querying GitHub's `/releases/latest` REST API.
+///
+/// Reuses a lazily initialized `reqwest::Client` across checks to avoid repeatedly loading
+/// TLS roots on every invocation.
 #[derive(Debug, Clone)]
 pub struct GitHubUpdateChecker {
     api_url: String,
     fallback_page_url: String,
     timeout: Duration,
+    client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl Default for GitHubUpdateChecker {
@@ -57,6 +65,7 @@ impl Default for GitHubUpdateChecker {
             api_url: DEFAULT_GITHUB_RELEASES_URL.to_owned(),
             fallback_page_url: DEFAULT_GITHUB_RELEASES_PAGE.to_owned(),
             timeout: UPDATE_CHECK_TIMEOUT,
+            client: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -68,6 +77,16 @@ impl GitHubUpdateChecker {
             api_url: api_url.into(),
             ..Self::default()
         }
+    }
+
+    fn http_client(&self) -> &reqwest::Client {
+        self.client.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(self.timeout)
+                .user_agent(DEFAULT_UPDATE_USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
     }
 }
 
@@ -86,17 +105,12 @@ impl UpdateChecker for GitHubUpdateChecker {
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             let current = strip_v_prefix(current_version).to_owned();
-            let client = reqwest::Client::builder()
-                .timeout(self.timeout)
-                .user_agent(format!("verve/{current}"))
-                .build()
-                .map_err(|err| {
-                    CoreError::UpdateCheck(format!("failed to initialize HTTP client: {err}"))
-                })?;
+            let client = self.http_client();
 
             let resp = client
                 .get(&self.api_url)
                 .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", format!("verve/{current}"))
                 .send()
                 .await
                 .map_err(|err| {
@@ -123,9 +137,11 @@ impl UpdateChecker for GitHubUpdateChecker {
                 )));
             }
 
-            let bytes = resp.bytes().await.map_err(|err| {
-                CoreError::UpdateCheck(format!("failed to read release response body: {err}"))
-            })?;
+            let bytes = read_response_bytes_capped(resp, MAX_UPDATE_BODY_BYTES)
+                .await
+                .map_err(|err| {
+                    CoreError::UpdateCheck(format!("failed to read release response body: {err}"))
+                })?;
             let payload: GitHubReleasePayload = serde_json::from_slice(&bytes).map_err(|err| {
                 CoreError::UpdateCheck(format!("failed to parse release response JSON: {err}"))
             })?;

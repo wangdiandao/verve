@@ -309,165 +309,108 @@ impl SnapshotStore {
     /// Mutates only [`RuntimeSlice`], increments its revision, preserves the other five `Arc`
     /// slice pointers, and broadcasts [`DomainKind::Runtime`].
     pub fn publish_runtime(&self, mutate: impl FnOnce(&mut RuntimeSlice)) -> Revision {
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("snapshot write lock poisoned");
-        let current = self.inner.load_full();
-        let mut next_slice = (*current.runtime).clone();
-        mutate(&mut next_slice);
-        let revision = current.runtime.revision + 1;
-        next_slice.revision = revision;
-
-        let next = AppSnapshot {
-            runtime: Arc::new(next_slice),
-            telemetry: Arc::clone(&current.telemetry),
-            proxies: Arc::clone(&current.proxies),
-            profiles: Arc::clone(&current.profiles),
-            activity: Arc::clone(&current.activity),
-            settings: Arc::clone(&current.settings),
-        };
-        self.commit_and_notify(next, DomainKind::Runtime, revision)
+        self.publish_domain(DomainKind::Runtime, |next| {
+            let mut slice = (*next.runtime).clone();
+            mutate(&mut slice);
+            let rev = next.runtime.revision + 1;
+            slice.revision = rev;
+            next.runtime = Arc::new(slice);
+            rev
+        })
     }
 
     /// Mutates only [`TelemetrySlice`], increments its revision, preserves the other five `Arc`
     /// slice pointers, and broadcasts [`DomainKind::Telemetry`].
     pub fn publish_telemetry(&self, mutate: impl FnOnce(&mut TelemetrySlice)) -> Revision {
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("snapshot write lock poisoned");
-        let current = self.inner.load_full();
-        let mut next_slice = (*current.telemetry).clone();
-        mutate(&mut next_slice);
-        let revision = current.telemetry.revision + 1;
-        next_slice.revision = revision;
-
-        let next = AppSnapshot {
-            runtime: Arc::clone(&current.runtime),
-            telemetry: Arc::new(next_slice),
-            proxies: Arc::clone(&current.proxies),
-            profiles: Arc::clone(&current.profiles),
-            activity: Arc::clone(&current.activity),
-            settings: Arc::clone(&current.settings),
-        };
-        self.commit_and_notify(next, DomainKind::Telemetry, revision)
+        self.publish_domain(DomainKind::Telemetry, |next| {
+            let mut slice = (*next.telemetry).clone();
+            mutate(&mut slice);
+            let rev = next.telemetry.revision + 1;
+            slice.revision = rev;
+            next.telemetry = Arc::new(slice);
+            rev
+        })
     }
 
     /// Mutates only [`ProxiesSlice`], increments its revision, preserves the other five `Arc`
     /// slice pointers, and broadcasts [`DomainKind::Proxies`].
     pub fn publish_proxies(&self, mutate: impl FnOnce(&mut ProxiesSlice)) -> Revision {
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("snapshot write lock poisoned");
-        let current = self.inner.load_full();
-        let mut next_slice = (*current.proxies).clone();
-        mutate(&mut next_slice);
-        let revision = current.proxies.revision + 1;
-        next_slice.revision = revision;
-
-        let next = AppSnapshot {
-            runtime: Arc::clone(&current.runtime),
-            telemetry: Arc::clone(&current.telemetry),
-            proxies: Arc::new(next_slice),
-            profiles: Arc::clone(&current.profiles),
-            activity: Arc::clone(&current.activity),
-            settings: Arc::clone(&current.settings),
-        };
-        self.commit_and_notify(next, DomainKind::Proxies, revision)
+        self.publish_domain(DomainKind::Proxies, |next| {
+            let mut slice = (*next.proxies).clone();
+            mutate(&mut slice);
+            let rev = next.proxies.revision + 1;
+            slice.revision = rev;
+            next.proxies = Arc::new(slice);
+            rev
+        })
     }
 
     /// Mutates only [`ProfilesSlice`], increments its revision, preserves the other five `Arc`
     /// slice pointers, and broadcasts [`DomainKind::Profiles`].
     pub fn publish_profiles(&self, mutate: impl FnOnce(&mut ProfilesSlice)) -> Revision {
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("snapshot write lock poisoned");
-        let current = self.inner.load_full();
-        let mut next_slice = (*current.profiles).clone();
-        mutate(&mut next_slice);
-        let revision = current.profiles.revision + 1;
-        next_slice.revision = revision;
-
-        let next = AppSnapshot {
-            runtime: Arc::clone(&current.runtime),
-            telemetry: Arc::clone(&current.telemetry),
-            proxies: Arc::clone(&current.proxies),
-            profiles: Arc::new(next_slice),
-            activity: Arc::clone(&current.activity),
-            settings: Arc::clone(&current.settings),
-        };
-        self.commit_and_notify(next, DomainKind::Profiles, revision)
+        self.publish_domain(DomainKind::Profiles, |next| {
+            let mut slice = (*next.profiles).clone();
+            mutate(&mut slice);
+            let rev = next.profiles.revision + 1;
+            slice.revision = rev;
+            next.profiles = Arc::new(slice);
+            rev
+        })
     }
 
     /// Mutates only [`ActivitySlice`], increments its revision and any changed sub-field revisions,
     /// preserves untouched `Arc` collections and the other five `Arc` slice pointers, and broadcasts
     /// [`DomainKind::Activity`].
     pub fn publish_activity(&self, mutate: impl FnOnce(&mut ActivitySlice)) -> Revision {
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("snapshot write lock poisoned");
-        let current = self.inner.load_full();
-        let mut next_slice = (*current.activity).clone();
-        mutate(&mut next_slice);
+        self.publish_domain(DomainKind::Activity, |next| {
+            let prev = Arc::clone(&next.activity);
+            let mut slice = (*prev).clone();
+            mutate(&mut slice);
 
-        if !Arc::ptr_eq(&current.activity.connections, &next_slice.connections) {
-            next_slice.connections_rev += 1;
-        }
-        if !Arc::ptr_eq(
-            &current.activity.closed_connections,
-            &next_slice.closed_connections,
-        ) {
-            next_slice.closed_connections_rev += 1;
-        }
-        if !Arc::ptr_eq(&current.activity.rules, &next_slice.rules)
-            || !Arc::ptr_eq(&current.activity.rule_providers, &next_slice.rule_providers)
-        {
-            next_slice.rules_rev += 1;
-        }
-        if !Arc::ptr_eq(&current.activity.logs, &next_slice.logs) {
-            next_slice.logs_rev += 1;
-        }
+            if !Arc::ptr_eq(&prev.connections, &slice.connections) {
+                slice.connections_rev += 1;
+            }
+            if !Arc::ptr_eq(&prev.closed_connections, &slice.closed_connections) {
+                slice.closed_connections_rev += 1;
+            }
+            if !Arc::ptr_eq(&prev.rules, &slice.rules)
+                || !Arc::ptr_eq(&prev.rule_providers, &slice.rule_providers)
+            {
+                slice.rules_rev += 1;
+            }
+            if !Arc::ptr_eq(&prev.logs, &slice.logs) {
+                slice.logs_rev += 1;
+            }
 
-        let revision = current.activity.revision + 1;
-        next_slice.revision = revision;
-
-        let next = AppSnapshot {
-            runtime: Arc::clone(&current.runtime),
-            telemetry: Arc::clone(&current.telemetry),
-            proxies: Arc::clone(&current.proxies),
-            profiles: Arc::clone(&current.profiles),
-            activity: Arc::new(next_slice),
-            settings: Arc::clone(&current.settings),
-        };
-        self.commit_and_notify(next, DomainKind::Activity, revision)
+            let rev = prev.revision + 1;
+            slice.revision = rev;
+            next.activity = Arc::new(slice);
+            rev
+        })
     }
 
     /// Mutates only [`SettingsSlice`], increments its revision, preserves the other five `Arc`
     /// slice pointers, and broadcasts [`DomainKind::Settings`].
     pub fn publish_settings(&self, mutate: impl FnOnce(&mut SettingsSlice)) -> Revision {
-        let _guard = self
-            .write_lock
-            .lock()
-            .expect("snapshot write lock poisoned");
-        let current = self.inner.load_full();
-        let mut next_slice = (*current.settings).clone();
-        mutate(&mut next_slice);
-        let revision = current.settings.revision + 1;
-        next_slice.revision = revision;
+        self.publish_domain(DomainKind::Settings, |next| {
+            let mut slice = (*next.settings).clone();
+            mutate(&mut slice);
+            let rev = next.settings.revision + 1;
+            slice.revision = rev;
+            next.settings = Arc::new(slice);
+            rev
+        })
+    }
 
-        let next = AppSnapshot {
-            runtime: Arc::clone(&current.runtime),
-            telemetry: Arc::clone(&current.telemetry),
-            proxies: Arc::clone(&current.proxies),
-            profiles: Arc::clone(&current.profiles),
-            activity: Arc::clone(&current.activity),
-            settings: Arc::new(next_slice),
-        };
-        self.commit_and_notify(next, DomainKind::Settings, revision)
+    fn publish_domain(
+        &self,
+        domain: DomainKind,
+        update: impl FnOnce(&mut AppSnapshot) -> Revision,
+    ) -> Revision {
+        let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut next = (*self.inner.load_full()).clone();
+        let revision = update(&mut next);
+        self.commit_and_notify(next, domain, revision)
     }
 
     fn commit_and_notify(

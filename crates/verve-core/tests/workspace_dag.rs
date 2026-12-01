@@ -1,7 +1,8 @@
-//! Verifies the Cargo workspace unidirectional dependency DAG and headless UI-isolation boundaries.
+//! Verifies the Cargo workspace unidirectional dependency DAG, direct & transitive headless
+//! UI-isolation boundaries, and vertical feature-slice import isolation.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -46,32 +47,45 @@ const HEADLESS_CRATES: &[&str] = &[
 
 const FORBIDDEN_UI_DEPS: &[&str] = &[
     "gpui",
+    "gpui-pre",
+    "gpui_platform",
+    "gpui-pre-platform",
     "gpui-base",
     "gpui-material",
+    "gpui-material-symbols",
     "verve-ui-kit",
     "verve-editor",
     "verve-app",
 ];
 
-fn load_workspace_metadata() -> Value {
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+const FEATURE_SLICES: &[&str] = &["overview", "proxies", "profiles", "activity", "settings"];
+
+/// Temporary legacy allowlist for pre-Wave-2 cross-feature imports in `verve-app` that are being
+/// eliminated in parallel by the UI decoupling wave. Any *new* cross-feature import fails CI.
+const LEGACY_CROSS_FEATURE_ALLOWLIST: &[(&str, &str)] = &[
+    ("activity/mod.rs", "settings"),
+    ("settings/diagnostics_sheet.rs", "activity"),
+];
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("verve-core must live under <workspace>/crates/verve-core")
-        .join("Cargo.toml");
+        .to_path_buf()
+}
 
+fn load_workspace_metadata(no_deps: bool) -> Value {
+    let manifest_path = workspace_root().join("Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(&manifest_path)
-        .output()
-        .expect("failed to execute `cargo metadata`");
+    let mut cmd = Command::new(cargo);
+    cmd.arg("metadata");
+    if no_deps {
+        cmd.arg("--no-deps");
+    }
+    cmd.args(["--format-version", "1", "--manifest-path"])
+        .arg(&manifest_path);
+    let output = cmd.output().expect("failed to execute `cargo metadata`");
 
     assert!(
         output.status.success(),
@@ -84,7 +98,7 @@ fn load_workspace_metadata() -> Value {
 
 #[test]
 fn workspace_dag_matches_architecture_and_is_headless_safe() {
-    let metadata = load_workspace_metadata();
+    let metadata = load_workspace_metadata(true);
     let packages = metadata["packages"]
         .as_array()
         .expect("`metadata.packages` must be an array");
@@ -180,7 +194,7 @@ fn workspace_dag_matches_architecture_and_is_headless_safe() {
         "workspace internal dependency graph must be acyclic"
     );
 
-    // 3. Headless crates must never depend on GPUI or UI crates.
+    // 3. Direct check: Headless crates must never depend on GPUI or UI crates.
     for headless in HEADLESS_CRATES {
         let deps = &all_deps_by_crate[*headless];
         for forbidden in FORBIDDEN_UI_DEPS {
@@ -188,6 +202,146 @@ fn workspace_dag_matches_architecture_and_is_headless_safe() {
                 !deps.contains(*forbidden),
                 "headless crate `{headless}` must not depend on `{forbidden}`"
             );
+        }
+    }
+}
+
+#[test]
+fn headless_crates_have_no_transitive_ui_dependencies() {
+    let metadata = load_workspace_metadata(false);
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("`metadata.packages` must be an array");
+    let resolve_nodes = metadata["resolve"]["nodes"]
+        .as_array()
+        .expect("`metadata.resolve.nodes` must be an array");
+
+    let mut id_to_name: BTreeMap<String, String> = BTreeMap::new();
+    let mut name_to_id: BTreeMap<String, String> = BTreeMap::new();
+    for pkg in packages {
+        let id = pkg["id"].as_str().expect("pkg id").to_owned();
+        let name = pkg["name"].as_str().expect("pkg name").to_owned();
+        id_to_name.insert(id.clone(), name.clone());
+        if HEADLESS_CRATES.contains(&name.as_str()) {
+            name_to_id.insert(name, id);
+        }
+    }
+
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for node in resolve_nodes {
+        let id = node["id"].as_str().expect("node id").to_owned();
+        let deps = node["dependencies"]
+            .as_array()
+            .expect("node dependencies")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        adj.insert(id, deps);
+    }
+
+    for headless in HEADLESS_CRATES {
+        let root_id = name_to_id
+            .get(*headless)
+            .unwrap_or_else(|| panic!("headless crate `{headless}` missing from resolve graph"));
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        queue.push_back(root_id.clone());
+        visited.insert(root_id.clone());
+
+        while let Some(curr) = queue.pop_front() {
+            if let Some(pkg_name) = id_to_name.get(&curr) {
+                for forbidden in FORBIDDEN_UI_DEPS {
+                    assert_ne!(
+                        pkg_name.as_str(),
+                        *forbidden,
+                        "headless crate `{headless}` must not transitively depend on UI crate `{forbidden}`"
+                    );
+                }
+            }
+            if let Some(children) = adj.get(&curr) {
+                for child in children {
+                    if visited.insert(child.clone()) {
+                        queue.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verve_app_feature_slices_do_not_cross_import_other_features() {
+    let features_root = workspace_root()
+        .join("crates")
+        .join("verve-app")
+        .join("src")
+        .join("features");
+    if !features_root.is_dir() {
+        return;
+    }
+
+    let mut violations = Vec::new();
+    for &feature in FEATURE_SLICES {
+        let feature_dir = features_root.join(feature);
+        if !feature_dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&feature_dir, &mut rs_files);
+
+        for file in rs_files {
+            let content = std::fs::read_to_string(&file).expect("read feature .rs file");
+            let rel_path = file
+                .strip_prefix(&features_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for &other in FEATURE_SLICES {
+                    if other == feature {
+                        continue;
+                    }
+                    let needle = format!("crate::features::{other}");
+                    if trimmed.contains(&needle) {
+                        let is_allowlisted = LEGACY_CROSS_FEATURE_ALLOWLIST.iter().any(
+                            |&(allowed_rel, allowed_target)| {
+                                allowed_rel == rel_path && allowed_target == other
+                            },
+                        );
+                        if !is_allowlisted {
+                            violations.push(format!(
+                                "{rel_path}:{} imports `{needle}` across feature boundary `{feature}` -> `{other}`",
+                                idx + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "forbidden cross-feature imports detected:\n{}",
+        violations.join("\n")
+    );
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
         }
     }
 }

@@ -3,6 +3,7 @@
 mod commands;
 mod coordinator;
 mod diagnostics;
+mod dynamic_kernel;
 mod error;
 mod exit_ip;
 mod service_ipc;
@@ -12,13 +13,16 @@ mod telemetry;
 mod updater;
 
 pub use commands::{
-    AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
-    OverrideCompileReport, OverrideTarget, ServiceControlAction,
+    ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
+    KernelCommand, MaintenanceCommand, OverrideCompileReport, OverrideTarget, ProfileCommand,
+    ProxyCommand, ServiceControlAction, SettingsCommand,
 };
 pub use coordinator::{
     AppCoordinator, CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder,
+    resolve_default_mihomo_kernel,
 };
 pub use diagnostics::{DiagnosticPreview, format_logs_text, sanitize_log_text};
+pub use dynamic_kernel::DynamicMihomoKernel;
 pub use error::CoreError;
 pub use exit_ip::{
     DEFAULT_EXIT_IP_ENDPOINTS, ExitIpInfo, ExitIpLookup, ReqwestExitIpLookup, StaticExitIpLookup,
@@ -33,8 +37,10 @@ pub use snapshot::{
     Revision, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
-    FetchOptions, FetchedSubscription, ReqwestSubscriptionFetcher, SubscriptionFetcher,
-    SubscriptionUserInfo, generate_profile_id, infer_profile_name, parse_subscription_userinfo,
+    DeepLinkImportRequest, FetchOptions, FetchedSubscription, FetchedSubscriptionDetails,
+    MAX_SUBSCRIPTION_BODY_BYTES, ReqwestSubscriptionFetcher, SubscriptionFetcher,
+    SubscriptionUserInfo, generate_profile_id, infer_profile_name, parse_deep_link_import_url,
+    parse_profile_update_interval_mins, parse_profile_web_page_url, parse_subscription_userinfo,
     validate_profile_yaml,
 };
 pub use telemetry::{
