@@ -1,6 +1,6 @@
 //! Editor language definitions, editing rules, and `gpui-base` [`LanguageProvider`] registration.
 
-use std::collections::HashMap;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -42,10 +42,17 @@ impl EditorLanguage {
 
     /// Resolves a language name or common alias (`yaml`, `yml`, `javascript`, `js`), case-insensitively.
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "yaml" | "yml" => Some(Self::Yaml),
-            "javascript" | "js" | "mjs" | "cjs" => Some(Self::JavaScript),
-            _ => None,
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("yaml") || trimmed.eq_ignore_ascii_case("yml") {
+            Some(Self::Yaml)
+        } else if trimmed.eq_ignore_ascii_case("javascript")
+            || trimmed.eq_ignore_ascii_case("js")
+            || trimmed.eq_ignore_ascii_case("mjs")
+            || trimmed.eq_ignore_ascii_case("cjs")
+        {
+            Some(Self::JavaScript)
+        } else {
+            None
         }
     }
 
@@ -81,24 +88,17 @@ pub fn init(cx: &mut App) {
 }
 
 struct VerveLanguageProvider {
-    defaults: HashMap<&'static str, Rc<LanguageConfig>>,
-    fallback: Rc<LanguageConfig>,
+    yaml: OnceCell<Rc<LanguageConfig>>,
+    javascript: OnceCell<Rc<LanguageConfig>>,
+    fallback: OnceCell<Rc<LanguageConfig>>,
 }
 
 impl VerveLanguageProvider {
     fn new() -> Self {
-        let mut defaults = HashMap::with_capacity(2);
-        defaults.insert(
-            EditorLanguage::Yaml.as_str(),
-            Rc::new(yaml_language_config()),
-        );
-        defaults.insert(
-            EditorLanguage::JavaScript.as_str(),
-            Rc::new(javascript_language_config()),
-        );
         Self {
-            defaults,
-            fallback: Rc::new(LanguageConfig::default()),
+            yaml: OnceCell::new(),
+            javascript: OnceCell::new(),
+            fallback: OnceCell::new(),
         }
     }
 }
@@ -113,11 +113,20 @@ impl LanguageProvider for VerveLanguageProvider {
     }
 
     fn config(&self, name: &str) -> Rc<LanguageConfig> {
-        let canonical = EditorLanguage::from_name(name).map(EditorLanguage::as_str);
-        canonical
-            .and_then(|key| self.defaults.get(key))
-            .unwrap_or(&self.fallback)
-            .clone()
+        match EditorLanguage::from_name(name) {
+            Some(EditorLanguage::Yaml) => self
+                .yaml
+                .get_or_init(|| Rc::new(yaml_language_config()))
+                .clone(),
+            Some(EditorLanguage::JavaScript) => self
+                .javascript
+                .get_or_init(|| Rc::new(javascript_language_config()))
+                .clone(),
+            None => self
+                .fallback
+                .get_or_init(|| Rc::new(LanguageConfig::default()))
+                .clone(),
+        }
     }
 
     fn syntax_context_provider(&self, name: &str) -> Option<Rc<dyn SyntaxContextProvider>> {
@@ -214,5 +223,60 @@ mod tests {
         assert!(provider.syntax_context_provider("yaml").is_some());
         assert!(provider.syntax_context_provider("js").is_some());
         assert!(provider.syntax_context_provider("unknown").is_none());
+    }
+
+    #[test]
+    fn initializes_language_configs_lazily_on_demand() {
+        let provider = VerveLanguageProvider::new();
+        assert!(provider.yaml.get().is_none());
+        assert!(provider.javascript.get().is_none());
+        assert!(provider.fallback.get().is_none());
+
+        // Name normalization does not force any regex or LanguageConfig initialization.
+        assert_eq!(provider.language_name("  YML ").as_ref(), "yaml");
+        assert_eq!(provider.language_name("mjs").as_ref(), "javascript");
+        assert!(provider.yaml.get().is_none());
+        assert!(provider.javascript.get().is_none());
+        assert!(provider.fallback.get().is_none());
+
+        // Requesting YAML initializes only the YAML config and caches the Rc.
+        let yaml_first = provider.config("yaml");
+        assert!(provider.yaml.get().is_some());
+        assert!(provider.javascript.get().is_none());
+        assert!(provider.fallback.get().is_none());
+        let yaml_second = provider.config("YML");
+        assert!(Rc::ptr_eq(&yaml_first, &yaml_second));
+        assert!(
+            yaml_first
+                .indentation_rules
+                .as_ref()
+                .and_then(|rules| rules.decrease_indent_pattern.as_ref())
+                .is_some_and(|re| re.is_match("  }"))
+        );
+
+        // Requesting JavaScript initializes only the JS config and caches the Rc.
+        let js_first = provider.config("javascript");
+        assert!(provider.javascript.get().is_some());
+        assert!(provider.fallback.get().is_none());
+        let js_second = provider.config("cjs");
+        assert!(Rc::ptr_eq(&js_first, &js_second));
+        assert!(
+            js_first
+                .indentation_rules
+                .as_ref()
+                .and_then(|rules| rules.decrease_indent_pattern.as_ref())
+                .is_some_and(|re| re.is_match("  ])"))
+        );
+
+        // Unknown languages lazily initialize and reuse the default fallback config.
+        let fallback_first = provider.config("toml");
+        assert!(provider.fallback.get().is_some());
+        let fallback_second = provider.config("plain");
+        assert!(Rc::ptr_eq(&fallback_first, &fallback_second));
+        assert_eq!(
+            fallback_first.brackets.len(),
+            LanguageConfig::default().brackets.len()
+        );
+        assert!(fallback_first.indentation_rules.is_none());
     }
 }

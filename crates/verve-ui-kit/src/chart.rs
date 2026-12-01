@@ -1,12 +1,14 @@
 //! GPU-accelerated Canvas traffic chart and compact sidebar sparkline.
 
+use std::sync::Arc;
+
 use gpui::{
-    App, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Point, RenderOnce, Styled,
-    Window, canvas, div, point, px,
+    App, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, RenderOnce, Styled, Window,
+    canvas, div, point, px,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::format::format_throughput_bps;
+use crate::format::format_throughput_bps_shared;
 use crate::theme::theme_tokens;
 
 const MIN_SCALE_PEAK_BPS: u64 = 1024;
@@ -88,10 +90,10 @@ pub fn normalize_series(points: &[TrafficDataPoint], capacity: usize) -> Normali
     let peak_f64 = peak_bps as f64;
 
     let pad = capacity.saturating_sub(visible.len());
-    let mut up = vec![0.0_f32; pad];
-    let mut down = vec![0.0_f32; pad];
-    up.reserve(visible.len());
-    down.reserve(visible.len());
+    let mut up = Vec::with_capacity(capacity);
+    let mut down = Vec::with_capacity(capacity);
+    up.resize(pad, 0.0_f32);
+    down.resize(pad, 0.0_f32);
 
     for point in visible {
         let norm_up = ((point.up_bps as f64) / peak_f64).clamp(0.0, 1.0) as f32;
@@ -108,10 +110,93 @@ pub fn normalize_series(points: &[TrafficDataPoint], capacity: usize) -> Normali
     }
 }
 
+/// Normalizes an exact-size cloneable iterator of [`TrafficDataPoint`]s directly into
+/// `[0.0..=1.0]` coordinates across a fixed-width `capacity` window without allocating
+/// an intermediate `Vec<TrafficDataPoint>`.
+///
+/// Useful when reading directly from a ring buffer such as `VecDeque` via `.iter().map(...)`.
+pub fn normalize_series_from_iter<I>(points: I, capacity: usize) -> NormalizedTrafficSeries
+where
+    I: IntoIterator<Item = TrafficDataPoint>,
+    I::IntoIter: ExactSizeIterator + Clone,
+{
+    if capacity == 0 {
+        return NormalizedTrafficSeries {
+            peak_bps: MIN_SCALE_PEAK_BPS,
+            sample_count: 0,
+            up: Vec::new(),
+            down: Vec::new(),
+        };
+    }
+
+    let iter = points.into_iter();
+    let total_len = iter.len();
+    let skip = total_len.saturating_sub(capacity);
+    let visible_len = total_len - skip;
+
+    let max_bps = iter.clone().skip(skip).fold(0_u64, |acc, point| {
+        acc.max(point.up_bps).max(point.down_bps)
+    });
+    let peak_bps = max_bps.max(MIN_SCALE_PEAK_BPS);
+    let peak_f64 = peak_bps as f64;
+
+    let pad = capacity.saturating_sub(visible_len);
+    let mut up = Vec::with_capacity(capacity);
+    let mut down = Vec::with_capacity(capacity);
+    up.resize(pad, 0.0_f32);
+    down.resize(pad, 0.0_f32);
+
+    for point in iter.skip(skip) {
+        let norm_up = ((point.up_bps as f64) / peak_f64).clamp(0.0, 1.0) as f32;
+        let norm_down = ((point.down_bps as f64) / peak_f64).clamp(0.0, 1.0) as f32;
+        up.push(norm_up);
+        down.push(norm_down);
+    }
+
+    NormalizedTrafficSeries {
+        peak_bps,
+        sample_count: visible_len,
+        up,
+        down,
+    }
+}
+
+enum TrafficSeriesSource {
+    Owned(Vec<TrafficDataPoint>),
+    SharedSlice(Arc<[TrafficDataPoint]>),
+    SharedVec(Arc<Vec<TrafficDataPoint>>),
+    Normalized(Arc<NormalizedTrafficSeries>),
+}
+
+enum PaintedSeries {
+    Owned(NormalizedTrafficSeries),
+    Shared(Arc<NormalizedTrafficSeries>),
+}
+
+impl PaintedSeries {
+    fn as_ref(&self) -> &NormalizedTrafficSeries {
+        match self {
+            Self::Owned(series) => series,
+            Self::Shared(series) => series,
+        }
+    }
+}
+
+impl TrafficSeriesSource {
+    fn into_painted(self, capacity: usize) -> PaintedSeries {
+        match self {
+            Self::Owned(points) => PaintedSeries::Owned(normalize_series(&points, capacity)),
+            Self::SharedSlice(points) => PaintedSeries::Owned(normalize_series(&points, capacity)),
+            Self::SharedVec(points) => PaintedSeries::Owned(normalize_series(&points, capacity)),
+            Self::Normalized(series) => PaintedSeries::Shared(series),
+        }
+    }
+}
+
 /// Full-size Material 3 GPU Canvas traffic chart with download/upload curves and optional peak caption.
 #[derive(IntoElement)]
 pub struct TrafficChart {
-    points: Vec<TrafficDataPoint>,
+    source: TrafficSeriesSource,
     window: ChartWindow,
     height: Pixels,
     show_peak_label: bool,
@@ -120,8 +205,63 @@ pub struct TrafficChart {
 impl TrafficChart {
     /// Creates a traffic chart from a slice or vector of throughput samples.
     pub fn new(points: impl Into<Vec<TrafficDataPoint>>) -> Self {
+        Self::with_source(TrafficSeriesSource::Owned(points.into()))
+    }
+
+    /// Creates a traffic chart from a shared slice without copying the underlying samples.
+    pub fn from_shared(points: Arc<[TrafficDataPoint]>) -> Self {
+        Self::with_source(TrafficSeriesSource::SharedSlice(points))
+    }
+
+    /// Creates a traffic chart from a shared `Vec` without copying the underlying samples.
+    pub fn from_arc_vec(points: Arc<Vec<TrafficDataPoint>>) -> Self {
+        Self::with_source(TrafficSeriesSource::SharedVec(points))
+    }
+
+    /// Creates a traffic chart directly from a borrowed slice for `window` without allocating
+    /// an intermediate `Vec<TrafficDataPoint>`.
+    ///
+    /// Because the series is normalized immediately for `window`, subsequent calls to
+    /// [`Self::window`] do not re-normalize it.
+    pub fn from_slice(points: &[TrafficDataPoint], window: ChartWindow) -> Self {
+        let series = normalize_series(points, window.sample_count());
         Self {
-            points: points.into(),
+            source: TrafficSeriesSource::Normalized(Arc::new(series)),
+            window,
+            height: px(140.0),
+            show_peak_label: true,
+        }
+    }
+
+    /// Creates a traffic chart directly from a cloneable exact-size iterator (such as a mapped
+    /// `VecDeque` iterator) without allocating an intermediate `Vec<TrafficDataPoint>`.
+    ///
+    /// Because the series is normalized immediately for `window`, subsequent calls to
+    /// [`Self::window`] do not re-normalize it.
+    pub fn from_iter_window<I>(points: I, window: ChartWindow) -> Self
+    where
+        I: IntoIterator<Item = TrafficDataPoint>,
+        I::IntoIter: ExactSizeIterator + Clone,
+    {
+        let series = normalize_series_from_iter(points, window.sample_count());
+        Self {
+            source: TrafficSeriesSource::Normalized(Arc::new(series)),
+            window,
+            height: px(140.0),
+            show_peak_label: true,
+        }
+    }
+
+    /// Creates a traffic chart from a pre-normalized series, avoiding per-frame normalization.
+    ///
+    /// Subsequent calls to [`Self::window`] do not re-normalize the provided series.
+    pub fn from_normalized(series: impl Into<Arc<NormalizedTrafficSeries>>) -> Self {
+        Self::with_source(TrafficSeriesSource::Normalized(series.into()))
+    }
+
+    fn with_source(source: TrafficSeriesSource) -> Self {
+        Self {
+            source,
             window: ChartWindow::OneMinute,
             height: px(140.0),
             show_peak_label: true,
@@ -150,8 +290,10 @@ impl TrafficChart {
 impl RenderOnce for TrafficChart {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let series = normalize_series(&self.points, self.window.sample_count());
-        let peak_caption = format_throughput_bps(series.peak_bps);
+        let series = self.source.into_painted(self.window.sample_count());
+        let peak_caption = self
+            .show_peak_label
+            .then(|| format_throughput_bps_shared(series.as_ref().peak_bps));
 
         let down_color = tokens.primary;
         let up_color = tokens.tertiary;
@@ -162,7 +304,7 @@ impl RenderOnce for TrafficChart {
             move |bounds, _, window, _cx| {
                 paint_traffic_canvas(
                     bounds,
-                    &series,
+                    series.as_ref(),
                     TrafficCanvasStyle {
                         down_color,
                         up_color,
@@ -187,7 +329,7 @@ impl RenderOnce for TrafficChart {
             .overflow_hidden()
             .child(chart_canvas);
 
-        if self.show_peak_label {
+        if let Some(peak_caption) = peak_caption {
             root = root.child(
                 div()
                     .absolute()
@@ -210,7 +352,7 @@ impl RenderOnce for TrafficChart {
 /// Borderless `40px`-tall mini sparkline for `AppShell`'s sidebar footer telemetry pod.
 #[derive(IntoElement)]
 pub struct MiniSparkline {
-    points: Vec<TrafficDataPoint>,
+    source: TrafficSeriesSource,
     window: ChartWindow,
     height: Pixels,
 }
@@ -218,8 +360,61 @@ pub struct MiniSparkline {
 impl MiniSparkline {
     /// Creates a compact sparkline from a slice or vector of throughput samples.
     pub fn new(points: impl Into<Vec<TrafficDataPoint>>) -> Self {
+        Self::with_source(TrafficSeriesSource::Owned(points.into()))
+    }
+
+    /// Creates a compact sparkline from a shared slice without copying the underlying samples.
+    pub fn from_shared(points: Arc<[TrafficDataPoint]>) -> Self {
+        Self::with_source(TrafficSeriesSource::SharedSlice(points))
+    }
+
+    /// Creates a compact sparkline from a shared `Vec` without copying the underlying samples.
+    pub fn from_arc_vec(points: Arc<Vec<TrafficDataPoint>>) -> Self {
+        Self::with_source(TrafficSeriesSource::SharedVec(points))
+    }
+
+    /// Creates a compact sparkline directly from a borrowed slice for `window` without allocating
+    /// an intermediate `Vec<TrafficDataPoint>`.
+    ///
+    /// Because the series is normalized immediately for `window`, subsequent calls to
+    /// [`Self::window`] do not re-normalize it.
+    pub fn from_slice(points: &[TrafficDataPoint], window: ChartWindow) -> Self {
+        let series = normalize_series(points, window.sample_count());
         Self {
-            points: points.into(),
+            source: TrafficSeriesSource::Normalized(Arc::new(series)),
+            window,
+            height: px(40.0),
+        }
+    }
+
+    /// Creates a compact sparkline directly from a cloneable exact-size iterator (such as a mapped
+    /// `VecDeque` iterator) without allocating an intermediate `Vec<TrafficDataPoint>`.
+    ///
+    /// Because the series is normalized immediately for `window`, subsequent calls to
+    /// [`Self::window`] do not re-normalize it.
+    pub fn from_iter_window<I>(points: I, window: ChartWindow) -> Self
+    where
+        I: IntoIterator<Item = TrafficDataPoint>,
+        I::IntoIter: ExactSizeIterator + Clone,
+    {
+        let series = normalize_series_from_iter(points, window.sample_count());
+        Self {
+            source: TrafficSeriesSource::Normalized(Arc::new(series)),
+            window,
+            height: px(40.0),
+        }
+    }
+
+    /// Creates a compact sparkline from a pre-normalized series, avoiding per-frame normalization.
+    ///
+    /// Subsequent calls to [`Self::window`] do not re-normalize the provided series.
+    pub fn from_normalized(series: impl Into<Arc<NormalizedTrafficSeries>>) -> Self {
+        Self::with_source(TrafficSeriesSource::Normalized(series.into()))
+    }
+
+    fn with_source(source: TrafficSeriesSource) -> Self {
+        Self {
+            source,
             window: ChartWindow::OneMinute,
             height: px(40.0),
         }
@@ -241,7 +436,7 @@ impl MiniSparkline {
 impl RenderOnce for MiniSparkline {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let series = normalize_series(&self.points, self.window.sample_count());
+        let series = self.source.into_painted(self.window.sample_count());
 
         let down_color = tokens.primary;
         let up_color = tokens.tertiary;
@@ -252,7 +447,7 @@ impl RenderOnce for MiniSparkline {
                 move |bounds, _, window, _cx| {
                     paint_traffic_canvas(
                         bounds,
-                        &series,
+                        series.as_ref(),
                         TrafficCanvasStyle {
                             down_color,
                             up_color,
@@ -310,20 +505,24 @@ fn paint_traffic_canvas(
         return;
     }
 
-    let down_points = series_points(&series.down, left, width, bottom, plot_height);
-    let up_points = series_points(&series.up, left, width, bottom, plot_height);
-
-    paint_area_and_stroke(
-        &down_points,
+    let plot = PlotRect {
+        left,
+        width,
         bottom,
+        plot_height,
+    };
+
+    paint_series_area_and_stroke(
+        &series.down,
+        plot,
         style.down_color,
         style.fill_alpha,
         style.stroke_width,
         window,
     );
-    paint_area_and_stroke(
-        &up_points,
-        bottom,
+    paint_series_area_and_stroke(
+        &series.up,
+        plot,
         style.up_color,
         style.fill_alpha * 0.7,
         style.stroke_width,
@@ -331,49 +530,66 @@ fn paint_traffic_canvas(
     );
 }
 
-fn series_points(
-    values: &[f32],
+#[derive(Clone, Copy)]
+struct PlotRect {
     left: f32,
     width: f32,
     bottom: f32,
     plot_height: f32,
-) -> Vec<Point<Pixels>> {
-    if values.len() == 1 {
-        let y = bottom - values[0].clamp(0.0, 1.0) * plot_height;
-        return vec![point(px(left), px(y)), point(px(left + width), px(y))];
-    }
-
-    let denom = (values.len() - 1) as f32;
-    values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let x = left + width * (index as f32 / denom);
-            let y = bottom - value.clamp(0.0, 1.0) * plot_height;
-            point(px(x), px(y))
-        })
-        .collect()
 }
 
-fn paint_area_and_stroke(
-    points: &[Point<Pixels>],
-    baseline_y: f32,
+fn paint_series_area_and_stroke(
+    values: &[f32],
+    plot: PlotRect,
     color: Hsla,
     fill_alpha: f32,
     stroke_width: Pixels,
     window: &mut Window,
 ) {
-    if points.len() < 2 {
+    if values.is_empty() {
         return;
     }
 
+    if values.len() == 1 {
+        let y = plot.bottom - values[0].clamp(0.0, 1.0) * plot.plot_height;
+        let p0 = point(px(plot.left), px(y));
+        let p1 = point(px(plot.left + plot.width), px(y));
+
+        if fill_alpha > 0.0 {
+            let mut fill = PathBuilder::fill();
+            fill.move_to(point(p0.x, px(plot.bottom)));
+            fill.line_to(p0);
+            fill.line_to(p1);
+            fill.line_to(point(p1.x, px(plot.bottom)));
+            fill.close();
+            if let Ok(path) = fill.build() {
+                window.paint_path(path, color.opacity(fill_alpha));
+            }
+        }
+
+        let mut stroke = PathBuilder::stroke(stroke_width);
+        stroke.move_to(p0);
+        stroke.line_to(p1);
+        if let Ok(path) = stroke.build() {
+            window.paint_path(path, color);
+        }
+        return;
+    }
+
+    let denom = (values.len() - 1) as f32;
+    let point_at = |index: usize, value: f32| {
+        let x = plot.left + plot.width * (index as f32 / denom);
+        let y = plot.bottom - value.clamp(0.0, 1.0) * plot.plot_height;
+        point(px(x), px(y))
+    };
+
     if fill_alpha > 0.0 {
         let mut fill = PathBuilder::fill();
-        fill.move_to(point(points[0].x, px(baseline_y)));
-        for &pt in points {
-            fill.line_to(pt);
+        fill.move_to(point(px(plot.left), px(plot.bottom)));
+        for (index, &value) in values.iter().enumerate() {
+            fill.line_to(point_at(index, value));
         }
-        fill.line_to(point(points[points.len() - 1].x, px(baseline_y)));
+        fill.line_to(point(px(plot.left + plot.width), px(plot.bottom)));
         fill.close();
         if let Ok(path) = fill.build() {
             window.paint_path(path, color.opacity(fill_alpha));
@@ -381,9 +597,9 @@ fn paint_area_and_stroke(
     }
 
     let mut stroke = PathBuilder::stroke(stroke_width);
-    stroke.move_to(points[0]);
-    for &pt in &points[1..] {
-        stroke.line_to(pt);
+    stroke.move_to(point_at(0, values[0]));
+    for (index, &value) in values.iter().enumerate().skip(1) {
+        stroke.line_to(point_at(index, value));
     }
     if let Ok(path) = stroke.build() {
         window.paint_path(path, color);
@@ -471,5 +687,83 @@ mod tests {
         assert!((normalized.up[1] - 0.125).abs() < 1e-6);
         assert!((normalized.down[0] - 0.5).abs() < 1e-6);
         assert!((normalized.down[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn normalize_series_from_iter_matches_slice_normalization() {
+        use std::collections::VecDeque;
+
+        let empty: VecDeque<TrafficDataPoint> = VecDeque::new();
+        assert_eq!(
+            normalize_series_from_iter(empty.iter().copied(), 60),
+            normalize_series(&[], 60)
+        );
+        assert_eq!(
+            normalize_series_from_iter(empty.iter().copied(), 0),
+            normalize_series(&[], 0)
+        );
+
+        let samples = vec![
+            TrafficDataPoint {
+                up_bps: 10_000_000,
+                down_bps: 20_000_000,
+            },
+            TrafficDataPoint {
+                up_bps: 512,
+                down_bps: 2_048,
+            },
+            TrafficDataPoint {
+                up_bps: 1_024,
+                down_bps: 4_096,
+            },
+        ];
+        let mut ring = VecDeque::with_capacity(4);
+        ring.push_back(TrafficDataPoint {
+            up_bps: 999,
+            down_bps: 999,
+        });
+        ring.pop_front();
+        ring.extend(samples.iter().copied());
+
+        for cap in [0, 1, 2, 3, 5, 60] {
+            assert_eq!(
+                normalize_series_from_iter(ring.iter().copied(), cap),
+                normalize_series(&samples, cap),
+                "mismatch for capacity {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_and_prenormalized_sources_avoid_extra_normalization() {
+        let samples = vec![
+            TrafficDataPoint {
+                up_bps: 1_024,
+                down_bps: 2_048,
+            },
+            TrafficDataPoint {
+                up_bps: 2_048,
+                down_bps: 4_096,
+            },
+        ];
+        let expected = normalize_series(&samples, ChartWindow::OneMinute.sample_count());
+
+        let shared_slice: Arc<[TrafficDataPoint]> = Arc::from(samples.as_slice());
+        let painted_slice = TrafficSeriesSource::SharedSlice(shared_slice)
+            .into_painted(ChartWindow::OneMinute.sample_count());
+        assert_eq!(painted_slice.as_ref(), &expected);
+
+        let shared_vec = Arc::new(samples.clone());
+        let painted_vec = TrafficSeriesSource::SharedVec(shared_vec)
+            .into_painted(ChartWindow::OneMinute.sample_count());
+        assert_eq!(painted_vec.as_ref(), &expected);
+
+        let shared_normalized = Arc::new(expected.clone());
+        let painted_norm = TrafficSeriesSource::Normalized(Arc::clone(&shared_normalized))
+            .into_painted(ChartWindow::FiveMinutes.sample_count());
+        match painted_norm {
+            PaintedSeries::Shared(arc) => assert!(Arc::ptr_eq(&arc, &shared_normalized)),
+            PaintedSeries::Owned(_) => panic!("pre-normalized source should remain shared"),
+        }
     }
 }
