@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+## 0.0.5 - 2026-12-01
+
 ### Core & Kernel
 
 - Tracked in-flight remote profile refreshes in `ProfilesSlice::refreshing_profile_ids` via an RAII guard in `AppCoordinator::handle_refresh_profile`, keeping refresh state synchronized across views and error/cancellation paths.
