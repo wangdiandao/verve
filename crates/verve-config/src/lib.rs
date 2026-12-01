@@ -4,6 +4,7 @@ mod atomic;
 mod error;
 mod local;
 mod manager;
+mod sanitize;
 mod schema;
 mod state;
 mod syncable;
@@ -12,13 +13,20 @@ pub use atomic::{atomic_write_bytes, atomic_write_str};
 pub use error::ConfigError;
 pub use local::{DEFAULT_WEBDAV_REMOTE_DIR, LocalMachineConfig, WebDavConfig};
 pub use manager::ConfigManager;
-pub use schema::CURRENT_SCHEMA_VERSION;
-pub use state::{ProfileUsage, StateStore};
+pub use sanitize::{
+    REDACTED_PLACEHOLDER, sanitize_url_credentials_and_query, sanitize_yaml_secrets,
+};
+pub use schema::{
+    CURRENT_LOCAL_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, CURRENT_STATE_DB_SCHEMA_VERSION,
+    CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain, backup_path_for_version,
+};
+pub use state::{ProfileUsage, StateDbMigrationRecord, StateStore};
 pub use syncable::{
     DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, DEFAULT_DNS_RAW_YAML,
-    DEFAULT_FAKE_IP_RANGE, DEFAULT_LOG_RETENTION_DAYS, DnsConfig, MAX_DELAY_TEST_TIMEOUT_MS,
-    MAX_LOG_RETENTION_DAYS, MIN_DELAY_TEST_TIMEOUT_MS, ProfileEntry, ProfileSource, SyncableConfig,
-    TunConfig, normalize_locale,
+    DEFAULT_EXTERNAL_CONTROLLER_ADDR, DEFAULT_FAKE_IP_RANGE, DEFAULT_LOG_RETENTION_DAYS, DnsConfig,
+    ExternalControllerConfig, HotkeysConfig, MAX_DELAY_TEST_TIMEOUT_MS, MAX_LOG_RETENTION_DAYS,
+    MIN_DELAY_TEST_TIMEOUT_MS, MIN_EXTERNAL_CONTROLLER_SECRET_LEN, ProfileEntry, ProfileSource,
+    SyncableConfig, TunConfig, normalize_hotkey_shortcut, normalize_locale,
 };
 
 #[cfg(test)]
@@ -99,6 +107,22 @@ mod tests {
                 raw_yaml: DEFAULT_DNS_RAW_YAML.into(),
             },
             log_retention_days: 14,
+            hotkeys: HotkeysConfig {
+                enabled: true,
+                toggle_window: Some("alt + ctrl + v".into()),
+                toggle_system_proxy: Some("Ctrl+Shift+p".into()),
+                toggle_tun: Some("win+alt+t".into()),
+                cycle_proxy_mode: Some("Ctrl+Alt+F5".into()),
+                restart_kernel: Some("   ".into()),
+            },
+            external_controller: ExternalControllerConfig {
+                enabled: true,
+                listen_addr: " 127.0.0.1:19090 ".into(),
+                secret: "verve-strong-secret-2026".into(),
+                cors_allow_origins: vec![" https://yacd.haishan.me ".into(), "".into()],
+                cors_allow_private_network: true,
+            },
+            confirm_on_exit: true,
         };
 
         let encoded = syncable
@@ -121,6 +145,30 @@ mod tests {
         assert_eq!(decoded.mixed_port, 17890);
         assert_eq!(decoded.profiles, syncable.profiles);
         assert_eq!(decoded.quick_rules, syncable.quick_rules);
+        assert!(decoded.hotkeys.enabled);
+        assert_eq!(decoded.hotkeys.toggle_window.as_deref(), Some("Ctrl+Alt+V"));
+        assert_eq!(
+            decoded.hotkeys.toggle_system_proxy.as_deref(),
+            Some("Ctrl+Shift+P")
+        );
+        assert_eq!(decoded.hotkeys.toggle_tun.as_deref(), Some("Win+Alt+T"));
+        assert_eq!(
+            decoded.hotkeys.cycle_proxy_mode.as_deref(),
+            Some("Ctrl+Alt+F5")
+        );
+        assert_eq!(decoded.hotkeys.restart_kernel, None);
+        assert!(decoded.external_controller.enabled);
+        assert_eq!(decoded.external_controller.listen_addr, "127.0.0.1:19090");
+        assert_eq!(
+            decoded.external_controller.secret,
+            "verve-strong-secret-2026"
+        );
+        assert_eq!(
+            decoded.external_controller.cors_allow_origins,
+            vec!["https://yacd.haishan.me"]
+        );
+        assert!(decoded.external_controller.cors_allow_private_network);
+        assert!(decoded.confirm_on_exit);
 
         let local = LocalMachineConfig {
             schema_version: CURRENT_SCHEMA_VERSION,
@@ -178,27 +226,29 @@ mod tests {
         assert!(migrated_local.service_mode_enabled);
         assert_eq!(migrated_local.tun_interface_name.as_deref(), Some("utun9"));
 
-        // Future schema_version > CURRENT_SCHEMA_VERSION is rejected.
-        let future_sync = format!("schema_version = {}\n", CURRENT_SCHEMA_VERSION + 1);
+        // Future schema_version > CURRENT_SYNCABLE_SCHEMA_VERSION is rejected.
+        let future_sync = format!("schema_version = {}\n", CURRENT_SYNCABLE_SCHEMA_VERSION + 1);
         let err = SyncableConfig::from_toml_str(&future_sync)
             .expect_err("future syncable schema must fail");
         assert!(matches!(
             err,
             ConfigError::UnsupportedSchemaVersion {
+                domain: SchemaDomain::Syncable,
                 found,
-                supported: CURRENT_SCHEMA_VERSION
-            } if found == CURRENT_SCHEMA_VERSION + 1
+                max_supported: CURRENT_SYNCABLE_SCHEMA_VERSION
+            } if found == CURRENT_SYNCABLE_SCHEMA_VERSION + 1
         ));
 
-        let future_local = format!("schema_version = {}\n", CURRENT_SCHEMA_VERSION + 5);
+        let future_local = format!("schema_version = {}\n", CURRENT_LOCAL_SCHEMA_VERSION + 5);
         let err_local = LocalMachineConfig::from_toml_str(&future_local)
             .expect_err("future local schema must fail");
         assert!(matches!(
             err_local,
             ConfigError::UnsupportedSchemaVersion {
+                domain: SchemaDomain::Local,
                 found,
-                supported: CURRENT_SCHEMA_VERSION
-            } if found == CURRENT_SCHEMA_VERSION + 5
+                max_supported: CURRENT_LOCAL_SCHEMA_VERSION
+            } if found == CURRENT_LOCAL_SCHEMA_VERSION + 5
         ));
     }
 
@@ -690,5 +740,406 @@ mod tests {
         // Fresh file should not be deleted with retention_days = 7, and 0 disables cleanup.
         assert_eq!(manager.cleanup_expired_logs(7).unwrap(), 0);
         assert_eq!(manager.cleanup_expired_logs(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn hotkeys_validation_normalization_and_conflict_detection() {
+        assert_eq!(
+            normalize_hotkey_shortcut("alt + ctrl + v").unwrap(),
+            "Ctrl+Alt+V"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("control+shift+f12").unwrap(),
+            "Ctrl+Shift+F12"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("super+option+0").unwrap(),
+            "Win+Alt+0"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("opt+spacebar").unwrap(),
+            "Alt+Space"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+bs").unwrap(),
+            "Ctrl+Backspace"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+pgdown").unwrap(),
+            "Ctrl+PageDown"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+arrowup").unwrap(),
+            "Ctrl+Up"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+shift+-").unwrap(),
+            "Ctrl+Shift+Minus"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+`").unwrap(),
+            "Ctrl+Backquote"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("cmd+lbracket").unwrap(),
+            "Win+BracketLeft"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("alt+backslash").unwrap(),
+            "Alt+Backslash"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+apostrophe").unwrap(),
+            "Ctrl+Quote"
+        );
+        assert_eq!(
+            normalize_hotkey_shortcut("ctrl+dot").unwrap(),
+            "Ctrl+Period"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "V",
+            "F5",
+            "Ctrl+Alt",
+            "Ctrl+A+B",
+            "Ctrl++V",
+            "Ctrl+",
+            "+V",
+            "Ctrl+Ctrl+V",
+            "Ctrl+Control+V",
+            "Ctrl+F0",
+            "Ctrl+F13",
+            "Ctrl+F01",
+            "Ctrl+Esc",
+            "Win+Escape",
+            "Ctrl+NotAKey",
+        ] {
+            assert!(
+                normalize_hotkey_shortcut(bad).is_err(),
+                "expected invalid hotkey `{bad}` to be rejected"
+            );
+        }
+
+        // Duplicate normalized bindings across actions are rejected.
+        let mut duplicate = HotkeysConfig {
+            enabled: true,
+            toggle_window: Some("Ctrl+Alt+V".into()),
+            toggle_tun: Some("alt+control+v".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            duplicate.normalize_and_validate(),
+            Err(ConfigError::InvalidField {
+                field: "hotkeys.toggle_tun",
+                ..
+            })
+        ));
+
+        // Default has zero bindings and disabled state.
+        let defaults = HotkeysConfig::default();
+        assert!(!defaults.enabled);
+        assert!(defaults.bindings().is_empty());
+    }
+
+    #[test]
+    fn external_controller_validation_enforces_socket_addr_secret_and_cors() {
+        // Default disabled config validates with empty secret.
+        let mut defaults = ExternalControllerConfig::default();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.listen_addr, DEFAULT_EXTERNAL_CONTROLLER_ADDR);
+        assert!(defaults.secret.is_empty());
+        defaults.normalize_and_validate().unwrap();
+
+        // Enabled with empty secret is rejected.
+        let mut empty_secret = ExternalControllerConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let err = empty_secret.normalize_and_validate().unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidField {
+                field: "external_controller.secret",
+                ..
+            }
+        ));
+
+        // Enabled with short or weak secrets is rejected without echoing the secret.
+        for weak in [
+            "short7",
+            "aaaaaaaa",
+            "00000000",
+            "12345678",
+            "password",
+            " valid-but-padded ",
+        ] {
+            let mut cfg = ExternalControllerConfig {
+                enabled: true,
+                secret: weak.into(),
+                ..Default::default()
+            };
+            let err = cfg.normalize_and_validate().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidField {
+                        field: "external_controller.secret",
+                        ..
+                    }
+                ),
+                "expected weak secret `{weak}` to fail"
+            );
+            assert!(
+                !err.to_string().contains(weak.trim()) || weak.trim().is_empty(),
+                "error message must never echo secret value"
+            );
+        }
+
+        // Invalid socket addresses and port 0 are rejected.
+        for bad_addr in [
+            "localhost:9090",
+            "not-an-addr",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "999.0.0.1:9090",
+        ] {
+            let mut cfg = ExternalControllerConfig {
+                enabled: false,
+                listen_addr: bad_addr.into(),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    cfg.normalize_and_validate(),
+                    Err(ConfigError::InvalidField {
+                        field: "external_controller.listen_addr",
+                        ..
+                    })
+                ),
+                "expected bad listen_addr `{bad_addr}` to fail"
+            );
+        }
+
+        // IPv6 socket address and valid CORS origins succeed.
+        let mut ipv6_ok = ExternalControllerConfig {
+            enabled: true,
+            listen_addr: " [::1]:9091 ".into(),
+            secret: "v3rv3-s3cr3t-k3y!".into(),
+            cors_allow_origins: vec!["*".into(), "https://metacubexd.pages.dev".into()],
+            cors_allow_private_network: true,
+        };
+        ipv6_ok.normalize_and_validate().unwrap();
+        assert_eq!(ipv6_ok.listen_addr, "[::1]:9091");
+
+        // Malformed CORS origin is rejected.
+        let mut bad_cors = ipv6_ok;
+        bad_cors.cors_allow_origins = vec!["ftp://bad.example".into()];
+        assert!(matches!(
+            bad_cors.normalize_and_validate(),
+            Err(ConfigError::InvalidField {
+                field: "external_controller.cors_allow_origins",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reorder_profiles_validates_permutation_and_persists_via_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::open(dir.path()).unwrap();
+
+        let make_profile = |id: &str| ProfileEntry {
+            id: id.into(),
+            name: format!("Profile {id}"),
+            source: ProfileSource::Local,
+            file_name: format!("{id}.yaml"),
+            merge_file_name: None,
+            script_file_name: None,
+        };
+
+        let mut cfg = SyncableConfig {
+            profiles: vec![make_profile("p1"), make_profile("p2"), make_profile("p3")],
+            ..Default::default()
+        };
+
+        // Duplicate ID fails without mutating order.
+        assert!(matches!(
+            cfg.reorder_profiles(&["p1".into(), "p1".into(), "p2".into()]),
+            Err(ConfigError::InvalidField {
+                field: "ordered_ids",
+                ..
+            })
+        ));
+        // Unknown ID fails.
+        assert!(matches!(
+            cfg.reorder_profiles(&["p1".into(), "p2".into(), "ghost".into()]),
+            Err(ConfigError::InvalidField {
+                field: "ordered_ids",
+                ..
+            })
+        ));
+        // Missing ID fails.
+        assert!(matches!(
+            cfg.reorder_profiles(&["p3".into(), "p1".into()]),
+            Err(ConfigError::InvalidField {
+                field: "ordered_ids",
+                ..
+            })
+        ));
+
+        manager.save_syncable(&cfg).unwrap();
+        let reordered = manager
+            .reorder_profiles(&["p3".into(), "p1".into(), "p2".into()])
+            .unwrap();
+        let ids: Vec<&str> = reordered.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["p3", "p1", "p2"]);
+
+        let reloaded = manager.load_syncable().unwrap();
+        let reloaded_ids: Vec<&str> = reloaded.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(reloaded_ids, vec!["p3", "p1", "p2"]);
+    }
+
+    #[test]
+    fn sanitization_redacts_secrets_passwords_passphrases_and_subscription_urls() {
+        let syncable = SyncableConfig {
+            profiles: vec![ProfileEntry {
+                id: "sub1".into(),
+                name: "Private Provider".into(),
+                source: ProfileSource::Remote {
+                    url: "https://sub.secret-provider.example/link/abc?token=TOPSECRET123".into(),
+                    update_interval_mins: Some(60),
+                    use_proxy: false,
+                    user_agent: Some("Verve/0.0.6".into()),
+                    timeout_secs: Some(20),
+                },
+                file_name: "sub1.yaml".into(),
+                merge_file_name: None,
+                script_file_name: None,
+            }],
+            external_controller: ExternalControllerConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:9090".into(),
+                secret: "super-secret-controller-token".into(),
+                cors_allow_origins: vec!["https://dashboard.example".into()],
+                cors_allow_private_network: false,
+            },
+            dns: DnsConfig {
+                enabled: true,
+                nameserver: vec!["https://user:dnspass@dns.example/query?token=dnstoken".into()],
+                raw_yaml: "enable: true\nsecret: raw-yaml-secret\n".into(),
+                ..Default::default()
+            },
+            default_delay_test_url: "https://probe:probepass@probe.example/204?key=secret".into(),
+            ..Default::default()
+        };
+
+        let sanitized_sync_toml = syncable.to_sanitized_toml_string().unwrap();
+        for forbidden in [
+            "secret-provider.example",
+            "TOPSECRET123",
+            "super-secret-controller-token",
+            "dnspass",
+            "dnstoken",
+            "raw-yaml-secret",
+            "probepass",
+        ] {
+            assert!(
+                !sanitized_sync_toml.contains(forbidden),
+                "sanitized settings.toml leaked `{forbidden}`:\n{sanitized_sync_toml}"
+            );
+        }
+        assert!(sanitized_sync_toml.contains(REDACTED_PLACEHOLDER));
+
+        let local = LocalMachineConfig {
+            webdav: WebDavConfig {
+                enabled: true,
+                url: "https://dav.private.example/remote.php/dav/files/alice".into(),
+                username: "alice-secret-user".into(),
+                password: "alice-app-password".into(),
+                remote_dir: "/verve-backups".into(),
+                backup_passphrase: "my-vault-passphrase".into(),
+                auto_sync_interval_mins: Some(30),
+            },
+            ..Default::default()
+        };
+
+        let sanitized_local_toml = local.to_sanitized_toml_string().unwrap();
+        for forbidden in [
+            "dav.private.example",
+            "alice-secret-user",
+            "alice-app-password",
+            "my-vault-passphrase",
+        ] {
+            assert!(
+                !sanitized_local_toml.contains(forbidden),
+                "sanitized local.toml leaked `{forbidden}`:\n{sanitized_local_toml}"
+            );
+        }
+        assert!(sanitized_local_toml.contains("/verve-backups"));
+        assert!(sanitized_local_toml.contains(REDACTED_PLACEHOLDER));
+
+        // Active YAML sanitization scrubs proxy secrets, passwords, UUIDs, and provider URLs.
+        let active_yaml = "\
+mixed-port: 7897
+secret: ctrl-secret-xyz
+proxies:
+  - name: node-a
+    type: vless
+    server: jp.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: proxy-pass-value
+    reality-opts:
+      public-key: pubkey-value
+      short-id: deadbeef
+proxy-providers:
+  provider1:
+    type: http
+    url: https://provider.example/sub?token=provider-token
+    headers:
+      Authorization: Bearer hdr-bearer-token
+";
+        let scrubbed = sanitize_yaml_secrets(active_yaml);
+        for forbidden in [
+            "ctrl-secret-xyz",
+            "11111111-2222-3333-4444-555555555555",
+            "proxy-pass-value",
+            "pubkey-value",
+            "deadbeef",
+            "provider.example",
+            "provider-token",
+            "hdr-bearer-token",
+        ] {
+            assert!(
+                !scrubbed.contains(forbidden),
+                "sanitized YAML leaked `{forbidden}`:\n{scrubbed}"
+            );
+        }
+        assert!(scrubbed.contains("mixed-port: 7897"));
+        assert!(scrubbed.contains("node-a"));
+    }
+
+    #[test]
+    fn state_store_remove_proxy_selection_deletes_single_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+
+        store.set_proxy_selection("p1", "Auto", "tokyo-01").unwrap();
+        store
+            .set_proxy_selection("p1", "Streaming", "sg-01")
+            .unwrap();
+        store.remove_proxy_selection("p1", "Auto").unwrap();
+
+        let selections = store.get_proxy_selections("p1").unwrap();
+        assert!(!selections.contains_key("Auto"));
+        assert_eq!(
+            selections.get("Streaming").map(String::as_str),
+            Some("sg-01")
+        );
+
+        // Removing a non-existent entry is a clean no-op.
+        store.remove_proxy_selection("p1", "NonExistent").unwrap();
     }
 }

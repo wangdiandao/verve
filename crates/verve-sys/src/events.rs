@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::hotkey::HotkeyAction;
+
 /// Default channel capacity for [`OsEventBus`].
 pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 64;
 
-/// Normalized host power, network topology, and single-instance events emitted by platform listeners.
+/// Normalized host power, network topology, single-instance, and global hotkey events emitted by platform listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OsEvent {
     /// The host resumed from sleep or hibernation.
@@ -15,6 +17,8 @@ pub enum OsEvent {
     NetworkChanged,
     /// A secondary application launch requested activating the primary instance window.
     ActivatePrimaryInstance,
+    /// A registered global hotkey was triggered by the user.
+    HotkeyTriggered(HotkeyAction),
 }
 
 /// Broadcast bus for delivering [`OsEvent`] notifications to subscribers.
@@ -60,11 +64,16 @@ mod tests {
         assert_eq!(bus.emit(OsEvent::WakeUp), 2);
         assert_eq!(bus.emit(OsEvent::NetworkChanged), 2);
         assert_eq!(bus.emit(OsEvent::ActivatePrimaryInstance), 2);
+        assert_eq!(
+            bus.emit(OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow)),
+            2
+        );
 
         for expected in [
             OsEvent::WakeUp,
             OsEvent::NetworkChanged,
             OsEvent::ActivatePrimaryInstance,
+            OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow),
         ] {
             assert_eq!(rx1.recv().await.unwrap(), expected);
             assert_eq!(rx2.recv().await.unwrap(), expected);
