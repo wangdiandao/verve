@@ -4,10 +4,11 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -17,6 +18,16 @@ use crate::KernelError;
 
 /// Default maximum number of stderr lines retained in memory per supervised kernel.
 const DEFAULT_STDERR_CAPACITY: usize = 256;
+
+/// PID tracking file written in `work_dir` for [`DirectProcessSupervisor`] orphan cleanup.
+pub const DIRECT_PID_FILE_NAME: &str = "verve-mihomo-direct.pid";
+
+/// Maximum duration to wait for graceful termination on Unix before escalating to `SIGKILL`.
+#[cfg(unix)]
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bounded drain timeout for stdout/stderr reader tasks after child termination or unexpected exit.
+const TASK_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Windows process creation flag suppressing console window flashes on child spawn.
 #[cfg(windows)]
@@ -180,19 +191,63 @@ impl KernelSupervisor {
     }
 
     /// Queries authoritative liveness from the underlying OS child handle or remote service
-    /// daemon, updating cached status for [`Self::Service`] supervisors.
+    /// daemon, updating cached status for [`Self::Service`] supervisors and draining any
+    /// buffered stderr output if a [`Self::Direct`] child exited unexpectedly.
     pub async fn refresh_running(&mut self) -> Result<bool, KernelError> {
         match self {
-            Self::Direct(sup) => Ok(sup.is_running()),
+            Self::Direct(sup) => {
+                let running = sup.is_running();
+                if !running {
+                    sup.drain_output().await;
+                }
+                Ok(running)
+            }
             Self::Service(sup) => sup.refresh_status().await.map(|status| status.running),
         }
     }
 
-    /// Fetches up to `max_lines` trailing output lines from the supervised process, querying the
-    /// remote daemon for [`Self::Service`] and falling back to cached lines on IPC error.
+    /// Returns the active remote control endpoint reported by [`Self::Service`], if any.
+    pub fn ctrl_endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Service(sup) => sup.ctrl_endpoint(),
+        }
+    }
+
+    /// Stages compiled runtime configuration and assets into the service-private runtime directory.
+    ///
+    /// Returns `Ok(None)` for [`Self::Direct`] or when the remote service client does not support
+    /// in-place runtime staging.
+    pub async fn stage_runtime(
+        &self,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> Result<Option<StagedRuntimePaths>, KernelError> {
+        match self {
+            Self::Direct(_) => Ok(None),
+            Self::Service(sup) => sup.stage_runtime(config_path, work_dir).await,
+        }
+    }
+
+    /// Requests an in-place remote restart on [`Self::Service`], updating cached PID state.
+    pub async fn restart_remote(&mut self, config_path: Option<&Path>) -> Result<u32, KernelError> {
+        match self {
+            Self::Direct(_) => Err(KernelError::ServiceUnavailable),
+            Self::Service(sup) => sup.restart(config_path).await,
+        }
+    }
+
+    /// Fetches up to `max_lines` trailing output lines from the supervised process, draining
+    /// any pending crash output for [`Self::Direct`] and querying the remote daemon for
+    /// [`Self::Service`] (falling back to cached lines on IPC error).
     pub async fn refresh_stderr_tail(&self, max_lines: usize) -> Vec<String> {
         match self {
-            Self::Direct(sup) => sup.stderr_tail(max_lines),
+            Self::Direct(sup) => {
+                if !sup.is_running() {
+                    sup.drain_output().await;
+                }
+                sup.stderr_tail(max_lines)
+            }
             Self::Service(sup) => sup
                 .fetch_stderr_tail(max_lines)
                 .await
@@ -201,19 +256,27 @@ impl KernelSupervisor {
     }
 }
 
-#[derive(Debug)]
-struct DirectProcessInner {
-    child: Mutex<Option<Child>>,
-    stderr_ring: Arc<Mutex<StderrRingBuffer>>,
+#[derive(Debug, Default)]
+struct DirectRuntimeState {
+    child: Option<Child>,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
+    draining_tasks: Vec<JoinHandle<()>>,
+    pid_file: Option<PathBuf>,
     #[cfg(windows)]
     job: Option<windows_job::KillOnCloseJob>,
     #[cfg(unix)]
     pgid: Option<i32>,
 }
 
-/// Direct unprivileged child-process supervisor with bounded stderr capture and anti-orphan cleanup.
+#[derive(Debug)]
+struct DirectProcessInner {
+    runtime: Mutex<DirectRuntimeState>,
+    stderr_ring: Arc<Mutex<StderrRingBuffer>>,
+}
+
+/// Direct unprivileged child-process supervisor with bounded stderr capture, graceful stop,
+/// unexpected-exit cleanup, and PID-tracked anti-orphan recovery.
 #[derive(Debug)]
 pub struct DirectProcessSupervisor {
     inner: Box<DirectProcessInner>,
@@ -235,16 +298,32 @@ impl DirectProcessSupervisor {
     pub fn with_stderr_capacity(stderr_capacity: usize) -> Self {
         Self {
             inner: Box::new(DirectProcessInner {
-                child: Mutex::new(None),
+                runtime: Mutex::new(DirectRuntimeState::default()),
                 stderr_ring: Arc::new(Mutex::new(StderrRingBuffer::new(stderr_capacity))),
-                stdout_task: None,
-                stderr_task: None,
-                #[cfg(windows)]
-                job: None,
-                #[cfg(unix)]
-                pgid: None,
             }),
         }
+    }
+
+    /// Cleans up a stale orphaned process recorded in `work_dir/verve-mihomo-direct.pid`
+    /// from an earlier hard crash, after verifying the running process executable matches
+    /// the recorded binary path.
+    ///
+    /// Returns `Ok(Some(pid))` if a stale matching orphan was terminated, or `Ok(None)` if
+    /// no PID file existed, the process already exited, or the PID was recycled by another binary.
+    pub async fn cleanup_stale_orphan(work_dir: &Path) -> Result<Option<u32>, KernelError> {
+        let pid_path = work_dir.join(DIRECT_PID_FILE_NAME);
+        if !pid_path.exists() {
+            return Ok(None);
+        }
+
+        let work_dir_owned = work_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || cleanup_stale_orphan_blocking(&work_dir_owned))
+            .await
+            .map_err(|err| {
+                KernelError::Io(std::io::Error::other(format!(
+                    "orphan cleanup worker failed: {err}"
+                )))
+            })?
     }
 
     /// Spawns `bin_path` with standard kernel flags (`-d <work_dir> -f <config_path>`).
@@ -278,7 +357,27 @@ impl DirectProcessSupervisor {
             return Err(KernelError::AlreadyRunning { pid });
         }
 
-        self.cleanup_finished_tasks().await;
+        // Clean up any finished reader tasks from a prior unexpected exit and terminate any
+        // stale direct orphan left behind in `work_dir` by a previous hard crash.
+        self.drain_output().await;
+        match Self::cleanup_stale_orphan(work_dir).await {
+            Ok(Some(stale_pid)) => {
+                tracing::info!(
+                    stale_pid,
+                    work_dir = %work_dir.display(),
+                    "terminated stale orphaned kernel process before respawn"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    work_dir = %work_dir.display(),
+                    error = %err,
+                    "stale orphan cleanup encountered an error; continuing startup"
+                );
+            }
+        }
+
         self.inner
             .stderr_ring
             .lock()
@@ -334,112 +433,234 @@ impl DirectProcessSupervisor {
         })?;
 
         #[cfg(windows)]
-        {
-            self.inner.job = child.raw_handle().and_then(|handle| {
-                match windows_job::KillOnCloseJob::attach(handle) {
-                    Ok(job) => Some(job),
-                    Err(err) => {
-                        tracing::warn!(
-                            pid,
-                            error = %err,
-                            "failed to attach child process to Windows kill-on-close job object"
-                        );
-                        None
-                    }
+        let (job, recorded_bin) = {
+            let handle = child.raw_handle();
+            let job = handle.and_then(|h| match windows_job::KillOnCloseJob::attach(h) {
+                Ok(job) => Some(job),
+                Err(err) => {
+                    tracing::warn!(
+                        pid,
+                        error = %err,
+                        "failed to attach child process to Windows kill-on-close job object"
+                    );
+                    None
                 }
             });
-        }
+            let resolved = handle
+                .and_then(|h| query_process_image_path(h as windows_sys::Win32::Foundation::HANDLE))
+                .unwrap_or_else(|| bin_path.to_path_buf());
+            (job, resolved)
+        };
 
         #[cfg(unix)]
-        {
-            self.inner.pgid = i32::try_from(pid).ok();
-        }
+        let (pgid, recorded_bin) = {
+            let resolved =
+                std::fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
+            (i32::try_from(pid).ok(), resolved)
+        };
 
-        if let Some(stdout) = child.stdout.take() {
+        let pid_file = write_pid_file(work_dir, pid, &recorded_bin);
+
+        let stdout_task = child.stdout.take().map(|stdout| {
             let ring = Arc::clone(&self.inner.stderr_ring);
-            self.inner.stdout_task = Some(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     ring.lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push_line(line);
                 }
-            }));
-        }
+            })
+        });
 
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|stderr| {
             let ring = Arc::clone(&self.inner.stderr_ring);
-            self.inner.stderr_task = Some(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     ring.lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push_line(line);
                 }
-            }));
+            })
+        });
+
+        {
+            let mut state = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
+            state.child = Some(child);
+            state.stdout_task = stdout_task;
+            state.stderr_task = stderr_task;
+            state.pid_file = pid_file;
+            #[cfg(windows)]
+            {
+                state.job = job;
+            }
+            #[cfg(unix)]
+            {
+                state.pgid = pgid;
+            }
         }
 
-        *self.inner.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
         Ok(pid)
     }
 
-    /// Stops the supervised child process and waits for it and its stderr reader to exit.
+    /// Gracefully stops the supervised child process (waiting briefly before forced termination)
+    /// and drains its stdout/stderr reader tasks so crash/shutdown logs are preserved.
     pub async fn stop(&mut self) -> Result<(), KernelError> {
-        let maybe_child = self
-            .inner
-            .child
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-
+        let maybe_child;
+        let pid_file;
+        let mut tasks_to_drain;
+        #[cfg(windows)]
+        let job;
         #[cfg(unix)]
-        let pgid = self.inner.pgid.take();
-
-        if let Some(mut child) = maybe_child
-            && child.try_wait()?.is_none()
+        let pgid;
         {
+            let mut state = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
+            tasks_to_drain = std::mem::take(&mut state.draining_tasks);
+            if let Some(t) = state.stdout_task.take() {
+                tasks_to_drain.push(t);
+            }
+            if let Some(t) = state.stderr_task.take() {
+                tasks_to_drain.push(t);
+            }
+            maybe_child = state.child.take();
+            pid_file = state.pid_file.take();
+            #[cfg(windows)]
+            {
+                job = state.job.take();
+            }
             #[cfg(unix)]
-            if let Some(pgid) = pgid {
-                // SAFETY: Signaling the isolated child process group `-pgid` terminates descendants.
-                unsafe {
-                    let _ = libc::kill(-pgid, libc::SIGTERM);
+            {
+                pgid = state.pgid.take();
+            }
+        }
+
+        let mut stop_err: Option<KernelError> = None;
+
+        if let Some(mut child) = maybe_child {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    #[cfg(unix)]
+                    {
+                        if let Some(pgid) = pgid {
+                            // SAFETY: Signaling `-pgid` sends graceful SIGTERM to the isolated group.
+                            unsafe {
+                                let _ = libc::kill(-pgid, libc::SIGTERM);
+                            }
+                        } else if let Some(pid) = child.id()
+                            && let Ok(raw_pid) = i32::try_from(pid)
+                        {
+                            unsafe {
+                                let _ = libc::kill(raw_pid, libc::SIGTERM);
+                            }
+                        }
+
+                        match tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, child.wait()).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => stop_err = Some(KernelError::Io(err)),
+                            Err(_) => {
+                                tracing::warn!(
+                                    "child process did not exit within {}s after SIGTERM; escalating to SIGKILL",
+                                    GRACEFUL_STOP_TIMEOUT.as_secs()
+                                );
+                                if let Some(pgid) = pgid {
+                                    unsafe {
+                                        let _ = libc::kill(-pgid, libc::SIGKILL);
+                                    }
+                                }
+                                if let Err(err) = child.kill().await
+                                    && err.kind() != std::io::ErrorKind::InvalidInput
+                                {
+                                    stop_err = Some(KernelError::Io(err));
+                                }
+                                if stop_err.is_none()
+                                    && let Err(err) = child.wait().await
+                                {
+                                    stop_err = Some(KernelError::Io(err));
+                                }
+                            }
+                        }
+                    }
+
+                    #[cfg(windows)]
+                    {
+                        if let Err(err) = child.kill().await
+                            && err.kind() != std::io::ErrorKind::InvalidInput
+                        {
+                            stop_err = Some(KernelError::Io(err));
+                        }
+                        if stop_err.is_none()
+                            && let Err(err) = child.wait().await
+                        {
+                            stop_err = Some(KernelError::Io(err));
+                        }
+                    }
+                }
+                Err(err) => {
+                    stop_err = Some(KernelError::Io(err));
                 }
             }
-            if let Err(err) = child.kill().await
-                && err.kind() != std::io::ErrorKind::InvalidInput
-            {
-                return Err(KernelError::Io(err));
-            }
-            let _ = child.wait().await?;
         }
 
         #[cfg(windows)]
         {
             // Closing the kill-on-close Job Object before awaiting stderr EOF terminates any
-            // descendant processes that may have inherited the stderr pipe handle.
-            self.inner.job = None;
+            // descendant processes that may have inherited the stdout/stderr pipe handles.
+            drop(job);
         }
-        self.cleanup_finished_tasks().await;
+
+        if let Some(path) = pid_file {
+            let _ = std::fs::remove_file(path);
+        }
+
+        drain_task_list(&mut tasks_to_drain).await;
+
+        if let Some(err) = stop_err {
+            return Err(err);
+        }
         Ok(())
     }
 
     /// Returns the OS process ID if the child process is still alive.
+    ///
+    /// If the child has exited unexpectedly, immediately reaps the handle, releases the
+    /// Windows `KillOnCloseJob` / PID file, and stages the stdout/stderr reader tasks for
+    /// bounded draining via [`Self::drain_output`] so crash diagnostics are preserved.
     pub fn pid(&self) -> Option<u32> {
-        let mut guard = self.inner.child.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
         let exited = {
-            let child = guard.as_mut()?;
+            let child = state.child.as_mut()?;
             matches!(child.try_wait(), Ok(Some(_)) | Err(_))
         };
         if exited {
-            *guard = None;
+            reap_exited_state(&mut state);
             return None;
         }
-        guard.as_ref().and_then(Child::id)
+        state.child.as_ref().and_then(Child::id)
     }
 
     /// Returns `true` if the child process is still alive.
     pub fn is_running(&self) -> bool {
         self.pid().is_some()
+    }
+
+    /// Awaits any stdout/stderr reader tasks staged after an unexpected child exit with a
+    /// bounded timeout so buffered crash output flushes cleanly into [`Self::stderr_tail`].
+    pub async fn drain_output(&self) {
+        let mut tasks = {
+            let mut state = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
+            if state.child.is_none() {
+                if let Some(t) = state.stdout_task.take() {
+                    state.draining_tasks.push(t);
+                }
+                if let Some(t) = state.stderr_task.take() {
+                    state.draining_tasks.push(t);
+                }
+            }
+            std::mem::take(&mut state.draining_tasks)
+        };
+        drain_task_list(&mut tasks).await;
     }
 
     /// Returns up to `max_lines` trailing stderr lines ordered oldest-to-newest.
@@ -450,43 +671,326 @@ impl DirectProcessSupervisor {
             .unwrap_or_else(|p| p.into_inner())
             .tail(max_lines)
     }
+}
 
-    async fn cleanup_finished_tasks(&mut self) {
-        for task_slot in [self.inner.stdout_task.take(), self.inner.stderr_task.take()] {
-            if let Some(mut task) = task_slot
-                && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
-                    .await
-                    .is_err()
-            {
-                task.abort();
-                let _ = task.await;
-            }
+fn reap_exited_state(state: &mut DirectRuntimeState) {
+    state.child = None;
+    #[cfg(windows)]
+    {
+        // Drop KillOnCloseJob immediately on unexpected exit so we don't leak job handles
+        // or keep descendant processes alive.
+        state.job = None;
+    }
+    #[cfg(unix)]
+    {
+        state.pgid = None;
+    }
+    if let Some(path) = state.pid_file.take() {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Some(task) = state.stdout_task.take() {
+        state.draining_tasks.push(task);
+    }
+    if let Some(task) = state.stderr_task.take() {
+        state.draining_tasks.push(task);
+    }
+}
+
+async fn drain_task_list(tasks: &mut Vec<JoinHandle<()>>) {
+    for mut task in tasks.drain(..) {
+        if tokio::time::timeout(TASK_DRAIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
         }
     }
 }
 
+fn write_pid_file(work_dir: &Path, pid: u32, bin_path: &Path) -> Option<PathBuf> {
+    let pid_path = work_dir.join(DIRECT_PID_FILE_NAME);
+    let content = format!("pid={pid}\nbin={}\n", bin_path.display());
+    match std::fs::write(&pid_path, content) {
+        Ok(()) => Some(pid_path),
+        Err(err) => {
+            tracing::warn!(
+                path = %pid_path.display(),
+                error = %err,
+                "failed to write direct supervisor PID file"
+            );
+            None
+        }
+    }
+}
+
+fn parse_pid_file(contents: &str) -> Option<(u32, PathBuf)> {
+    let mut pid = None;
+    let mut bin = None;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(raw_pid) = trimmed.strip_prefix("pid=") {
+            pid = raw_pid.trim().parse::<u32>().ok();
+        } else if let Some(raw_bin) = trimmed.strip_prefix("bin=") {
+            let path = raw_bin.trim();
+            if !path.is_empty() {
+                bin = Some(PathBuf::from(path));
+            }
+        }
+    }
+    Some((pid?, bin?))
+}
+
+/// Strips Linux's `" (deleted)"` suffix appended to `/proc/<pid>/exe` when an executable
+/// has been unlinked or replaced on disk while a process is still running.
+fn strip_deleted_exe_suffix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn executable_matches(running_exe: &Path, recorded_bin: &Path) -> bool {
+    let running_normalized = strip_deleted_exe_suffix(running_exe);
+    let running_exe = running_normalized.as_path();
+
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(running_exe),
+        std::fs::canonicalize(recorded_bin),
+    ) && a == b
+    {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        let running_str = running_exe.to_string_lossy();
+        let recorded_str = recorded_bin.to_string_lossy();
+        if running_str.eq_ignore_ascii_case(&recorded_str) {
+            return true;
+        }
+        // Handle bare command names such as `"cmd"` or `"mihomo"` when recorded before resolution.
+        if recorded_bin.components().count() == 1 {
+            let rec_name = recorded_bin
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default();
+            let rec_stem = recorded_bin
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default();
+            let run_name = running_exe
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default();
+            let run_stem = running_exe
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default();
+            return (!rec_name.is_empty() && run_name.eq_ignore_ascii_case(rec_name))
+                || (!rec_stem.is_empty() && run_stem.eq_ignore_ascii_case(rec_stem));
+        }
+        false
+    }
+
+    #[cfg(not(windows))]
+    {
+        if running_exe == recorded_bin {
+            return true;
+        }
+        if recorded_bin.components().count() == 1 {
+            return running_exe.file_name() == recorded_bin.file_name();
+        }
+        false
+    }
+}
+
+#[cfg(windows)]
+fn query_process_image_path(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buf = vec![0u16; 1024];
+    let mut size = u32::try_from(buf.len()).ok()?;
+    // SAFETY: `buf` is valid for `size` UTF-16 code units.
+    let ok = unsafe {
+        windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+            handle,
+            0,
+            buf.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    if ok == 0 || size == 0 {
+        return None;
+    }
+    buf.truncate(size as usize);
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+fn cleanup_stale_orphan_blocking(work_dir: &Path) -> Result<Option<u32>, KernelError> {
+    let pid_path = work_dir.join(DIRECT_PID_FILE_NAME);
+    let contents = match std::fs::read_to_string(&pid_path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(KernelError::Io(err)),
+    };
+
+    let Some((pid, recorded_bin)) = parse_pid_file(&contents) else {
+        let _ = std::fs::remove_file(&pid_path);
+        return Ok(None);
+    };
+
+    if pid == 0 || pid == std::process::id() {
+        let _ = std::fs::remove_file(&pid_path);
+        return Ok(None);
+    }
+
+    let terminated = terminate_verified_orphan(pid, &recorded_bin);
+    let _ = std::fs::remove_file(&pid_path);
+    Ok(terminated.then_some(pid))
+}
+
+#[cfg(windows)]
+fn terminate_verified_orphan(pid: u32, recorded_bin: &Path) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+        WaitForSingleObject,
+    };
+
+    // SAFETY: `OpenProcess` with standard access flags on `pid` returns NULL if the process
+    // does not exist or access is denied.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        return false;
+    }
+
+    let Some(running_exe) = query_process_image_path(handle) else {
+        unsafe { CloseHandle(handle) };
+        return false;
+    };
+
+    if !executable_matches(&running_exe, recorded_bin) {
+        tracing::warn!(
+            pid,
+            running = %running_exe.display(),
+            expected = %recorded_bin.display(),
+            "skipping stale PID cleanup because PID belongs to a different executable"
+        );
+        unsafe { CloseHandle(handle) };
+        return false;
+    }
+
+    // SAFETY: Verified `handle` refers to the expected orphaned kernel binary.
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    if ok != 0 {
+        unsafe {
+            let _ = WaitForSingleObject(handle, 2000);
+        }
+    }
+    unsafe { CloseHandle(handle) };
+    ok != 0
+}
+
+#[cfg(unix)]
+fn query_unix_process_exe(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| strip_deleted_exe_suffix(&p))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let comm = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!comm.is_empty()).then(|| PathBuf::from(comm))
+    }
+}
+
+#[cfg(unix)]
+fn terminate_verified_orphan(pid: u32, recorded_bin: &Path) -> bool {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+    if unsafe { libc::kill(raw_pid, 0) } != 0 {
+        return false;
+    }
+
+    let Some(running_exe) = query_unix_process_exe(pid) else {
+        return false;
+    };
+
+    if !executable_matches(&running_exe, recorded_bin) {
+        tracing::warn!(
+            pid,
+            running = %running_exe.display(),
+            expected = %recorded_bin.display(),
+            "skipping stale PID cleanup because PID belongs to a different executable"
+        );
+        return false;
+    }
+
+    // SAFETY: Verified `raw_pid` matches the expected orphaned kernel binary.
+    if unsafe { libc::kill(raw_pid, libc::SIGTERM) } != 0 {
+        return false;
+    }
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(50));
+        if unsafe { libc::kill(raw_pid, 0) } != 0 {
+            return true;
+        }
+    }
+    unsafe {
+        let _ = libc::kill(raw_pid, libc::SIGKILL);
+    }
+    true
+}
+
 impl Drop for DirectProcessSupervisor {
     fn drop(&mut self) {
+        let mut state = self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(unix)]
-        if let Some(pgid) = self.inner.pgid.take() {
+        if let Some(pgid) = state.pgid.take() {
             // SAFETY: Terminate isolated child process group on supervisor drop.
             unsafe {
                 let _ = libc::kill(-pgid, libc::SIGKILL);
             }
         }
-        if let Some(mut child) = self
-            .inner
-            .child
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
+        if let Some(mut child) = state.child.take() {
             let _ = child.start_kill();
         }
-        if let Some(task) = self.inner.stdout_task.take() {
+        #[cfg(windows)]
+        {
+            state.job = None;
+        }
+        if let Some(path) = state.pid_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(task) = state.stdout_task.take() {
             task.abort();
         }
-        if let Some(task) = self.inner.stderr_task.take() {
+        if let Some(task) = state.stderr_task.take() {
+            task.abort();
+        }
+        for task in state.draining_tasks.drain(..) {
             task.abort();
         }
     }
@@ -501,6 +1005,38 @@ pub struct RemoteKernelStatus {
     pub pid: Option<u32>,
     /// Active control endpoint bound by the supervised kernel, if any.
     pub ctrl_endpoint: Option<String>,
+}
+
+/// Service-private runtime paths returned by [`ServiceIpcClient::stage_runtime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedRuntimePaths {
+    /// Staged configuration file path inside the service-private runtime directory.
+    pub config_path: PathBuf,
+    /// Service-private runtime working directory passed to the kernel via `-d`.
+    pub work_dir: PathBuf,
+}
+
+/// Enriched v2 remote service handshake and kernel supervision metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteServiceInfo {
+    /// Core running/PID/endpoint status of the supervised kernel.
+    pub status: RemoteKernelStatus,
+    /// Negotiated wire protocol version reported by the daemon, if known.
+    pub protocol_version: Option<u16>,
+    /// Semantic version string reported by `verve-service`, if available.
+    pub service_version: Option<String>,
+    /// Whether the remote daemon advertises in-place runtime staging support.
+    pub supports_stage_runtime: bool,
+    /// Whether the remote daemon advertises graceful shutdown support.
+    pub supports_graceful_stop: bool,
+    /// Feature capability tokens advertised during handshake.
+    pub feature_flags: Vec<String>,
+    /// Diagnostic reason captured from the most recent unexpected exit or stop, if any.
+    pub last_exit_reason: Option<String>,
+    /// Number of restarts performed since daemon startup.
+    pub restart_count: u32,
+    /// Path to the currently staged configuration file inside the service-private runtime dir.
+    pub staged_config_path: Option<String>,
 }
 
 /// Dyn-compatible IPC client contract for delegating kernel lifecycle to `verve-service`.
@@ -532,6 +1068,48 @@ pub trait ServiceIpcClient: Send + Sync + 'static {
         &'a self,
         max_lines: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, KernelError>> + Send + 'a>>;
+
+    /// Stages updated config and non-executable assets into the service-private runtime directory
+    /// for zero-downtime hot reload via `PUT /configs?force=true`.
+    ///
+    /// Returns `Ok(None)` by default for clients/mocks that do not implement runtime staging.
+    fn stage_runtime<'a>(
+        &'a self,
+        config_path: &'a Path,
+        work_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<StagedRuntimePaths>, KernelError>> + Send + 'a>>
+    {
+        let _ = (config_path, work_dir);
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Requests the remote privileged daemon to restart the supervised kernel process, optionally
+    /// switching to `config_path`, and returns the restarted PID.
+    fn restart_remote<'a>(
+        &'a self,
+        config_path: Option<&'a Path>,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, KernelError>> + Send + 'a>> {
+        let _ = config_path;
+        Box::pin(async {
+            Err(KernelError::Protocol(
+                "restart_remote is not supported by this service IPC client".into(),
+            ))
+        })
+    }
+
+    /// Queries enriched remote service metadata (protocol/service version, capabilities, exit reason,
+    /// restart count, staged config path) alongside kernel status.
+    fn query_remote_service_info<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteServiceInfo, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let status = self.query_remote_status().await?;
+            Ok(RemoteServiceInfo {
+                status,
+                ..RemoteServiceInfo::default()
+            })
+        })
+    }
 }
 
 struct DaemonIpcInner {
@@ -607,6 +1185,63 @@ impl DaemonIpcSupervisor {
     /// Returns the control endpoint string configured for this supervisor, if non-empty.
     pub fn ctrl_endpoint(&self) -> Option<&str> {
         (!self.inner.ctrl_endpoint.is_empty()).then_some(self.inner.ctrl_endpoint.as_str())
+    }
+
+    /// Updates the control endpoint string used for future remote launches.
+    pub fn set_ctrl_endpoint(&mut self, endpoint: impl Into<String>) {
+        self.inner.ctrl_endpoint = endpoint.into();
+    }
+
+    /// Stages updated config and non-executable assets into the service-private runtime directory.
+    pub async fn stage_runtime(
+        &self,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> Result<Option<StagedRuntimePaths>, KernelError> {
+        let client = self
+            .inner
+            .client
+            .as_ref()
+            .ok_or(KernelError::ServiceUnavailable)?;
+        client.stage_runtime(config_path, work_dir).await
+    }
+
+    /// Delegates in-place restart of the remote kernel process to `verve-service`.
+    pub async fn restart(&mut self, config_path: Option<&Path>) -> Result<u32, KernelError> {
+        let client = self
+            .inner
+            .client
+            .as_ref()
+            .ok_or(KernelError::ServiceUnavailable)?;
+        let pid = client.restart_remote(config_path).await?;
+        self.inner.running = true;
+        self.inner.pid = Some(pid);
+        self.inner
+            .cached_stderr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        Ok(pid)
+    }
+
+    /// Refreshes enriched remote service info and updates cached running/PID/endpoint state.
+    pub async fn query_service_info(&mut self) -> Result<RemoteServiceInfo, KernelError> {
+        let client = self
+            .inner
+            .client
+            .as_ref()
+            .ok_or(KernelError::ServiceUnavailable)?;
+        let info = client.query_remote_service_info().await?;
+        self.inner.running = info.status.running;
+        self.inner.pid = if info.status.running {
+            info.status.pid
+        } else {
+            None
+        };
+        if let Some(endpoint) = &info.status.ctrl_endpoint {
+            self.inner.ctrl_endpoint = endpoint.clone();
+        }
+        Ok(info)
     }
 
     /// Delegates kernel startup to the remote `verve-service` over IPC.
@@ -743,9 +1378,21 @@ mod tests {
         assert!(zero_cap.tail(5).is_empty());
     }
 
+    fn unique_test_work_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "verve-sup-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test work dir");
+        dir
+    }
+
     #[tokio::test]
     async fn direct_supervisor_spawns_captures_stderr_and_stops_cleanly() {
-        let work_dir = std::env::temp_dir();
+        let work_dir = unique_test_work_dir("stop");
         let mut supervisor = DirectProcessSupervisor::with_stderr_capacity(2);
 
         #[cfg(windows)]
@@ -773,6 +1420,7 @@ mod tests {
         assert!(pid > 0);
         assert!(supervisor.is_running());
         assert_eq!(supervisor.pid(), Some(pid));
+        assert!(work_dir.join(DIRECT_PID_FILE_NAME).exists());
 
         // Wait briefly for the spawned shell to flush stderr lines.
         for _ in 0..40 {
@@ -785,6 +1433,7 @@ mod tests {
         supervisor.stop().await.expect("stop should succeed");
         assert!(!supervisor.is_running());
         assert_eq!(supervisor.pid(), None);
+        assert!(!work_dir.join(DIRECT_PID_FILE_NAME).exists());
 
         let tail = supervisor
             .stderr_tail(2)
@@ -792,6 +1441,119 @@ mod tests {
             .map(|line| line.trim().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(tail, vec!["err-2", "err-3"]);
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    async fn direct_supervisor_reaps_unexpected_exit_and_preserves_crash_stderr() {
+        let work_dir = unique_test_work_dir("crash");
+        let mut supervisor = KernelSupervisor::Direct(DirectProcessSupervisor::new());
+
+        #[cfg(windows)]
+        let (bin, args): (&str, Vec<&str>) = (
+            "cmd",
+            vec!["/C", "echo fatal-crash-reason 1>&2 & exit /b 1"],
+        );
+
+        #[cfg(not(windows))]
+        let (bin, args): (&str, Vec<&str>) =
+            ("sh", vec!["-c", "echo fatal-crash-reason >&2; exit 1"]);
+
+        if let KernelSupervisor::Direct(ref mut direct) = supervisor {
+            direct
+                .start_with_args(Path::new(bin), &work_dir, args)
+                .await
+                .expect("fast-failing child should spawn");
+        }
+
+        // Wait for the child to exit unexpectedly.
+        for _ in 0..40 {
+            if !supervisor.refresh_running().await.unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert!(!supervisor.is_running());
+        assert!(
+            !work_dir.join(DIRECT_PID_FILE_NAME).exists(),
+            "PID file must be removed when unexpected exit is reaped"
+        );
+
+        let tail = supervisor.refresh_stderr_tail(10).await;
+        assert!(
+            tail.iter().any(|line| line.contains("fatal-crash-reason")),
+            "crash stderr must be preserved after unexpected exit, got: {tail:?}"
+        );
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_orphan_terminates_matching_process_and_skips_mismatched_pid() {
+        let work_dir = unique_test_work_dir("orphan");
+
+        // 1. Spawn a stray child process and record it in the PID file.
+        #[cfg(windows)]
+        let (bin, args): (&str, Vec<&str>) = ("cmd", vec!["/C", "ping -n 15 127.0.0.1 >NUL"]);
+        #[cfg(not(windows))]
+        let (bin, args): (&str, Vec<&str>) = ("sh", vec!["-c", "sleep 15"]);
+
+        let mut stray = Command::new(bin)
+            .args(&args)
+            .current_dir(&work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stray child");
+        let stray_pid = stray.id().expect("stray pid");
+
+        write_pid_file(&work_dir, stray_pid, Path::new(bin)).expect("write pid file");
+        let killed = DirectProcessSupervisor::cleanup_stale_orphan(&work_dir)
+            .await
+            .expect("orphan cleanup must succeed");
+        assert_eq!(killed, Some(stray_pid));
+        assert!(!work_dir.join(DIRECT_PID_FILE_NAME).exists());
+        let _ = tokio::time::timeout(Duration::from_secs(2), stray.wait()).await;
+
+        // 2. Write a PID file with our own PID or a mismatched binary name -> must NOT kill.
+        write_pid_file(
+            &work_dir,
+            std::process::id(),
+            Path::new("definitely-not-me"),
+        )
+        .expect("write self pid file");
+        let skipped = DirectProcessSupervisor::cleanup_stale_orphan(&work_dir)
+            .await
+            .expect("self PID cleanup must be a safe no-op");
+        assert_eq!(skipped, None);
+        assert!(!work_dir.join(DIRECT_PID_FILE_NAME).exists());
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn executable_matches_strips_linux_deleted_exe_suffix() {
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/local/bin/mihomo (deleted)")),
+            PathBuf::from("/usr/local/bin/mihomo")
+        );
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/local/bin/mihomo")),
+            PathBuf::from("/usr/local/bin/mihomo")
+        );
+        assert!(executable_matches(
+            Path::new("/usr/local/bin/mihomo (deleted)"),
+            Path::new("/usr/local/bin/mihomo")
+        ));
+        assert!(executable_matches(
+            Path::new("/usr/local/bin/mihomo (deleted)"),
+            Path::new("mihomo")
+        ));
+        assert!(!executable_matches(
+            Path::new("/usr/bin/python3 (deleted)"),
+            Path::new("/usr/local/bin/mihomo")
+        ));
     }
 
     #[tokio::test]

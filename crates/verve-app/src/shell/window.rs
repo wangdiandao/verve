@@ -12,13 +12,14 @@ use gpui_material::window_chrome::{
     CaptionButtonLabels, TitleBar, title_bar_window_options_with_height,
 };
 use gpui_material::{
-    ControlSize, Icon, IconButton, IconName, NavigationItem, NavigationItems, NavigationRail,
-    NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone, Snackbar,
-    SnackbarHost,
+    Banner, Button, ControlSize, Icon, IconButton, IconName, NavigationItem, NavigationItems,
+    NavigationRail, NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone,
+    Snackbar, SnackbarHost, Tooltip,
 };
-use verve_core::DomainKind;
+use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
 use verve_core::kernel::TelemetryKind;
+use verve_core::{DomainKind, RuntimeSlice, ServiceControlAction, ServiceStatus};
 use verve_ui_kit::{
     AppearanceMode, ChartWindow, DEFAULT_SEED_ARGB, HealthIndicator, KernelHealthState,
     MiniSparkline, TrafficDataPoint, apply_theme, build_material_theme, format_bytes,
@@ -30,8 +31,8 @@ use crate::features::activity::ActivityView;
 use crate::features::overview::OverviewView;
 use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
-use crate::features::settings::SettingsView;
-use crate::shell::nav::{RouteId, route_registry};
+use crate::features::settings::{SettingsCategory, SettingsView};
+use crate::shell::nav::{RouteId, route_registry, symbol_icon};
 use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
 use crate::shell::update_dialog::{
     AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update, verve_brand_icon,
@@ -157,6 +158,8 @@ pub struct AppShell {
     active_route: RouteId,
     active_view: ActiveRouteView,
     sidebar_collapsed: bool,
+    dismissed_alert_key: Option<String>,
+    alert_action_busy: bool,
     rail_state: Entity<NavigationRailState>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
@@ -238,6 +241,10 @@ impl AppShell {
             window,
             |this, store, ev: &DomainChanged, window, cx| match ev.0 {
                 DomainKind::Runtime => {
+                    let current_key = runtime_alert_key(store.read(cx).runtime());
+                    if this.dismissed_alert_key != current_key {
+                        this.dismissed_alert_key = None;
+                    }
                     this.maybe_auto_prompt_update(window, cx);
                     cx.notify();
                 }
@@ -298,6 +305,8 @@ impl AppShell {
             active_route: initial_route,
             active_view,
             sidebar_collapsed: false,
+            dismissed_alert_key: None,
+            alert_action_busy: false,
             rail_state,
             sheet_host,
             confirm_host,
@@ -396,6 +405,129 @@ impl AppShell {
         self.active_view =
             Self::build_route_view(route, &self.store, &self.commands, &self.shell_handle, cx);
         cx.notify();
+    }
+
+    /// Navigates to [`RouteId::Settings`] and selects `category`.
+    pub fn navigate_to_settings_category(
+        &mut self,
+        category: SettingsCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sheet_host.update(cx, |host, cx| {
+            host.close(window, cx);
+        });
+        if let ActiveRouteView::Settings(view) = &self.active_view {
+            view.update(cx, |settings, cx| settings.select_category(category, cx));
+            cx.notify();
+            return;
+        }
+        self.active_route = RouteId::Settings;
+        let store = self.store.clone();
+        let commands = self.commands.clone();
+        let shell = self.shell_handle.clone();
+        self.active_view = ActiveRouteView::Settings(
+            cx.new(|cx| SettingsView::with_category(store, commands, shell, category, cx)),
+        );
+        cx.notify();
+    }
+
+    /// Returns the currently visible runtime alert message (when `last_error` or
+    /// `service_needs_repair` is active and has not been dismissed for this state).
+    #[must_use]
+    pub fn active_runtime_alert_message(&self, cx: &App) -> Option<String> {
+        let runtime = self.store.read(cx).runtime();
+        let key = runtime_alert_key(runtime)?;
+        if self.dismissed_alert_key.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        resolve_runtime_alert_message(runtime)
+    }
+
+    /// Dismisses the currently displayed runtime alert banner until a new error or repair state arrives.
+    pub fn dismiss_runtime_alert(&mut self, cx: &mut Context<Self>) {
+        self.dismissed_alert_key = runtime_alert_key(self.store.read(cx).runtime());
+        cx.notify();
+    }
+
+    /// Triggers kernel restart from the runtime alert banner with an in-flight guard.
+    pub fn trigger_alert_restart_kernel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.alert_action_busy {
+            return false;
+        }
+        self.alert_action_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_restart_kernel().await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.alert_action_busy = false;
+                        match res {
+                            Ok(_) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!("shell.runtime_alert.restarted_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Triggers privileged service repair/reinstall from the runtime alert banner with an in-flight guard.
+    pub fn trigger_alert_repair_service(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.alert_action_busy {
+            return false;
+        }
+        self.alert_action_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_service_action(ServiceControlAction::Install)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.alert_action_busy = false;
+                        match res {
+                            Ok(_) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!("shell.runtime_alert.repaired_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
     }
 
     /// Returns the shell capability handle passed to feature slices.
@@ -610,6 +742,155 @@ impl AppShell {
             )
             .into_any_element()
     }
+    fn render_runtime_alert_banner(
+        &self,
+        runtime: &RuntimeSlice,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let key = runtime_alert_key(runtime)?;
+        if self.dismissed_alert_key.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        let message = resolve_runtime_alert_message(runtime)?;
+
+        let needs_repair = runtime.service_needs_repair;
+        let title = if needs_repair {
+            rust_i18n::t!("shell.runtime_alert.service_repair_title").into_owned()
+        } else {
+            rust_i18n::t!("shell.runtime_alert.kernel_error_title").into_owned()
+        };
+        let icon = if needs_repair {
+            symbol_icon(Symbol::BUILD)
+        } else {
+            symbol_icon(Symbol::ERROR)
+        };
+
+        let primary_weak = cx.weak_entity();
+        let primary_btn = if needs_repair {
+            Button::filled(
+                "shell-alert-repair-service",
+                rust_i18n::t!("shell.runtime_alert.repair_service").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .tone(SemanticTone::Danger)
+            .leading_icon(symbol_icon(Symbol::BUILD))
+            .loading(self.alert_action_busy)
+            .on_activate(move |window, cx| {
+                let _ = primary_weak.update(cx, |shell, cx| {
+                    shell.trigger_alert_repair_service(window, cx);
+                });
+            })
+        } else {
+            Button::filled(
+                "shell-alert-restart-kernel",
+                rust_i18n::t!("shell.runtime_alert.restart_kernel").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .tone(SemanticTone::Danger)
+            .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+            .loading(self.alert_action_busy)
+            .on_activate(move |window, cx| {
+                let _ = primary_weak.update(cx, |shell, cx| {
+                    shell.trigger_alert_restart_kernel(window, cx);
+                });
+            })
+        };
+
+        let settings_weak = cx.weak_entity();
+        let target_category = if needs_repair {
+            SettingsCategory::Network
+        } else {
+            SettingsCategory::Kernel
+        };
+        let settings_btn = Button::outlined(
+            "shell-alert-open-settings",
+            if needs_repair {
+                rust_i18n::t!("shell.runtime_alert.open_service_settings").into_owned()
+            } else {
+                rust_i18n::t!("shell.runtime_alert.open_kernel_settings").into_owned()
+            },
+        )
+        .size(ControlSize::Small)
+        .tone(SemanticTone::Danger)
+        .disabled(self.alert_action_busy)
+        .on_activate(move |window, cx| {
+            let _ = settings_weak.update(cx, |shell, cx| {
+                shell.navigate_to_settings_category(target_category, window, cx);
+            });
+        });
+
+        let dismiss_weak = cx.weak_entity();
+        let banner = Banner::new("shell-runtime-alert-banner", message)
+            .title(title)
+            .tone(SemanticTone::Danger)
+            .icon(icon)
+            .actions_content(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(primary_btn)
+                    .child(settings_btn),
+            )
+            .dismiss_label(rust_i18n::t!("shell.runtime_alert.dismiss").into_owned())
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss_weak.update(cx, |shell, cx| {
+                    shell.dismiss_runtime_alert(cx);
+                });
+            });
+
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .px(px(14.0))
+                .pt(px(10.0))
+                .child(banner)
+                .into_any_element(),
+        )
+    }
+}
+
+fn runtime_alert_key(runtime: &RuntimeSlice) -> Option<String> {
+    let err = runtime
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if err.is_none() && !runtime.service_needs_repair {
+        return None;
+    }
+    Some(format!(
+        "{}|{}",
+        runtime.service_needs_repair,
+        err.unwrap_or("")
+    ))
+}
+
+/// Resolves the human-readable alert message for [`RuntimeSlice::last_error`] or
+/// [`RuntimeSlice::service_needs_repair`].
+#[must_use]
+pub fn resolve_runtime_alert_message(runtime: &RuntimeSlice) -> Option<String> {
+    let err = runtime
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if runtime.service_needs_repair {
+        if let Some(err) = err {
+            return Some(err.to_owned());
+        }
+        if let ServiceStatus::Unavailable { reason: Some(msg) } = &runtime.service_status {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        return Some(rust_i18n::t!("shell.runtime_alert.service_repair_fallback").into_owned());
+    }
+    err.map(str::to_owned)
 }
 
 impl Render for AppShell {
@@ -641,6 +922,11 @@ impl Render for AppShell {
                 KernelHealthState::Running,
                 rust_i18n::t!("shell.health.running", port = runtime.mixed_port).into_owned(),
             )
+        } else if runtime.service_needs_repair {
+            (
+                KernelHealthState::Fault,
+                rust_i18n::t!("shell.health.repair_needed").into_owned(),
+            )
         } else if runtime.last_error.is_some() {
             (
                 KernelHealthState::Fault,
@@ -651,6 +937,22 @@ impl Render for AppShell {
                 KernelHealthState::Stopped,
                 rust_i18n::t!("shell.health.stopped").into_owned(),
             )
+        };
+
+        let health_pill = HealthIndicator::new(health_state).label(health_label);
+        let health_tooltip = resolve_runtime_alert_message(&runtime).or_else(|| {
+            runtime
+                .kernel_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        });
+        let health_widget = match health_tooltip {
+            Some(tip) => {
+                Tooltip::plain("verve-health-tooltip", health_pill, tip).into_any_element()
+            }
+            None => health_pill.into_any_element(),
         };
 
         let title_bar = TitleBar::new("verve-title-bar")
@@ -677,17 +979,28 @@ impl Render for AppShell {
                     .flex_row()
                     .items_center()
                     .pr(px(8.0))
-                    .child(HealthIndicator::new(health_state).label(health_label)),
+                    .child(health_widget),
             );
 
         let sidebar = self.render_sidebar(cx);
 
-        let content_outlet = div()
+        let mut content_outlet = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .bg(tokens.surface)
-            .child(ActiveRouteView::into_any_element(&self.active_view));
+            .flex()
+            .flex_col();
+        if let Some(alert_banner) = self.render_runtime_alert_banner(&runtime, cx) {
+            content_outlet = content_outlet.child(alert_banner);
+        }
+        content_outlet = content_outlet.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(ActiveRouteView::into_any_element(&self.active_view)),
+        );
 
         let main_scaffold = Scaffold::new("verve-shell-scaffold", content_outlet)
             .rail(sidebar)

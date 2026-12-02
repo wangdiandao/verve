@@ -492,24 +492,45 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         "AppShell entity must be dropped when window closes"
     );
 
-    // Emit TrayAction::ToggleSystemProxy while no window is open.
+    // Emit TrayAction::SetProxyMode("global") while no window is open.
     backend_handle
         .lock()
         .unwrap()
-        .emit_action(TrayAction::ToggleSystemProxy)
+        .emit_action(TrayAction::SetProxyMode("global".into()))
         .unwrap();
 
     wait_until(
         cx,
         Duration::from_secs(2),
-        "toggle system proxy reflected in UiStore",
-        |cx| cx.read(|cx| store.read(cx).runtime().system_proxy_enabled),
+        "set proxy mode reflected in UiStore",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).runtime().proxy_mode == verve_core::kernel::ProxyMode::Global
+            })
+        },
     );
-    assert!(sysproxy_backend.snapshot().enable);
-    assert_eq!(sysproxy_backend.snapshot().host, "127.0.0.1");
-    assert!(cx.read(|cx| tray.read(cx).menu_state().system_proxy_enabled));
+    assert_eq!(
+        cx.read(|cx| tray.read(cx).menu_state().proxy_mode.clone()),
+        "global"
+    );
 
-    // Emit TrayAction::ShowWindow: a brand-new AppShell window opens reflecting `system_proxy_enabled == true`.
+    // Emit TrayAction::ToggleSystemProxy while kernel is stopped: must be rejected (no proxy blackhole).
+    let err_rx = commands.subscribe_errors();
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_action(TrayAction::ToggleSystemProxy)
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "enabling system proxy while stopped reports error",
+        |_| !err_rx.is_empty(),
+    );
+    assert!(!sysproxy_backend.snapshot().enable);
+    assert!(!cx.read(|cx| store.read(cx).runtime().system_proxy_enabled));
+
+    // Emit TrayAction::ShowWindow: a brand-new AppShell window opens reflecting `proxy_mode == Global`.
     backend_handle
         .lock()
         .unwrap()
@@ -540,14 +561,15 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         .as_ref()
         .and_then(|w| w.upgrade())
         .expect("reopened AppShell must be alive");
-    assert!(cx.read(|cx| {
-        reopened_shell
+    assert_eq!(
+        cx.read(|cx| reopened_shell
             .read(cx)
             .store()
             .read(cx)
             .runtime()
-            .system_proxy_enabled
-    }));
+            .proxy_mode),
+        verve_core::kernel::ProxyMode::Global
+    );
     drop(reopened_shell);
     assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 2);
 
@@ -958,6 +980,22 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
     );
 
     // 4. Verify basic action emitted via emit_action is handled exactly once (not doubled by rich_rx).
+    while err_rx.try_recv().is_ok() {}
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_action(TrayAction::SetProxyMode("global".into()))
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "basic action switches proxy mode",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).runtime().proxy_mode == verve_core::kernel::ProxyMode::Global
+            })
+        },
+    );
     backend_handle
         .lock()
         .unwrap()
@@ -966,11 +1004,19 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
     wait_until(
         cx,
         Duration::from_secs(2),
-        "basic action toggles system proxy once",
-        |cx| cx.read(|cx| store.read(cx).runtime().system_proxy_enabled),
+        "stopped kernel rejects ToggleSystemProxy once",
+        |_| !err_rx.is_empty(),
     );
+    std::thread::sleep(Duration::from_millis(50));
     cx.run_until_parked();
-    assert!(cx.read(|cx| store.read(cx).runtime().system_proxy_enabled));
+    let mut err_count = 0usize;
+    while err_rx.try_recv().is_ok() {
+        err_count += 1;
+    }
+    assert_eq!(
+        err_count, 1,
+        "basic TrayAction must be dispatched once, not duplicated by rich_rx"
+    );
 
     rt.block_on(async {
         handle.shutdown().await.unwrap();

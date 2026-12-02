@@ -2,8 +2,8 @@
 //! system proxy bypass, TUN core configuration, and privileged `verve-service` supervision.
 
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, Subscription, Window, div, px,
+    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled, Subscription, Window, div, px,
 };
 use gpui_material::{
     Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, SemanticTone,
@@ -11,10 +11,12 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::TunConfig;
-use verve_core::{Revision, ServiceControlAction, ServiceStatus, SettingsSlice};
+use verve_core::{
+    Revision, RuntimeSlice, ServiceControlAction, ServiceErrorKind, ServiceStatus, SettingsSlice,
+};
 use verve_ui_kit::{
     HealthIndicator, InlineFieldRow, KernelHealthState, SectionCard, SwitchGroup, SwitchRow,
-    segmented_group,
+    segmented_group, theme_tokens,
 };
 
 use super::SettingsView;
@@ -55,12 +57,27 @@ pub(super) struct NetworkSectionState {
     pub(super) dirty: NetworkDirty,
     pub(super) mixed_port_error: Option<String>,
     pub(super) sysproxy_guard_interval_error: Option<String>,
+    pub(super) network_apply_error: Option<String>,
+    pub(super) network_saving: bool,
     pub(super) tun_mtu_error: Option<String>,
+    pub(super) tun_apply_error: Option<String>,
+    pub(super) tun_saving: bool,
+    pub(super) service_checking: bool,
+    pub(super) service_installing: bool,
+    pub(super) service_uninstalling: bool,
+    pub(super) service_mode_toggling: bool,
     synced_revision: Revision,
     synced_locale: String,
 }
 
 impl NetworkSectionState {
+    pub(super) fn is_service_busy(&self) -> bool {
+        self.service_checking
+            || self.service_installing
+            || self.service_uninstalling
+            || self.service_mode_toggling
+    }
+
     pub(super) fn clear_dirty(&mut self) {
         self.dirty = NetworkDirty::default();
     }
@@ -256,7 +273,14 @@ impl NetworkSectionState {
 pub(super) fn service_status_badge(
     status: &ServiceStatus,
     service_mode_enabled: bool,
+    service_needs_repair: bool,
 ) -> (KernelHealthState, String) {
+    if service_needs_repair {
+        return (
+            KernelHealthState::Fault,
+            rust_i18n::t!("settings.service.status_needs_repair").into_owned(),
+        );
+    }
     match status {
         ServiceStatus::Available {
             running_pid: Some(pid),
@@ -286,6 +310,27 @@ pub(super) fn service_status_badge(
     }
 }
 
+fn service_repair_detail(runtime: &RuntimeSlice) -> String {
+    if let ServiceStatus::Unavailable { reason: Some(msg) } = &runtime.service_status {
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    match runtime.service_error_kind {
+        Some(ServiceErrorKind::UnsupportedVersion) => {
+            rust_i18n::t!("settings.service.repair_reason_version").into_owned()
+        }
+        Some(ServiceErrorKind::UntrustedBinary) => {
+            rust_i18n::t!("settings.service.repair_reason_binary").into_owned()
+        }
+        Some(ServiceErrorKind::Unauthorized) => {
+            rust_i18n::t!("settings.service.repair_reason_auth").into_owned()
+        }
+        _ => rust_i18n::t!("settings.service.repair_reason_generic").into_owned(),
+    }
+}
+
 impl SettingsView {
     /// Returns the inline validation error for `mixed-port`, if any.
     pub fn mixed_port_error(&self) -> Option<&str> {
@@ -297,9 +342,39 @@ impl SettingsView {
         self.network.sysproxy_guard_interval_error.as_deref()
     }
 
+    /// Returns the backend error from the most recent Network form save attempt, if any.
+    #[must_use]
+    pub fn network_apply_error(&self) -> Option<&str> {
+        self.network.network_apply_error.as_deref()
+    }
+
+    /// Returns `true` while an inbound network settings update is in flight.
+    #[must_use]
+    pub const fn is_network_saving(&self) -> bool {
+        self.network.network_saving
+    }
+
     /// Returns the inline validation error for TUN MTU, if any.
     pub fn tun_mtu_error(&self) -> Option<&str> {
         self.network.tun_mtu_error.as_deref()
+    }
+
+    /// Returns the backend error from the most recent TUN form save attempt, if any.
+    #[must_use]
+    pub fn tun_apply_error(&self) -> Option<&str> {
+        self.network.tun_apply_error.as_deref()
+    }
+
+    /// Returns `true` while a TUN settings update is in flight.
+    #[must_use]
+    pub const fn is_tun_saving(&self) -> bool {
+        self.network.tun_saving
+    }
+
+    /// Returns `true` while a privileged service lifecycle action or mode switch is in flight.
+    #[must_use]
+    pub fn is_service_busy(&self) -> bool {
+        self.network.is_service_busy()
     }
 
     /// Updates the `mixed-port` draft input programmatically (primarily for headless tests).
@@ -440,6 +515,9 @@ impl SettingsView {
 
     /// Validates inbound port, guard interval, & bypass inputs and persists network settings.
     pub fn apply_network_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.network.network_saving {
+            return false;
+        }
         let settings = self.store.read(cx).settings().clone();
         let (mixed_port_ent, guard_interval_ent, bypass_ent) = {
             let inputs = self.network.ensure_inputs(&settings, window, cx);
@@ -476,61 +554,133 @@ impl SettingsView {
         let bypass_raw = bypass_ent.read(cx).value();
         let bypass = parse_list_entries(bypass_raw.as_ref());
         let formatted_bypass = format_list_entries(&bypass);
+        let allow_lan = syncable.allow_lan;
+        let ipv6 = syncable.ipv6;
+        let guard_interval_update =
+            parsed_guard_interval.filter(|&secs| secs != syncable.sysproxy_guard_interval_secs);
 
         self.network.mixed_port_error = None;
         self.network.sysproxy_guard_interval_error = None;
-        self.network.dirty.mixed_port = false;
-        self.network.dirty.sysproxy_guard_interval = false;
-        self.network.dirty.bypass = false;
-
-        mixed_port_ent.update(cx, |state, cx| {
-            state.set_value(port.to_string(), window, cx)
-        });
-        if let Some(secs) = parsed_guard_interval {
-            guard_interval_ent.update(cx, |state, cx| {
-                state.set_value(secs.to_string(), window, cx)
-            });
-            if secs != syncable.sysproxy_guard_interval_secs {
-                self.commands.set_sysproxy_guard(true, Some(secs));
-            }
-        }
-        bypass_ent.update(cx, |state, cx| {
-            state.set_value(formatted_bypass, window, cx)
-        });
-
-        self.commands
-            .update_network_settings(port, syncable.allow_lan, syncable.ipv6, bypass);
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        self.network.network_apply_error = None;
+        self.network.network_saving = true;
         cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let mut res = commands
+                    .request_update_network_settings(port, allow_lan, ipv6, bypass)
+                    .await;
+                if res.is_ok()
+                    && let Some(secs) = guard_interval_update
+                {
+                    res = commands
+                        .request_update_sysproxy_policy(None, Some(true), Some(secs), None)
+                        .await;
+                }
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.network_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.network.network_apply_error = None;
+                                this.network.dirty.mixed_port = false;
+                                this.network.dirty.sysproxy_guard_interval = false;
+                                this.network.dirty.bypass = false;
+                                mixed_port_ent.update(cx, |state, cx| {
+                                    state.set_value(port.to_string(), window, cx)
+                                });
+                                if let Some(secs) = parsed_guard_interval {
+                                    guard_interval_ent.update(cx, |state, cx| {
+                                        state.set_value(secs.to_string(), window, cx)
+                                    });
+                                }
+                                bypass_ent.update(cx, |state, cx| {
+                                    state.set_value(formatted_bypass, window, cx)
+                                });
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.saved_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.network.network_apply_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
         true
     }
 
     /// Resets the system proxy bypass list to empty (system default) and persists immediately.
     pub fn reset_bypass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network.network_saving {
+            return;
+        }
         let settings = self.store.read(cx).settings().clone();
         let bypass_ent = self
             .network
             .ensure_inputs(&settings, window, cx)
             .bypass
             .clone();
-        bypass_ent.update(cx, |state, cx| state.set_value("", window, cx));
-        self.network.dirty.bypass = false;
 
         let syncable = &settings.syncable;
-        self.commands.update_network_settings(
-            syncable.mixed_port,
-            syncable.allow_lan,
-            syncable.ipv6,
-            Vec::new(),
-        );
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        let mixed_port = syncable.mixed_port;
+        let allow_lan = syncable.allow_lan;
+        let ipv6 = syncable.ipv6;
+
+        self.network.network_apply_error = None;
+        self.network.network_saving = true;
         cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_update_network_settings(mixed_port, allow_lan, ipv6, Vec::new())
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.network_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.network.network_apply_error = None;
+                                this.network.dirty.bypass = false;
+                                bypass_ent.update(cx, |state, cx| state.set_value("", window, cx));
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.saved_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.network.network_apply_error = Some(msg.clone());
+                                let committed = format_list_entries(
+                                    &this.store.read(cx).settings().syncable.system_proxy_bypass,
+                                );
+                                this.network.dirty.bypass = false;
+                                bypass_ent
+                                    .update(cx, |state, cx| state.set_value(committed, window, cx));
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
     }
 
-    /// Validates TUN form fields and dispatches [`crate::bridge::CommandDispatcher::update_tun_settings`].
+    /// Validates TUN form fields and dispatches [`crate::bridge::CommandDispatcher::request_update_tun_settings`].
     pub fn apply_tun_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.network.tun_saving {
+            return false;
+        }
         let settings = self.store.read(cx).settings().clone();
         let (mtu_ent, hijack_ent, exclude_ent, iface_ent) = {
             let inputs = self.network.ensure_inputs(&settings, window, cx);
@@ -569,32 +719,67 @@ impl SettingsView {
         };
 
         self.network.tun_mtu_error = None;
-        self.network.dirty.tun_mtu = false;
-        self.network.dirty.tun_dns_hijack = false;
-        self.network.dirty.tun_exclude_routes = false;
-        self.network.dirty.tun_interface = false;
-
-        mtu_ent.update(cx, |state, cx| state.set_value(mtu.to_string(), window, cx));
-        hijack_ent.update(cx, |state, cx| {
-            state.set_value(format_list_entries(&dns_hijack), window, cx)
-        });
-        exclude_ent.update(cx, |state, cx| {
-            state.set_value(format_list_entries(&route_exclude_address), window, cx)
-        });
-        iface_ent.update(cx, |state, cx| {
-            state.set_value(tun_interface_name.clone().unwrap_or_default(), window, cx)
-        });
-
-        self.commands
-            .update_tun_settings(next_tun, tun_interface_name);
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        self.network.tun_apply_error = None;
+        self.network.tun_saving = true;
         cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        let saved_iface = tun_interface_name.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_update_tun_settings(next_tun, tun_interface_name)
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.tun_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.network.tun_apply_error = None;
+                                this.network.dirty.tun_mtu = false;
+                                this.network.dirty.tun_dns_hijack = false;
+                                this.network.dirty.tun_exclude_routes = false;
+                                this.network.dirty.tun_interface = false;
+                                mtu_ent.update(cx, |state, cx| {
+                                    state.set_value(mtu.to_string(), window, cx)
+                                });
+                                hijack_ent.update(cx, |state, cx| {
+                                    state.set_value(format_list_entries(&dns_hijack), window, cx)
+                                });
+                                exclude_ent.update(cx, |state, cx| {
+                                    state.set_value(
+                                        format_list_entries(&route_exclude_address),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                iface_ent.update(cx, |state, cx| {
+                                    state.set_value(saved_iface.unwrap_or_default(), window, cx)
+                                });
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.saved_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.network.tun_apply_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
         true
     }
 
     /// Populates [`TunConfig::safe_defaults()`], clears interface override, and persists immediately.
     pub fn apply_tun_safe_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network.tun_saving {
+            return;
+        }
         let settings = self.store.read(cx).settings().clone();
         let (mtu_ent, hijack_ent, exclude_ent, iface_ent) = {
             let inputs = self.network.ensure_inputs(&settings, window, cx);
@@ -606,43 +791,228 @@ impl SettingsView {
             )
         };
         let defaults = TunConfig::safe_defaults();
-
-        mtu_ent.update(cx, |state, cx| {
-            state.set_value(defaults.mtu.to_string(), window, cx)
-        });
-        hijack_ent.update(cx, |state, cx| {
-            state.set_value(format_list_entries(&defaults.dns_hijack), window, cx)
-        });
-        exclude_ent.update(cx, |state, cx| {
-            state.set_value(
-                format_list_entries(&defaults.route_exclude_address),
-                window,
-                cx,
-            )
-        });
-        iface_ent.update(cx, |state, cx| state.set_value("", window, cx));
+        let defaults_for_ui = defaults.clone();
 
         self.network.tun_mtu_error = None;
-        self.network.dirty.tun_mtu = false;
-        self.network.dirty.tun_dns_hijack = false;
-        self.network.dirty.tun_exclude_routes = false;
-        self.network.dirty.tun_interface = false;
-
-        self.commands.update_tun_settings(defaults, None);
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        self.network.tun_apply_error = None;
+        self.network.tun_saving = true;
         cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_update_tun_settings(defaults, None).await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.tun_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.network.tun_apply_error = None;
+                                this.network.dirty.tun_mtu = false;
+                                this.network.dirty.tun_dns_hijack = false;
+                                this.network.dirty.tun_exclude_routes = false;
+                                this.network.dirty.tun_interface = false;
+                                mtu_ent.update(cx, |state, cx| {
+                                    state.set_value(defaults_for_ui.mtu.to_string(), window, cx)
+                                });
+                                hijack_ent.update(cx, |state, cx| {
+                                    state.set_value(
+                                        format_list_entries(&defaults_for_ui.dns_hijack),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                exclude_ent.update(cx, |state, cx| {
+                                    state.set_value(
+                                        format_list_entries(&defaults_for_ui.route_exclude_address),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                iface_ent.update(cx, |state, cx| state.set_value("", window, cx));
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.saved_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.network.tun_apply_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Toggles privileged service mode with an in-flight guard and truthful error reporting.
+    pub fn trigger_set_service_mode(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.network.is_service_busy() {
+            return false;
+        }
+        self.network.service_mode_toggling = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_set_service_mode(enabled).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.service_mode_toggling = false;
+                        if let Err(err) = res {
+                            this.commands.notify_error(err.to_string());
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Probes `verve-service` status asynchronously with an in-flight guard.
+    pub fn trigger_service_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.network.is_service_busy() {
+            return false;
+        }
+        self.network.service_checking = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_service_action(ServiceControlAction::CheckStatus)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.service_checking = false;
+                        match res {
+                            Ok(_) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.service.status_checked_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Installs or repairs `verve-service` asynchronously with an in-flight guard.
+    pub fn trigger_service_install(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.network.is_service_busy() {
+            return false;
+        }
+        let was_repair = self.store.read(cx).runtime().service_needs_repair;
+        self.network.service_installing = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_service_action(ServiceControlAction::Install)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.service_installing = false;
+                        match res {
+                            Ok(_) => {
+                                let toast_key = if was_repair {
+                                    "settings.service.repaired_toast"
+                                } else {
+                                    "settings.service.installed_toast"
+                                };
+                                this.commands
+                                    .notify_info(rust_i18n::t!(toast_key).into_owned());
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Uninstalls `verve-service` asynchronously with an in-flight guard.
+    pub fn trigger_service_uninstall(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.network.is_service_busy() {
+            return false;
+        }
+        self.network.service_uninstalling = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_service_action(ServiceControlAction::Uninstall)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.network.service_uninstalling = false;
+                        match res {
+                            Ok(_) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.service.uninstalled_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
     }
 
     /// Opens the destructive confirmation dialog before uninstalling `verve-service`.
-    pub fn request_service_uninstall(&self, window: &mut Window, cx: &mut gpui::App) {
-        let commands = self.commands.clone();
+    pub fn request_service_uninstall(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.network.is_service_busy() {
+            return;
+        }
+        let weak = cx.weak_entity();
         let spec = ConfirmDialogSpec::new(
             rust_i18n::t!("settings.service.uninstall_confirm_title").into_owned(),
             rust_i18n::t!("settings.service.uninstall_confirm_desc").into_owned(),
             rust_i18n::t!("settings.service.uninstall").into_owned(),
-            move |_, _| {
-                commands.service_action(ServiceControlAction::Uninstall);
+            move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.trigger_service_uninstall(window, cx);
+                });
             },
         )
         .destructive(true);
@@ -751,6 +1121,7 @@ impl SettingsView {
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CHECK))
+        .loading(self.network.network_saving)
         .on_activate(move |window, cx| {
             let _ = apply_view.update(cx, |this, cx| {
                 this.apply_network_form(window, cx);
@@ -764,6 +1135,7 @@ impl SettingsView {
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+        .disabled(self.network.network_saving)
         .on_activate(move |window, cx| {
             let _ = reset_view.update(cx, |this, cx| {
                 this.reset_bypass(window, cx);
@@ -797,7 +1169,16 @@ impl SettingsView {
             ));
         }
 
-        card.child(bypass_field).child(
+        card = card.child(bypass_field);
+        if let Some(err) = self.network.network_apply_error.as_ref() {
+            card = card.child(
+                Banner::new("settings-network-apply-error", err.clone())
+                    .tone(SemanticTone::Danger)
+                    .icon(symbol_icon(Symbol::ERROR)),
+            );
+        }
+
+        card.child(
             div()
                 .flex()
                 .flex_row()
@@ -928,6 +1309,7 @@ impl SettingsView {
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CHECK))
+        .loading(self.network.tun_saving)
         .on_activate(move |window, cx| {
             let _ = apply_view.update(cx, |this, cx| {
                 this.apply_tun_form(window, cx);
@@ -941,13 +1323,14 @@ impl SettingsView {
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+        .disabled(self.network.tun_saving)
         .on_activate(move |window, cx| {
             let _ = defaults_view.update(cx, |this, cx| {
                 this.apply_tun_safe_defaults(window, cx);
             });
         });
 
-        SectionCard::new()
+        let mut card = SectionCard::new()
             .title(rust_i18n::t!("settings.tun.title").into_owned())
             .child(InlineFieldRow::new(
                 rust_i18n::t!("settings.tun.stack_label").into_owned(),
@@ -976,17 +1359,26 @@ impl SettingsView {
                     .gap(px(12.0))
                     .child(div().flex_1().min_w(px(220.0)).child(dns_hijack_field))
                     .child(div().flex_1().min_w(px(220.0)).child(exclude_routes_field)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(apply_btn)
-                    .child(defaults_btn),
-            )
+            );
+
+        if let Some(err) = self.network.tun_apply_error.as_ref() {
+            card = card.child(
+                Banner::new("settings-tun-apply-error", err.clone())
+                    .tone(SemanticTone::Danger)
+                    .icon(symbol_icon(Symbol::ERROR)),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(apply_btn)
+                .child(defaults_btn),
+        )
     }
 
     fn render_service_card(
@@ -994,49 +1386,72 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let local = &settings.local;
-        let service_status = self.store.read(cx).runtime().service_status.clone();
+        let runtime = self.store.read(cx).runtime().clone();
+        let service_status = &runtime.service_status;
+        let needs_repair = runtime.service_needs_repair;
+        let service_busy = self.network.is_service_busy();
 
         let (health_state, health_label) =
-            service_status_badge(&service_status, local.service_mode_enabled);
+            service_status_badge(service_status, local.service_mode_enabled, needs_repair);
 
-        let unavailable_reason = match &service_status {
+        let unavailable_reason = match service_status {
             ServiceStatus::Unavailable { reason: Some(msg) } if !msg.trim().is_empty() => {
                 Some(msg.clone())
             }
             _ => None,
         };
 
-        let mode_commands = self.commands.clone();
+        let mode_view = cx.weak_entity();
         let service_mode_row = SwitchRow::new(
             "settings-service-mode",
             rust_i18n::t!("settings.machine.service_mode").into_owned(),
             local.service_mode_enabled,
         )
-        .on_change(move |enabled, _, _| {
-            mode_commands.set_service_mode(enabled);
+        .disabled(service_busy)
+        .on_change(move |enabled, window, cx| {
+            let _ = mode_view.update(cx, |this, cx| {
+                this.trigger_set_service_mode(enabled, window, cx);
+            });
         });
 
-        let check_commands = self.commands.clone();
+        let check_view = cx.weak_entity();
         let check_btn = Button::outlined(
             "settings-service-check",
             rust_i18n::t!("settings.service.check_status").into_owned(),
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::REFRESH))
-        .on_activate(move |_, _| {
-            check_commands.service_action(ServiceControlAction::CheckStatus);
+        .loading(self.network.service_checking)
+        .disabled(service_busy && !self.network.service_checking)
+        .on_activate(move |window, cx| {
+            let _ = check_view.update(cx, |this, cx| {
+                this.trigger_service_check(window, cx);
+            });
         });
 
-        let install_commands = self.commands.clone();
-        let install_btn = Button::tonal(
-            "settings-service-install",
-            rust_i18n::t!("settings.service.install").into_owned(),
-        )
+        let install_view = cx.weak_entity();
+        let install_label = if needs_repair {
+            rust_i18n::t!("settings.service.repair").into_owned()
+        } else {
+            rust_i18n::t!("settings.service.install").into_owned()
+        };
+        let install_btn = if needs_repair {
+            Button::filled("settings-service-install", install_label)
+                .tone(SemanticTone::Danger)
+                .leading_icon(symbol_icon(Symbol::BUILD))
+        } else {
+            Button::tonal("settings-service-install", install_label)
+                .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+        }
         .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-        .on_activate(move |_, _| {
-            install_commands.service_action(ServiceControlAction::Install);
+        .loading(self.network.service_installing)
+        .disabled(service_busy && !self.network.service_installing)
+        .on_activate(move |window, cx| {
+            let _ = install_view.update(cx, |this, cx| {
+                this.trigger_service_install(window, cx);
+            });
         });
 
         let uninstall_view = cx.weak_entity();
@@ -1047,6 +1462,8 @@ impl SettingsView {
         .size(ControlSize::Small)
         .tone(SemanticTone::Danger)
         .leading_icon(symbol_icon(Symbol::DELETE))
+        .loading(self.network.service_uninstalling)
+        .disabled(service_busy && !self.network.service_uninstalling)
         .on_activate(move |window, cx| {
             let _ = uninstall_view.update(cx, |this, cx| {
                 this.request_service_uninstall(window, cx);
@@ -1058,12 +1475,108 @@ impl SettingsView {
             .header_trailing(HealthIndicator::new(health_state).label(health_label))
             .child(SwitchGroup::new().row(service_mode_row));
 
-        if let Some(reason) = unavailable_reason {
+        let service_version = runtime
+            .service_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if service_version.is_some()
+            || runtime.service_restart_count > 0
+            || runtime.service_supports_staging
+        {
+            let mut meta_row = div()
+                .id("settings-service-metadata")
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0));
+            if let Some(version) = service_version {
+                meta_row =
+                    meta_row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_xs().text_color(tokens.on_surface_variant).child(
+                                rust_i18n::t!("settings.service.version_label").into_owned(),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.on_surface)
+                                    .child(version.to_owned()),
+                            ),
+                    );
+            }
+            if runtime.service_supports_staging {
+                meta_row = meta_row.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(tokens.secondary_container)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_secondary_container)
+                        .child(rust_i18n::t!("settings.service.staging_supported").into_owned()),
+                );
+            }
+            if runtime.service_restart_count > 0 {
+                meta_row =
+                    meta_row.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_xs().text_color(tokens.on_surface_variant).child(
+                                rust_i18n::t!("settings.service.restarts_label").into_owned(),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.on_surface)
+                                    .child(runtime.service_restart_count.to_string()),
+                            ),
+                    );
+            }
+            card = card.child(meta_row);
+        }
+
+        if needs_repair {
+            card = card.child(
+                Banner::new(
+                    "settings-service-repair-banner",
+                    service_repair_detail(&runtime),
+                )
+                .title(rust_i18n::t!("settings.service.repair_banner_title").into_owned())
+                .tone(SemanticTone::Danger)
+                .icon(symbol_icon(Symbol::BUILD)),
+            );
+        } else if let Some(reason) = unavailable_reason {
             card = card.child(
                 Banner::new("settings-service-unavailable-detail", reason)
                     .title(rust_i18n::t!("settings.service.unavailable_reason_title").into_owned())
                     .tone(SemanticTone::Warning)
                     .icon(symbol_icon(Symbol::SHIELD)),
+            );
+        }
+
+        if let Some(exit_reason) = runtime
+            .service_last_exit_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            card = card.child(
+                Banner::new("settings-service-last-exit-reason", exit_reason.to_owned())
+                    .title(rust_i18n::t!("settings.service.last_exit_reason_title").into_owned())
+                    .tone(SemanticTone::Warning)
+                    .icon(symbol_icon(Symbol::WARNING)),
             );
         }
 
@@ -1087,7 +1600,7 @@ mod tests {
 
     #[test]
     fn maps_service_status_variants_to_health_states() {
-        let (state, _) = service_status_badge(&ServiceStatus::Unknown, false);
+        let (state, _) = service_status_badge(&ServiceStatus::Unknown, false, false);
         assert_eq!(state, KernelHealthState::Stopped);
 
         let (state, _) = service_status_badge(
@@ -1095,11 +1608,15 @@ mod tests {
                 running_pid: Some(4242),
             },
             true,
+            false,
         );
         assert_eq!(state, KernelHealthState::Running);
 
-        let (state, _) =
-            service_status_badge(&ServiceStatus::Available { running_pid: None }, false);
+        let (state, _) = service_status_badge(
+            &ServiceStatus::Available { running_pid: None },
+            false,
+            false,
+        );
         assert_eq!(state, KernelHealthState::Running);
 
         let (state, _) = service_status_badge(
@@ -1107,6 +1624,7 @@ mod tests {
                 reason: Some("pipe not found".into()),
             },
             true,
+            false,
         );
         assert_eq!(state, KernelHealthState::Fault);
 
@@ -1115,7 +1633,17 @@ mod tests {
                 reason: Some("pipe not found".into()),
             },
             false,
+            false,
         );
         assert_eq!(state, KernelHealthState::Stopped);
+
+        let (state, _) = service_status_badge(
+            &ServiceStatus::Unavailable {
+                reason: Some("protocol version mismatch".into()),
+            },
+            false,
+            true,
+        );
+        assert_eq!(state, KernelHealthState::Fault);
     }
 }

@@ -14,8 +14,8 @@ pub use model::{
     RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream, TrafficSample,
 };
 pub use supervisor::{
-    DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor, RemoteKernelStatus,
-    ServiceIpcClient,
+    DIRECT_PID_FILE_NAME, DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor,
+    RemoteKernelStatus, RemoteServiceInfo, ServiceIpcClient, StagedRuntimePaths,
 };
 
 /// Abstract control-plane contract implemented by concrete proxy kernel adapters.
@@ -84,6 +84,12 @@ pub trait ProxyKernel: Send + Sync + 'static {
     /// Updates the optional Bearer secret used on subsequent controller IPC requests and streams.
     fn set_secret(&self, secret: Option<String>) {
         let _ = secret;
+    }
+
+    /// Updates the control-plane IPC endpoint used on subsequent controller requests and streams
+    /// (for example when adopting an already-running kernel supervised by `verve-service`).
+    fn set_endpoint(&self, endpoint: ControlEndpoint) {
+        let _ = endpoint;
     }
 
     /// Measures round-trip latency (in milliseconds) of proxy `name` against `url`.

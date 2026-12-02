@@ -24,7 +24,8 @@ use verve_kernel::{
     ProxyMode, TelemetryEvent, TelemetryKind,
 };
 use verve_kernel_mihomo::{
-    DEFAULT_PREFLIGHT_TIMEOUT, MihomoKernel, MihomoKernelConfig, discover_mihomo_binary,
+    DEFAULT_PREFLIGHT_TIMEOUT, DEFAULT_RELOAD_TIMEOUT, MihomoKernel, MihomoKernelConfig,
+    discover_mihomo_binary,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -531,6 +532,7 @@ async fn mock_ipc_rest_control_plane_round_trip() {
         endpoint,
         secret: Some("test-secret".into()),
         request_timeout: Duration::from_secs(3),
+        reload_timeout: DEFAULT_RELOAD_TIMEOUT,
         preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
     });
 
@@ -688,6 +690,7 @@ async fn mock_ipc_telemetry_websocket_streams_events() {
         endpoint,
         secret: Some("ws-secret".into()),
         request_timeout: Duration::from_secs(3),
+        reload_timeout: DEFAULT_RELOAD_TIMEOUT,
         preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
     });
 
@@ -829,6 +832,7 @@ rules:
         endpoint: endpoint.clone(),
         secret: Some("verve-it-secret".into()),
         request_timeout: Duration::from_secs(5),
+        reload_timeout: DEFAULT_RELOAD_TIMEOUT,
         preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
     });
 
@@ -924,4 +928,148 @@ rules:
     }
     stop_res.expect("stop real mihomo supervisor cleanly");
     assert!(!supervisor.is_running());
+}
+
+#[tokio::test]
+async fn reload_config_and_update_provider_use_reload_timeout_not_request_timeout() {
+    let endpoint = unique_endpoint("slow-reload");
+
+    // Spawn a minimal IPC HTTP server that intentionally sleeps 250ms on PUT requests
+    // (longer than `request_timeout = 100ms`, shorter than `reload_timeout = 2s`).
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    #[cfg(windows)]
+    let task = {
+        let pipe = match &endpoint {
+            ControlEndpoint::NamedPipe(name) => name.clone(),
+            _ => panic!("expected named pipe on windows"),
+        };
+        tokio::spawn(async move {
+            let mut server = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe)
+                .expect("create slow-reload pipe");
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = server.connect() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let conn = server;
+                        server = tokio::net::windows::named_pipe::ServerOptions::new()
+                            .create(&pipe)
+                            .expect("create next pipe instance");
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(conn);
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(
+                                    io,
+                                    service_fn(|req: Request<Incoming>| async move {
+                                        if req.method() == http::Method::PUT {
+                                            tokio::time::sleep(Duration::from_millis(250)).await;
+                                            Ok::<_, std::convert::Infallible>(
+                                                Response::builder()
+                                                    .status(StatusCode::NO_CONTENT)
+                                                    .body(Full::new(Bytes::new()))
+                                                    .expect("response"),
+                                            )
+                                        } else {
+                                            tokio::time::sleep(Duration::from_millis(250)).await;
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::from_static(
+                                                    br#"{"version":"v1.19.33"}"#,
+                                                )))
+                                                .expect("response"))
+                                        }
+                                    }),
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
+        })
+    };
+
+    #[cfg(unix)]
+    let (task, socket_path) = {
+        let sock = match &endpoint {
+            ControlEndpoint::UnixSocket(p) => p.clone(),
+            _ => panic!("expected unix socket on unix"),
+        };
+        let _ = fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind slow-reload sock");
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(
+                                    io,
+                                    service_fn(|req: Request<Incoming>| async move {
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        if req.method() == http::Method::PUT {
+                                            Ok::<_, std::convert::Infallible>(
+                                                Response::builder()
+                                                    .status(StatusCode::NO_CONTENT)
+                                                    .body(Full::new(Bytes::new()))
+                                                    .expect("response"),
+                                            )
+                                        } else {
+                                            Ok(Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::from_static(
+                                                    br#"{"version":"v1.19.33"}"#,
+                                                )))
+                                                .expect("response"))
+                                        }
+                                    }),
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+        (task, sock)
+    };
+
+    let _guard = MockServerHandle {
+        shutdown_tx: Some(shutdown_tx),
+        task: Some(task),
+        #[cfg(unix)]
+        socket_path,
+    };
+
+    let kernel = MihomoKernel::new(MihomoKernelConfig {
+        binary_path: PathBuf::from("mihomo"),
+        work_dir: std::env::temp_dir(),
+        endpoint,
+        secret: None,
+        request_timeout: Duration::from_millis(100),
+        reload_timeout: Duration::from_secs(2),
+        preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
+    });
+
+    // Fast GET /version must still honor the tight 100ms request_timeout and fail with Timeout.
+    let version_err = kernel
+        .fetch_version()
+        .await
+        .expect_err("slow GET /version should respect request_timeout");
+    assert!(matches!(version_err, verve_kernel::KernelError::Timeout));
+
+    // Heavy PUT /configs?force=true and PUT /providers/... must use reload_timeout (2s) and succeed.
+    kernel
+        .reload_config(Path::new("active.yaml"))
+        .await
+        .expect("reload_config must use reload_timeout");
+    kernel
+        .update_provider(ProviderKind::Proxy, "airport")
+        .await
+        .expect("update_provider must use reload_timeout");
 }

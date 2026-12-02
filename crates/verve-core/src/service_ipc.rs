@@ -1,19 +1,44 @@
-//! Length-prefixed `verve-protocol` IPC client and elevated service control backend.
+//! Length-prefixed `verve-protocol` v2 IPC client and elevated service control backend.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use verve_kernel::{KernelError, RemoteKernelStatus, ServiceIpcClient};
+use verve_kernel::{
+    KernelError, RemoteKernelStatus, RemoteServiceInfo, ServiceIpcClient, StagedRuntimePaths,
+};
 use verve_protocol::{
     FRAME_HEADER_LEN, IpcRequest, IpcResponse, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-    decode_frame_header, decode_frame_payload, encode_frame, is_supported_protocol_version,
+    ServiceCapabilities, ServicePolicySummary, decode_frame_header, decode_frame_payload,
+    encode_frame, is_supported_protocol_version,
 };
-use verve_sys::{OsPrivilegeElevator, PrivilegeElevator};
+use verve_sys::{ElevatedRunOptions, OsPrivilegeElevator, PrivilegeElevator};
 
 use crate::error::CoreError;
+
+/// Default timeout for establishing a local Named Pipe / Unix Domain Socket connection to `verve-service`.
+pub const DEFAULT_IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout for writing a single IPC request frame to `verve-service`.
+pub const DEFAULT_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default read timeout for fast queries (`Handshake`, `QueryStatus`, `ReadStderrTail`).
+pub const DEFAULT_IPC_FAST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default read timeout for lifecycle mutations (`StartKernel`, `StopKernel`, `RestartKernel`, `StageRuntime`).
+pub const DEFAULT_IPC_MUTATION_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Number of `ERROR_PIPE_BUSY` retry attempts on Windows (`40 x 50ms = ~2s` retry window).
+#[cfg(windows)]
+const WINDOWS_PIPE_BUSY_MAX_ATTEMPTS: u32 = 40;
+
+/// Delay between `ERROR_PIPE_BUSY` retry attempts on Windows.
+#[cfg(windows)]
+const WINDOWS_PIPE_BUSY_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Returns the canonical platform-native default IPC endpoint for `verve-service`.
 pub fn default_service_ipc_endpoint() -> &'static str {
@@ -28,6 +53,104 @@ pub fn default_service_ipc_endpoint() -> &'static str {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         verve_protocol::LINUX_DEFAULT_SERVICE_ENDPOINT
+    }
+}
+
+/// Structured machine-readable classification of `verve-service` IPC / protocol errors.
+///
+/// Exposed in [`crate::RuntimeSlice::service_error_kind`] so desktop UI layers can distinguish
+/// transient unavailability from actionable repair/reinstall conditions (such as protocol version
+/// mismatch or untrusted Mihomo binary policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceErrorKind {
+    /// Client and service protocol versions are incompatible (requires service reinstall/upgrade).
+    UnsupportedVersion,
+    /// OS-level peer authentication failed (requires service repair/reinstall).
+    Unauthorized,
+    /// Request arguments or staged runtime assets failed service validation.
+    InvalidArgument,
+    /// Mihomo binary path/hash failed service allowlist policy (requires service reinstall).
+    UntrustedBinary,
+    /// A supervised kernel process is already active.
+    AlreadyRunning,
+    /// No supervised kernel process is currently running.
+    NotRunning,
+    /// Service failed to spawn or stabilize the Mihomo kernel process.
+    SpawnFailed,
+    /// Unexpected internal error inside `verve-service`.
+    Internal,
+    /// IPC connect, write, or response read timed out.
+    Timeout,
+    /// Service daemon is not installed, stopped, or unreachable on its IPC endpoint.
+    Unreachable,
+}
+
+impl ServiceErrorKind {
+    /// Maps a wire [`ProtocolErrorCode`] to a [`ServiceErrorKind`].
+    pub const fn from_protocol_code(code: ProtocolErrorCode) -> Self {
+        match code {
+            ProtocolErrorCode::UnsupportedVersion => Self::UnsupportedVersion,
+            ProtocolErrorCode::Unauthorized => Self::Unauthorized,
+            ProtocolErrorCode::InvalidArgument => Self::InvalidArgument,
+            ProtocolErrorCode::UntrustedBinary => Self::UntrustedBinary,
+            ProtocolErrorCode::AlreadyRunning => Self::AlreadyRunning,
+            ProtocolErrorCode::NotRunning => Self::NotRunning,
+            ProtocolErrorCode::SpawnFailed => Self::SpawnFailed,
+            ProtocolErrorCode::Internal => Self::Internal,
+        }
+    }
+
+    /// Returns `true` when this error strongly indicates the user should run Service Repair / Reinstall.
+    pub const fn needs_service_repair(self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedVersion | Self::UntrustedBinary | Self::Unauthorized
+        )
+    }
+
+    /// Recovers the structured [`ServiceErrorKind`] from a [`KernelError`] returned by [`ServiceIpcClient`].
+    pub fn from_kernel_error(err: &KernelError) -> Self {
+        match err {
+            KernelError::Timeout => Self::Timeout,
+            KernelError::NotRunning => Self::NotRunning,
+            KernelError::AlreadyRunning { .. } => Self::AlreadyRunning,
+            KernelError::ServiceUnavailable | KernelError::Io(_) => Self::Unreachable,
+            KernelError::Protocol(msg) => Self::parse_protocol_message(msg),
+            _ => Self::Internal,
+        }
+    }
+
+    fn parse_protocol_message(msg: &str) -> Self {
+        let trimmed = msg.trim();
+        for code in ProtocolErrorCode::ALL_V1 {
+            let debug_prefix = format!("{code:?}:");
+            let tag_prefix = format!("[code={}]", code.as_str());
+            if trimmed.starts_with(&debug_prefix)
+                || trimmed.starts_with(&tag_prefix)
+                || trimmed.contains(&tag_prefix)
+            {
+                return Self::from_protocol_code(code);
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("protocol version mismatch") || lower.contains("unsupported protocol") {
+            Self::UnsupportedVersion
+        } else if lower.contains("untrusted") || lower.contains("allowlist") {
+            Self::UntrustedBinary
+        } else if lower.contains("unauthorized") || lower.contains("permission denied") {
+            Self::Unauthorized
+        } else if lower.contains("already running") {
+            Self::AlreadyRunning
+        } else if lower.contains("not running") {
+            Self::NotRunning
+        } else if lower.contains("spawn") {
+            Self::SpawnFailed
+        } else if lower.contains("timed out") || lower.contains("timeout") {
+            Self::Timeout
+        } else {
+            Self::Internal
+        }
     }
 }
 
@@ -90,7 +213,9 @@ impl OsServiceControlBackend {
         Self { elevator }
     }
 
-    fn locate_service_binary() -> PathBuf {
+    /// Locates the `verve-service` executable next to the current binary or on `PATH`, validating
+    /// that the resolved file actually exists on disk.
+    pub fn locate_service_binary() -> Result<PathBuf, CoreError> {
         let bin_name = if cfg!(windows) {
             "verve-service.exe"
         } else {
@@ -102,7 +227,7 @@ impl OsServiceControlBackend {
         {
             let sibling = dir.join(bin_name);
             if sibling.is_file() {
-                return sibling;
+                return Ok(sibling);
             }
         }
 
@@ -110,20 +235,40 @@ impl OsServiceControlBackend {
             for dir in std::env::split_paths(&paths) {
                 let candidate = dir.join(bin_name);
                 if candidate.is_file() {
-                    return candidate;
+                    return Ok(candidate);
                 }
             }
         }
 
-        PathBuf::from(bin_name)
+        Err(CoreError::Kernel(KernelError::Protocol(format!(
+            "privileged service executable `{bin_name}` was not found next to the application binary or on PATH"
+        ))))
     }
 
-    async fn run_service_cli_elevated(&self, args: Vec<String>) -> Result<(), CoreError> {
-        let bin = Self::locate_service_binary();
+    async fn run_service_cli_elevated(
+        &self,
+        mut args: Vec<String>,
+        action_tag: &str,
+    ) -> Result<(), CoreError> {
+        let bin = Self::locate_service_binary()?;
+        let unique_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let diag_log = std::env::temp_dir().join(format!(
+            "verve-service-{action_tag}-{}-{unique_nanos}.log",
+            std::process::id()
+        ));
+        args.push("--log-file".to_owned());
+        args.push(diag_log.to_string_lossy().into_owned());
+
+        let options = ElevatedRunOptions::default().with_diagnostic_log(diag_log.clone());
         let elevator = Arc::clone(&self.elevator);
         let result = tokio::task::spawn_blocking(move || {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            elevator.run_elevated(&bin, &arg_refs)
+            let outcome = elevator.run_elevated_with_options(&bin, &arg_refs, &options);
+            let _ = std::fs::remove_file(&diag_log);
+            outcome
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)??;
@@ -165,7 +310,7 @@ impl ServiceControlBackend for OsServiceControlBackend {
                     args.push(trimmed.to_owned());
                 }
             }
-            self.run_service_cli_elevated(args).await
+            self.run_service_cli_elevated(args, "install").await
         })
     }
 
@@ -173,16 +318,31 @@ impl ServiceControlBackend for OsServiceControlBackend {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
         Box::pin(async move {
-            self.run_service_cli_elevated(vec!["--uninstall".to_owned()])
+            self.run_service_cli_elevated(vec!["--uninstall".to_owned()], "uninstall")
                 .await
         })
     }
 }
 
-/// Local IPC client speaking length-prefixed `verve-protocol` v1 frames to `verve-service`.
+#[derive(Debug, Clone)]
+struct HandshakeSummary {
+    server_proto_ver: u16,
+    capabilities: ServiceCapabilities,
+    service_version: String,
+    feature_flags: Vec<String>,
+    #[allow(dead_code)]
+    policy: ServicePolicySummary,
+}
+
+/// Local IPC client speaking length-prefixed `verve-protocol` v2 frames to `verve-service`,
+/// with strict connect/write/read timeouts so a hung pipe can never deadlock `AppCoordinator`.
 #[derive(Debug, Clone)]
 pub struct ProtocolServiceIpcClient {
     endpoint: String,
+    connect_timeout: Duration,
+    write_timeout: Duration,
+    fast_read_timeout: Duration,
+    mutation_read_timeout: Duration,
 }
 
 impl ProtocolServiceIpcClient {
@@ -190,6 +350,10 @@ impl ProtocolServiceIpcClient {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
+            connect_timeout: DEFAULT_IPC_CONNECT_TIMEOUT,
+            write_timeout: DEFAULT_IPC_WRITE_TIMEOUT,
+            fast_read_timeout: DEFAULT_IPC_FAST_READ_TIMEOUT,
+            mutation_read_timeout: DEFAULT_IPC_MUTATION_READ_TIMEOUT,
         }
     }
 
@@ -198,27 +362,61 @@ impl ProtocolServiceIpcClient {
         Self::new(verve_protocol::default_service_endpoint())
     }
 
+    /// Overrides the connect, write, fast-read, and mutation-read timeouts (useful for tests).
+    pub fn with_timeouts(
+        mut self,
+        connect_timeout: Duration,
+        write_timeout: Duration,
+        fast_read_timeout: Duration,
+        mutation_read_timeout: Duration,
+    ) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.write_timeout = write_timeout;
+        self.fast_read_timeout = fast_read_timeout;
+        self.mutation_read_timeout = mutation_read_timeout;
+        self
+    }
+
     /// Returns the configured IPC endpoint path.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
 
-    async fn execute(&self, request: &IpcRequest) -> Result<IpcResponse, KernelError> {
-        let mut stream = connect_endpoint(&self.endpoint).await?;
+    async fn execute(
+        &self,
+        request: &IpcRequest,
+        read_timeout: Duration,
+    ) -> Result<(HandshakeSummary, IpcResponse), KernelError> {
+        let mut stream = connect_endpoint(&self.endpoint, self.connect_timeout).await?;
 
         let handshake = IpcRequest::Handshake {
             client_proto_ver: PROTOCOL_VERSION,
         };
-        write_frame(&mut stream, &handshake).await?;
-        let ack = read_frame(&mut stream).await?;
-        match ack {
+        write_frame(&mut stream, &handshake, self.write_timeout).await?;
+        let ack = read_frame(&mut stream, self.fast_read_timeout).await?;
+        let summary = match ack {
             IpcResponse::HandshakeAck {
-                server_proto_ver, ..
+                server_proto_ver,
+                capabilities,
+                service_version,
+                feature_flags,
+                policy,
+                ..
             } => {
                 if !is_supported_protocol_version(server_proto_ver) {
-                    return Err(KernelError::Protocol(format!(
-                        "service protocol version mismatch: server {server_proto_ver}, client {PROTOCOL_VERSION}"
-                    )));
+                    return Err(map_protocol_error(
+                        ProtocolErrorCode::UnsupportedVersion,
+                        format!(
+                            "service protocol version mismatch: server v{server_proto_ver}, client v{PROTOCOL_VERSION}"
+                        ),
+                    ));
+                }
+                HandshakeSummary {
+                    server_proto_ver,
+                    capabilities,
+                    service_version,
+                    feature_flags,
+                    policy,
                 }
             }
             IpcResponse::Error { code, message } => return Err(map_protocol_error(code, message)),
@@ -227,13 +425,13 @@ impl ProtocolServiceIpcClient {
                     "unexpected handshake response from service: {other:?}"
                 )));
             }
-        }
+        };
 
-        write_frame(&mut stream, request).await?;
-        let response = read_frame(&mut stream).await?;
+        write_frame(&mut stream, request, self.write_timeout).await?;
+        let response = read_frame(&mut stream, read_timeout).await?;
         match response {
             IpcResponse::Error { code, message } => Err(map_protocol_error(code, message)),
-            other => Ok(other),
+            other => Ok((summary, other)),
         }
     }
 }
@@ -255,7 +453,7 @@ impl ServiceIpcClient for ProtocolServiceIpcClient {
                 work_dir: work_dir.to_string_lossy().into_owned(),
                 ctrl_endpoint: ctrl_endpoint.to_owned(),
             };
-            match self.execute(&req).await? {
+            match self.execute(&req, self.mutation_read_timeout).await?.1 {
                 IpcResponse::KernelStarted { pid, .. } => Ok(pid),
                 other => Err(KernelError::Protocol(format!(
                     "expected KernelStarted response, got {other:?}"
@@ -268,7 +466,11 @@ impl ServiceIpcClient for ProtocolServiceIpcClient {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), KernelError>> + Send + 'a>> {
         Box::pin(async move {
-            match self.execute(&IpcRequest::StopKernel).await? {
+            match self
+                .execute(&IpcRequest::StopKernel, self.mutation_read_timeout)
+                .await?
+                .1
+            {
                 IpcResponse::Stopped => Ok(()),
                 other => Err(KernelError::Protocol(format!(
                     "expected Stopped response, got {other:?}"
@@ -281,16 +483,8 @@ impl ServiceIpcClient for ProtocolServiceIpcClient {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteKernelStatus, KernelError>> + Send + 'a>> {
         Box::pin(async move {
-            match self.execute(&IpcRequest::QueryStatus).await? {
-                IpcResponse::Status(status) => Ok(RemoteKernelStatus {
-                    running: status.running,
-                    pid: status.pid,
-                    ctrl_endpoint: status.ctrl_endpoint,
-                }),
-                other => Err(KernelError::Protocol(format!(
-                    "expected Status response, got {other:?}"
-                ))),
-            }
+            let info = self.query_remote_service_info().await?;
+            Ok(info.status)
         })
     }
 
@@ -303,10 +497,84 @@ impl ServiceIpcClient for ProtocolServiceIpcClient {
             let req = IpcRequest::ReadStderrTail {
                 max_lines: max_lines_u16,
             };
-            match self.execute(&req).await? {
+            match self.execute(&req, self.fast_read_timeout).await?.1 {
                 IpcResponse::StderrTail { lines } => Ok(lines),
                 other => Err(KernelError::Protocol(format!(
                     "expected StderrTail response, got {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn stage_runtime<'a>(
+        &'a self,
+        config_path: &'a Path,
+        work_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<StagedRuntimePaths>, KernelError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let req = IpcRequest::StageRuntime {
+                config_path: config_path.to_path_buf(),
+                work_dir: work_dir.to_path_buf(),
+            };
+            match self.execute(&req, self.mutation_read_timeout).await?.1 {
+                IpcResponse::RuntimeStaged {
+                    config_path,
+                    work_dir,
+                } => Ok(Some(StagedRuntimePaths {
+                    config_path,
+                    work_dir,
+                })),
+                other => Err(KernelError::Protocol(format!(
+                    "expected RuntimeStaged response, got {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn restart_remote<'a>(
+        &'a self,
+        config_path: Option<&'a Path>,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let req = IpcRequest::RestartKernel {
+                config_path: config_path.map(|p| p.to_string_lossy().into_owned()),
+            };
+            match self.execute(&req, self.mutation_read_timeout).await?.1 {
+                IpcResponse::KernelStarted { pid, .. } => Ok(pid),
+                other => Err(KernelError::Protocol(format!(
+                    "expected KernelStarted response after restart, got {other:?}"
+                ))),
+            }
+        })
+    }
+
+    fn query_remote_service_info<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteServiceInfo, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (handshake, resp) = self
+                .execute(&IpcRequest::QueryStatus, self.fast_read_timeout)
+                .await?;
+            match resp {
+                IpcResponse::Status(status) => Ok(RemoteServiceInfo {
+                    status: RemoteKernelStatus {
+                        running: status.running,
+                        pid: status.pid,
+                        ctrl_endpoint: status.ctrl_endpoint,
+                    },
+                    protocol_version: Some(handshake.server_proto_ver),
+                    service_version: (!handshake.service_version.trim().is_empty())
+                        .then_some(handshake.service_version),
+                    supports_stage_runtime: handshake.capabilities.supports_stage_runtime,
+                    supports_graceful_stop: handshake.capabilities.supports_graceful_stop,
+                    feature_flags: handshake.feature_flags,
+                    last_exit_reason: status.last_exit_reason,
+                    restart_count: status.restart_count,
+                    staged_config_path: status.staged_config_path,
+                }),
+                other => Err(KernelError::Protocol(format!(
+                    "expected Status response, got {other:?}"
                 ))),
             }
         })
@@ -318,19 +586,28 @@ type IpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
 #[cfg(unix)]
 type IpcStream = tokio::net::UnixStream;
 
-async fn connect_endpoint(endpoint: &str) -> Result<IpcStream, KernelError> {
+async fn connect_endpoint(endpoint: &str, timeout: Duration) -> Result<IpcStream, KernelError> {
+    tokio::time::timeout(timeout, connect_endpoint_inner(endpoint))
+        .await
+        .map_err(|_| KernelError::Timeout)?
+}
+
+async fn connect_endpoint_inner(endpoint: &str) -> Result<IpcStream, KernelError> {
     #[cfg(windows)]
     {
         use tokio::net::windows::named_pipe::ClientOptions;
         const ERROR_PIPE_BUSY: i32 = 231;
 
-        let mut attempts = 0u8;
+        let mut attempts = 0u32;
         loop {
             match ClientOptions::new().open(endpoint) {
                 Ok(client) => return Ok(client),
-                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 10 => {
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && attempts < WINDOWS_PIPE_BUSY_MAX_ATTEMPTS =>
+                {
                     attempts += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    tokio::time::sleep(WINDOWS_PIPE_BUSY_RETRY_DELAY).await;
                 }
                 Err(err) => return Err(KernelError::Io(err)),
             }
@@ -346,14 +623,31 @@ async fn connect_endpoint(endpoint: &str) -> Result<IpcStream, KernelError> {
 async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     request: &IpcRequest,
+    timeout: Duration,
 ) -> Result<(), KernelError> {
     let bytes = encode_frame(request).map_err(map_codec_error)?;
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
+    tokio::time::timeout(timeout, async {
+        writer.write_all(&bytes).await?;
+        writer.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| KernelError::Timeout)??;
     Ok(())
 }
 
-async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<IpcResponse, KernelError> {
+async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Result<IpcResponse, KernelError> {
+    tokio::time::timeout(timeout, read_frame_inner(reader))
+        .await
+        .map_err(|_| KernelError::Timeout)?
+}
+
+async fn read_frame_inner<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<IpcResponse, KernelError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     let mut read_so_far = 0usize;
     while read_so_far < FRAME_HEADER_LEN {
@@ -389,6 +683,6 @@ fn map_codec_error(err: ProtocolError) -> KernelError {
 fn map_protocol_error(code: ProtocolErrorCode, message: String) -> KernelError {
     match code {
         ProtocolErrorCode::NotRunning => KernelError::NotRunning,
-        _ => KernelError::Protocol(format!("{code:?}: {message}")),
+        other => KernelError::Protocol(format!("{other:?}: {message}")),
     }
 }

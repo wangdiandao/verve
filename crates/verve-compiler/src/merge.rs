@@ -38,7 +38,7 @@ pub(crate) fn parse_yaml_object(
         return Ok(None);
     }
 
-    let yaml_val: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw).map_err(|err| {
+    let mut yaml_val: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw).map_err(|err| {
         let loc = err.location();
         CompileDiagnostic {
             stage: stage.to_owned(),
@@ -51,6 +51,16 @@ pub(crate) fn parse_yaml_object(
     if allow_empty && matches!(yaml_val, serde_yaml_ng::Value::Null) {
         return Ok(None);
     }
+
+    yaml_val.apply_merge().map_err(|err| {
+        let loc = err.location();
+        CompileDiagnostic {
+            stage: stage.to_owned(),
+            line: loc.as_ref().map(|l| l.line()),
+            column: loc.as_ref().map(|l| l.column()),
+            message: format!("failed to expand YAML merge keys: {err}"),
+        }
+    })?;
 
     let json_val = yaml_value_to_json(yaml_val, stage)?;
     match json_val {

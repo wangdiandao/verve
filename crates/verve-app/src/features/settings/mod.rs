@@ -59,6 +59,17 @@ impl SettingsView {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_category(store, commands, shell, SettingsCategory::Network, cx)
+    }
+
+    /// Creates a new [`SettingsView`] opening directly on `initial_category`.
+    pub fn with_category(
+        store: Entity<UiStore>,
+        commands: CommandDispatcher,
+        shell: ShellHandle,
+        initial_category: SettingsCategory,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(ev.0, DomainKind::Settings | DomainKind::Runtime) {
                 cx.notify();
@@ -75,7 +86,7 @@ impl SettingsView {
             store,
             commands,
             shell,
-            active_category: SettingsCategory::Network,
+            active_category: initial_category,
             scroll: ScrollHandle::new(),
             network: network::NetworkSectionState::default(),
             kernel: kernel::KernelSectionState::new(&initial_ext_ctrl),

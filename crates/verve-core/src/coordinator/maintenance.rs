@@ -12,10 +12,12 @@ use verve_sync::{
     export_encrypted_archive_to_file, restore_encrypted_archive,
     restore_encrypted_archive_from_file,
 };
-use verve_sys::trim_process_working_set;
+use verve_sys::{is_process_elevated, trim_process_working_set};
 
 use crate::commands::{ActivityCommand, AppDirectories, MaintenanceCommand, SettingsCommand};
 use crate::coordinator::builder::default_auto_launch_backend;
+use crate::coordinator::lifecycle::flush_dns_cache_best_effort;
+use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
@@ -25,6 +27,7 @@ use crate::diagnostics::{
 };
 use crate::error::CoreError;
 use crate::exit_ip::ExitIpInfo;
+use crate::snapshot::ServiceStatus;
 use crate::updater::{UpdateCheckResult, UpdateProgress, UpdateStage};
 
 impl<K: ProxyKernel> AppCoordinator<K> {
@@ -83,8 +86,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("set_service_mode", reply, res);
             }
             SettingsCommand::ServiceAction { action, reply } => {
-                let res = self.handle_service_action(action).await;
-                send_reply("service_action", reply, res);
+                self.dispatch_service_action(action, reply).await;
             }
             SettingsCommand::SetSilentStart { enabled, reply } => {
                 let res = self.handle_set_silent_start(enabled);
@@ -205,6 +207,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             MaintenanceCommand::Shutdown { reply } => {
                 let res = self.handle_shutdown().await;
                 send_reply("shutdown", reply, res);
+                return true;
+            }
+            MaintenanceCommand::SessionEnding { reply } => {
+                let res = self.handle_session_ending().await;
+                send_reply("session_ending", reply, res);
                 return true;
             }
         }
@@ -343,33 +350,170 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
+    /// Transactional Service Mode toggle:
+    ///
+    /// - Verifies `verve-service` reachability and version compatibility BEFORE persisting
+    ///   `local.service_mode_enabled = true` or stopping a working Direct kernel.
+    /// - If starting the kernel under Service mode fails, automatically rolls back
+    ///   `service_mode_enabled = false`, disables TUN if unprivileged on Windows, and falls back
+    ///   to Direct mode while publishing a clear `last_error`.
     pub(super) async fn handle_set_service_mode(&mut self, enabled: bool) -> Result<(), CoreError> {
-        self.local.service_mode_enabled = enabled;
-        self.config_manager.save_local(&self.local)?;
-        self.snapshots.publish_settings(|settings| {
-            settings.local = self.local.clone();
-        });
+        if enabled {
+            let probe = probe_service_status_detailed(self.config.service_ipc_client.clone()).await;
+            self.snapshots.publish_runtime(|runtime| {
+                probe.apply_to_runtime(runtime);
+            });
+            match &probe.status {
+                ServiceStatus::Available { .. } if !probe.needs_repair => {}
+                ServiceStatus::Available { .. } => {
+                    return Err(CoreError::InvalidInput(
+                        "verve-service version or policy mismatch detected; please repair or reinstall the service before enabling Service Mode"
+                            .into(),
+                    ));
+                }
+                ServiceStatus::Unavailable { reason } => {
+                    let detail = reason
+                        .as_deref()
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    return Err(CoreError::InvalidInput(format!(
+                        "verve-service is unavailable; please install or start the service first{detail}"
+                    )));
+                }
+                ServiceStatus::Unknown => {
+                    return Err(CoreError::InvalidInput(
+                        "verve-service status is unknown; please verify service installation first"
+                            .into(),
+                    ));
+                }
+            }
+        }
+
+        let prev_local = self.local.clone();
+        let prev_syncable = self.syncable.clone();
+        let mut disabled_unprivileged_tun = false;
+
+        // Guard against the unprivileged Windows TUN trap when switching Service -> Direct:
+        // Direct Mihomo without Admin privileges cannot open Wintun, so disable TUN cleanly
+        // before restarting in Direct Mode (rolling it back if Direct start fails).
+        if !enabled && cfg!(windows) && self.syncable.tun_enabled && !is_process_elevated() {
+            tracing::info!(
+                "disabling unprivileged TUN mode while switching from Service Mode to Direct Mode on Windows"
+            );
+            self.syncable.tun_enabled = false;
+            disabled_unprivileged_tun = true;
+        }
 
         let want_service = enabled && self.config.service_ipc_client.is_some();
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
-        let _ = self.supervisor.refresh_running().await;
-        if self.supervisor.is_running() {
-            if want_service != is_service {
-                self.handle_stop_kernel().await?;
-                self.sync_supervisor_kind(enabled);
-                self.handle_start_kernel().await?;
+        let was_running = self
+            .supervisor
+            .refresh_running()
+            .await
+            .unwrap_or_else(|_| self.supervisor.is_running());
+
+        if was_running && want_service != is_service {
+            self.handle_stop_kernel().await?;
+            self.local.service_mode_enabled = enabled;
+            self.sync_supervisor_kind(enabled);
+
+            if let Err(start_err) = self.handle_start_kernel().await {
+                if enabled {
+                    tracing::warn!(
+                        error = %start_err,
+                        "starting kernel in Service Mode failed; rolling back to Direct Mode"
+                    );
+                    self.local.service_mode_enabled = false;
+                    self.sync_supervisor_kind(false);
+
+                    // Disable TUN when falling back to unprivileged Direct mode on Windows so
+                    // Direct Mihomo can recover traffic cleanly.
+                    if cfg!(windows) && self.syncable.tun_enabled && !is_process_elevated() {
+                        self.syncable.tun_enabled = false;
+                        let _ = self.config_manager.save_syncable(&self.syncable);
+                        self.snapshots.publish_settings(|settings| {
+                            settings.syncable = self.syncable.clone();
+                        });
+                    }
+
+                    let _ = self.config_manager.save_local(&self.local);
+                    self.snapshots.publish_settings(|settings| {
+                        settings.local = self.local.clone();
+                    });
+                    if let Err(fallback_err) = self.handle_start_kernel().await {
+                        tracing::error!(
+                            error = %fallback_err,
+                            "Direct Mode fallback kernel start also failed after Service Mode rollback"
+                        );
+                        self.disable_os_sysproxy_best_effort("service_mode_fallback_failed")
+                            .await;
+                        self.clear_proxies_slice();
+                    }
+                    let msg = format!(
+                        "Service Mode startup failed and fell back to Direct Mode: {start_err}"
+                    );
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    return Err(start_err);
+                }
+
+                // Switching Service -> Direct failed; restore previous local + syncable (including
+                // TUN) and restart the previously working Service kernel!
+                tracing::warn!(
+                    error = %start_err,
+                    "starting kernel in Direct Mode failed; rolling back to Service Mode"
+                );
+                self.local = prev_local;
+                self.syncable = prev_syncable;
+                self.sync_supervisor_kind(self.local.service_mode_enabled);
+                if let Err(recovery_err) = self.handle_start_kernel().await {
+                    tracing::error!(
+                        error = %recovery_err,
+                        "Service Mode rollback kernel start also failed after Direct Mode switch failure"
+                    );
+                    self.disable_os_sysproxy_best_effort("direct_mode_rollback_failed")
+                        .await;
+                    self.clear_proxies_slice();
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.kernel_running = false;
+                        runtime.kernel_pid = None;
+                        runtime.kernel_version = None;
+                        runtime.kernel_started_at_unix_secs = None;
+                        runtime.system_proxy_enabled = false;
+                        runtime.tun_enabled = false;
+                    });
+                }
+                return Err(start_err);
             }
         } else {
-            if self.snapshots.snapshot().runtime.kernel_running {
+            self.local.service_mode_enabled = enabled;
+            if !was_running && self.snapshots.snapshot().runtime.kernel_running {
                 self.kernel_expected_running = false;
                 self.snapshots.publish_runtime(|runtime| {
                     runtime.kernel_running = false;
                     runtime.kernel_pid = None;
                     runtime.kernel_version = None;
                     runtime.kernel_started_at_unix_secs = None;
+                    runtime.tun_enabled = false;
                 });
             }
             self.sync_supervisor_kind(enabled);
+        }
+
+        self.config_manager.save_local(&self.local)?;
+        if disabled_unprivileged_tun {
+            self.config_manager.save_syncable(&self.syncable)?;
+            flush_dns_cache_best_effort("service_to_direct_disable_tun").await;
+        }
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+            if disabled_unprivileged_tun {
+                settings.syncable = self.syncable.clone();
+            }
+        });
+        if disabled_unprivileged_tun {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.tun_enabled = false;
+            });
         }
 
         Ok(())
@@ -828,7 +972,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
-            let _ = self.disable_os_sysproxy();
+            let _ = self.disable_os_sysproxy().await;
         }
 
         self.config_manager.save_syncable(&next)?;
@@ -849,12 +993,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) -> Result<(), CoreError> {
         self.syncable = restored;
 
-        if self.syncable.system_proxy_enabled {
-            if let Err(err) = self.apply_os_sysproxy_enabled() {
+        if self.syncable.system_proxy_enabled && self.supervisor.is_running() {
+            if let Err(err) = self.apply_os_sysproxy_enabled().await {
                 tracing::warn!(error = %err, "failed to re-apply system proxy after config restore");
             }
         } else if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
-            let _ = self.disable_os_sysproxy();
+            let _ = self.disable_os_sysproxy().await;
         }
 
         let active_profile_name =
@@ -869,6 +1013,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .map(|entry| entry.name.clone())
                 });
 
+        let live_tun_enabled = self.supervisor.is_running() && self.syncable.tun_enabled;
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
@@ -883,7 +1028,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
             runtime.mixed_port = self.syncable.mixed_port;
             runtime.system_proxy_enabled = self.sysproxy_applied;
-            runtime.tun_enabled = self.syncable.tun_enabled;
+            runtime.tun_enabled = live_tun_enabled;
             runtime.active_profile_id = self.syncable.active_profile_id.clone();
             runtime.active_profile_name = active_profile_name;
         });

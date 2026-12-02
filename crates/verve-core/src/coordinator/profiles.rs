@@ -246,14 +246,53 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
+        let fallback_proxy_port = self
+            .supervisor
+            .is_running()
+            .then_some(self.syncable.mixed_port);
 
         tokio::spawn(async move {
-            let options = FetchOptions::default();
-            let result = tokio::select! {
+            let direct_options = FetchOptions::default();
+            let direct_result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = fetcher.fetch_detailed_with_options(&trimmed_url, &options) => res,
+                res = fetcher.fetch_detailed_with_options(&trimmed_url, &direct_options) => res,
             };
+
+            // If direct fetch failed due to a network/subscription error while the local proxy
+            // kernel is running, automatically retry via `http://127.0.0.1:<mixed_port>` so
+            // GFW-blocked subscription URLs still import cleanly.
+            let result = match direct_result {
+                Ok(details) => Ok(details),
+                Err(first_err)
+                    if !cancel.is_cancelled()
+                        && !matches!(
+                            first_err,
+                            CoreError::InvalidInput(_) | CoreError::ChannelClosed
+                        )
+                        && fallback_proxy_port.is_some() =>
+                {
+                    let proxy_port = fallback_proxy_port.unwrap_or(7897);
+                    tracing::info!(
+                        url = %trimmed_url,
+                        proxy_port,
+                        direct_error = %first_err,
+                        "direct subscription import failed while kernel is running; retrying via local proxy"
+                    );
+                    let proxy_options = FetchOptions {
+                        use_proxy: true,
+                        proxy_port,
+                        ..FetchOptions::default()
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                        res = fetcher.fetch_detailed_with_options(&trimmed_url, &proxy_options) => res,
+                    }
+                }
+                Err(err) => Err(err),
+            };
+
             let _ = tx.send(InternalEvent::ImportRemote {
                 url: trimmed_url,
                 name,
@@ -762,6 +801,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
         if was_active {
+            self.clear_proxies_slice();
             self.snapshots.publish_runtime(|runtime| {
                 runtime.active_profile_id = None;
                 runtime.active_profile_name = None;
@@ -793,19 +833,26 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
+        let live_tun_enabled = self.supervisor.is_running() && self.syncable.tun_enabled;
         self.snapshots.publish_runtime(|runtime| {
             runtime.active_profile_id = Some(profile.id.clone());
             runtime.active_profile_name = Some(profile.name.clone());
             runtime.mixed_port = self.syncable.mixed_port;
             runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
             runtime.system_proxy_enabled = self.sysproxy_applied;
-            runtime.tun_enabled = self.syncable.tun_enabled;
+            runtime.tun_enabled = live_tun_enabled;
             runtime.last_error = None;
         });
 
         if self.supervisor.is_running() {
             self.apply_saved_selections(&profile.id).await;
-            self.refresh_proxies_internal().await?;
+            if let Err(err) = self.refresh_proxies_internal().await {
+                tracing::warn!(
+                    profile_id = %profile.id,
+                    error = %err,
+                    "post-activation proxy topology refresh failed transiently; keeping activated profile"
+                );
+            }
         }
 
         Ok(committed)

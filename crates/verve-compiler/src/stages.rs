@@ -1,9 +1,14 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
+use verve_config::{
+    DEFAULT_FAKE_IP_FILTERS, DEFAULT_FAKE_IP_RANGE6, DEFAULT_PROXY_SERVER_NAMESERVERS,
+    DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU,
+};
 use verve_kernel::{ControlEndpoint, LogLevel, ProxyMode};
 
-use crate::merge::{apply_merge_yaml, prepend_list_items};
+use crate::merge::{apply_merge_yaml, parse_yaml_object, prepend_list_items};
 use crate::{CompileContext, CompileDiagnostic, SandboxLimits, ScriptEngine, StageLog};
 
 /// Pluggable immutable transformation stage inside [`crate::CompilerPipeline`].
@@ -266,8 +271,30 @@ impl CompilerStage for QuickRulesStage {
     }
 }
 
+/// Legacy Clash/Mihomo listener port keys that conflict with `mixed-port`.
+const CONFLICTING_LISTENER_KEYS: [&str; 4] = ["port", "socks-port", "redir-port", "tproxy-port"];
+
+/// Built-in Mihomo outbound targets that are always valid inside `proxy-groups[].proxies`.
+const BUILTIN_OUTBOUNDS: [&str; 5] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+
+/// Fallback `default-nameserver` list used when TUN requires DNS and the profile omitted it.
+const FALLBACK_DEFAULT_NAMESERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
+
+/// Fallback `nameserver` list used when TUN requires DNS and the profile omitted it.
+const FALLBACK_NAMESERVERS: [&str; 2] = [
+    "https://doh.pub/dns-query",
+    "https://dns.alidns.com/dns-query",
+];
+
+/// Default IPv4 Fake-IP CIDR pool.
+const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+
 /// Stage 6: injects authoritative runtime listeners, routing mode, log level,
-/// local Named Pipe / UDS control endpoint, and TUN toggle.
+/// local Named Pipe / UDS control endpoint, profile persistence, proxy-group sanitization,
+/// curated DNS overrides, and bulletproof TUN + DNS invariants.
+///
+/// Running last in the standard pipeline guarantees user merge overlays and JS override
+/// scripts cannot silently hijack authoritative control-plane or listener fields.
 #[derive(Debug, Default)]
 pub struct RuntimeInjectionStage;
 
@@ -289,6 +316,29 @@ impl CompilerStage for RuntimeInjectionStage {
         })?;
 
         let runtime = &ctx.runtime;
+        let mut logs = Vec::new();
+
+        // 1. Authoritative listener & bind sanitization: strip legacy listener keys that
+        //    would collide with `mixed-port`, and keep `bind-address` consistent with `allow-lan`.
+        let mut stripped_listeners = Vec::new();
+        for key in CONFLICTING_LISTENER_KEYS {
+            if root_map.remove(key).is_some() {
+                stripped_listeners.push(key);
+            }
+        }
+        if !stripped_listeners.is_empty() {
+            logs.push(StageLog {
+                stage: self.name().to_owned(),
+                message: format!(
+                    "stripped conflicting legacy listener key(s): {}",
+                    stripped_listeners.join(", ")
+                ),
+            });
+        }
+
+        sanitize_bind_address(root_map, runtime.allow_lan);
+
+        // 2. Authoritative core runtime settings.
         root_map.insert(
             "mixed-port".into(),
             Value::Number(runtime.mixed_port.into()),
@@ -305,123 +355,39 @@ impl CompilerStage for RuntimeInjectionStage {
             Value::String(log_level_str(runtime.log_level).into()),
         );
 
-        if runtime.external_controller.enabled {
-            let mut ext = runtime.external_controller.clone();
-            ext.normalize_and_validate()
-                .map_err(|err| CompileDiagnostic {
-                    stage: self.name().into(),
-                    line: None,
-                    column: None,
-                    message: format!("invalid external controller configuration: {err}"),
-                })?;
+        // 3. Persist selected proxy nodes and Fake-IP leases across reloads/restarts
+        //    while preserving any other profile flags (e.g. `tracing`).
+        ensure_profile_persistence(root_map);
 
-            root_map.insert("external-controller".into(), Value::String(ext.listen_addr));
-            root_map.insert("secret".into(), Value::String(ext.secret));
+        // 4. Authoritative control-plane endpoints (`external-controller*`, `secret`).
+        apply_authoritative_control_plane(root_map, runtime, self.name())?;
 
-            let mut cors_map = Map::new();
-            cors_map.insert(
-                "allow-origins".into(),
-                string_list_value(&ext.cors_allow_origins),
-            );
-            cors_map.insert(
-                "allow-private-network".into(),
-                Value::Bool(ext.cors_allow_private_network),
-            );
-            root_map.insert("external-controller-cors".into(), Value::Object(cors_map));
-        } else {
-            // Strip any TCP external controller, secret, and CORS keys from raw subscriptions
-            // so the local Named Pipe / UDS control plane stays default and secure.
-            root_map.remove("external-controller");
-            root_map.remove("secret");
-            root_map.remove("external-controller-cors");
+        // 5. Prune dangling proxy-group references / empty groups so minor subscription
+        //    defects do not crash Mihomo on boot.
+        let cleaned_groups = cleanup_proxy_groups(root_map);
+        if cleaned_groups > 0 {
+            logs.push(StageLog {
+                stage: self.name().to_owned(),
+                message: format!("sanitized {cleaned_groups} proxy-group reference(s)"),
+            });
         }
 
-        match &runtime.control_endpoint {
-            ControlEndpoint::NamedPipe(pipe) => {
-                root_map.remove("external-controller-unix");
-                root_map.insert(
-                    "external-controller-pipe".into(),
-                    Value::String(pipe.clone()),
-                );
-            }
-            ControlEndpoint::UnixSocket(path) => {
-                root_map.remove("external-controller-pipe");
-                root_map.insert(
-                    "external-controller-unix".into(),
-                    Value::String(path.to_string_lossy().into_owned()),
-                );
-            }
+        // 6. Optional curated / raw YAML DNS override.
+        if runtime.dns.enabled {
+            apply_dns_override(root_map, &runtime.dns, runtime.ipv6, self.name())?;
         }
 
+        // 7. Authoritative TUN injection + CVR `use_tun` DNS invariant.
+        //    Runs after `apply_dns_override` so TUN always receives a working DNS section
+        //    even if `runtime.dns.enabled == false` or raw YAML disabled DNS.
         if runtime.tun_enabled {
-            let tun_map = match root_map.get_mut("tun") {
-                Some(Value::Object(tun_map)) => tun_map,
-                None | Some(Value::Null) => {
-                    root_map.insert("tun".into(), Value::Object(Map::new()));
-                    match root_map.get_mut("tun") {
-                        Some(Value::Object(tun_map)) => tun_map,
-                        _ => unreachable!("inserted tun object"),
-                    }
-                }
-                Some(_) => {
-                    return Err(CompileDiagnostic {
-                        stage: self.name().into(),
-                        line: None,
-                        column: None,
-                        message: "`tun` field must be a YAML mapping".into(),
-                    });
-                }
-            };
-
-            tun_map.insert("enable".into(), Value::Bool(true));
-            tun_map.insert("stack".into(), Value::String(runtime.tun.stack.clone()));
-            tun_map.insert("auto-route".into(), Value::Bool(runtime.tun.auto_route));
-            tun_map.insert("strict-route".into(), Value::Bool(runtime.tun.strict_route));
-            tun_map.insert("mtu".into(), Value::Number(runtime.tun.mtu.into()));
-
-            if !runtime.tun.dns_hijack.is_empty() {
-                tun_map.insert(
-                    "dns-hijack".into(),
-                    Value::Array(
-                        runtime
-                            .tun
-                            .dns_hijack
-                            .iter()
-                            .map(|entry| Value::String(entry.clone()))
-                            .collect(),
-                    ),
-                );
-            }
-
-            if !runtime.tun.route_exclude_address.is_empty() {
-                tun_map.insert(
-                    "route-exclude-address".into(),
-                    Value::Array(
-                        runtime
-                            .tun
-                            .route_exclude_address
-                            .iter()
-                            .map(|entry| Value::String(entry.clone()))
-                            .collect(),
-                    ),
-                );
-            }
-
-            if let Some(ref name) = runtime.tun.interface_name {
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    tun_map.insert("device".into(), Value::String(trimmed.to_owned()));
-                }
-            }
+            apply_tun_injection(root_map, runtime, self.name())?;
+            enforce_tun_dns_invariant(root_map, runtime.ipv6, self.name())?;
         } else if let Some(Value::Object(tun_map)) = root_map.get_mut("tun") {
             tun_map.insert("enable".into(), Value::Bool(false));
         }
 
-        if runtime.dns.enabled {
-            apply_dns_override(root_map, &runtime.dns, self.name())?;
-        }
-
-        Ok(vec![StageLog {
+        logs.push(StageLog {
             stage: self.name().to_owned(),
             message: format!(
                 "injected runtime config (mode={}, mixed-port={}, tun={}, dns_override={}, external_controller={})",
@@ -431,15 +397,403 @@ impl CompilerStage for RuntimeInjectionStage {
                 runtime.dns.enabled,
                 runtime.external_controller.enabled
             ),
-        }])
+        });
+
+        Ok(logs)
     }
+}
+
+fn is_loopback_bind(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed == "127.0.0.1"
+        || trimmed == "::1"
+        || trimmed == "[::1]"
+}
+
+fn sanitize_bind_address(root_map: &mut Map<String, Value>, allow_lan: bool) {
+    let Some(existing) = root_map.get("bind-address").and_then(Value::as_str) else {
+        return;
+    };
+
+    if allow_lan {
+        if is_loopback_bind(existing) {
+            root_map.insert("bind-address".into(), Value::String("*".into()));
+        }
+    } else if !is_loopback_bind(existing) {
+        root_map.insert("bind-address".into(), Value::String("127.0.0.1".into()));
+    }
+}
+
+fn ensure_profile_persistence(root_map: &mut Map<String, Value>) {
+    let profile_map = match root_map.get_mut("profile") {
+        Some(Value::Object(map)) => map,
+        _ => {
+            root_map.insert("profile".into(), Value::Object(Map::new()));
+            match root_map.get_mut("profile") {
+                Some(Value::Object(map)) => map,
+                _ => unreachable!("inserted profile object"),
+            }
+        }
+    };
+    profile_map.insert("store-selected".into(), Value::Bool(true));
+    profile_map.insert("store-fake-ip".into(), Value::Bool(true));
+}
+
+fn apply_authoritative_control_plane(
+    root_map: &mut Map<String, Value>,
+    runtime: &crate::RuntimeInjectionConfig,
+    stage: &str,
+) -> Result<(), CompileDiagnostic> {
+    if runtime.external_controller.enabled {
+        let mut ext = runtime.external_controller.clone();
+        ext.normalize_and_validate()
+            .map_err(|err| CompileDiagnostic {
+                stage: stage.to_owned(),
+                line: None,
+                column: None,
+                message: format!("invalid external controller configuration: {err}"),
+            })?;
+
+        root_map.insert("external-controller".into(), Value::String(ext.listen_addr));
+        root_map.insert("secret".into(), Value::String(ext.secret));
+
+        let mut cors_map = Map::new();
+        cors_map.insert(
+            "allow-origins".into(),
+            string_list_value(&ext.cors_allow_origins),
+        );
+        cors_map.insert(
+            "allow-private-network".into(),
+            Value::Bool(ext.cors_allow_private_network),
+        );
+        root_map.insert("external-controller-cors".into(), Value::Object(cors_map));
+    } else {
+        // Strip any TCP external controller, secret, and CORS keys from raw subscriptions
+        // or user overrides so the local Named Pipe / UDS control plane stays default and secure.
+        root_map.remove("external-controller");
+        root_map.remove("secret");
+        root_map.remove("external-controller-cors");
+    }
+
+    match &runtime.control_endpoint {
+        ControlEndpoint::NamedPipe(pipe) => {
+            root_map.remove("external-controller-unix");
+            root_map.insert(
+                "external-controller-pipe".into(),
+                Value::String(pipe.clone()),
+            );
+        }
+        ControlEndpoint::UnixSocket(path) => {
+            root_map.remove("external-controller-pipe");
+            root_map.insert(
+                "external-controller-unix".into(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn is_builtin_outbound(name: &str) -> bool {
+    BUILTIN_OUTBOUNDS
+        .iter()
+        .any(|builtin| builtin.eq_ignore_ascii_case(name))
+}
+
+fn cleanup_proxy_groups(root_map: &mut Map<String, Value>) -> usize {
+    let valid_providers: HashSet<String> = root_map
+        .get("proxy-providers")
+        .and_then(Value::as_object)
+        .map(|providers| providers.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut valid_outbounds: HashSet<String> = HashSet::new();
+    if let Some(proxies) = root_map.get("proxies").and_then(Value::as_array) {
+        for proxy in proxies {
+            if let Some(name) = proxy.get("name").and_then(Value::as_str) {
+                valid_outbounds.insert(name.to_owned());
+            }
+        }
+    }
+    if let Some(groups) = root_map.get("proxy-groups").and_then(Value::as_array) {
+        for group in groups {
+            if let Some(name) = group.get("name").and_then(Value::as_str) {
+                valid_outbounds.insert(name.to_owned());
+            }
+        }
+    }
+
+    let Some(groups) = root_map
+        .get_mut("proxy-groups")
+        .and_then(Value::as_array_mut)
+    else {
+        return 0;
+    };
+
+    let mut fixes = 0usize;
+    for group in groups.iter_mut() {
+        let Some(group_map) = group.as_object_mut() else {
+            continue;
+        };
+
+        let own_name = group_map
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        let include_all = group_map
+            .get("include-all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || group_map
+                .get("include-all-proxies")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || group_map
+                .get("include-all-providers")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+        if let Some(Value::Array(use_list)) = group_map.get_mut("use") {
+            let before = use_list.len();
+            use_list.retain(|entry| {
+                entry
+                    .as_str()
+                    .is_some_and(|provider| valid_providers.contains(provider))
+            });
+            fixes += before - use_list.len();
+            if use_list.is_empty() {
+                group_map.remove("use");
+            }
+        }
+
+        let has_use = group_map
+            .get("use")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+
+        match group_map.get_mut("proxies") {
+            Some(Value::Array(proxies)) => {
+                let before = proxies.len();
+                proxies.retain(|entry| {
+                    let Some(target) = entry.as_str() else {
+                        return false;
+                    };
+                    if own_name.as_deref() == Some(target) {
+                        return false;
+                    }
+                    is_builtin_outbound(target) || valid_outbounds.contains(target)
+                });
+                fixes += before - proxies.len();
+
+                if proxies.is_empty() && !has_use && !include_all {
+                    proxies.push(Value::String("DIRECT".into()));
+                    fixes += 1;
+                }
+            }
+            None | Some(Value::Null) => {
+                if !has_use && !include_all {
+                    group_map.insert(
+                        "proxies".into(),
+                        Value::Array(vec![Value::String("DIRECT".into())]),
+                    );
+                    fixes += 1;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    fixes
+}
+
+fn apply_tun_injection(
+    root_map: &mut Map<String, Value>,
+    runtime: &crate::RuntimeInjectionConfig,
+    stage: &str,
+) -> Result<(), CompileDiagnostic> {
+    let tun_map = match root_map.get_mut("tun") {
+        Some(Value::Object(tun_map)) => tun_map,
+        None | Some(Value::Null) => {
+            root_map.insert("tun".into(), Value::Object(Map::new()));
+            match root_map.get_mut("tun") {
+                Some(Value::Object(tun_map)) => tun_map,
+                _ => unreachable!("inserted tun object"),
+            }
+        }
+        Some(_) => {
+            return Err(CompileDiagnostic {
+                stage: stage.to_owned(),
+                line: None,
+                column: None,
+                message: "`tun` field must be a YAML mapping".into(),
+            });
+        }
+    };
+
+    let stack = if runtime.tun.stack.trim().is_empty() {
+        "mixed".to_owned()
+    } else {
+        runtime.tun.stack.trim().to_owned()
+    };
+    let mtu = if runtime.tun.mtu == 0 {
+        DEFAULT_TUN_MTU
+    } else {
+        runtime.tun.mtu
+    };
+
+    tun_map.insert("enable".into(), Value::Bool(true));
+    tun_map.insert("stack".into(), Value::String(stack));
+    tun_map.insert("auto-route".into(), Value::Bool(runtime.tun.auto_route));
+    tun_map.insert("auto-detect-interface".into(), Value::Bool(true));
+    tun_map.insert("strict-route".into(), Value::Bool(runtime.tun.strict_route));
+    tun_map.insert("mtu".into(), Value::Number(mtu.into()));
+
+    if runtime.tun.dns_hijack.is_empty() {
+        tun_map.insert("dns-hijack".into(), str_slice_value(DEFAULT_TUN_DNS_HIJACK));
+    } else {
+        tun_map.insert(
+            "dns-hijack".into(),
+            string_list_value(&runtime.tun.dns_hijack),
+        );
+    }
+
+    if !runtime.tun.route_exclude_address.is_empty() {
+        tun_map.insert(
+            "route-exclude-address".into(),
+            string_list_value(&runtime.tun.route_exclude_address),
+        );
+    }
+
+    if let Some(ref name) = runtime.tun.interface_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            tun_map.insert("device".into(), Value::String(trimmed.to_owned()));
+        }
+    }
+
+    Ok(())
+}
+
+/// Enforces the Clash Verge Rev `use_tun` DNS invariant whenever `tun.enable == true`:
+/// guarantees `dns.enable: true`, `dns.ipv6`, `fake-ip` (unless profile explicitly chose
+/// `redir-host`), `fake-ip-range`, `fake-ip-range6` (when IPv6 is enabled), NCSI-safe
+/// `fake-ip-filter`, and fallback `nameserver` / `default-nameserver` if missing.
+fn enforce_tun_dns_invariant(
+    root_map: &mut Map<String, Value>,
+    ipv6: bool,
+    stage: &str,
+) -> Result<(), CompileDiagnostic> {
+    let dns_map = match root_map.get_mut("dns") {
+        Some(Value::Object(dns_map)) => dns_map,
+        None | Some(Value::Null) => {
+            root_map.insert("dns".into(), Value::Object(Map::new()));
+            match root_map.get_mut("dns") {
+                Some(Value::Object(dns_map)) => dns_map,
+                _ => unreachable!("inserted dns object"),
+            }
+        }
+        Some(_) => {
+            return Err(CompileDiagnostic {
+                stage: stage.to_owned(),
+                line: None,
+                column: None,
+                message: "`dns` field must be a YAML mapping when TUN is enabled".into(),
+            });
+        }
+    };
+
+    dns_map.insert("enable".into(), Value::Bool(true));
+    dns_map.insert("ipv6".into(), Value::Bool(ipv6));
+
+    let explicit_redir_host = dns_map
+        .get("enhanced-mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("redir-host"));
+
+    if !explicit_redir_host {
+        dns_map.insert("enhanced-mode".into(), Value::String("fake-ip".into()));
+
+        let has_fake_ip_range = dns_map
+            .get("fake-ip-range")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_fake_ip_range {
+            dns_map.insert(
+                "fake-ip-range".into(),
+                Value::String(DEFAULT_FAKE_IP_RANGE.into()),
+            );
+        }
+
+        if ipv6 {
+            let has_fake_ip_range6 = dns_map
+                .get("fake-ip-range6")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_fake_ip_range6 {
+                dns_map.insert(
+                    "fake-ip-range6".into(),
+                    Value::String(DEFAULT_FAKE_IP_RANGE6.into()),
+                );
+            }
+        }
+
+        let has_fake_ip_filter = dns_map
+            .get("fake-ip-filter")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        if !has_fake_ip_filter {
+            dns_map.insert(
+                "fake-ip-filter".into(),
+                str_slice_value(DEFAULT_FAKE_IP_FILTERS),
+            );
+        }
+    }
+
+    let has_nameserver = dns_map
+        .get("nameserver")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if !has_nameserver {
+        dns_map.insert("nameserver".into(), str_slice_value(&FALLBACK_NAMESERVERS));
+    }
+
+    let has_default_nameserver = dns_map
+        .get("default-nameserver")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if !has_default_nameserver {
+        dns_map.insert(
+            "default-nameserver".into(),
+            str_slice_value(&FALLBACK_DEFAULT_NAMESERVERS),
+        );
+    }
+
+    Ok(())
 }
 
 fn apply_dns_override(
     root_map: &mut Map<String, Value>,
     dns: &verve_config::DnsConfig,
+    ipv6: bool,
     stage: &str,
 ) -> Result<(), CompileDiagnostic> {
+    // Capture profile-supplied airport-specific DNS overrides before replacing `dns`.
+    let preserved_proxy_server_ns = root_map
+        .get("dns")
+        .and_then(Value::as_object)
+        .and_then(|existing| existing.get("proxy-server-nameserver"))
+        .filter(|v| v.as_array().is_some_and(|items| !items.is_empty()))
+        .cloned();
+    let preserved_nameserver_policy = root_map
+        .get("dns")
+        .and_then(Value::as_object)
+        .and_then(|existing| existing.get("nameserver-policy"))
+        .filter(|v| v.as_object().is_some_and(|entries| !entries.is_empty()))
+        .cloned();
+
     if dns.mode.eq_ignore_ascii_case("yaml") {
         let stripped = dns
             .raw_yaml
@@ -453,37 +807,26 @@ fn apply_dns_override(
                 message: "DNS raw YAML override must not be empty".into(),
             });
         }
-        let parsed: Value = serde_yaml_ng::from_str(stripped).map_err(|err| {
-            let loc = err.location();
-            CompileDiagnostic {
+        let mut parsed_map =
+            parse_yaml_object(stripped, stage, false)?.ok_or_else(|| CompileDiagnostic {
                 stage: stage.to_owned(),
-                line: loc.as_ref().map(serde_yaml_ng::Location::line),
-                column: loc.as_ref().map(serde_yaml_ng::Location::column),
-                message: format!("invalid DNS override YAML: {err}"),
-            }
-        })?;
-        let mut parsed_map = match parsed {
-            Value::Object(map) => map,
-            _ => {
-                return Err(CompileDiagnostic {
-                    stage: stage.to_owned(),
-                    line: Some(1),
-                    column: Some(1),
-                    message: "DNS raw YAML override must be a YAML mapping".into(),
-                });
-            }
-        };
+                line: Some(1),
+                column: Some(1),
+                message: "DNS raw YAML override must not be empty".into(),
+            })?;
 
-        if let Some(dns_section) = parsed_map.remove("dns") {
-            if !dns_section.is_object() {
-                return Err(CompileDiagnostic {
-                    stage: stage.to_owned(),
-                    line: None,
-                    column: None,
-                    message: "`dns` section in raw DNS override YAML must be a mapping".into(),
-                });
-            }
-            root_map.insert("dns".into(), dns_section);
+        let mut dns_map = if let Some(dns_section) = parsed_map.remove("dns") {
+            let map = match dns_section {
+                Value::Object(map) => map,
+                _ => {
+                    return Err(CompileDiagnostic {
+                        stage: stage.to_owned(),
+                        line: None,
+                        column: None,
+                        message: "`dns` section in raw DNS override YAML must be a mapping".into(),
+                    });
+                }
+            };
             if let Some(hosts_section) = parsed_map.remove("hosts") {
                 if !hosts_section.is_object() {
                     return Err(CompileDiagnostic {
@@ -496,27 +839,68 @@ fn apply_dns_override(
                 }
                 root_map.insert("hosts".into(), hosts_section);
             }
+            map
         } else {
             parsed_map
-                .entry("enable".to_owned())
-                .or_insert(Value::Bool(true));
-            root_map.insert("dns".into(), Value::Object(parsed_map));
+        };
+
+        dns_map
+            .entry("enable".to_owned())
+            .or_insert(Value::Bool(true));
+
+        if let Some(proxy_ns) = preserved_proxy_server_ns {
+            dns_map
+                .entry("proxy-server-nameserver".to_owned())
+                .or_insert(proxy_ns);
         }
+        if let Some(policy) = preserved_nameserver_policy {
+            dns_map
+                .entry("nameserver-policy".to_owned())
+                .or_insert(policy);
+        }
+        dns_map
+            .entry("ipv6".to_owned())
+            .or_insert(Value::Bool(ipv6));
+        if ipv6
+            && dns_map
+                .get("enhanced-mode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("fake-ip"))
+        {
+            dns_map
+                .entry("fake-ip-range6".to_owned())
+                .or_insert_with(|| Value::String(DEFAULT_FAKE_IP_RANGE6.into()));
+        }
+
+        root_map.insert("dns".into(), Value::Object(dns_map));
         return Ok(());
     }
 
-    // Curated form mode: synthesize a clean Mihomo `dns` mapping and optional `hosts`.
+    // Curated form mode: synthesize a clean, CN-safe Mihomo `dns` mapping and optional `hosts`.
+    let enhanced_mode = if dns.enhanced_mode.trim().is_empty() {
+        "fake-ip".to_owned()
+    } else {
+        dns.enhanced_mode.trim().to_owned()
+    };
+
     let mut dns_map = Map::new();
     dns_map.insert("enable".into(), Value::Bool(true));
-    dns_map.insert(
-        "enhanced-mode".into(),
-        Value::String(dns.enhanced_mode.clone()),
-    );
-    if dns.enhanced_mode.eq_ignore_ascii_case("fake-ip") {
-        if !dns.fake_ip_range.trim().is_empty() {
+    dns_map.insert("ipv6".into(), Value::Bool(ipv6));
+    dns_map.insert("use-hosts".into(), Value::Bool(true));
+    dns_map.insert("respect-rules".into(), Value::Bool(true));
+    dns_map.insert("enhanced-mode".into(), Value::String(enhanced_mode.clone()));
+
+    if enhanced_mode.eq_ignore_ascii_case("fake-ip") {
+        let fake_ip_range = if dns.fake_ip_range.trim().is_empty() {
+            DEFAULT_FAKE_IP_RANGE.to_owned()
+        } else {
+            dns.fake_ip_range.trim().to_owned()
+        };
+        dns_map.insert("fake-ip-range".into(), Value::String(fake_ip_range));
+        if ipv6 {
             dns_map.insert(
-                "fake-ip-range".into(),
-                Value::String(dns.fake_ip_range.trim().to_owned()),
+                "fake-ip-range6".into(),
+                Value::String(DEFAULT_FAKE_IP_RANGE6.into()),
             );
         }
         if !dns.fake_ip_filter.is_empty() {
@@ -526,14 +910,23 @@ fn apply_dns_override(
             );
         }
     }
+
     if !dns.default_nameserver.is_empty() {
         dns_map.insert(
             "default-nameserver".into(),
             string_list_value(&dns.default_nameserver),
         );
+    } else {
+        dns_map.insert(
+            "default-nameserver".into(),
+            str_slice_value(&FALLBACK_DEFAULT_NAMESERVERS),
+        );
     }
+
     if !dns.nameserver.is_empty() {
         dns_map.insert("nameserver".into(), string_list_value(&dns.nameserver));
+    } else {
+        dns_map.insert("nameserver".into(), str_slice_value(&FALLBACK_NAMESERVERS));
     }
     if !dns.direct_nameserver.is_empty() {
         dns_map.insert(
@@ -541,9 +934,34 @@ fn apply_dns_override(
             string_list_value(&dns.direct_nameserver),
         );
     }
+
+    // Preserve profile-provided `proxy-server-nameserver` when present so airport-specific
+    // proxy host resolution continues working; otherwise inject reliable domestic DoH resolvers.
+    if let Some(proxy_ns) = preserved_proxy_server_ns {
+        dns_map.insert("proxy-server-nameserver".into(), proxy_ns);
+    } else {
+        dns_map.insert(
+            "proxy-server-nameserver".into(),
+            str_slice_value(DEFAULT_PROXY_SERVER_NAMESERVERS),
+        );
+    }
+
+    if let Some(policy) = preserved_nameserver_policy {
+        dns_map.insert("nameserver-policy".into(), policy);
+    }
+
     if !dns.fallback.is_empty() {
         dns_map.insert("fallback".into(), string_list_value(&dns.fallback));
+        let mut fallback_filter = Map::new();
+        fallback_filter.insert("geoip".into(), Value::Bool(true));
+        fallback_filter.insert("geoip-code".into(), Value::String("CN".into()));
+        fallback_filter.insert(
+            "ipcidr".into(),
+            str_slice_value(&["240.0.0.0/4", "0.0.0.0/32"]),
+        );
+        dns_map.insert("fallback-filter".into(), Value::Object(fallback_filter));
     }
+
     root_map.insert("dns".into(), Value::Object(dns_map));
 
     if !dns.hosts.is_empty() {
@@ -563,6 +981,15 @@ fn apply_dns_override(
     }
 
     Ok(())
+}
+
+fn str_slice_value(items: &[&str]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|entry| Value::String((*entry).to_owned()))
+            .collect(),
+    )
 }
 
 fn string_list_value(items: &[String]) -> Value {

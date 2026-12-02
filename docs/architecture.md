@@ -214,8 +214,9 @@ crates/verve-app/src/
 
 ### 5.1 Single-writer state & dual-domain persistence (`verve-core` & `verve-config`)
 
-- **Single-writer CQRS (`AppCoordinator`)**: Organized into domain modules under `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` and `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`. All writes from UI, tray, hotkeys, schedulers, and OS events enter a bounded `mpsc` queue as `AppCommand`. Config compilation, transactional kernel reload (with `last_known_good.yaml` rollback), and network takeover execute serially; slow I/O tasks (subscription fetch, batch latency tests, WebDAV sync, update checks) spawn concurrently under `CancellationToken` and merge results back via internal completion events.
-- **Boot auto-start & crash watchdog**: `MihomoCoordinatorBuilder::spawn_or_idle()` starts with a live-updatable `DynamicMihomoKernel`, probes `verve-service` asynchronously, auto-starts the kernel when an active profile exists, and runs a periodic watchdog that immediately restores OS system proxy on unexpected kernel exit without clobbering desired `syncable.system_proxy_enabled` intent.
+- **Single-writer CQRS (`AppCoordinator`)**: Organized into domain modules under `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` and `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`. All writes from UI, tray, hotkeys, schedulers, and OS events enter a bounded `mpsc` queue as `AppCommand`. Config compilation, transactional kernel reload (with `StageRuntime` staging in Service Mode and `last_known_good.yaml` rollback), and network takeover execute serially; slow I/O tasks (subscription fetch with local-proxy retry, batch latency tests, WebDAV sync, service install/uninstall, and update checks) spawn concurrently under `CancellationToken` off the coordinator loop and merge results back via internal completion events.
+- **Fresh compilation, boot auto-start, adoption & crash watchdog**: `MihomoCoordinatorBuilder::spawn_or_idle()` starts with a live-updatable `DynamicMihomoKernel`, probes `verve-service` asynchronously over timeout-bounded Protocol v2 IPC, always recompiles `active.yaml` fresh before starting/restarting the kernel, adopts and reconciles already-running service-supervised kernels, and performs a full kernel restart whenever `external-controller` / `secret` changes. Stopping the kernel or losing liveness in the periodic crash watchdog (after 3 consecutive IPC failures + fallback API probe) immediately disables OS system proxy, clears `ProxiesSlice`, resets live `RuntimeSlice::tun_enabled`, flushes OS DNS cache when TUN was active, and publishes actionable diagnostics to `RuntimeSlice::last_error` / `service_needs_repair` without clobbering desired `syncable.system_proxy_enabled` intent.
+- **Transactional network, TUN & service controls**: `SetSystemProxy(true)` is rejected when the kernel is stopped (`KernelError::NotRunning`); Windows TUN activation enforces `(service_mode_enabled && service_ready)` or process elevation (auto-promoting Direct → Service when the service is ready) and flushes OS DNS cache on toggle; Service Mode switches verify service reachability/compatibility before mutating state and roll back to Direct mode on failure; global override and quick-rule mutations compile/preflight/reload before persisting `settings.toml`; `OsEvent::SessionEnding` triggers a hard-deadline (`2s`) shutdown cleanup.
 - **Dual-domain storage (`verve-config`)**:
   - **Syncable domain (`SyncableConfig`, `settings.toml`)**: Proxy policy (including default bypass presets, System Proxy Guard, and TUN/sysproxy coexistence), DNS override settings, subscription/override sources and homepages, appearance/language/hotkeys. Backups and WebDAV sync operate exclusively on this domain.
   - **Local machine domain (`LocalMachineConfig`, `local.toml`)**: Persisted window geometry, local kernel path, service mode preference, TUN interface binding, auto-launch & silent-start state.
@@ -228,26 +229,28 @@ All subscription files are read-only inputs. Runtime configs synthesize through 
 
 ```mermaid
 flowchart LR
-    Raw["Raw Profile (Read-Only)"] --> S1["Stage 1: Profile Merge (YAML + prepend/append)"]
+    Raw["Raw Profile (Read-Only, << *anchor Expanded)"] --> S1["Stage 1: Profile Merge (YAML + prepend/append)"]
     S1 --> S2["Stage 2: Profile Script (QuickJS Sandbox)"]
     S2 --> S3["Stage 3: Global Merge"]
     S3 --> S4["Stage 4: Global Script"]
     S4 --> S5["Stage 5: Quick Rules Layer (Add Rule from Connection)"]
-    S5 --> S6["Stage 6: Runtime Injection (Control Pipe / Port / TUN / DNS)"]
+    S5 --> S6["Stage 6: Authoritative Runtime Injection (Pipe / Port / Profile / TUN / DNS)"]
     S6 --> S7["Preflight: Kernel Check (mihomo -t -f tmp)"]
     S7 -- "Pass" --> Commit["Atomic Switch active.yaml + Keep last_known_good.yaml"]
     S7 -- "Fail" --> Keep["Keep Active Config Online + Return CompileDiagnostic"]
 ```
 
+- **YAML anchor expansion & order preservation**: `serde_yaml_ng::Value::apply_merge()` recursively expands `<<: *anchor` merge keys prior to JSON conversion, and `serde_json`'s `preserve_order` feature preserves insertion order for order-sensitive maps such as `dns.nameserver-policy` and `hosts`.
 - **Declarative Merge**: Deep mapping merge plus list primitives (`prepend-rules`, `append-rules`, `prepend-proxies`, `append-proxies`, `prepend-proxy-groups`, `append-proxy-groups`).
 - **Quick Rules layer**: Rules created from the Connections view persist in a dedicated declarative layer rather than mutating raw subscription YAML, surviving subscription refreshes cleanly.
 - **Sandboxed JS override (`ScriptEngine`)**: Compatible with `function main(config, profileName)`, executed via `rquickjs` inside `spawn_blocking` using a fresh short-lived `Runtime/Context` with strict memory limits, timeout interrupts, and zero filesystem/network capabilities.
+- **Authoritative control-plane, TUN & DNS invariants (`RuntimeInjectionStage`)**: Strips conflicting legacy listener ports (`port`, `socks-port`, `redir-port`, `tproxy-port`, and conflicting `bind-address`) when injecting `mixed-port` and `allow-lan`; injects `profile: { store-selected: true, store-fake-ip: true }` so Fake-IP mappings survive reloads; enforces TUN `auto-detect-interface: true`, `tcp://any:53` default `dns-hijack`, and `dns.enable: true` whenever TUN is active; and synthesizes mainland-China-safe curated DNS (`respect-rules`, `proxy-server-nameserver`, `fallback-filter`, Windows NCSI/NTP/LAN `fake-ip-filter`).
 - **Structured diagnostics**: Failures return `CompileDiagnostic { stage, line, col, message }` plus script console output for inline highlighting in `verve-editor`, while keeping the previous active configuration online.
 
 ### 5.3 Kernel transport & on-demand telemetry (`verve-kernel-mihomo` & `TelemetryHub`)
 
-- **Local pipe control plane by default**: Communicates with Mihomo via `external-controller-pipe` (Windows Named Pipe) or `external-controller-unix` (Unix Domain Socket), eliminating local TCP port collisions and unauthenticated exposure. TCP listening is strictly opt-in with a high-entropy secret.
-- **Unified `TelemetryHub`**: Maintains a single multiplexed connection set to the kernel, activates `Traffic`, `Memory`, `Connections`, and `Logs` streams strictly by `TelemetryLease` reference count, and performs throughput diffing, bounded ring buffering, filtering, and sorting off the UI thread.
+- **Local pipe control plane by default**: Communicates with Mihomo via `external-controller-pipe` (Windows Named Pipe) or `external-controller-unix` (Unix Domain Socket) with decoupled reload timeouts (`DEFAULT_RELOAD_TIMEOUT`) and transient retry/backoff, eliminating local TCP port collisions and unauthenticated exposure. TCP listening is strictly opt-in with a high-entropy secret.
+- **Unified `TelemetryHub`**: Maintains a single multiplexed connection set to the kernel with WebSocket idle/ping read timeouts and `reconnect_all()` wake/network recovery, activates `Traffic`, `Memory`, `Connections`, and `Logs` streams strictly by `TelemetryLease` reference count, and performs throughput diffing, bounded ring buffering, filtering, and sorting off the UI thread.
 
 ### 5.4 Privileged supervisor & authenticated IPC (`verve-service` & `verve-protocol`)
 
@@ -260,27 +263,29 @@ sequenceDiagram
     participant Core as mihomo Kernel Process
 
     App->>Svc: Connect Named Pipe / UDS
-    Note over Svc: Verify peer credentials (Windows Client Token / Unix SO_PEERCRED)
-    App->>Svc: Handshake { client_proto_ver }
-    Svc-->>App: HandshakeAck { server_proto_ver, capabilities, running_pid }
+    Note over Svc: Verify peer credentials (ImpersonateNamedPipeClient / SO_PEERCRED)
+    App->>Svc: Handshake { client_proto_ver: 2 }
+    Svc-->>App: HandshakeAck { server_proto_ver, service_version, capabilities, policy, running_pid }
+    App->>Svc: StageRuntime { config_path, work_dir } (on hot reload)
+    Svc-->>App: RuntimeStaged { config_path, work_dir }
     App->>Svc: StartKernel { kernel_id, config_path, work_dir, ctrl_pipe }
-    Note over Svc: 1. Verify kernel path in trusted dir + SHA-256 match<br/>2. Enforce arg allowlist (no arbitrary flags)<br/>3. Bind OS parent-child anti-zombie lifecycle
-    Svc->>Core: spawn(mihomo, -d work_dir, -f config_path)
+    Note over Svc: 1. Verify trusted dir / SHA-256 allowlist & reject symlinks<br/>2. Stage config + allowlisted assets into service-private runtime dir<br/>3. Bind OS parent-child anti-zombie lifecycle & clean orphan PIDs
+    Svc->>Core: spawn(mihomo, -d runtime_dir, -f staged_config)
     Svc-->>App: KernelStarted { pid, ctrl_pipe }
     App-->>Core: Direct business control & telemetry via Mihomo Control Pipe
 ```
 
-- **Tri-platform service layout (`verve-service/src/platform/{windows,macos,linux}.rs`)**: Platform-specific service endpoints (`\\.\pipe\verve-service` on Windows, `/var/run/verve/verve-service.sock` on macOS, `/run/verve/verve-service.sock` on Linux), peer authentication, and SCM/launchd/systemd lifecycle live in dedicated platform modules.
-- **Channel & binary security**: Strict SDDL on Windows Named Pipes; `0660`/`0666` socket permissions gated by `SO_PEERCRED` / `LOCAL_PEERCRED` interactive-user checks on Unix Domain Sockets; `allowlist.rs` rejects kernel binaries in unprivileged user-writable directories unless explicitly pinned via `--allow-sha256`.
-- **Anti-zombie guarantees**: Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Linux `PR_SET_PDEATHSIG` + `setpgid`, macOS `setpgid` + process-group termination.
-- **Linux daemonless option**: `verve_sys::check_tun_capability` probes `cap_net_admin,cap_net_bind_service+ep` (`getcap`) to support TUN without a background privileged service.
-- **Stable minimal protocol**: Length-prefixed `postcard` frames limited to `Handshake`, `StartKernel`, `StopKernel`, `RestartKernel`, `QueryStatus`, and `ReadStderrTail`. The frozen `v1` wire specification (version bounds, enum discriminants, field order, and error codes) is documented in [`crates/verve-protocol/CONTRACT_V1.md`](../crates/verve-protocol/CONTRACT_V1.md).
+- **Canonical Windows SCM name & legacy migration**: Standardized on Windows SCM service name `verve-service` (`"Verve Privileged Service"`) across `verve-protocol`, `verve-service`, and the Windows NSIS installer (`verve.nsi`). Native `windows-service` `--install` / `--uninstall` migrates and removes legacy service registrations (`io.verve.verve-service`, `VerveService`), stages the daemon binary into protected `%ProgramData%\Verve\service\verve-service.exe`, configures `AutoStart` + SCM failure recovery (`5s/10s/30s`), manages the Windows Firewall inbound rule, reports `ServiceState::Running` only after Named Pipe bind succeeds, and records persistent rotating logs (`%ProgramData%\Verve\logs\verve-service.log` / `--log-file`).
+- **Protocol v2 & service-private runtime isolation (`StageRuntime`)**: `verve-protocol` v2 adds `IpcRequest::StageRuntime` → `IpcResponse::RuntimeStaged`, enriches `HandshakeAck` (`service_version`, `feature_flags`, `ServicePolicySummary`) and `KernelServiceStatus` (`last_exit_reason`, `restart_count`, `staged_config_path`), and preserves wire-identical `Handshake` / `Error` discriminants for safe cross-version negotiation. `verve-service` copies only `active.yaml` and allowlisted non-executable assets (`.mmdb`, `.metadb`, `.dat`, `.yaml`, `.yml`, `.txt`, `.mrs`, `.list`, `.json`, `.crt`, `.pem`, plus `providers/` and `ruleset/`) into protected `%ProgramData%\Verve\service-runtime` (`/var/lib/verve/runtime` on Unix), blocking symlinks/reparse points and executable drops (`.dll`/`.exe`/`.sys`), and spawns Mihomo with `current_dir` pinned to the trusted binary directory to eliminate `wintun.dll` LPE.
+- **Hardened Named Pipe SDDL, peer auth & resilient IPC loop**: Windows Named Pipes use `(A;;0x0012019b;;;AU)` (no `FILE_CREATE_PIPE_INSTANCE` pipe squatting; compatible with RDP/non-interactive sessions) alongside `ImpersonateNamedPipeClient` + `OpenThreadToken` checks that reject `LOCAL SERVICE`, `NETWORK SERVICE`, `IIS_IUSRS`, AppContainer, Anonymous, and Guest tokens. Unix Domain Sockets use restrictive permissions gated by `SO_PEERCRED` / `LOCAL_PEERCRED`. The accept loop survives transient errors with bounded backoff, requires `Handshake` before mutating commands, enforces per-connection timeouts, and bounds `ReadStderrTail` payloads (`<= 48 KiB`).
+- **Graceful stop, anti-zombie & orphan cleanup**: Both direct and service supervisors attempt graceful shutdown before forced termination (Windows `CTRL_BREAK_EVENT` `2.5s` → `TerminateProcess` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; Unix `SIGTERM` `3s` → `SIGKILL` + `PR_SET_PDEATHSIG`/`setpgid`) so Mihomo cleanly tears down Wintun adapters and DNS state, while startup identity-verified PID tracking (`runtime_pid.json`) cleans orphaned `mihomo` processes from prior crashes.
+- **Upgrade-safe binary trust & Linux daemonless option**: Binaries inside non-user-writable OS install directories (e.g. `Program Files\Verve`) work via `--trusted-dir` without `--allow-sha256` pinning so app upgrades do not break Service Mode, while user-writable paths still require explicit `--allow-sha256` pinning. On Linux, `verve_sys::check_tun_capability` probes `cap_net_admin,cap_net_bind_service+ep` (`getcap`) to support TUN without a background privileged service.
 
 ### 5.5 Network takeover, self-healing & OS integration (`verve-sys`)
 
 - **Tri-platform module structure (`verve-sys/src/platform/{windows,macos,linux}/`)**: Platform implementations for `tray`, `hotkey`, `instance`, `netinfo`, `power_net`, `shell_open`, and `elevation` isolate OS-specific FFI behind OS-agnostic traits and `PlatformCapabilities::current()`.
-- **Takeover state machine, default bypass & System Proxy Guard**: Persists original OS proxy settings before enabling system proxy and writes an active crash-recovery marker file; merges OS-aware default bypass presets (`use_default_bypass`), periodically checks for external proxy drift (`sysproxy_guard_enabled`), and optionally disables system proxy when TUN activates (`auto_disable_sysproxy_on_tun`).
-- **Power, network & deep-link listeners**: `PowerNetMonitor` listens for Windows `WM_POWERBROADCAST` + `NotifyIpInterfaceChange` (with macOS/Linux platform modules ready for post-`0.1.0` hooks) emitting `OsEvent::{WakeUp, NetworkChanged}`; `SingleInstanceGuard` + `ActivationListener` forward `clash://` and `clash-verge://` deep-link URLs to the primary instance.
+- **Native WinINET `PerConnectionOption` + RAS proxy & DNS flush**: On Windows, system proxy takeover uses native WinINET `InternetQueryOptionW` / `InternetSetOptionW` (`INTERNET_PER_CONN_OPTION_LISTW`) across both default LAN and active RAS/dial-up/VPN connections, broadcasting `INTERNET_OPTION_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH` while preserving pre-takeover PAC/AutoDetect/proxy snapshots, crash-recovery markers, OS default bypass presets (`use_default_bypass`), periodic drift detection (`sysproxy_guard_enabled` checking proxy, bypass, and PAC/AutoDetect drift), and `flush_dns_cache()` (`DnsFlushResolverCache`) on TUN/stop transitions.
+- **Power, network, `SessionEnding` & elevation diagnostics**: `PowerNetMonitor` runs a hidden top-level Windows message window (`HWND`) listening for `WM_POWERBROADCAST`, `NotifyIpInterfaceChange`, and `WM_QUERYENDSESSION`/`WM_ENDSESSION`, emitting `OsEvent::{WakeUp, NetworkChanged, SessionEnding}` so Verve restores WinINET proxy cleanly before OS shutdown/logoff; `SingleInstanceGuard` + `ActivationListener` forward `clash://` and `clash-verge://` deep-link URLs to the primary instance; UAC elevation captures diagnostic output via `--log-file` so install/uninstall failures surface concrete details to the UI.
 - **Window-decoupled rich tray**: `tray-icon` on Windows/macOS (hidden message-only HWND on Windows for deadlock-free drops; main-thread `NSStatusItem` on macOS) and pure D-Bus `ksni` on Linux (zero GTK dependency), supporting dynamic **Profiles** and **Primary Outbound** submenus plus **Restart Kernel**.
 
 <a id="core-extension-contracts"></a>
@@ -345,7 +350,7 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **Async & sliced sharing** | `tokio` + `tokio-util` (`CancellationToken`) + `async-channel` + `arc-swap` | Per-domain `Revision` projection & RAII `TelemetryLease` |
 | **Local IPC & kernel pipe** | `tokio` (Named Pipe / UDS) + `hyper` + `hyper-util` + `tokio-tungstenite` + `postcard` | Peer credential auth, IPC framing, Pipe/UDS transport adapter |
 | **Privileged service** | `service-manager` + `windows-service` | Minimal `verve-service` supervision loop, allowlist & anti-zombie guards |
-| **System proxy & OS** | `sysproxy`, `tray-icon` / `ksni`, `auto-launch`, `single-instance`, `windows-sys` / `libc` | Takeover snapshot/self-heal, OS shell/elevation, Win32 hotkeys & power/net listeners, unified `TrayBackend`, normalized `OsEvent` |
+| **System proxy & OS** | `tray-icon` / `ksni`, `auto-launch`, `single-instance`, `windows-sys` / `libc` (`sysproxy` on non-Windows) | Native WinINET `PerConnectionOption` + RAS proxy & DNS flush, takeover snapshot/self-heal, OS shell/elevation diagnostics, Win32 hotkeys & power/net/`SessionEnding` listeners, unified `TrayBackend`, normalized `OsEvent` |
 | **Config & storage** | `serde_yaml_ng` + `toml` + `rusqlite` (bundled WAL) + `tempfile` + `directories` | Dual-domain schema, version migrations, atomic writes |
 | **JS override sandbox** | `rquickjs` (QuickJS-NG) | `ScriptEngine` memory/timeout sandbox & console capture |
 | **Fetch & encrypted sync** | `reqwest` (HTTP / WebDAV) + `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` implementations & encrypted syncable archive |

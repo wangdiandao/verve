@@ -6,8 +6,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use verve_kernel::{
-    ConfigDiagnostic, KernelCapabilities, KernelError, ProviderKind, ProxyKernel, ProxyMode,
-    ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
+    ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, ProviderKind, ProxyKernel,
+    ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
 };
 use verve_kernel_mihomo::{MihomoKernel, MihomoKernelConfig};
 
@@ -53,6 +53,19 @@ impl DynamicMihomoKernel {
         next_cfg.secret = guard.current_secret();
         *guard = MihomoKernel::new(next_cfg);
     }
+
+    /// Dynamically updates the control-plane IPC endpoint while preserving binary path,
+    /// timeouts, and rotated Bearer secret.
+    pub fn set_endpoint(&self, endpoint: ControlEndpoint) {
+        let mut guard = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        if guard.config().endpoint == endpoint {
+            return;
+        }
+        let mut next_cfg = guard.config().clone();
+        next_cfg.endpoint = endpoint;
+        next_cfg.secret = guard.current_secret();
+        *guard = MihomoKernel::new(next_cfg);
+    }
 }
 
 impl ProxyKernel for DynamicMihomoKernel {
@@ -62,6 +75,10 @@ impl ProxyKernel for DynamicMihomoKernel {
 
     fn set_secret(&self, secret: Option<String>) {
         self.current().set_secret(secret);
+    }
+
+    fn set_endpoint(&self, endpoint: ControlEndpoint) {
+        DynamicMihomoKernel::set_endpoint(self, endpoint);
     }
 
     async fn fetch_version(&self) -> Result<Option<String>, KernelError> {

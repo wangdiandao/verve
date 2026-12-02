@@ -255,6 +255,8 @@ pub fn run_desktop_app() {
             crate::i18n::sync_editor_labels(cx);
 
             let store = cx.new(|cx| UiStore::new(snapshots, telemetry, tokio_handle.clone(), cx));
+            let session_bus = bus.clone();
+            let session_tokio = tokio_handle.clone();
             let commands = CommandDispatcher::new(bus, tokio_handle);
 
             let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -336,6 +338,22 @@ pub fn run_desktop_app() {
                             {
                                 break;
                             }
+                        }
+                        Ok(OsEvent::SessionEnding) => {
+                            tracing::info!(
+                                "OS session ending received; dispatching urgent sysproxy cleanup and kernel stop"
+                            );
+                            let cleanup_bus = session_bus.clone();
+                            let cleanup_task = session_tokio.spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    cleanup_bus.session_ending(),
+                                )
+                                .await;
+                            });
+                            let _ = cleanup_task.await;
+                            cx.update(|cx| cx.quit());
+                            break;
                         }
                         Ok(
                             OsEvent::HotkeyTriggered(_) | OsEvent::WakeUp | OsEvent::NetworkChanged,

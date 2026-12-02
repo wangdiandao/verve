@@ -56,7 +56,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             HotkeyAction::ToggleSystemProxy => {
                 let target = !self.sysproxy_applied;
-                if let Err(err) = self.handle_set_system_proxy(target) {
+                if let Err(err) = self.handle_set_system_proxy(target).await {
                     tracing::warn!(error = %err, target, "hotkey ToggleSystemProxy failed");
                     let msg = err.to_string();
                     self.snapshots.publish_runtime(|r| r.last_error = Some(msg));

@@ -1,18 +1,37 @@
 //! Authenticated local IPC transport server and client helpers for `verve-service`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use verve_protocol::{
     FRAME_HEADER_LEN, IpcRequest, IpcResponse, ProtocolError, ProtocolErrorCode,
     decode_frame_header, decode_frame_payload, encode_frame,
 };
 
 use crate::supervisor::ServiceSupervisor;
+
+/// Maximum simultaneous client IPC connections handled concurrently.
+const MAX_CONCURRENT_CLIENTS: usize = 32;
+
+/// Maximum idle time waiting for the next request frame on an open client connection.
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time allowed for the supervisor to handle a single IPC request.
+const REQUEST_HANDLER_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Maximum time allowed to write a single response frame back to the client.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Initial backoff after transient accept/pipe creation errors.
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+
+/// Maximum backoff after repeated transient accept/pipe creation errors.
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(500);
 
 /// Cooperative shutdown signal shared with the IPC accept loop and active connection handlers.
 #[derive(Debug, Clone)]
@@ -109,9 +128,23 @@ where
     Ok(())
 }
 
+async fn write_frame_timed<W, T>(writer: &mut W, message: &T) -> Result<(), IpcError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    match tokio::time::timeout(WRITE_TIMEOUT, write_frame(writer, message)).await {
+        Ok(res) => res,
+        Err(_) => Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out writing IPC response frame",
+        ))),
+    }
+}
+
 async fn reject_unauthorized_stream<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
     let _ = tokio::time::timeout(
-        std::time::Duration::from_millis(250),
+        Duration::from_millis(250),
         read_frame::<_, IpcRequest>(&mut stream),
     )
     .await;
@@ -119,16 +152,42 @@ async fn reject_unauthorized_stream<S: AsyncRead + AsyncWrite + Unpin>(mut strea
         code: ProtocolErrorCode::Unauthorized,
         message: "peer credentials rejected".into(),
     };
-    let _ = write_frame(&mut stream, &resp).await;
+    let _ = write_frame_timed(&mut stream, &resp).await;
+}
+
+async fn reject_overloaded_stream<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(250),
+        read_frame::<_, IpcRequest>(&mut stream),
+    )
+    .await;
+    let resp = IpcResponse::Error {
+        code: ProtocolErrorCode::Internal,
+        message: "service IPC concurrency limit reached; retry shortly".into(),
+    };
+    let _ = write_frame_timed(&mut stream, &resp).await;
+}
+
+fn is_mutating_request(request: &IpcRequest) -> bool {
+    matches!(
+        request,
+        IpcRequest::StartKernel { .. }
+            | IpcRequest::StopKernel
+            | IpcRequest::RestartKernel { .. }
+            | IpcRequest::StageRuntime { .. }
+    )
 }
 
 async fn handle_client_stream<S>(
     mut stream: S,
     supervisor: Arc<Mutex<ServiceSupervisor>>,
     mut shutdown_rx: watch::Receiver<bool>,
+    _permit: OwnedSemaphorePermit,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut handshake_completed = false;
+
     loop {
         let maybe_req = tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -137,7 +196,15 @@ async fn handle_client_stream<S>(
                 }
                 continue;
             }
-            res = read_frame::<S, IpcRequest>(&mut stream) => res,
+            res = tokio::time::timeout(IDLE_READ_TIMEOUT, read_frame::<S, IpcRequest>(&mut stream)) => {
+                match res {
+                    Ok(frame_res) => frame_res,
+                    Err(_) => {
+                        tracing::debug!("closing idle IPC client connection after read timeout");
+                        break;
+                    }
+                }
+            }
         };
 
         let request = match maybe_req {
@@ -152,15 +219,41 @@ async fn handle_client_stream<S>(
                     code,
                     message: err.to_string(),
                 };
-                let _ = write_frame(&mut stream, &err_resp).await;
+                let _ = write_frame_timed(&mut stream, &err_resp).await;
                 break;
             }
         };
 
-        let response = {
-            let mut guard = supervisor.lock().await;
-            guard.handle_request(request).await
+        let response = if !handshake_completed && is_mutating_request(&request) {
+            IpcResponse::Error {
+                code: ProtocolErrorCode::InvalidArgument,
+                message: "Handshake is required before issuing mutating IPC commands".into(),
+            }
+        } else {
+            let sup_ref = Arc::clone(&supervisor);
+            match tokio::time::timeout(REQUEST_HANDLER_TIMEOUT, async move {
+                let mut guard = sup_ref.lock().await;
+                guard.handle_request(request).await
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(_) => {
+                    tracing::error!(
+                        timeout_secs = REQUEST_HANDLER_TIMEOUT.as_secs(),
+                        "IPC request handler timed out"
+                    );
+                    IpcResponse::Error {
+                        code: ProtocolErrorCode::Internal,
+                        message: "IPC request handler timed out".into(),
+                    }
+                }
+            }
         };
+
+        if matches!(response, IpcResponse::HandshakeAck { .. }) {
+            handshake_completed = true;
+        }
 
         let close_after_reply = matches!(
             response,
@@ -170,7 +263,7 @@ async fn handle_client_stream<S>(
             }
         );
 
-        if let Err(err) = write_frame(&mut stream, &response).await {
+        if let Err(err) = write_frame_timed(&mut stream, &response).await {
             tracing::debug!(error = %err, "failed to write IPC response to client");
             break;
         }
@@ -187,13 +280,31 @@ pub async fn run_ipc_server(
     supervisor: Arc<Mutex<ServiceSupervisor>>,
     shutdown: ShutdownSignal,
 ) -> Result<(), IpcError> {
+    run_ipc_server_with_ready(endpoint, supervisor, shutdown, None).await
+}
+
+/// Runs the authenticated local IPC server loop at `endpoint`, firing `ready_tx` only after the
+/// underlying Named Pipe or Unix Domain Socket is bound and ready to accept connections.
+pub async fn run_ipc_server_with_ready(
+    endpoint: &str,
+    supervisor: Arc<Mutex<ServiceSupervisor>>,
+    shutdown: ShutdownSignal,
+    ready_tx: Option<oneshot::Sender<()>>,
+) -> Result<(), IpcError> {
     #[cfg(windows)]
     {
-        run_windows_server(endpoint, supervisor, shutdown).await
+        run_windows_server(endpoint, supervisor, shutdown, ready_tx).await
     }
     #[cfg(unix)]
     {
-        run_unix_server(endpoint, supervisor, shutdown).await
+        run_unix_server(endpoint, supervisor, shutdown, ready_tx).await
+    }
+}
+
+async fn sleep_or_shutdown(duration: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+        _ = tokio::time::sleep(duration) => false,
     }
 }
 
@@ -202,6 +313,7 @@ async fn run_windows_server(
     endpoint: &str,
     supervisor: Arc<Mutex<ServiceSupervisor>>,
     shutdown: ShutdownSignal,
+    ready_tx: Option<oneshot::Sender<()>>,
 ) -> Result<(), IpcError> {
     use std::os::windows::io::AsRawHandle;
 
@@ -210,24 +322,78 @@ async fn run_windows_server(
         current_process_user_sid, inspect_pipe_peer_credentials, is_windows_peer_authorized,
     };
 
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const FIRST_INSTANCE_MAX_ATTEMPTS: usize = 20;
+    const FIRST_INSTANCE_RETRY_DELAY: Duration = Duration::from_millis(100);
+
     let server_sid = current_process_user_sid()?;
     let sddl = build_pipe_sddl(Some(&server_sid));
     let security_desc = PipeSecurityDescriptor::from_sddl(&sddl)?;
-
-    let mut server = create_secured_pipe_server(endpoint, true, &security_desc)?;
     let mut shutdown_rx = shutdown.subscribe();
 
+    // Retry creating the first pipe instance with bounded backoff during rapid service restarts
+    // when the previous process's pipe handle is still draining in the Windows kernel.
+    let mut attempt = 0usize;
+    let mut server = loop {
+        match create_secured_pipe_server(endpoint, true, &security_desc) {
+            Ok(pipe) => break pipe,
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)
+                ) && attempt + 1 < FIRST_INSTANCE_MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                tracing::warn!(
+                    attempt,
+                    endpoint,
+                    error = %err,
+                    "initial Named Pipe creation busy/denied during restart; retrying"
+                );
+                if sleep_or_shutdown(FIRST_INSTANCE_RETRY_DELAY, &mut shutdown_rx).await {
+                    return Ok(());
+                }
+            }
+            Err(err) => return Err(IpcError::Io(err)),
+        }
+    };
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
+
+    let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
+    let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
+
     loop {
-        tokio::select! {
+        let connect_res = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                continue;
             }
-            res = server.connect() => {
-                res?;
+            res = server.connect() => res,
+        };
+
+        match connect_res {
+            Ok(()) => {
+                accept_backoff = ACCEPT_BACKOFF_INITIAL;
                 let connected = server;
-                server = create_secured_pipe_server(endpoint, false, &security_desc)?;
+
+                // Recreate the next listening instance immediately; never terminate the daemon
+                // on transient pipe creation errors.
+                server = match recreate_windows_pipe_instance(
+                    endpoint,
+                    &security_desc,
+                    &mut shutdown_rx,
+                )
+                .await
+                {
+                    Some(next) => next,
+                    None => break,
+                };
 
                 let authorized = match inspect_pipe_peer_credentials(connected.as_raw_handle()) {
                     Ok(peer) => {
@@ -258,16 +424,78 @@ async fn run_windows_server(
                     continue;
                 }
 
-                let sup = Arc::clone(&supervisor);
-                let conn_shutdown = shutdown.subscribe();
-                tokio::spawn(async move {
-                    handle_client_stream(connected, sup, conn_shutdown).await;
-                });
+                match Arc::clone(&concurrency).try_acquire_owned() {
+                    Ok(permit) => {
+                        let sup = Arc::clone(&supervisor);
+                        let conn_shutdown = shutdown.subscribe();
+                        tokio::spawn(async move {
+                            handle_client_stream(connected, sup, conn_shutdown, permit).await;
+                        });
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            limit = MAX_CONCURRENT_CLIENTS,
+                            "rejecting Windows Named Pipe client: concurrency limit reached"
+                        );
+                        tokio::spawn(async move {
+                            reject_overloaded_stream(connected).await;
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    endpoint,
+                    error = %err,
+                    backoff_ms = accept_backoff.as_millis() as u64,
+                    "transient Named Pipe accept error; backing off and recreating pipe instance"
+                );
+                if sleep_or_shutdown(accept_backoff, &mut shutdown_rx).await {
+                    break;
+                }
+                accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                drop(server);
+                server = match recreate_windows_pipe_instance(
+                    endpoint,
+                    &security_desc,
+                    &mut shutdown_rx,
+                )
+                .await
+                {
+                    Some(next) => next,
+                    None => break,
+                };
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(windows)]
+async fn recreate_windows_pipe_instance(
+    endpoint: &str,
+    security_desc: &crate::platform::PipeSecurityDescriptor,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let mut backoff = ACCEPT_BACKOFF_INITIAL;
+    loop {
+        match crate::platform::create_secured_pipe_server(endpoint, false, security_desc) {
+            Ok(next) => return Some(next),
+            Err(err) => {
+                tracing::warn!(
+                    endpoint,
+                    error = %err,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "failed to create next Windows Named Pipe instance; retrying"
+                );
+                if sleep_or_shutdown(backoff, shutdown_rx).await {
+                    return None;
+                }
+                backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -285,33 +513,78 @@ async fn run_unix_server(
     endpoint: &str,
     supervisor: Arc<Mutex<ServiceSupervisor>>,
     shutdown: ShutdownSignal,
+    ready_tx: Option<oneshot::Sender<()>>,
 ) -> Result<(), IpcError> {
+    use std::io::ErrorKind;
     use tokio::net::UnixListener;
 
     let path = std::path::Path::new(endpoint);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(IpcError::Io(err)),
+
+    if path.exists() {
+        // Probe whether another live daemon owns this socket before unlinking it.
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(IpcError::Io(std::io::Error::new(
+                    ErrorKind::AddrInUse,
+                    format!(
+                        "Unix IPC socket '{}' is already served by an active daemon",
+                        path.display()
+                    ),
+                )));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                ) =>
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "stale Unix socket probe returned non-live error; attempting cleanup"
+                );
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
-    let listener = UnixListener::bind(path)?;
+    // Bind under a restrictive umask (0o077) so the socket is never momentarily world-writable.
+    let prev_umask = crate::platform::set_restrictive_umask();
+    let bind_res = UnixListener::bind(path);
+    crate::platform::restore_umask(prev_umask);
+    let listener = bind_res?;
+
     crate::platform::apply_unix_socket_permissions(path)?;
     let _cleanup = UnixSocketCleanup(path.to_path_buf());
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
+
+    let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
     let mut shutdown_rx = shutdown.subscribe();
+    let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
 
     loop {
-        tokio::select! {
+        let accept_res = tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                continue;
             }
-            res = listener.accept() => {
-                let (stream, _addr) = res?;
+            res = listener.accept() => res,
+        };
+
+        match accept_res {
+            Ok((stream, _addr)) => {
+                accept_backoff = ACCEPT_BACKOFF_INITIAL;
                 let authorized = match stream.peer_cred() {
                     Ok(cred) => {
                         // SAFETY: `geteuid()` is always safe to call and returns the process effective UID.
@@ -339,11 +612,36 @@ async fn run_unix_server(
                     continue;
                 }
 
-                let sup = Arc::clone(&supervisor);
-                let conn_shutdown = shutdown.subscribe();
-                tokio::spawn(async move {
-                    handle_client_stream(stream, sup, conn_shutdown).await;
-                });
+                match Arc::clone(&concurrency).try_acquire_owned() {
+                    Ok(permit) => {
+                        let sup = Arc::clone(&supervisor);
+                        let conn_shutdown = shutdown.subscribe();
+                        tokio::spawn(async move {
+                            handle_client_stream(stream, sup, conn_shutdown, permit).await;
+                        });
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            limit = MAX_CONCURRENT_CLIENTS,
+                            "rejecting Unix socket client: concurrency limit reached"
+                        );
+                        tokio::spawn(async move {
+                            reject_overloaded_stream(stream).await;
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    endpoint,
+                    error = %err,
+                    backoff_ms = accept_backoff.as_millis() as u64,
+                    "transient Unix socket accept error; backing off and continuing"
+                );
+                if sleep_or_shutdown(accept_backoff, &mut shutdown_rx).await {
+                    break;
+                }
+                accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_MAX);
             }
         }
     }
@@ -375,7 +673,7 @@ impl LocalIpcClient {
                     Ok(client) => break client,
                     Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 10 => {
                         attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                     Err(err) => return Err(IpcError::Io(err)),
                 }
@@ -418,7 +716,10 @@ mod tests {
     use std::path::PathBuf;
 
     use tempfile::TempDir;
-    use verve_protocol::{MAX_FRAME_LEN, PROTOCOL_VERSION, PROTOCOL_VERSION_V1};
+    use verve_protocol::{
+        MAX_FRAME_LEN, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2,
+        SERVICE_CAP_GRACEFUL_STOP, SERVICE_CAP_STAGE_RUNTIME,
+    };
 
     use super::*;
     use crate::allowlist::SecurityPolicy;
@@ -451,7 +752,7 @@ mod tests {
             if let Ok(c) = LocalIpcClient::connect(endpoint).await {
                 return c;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("IPC client failed to connect to live server at {endpoint}");
     }
@@ -536,24 +837,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_ipc_rejects_unsupported_version_oversized_corrupt_and_truncated_frames() {
+    async fn live_ipc_rejects_unsupported_version_mutating_before_handshake_and_malformed_frames() {
         let (_sock_dir, endpoint) = unique_test_endpoint("negative");
         let supervisor = Arc::new(Mutex::new(
             ServiceSupervisor::new(SecurityPolicy::default()),
         ));
         let shutdown = ShutdownSignal::new();
 
+        let (ready_tx, ready_rx) = oneshot::channel();
         let server_sup = Arc::clone(&supervisor);
         let server_shutdown = shutdown.clone();
         let server_ep = endpoint.clone();
         let server_task = tokio::spawn(async move {
-            run_ipc_server(&server_ep, server_sup, server_shutdown)
+            run_ipc_server_with_ready(&server_ep, server_sup, server_shutdown, Some(ready_tx))
                 .await
                 .unwrap();
         });
+        ready_rx.await.expect("server must signal readiness");
 
-        // 1. Incompatible protocol versions (0 and v1+1) -> UnsupportedVersion error + connection closed.
-        for bad_ver in [0u16, PROTOCOL_VERSION_V1 + 1] {
+        // 1. Incompatible protocol versions (0, v1, v2+1) -> UnsupportedVersion + connection closed.
+        for bad_ver in [0u16, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2 + 1] {
             let mut bad_ver_client = connect_with_retry(&endpoint).await;
             let resp = bad_ver_client
                 .call(&IpcRequest::Handshake {
@@ -568,14 +871,37 @@ mod tests {
                     ..
                 }
             ));
-            // Server must close the unnegotiated stream after replying with UnsupportedVersion.
             assert!(
                 matches!(bad_ver_client.read_response().await, Ok(None) | Err(_)),
                 "server should close connection after UnsupportedVersion"
             );
         }
 
-        // 2. Oversized frame header -> InvalidArgument error response.
+        // 2. Mutating requests before Handshake must be rejected with InvalidArgument.
+        let mut unshaken = connect_with_retry(&endpoint).await;
+        for req in [
+            IpcRequest::StopKernel,
+            IpcRequest::RestartKernel { config_path: None },
+            IpcRequest::StageRuntime {
+                config_path: PathBuf::from("active.yaml"),
+                work_dir: PathBuf::from("."),
+            },
+        ] {
+            let resp = unshaken.call(&req).await.unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    IpcResponse::Error {
+                        code: ProtocolErrorCode::InvalidArgument,
+                        ref message,
+                    } if message.contains("Handshake")
+                ),
+                "mutating request before Handshake must be rejected: {resp:?}"
+            );
+        }
+        drop(unshaken);
+
+        // 3. Oversized frame header -> InvalidArgument error response.
         let mut oversize_client = connect_with_retry(&endpoint).await;
         let bad_len = u32::try_from(MAX_FRAME_LEN + 1).unwrap().to_le_bytes();
         oversize_client.write_raw(&bad_len).await.unwrap();
@@ -593,7 +919,7 @@ mod tests {
         ));
         drop(oversize_client);
 
-        // 3. Corrupt postcard payload -> InvalidArgument error response.
+        // 4. Corrupt postcard payload -> InvalidArgument error response.
         let mut corrupt_client = connect_with_retry(&endpoint).await;
         corrupt_client
             .write_raw(&[0x01, 0x00, 0x00, 0x00, 0xFE])
@@ -613,7 +939,11 @@ mod tests {
         ));
         drop(corrupt_client);
 
-        // 4. Truncated frame followed by immediate disconnect must not disrupt the server.
+        // 5. Rapid connect-and-drop & truncated clients must not disrupt the server.
+        for _ in 0..5 {
+            let client = connect_with_retry(&endpoint).await;
+            drop(client);
+        }
         let mut truncated_client = connect_with_retry(&endpoint).await;
         truncated_client
             .write_raw(&[0x08, 0x00, 0x00, 0x00, 0x01, 0x02])
@@ -621,21 +951,23 @@ mod tests {
             .unwrap();
         drop(truncated_client);
 
-        // 5. Subsequent valid client must still succeed cleanly.
+        // 6. Subsequent valid v2 client must still succeed cleanly.
         let mut good_client = connect_with_retry(&endpoint).await;
         let ack = good_client
             .call(&IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION_V1,
+                client_proto_ver: PROTOCOL_VERSION,
             })
             .await
             .unwrap();
         assert!(matches!(
             ack,
             IpcResponse::HandshakeAck {
-                server_proto_ver: PROTOCOL_VERSION_V1,
+                server_proto_ver: PROTOCOL_VERSION,
                 running_pid: None,
+                ref feature_flags,
                 ..
-            }
+            } if feature_flags.iter().any(|f| f == SERVICE_CAP_STAGE_RUNTIME)
+                && feature_flags.iter().any(|f| f == SERVICE_CAP_GRACEFUL_STOP)
         ));
         let status = good_client.call(&IpcRequest::QueryStatus).await.unwrap();
         assert!(matches!(status, IpcResponse::Status(ref st) if !st.running));
@@ -649,8 +981,10 @@ mod tests {
     #[test]
     fn windows_pipe_sddl_and_peer_authorization_policy() {
         use crate::platform::{
-            ANONYMOUS_LOGON_SID, LOCAL_SYSTEM_SID, PipeSecurityDescriptor, WindowsPeerCredentials,
-            build_pipe_sddl, current_process_user_sid, is_windows_peer_authorized,
+            ANONYMOUS_LOGON_SID, BUILTIN_ADMINS_SID, HARDENED_PIPE_CLIENT_ACCESS_HEX,
+            IIS_IUSRS_SID, LOCAL_SERVICE_SID, LOCAL_SYSTEM_SID, MIHOMO_PIPE_SDDL,
+            NETWORK_SERVICE_SID, PipeSecurityDescriptor, WindowsPeerCredentials, build_pipe_sddl,
+            current_process_user_sid, is_windows_peer_authorized,
         };
 
         let current_sid =
@@ -665,21 +999,30 @@ mod tests {
         assert!(sddl.contains("(D;;GA;;;NU)"));
         assert!(sddl.contains("(A;;GA;;;SY)"));
         assert!(sddl.contains("(A;;GA;;;BA)"));
-        assert!(sddl.contains("(A;;GRGW;;;IU)"));
+        assert!(
+            sddl.contains(&format!("(A;;{HARDENED_PIPE_CLIENT_ACCESS_HEX};;;AU)")),
+            "pipe SDDL must grant hardened 0x0012019b mask to AU without FILE_CREATE_PIPE_INSTANCE: {sddl}"
+        );
+        assert!(
+            !sddl.contains("GRGW;;;IU"),
+            "legacy interactive-only GRGW;;;IU ACE must be removed: {sddl}"
+        );
         if current_sid != LOCAL_SYSTEM_SID {
             assert!(sddl.contains(&format!("(A;;GA;;;{current_sid})")));
         }
 
-        // Real Win32 SDDL parser must accept our generated SDDL and reject malformed strings.
+        // Real Win32 SDDL parser must accept both our pipe SDDL and MIHOMO_PIPE_SDDL.
         let sd = PipeSecurityDescriptor::from_sddl(&sddl)
             .expect("generated Named Pipe SDDL must parse cleanly on Windows");
         let sa = sd.security_attributes();
         assert!(!sa.lpSecurityDescriptor.is_null());
         assert_eq!(sa.bInheritHandle, 0);
+        assert!(PipeSecurityDescriptor::from_sddl(MIHOMO_PIPE_SDDL).is_ok());
         assert!(PipeSecurityDescriptor::from_sddl("NOT_A_VALID_SDDL").is_err());
 
         let user_a = "S-1-5-21-1000-2000-3000-1001";
         let user_b = "S-1-5-21-1000-2000-3000-1002";
+        let entra_user = "S-1-12-1-1000-2000-3000-4000";
         let guest = "S-1-5-21-1000-2000-3000-501";
 
         // Same user allowed.
@@ -700,20 +1043,45 @@ mod tests {
                 is_app_container: false,
             }
         ));
-        // LocalSystem server allows local non-anonymous, non-AppContainer desktop user.
-        assert!(is_windows_peer_authorized(
-            LOCAL_SYSTEM_SID,
-            &WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: user_a.into(),
-                is_app_container: false,
-            }
-        ));
-        // Anonymous, Guest, AppContainer, and PID 0 are always rejected.
+        // LocalSystem server allows local/domain desktop user, Entra ID user, and Administrators.
+        for allowed_sid in [user_a, entra_user, BUILTIN_ADMINS_SID, LOCAL_SYSTEM_SID] {
+            assert!(
+                is_windows_peer_authorized(
+                    LOCAL_SYSTEM_SID,
+                    &WindowsPeerCredentials {
+                        pid: 1234,
+                        user_sid: allowed_sid.into(),
+                        is_app_container: false,
+                    }
+                ),
+                "LocalSystem server should allow peer SID {allowed_sid}"
+            );
+        }
+        // Anonymous, Guest, AppContainer, PID 0, and service accounts must always be rejected.
         for bad_peer in [
             WindowsPeerCredentials {
                 pid: 1234,
                 user_sid: ANONYMOUS_LOGON_SID.into(),
+                is_app_container: false,
+            },
+            WindowsPeerCredentials {
+                pid: 1234,
+                user_sid: LOCAL_SERVICE_SID.into(),
+                is_app_container: false,
+            },
+            WindowsPeerCredentials {
+                pid: 1234,
+                user_sid: NETWORK_SERVICE_SID.into(),
+                is_app_container: false,
+            },
+            WindowsPeerCredentials {
+                pid: 1234,
+                user_sid: IIS_IUSRS_SID.into(),
+                is_app_container: false,
+            },
+            WindowsPeerCredentials {
+                pid: 1234,
+                user_sid: "S-1-5-80-123456789".into(),
                 is_app_container: false,
             },
             WindowsPeerCredentials {
@@ -732,8 +1100,14 @@ mod tests {
                 is_app_container: false,
             },
         ] {
-            assert!(!is_windows_peer_authorized(LOCAL_SYSTEM_SID, &bad_peer));
-            assert!(!is_windows_peer_authorized(user_a, &bad_peer));
+            assert!(
+                !is_windows_peer_authorized(LOCAL_SYSTEM_SID, &bad_peer),
+                "LocalSystem must reject peer {bad_peer:?}"
+            );
+            assert!(
+                !is_windows_peer_authorized(user_a, &bad_peer),
+                "user server must reject peer {bad_peer:?}"
+            );
         }
     }
 
@@ -772,8 +1146,76 @@ mod tests {
         assert!(is_windows_peer_authorized(&server_sid, &peer));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_replace_file_with_displace_and_sweep_cleans_old_displaced_files() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("verve-service.exe");
+        let staged = dir.path().join("verve-service.exe.staging");
+        let stale_displaced = dir.path().join("verve-service.exe.old.displaced");
+
+        std::fs::write(&dest, b"old-binary").unwrap();
+        std::fs::write(&staged, b"new-binary").unwrap();
+        std::fs::write(&stale_displaced, b"stale").unwrap();
+
+        crate::platform::sweep_displaced_binaries(dir.path());
+        assert!(!stale_displaced.exists());
+
+        crate::platform::replace_file_with_displace(&staged, &dest)
+            .expect("replace_file_with_displace must replace unlocked binary");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
+        assert!(!staged.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ensure_protected_dir_rejects_parent_junction_and_install_omits_log_file() {
+        let base = TempDir::new().unwrap();
+        let target = base.path().join("real-target");
+        std::fs::create_dir_all(&target).unwrap();
+        let junction = base.path().join("verve-junction");
+
+        // `mklink /J` creates a Windows directory junction without requiring SeCreateSymbolicLinkPrivilege.
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J must run");
+        assert!(
+            status.success(),
+            "creating test directory junction must succeed"
+        );
+
+        let nested = junction.join("service").join("sub");
+        let err = crate::platform::ensure_protected_dir(&nested)
+            .expect_err("ensure_protected_dir must reject directory beneath a parent junction");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let log_err = crate::open_rotating_log_file(&junction.join("verve-service.log"))
+            .expect_err("open_rotating_log_file must reject log inside a junction directory");
+        assert_eq!(log_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Verify installed Windows service launch arguments NEVER forward `--log-file`.
+        let launch_args = crate::platform::build_windows_service_launch_arguments(
+            Some(r"\\.\pipe\verve-service"),
+            &[PathBuf::from(r"C:\Program Files\Verve")],
+            &[],
+            None,
+        );
+        assert!(launch_args.iter().any(|a| a == "--windows-service"));
+        assert!(
+            !launch_args.iter().any(|a| a == "--log-file"),
+            "registered service launch_arguments must never include installer --log-file"
+        );
+    }
+
     #[tokio::test]
-    async fn live_ipc_round_trip_handshake_start_status_stderr_stop() {
+    async fn live_ipc_round_trip_handshake_stage_start_status_stderr_restart_stop() {
         let (_sock_dir, endpoint) = unique_test_endpoint("roundtrip");
         let trusted_dir = TempDir::new().unwrap();
         let work_dir = TempDir::new().unwrap();
@@ -782,6 +1224,7 @@ mod tests {
         std::fs::write(&cfg_path, b"mixed-port: 7890\n").unwrap();
         let next_cfg_path = work_dir.path().join("next.yaml");
         std::fs::write(&next_cfg_path, b"mixed-port: 7891\n").unwrap();
+        std::fs::write(work_dir.path().join("wintun.dll"), b"untrusted-dll").unwrap();
 
         let dummy_src = work_dir.path().join("dummy_kernel.rs");
         std::fs::write(
@@ -789,7 +1232,9 @@ mod tests {
             r#"
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    eprintln!("kernel-boot args={} cfg={}", args.len(), args.get(4).map(String::as_str).unwrap_or(""));
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    let sddl = std::env::var("LISTEN_NAMEDPIPE_SDDL").unwrap_or_default();
+    eprintln!("kernel-boot args={} cfg={} cwd={} sddl={}", args.len(), args.get(4).map(String::as_str).unwrap_or(""), cwd, sddl);
     eprintln!("kernel-ready");
     std::thread::sleep(std::time::Duration::from_secs(30));
 }
@@ -825,14 +1270,16 @@ fn main() {
         let supervisor = Arc::new(Mutex::new(ServiceSupervisor::new(policy)));
         let shutdown = ShutdownSignal::new();
 
+        let (ready_tx, ready_rx) = oneshot::channel();
         let server_sup = Arc::clone(&supervisor);
         let server_shutdown = shutdown.clone();
         let server_ep = endpoint.clone();
         let server_task = tokio::spawn(async move {
-            run_ipc_server(&server_ep, server_sup, server_shutdown)
+            run_ipc_server_with_ready(&server_ep, server_sup, server_shutdown, Some(ready_tx))
                 .await
                 .unwrap();
         });
+        ready_rx.await.expect("server must signal readiness");
 
         let mut client = connect_with_retry(&endpoint).await;
 
@@ -848,9 +1295,30 @@ fn main() {
             IpcResponse::HandshakeAck {
                 server_proto_ver: PROTOCOL_VERSION,
                 running_pid: None,
+                ref service_version,
                 ..
-            }
+            } if !service_version.is_empty()
         ));
+
+        // 1b. StageRuntime into service-private runtime directory
+        let staged = client
+            .call(&IpcRequest::StageRuntime {
+                config_path: cfg_path.clone(),
+                work_dir: work_dir.path().to_path_buf(),
+            })
+            .await
+            .unwrap();
+        match staged {
+            IpcResponse::RuntimeStaged {
+                config_path: staged_cfg,
+                work_dir: staged_dir,
+            } => {
+                assert!(staged_cfg.is_file());
+                assert!(staged_dir.is_dir());
+                assert!(!staged_dir.join("wintun.dll").exists());
+            }
+            other => panic!("expected RuntimeStaged, got {other:?}"),
+        }
 
         // 2. StartKernel
         let started = client
@@ -875,7 +1343,11 @@ fn main() {
         let status = client.call(&IpcRequest::QueryStatus).await.unwrap();
         assert!(matches!(
             status,
-            IpcResponse::Status(ref st) if st.running && st.pid == Some(pid)
+            IpcResponse::Status(ref st)
+                if st.running
+                    && st.pid == Some(pid)
+                    && st.restart_count == 0
+                    && st.staged_config_path.is_some()
         ));
 
         let ack_running = client
@@ -923,10 +1395,17 @@ fn main() {
                 lines = tail;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(lines.iter().any(|l| l.contains("kernel-boot args=5")));
         assert!(lines.iter().any(|l| l.contains("kernel-ready")));
+        #[cfg(windows)]
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(crate::platform::MIHOMO_PIPE_SDDL)),
+            "Windows child must inherit LISTEN_NAMEDPIPE_SDDL: {lines:?}"
+        );
 
         // 5. RestartKernel with invalid config preserves active process, then valid config restarts.
         let missing_cfg = work_dir.path().join("missing.yaml");
@@ -966,7 +1445,7 @@ fn main() {
                 restarted_lines = tail;
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
             restarted_lines.iter().any(|l| l.contains("next.yaml")),
@@ -976,7 +1455,8 @@ fn main() {
         let status_restarted = client.call(&IpcRequest::QueryStatus).await.unwrap();
         assert!(matches!(
             status_restarted,
-            IpcResponse::Status(ref st) if st.running && st.pid == Some(restarted_pid)
+            IpcResponse::Status(ref st)
+                if st.running && st.pid == Some(restarted_pid) && st.restart_count == 1
         ));
 
         // 6. StopKernel
@@ -986,11 +1466,84 @@ fn main() {
         let status_after = client.call(&IpcRequest::QueryStatus).await.unwrap();
         assert!(matches!(
             status_after,
-            IpcResponse::Status(ref st) if !st.running && st.pid.is_none()
+            IpcResponse::Status(ref st)
+                if !st.running && st.pid.is_none() && st.last_exit_reason.is_some()
         ));
 
         shutdown.trigger();
         supervisor.lock().await.shutdown().await;
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_crash_surfaces_stderr_in_spawn_failed_and_status() {
+        let trusted_dir = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let cfg_path = work_dir.path().join("active.yaml");
+        std::fs::write(&cfg_path, b"mixed-port: 7890\n").unwrap();
+
+        let crash_src = work_dir.path().join("crash_kernel.rs");
+        std::fs::write(
+            &crash_src,
+            r#"
+fn main() {
+    eprintln!("fatal: port 7890 already in use");
+    std::process::exit(42);
+}
+"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let bin_name = "mihomo-crash.exe";
+        #[cfg(not(windows))]
+        let bin_name = "mihomo-crash";
+        let bin_path = trusted_dir.path().join(bin_name);
+
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let compile = std::process::Command::new(rustc)
+            .arg(&crash_src)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("rustc must compile crashing test kernel");
+        assert!(compile.status.success());
+
+        let sha256 = crate::allowlist::compute_sha256_hex(&bin_path).unwrap();
+        let mut sup = ServiceSupervisor::new(SecurityPolicy {
+            trusted_dirs: vec![trusted_dir.path().to_path_buf()],
+            allowed_sha256_hex: vec![sha256],
+        });
+
+        let resp = sup
+            .handle_request(IpcRequest::StartKernel {
+                kernel_id: "mihomo".into(),
+                bin_path: bin_path.to_string_lossy().into_owned(),
+                config_path: cfg_path.to_string_lossy().into_owned(),
+                work_dir: work_dir.path().to_string_lossy().into_owned(),
+                ctrl_endpoint: "pipe://mihomo-ctrl".into(),
+            })
+            .await;
+        assert!(
+            matches!(
+                resp,
+                IpcResponse::Error {
+                    code: ProtocolErrorCode::SpawnFailed,
+                    ref message,
+                } if message.contains("port 7890 already in use")
+            ),
+            "immediate crash must surface stderr in SpawnFailed: {resp:?}"
+        );
+
+        let status = sup.handle_request(IpcRequest::QueryStatus).await;
+        assert!(matches!(
+            status,
+            IpcResponse::Status(ref st)
+                if !st.running
+                    && st
+                        .last_exit_reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("port 7890 already in use"))
+        ));
     }
 }

@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
-service-manager.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -21,15 +21,27 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 verve-protocol.workspace = true
 
+[target.'cfg(not(windows))'.dependencies]
+service-manager.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
-winresource.workspace = true
+winresource = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true

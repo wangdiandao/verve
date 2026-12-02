@@ -82,3 +82,33 @@ pub(crate) fn collect() -> Vec<NetworkInterfaceSummary> {
 
     by_name.into_values().collect()
 }
+
+/// Best-effort macOS DNS cache flush via `dscacheutil -flushcache` (and optional `mDNSResponder` HUP).
+pub(crate) fn flush_dns_cache() -> Result<(), crate::SysError> {
+    use std::process::{Command, Stdio};
+
+    let status = Command::new("dscacheutil")
+        .arg("-flushcache")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    // Best-effort signal to mDNSResponder; ignore errors when unprivileged.
+    let _ = Command::new("killall")
+        .args(["-HUP", "mDNSResponder"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => {
+            tracing::debug!(status = %s, "dscacheutil -flushcache returned non-zero status");
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(crate::SysError::Io(err)),
+    }
+}

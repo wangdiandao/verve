@@ -8,13 +8,15 @@ use crate::hotkey::HotkeyAction;
 /// Default channel capacity for [`OsEventBus`].
 pub const DEFAULT_EVENT_BUS_CAPACITY: usize = 64;
 
-/// Normalized host power, network topology, single-instance, and global hotkey events emitted by platform listeners.
+/// Normalized host power, network topology, session-end, single-instance, and global hotkey events emitted by platform listeners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OsEvent {
     /// The host resumed from sleep or hibernation.
     WakeUp,
     /// Active network interfaces or routing tables changed.
     NetworkChanged,
+    /// The host OS user session is ending (logoff, shutdown, or restart).
+    SessionEnding,
     /// A secondary application launch requested activating the primary instance window.
     ActivatePrimaryInstance,
     /// A registered global hotkey was triggered by the user.
@@ -77,6 +79,7 @@ mod tests {
 
         assert_eq!(bus.emit(OsEvent::WakeUp), 2);
         assert_eq!(bus.emit(OsEvent::NetworkChanged), 2);
+        assert_eq!(bus.emit(OsEvent::SessionEnding), 2);
         assert_eq!(bus.emit(OsEvent::ActivatePrimaryInstance), 2);
         assert_eq!(
             bus.emit(OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow)),
@@ -90,6 +93,7 @@ mod tests {
         for expected in [
             OsEvent::WakeUp,
             OsEvent::NetworkChanged,
+            OsEvent::SessionEnding,
             OsEvent::ActivatePrimaryInstance,
             OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow),
         ] {

@@ -146,3 +146,77 @@ fn wide_ptr_to_string(ptr: *const u16) -> String {
         String::from_utf16_lossy(slice)
     }
 }
+
+/// Flushes the Windows DNS client resolver cache via `dnsapi.dll!DnsFlushResolverCache`,
+/// falling back to hidden `ipconfig /flushdns` (`CREATE_NO_WINDOW`).
+pub(crate) fn flush_dns_cache() -> Result<(), crate::SysError> {
+    if flush_dns_via_dnsapi() {
+        return Ok(());
+    }
+
+    tracing::debug!(
+        "DnsFlushResolverCache unavailable or returned false; falling back to ipconfig /flushdns"
+    );
+
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let status = Command::new("ipconfig")
+        .arg("/flushdns")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(crate::SysError::Io(std::io::Error::other(format!(
+            "ipconfig /flushdns exited with status {status}"
+        ))))
+    }
+}
+
+fn flush_dns_via_dnsapi() -> bool {
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+
+    struct LibraryGuard(HMODULE);
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `LoadLibraryExW`.
+                unsafe { FreeLibrary(self.0) };
+            }
+        }
+    }
+
+    let dll_name: Vec<u16> = "dnsapi.dll\0".encode_utf16().collect();
+    // SAFETY: `dll_name` is a valid NUL-terminated UTF-16 string.
+    let module = unsafe {
+        LoadLibraryExW(
+            dll_name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return false;
+    }
+    let _guard = LibraryGuard(module);
+
+    // SAFETY: `module` is a valid loaded HMODULE and the symbol name is NUL-terminated ASCII.
+    let proc = unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast::<u8>()) };
+    let Some(proc_fn) = proc else {
+        return false;
+    };
+
+    type DnsFlushResolverCacheFn = unsafe extern "system" fn() -> i32;
+    // SAFETY: `dnsapi.dll!DnsFlushResolverCache` has signature `BOOL WINAPI DnsFlushResolverCache(void)`.
+    let flush_fn: DnsFlushResolverCacheFn = unsafe { std::mem::transmute(proc_fn) };
+    unsafe { flush_fn() != 0 }
+}

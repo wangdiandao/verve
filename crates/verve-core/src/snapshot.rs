@@ -14,6 +14,7 @@ use verve_kernel::{
 };
 use verve_kernel_mihomo::MihomoBinaryResolution;
 
+use crate::service_ipc::ServiceErrorKind;
 use crate::updater::UpdateRuntimeState;
 
 mod serde_arc {
@@ -118,6 +119,25 @@ pub struct RuntimeSlice {
     pub control_endpoint: Option<ControlEndpoint>,
     /// Last probed availability status of the privileged `verve-service` daemon.
     pub service_status: ServiceStatus,
+    /// Semantic version string reported by `verve-service` during the most recent v2 handshake.
+    #[serde(default)]
+    pub service_version: Option<String>,
+    /// `true` when the service daemon reported a protocol/version mismatch, untrusted binary
+    /// policy rejection, or peer auth failure requiring Repair / Reinstall.
+    #[serde(default)]
+    pub service_needs_repair: bool,
+    /// Structured error classification from the most recent service probe or IPC failure.
+    #[serde(default)]
+    pub service_error_kind: Option<ServiceErrorKind>,
+    /// Whether the connected `verve-service` advertises in-place runtime staging (`StageRuntime`).
+    #[serde(default)]
+    pub service_supports_staging: bool,
+    /// Diagnostic exit reason reported by `verve-service` for its last supervised kernel exit.
+    #[serde(default)]
+    pub service_last_exit_reason: Option<String>,
+    /// Cumulative restart count reported by `verve-service`.
+    #[serde(default)]
+    pub service_restart_count: u32,
     /// Resolved Mihomo kernel executable path and discovery source tier.
     #[serde(default)]
     pub kernel_binary: MihomoBinaryResolution,
@@ -141,10 +161,16 @@ impl Default for RuntimeSlice {
             active_profile_id: None,
             active_profile_name: None,
             mixed_port: defaults.mixed_port,
-            system_proxy_enabled: defaults.system_proxy_enabled,
-            tun_enabled: defaults.tun_enabled,
+            system_proxy_enabled: false,
+            tun_enabled: false,
             control_endpoint: None,
             service_status: ServiceStatus::Unknown,
+            service_version: None,
+            service_needs_repair: false,
+            service_error_kind: None,
+            service_supports_staging: false,
+            service_last_exit_reason: None,
+            service_restart_count: 0,
             kernel_binary: MihomoBinaryResolution::NotFound,
             update: UpdateRuntimeState::default(),
             last_error: None,

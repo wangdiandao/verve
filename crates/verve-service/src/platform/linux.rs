@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
@@ -11,6 +11,48 @@ const LINUX_NOBODY_UID: u32 = 65_534;
 
 /// Minimum interactive desktop user UID on standard Linux distributions (`UID_MIN`).
 const LINUX_MIN_INTERACTIVE_UID: u32 = 1_000;
+
+/// Default service-private runtime directory on Linux.
+pub(crate) fn default_service_runtime_dir() -> PathBuf {
+    // SAFETY: `geteuid()` is always safe to call.
+    if unsafe { libc::geteuid() } == 0 {
+        PathBuf::from("/var/lib/verve/runtime")
+    } else {
+        std::env::temp_dir().join(format!("verve-service-runtime-{}", unsafe {
+            libc::geteuid()
+        }))
+    }
+}
+
+/// Default persistent log file path for `verve-service` on Linux.
+pub(crate) fn default_service_log_path() -> PathBuf {
+    // SAFETY: `geteuid()` is always safe to call.
+    if unsafe { libc::geteuid() } == 0 {
+        PathBuf::from("/var/log/verve-service.log")
+    } else {
+        std::env::temp_dir().join("verve-service.log")
+    }
+}
+
+/// Returns `true` if `path` is a symbolic link.
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Ensures `dir` exists as a non-symlink directory with restricted permissions (`0o750`).
+pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
+    if is_reparse_or_symlink(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use symlink directory '{}'", dir.display()),
+        ));
+    }
+    std::fs::create_dir_all(dir)?;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
+    Ok(())
+}
 
 /// Configures Linux anti-orphan child process safeguards (`setpgid(0, 0)` + `PR_SET_PDEATHSIG`).
 pub(crate) fn configure_kernel_command(cmd: &mut Command) {
@@ -38,11 +80,62 @@ pub(crate) fn terminate_process_group(pgid: i32, signal: i32) {
     }
 }
 
+/// Captures an optional OS-specific process creation token for orphan verification.
+pub(crate) fn current_process_creation_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Verifies `/proc/<pid>/exe` matches `expected_exe` before terminating an orphaned kernel process.
+pub(crate) fn terminate_verified_orphan(
+    pid: u32,
+    expected_exe: &str,
+    _expected_creation_time: Option<u64>,
+) -> bool {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_exe = format!("/proc/{pid}/exe");
+        let Ok(actual) = std::fs::read_link(&proc_exe) else {
+            return false;
+        };
+        let actual_str = actual.to_string_lossy();
+        let cleaned = actual_str.trim_end_matches(" (deleted)");
+        let matches_direct = cleaned == expected_exe;
+        let matches_canon = matches!(
+            (std::fs::canonicalize(cleaned), std::fs::canonicalize(expected_exe)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if !matches_direct && !matches_canon {
+            return false;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_exe;
+
+    // SAFETY: Send SIGTERM then SIGKILL after bounded wait.
+    unsafe {
+        if libc::kill(raw_pid, libc::SIGTERM) != 0 {
+            return false;
+        }
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if unsafe { libc::kill(raw_pid, 0) } != 0 {
+            return true;
+        }
+    }
+    unsafe {
+        let _ = libc::kill(raw_pid, libc::SIGKILL);
+    }
+    true
+}
+
 /// Applies socket permissions for `verve-service` on Linux/Unix.
-///
-/// When running as root (`euid == 0`), attempts `0o660` if the dedicated `verve` group owns the
-/// socket, or falls back to `0o666` so unprivileged interactive desktop users can connect and be
-/// authenticated by `SO_PEERCRED`. When running unprivileged, keeps `0o660`.
 pub(crate) fn apply_unix_socket_permissions(path: &Path) -> io::Result<()> {
     // SAFETY: `geteuid()` is always safe to call.
     let euid = unsafe { libc::geteuid() };
@@ -52,6 +145,20 @@ pub(crate) fn apply_unix_socket_permissions(path: &Path) -> io::Result<()> {
         0o660
     };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Sets a restrictive process umask (`0o077`) before binding a Unix socket, returning the old mask.
+pub(crate) fn set_restrictive_umask() -> libc::mode_t {
+    // SAFETY: `umask` is always safe to call.
+    unsafe { libc::umask(0o077) }
+}
+
+/// Restores a previously saved umask.
+pub(crate) fn restore_umask(prev: libc::mode_t) {
+    // SAFETY: `umask` is always safe to call.
+    unsafe {
+        libc::umask(prev);
+    }
 }
 
 fn try_chgrp_verve(path: &Path) -> bool {
@@ -75,11 +182,6 @@ fn try_chgrp_verve(path: &Path) -> bool {
 }
 
 /// Evaluates whether a connected Linux/Unix socket peer (`SO_PEERCRED`) is authorized.
-///
-/// - Always rejects `nobody` (`65534`) and `u32::MAX - 1`.
-/// - Always permits `root` (`0`) and the service's own `euid`.
-/// - When running as `root` (`server_euid == 0`), permits regular interactive desktop users
-///   (`uid >= 1000`, excluding `nobody`) while rejecting low-UID system daemon accounts (`1..1000`).
 pub(crate) fn is_unix_peer_authorized(server_euid: u32, peer_uid: u32) -> bool {
     if peer_uid == LINUX_NOBODY_UID || peer_uid == u32::MAX - 1 {
         return false;
