@@ -231,6 +231,43 @@ impl<K: ProxyKernel> TelemetryHub<K> {
         self.inner.slots.lock().unwrap_or_else(|p| p.into_inner())[kind_index(kind)].ref_count
     }
 
+    /// Forces all currently leased telemetry streams (`ref_count > 0`) to cancel and reconnect
+    /// immediately (for example after OS wake-from-sleep or a network interface transition).
+    pub fn reconnect_all(&self) {
+        if self.inner.root_token.is_cancelled() {
+            return;
+        }
+        let kinds = [
+            TelemetryKind::Traffic,
+            TelemetryKind::Memory,
+            TelemetryKind::Connections,
+            TelemetryKind::Logs,
+        ];
+        let mut slots = self.inner.slots.lock().unwrap_or_else(|p| p.into_inner());
+        for kind in kinds {
+            let slot = &mut slots[kind_index(kind)];
+            if slot.ref_count == 0 {
+                continue;
+            }
+            if let Some(prev_cancel) = slot.cancel.take() {
+                prev_cancel.cancel();
+            }
+            if let Some(prev_task) = slot.task.take()
+                && !prev_task.is_finished()
+            {
+                prev_task.abort();
+            }
+            slot.generation += 1;
+            let generation = slot.generation;
+            let cancel = self.inner.root_token.child_token();
+            slot.cancel = Some(cancel.clone());
+            let inner = Arc::clone(&self.inner);
+            slot.task = Some(tokio::spawn(async move {
+                run_stream_loop(inner, kind, generation, cancel).await;
+            }));
+        }
+    }
+
     /// Cancels all active telemetry stream tasks and awaits their termination.
     pub async fn shutdown(&self) {
         self.inner.root_token.cancel();

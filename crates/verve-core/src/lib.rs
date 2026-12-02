@@ -29,8 +29,9 @@ pub use exit_ip::{
     parse_exit_ip_json,
 };
 pub use service_ipc::{
-    OsServiceControlBackend, ProtocolServiceIpcClient, ServiceControlBackend,
-    default_service_ipc_endpoint,
+    DEFAULT_IPC_CONNECT_TIMEOUT, DEFAULT_IPC_FAST_READ_TIMEOUT, DEFAULT_IPC_MUTATION_READ_TIMEOUT,
+    DEFAULT_IPC_WRITE_TIMEOUT, OsServiceControlBackend, ProtocolServiceIpcClient,
+    ServiceControlBackend, ServiceErrorKind, default_service_ipc_endpoint,
 };
 pub use snapshot::{
     ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ProfilesSlice, ProxiesSlice,

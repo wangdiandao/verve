@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -188,14 +188,14 @@ pub struct GitHubReleaseAsset {
 
 /// Production [`UpdateChecker`] querying GitHub's `/releases/latest` REST API.
 ///
-/// Reuses a lazily initialized `reqwest::Client` across checks to avoid repeatedly loading
-/// TLS roots on every invocation.
+/// Builds a fresh `reqwest::Client` per check so dynamic OS/local proxy changes are always
+/// respected instead of freezing the proxy configuration that existed at boot time, falling back
+/// to a direct `.no_proxy()` request if the system-proxy attempt fails to connect.
 #[derive(Debug, Clone)]
 pub struct GitHubUpdateChecker {
     api_url: String,
     fallback_page_url: String,
     timeout: Duration,
-    client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl Default for GitHubUpdateChecker {
@@ -204,7 +204,6 @@ impl Default for GitHubUpdateChecker {
             api_url: DEFAULT_GITHUB_RELEASES_URL.to_owned(),
             fallback_page_url: DEFAULT_GITHUB_RELEASES_PAGE.to_owned(),
             timeout: UPDATE_CHECK_TIMEOUT,
-            client: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -218,14 +217,14 @@ impl GitHubUpdateChecker {
         }
     }
 
-    fn http_client(&self) -> &reqwest::Client {
-        self.client.get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(self.timeout)
-                .user_agent(DEFAULT_UPDATE_USER_AGENT)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
+    fn build_http_client(&self, no_proxy: bool) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .user_agent(DEFAULT_UPDATE_USER_AGENT);
+        if no_proxy {
+            builder = builder.no_proxy();
+        }
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
     }
 }
 
@@ -246,17 +245,36 @@ impl UpdateChecker for GitHubUpdateChecker {
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             let current = strip_v_prefix(current_version).to_owned();
-            let client = self.http_client();
+            let user_agent = format!("verve/{current}");
 
-            let resp = client
+            let primary_res = self
+                .build_http_client(false)
                 .get(&self.api_url)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", format!("verve/{current}"))
+                .header("User-Agent", &user_agent)
                 .send()
-                .await
-                .map_err(|err| {
-                    CoreError::UpdateCheck(format!("update check request failed: {err}"))
-                })?;
+                .await;
+
+            let resp = match primary_res {
+                Ok(resp) => resp,
+                Err(primary_err) => {
+                    tracing::debug!(
+                        error = %primary_err,
+                        "update check via current OS proxy failed; retrying direct without proxy"
+                    );
+                    self.build_http_client(true)
+                        .get(&self.api_url)
+                        .header("Accept", "application/vnd.github+json")
+                        .header("User-Agent", &user_agent)
+                        .send()
+                        .await
+                        .map_err(|_| {
+                            CoreError::UpdateCheck(format!(
+                                "update check request failed: {primary_err}"
+                            ))
+                        })?
+                }
+            };
 
             // Repository with no formal GitHub Release yet (for example during 0.0.x milestones)
             // returns 404: treat as already up-to-date rather than surfacing an HTTP error.
@@ -320,20 +338,47 @@ impl UpdateChecker for GitHubUpdateChecker {
 
 /// Production [`UpdateDownloader`] streaming installer binaries via `reqwest` with incremental
 /// SHA-256 verification and atomic `.part` -> final rename.
+///
+/// Builds a fresh `reqwest::Client` per download so current OS proxy state is respected instead
+/// of freezing whatever proxy existed at boot time, falling back to `.no_proxy()` on connect error.
 #[derive(Debug, Clone, Default)]
-pub struct ReqwestUpdateDownloader {
-    client: Arc<OnceLock<reqwest::Client>>,
-}
+pub struct ReqwestUpdateDownloader;
 
 impl ReqwestUpdateDownloader {
-    fn http_client(&self) -> &reqwest::Client {
-        self.client.get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(UPDATE_DOWNLOAD_CONNECT_TIMEOUT)
-                .user_agent(DEFAULT_UPDATE_USER_AGENT)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
+    fn build_http_client(&self, no_proxy: bool) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(UPDATE_DOWNLOAD_CONNECT_TIMEOUT)
+            .user_agent(DEFAULT_UPDATE_USER_AGENT);
+        if no_proxy {
+            builder = builder.no_proxy();
+        }
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    async fn send_get_with_fallback(
+        &self,
+        url: &str,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let build_req = |no_proxy: bool| {
+            let req = self.build_http_client(no_proxy).get(url);
+            if let Some(t) = timeout {
+                req.timeout(t)
+            } else {
+                req
+            }
+        };
+        match build_req(false).send().await {
+            Ok(resp) => Ok(resp),
+            Err(primary_err) => {
+                tracing::debug!(
+                    url,
+                    error = %primary_err,
+                    "installer HTTP request via current OS proxy failed; retrying direct"
+                );
+                build_req(true).send().await.or(Err(primary_err))
+            }
+        }
     }
 
     async fn resolve_expected_sha256(
@@ -352,10 +397,7 @@ impl ReqwestUpdateDownloader {
         validate_download_url(checksum_url)?;
 
         let resp = self
-            .http_client()
-            .get(checksum_url)
-            .timeout(UPDATE_CHECKSUM_TIMEOUT)
-            .send()
+            .send_get_with_fallback(checksum_url, Some(UPDATE_CHECKSUM_TIMEOUT))
             .await
             .map_err(|err| {
                 CoreError::UpdateCheck(format!("failed to download checksum manifest: {err}"))
@@ -410,9 +452,7 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
             }
 
             let mut resp = self
-                .http_client()
-                .get(&asset.download_url)
-                .send()
+                .send_get_with_fallback(&asset.download_url, None)
                 .await
                 .map_err(|err| {
                     CoreError::UpdateCheck(format!("installer download request failed: {err}"))

@@ -224,7 +224,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     if self.supervisor.is_running() {
                         self.reload_or_rollback_active(&committed).await?;
                         self.apply_saved_selections(&compile_profile_id).await;
-                        self.refresh_proxies_internal().await?;
+                        if let Err(err) = self.refresh_proxies_internal().await {
+                            tracing::warn!(
+                                profile_id = %compile_profile_id,
+                                error = %err,
+                                "post-reload proxy topology refresh failed transiently after override save"
+                            );
+                        }
                     }
                     Ok(OverrideCompileReport {
                         valid: true,
@@ -367,14 +373,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         merge_enabled: Option<bool>,
         script_enabled: Option<bool>,
     ) -> Result<(), CoreError> {
+        let prev_syncable = self.syncable.clone();
         if let Some(enabled) = merge_enabled {
             self.syncable.global_merge_enabled = enabled;
         }
         if let Some(enabled) = script_enabled {
             self.syncable.global_script_enabled = enabled;
         }
-        self.config_manager.save_syncable(&self.syncable)?;
 
+        // Transactional: compile, preflight-validate, and reload BEFORE persisting `settings.toml`
+        // and publishing UI snapshots; roll back on failure so broken overrides are never persisted.
+        if let Err(err) = self.recompile_and_reload_if_active().await {
+            self.syncable = prev_syncable;
+            return Err(err);
+        }
+
+        self.config_manager.save_syncable(&self.syncable)?;
         self.snapshots.publish_profiles(|profiles| {
             profiles.global_merge_enabled = self.syncable.global_merge_enabled;
             profiles.global_script_enabled = self.syncable.global_script_enabled;
@@ -383,14 +397,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
 
-        self.recompile_and_reload_if_active().await?;
         Ok(())
     }
 
     pub(super) async fn handle_add_quick_rule(&mut self, rule: String) -> Result<(), CoreError> {
         let normalized = normalize_quick_rule(&rule).map_err(CoreError::InvalidInput)?;
+        let prev_syncable = self.syncable.clone();
         if !insert_quick_rule_dedup(&mut self.syncable.quick_rules, normalized) {
             return Ok(());
+        }
+
+        // Transactional: compile, preflight-validate, and reload BEFORE persisting `settings.toml`
+        // and publishing snapshots; roll back on failure.
+        if let Err(err) = self.recompile_and_reload_if_active().await {
+            self.syncable = prev_syncable;
+            return Err(err);
         }
 
         self.config_manager.save_syncable(&self.syncable)?;
@@ -401,12 +422,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
 
-        self.recompile_and_reload_if_active().await?;
         Ok(())
     }
 
     pub(super) async fn handle_remove_quick_rule(&mut self, rule: String) -> Result<(), CoreError> {
         let trimmed = rule.trim();
+        let prev_syncable = self.syncable.clone();
         let before = self.syncable.quick_rules.len();
         self.syncable
             .quick_rules
@@ -415,6 +436,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return Ok(());
         }
 
+        // Transactional: compile, preflight-validate, and reload BEFORE persisting `settings.toml`
+        // and publishing snapshots; roll back on failure.
+        if let Err(err) = self.recompile_and_reload_if_active().await {
+            self.syncable = prev_syncable;
+            return Err(err);
+        }
+
         self.config_manager.save_syncable(&self.syncable)?;
         self.snapshots.publish_profiles(|profiles| {
             profiles.quick_rules = self.syncable.quick_rules.clone();
@@ -423,7 +451,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
 
-        self.recompile_and_reload_if_active().await?;
         Ok(())
     }
 

@@ -532,6 +532,9 @@ rules:
     );
 
     // Enable external controller with strong secret #1 while kernel is running.
+    // Mihomo binds external-controller/secret at process startup, so this performs a full restart
+    // and updates the Bearer secret BEFORE probing the restarted kernel!
+    let pid_before = handle.snapshot().runtime.kernel_pid;
     kernel.state.lock().unwrap().call_trace.clear();
     handle
         .bus()
@@ -545,16 +548,15 @@ rules:
         .await
         .expect("enable external controller");
 
-    // Verify reload used OLD secret (None), then set_secret(SecretOne#2026) happened BEFORE fetch_proxies!
+    assert_ne!(handle.snapshot().runtime.kernel_pid, pid_before);
     {
         let trace = kernel.state.lock().unwrap().call_trace.clone();
-        assert_eq!(trace[0], ("reload_config".into(), None));
         assert_eq!(
-            trace[1],
+            trace[0],
             ("set_secret".into(), Some("SecretOne#2026".into()))
         );
         assert_eq!(
-            trace[2],
+            trace[1],
             ("fetch_proxies".into(), Some("SecretOne#2026".into()))
         );
     }
@@ -564,7 +566,8 @@ rules:
     assert!(active_yaml.contains("SecretOne#2026"));
     assert!(active_yaml.contains("external-controller-cors:"));
 
-    // Rotate secret from SecretOne#2026 -> SecretTwo#2026 while running.
+    // Rotate secret from SecretOne#2026 -> SecretTwo#2026 while running (full restart).
+    let pid_mid = handle.snapshot().runtime.kernel_pid;
     kernel.state.lock().unwrap().call_trace.clear();
     handle
         .bus()
@@ -578,23 +581,21 @@ rules:
         .await
         .expect("rotate external controller secret");
 
+    assert_ne!(handle.snapshot().runtime.kernel_pid, pid_mid);
     {
         let trace = kernel.state.lock().unwrap().call_trace.clone();
         assert_eq!(
             trace[0],
-            ("reload_config".into(), Some("SecretOne#2026".into()))
-        );
-        assert_eq!(
-            trace[1],
             ("set_secret".into(), Some("SecretTwo#2026".into()))
         );
         assert_eq!(
-            trace[2],
+            trace[1],
             ("fetch_proxies".into(), Some("SecretTwo#2026".into()))
         );
     }
 
-    // Disable external controller: reload uses SecretTwo#2026, then set_secret(None), YAML stripped.
+    // Disable external controller: full restart with set_secret(None), YAML stripped.
+    let pid_after = handle.snapshot().runtime.kernel_pid;
     kernel.state.lock().unwrap().call_trace.clear();
     handle
         .bus()
@@ -608,14 +609,11 @@ rules:
         .await
         .expect("disable external controller");
 
+    assert_ne!(handle.snapshot().runtime.kernel_pid, pid_after);
     {
         let trace = kernel.state.lock().unwrap().call_trace.clone();
-        assert_eq!(
-            trace[0],
-            ("reload_config".into(), Some("SecretTwo#2026".into()))
-        );
-        assert_eq!(trace[1], ("set_secret".into(), None));
-        assert_eq!(trace[2], ("fetch_proxies".into(), None));
+        assert_eq!(trace[0], ("set_secret".into(), None));
+        assert_eq!(trace[1], ("fetch_proxies".into(), None));
     }
     let stripped_yaml = std::fs::read_to_string(config_manager.runtime_dir().join("active.yaml"))
         .expect("read stripped active.yaml");
@@ -686,6 +684,21 @@ async fn hotkeys_sync_conflict_reporting_and_os_event_dispatch() {
 
     drop(rival);
 
+    // Import, activate, and start the kernel first so System Proxy & TUN hotkeys operate on a
+    // running supervised kernel.
+    handle
+        .bus()
+        .import_local_profile(
+            "p1",
+            "Main",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .expect("import");
+    handle.bus().activate_profile("p1").await.expect("activate");
+    let pid1 = handle.bus().start_kernel().await.expect("start kernel");
+
     // Emit OsEvent::HotkeyTriggered events and verify coordinator state transitions!
     assert!(!handle.snapshot().runtime.system_proxy_enabled);
     os_events.emit(OsEvent::HotkeyTriggered(HotkeyAction::ToggleSystemProxy));
@@ -725,18 +738,6 @@ async fn hotkeys_sync_conflict_reporting_and_os_event_dispatch() {
     os_events.emit(OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow));
 
     // RestartKernel hotkey restarts a running kernel with a fresh PID.
-    handle
-        .bus()
-        .import_local_profile(
-            "p1",
-            "Main",
-            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
-            None,
-        )
-        .await
-        .expect("import");
-    handle.bus().activate_profile("p1").await.expect("activate");
-    let pid1 = handle.bus().start_kernel().await.expect("start kernel");
     os_events.emit(OsEvent::HotkeyTriggered(HotkeyAction::RestartKernel));
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {

@@ -1,4 +1,5 @@
-//! Kernel process lifecycle, transactional reload/rollback, crash watchdog, boot sequence, and shutdown.
+//! Kernel process lifecycle, transactional reload/rollback, crash watchdog, boot sequence,
+//! session-ending cleanup, and shutdown.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -8,16 +9,36 @@ use std::time::{Duration, Instant};
 use verve_compiler::{CommittedConfig, CompilerPipeline};
 use verve_config::LocalMachineConfig;
 use verve_kernel::{
-    DaemonIpcSupervisor, DirectProcessSupervisor, KernelError, KernelSupervisor, ProxyKernel,
-    ProxyTopology,
+    ControlEndpoint, DaemonIpcSupervisor, DirectProcessSupervisor, KernelError, KernelSupervisor,
+    ProxyKernel, ProxyTopology,
 };
 use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 
-use crate::coordinator::network::probe_service_status;
+use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
 use crate::error::CoreError;
+use crate::service_ipc::ServiceErrorKind;
+use crate::snapshot::ServiceStatus;
+
+/// Number of consecutive watchdog supervisor IPC failures (with unresponsive Mihomo control plane)
+/// before confirming kernel/service loss and disabling OS System Proxy.
+pub(super) const WATCHDOG_IPC_FAILURE_THRESHOLD: u32 = 3;
+
+/// Per-probe fallback timeout when checking Mihomo's control plane during a service IPC hiccup.
+const WATCHDOG_CONTROL_PLANE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Hard total deadline for OS session-ending (logoff/shutdown) cleanup so Windows never kills the
+/// process before OS System Proxy is restored.
+const SESSION_ENDING_HARD_DEADLINE: Duration = Duration::from_secs(2);
 
 impl<K: ProxyKernel> AppCoordinator<K> {
+    /// Returns the expected Mihomo controller Bearer secret derived from current `syncable` settings.
+    pub(super) fn expected_controller_secret(&self) -> Option<String> {
+        (self.syncable.external_controller.enabled
+            && !self.syncable.external_controller.secret.is_empty())
+        .then(|| self.syncable.external_controller.secret.clone())
+    }
+
     /// Async boot/runtime bootstrap: probes `verve-service` in the background, adopts any
     /// already-running service-supervised kernel, starts the kernel if an active profile is
     /// configured, and applies desired OS system proxy intent once ready.
@@ -26,8 +47,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if let Some(client) = self.config.service_ipc_client.clone() {
             let tx = self.internal_tx.clone();
             tokio::spawn(async move {
-                let status = probe_service_status(Some(client)).await;
-                let _ = tx.send(InternalEvent::ServiceProbe { status });
+                let probe = probe_service_status_detailed(Some(client)).await;
+                let _ = tx.send(InternalEvent::ServiceProbe { probe });
             });
         }
 
@@ -44,7 +65,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             && self.syncable.system_proxy_enabled
             && !self.sysproxy_applied
         {
-            self.apply_os_sysproxy_enabled()?;
+            self.apply_os_sysproxy_enabled().await?;
         }
 
         Ok(())
@@ -54,8 +75,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ///
     /// - If `RuntimeSlice` already reports the kernel running, returns [`KernelError::AlreadyRunning`].
     /// - If the supervisor reports a live PID while `RuntimeSlice` reports stopped (for example an
-    ///   already-running `verve-service` kernel after app restart), adopts it if the control plane
-    ///   responds or stops the unresponsive orphan so a clean start can proceed.
+    ///   already-running `verve-service` kernel after app restart), syncs the kernel control
+    ///   endpoint and Bearer secret, reconciles/reloads current compiled `active.yaml` so runtime
+    ///   config never diverges from `settings.toml`, and adopts the live process; or stops an
+    ///   unresponsive orphan so a clean start can proceed.
     async fn reconcile_existing_running_kernel(&mut self) -> Result<Option<u32>, CoreError> {
         let Some(pid) = self.supervisor.pid() else {
             return Ok(None);
@@ -65,11 +88,50 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return Err(CoreError::Kernel(KernelError::AlreadyRunning { pid }));
         }
 
+        // Sync control-plane endpoint & secret with the adopted supervisor before probing.
+        if let Some(raw_ep) = self.supervisor.ctrl_endpoint() {
+            let adopted_ep = parse_control_endpoint(raw_ep);
+            if adopted_ep != self.config.control_endpoint {
+                tracing::info!(
+                    old_endpoint = %self.config.control_endpoint.as_str_lossy(),
+                    adopted_endpoint = %adopted_ep.as_str_lossy(),
+                    "syncing kernel client endpoint with adopted supervisor endpoint"
+                );
+                self.config.control_endpoint = adopted_ep.clone();
+            }
+            self.kernel.set_endpoint(adopted_ep);
+        }
+        self.kernel.set_secret(self.expected_controller_secret());
+
         if self.kernel.fetch_proxies().await.is_ok() {
             tracing::info!(
                 pid,
                 "adopted live kernel process whose state was not yet reflected in RuntimeSlice"
             );
+            // Reconcile/reload current compiled `active.yaml` so runtime config never diverges
+            // from `settings.toml` after an app restart or crash recovery.
+            if let Some(active_id) = self.syncable.active_profile_id.clone() {
+                match self.compile_and_commit_profile(&active_id).await {
+                    Ok((_profile, committed)) => {
+                        if let Err(err) = self.reload_or_rollback_active(&committed).await {
+                            tracing::warn!(
+                                pid,
+                                profile_id = %active_id,
+                                error = %err,
+                                "failed to reconcile adopted kernel with active.yaml; keeping live kernel"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            pid,
+                            profile_id = %active_id,
+                            error = %err,
+                            "failed to compile active.yaml during kernel adoption reconciliation"
+                        );
+                    }
+                }
+            }
             self.publish_kernel_running_and_sync(pid).await;
             return Ok(Some(pid));
         }
@@ -95,20 +157,31 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(None)
     }
 
-    async fn publish_kernel_running_and_sync(&mut self, pid: u32) {
+    pub(super) async fn publish_kernel_running_and_sync(&mut self, pid: u32) {
         let kernel_version = self.kernel.fetch_version().await.ok().flatten();
         let started_at = now_unix_secs();
+        let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
+        let tun_active = self.syncable.tun_enabled;
 
         // Publish running state BEFORE non-fatal initial topology refresh so a transient proxy
         // fetch error can never leave an orphaned running kernel invisible to the UI.
         self.kernel_expected_running = true;
+        self.watchdog_consecutive_ipc_failures = 0;
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_running = true;
             runtime.kernel_pid = Some(pid);
             runtime.kernel_version = kernel_version;
             runtime.kernel_started_at_unix_secs =
                 runtime.kernel_started_at_unix_secs.or(Some(started_at));
+            runtime.tun_enabled = tun_active;
             runtime.control_endpoint = Some(self.config.control_endpoint.clone());
+            if is_service {
+                runtime.service_status = ServiceStatus::Available {
+                    running_pid: Some(pid),
+                };
+                runtime.service_error_kind = None;
+                runtime.service_needs_repair = false;
+            }
             runtime.last_error = None;
         });
 
@@ -125,7 +198,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         // Re-apply desired OS system proxy intent now that the kernel is ready to accept traffic.
         if self.syncable.system_proxy_enabled
             && !self.sysproxy_applied
-            && let Err(err) = self.apply_os_sysproxy_enabled()
+            && let Err(err) = self.apply_os_sysproxy_enabled().await
         {
             tracing::warn!(
                 error = %err,
@@ -142,9 +215,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return Ok(adopted_pid);
         }
 
-        let local = self.config_manager.load_local()?;
-        self.local = local.clone();
-        self.sync_supervisor_kind(local.service_mode_enabled);
+        self.sync_supervisor_kind(self.local.service_mode_enabled);
 
         if matches!(self.supervisor, KernelSupervisor::Service(_)) {
             let _ = self.supervisor.refresh_running().await;
@@ -169,30 +240,58 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .await?;
         }
 
-        let active_path = self.config_manager.runtime_dir().join("active.yaml");
-        if !active_path.exists() {
-            let active_id = self
-                .syncable
-                .active_profile_id
-                .clone()
-                .ok_or(CoreError::NoActiveProfile)?;
-            self.handle_activate_profile(&active_id).await?;
-        }
+        // Always recompile `active.yaml` fresh whenever an active profile is selected so changes
+        // made while stopped (ports, secret, TUN, DNS, overrides, profile edits) are guaranteed
+        // to be reflected before Mihomo boots.
+        let active_path = if let Some(active_id) = self.syncable.active_profile_id.clone() {
+            let (_profile, committed) = self.compile_and_commit_profile(&active_id).await?;
+            committed.active_path
+        } else {
+            let path = self.config_manager.runtime_dir().join("active.yaml");
+            if !path.exists() {
+                return Err(CoreError::NoActiveProfile);
+            }
+            path
+        };
 
-        if self.syncable.external_controller.enabled
-            && !self.syncable.external_controller.secret.is_empty()
-        {
-            self.kernel
-                .set_secret(Some(self.syncable.external_controller.secret.clone()));
-        }
+        // Always sync controller secret unconditionally (including `None` when cleared).
+        self.kernel.set_secret(self.expected_controller_secret());
+        self.kernel
+            .set_endpoint(self.config.control_endpoint.clone());
 
         self.remove_stale_unix_socket();
 
         let runtime_dir = self.config_manager.runtime_dir();
-        let pid = self
+        let pid = match self
             .supervisor
             .start(&bin_path, &runtime_dir, &active_path)
-            .await?;
+            .await
+        {
+            Ok(pid) => pid,
+            Err(err) => {
+                if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+                    let kind = ServiceErrorKind::from_kernel_error(&err);
+                    let needs_repair = kind.needs_service_repair();
+                    let reason = err.to_string();
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.service_error_kind = Some(kind);
+                        runtime.service_needs_repair = needs_repair;
+                        if matches!(
+                            kind,
+                            ServiceErrorKind::Unreachable
+                                | ServiceErrorKind::Timeout
+                                | ServiceErrorKind::UnsupportedVersion
+                                | ServiceErrorKind::Unauthorized
+                        ) {
+                            runtime.service_status = ServiceStatus::Unavailable {
+                                reason: Some(reason.clone()),
+                            };
+                        }
+                    });
+                }
+                return Err(CoreError::Kernel(err));
+            }
+        };
 
         if let Err(err) = self.wait_for_control_plane().await {
             if let Err(stop_err) = self.stop_supervisor().await {
@@ -209,6 +308,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 runtime.kernel_pid = None;
                 runtime.kernel_version = None;
                 runtime.kernel_started_at_unix_secs = None;
+                runtime.tun_enabled = false;
                 runtime.last_error = Some(err.to_string());
             });
             return Err(err);
@@ -219,17 +319,37 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_stop_kernel(&mut self) -> Result<(), CoreError> {
+        let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
+        let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
         self.kernel_expected_running = false;
+        self.watchdog_consecutive_ipc_failures = 0;
+
+        // ALWAYS disable/restore OS System Proxy before stopping Mihomo so browsers/OS traffic
+        // are never blackholed against a dead local port (preserving desired `syncable` intent).
+        self.disable_os_sysproxy_best_effort("stop_kernel").await;
+
         let _ = self.supervisor.refresh_running().await;
-        self.stop_supervisor().await?;
+        let stop_res = self.stop_supervisor().await;
         self.remove_stale_unix_socket();
+
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_running = false;
             runtime.kernel_pid = None;
             runtime.kernel_version = None;
             runtime.kernel_started_at_unix_secs = None;
+            runtime.system_proxy_enabled = false;
+            runtime.tun_enabled = false;
+            if is_service && matches!(runtime.service_status, ServiceStatus::Available { .. }) {
+                runtime.service_status = ServiceStatus::Available { running_pid: None };
+            }
         });
-        Ok(())
+        self.clear_proxies_slice();
+
+        if was_tun_active {
+            flush_dns_cache_best_effort("stop_kernel").await;
+        }
+
+        stop_res
     }
 
     pub(super) async fn handle_restart_kernel(&mut self) -> Result<u32, CoreError> {
@@ -240,7 +360,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.handle_start_kernel().await
     }
 
-    /// Periodic watchdog detecting unexpected kernel crashes/exits.
+    /// Periodic watchdog detecting unexpected kernel crashes/exits or lost service connections.
     ///
     /// Immediately disables/restores OS system proxy if applied so user internet is never
     /// blackholed against a dead local port, while preserving desired `syncable.system_proxy_enabled`.
@@ -249,50 +369,118 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         }
         match self.supervisor.refresh_running().await {
-            Ok(true) => return,
-            Ok(false) => {}
+            Ok(true) => {
+                self.watchdog_consecutive_ipc_failures = 0;
+            }
+            Ok(false) => {
+                self.watchdog_consecutive_ipc_failures = 0;
+                let stderr = self.supervisor.refresh_stderr_tail(10).await;
+                let crash_msg = if stderr.is_empty() {
+                    "proxy kernel exited unexpectedly".to_owned()
+                } else {
+                    format!("proxy kernel exited unexpectedly: {}", stderr.join(" | "))
+                };
+                tracing::error!(detail = %crash_msg, "live kernel crash watchdog triggered");
+                self.handle_confirmed_kernel_loss(crash_msg, None).await;
+            }
             Err(err) => {
+                self.watchdog_consecutive_ipc_failures =
+                    self.watchdog_consecutive_ipc_failures.saturating_add(1);
+                let failures = self.watchdog_consecutive_ipc_failures;
+                let err_str = err.to_string();
+                let kind = ServiceErrorKind::from_kernel_error(&err);
                 tracing::warn!(
-                    error = %err,
+                    consecutive_failures = failures,
+                    threshold = WATCHDOG_IPC_FAILURE_THRESHOLD,
+                    error = %err_str,
                     "failed to query supervisor liveness during crash watchdog tick"
                 );
-                return;
-            }
-        }
 
-        self.kernel_expected_running = false;
-        let stderr = self.supervisor.refresh_stderr_tail(10).await;
-        let crash_msg = if stderr.is_empty() {
-            "proxy kernel exited unexpectedly".to_owned()
-        } else {
-            format!("proxy kernel exited unexpectedly: {}", stderr.join(" | "))
-        };
-        tracing::error!(detail = %crash_msg, "live kernel crash watchdog triggered");
-
-        if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
-            if let Err(err) = self.sysproxy_manager.disable() {
-                tracing::error!(
-                    error = %err,
-                    "failed to restore OS system proxy after unexpected kernel crash"
+                // Fallback control-plane check (matching CVR monitor_owner): if Mihomo itself
+                // still answers `/version`, treat the IPC error as a transient service hiccup and
+                // preserve the working proxy instead of killing active connections.
+                let mihomo_alive = matches!(
+                    tokio::time::timeout(
+                        WATCHDOG_CONTROL_PLANE_PROBE_TIMEOUT,
+                        self.kernel.fetch_version(),
+                    )
+                    .await,
+                    Ok(Ok(_))
                 );
-            }
-            self.sysproxy_applied = false;
-        }
+                if mihomo_alive {
+                    tracing::warn!(
+                        consecutive_failures = failures,
+                        "service IPC failed but Mihomo control plane is still responsive; preserving proxy"
+                    );
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.service_status = ServiceStatus::Unavailable {
+                            reason: Some(err_str),
+                        };
+                        runtime.service_error_kind = Some(kind);
+                        runtime.service_needs_repair = kind.needs_service_repair();
+                    });
+                    return;
+                }
 
+                if failures < WATCHDOG_IPC_FAILURE_THRESHOLD {
+                    return;
+                }
+
+                let loss_msg = format!(
+                    "privileged service connection lost after {failures} consecutive checks: {err_str}"
+                );
+                tracing::error!(detail = %loss_msg, "watchdog confirmed service/kernel loss");
+                self.handle_confirmed_kernel_loss(loss_msg, Some((kind, err_str)))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_confirmed_kernel_loss(
+        &mut self,
+        loss_msg: String,
+        service_failure: Option<(ServiceErrorKind, String)>,
+    ) {
+        let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
+        self.kernel_expected_running = false;
+        self.watchdog_consecutive_ipc_failures = 0;
+
+        self.disable_os_sysproxy_best_effort("watchdog_kernel_loss")
+            .await;
         self.remove_stale_unix_socket();
+        self.clear_proxies_slice();
+
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_running = false;
             runtime.kernel_pid = None;
             runtime.kernel_version = None;
             runtime.kernel_started_at_unix_secs = None;
             runtime.system_proxy_enabled = false;
-            runtime.last_error = Some(crash_msg);
+            runtime.tun_enabled = false;
+            if let Some((kind, reason)) = service_failure {
+                runtime.service_status = ServiceStatus::Unavailable {
+                    reason: Some(reason),
+                };
+                runtime.service_error_kind = Some(kind);
+                runtime.service_needs_repair = kind.needs_service_repair();
+            } else if matches!(runtime.service_status, ServiceStatus::Available { .. }) {
+                runtime.service_status = ServiceStatus::Available { running_pid: None };
+            }
+            runtime.last_error = Some(loss_msg);
         });
+
+        if was_tun_active {
+            flush_dns_cache_best_effort("watchdog_kernel_loss").await;
+        }
     }
 
     /// Compiles, preflight-validates, commits `active.yaml` (backing up `last_known_good.yaml`),
     /// and if the kernel is running reloads it transactionally — automatically rolling back to
     /// `last_known_good.yaml` if `reload_config` fails.
+    ///
+    /// A transient post-reload proxy-topology fetch error is logged as a warning and does NOT
+    /// return `Err`, preventing callers from rolling back `self.syncable` out of sync with the
+    /// already-reloaded Mihomo instance.
     pub(super) async fn compile_reload_and_refresh_active(
         &mut self,
         profile_id: &str,
@@ -305,58 +493,171 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.kernel.set_secret(secret);
             }
             self.apply_saved_selections(profile_id).await;
-            self.refresh_proxies_internal().await?;
+            if let Err(err) = self.refresh_proxies_internal().await {
+                tracing::warn!(
+                    profile_id,
+                    error = %err,
+                    "post-reload proxy topology refresh failed transiently; keeping applied config"
+                );
+            }
         } else if let Some(secret) = post_reload_secret {
             self.kernel.set_secret(secret);
         }
         Ok(committed)
     }
 
-    /// Calls `kernel.reload_config` on `committed.active_path`; if reload fails and a
-    /// `last_known_good.yaml` backup was created, atomically restores it and re-reloads the kernel.
+    /// Applies `committed.active_path` to the running kernel:
+    ///
+    /// - In Service Mode with v2 staging support, calls `StageRuntime` first and passes the
+    ///   **staged** config path to `PUT /configs?force=true`; if staging or hot-reload fails,
+    ///   falls back to a clean kernel restart before rolling back `last_known_good.yaml`.
+    /// - In Direct Mode (or non-staging service clients), calls `kernel.reload_config` directly
+    ///   and rolls back `last_known_good.yaml` on error.
     pub(super) async fn reload_or_rollback_active(
         &mut self,
         committed: &CommittedConfig,
     ) -> Result<(), CoreError> {
+        let runtime_dir = self.config_manager.runtime_dir();
+
+        if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+            match self
+                .supervisor
+                .stage_runtime(&committed.active_path, &runtime_dir)
+                .await
+            {
+                Ok(Some(staged)) => match self.kernel.reload_config(&staged.config_path).await {
+                    Ok(()) => return Ok(()),
+                    Err(reload_err) => {
+                        tracing::warn!(
+                            error = %reload_err,
+                            staged_path = %staged.config_path.display(),
+                            "staged service hot-reload failed; falling back to clean restart"
+                        );
+                        if self
+                            .try_clean_restart_service_config(&committed.active_path)
+                            .await
+                            .is_ok()
+                        {
+                            return Ok(());
+                        }
+                        self.restore_and_reapply_last_known_good(committed, &reload_err)
+                            .await;
+                        return Err(CoreError::Kernel(reload_err));
+                    }
+                },
+                Ok(None) => {
+                    // Service client/mock does not implement StageRuntime; reload directly below.
+                }
+                Err(stage_err) => {
+                    tracing::warn!(
+                        error = %stage_err,
+                        "service StageRuntime failed; falling back to clean restart"
+                    );
+                    if self
+                        .try_clean_restart_service_config(&committed.active_path)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                    self.restore_and_reapply_last_known_good(committed, &stage_err)
+                        .await;
+                    return Err(CoreError::Kernel(stage_err));
+                }
+            }
+        }
+
         match self.kernel.reload_config(&committed.active_path).await {
             Ok(()) => Ok(()),
             Err(reload_err) => {
-                if committed.backup_path.is_some() {
-                    let runtime_dir = self.config_manager.runtime_dir();
-                    match CompilerPipeline::restore_last_known_good(&runtime_dir).await {
-                        Ok(restored_path) => {
-                            if let Err(rb_reload_err) =
-                                self.kernel.reload_config(&restored_path).await
-                            {
-                                tracing::error!(
-                                    original_error = %reload_err,
-                                    rollback_error = %rb_reload_err,
-                                    "failed to reload restored last_known_good.yaml after reload failure"
-                                );
-                            } else {
-                                tracing::warn!(
-                                    error = %reload_err,
-                                    "rolled back active.yaml to last_known_good.yaml after kernel reload failure"
-                                );
-                            }
-                        }
-                        Err(rb_err) => {
-                            tracing::error!(
-                                original_error = %reload_err,
-                                rollback_error = %rb_err,
-                                "failed to restore last_known_good.yaml after reload failure"
-                            );
-                        }
-                    }
-                }
+                self.restore_and_reapply_last_known_good(committed, &reload_err)
+                    .await;
                 Err(CoreError::Kernel(reload_err))
             }
         }
     }
 
+    async fn try_clean_restart_service_config(
+        &mut self,
+        config_path: &Path,
+    ) -> Result<u32, CoreError> {
+        let restart_res = self.supervisor.restart_remote(Some(config_path)).await;
+        let pid = match restart_res {
+            Ok(pid) => pid,
+            Err(_) => {
+                let bin_path = self
+                    .resolve_kernel_binary()
+                    .ok_or(CoreError::KernelBinaryNotFound)?;
+                let _ = self.stop_supervisor().await;
+                let runtime_dir = self.config_manager.runtime_dir();
+                self.supervisor
+                    .start(&bin_path, &runtime_dir, config_path)
+                    .await?
+            }
+        };
+        self.wait_for_control_plane().await?;
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.kernel_running = true;
+            runtime.kernel_pid = Some(pid);
+            runtime.service_status = ServiceStatus::Available {
+                running_pid: Some(pid),
+            };
+        });
+        Ok(pid)
+    }
+
+    async fn restore_and_reapply_last_known_good(
+        &mut self,
+        committed: &CommittedConfig,
+        original_err: &KernelError,
+    ) {
+        if committed.backup_path.is_none() {
+            return;
+        }
+        let runtime_dir = self.config_manager.runtime_dir();
+        match CompilerPipeline::restore_last_known_good(&runtime_dir).await {
+            Ok(restored_path) => {
+                let reload_target = if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+                    match self
+                        .supervisor
+                        .stage_runtime(&restored_path, &runtime_dir)
+                        .await
+                    {
+                        Ok(Some(staged)) => staged.config_path,
+                        _ => restored_path.clone(),
+                    }
+                } else {
+                    restored_path.clone()
+                };
+
+                if let Err(rb_reload_err) = self.kernel.reload_config(&reload_target).await {
+                    tracing::error!(
+                        original_error = %original_err,
+                        rollback_error = %rb_reload_err,
+                        "failed to reload restored last_known_good.yaml after reload failure"
+                    );
+                } else {
+                    tracing::warn!(
+                        error = %original_err,
+                        "rolled back active.yaml to last_known_good.yaml after kernel reload failure"
+                    );
+                }
+            }
+            Err(rb_err) => {
+                tracing::error!(
+                    original_error = %original_err,
+                    rollback_error = %rb_err,
+                    "failed to restore last_known_good.yaml after reload failure"
+                );
+            }
+        }
+    }
+
     pub(super) async fn handle_shutdown(&mut self) -> Result<(), CoreError> {
+        let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
         self.shutdown_token.cancel();
         self.kernel_expected_running = false;
+        self.watchdog_consecutive_ipc_failures = 0;
         if let Some(ref mgr) = self.hotkey_manager {
             mgr.shutdown();
         }
@@ -364,21 +665,71 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         // Cleanly restore/disable OS system proxy WITHOUT overwriting `syncable.system_proxy_enabled`
         // on disk so the user's "keep proxy enabled across reboots" intent is preserved.
-        if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
-            if let Err(err) = self.sysproxy_manager.disable() {
-                tracing::warn!(error = %err, "failed to disable system proxy during shutdown");
-            }
-            self.sysproxy_applied = false;
-        }
+        self.disable_os_sysproxy_best_effort("shutdown").await;
 
         let stop_res = self.stop_supervisor().await;
         self.remove_stale_unix_socket();
+        self.clear_proxies_slice();
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_running = false;
             runtime.kernel_pid = None;
             runtime.kernel_version = None;
             runtime.kernel_started_at_unix_secs = None;
             runtime.system_proxy_enabled = false;
+            runtime.tun_enabled = false;
+        });
+
+        if was_tun_active {
+            flush_dns_cache_best_effort("shutdown").await;
+        }
+        stop_res
+    }
+
+    /// Urgent OS session-ending cleanup (Windows `WM_QUERYENDSESSION` / `WM_ENDSESSION`):
+    /// disables OS System Proxy immediately and stops the kernel within a hard 2-second deadline.
+    pub(super) async fn handle_session_ending(&mut self) -> Result<(), CoreError> {
+        let deadline = tokio::time::Instant::now() + SESSION_ENDING_HARD_DEADLINE;
+        self.shutdown_token.cancel();
+        self.kernel_expected_running = false;
+        self.watchdog_consecutive_ipc_failures = 0;
+        if let Some(ref mgr) = self.hotkey_manager {
+            mgr.shutdown();
+        }
+
+        // Priority 1: restore OS System Proxy immediately so next login never hits a dead proxy.
+        let remaining_for_proxy = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining_for_proxy.is_zero() {
+            let _ = tokio::time::timeout(
+                remaining_for_proxy,
+                self.disable_os_sysproxy_best_effort("session_ending"),
+            )
+            .await;
+        }
+
+        // Priority 2: stop kernel within remaining deadline budget.
+        let remaining_for_stop = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let stop_res = if remaining_for_stop.is_zero() {
+            tracing::warn!("session-ending deadline reached before kernel stop completed");
+            Ok(())
+        } else {
+            match tokio::time::timeout(remaining_for_stop, self.stop_supervisor()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::warn!("session-ending kernel stop timed out at 2s hard deadline");
+                    Ok(())
+                }
+            }
+        };
+
+        self.remove_stale_unix_socket();
+        self.clear_proxies_slice();
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.kernel_running = false;
+            runtime.kernel_pid = None;
+            runtime.kernel_version = None;
+            runtime.kernel_started_at_unix_secs = None;
+            runtime.system_proxy_enabled = false;
+            runtime.tun_enabled = false;
         });
         stop_res
     }
@@ -503,10 +854,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
-    pub(super) fn apply_os_sysproxy_enabled(&mut self) -> Result<(), CoreError> {
+    /// Runs WinINET / OS system proxy enable on a blocking thread so `run_loop` never stalls.
+    pub(super) async fn apply_os_sysproxy_enabled(&mut self) -> Result<(), CoreError> {
         let bypass = self.effective_bypass_list();
-        self.sysproxy_manager
-            .enable("127.0.0.1", self.syncable.mixed_port, &bypass)?;
+        let port = self.syncable.mixed_port;
+        let manager = self.sysproxy_manager.clone();
+        tokio::task::spawn_blocking(move || manager.enable("127.0.0.1", port, &bypass))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)??;
         self.sysproxy_applied = true;
         self.last_sysproxy_guard_check = Instant::now();
         self.snapshots.publish_runtime(|runtime| {
@@ -516,14 +871,69 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) fn disable_os_sysproxy(&mut self) -> Result<(), CoreError> {
-        self.sysproxy_manager.disable()?;
+    /// Runs WinINET / OS system proxy disable on a blocking thread so `run_loop` never stalls.
+    pub(super) async fn disable_os_sysproxy(&mut self) -> Result<(), CoreError> {
+        let manager = self.sysproxy_manager.clone();
+        tokio::task::spawn_blocking(move || manager.disable())
+            .await
+            .map_err(|_| CoreError::ChannelClosed)??;
         self.sysproxy_applied = false;
         self.snapshots.publish_runtime(|runtime| {
             runtime.system_proxy_enabled = false;
             runtime.last_error = None;
         });
         Ok(())
+    }
+
+    /// Best-effort OS system proxy disable without propagating errors (used during stop/crash/shutdown).
+    pub(super) async fn disable_os_sysproxy_best_effort(&mut self, reason: &'static str) {
+        if !self.sysproxy_applied && !self.sysproxy_manager.marker_path().exists() {
+            return;
+        }
+        let manager = self.sysproxy_manager.clone();
+        match tokio::task::spawn_blocking(move || manager.disable()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    reason,
+                    error = %err,
+                    "failed to restore OS system proxy"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    reason,
+                    error = %err,
+                    "blocking worker failed while restoring OS system proxy"
+                );
+            }
+        }
+        self.sysproxy_applied = false;
+    }
+}
+
+/// Best-effort host DNS resolver cache flush executed on a blocking thread after TUN changes/stop.
+pub(super) async fn flush_dns_cache_best_effort(reason: &'static str) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(err) = verve_sys::flush_dns_cache() {
+            tracing::debug!(reason, error = %err, "best-effort OS DNS cache flush failed");
+        }
+    })
+    .await;
+}
+
+fn parse_control_endpoint(raw: &str) -> ControlEndpoint {
+    #[cfg(windows)]
+    {
+        ControlEndpoint::NamedPipe(raw.to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        if raw.starts_with(r"\\.\pipe\") {
+            ControlEndpoint::NamedPipe(raw.to_owned())
+        } else {
+            ControlEndpoint::UnixSocket(PathBuf::from(raw))
+        }
     }
 }
 

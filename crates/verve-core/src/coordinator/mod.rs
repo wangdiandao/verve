@@ -25,7 +25,7 @@ use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, Sys
 use crate::commands::{AppCommand, BatchDelayResults, BatchRefreshResult, CommandBus};
 use crate::error::CoreError;
 use crate::exit_ip::{ExitIpLookup, ReqwestExitIpLookup};
-use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend};
+use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend, ServiceErrorKind};
 use crate::snapshot::{
     AppSnapshot, ProfilesSlice, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore,
 };
@@ -45,6 +45,30 @@ pub use builder::{
 use builder::{SharedSystemProxyBackend, default_system_proxy_backend};
 
 const AUTO_UPDATE_TICK_SECS: u64 = 60;
+
+/// Structured output of probing `verve-service` over Protocol v2.
+#[derive(Debug, Clone)]
+pub(super) struct ServiceProbeResult {
+    pub(super) status: ServiceStatus,
+    pub(super) service_version: Option<String>,
+    pub(super) needs_repair: bool,
+    pub(super) error_kind: Option<ServiceErrorKind>,
+    pub(super) supports_staging: bool,
+    pub(super) last_exit_reason: Option<String>,
+    pub(super) restart_count: u32,
+}
+
+impl ServiceProbeResult {
+    pub(super) fn apply_to_runtime(&self, runtime: &mut RuntimeSlice) {
+        runtime.service_status = self.status.clone();
+        runtime.service_version = self.service_version.clone();
+        runtime.service_needs_repair = self.needs_repair;
+        runtime.service_error_kind = self.error_kind;
+        runtime.service_supports_staging = self.supports_staging;
+        runtime.service_last_exit_reason = self.last_exit_reason.clone();
+        runtime.service_restart_count = self.restart_count;
+    }
+}
 
 /// Internal completion messages sent from spawned async I/O tasks back to the single-writer loop.
 pub(super) enum InternalEvent {
@@ -69,7 +93,12 @@ pub(super) enum InternalEvent {
         reply: Option<oneshot::Sender<Result<BatchDelayResults, CoreError>>>,
     },
     ServiceProbe {
-        status: ServiceStatus,
+        probe: ServiceProbeResult,
+    },
+    ServiceActionCompleted {
+        result: Result<ServiceStatus, CoreError>,
+        probe: Option<ServiceProbeResult>,
+        reply: Option<oneshot::Sender<Result<ServiceStatus, CoreError>>>,
     },
     WebDavBackup {
         result: Result<BackupMeta, CoreError>,
@@ -101,6 +130,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) sysproxy_manager: SystemProxyManager<SharedSystemProxyBackend>,
     pub(super) sysproxy_applied: bool,
     pub(super) kernel_expected_running: bool,
+    pub(super) watchdog_consecutive_ipc_failures: u32,
     pub(super) subscription_fetcher: Arc<dyn SubscriptionFetcher>,
     pub(super) auto_launch_backend: Option<Arc<dyn AutoLaunchBackend>>,
     pub(super) has_custom_auto_launch_backend: bool,
@@ -180,7 +210,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let update_downloader = config
             .update_downloader
             .clone()
-            .unwrap_or_else(|| Arc::new(ReqwestUpdateDownloader::default()));
+            .unwrap_or_else(|| Arc::new(ReqwestUpdateDownloader));
         let update_installer = config
             .update_installer
             .clone()
@@ -240,9 +270,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 active_profile_name,
                 mixed_port: syncable.mixed_port,
                 system_proxy_enabled: false,
-                tun_enabled: syncable.tun_enabled,
+                tun_enabled: initial_running && syncable.tun_enabled,
                 control_endpoint: Some(config.control_endpoint.clone()),
                 service_status: ServiceStatus::Unknown,
+                service_version: None,
+                service_needs_repair: false,
+                service_error_kind: None,
+                service_supports_staging: false,
+                service_last_exit_reason: None,
+                service_restart_count: 0,
                 kernel_binary: initial_kernel_binary,
                 update: UpdateRuntimeState::default(),
                 last_error: None,
@@ -294,6 +330,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             sysproxy_manager,
             sysproxy_applied: false,
             kernel_expected_running: initial_running,
+            watchdog_consecutive_ipc_failures: 0,
             subscription_fetcher,
             auto_launch_backend,
             has_custom_auto_launch_backend,
@@ -356,6 +393,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             && let Err(err) = self.handle_bootstrap_runtime().await
         {
             tracing::warn!(error = %err, "automatic startup runtime bootstrap failed");
+            let msg = err.to_string();
+            self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
         }
 
         if self.config.auto_check_updates_on_boot && self.local.auto_check_updates {
@@ -402,6 +441,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         Ok(OsEvent::NetworkChanged) => {
                             self.handle_os_wake_or_network_change("network_changed").await;
                         }
+                        Ok(OsEvent::SessionEnding) => {
+                            tracing::info!("received OsEvent::SessionEnding; running urgent cleanup");
+                            let _ = self.handle_session_ending().await;
+                            return;
+                        }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "coordinator os_events subscriber lagged");
@@ -413,7 +457,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 _ = watchdog_tick.tick() => {
                     self.check_kernel_liveness().await;
-                    self.check_sysproxy_guard_if_due();
+                    self.check_sysproxy_guard_if_due().await;
                 }
                 _ = auto_update_tick.tick() => {
                     self.schedule_due_profile_updates();
@@ -457,10 +501,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.commit_delay_batch_results(topology, measured);
                 send_reply("test_group_delay", reply, res);
             }
-            InternalEvent::ServiceProbe { status } => {
+            InternalEvent::ServiceProbe { probe } => {
                 self.snapshots.publish_runtime(|runtime| {
-                    runtime.service_status = status;
+                    probe.apply_to_runtime(runtime);
                 });
+            }
+            InternalEvent::ServiceActionCompleted {
+                result,
+                probe,
+                reply,
+            } => {
+                if let Some(probe) = probe {
+                    self.snapshots.publish_runtime(|runtime| {
+                        probe.apply_to_runtime(runtime);
+                    });
+                }
+                if let Err(ref err) = result {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.last_error = Some(msg);
+                    });
+                }
+                send_reply("service_action", reply, result);
             }
             InternalEvent::WebDavBackup { result, reply } => {
                 if result.is_ok() {

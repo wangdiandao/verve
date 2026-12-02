@@ -18,12 +18,77 @@ use verve_kernel::{
 };
 use verve_protocol::{
     IpcRequest, IpcResponse, KernelServiceStatus, MAX_FRAME_LEN, PROTOCOL_VERSION,
-    ProtocolErrorCode, ServiceCapabilities, decode_frame, encode_frame,
+    ProtocolErrorCode, ServiceCapabilities, ServicePolicySummary, decode_frame,
+    default_v2_feature_flags, encode_frame,
 };
 use verve_sys::{InMemorySystemProxyBackend, SystemProxySnapshot};
 
 #[derive(Clone, Default)]
 struct SimpleMockKernel;
+
+#[derive(Default)]
+struct SimpleMockServiceIpc {
+    running: std::sync::atomic::AtomicBool,
+    pid: std::sync::atomic::AtomicU32,
+}
+
+impl ServiceIpcClient for SimpleMockServiceIpc {
+    fn start_remote<'a>(
+        &'a self,
+        _kernel_id: &'a str,
+        _bin_path: &'a Path,
+        _work_dir: &'a Path,
+        _config_path: &'a Path,
+        _ctrl_endpoint: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u32, KernelError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let next = self.pid.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 5000;
+            self.running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(next)
+        })
+    }
+
+    fn stop_remote<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), KernelError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn query_remote_status<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<verve_kernel::RemoteKernelStatus, KernelError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let running = self.running.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(verve_kernel::RemoteKernelStatus {
+                running,
+                pid: running.then(|| self.pid.load(std::sync::atomic::Ordering::SeqCst) + 4999),
+                ctrl_endpoint: None,
+            })
+        })
+    }
+
+    fn read_remote_stderr_tail<'a>(
+        &'a self,
+        _max_lines: usize,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<String>, KernelError>> + Send + 'a>,
+    > {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+}
 
 impl ProxyKernel for SimpleMockKernel {
     fn capabilities(&self) -> KernelCapabilities {
@@ -96,6 +161,8 @@ impl ProxyKernel for SimpleMockKernel {
 #[tokio::test]
 async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutdown() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let fake_bin = dir.path().join("mihomo.bin");
+    std::fs::write(&fake_bin, b"fake").expect("write fake bin");
     let original = SystemProxySnapshot {
         enable: true,
         host: "corp-proxy.internal".into(),
@@ -104,16 +171,26 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
     };
     let backend = InMemorySystemProxyBackend::new(original.clone());
     let shared_backend: Arc<dyn verve_sys::SystemProxyBackend> = Arc::new(backend.clone());
+    let ipc_1 = Arc::new(SimpleMockServiceIpc::default());
 
     let cfg_mgr_1 = ConfigManager::open(dir.path()).expect("config manager 1");
+    let mut local_1 = cfg_mgr_1.load_local().unwrap();
+    local_1.service_mode_enabled = true;
+    cfg_mgr_1.save_local(&local_1).unwrap();
     let runtime_dir = cfg_mgr_1.runtime_dir();
     let handle_1 = AppCoordinator::spawn(
         cfg_mgr_1,
         CompilerPipeline::default(),
-        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc_1) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://sysproxy-heal-1",
+        )),
         Arc::new(SimpleMockKernel),
         CoordinatorConfig {
             control_endpoint: ControlEndpoint::default_for_session("sysproxy-heal-1"),
+            kernel_binary_path: Some(fake_bin.clone()),
+            service_ipc_client: Some(Arc::clone(&ipc_1) as Arc<dyn ServiceIpcClient>),
             system_proxy_backend: Some(Arc::clone(&shared_backend)),
             ..Default::default()
         },
@@ -124,9 +201,28 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
     // accurately simulating an unclean process crash that leaves `sysproxy_takeover.json` behind.
     let bus_keepalive = handle_1.bus().clone();
     bus_keepalive
+        .import_local_profile(
+            "p1",
+            "P1",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .expect("import profile");
+    bus_keepalive
+        .activate_profile("p1")
+        .await
+        .expect("activate profile");
+    // Enabling system proxy while kernel is stopped must be rejected.
+    assert!(matches!(
+        bus_keepalive.set_system_proxy(true).await,
+        Err(CoreError::Kernel(KernelError::NotRunning))
+    ));
+    bus_keepalive.start_kernel().await.expect("start kernel 1");
+    bus_keepalive
         .set_system_proxy(true)
         .await
-        .expect("set_system_proxy(true) must succeed");
+        .expect("set_system_proxy(true) must succeed when kernel is running");
 
     let active = backend.snapshot();
     assert!(active.enable);
@@ -139,14 +235,21 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
     drop(handle_1);
 
     // Next startup must automatically invoke `heal_if_crashed()` and restore the original proxy.
+    let ipc_2 = Arc::new(SimpleMockServiceIpc::default());
     let cfg_mgr_2 = ConfigManager::open(dir.path()).expect("config manager 2");
     let mut handle_2 = AppCoordinator::spawn(
         cfg_mgr_2,
         CompilerPipeline::default(),
-        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc_2) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://sysproxy-heal-2",
+        )),
         Arc::new(SimpleMockKernel),
         CoordinatorConfig {
             control_endpoint: ControlEndpoint::default_for_session("sysproxy-heal-2"),
+            kernel_binary_path: Some(fake_bin),
+            service_ipc_client: Some(Arc::clone(&ipc_2) as Arc<dyn ServiceIpcClient>),
             system_proxy_backend: Some(Arc::clone(&shared_backend)),
             ..Default::default()
         },
@@ -169,6 +272,7 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
 
     // Enabling and cleanly shutting down must restore original OS proxy settings WITHOUT
     // erasing the user's persisted `syncable.system_proxy_enabled = true` intent on disk.
+    handle_2.bus().start_kernel().await.expect("start kernel 2");
     handle_2
         .bus()
         .set_system_proxy(true)
@@ -192,9 +296,12 @@ async fn system_proxy_takeover_heals_after_simulated_crash_and_disables_on_shutd
 #[tokio::test]
 async fn tun_and_theme_commands_persist_compile_and_validate() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let fake_bin = dir.path().join("mihomo.bin");
+    std::fs::write(&fake_bin, b"fake").expect("write fake bin");
     let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
     let runtime_dir = cfg_mgr.runtime_dir();
     let backend = Arc::new(InMemorySystemProxyBackend::default());
+    let ipc = Arc::new(SimpleMockServiceIpc::default());
 
     let mut handle = AppCoordinator::spawn(
         cfg_mgr,
@@ -203,6 +310,8 @@ async fn tun_and_theme_commands_persist_compile_and_validate() {
         Arc::new(SimpleMockKernel),
         CoordinatorConfig {
             control_endpoint: ControlEndpoint::default_for_session("tun-theme"),
+            kernel_binary_path: Some(fake_bin),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
             system_proxy_backend: Some(backend),
             ..Default::default()
         },
@@ -225,13 +334,17 @@ async fn tun_and_theme_commands_persist_compile_and_validate() {
         .await
         .expect("activate profile");
 
+    // With an available privileged service, enabling TUN promotes Direct -> Service mode
+    // cleanly, persists syncable.tun_enabled, compiles active.yaml, and activates TUN when started.
     handle
         .bus()
         .set_tun_enabled(true)
         .await
         .expect("enable TUN");
-    assert!(handle.snapshot().runtime.tun_enabled);
+    assert!(!handle.snapshot().runtime.tun_enabled);
     assert!(handle.snapshot().settings.syncable.tun_enabled);
+    handle.bus().start_kernel().await.expect("start kernel");
+    assert!(handle.snapshot().runtime.tun_enabled);
     let active_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
     assert!(active_yaml.contains("tun:"));
     assert!(active_yaml.contains("enable: true"));
@@ -299,12 +412,11 @@ async fn handle_mock_ipc_conn<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) 
         let resp = match req {
             IpcRequest::Handshake { client_proto_ver } => IpcResponse::HandshakeAck {
                 server_proto_ver: client_proto_ver.min(PROTOCOL_VERSION),
-                capabilities: ServiceCapabilities {
-                    supports_tun: true,
-                    supports_restart: true,
-                    supports_stderr_tail: true,
-                },
+                capabilities: ServiceCapabilities::v2_all(),
                 running_pid: None,
+                service_version: env!("CARGO_PKG_VERSION").to_owned(),
+                feature_flags: default_v2_feature_flags(),
+                policy: ServicePolicySummary::default(),
             },
             IpcRequest::StartKernel {
                 bin_path,
@@ -328,6 +440,9 @@ async fn handle_mock_ipc_conn<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) 
                 pid: Some(4242),
                 kernel_id: Some("mihomo".into()),
                 ctrl_endpoint: Some("pipe://ctrl".into()),
+                last_exit_reason: None,
+                restart_count: 1,
+                staged_config_path: Some("/var/lib/verve/runtime/active.yaml".into()),
             }),
             IpcRequest::ReadStderrTail { max_lines } => IpcResponse::StderrTail {
                 lines: (0..max_lines.min(2))
@@ -338,7 +453,19 @@ async fn handle_mock_ipc_conn<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) 
                 code: ProtocolErrorCode::NotRunning,
                 message: "already stopped".into(),
             },
-            IpcRequest::RestartKernel { .. } => IpcResponse::Stopped,
+            IpcRequest::RestartKernel { .. } => IpcResponse::KernelStarted {
+                pid: 4243,
+                ctrl_endpoint: "pipe://ctrl".into(),
+            },
+            IpcRequest::StageRuntime {
+                config_path,
+                work_dir,
+            } => IpcResponse::RuntimeStaged {
+                config_path: work_dir
+                    .join("staged")
+                    .join(config_path.file_name().unwrap_or_default()),
+                work_dir: work_dir.join("staged"),
+            },
         };
         write_resp(&mut stream, &resp).await;
     }

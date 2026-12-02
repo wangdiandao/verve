@@ -127,6 +127,12 @@ pub enum MaintenanceCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Urgent OS session-ending (logoff/shutdown) cleanup: disables OS system proxy immediately
+    /// and stops the kernel within a hard 2-second deadline before exiting the coordinator loop.
+    SessionEnding {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
 }
 
 impl CommandBus {
@@ -319,5 +325,21 @@ impl CommandBus {
             AppCommand::Maintenance(MaintenanceCommand::Shutdown { reply: Some(reply) })
         })
         .await
+    }
+
+    /// Runs urgent OS session-ending cleanup (disable OS system proxy + stop kernel within a 2s
+    /// hard deadline) and exits the coordinator loop.
+    pub async fn session_ending(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::SessionEnding { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Best-effort non-blocking dispatch of [`MaintenanceCommand::SessionEnding`].
+    pub fn try_session_ending(&self) -> Result<(), CoreError> {
+        self.try_dispatch(AppCommand::Maintenance(MaintenanceCommand::SessionEnding {
+            reply: None,
+        }))
     }
 }

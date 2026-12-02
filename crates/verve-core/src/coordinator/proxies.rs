@@ -99,6 +99,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(topology)
     }
 
+    /// Clears all proxy groups, nodes, and providers from `ProxiesSlice` (used on kernel stop,
+    /// unexpected crash, shutdown, and active profile deletion).
+    pub(super) fn clear_proxies_slice(&self) {
+        let current = self.snapshots.snapshot();
+        if current.proxies.groups.is_empty()
+            && current.proxies.nodes.is_empty()
+            && current.proxies.providers.is_empty()
+        {
+            return;
+        }
+        self.snapshots.publish_proxies(|proxies| {
+            proxies.groups.clear();
+            proxies.nodes.clear();
+            proxies.providers.clear();
+        });
+    }
+
     pub(super) async fn apply_saved_selections(&mut self, profile_id: &str) {
         let selections = match self.state_store.get_proxy_selections(profile_id) {
             Ok(selections) => selections,
@@ -107,8 +124,53 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 return;
             }
         };
+        if selections.is_empty() {
+            return;
+        }
+
+        // Fetch live topology first so we gracefully skip missing groups and tolerate temporarily
+        // empty provider-backed groups without failing reload or corrupting saved state.
+        let topology = match self.kernel.fetch_proxies().await {
+            Ok(topo) => topo,
+            Err(err) => {
+                tracing::warn!(
+                    profile_id,
+                    error = %err,
+                    "skipping saved proxy selection replay because topology fetch failed"
+                );
+                return;
+            }
+        };
 
         for (group, node) in selections {
+            let Some(live_group) = topology.groups.iter().find(|g| g.name == group) else {
+                tracing::debug!(
+                    profile_id,
+                    group = %group,
+                    "skipping saved selection for group not present in current topology"
+                );
+                continue;
+            };
+            if live_group.all.is_empty() {
+                tracing::debug!(
+                    profile_id,
+                    group = %group,
+                    "tolerating empty provider/dynamic group during saved selection replay"
+                );
+                continue;
+            }
+            if !live_group.all.iter().any(|member| member == &node) {
+                tracing::debug!(
+                    profile_id,
+                    group = %group,
+                    node = %node,
+                    "skipping saved selection whose node is absent from current group members"
+                );
+                continue;
+            }
+            if live_group.now.as_deref() == Some(node.as_str()) {
+                continue;
+            }
             if let Err(err) = self.kernel.select_proxy(&group, &node).await {
                 tracing::warn!(
                     profile_id,

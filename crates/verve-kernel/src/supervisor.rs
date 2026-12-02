@@ -206,6 +206,37 @@ impl KernelSupervisor {
         }
     }
 
+    /// Returns the active remote control endpoint reported by [`Self::Service`], if any.
+    pub fn ctrl_endpoint(&self) -> Option<&str> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Service(sup) => sup.ctrl_endpoint(),
+        }
+    }
+
+    /// Stages compiled runtime configuration and assets into the service-private runtime directory.
+    ///
+    /// Returns `Ok(None)` for [`Self::Direct`] or when the remote service client does not support
+    /// in-place runtime staging.
+    pub async fn stage_runtime(
+        &self,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> Result<Option<StagedRuntimePaths>, KernelError> {
+        match self {
+            Self::Direct(_) => Ok(None),
+            Self::Service(sup) => sup.stage_runtime(config_path, work_dir).await,
+        }
+    }
+
+    /// Requests an in-place remote restart on [`Self::Service`], updating cached PID state.
+    pub async fn restart_remote(&mut self, config_path: Option<&Path>) -> Result<u32, KernelError> {
+        match self {
+            Self::Direct(_) => Err(KernelError::ServiceUnavailable),
+            Self::Service(sup) => sup.restart(config_path).await,
+        }
+    }
+
     /// Fetches up to `max_lines` trailing output lines from the supervised process, draining
     /// any pending crash output for [`Self::Direct`] and querying the remote daemon for
     /// [`Self::Service`] (falling back to cached lines on IPC error).
@@ -976,6 +1007,38 @@ pub struct RemoteKernelStatus {
     pub ctrl_endpoint: Option<String>,
 }
 
+/// Service-private runtime paths returned by [`ServiceIpcClient::stage_runtime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedRuntimePaths {
+    /// Staged configuration file path inside the service-private runtime directory.
+    pub config_path: PathBuf,
+    /// Service-private runtime working directory passed to the kernel via `-d`.
+    pub work_dir: PathBuf,
+}
+
+/// Enriched v2 remote service handshake and kernel supervision metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteServiceInfo {
+    /// Core running/PID/endpoint status of the supervised kernel.
+    pub status: RemoteKernelStatus,
+    /// Negotiated wire protocol version reported by the daemon, if known.
+    pub protocol_version: Option<u16>,
+    /// Semantic version string reported by `verve-service`, if available.
+    pub service_version: Option<String>,
+    /// Whether the remote daemon advertises in-place runtime staging support.
+    pub supports_stage_runtime: bool,
+    /// Whether the remote daemon advertises graceful shutdown support.
+    pub supports_graceful_stop: bool,
+    /// Feature capability tokens advertised during handshake.
+    pub feature_flags: Vec<String>,
+    /// Diagnostic reason captured from the most recent unexpected exit or stop, if any.
+    pub last_exit_reason: Option<String>,
+    /// Number of restarts performed since daemon startup.
+    pub restart_count: u32,
+    /// Path to the currently staged configuration file inside the service-private runtime dir.
+    pub staged_config_path: Option<String>,
+}
+
 /// Dyn-compatible IPC client contract for delegating kernel lifecycle to `verve-service`.
 ///
 /// Defined in `verve-kernel` without pulling `verve-protocol` into the lower crate DAG.
@@ -1005,6 +1068,48 @@ pub trait ServiceIpcClient: Send + Sync + 'static {
         &'a self,
         max_lines: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, KernelError>> + Send + 'a>>;
+
+    /// Stages updated config and non-executable assets into the service-private runtime directory
+    /// for zero-downtime hot reload via `PUT /configs?force=true`.
+    ///
+    /// Returns `Ok(None)` by default for clients/mocks that do not implement runtime staging.
+    fn stage_runtime<'a>(
+        &'a self,
+        config_path: &'a Path,
+        work_dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<StagedRuntimePaths>, KernelError>> + Send + 'a>>
+    {
+        let _ = (config_path, work_dir);
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Requests the remote privileged daemon to restart the supervised kernel process, optionally
+    /// switching to `config_path`, and returns the restarted PID.
+    fn restart_remote<'a>(
+        &'a self,
+        config_path: Option<&'a Path>,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, KernelError>> + Send + 'a>> {
+        let _ = config_path;
+        Box::pin(async {
+            Err(KernelError::Protocol(
+                "restart_remote is not supported by this service IPC client".into(),
+            ))
+        })
+    }
+
+    /// Queries enriched remote service metadata (protocol/service version, capabilities, exit reason,
+    /// restart count, staged config path) alongside kernel status.
+    fn query_remote_service_info<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteServiceInfo, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let status = self.query_remote_status().await?;
+            Ok(RemoteServiceInfo {
+                status,
+                ..RemoteServiceInfo::default()
+            })
+        })
+    }
 }
 
 struct DaemonIpcInner {
@@ -1080,6 +1185,63 @@ impl DaemonIpcSupervisor {
     /// Returns the control endpoint string configured for this supervisor, if non-empty.
     pub fn ctrl_endpoint(&self) -> Option<&str> {
         (!self.inner.ctrl_endpoint.is_empty()).then_some(self.inner.ctrl_endpoint.as_str())
+    }
+
+    /// Updates the control endpoint string used for future remote launches.
+    pub fn set_ctrl_endpoint(&mut self, endpoint: impl Into<String>) {
+        self.inner.ctrl_endpoint = endpoint.into();
+    }
+
+    /// Stages updated config and non-executable assets into the service-private runtime directory.
+    pub async fn stage_runtime(
+        &self,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> Result<Option<StagedRuntimePaths>, KernelError> {
+        let client = self
+            .inner
+            .client
+            .as_ref()
+            .ok_or(KernelError::ServiceUnavailable)?;
+        client.stage_runtime(config_path, work_dir).await
+    }
+
+    /// Delegates in-place restart of the remote kernel process to `verve-service`.
+    pub async fn restart(&mut self, config_path: Option<&Path>) -> Result<u32, KernelError> {
+        let client = self
+            .inner
+            .client
+            .as_ref()
+            .ok_or(KernelError::ServiceUnavailable)?;
+        let pid = client.restart_remote(config_path).await?;
+        self.inner.running = true;
+        self.inner.pid = Some(pid);
+        self.inner
+            .cached_stderr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        Ok(pid)
+    }
+
+    /// Refreshes enriched remote service info and updates cached running/PID/endpoint state.
+    pub async fn query_service_info(&mut self) -> Result<RemoteServiceInfo, KernelError> {
+        let client = self
+            .inner
+            .client
+            .as_ref()
+            .ok_or(KernelError::ServiceUnavailable)?;
+        let info = client.query_remote_service_info().await?;
+        self.inner.running = info.status.running;
+        self.inner.pid = if info.status.running {
+            info.status.pid
+        } else {
+            None
+        };
+        if let Some(endpoint) = &info.status.ctrl_endpoint {
+            self.inner.ctrl_endpoint = endpoint.clone();
+        }
+        Ok(info)
     }
 
     /// Delegates kernel startup to the remote `verve-service` over IPC.

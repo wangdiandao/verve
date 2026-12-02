@@ -1,27 +1,44 @@
 //! Routing mode (`PATCH /configs`), system proxy takeover + guard, OS wake/network recovery,
 //! transactional network/TUN/DNS/kernel/external-controller settings, and service control.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use verve_compiler::CompileDiagnostic;
+use tokio::sync::oneshot;
+use verve_compiler::{CompileDiagnostic, CompilerPipeline};
 use verve_config::{DnsConfig, ExternalControllerConfig, TunConfig};
-use verve_kernel::{KernelSupervisor, ProxyKernel, ProxyMode, ServiceIpcClient};
+use verve_kernel::{KernelError, KernelSupervisor, ProxyKernel, ProxyMode, ServiceIpcClient};
 use verve_sync::sha256_hex;
-use verve_sys::{SystemProxyBackend as _, collect_network_interfaces, effective_sysproxy_bypass};
+use verve_sys::{collect_network_interfaces, effective_sysproxy_bypass, is_process_elevated};
 
 use crate::commands::{KernelCommand, ServiceControlAction};
-use crate::coordinator::lifecycle::precheck_mixed_port_available;
-use crate::coordinator::{AppCoordinator, proxy_mode_to_str, send_reply};
+use crate::coordinator::lifecycle::{flush_dns_cache_best_effort, precheck_mixed_port_available};
+use crate::coordinator::{
+    AppCoordinator, InternalEvent, ServiceProbeResult, proxy_mode_to_str, send_reply,
+};
 use crate::error::CoreError;
+use crate::service_ipc::ServiceErrorKind;
 use crate::snapshot::ServiceStatus;
+
+/// Timeout for probing Mihomo health after OS wake or network change.
+const WAKE_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum duration to poll `verve-service` IPC readiness after elevated installation.
+const SERVICE_INSTALL_READY_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval while waiting for a freshly installed `verve-service` to accept IPC handshakes.
+const SERVICE_INSTALL_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_kernel_command(&mut self, command: KernelCommand) {
         match command {
             KernelCommand::BootstrapRuntime { reply } => {
                 let res = self.handle_bootstrap_runtime().await;
+                if let Err(ref err) = res {
+                    let msg = err.to_string();
+                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                }
                 send_reply("bootstrap_runtime", reply, res);
             }
             KernelCommand::StartKernel { reply } => {
@@ -49,7 +66,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("set_proxy_mode", reply, res);
             }
             KernelCommand::SetSystemProxy { enabled, reply } => {
-                let res = self.handle_set_system_proxy(enabled);
+                let res = self.handle_set_system_proxy(enabled).await;
                 if let Err(ref err) = res {
                     let msg = err.to_string();
                     self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
@@ -63,12 +80,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 auto_disable_sysproxy_on_tun,
                 reply,
             } => {
-                let res = self.handle_update_sysproxy_policy(
-                    use_default_bypass,
-                    sysproxy_guard_enabled,
-                    sysproxy_guard_interval_secs,
-                    auto_disable_sysproxy_on_tun,
-                );
+                let res = self
+                    .handle_update_sysproxy_policy(
+                        use_default_bypass,
+                        sysproxy_guard_enabled,
+                        sysproxy_guard_interval_secs,
+                        auto_disable_sysproxy_on_tun,
+                    )
+                    .await;
                 send_reply("update_sysproxy_policy", reply, res);
             }
             KernelCommand::SetTunEnabled { enabled, reply } => {
@@ -145,6 +164,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         }
     }
+
     pub(super) fn effective_bypass_list(&self) -> Vec<String> {
         effective_sysproxy_bypass(
             &self.syncable.system_proxy_bypass,
@@ -153,7 +173,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     /// Periodic System Proxy Guard check run from the coordinator watchdog tick.
-    pub(super) fn check_sysproxy_guard_if_due(&mut self) {
+    pub(super) async fn check_sysproxy_guard_if_due(&mut self) {
         if !self.syncable.sysproxy_guard_enabled
             || !self.sysproxy_applied
             || !self.kernel_expected_running
@@ -170,59 +190,85 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         }
 
-        self.verify_sysproxy_guard_now();
+        self.verify_sysproxy_guard_now().await;
     }
 
-    /// Immediately verifies that host OS system proxy still matches Verve's takeover target and
-    /// re-applies if another application overwrote or disabled it externally.
-    pub(super) fn verify_sysproxy_guard_now(&mut self) {
+    /// Immediately verifies that host OS system proxy (including bypass list, PAC, and AutoDetect)
+    /// still matches Verve's takeover target and re-applies on drift inside `spawn_blocking`.
+    pub(super) async fn verify_sysproxy_guard_now(&mut self) {
         self.last_sysproxy_guard_check = Instant::now();
         if !self.sysproxy_applied {
             return;
         }
 
-        match self.sysproxy_manager.backend().get_current() {
-            Ok(current) => {
-                let matches = current.enable
-                    && current.host == "127.0.0.1"
-                    && current.port == self.syncable.mixed_port;
-                if !matches {
-                    tracing::warn!(
-                        current_enable = current.enable,
-                        current_host = %current.host,
-                        current_port = current.port,
-                        desired_port = self.syncable.mixed_port,
-                        "system proxy drift detected by guard; re-applying Verve takeover"
-                    );
-                    let bypass = self.effective_bypass_list();
-                    if let Err(err) =
-                        self.sysproxy_manager
-                            .enable("127.0.0.1", self.syncable.mixed_port, &bypass)
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            "system proxy guard failed to re-apply OS proxy"
-                        );
-                    }
-                }
+        let manager = self.sysproxy_manager.clone();
+        let port = self.syncable.mixed_port;
+        let bypass = self.effective_bypass_list();
+        match tokio::task::spawn_blocking(move || {
+            manager.ensure_takeover("127.0.0.1", port, &bypass)
+        })
+        .await
+        {
+            Ok(Ok(true)) => {
+                tracing::warn!(
+                    desired_port = port,
+                    "system proxy drift (host/port/bypass/PAC/AutoDetect) detected by guard; re-applied Verve takeover"
+                );
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "system proxy guard failed to check or re-apply OS proxy"
+                );
             }
             Err(err) => {
-                tracing::debug!(error = %err, "system proxy guard failed to read OS proxy state");
+                tracing::warn!(
+                    error = %err,
+                    "system proxy guard blocking task failed"
+                );
             }
         }
     }
 
     /// Responds to `OsEvent::WakeUp` or `OsEvent::NetworkChanged` by checking kernel liveness,
-    /// re-verifying System Proxy Guard if active, and asynchronously refreshing host netinfo.
+    /// probing Mihomo health, recycling telemetry WS streams, re-verifying System Proxy Guard via
+    /// `spawn_blocking`, refreshing proxies, and asynchronously refreshing host netinfo.
     pub(super) async fn handle_os_wake_or_network_change(&mut self, reason: &'static str) {
         tracing::info!(reason, "handling OS power/network transition event");
         self.check_kernel_liveness().await;
-        if self.kernel_expected_running
-            && self.supervisor.is_running()
-            && self.sysproxy_applied
-            && self.syncable.sysproxy_guard_enabled
-        {
-            self.verify_sysproxy_guard_now();
+        if self.kernel_expected_running && self.supervisor.is_running() {
+            match tokio::time::timeout(WAKE_HEALTH_PROBE_TIMEOUT, self.kernel.fetch_version()).await
+            {
+                Ok(Ok(version)) => {
+                    tracing::debug!(
+                        reason,
+                        ?version,
+                        "Mihomo control plane healthy after OS transition"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(reason, error = %err, "Mihomo health probe failed after OS transition");
+                }
+                Err(_) => {
+                    tracing::warn!(reason, "Mihomo health probe timed out after OS transition");
+                }
+            }
+
+            // Recycle leased telemetry WebSockets so half-open pipes reconnect immediately.
+            self.telemetry.reconnect_all();
+
+            if self.sysproxy_applied && self.syncable.sysproxy_guard_enabled {
+                self.verify_sysproxy_guard_now().await;
+            }
+
+            if let Err(err) = self.refresh_proxies_internal().await {
+                tracing::debug!(
+                    reason,
+                    error = %err,
+                    "proxy refresh after OS transition failed"
+                );
+            }
         }
         tokio::task::spawn_blocking(move || {
             let interfaces = collect_network_interfaces();
@@ -234,8 +280,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Switches global proxy mode via fast `PATCH /configs` (`<5ms`, zero connection drop!) while
-    /// persisting `settings.toml` and keeping `active.yaml` on disk synchronized.
+    /// Switches global proxy mode via fast `PATCH /configs` (`<5ms`, zero connection drop!) and
+    /// persists `settings.toml` without blocking `run_loop` on a synchronous `mihomo -t` preflight.
+    ///
+    /// Subsequent kernel starts/reloads always recompile `active.yaml` fresh from `settings.toml`.
     pub(super) async fn handle_set_proxy_mode(&mut self, mode: ProxyMode) -> Result<(), CoreError> {
         let mode_str = proxy_mode_to_str(mode).to_owned();
 
@@ -253,26 +301,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
 
-        // Keep compiled `active.yaml` aligned on disk for subsequent restarts without interrupting
-        // active connections via `reload_config`.
-        if let Some(active_id) = self.syncable.active_profile_id.clone()
-            && let Err(err) = self.compile_and_commit_profile(&active_id).await
-        {
-            tracing::warn!(
-                profile_id = %active_id,
-                error = %err,
-                "failed to synchronize active.yaml after fast proxy mode switch"
-            );
-        }
-
         Ok(())
     }
 
-    pub(super) fn handle_set_system_proxy(&mut self, enabled: bool) -> Result<(), CoreError> {
+    pub(super) async fn handle_set_system_proxy(&mut self, enabled: bool) -> Result<(), CoreError> {
         if enabled {
-            self.apply_os_sysproxy_enabled()?;
+            let _ = self.supervisor.refresh_running().await;
+            if !self.supervisor.is_running() {
+                return Err(CoreError::Kernel(KernelError::NotRunning));
+            }
+            self.apply_os_sysproxy_enabled().await?;
         } else {
-            self.disable_os_sysproxy()?;
+            self.disable_os_sysproxy().await?;
         }
 
         self.syncable.system_proxy_enabled = enabled;
@@ -284,7 +324,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) fn handle_update_sysproxy_policy(
+    pub(super) async fn handle_update_sysproxy_policy(
         &mut self,
         use_default_bypass: Option<bool>,
         sysproxy_guard_enabled: Option<bool>,
@@ -314,29 +354,79 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
 
         if bypass_changed && self.sysproxy_applied {
-            self.apply_os_sysproxy_enabled()?;
+            self.apply_os_sysproxy_enabled().await?;
         }
 
         Ok(())
     }
 
-    /// Transactional TUN toggle: compiles & reloads/restarts BEFORE persisting mutated state
-    /// on disk and publishing UI snapshots, rolling back on failure.
+    /// Transactional TUN toggle with Windows privilege/service gating, automatic Direct->Service
+    /// promotion when the privileged service is ready, best-effort OS DNS cache flush, and full
+    /// rollback of `active.yaml`, `last_known_good.yaml`, `supervisor`, `local`, and `syncable`
+    /// on failure.
     pub(super) async fn handle_set_tun_enabled(&mut self, enabled: bool) -> Result<(), CoreError> {
         let prev_syncable = self.syncable.clone();
+        let prev_local = self.local.clone();
+        let mut candidate_local = self.local.clone();
+
+        // Privilege gating on Windows when enabling TUN: require either an available & compatible
+        // privileged service or an elevated Administrator process.
+        if enabled && cfg!(windows) {
+            let probe = probe_service_status_detailed(self.config.service_ipc_client.clone()).await;
+            let service_ready =
+                matches!(probe.status, ServiceStatus::Available { .. }) && !probe.needs_repair;
+            let elevated = is_process_elevated();
+
+            if self.config.service_ipc_client.is_some() {
+                self.snapshots.publish_runtime(|runtime| {
+                    probe.apply_to_runtime(runtime);
+                });
+            }
+
+            if candidate_local.service_mode_enabled {
+                if !service_ready && !elevated {
+                    let detail = match probe.status {
+                        ServiceStatus::Unavailable { reason: Some(r) } => format!(" ({r})"),
+                        _ if probe.needs_repair => {
+                            " (service version/policy mismatch; please repair or reinstall the service)"
+                                .to_owned()
+                        }
+                        _ => String::new(),
+                    };
+                    return Err(CoreError::InvalidInput(format!(
+                        "TUN mode requires Verve Privileged Service to be running and compatible, or Administrator privileges{detail}"
+                    )));
+                }
+            } else if service_ready {
+                tracing::info!(
+                    "privileged verve-service is ready; atomically promoting Direct mode to Service mode for TUN"
+                );
+                candidate_local.service_mode_enabled = true;
+            } else if !elevated {
+                return Err(CoreError::InvalidInput(
+                    "TUN mode requires Verve Privileged Service (install and start the service in Settings) or running Verve as Administrator"
+                        .into(),
+                ));
+            }
+        }
+
+        let switched_service_mode =
+            candidate_local.service_mode_enabled != prev_local.service_mode_enabled;
         self.syncable.tun_enabled = enabled;
+        self.local = candidate_local;
 
         if let Some(active_id) = self.syncable.active_profile_id.clone() {
-            let local = self.config_manager.load_local()?;
             let want_service =
-                local.service_mode_enabled && self.config.service_ipc_client.is_some();
+                self.local.service_mode_enabled && self.config.service_ipc_client.is_some();
             let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
 
             let _ = self.supervisor.refresh_running().await;
-            let apply_res: Result<(), CoreError> = if self.supervisor.is_running() {
+            let was_running = self.supervisor.is_running();
+
+            let apply_res: Result<(), CoreError> = if was_running {
                 if want_service != is_service {
                     match self.compile_and_commit_profile(&active_id).await {
-                        Ok((_profile, _committed)) => {
+                        Ok((_profile, committed)) => {
                             self.stop_supervisor().await?;
                             self.kernel_expected_running = false;
                             self.remove_stale_unix_socket();
@@ -345,9 +435,27 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                                 runtime.kernel_pid = None;
                                 runtime.kernel_version = None;
                                 runtime.kernel_started_at_unix_secs = None;
+                                runtime.tun_enabled = false;
                             });
-                            self.sync_supervisor_kind(local.service_mode_enabled);
-                            self.handle_start_kernel().await.map(|_| ())
+                            self.sync_supervisor_kind(self.local.service_mode_enabled);
+                            match self.handle_start_kernel().await {
+                                Ok(_) => Ok(()),
+                                Err(start_err) => {
+                                    // Roll back active.yaml, supervisor, local, syncable and
+                                    // restore the previously running kernel so traffic recovers.
+                                    self.syncable = prev_syncable.clone();
+                                    self.local = prev_local.clone();
+                                    if committed.backup_path.is_some() {
+                                        let runtime_dir = self.config_manager.runtime_dir();
+                                        let _ =
+                                            CompilerPipeline::restore_last_known_good(&runtime_dir)
+                                                .await;
+                                    }
+                                    self.sync_supervisor_kind(prev_local.service_mode_enabled);
+                                    let _ = self.handle_start_kernel().await;
+                                    Err(start_err)
+                                }
+                            }
                         }
                         Err(err) => Err(err),
                     }
@@ -357,7 +465,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .map(|_| ())
                 }
             } else {
-                self.sync_supervisor_kind(local.service_mode_enabled);
+                self.sync_supervisor_kind(self.local.service_mode_enabled);
                 self.compile_and_commit_profile(&active_id)
                     .await
                     .map(|_| ())
@@ -365,13 +473,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
             if let Err(err) = apply_res {
                 self.syncable = prev_syncable;
+                self.local = prev_local;
+                self.sync_supervisor_kind(self.local.service_mode_enabled);
                 return Err(err);
             }
+        } else {
+            self.sync_supervisor_kind(self.local.service_mode_enabled);
         }
 
         // Optional CVR coexistence policy: turn off OS system proxy when enabling TUN.
         if enabled && self.syncable.auto_disable_sysproxy_on_tun && self.sysproxy_applied {
-            if let Err(err) = self.disable_os_sysproxy() {
+            if let Err(err) = self.disable_os_sysproxy().await {
                 tracing::warn!(
                     error = %err,
                     "failed to auto-disable system proxy when enabling TUN"
@@ -382,14 +494,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.config_manager.save_syncable(&self.syncable)?;
+        if switched_service_mode {
+            self.config_manager.save_local(&self.local)?;
+        }
+
+        let live_tun_enabled = self.supervisor.is_running() && self.syncable.tun_enabled;
         self.snapshots.publish_runtime(|runtime| {
-            runtime.tun_enabled = self.syncable.tun_enabled;
+            runtime.tun_enabled = live_tun_enabled;
             runtime.system_proxy_enabled = self.sysproxy_applied;
             runtime.last_error = None;
         });
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
+            if switched_service_mode {
+                settings.local = self.local.clone();
+            }
         });
+
+        flush_dns_cache_best_effort(if enabled {
+            "tun_enabled"
+        } else {
+            "tun_disabled"
+        })
+        .await;
 
         Ok(())
     }
@@ -439,7 +566,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
 
         if self.sysproxy_applied {
-            self.apply_os_sysproxy_enabled()?;
+            self.apply_os_sysproxy_enabled().await?;
         }
 
         Ok(())
@@ -649,6 +776,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     /// Transactional external TCP controller settings update.
+    ///
+    /// Mihomo binds `external-controller` and `secret` at process startup rather than reliably
+    /// re-binding them via `PUT /configs?force=true`, so when the kernel is running this compiles
+    /// and preflight-validates first, then performs a full kernel restart (rolling back on error).
     pub(super) async fn handle_update_external_controller_settings(
         &mut self,
         config: ExternalControllerConfig,
@@ -657,6 +788,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         candidate.external_controller = config;
         candidate.normalize_and_validate()?;
 
+        let prev_secret = self.expected_controller_secret();
         let new_secret = (candidate.external_controller.enabled
             && !candidate.external_controller.secret.is_empty())
         .then(|| candidate.external_controller.secret.clone());
@@ -666,11 +798,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if self.supervisor.is_running()
             && let Some(active_id) = self.syncable.active_profile_id.clone()
         {
-            if let Err(err) = self
-                .compile_reload_and_refresh_active(&active_id, Some(new_secret))
-                .await
-            {
+            let committed = match self.compile_and_commit_profile(&active_id).await {
+                Ok((_profile, committed)) => committed,
+                Err(err) => {
+                    self.syncable = prev_syncable;
+                    return Err(err);
+                }
+            };
+
+            let restart_res = self.handle_restart_kernel().await;
+            if let Err(err) = restart_res {
                 self.syncable = prev_syncable;
+                self.kernel.set_secret(prev_secret);
+                if committed.backup_path.is_some() {
+                    let runtime_dir = self.config_manager.runtime_dir();
+                    let _ = CompilerPipeline::restore_last_known_good(&runtime_dir).await;
+                }
+                let _ = self.handle_start_kernel().await;
                 return Err(err);
             }
         } else {
@@ -685,22 +829,69 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    /// Probes, installs (with `--allow-sha256` pinning of the Mihomo binary!), or uninstalls
-    /// the privileged `verve-service` daemon.
-    pub(super) async fn handle_service_action(
+    /// Dispatches `ServiceControlAction` without blocking `run_loop` on UAC elevation prompts.
+    ///
+    /// - `CheckStatus`: probes v2 service metadata asynchronously and updates `RuntimeSlice`.
+    /// - `Install`: passes `--trusted-dir` (plus `--allow-sha256` ONLY when the Mihomo binary is
+    ///   outside a non-user-writable install directory), runs elevated install off `run_loop`,
+    ///   then polls service readiness up to 5 seconds.
+    /// - `Uninstall`: stops any service-supervised kernel first, disables `service_mode_enabled`,
+    ///   switches back to Direct supervisor, runs elevated uninstall off `run_loop`, and refreshes
+    ///   `service_status`.
+    pub(super) async fn dispatch_service_action(
         &mut self,
         action: ServiceControlAction,
-    ) -> Result<ServiceStatus, CoreError> {
+        reply: Option<oneshot::Sender<Result<ServiceStatus, CoreError>>>,
+    ) {
+        let ipc_client = self.config.service_ipc_client.clone();
+        let backend = Arc::clone(&self.service_control_backend);
+        let tx = self.internal_tx.clone();
+
         match action {
-            ServiceControlAction::CheckStatus => {}
+            ServiceControlAction::CheckStatus => {
+                tokio::spawn(async move {
+                    let probe = probe_service_status_detailed(ipc_client).await;
+                    let status = probe.status.clone();
+                    let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                        result: Ok(status),
+                        probe: Some(probe),
+                        reply,
+                    });
+                });
+            }
             ServiceControlAction::Install => {
                 let mut trusted_dirs = Vec::new();
-                let mut allowed_sha256 = Vec::new();
+                let mut bin_to_hash: Option<PathBuf> = None;
+
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(install_dir) = exe.parent()
+                {
+                    trusted_dirs.push(install_dir.to_path_buf());
+                }
+
                 if let Some(bin) = self.resolve_kernel_binary() {
                     if let Some(parent) = bin.parent() {
-                        trusted_dirs.push(parent.to_path_buf());
+                        let parent_buf = parent.to_path_buf();
+                        if !trusted_dirs.contains(&parent_buf) {
+                            trusted_dirs.push(parent_buf);
+                        }
                     }
-                    if bin.is_file() {
+                    // Only pin `--allow-sha256` when the Mihomo binary resides outside a
+                    // non-user-writable install directory so normal app/Mihomo upgrades inside
+                    // `Program Files` never break the service allowlist.
+                    if bin.is_file() && !is_non_user_writable_install_dir(&bin) {
+                        bin_to_hash = Some(bin);
+                    }
+                }
+
+                let root = self.config_manager.root_dir().to_path_buf();
+                if !trusted_dirs.contains(&root) {
+                    trusted_dirs.push(root);
+                }
+
+                tokio::spawn(async move {
+                    let mut allowed_sha256 = Vec::new();
+                    if let Some(bin) = bin_to_hash {
                         let bin_clone = bin.clone();
                         match tokio::task::spawn_blocking(move || {
                             std::fs::read(&bin_clone).map(|bytes| sha256_hex(&bytes))
@@ -718,42 +909,195 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             Err(_) => {}
                         }
                     }
-                }
-                let root = self.config_manager.root_dir().to_path_buf();
-                if !trusted_dirs.contains(&root) {
-                    trusted_dirs.push(root);
-                }
-                self.service_control_backend
-                    .install_service_with_options(&trusted_dirs, &allowed_sha256)
-                    .await?;
+
+                    if let Err(err) = backend
+                        .install_service_with_options(&trusted_dirs, &allowed_sha256)
+                        .await
+                    {
+                        let probe = probe_service_status_detailed(ipc_client).await;
+                        let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                            result: Err(err),
+                            probe: Some(probe),
+                            reply,
+                        });
+                        return;
+                    }
+
+                    // Poll service readiness up to 5s after installation so SCM startup completes
+                    // before updating RuntimeSlice and replying to callers.
+                    let probe =
+                        poll_service_ready(ipc_client, SERVICE_INSTALL_READY_POLL_TIMEOUT).await;
+                    let status = probe.status.clone();
+                    let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                        result: Ok(status),
+                        probe: Some(probe),
+                        reply,
+                    });
+                });
             }
             ServiceControlAction::Uninstall => {
-                self.service_control_backend.uninstall_service().await?;
+                // Stop any service-supervised kernel first, disable service_mode_enabled, and
+                // switch back to Direct supervision before removing the OS service.
+                if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+                    let _ = self.supervisor.refresh_running().await;
+                    if self.supervisor.is_running()
+                        && let Err(err) = self.handle_stop_kernel().await
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to stop service-supervised kernel before uninstall; continuing"
+                        );
+                    }
+                }
+                if self.local.service_mode_enabled {
+                    self.local.service_mode_enabled = false;
+                    if let Err(err) = self.config_manager.save_local(&self.local) {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to persist service_mode_enabled = false before uninstall"
+                        );
+                    }
+                    self.snapshots.publish_settings(|settings| {
+                        settings.local = self.local.clone();
+                    });
+                }
+                self.sync_supervisor_kind(false);
+
+                tokio::spawn(async move {
+                    if let Err(err) = backend.uninstall_service().await {
+                        let probe = probe_service_status_detailed(ipc_client).await;
+                        let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                            result: Err(err),
+                            probe: Some(probe),
+                            reply,
+                        });
+                        return;
+                    }
+
+                    let probe = probe_service_status_detailed(ipc_client).await;
+                    let status = probe.status.clone();
+                    let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                        result: Ok(status),
+                        probe: Some(probe),
+                        reply,
+                    });
+                });
             }
         }
-
-        let status = probe_service_status(self.config.service_ipc_client.clone()).await;
-        self.snapshots.publish_runtime(|runtime| {
-            runtime.service_status = status.clone();
-        });
-        Ok(status)
     }
 }
 
-pub(super) async fn probe_service_status(
+/// Returns `true` when `binary_path` resides inside a standard non-user-writable OS install
+/// directory where `--trusted-dir` alone is safe and `--allow-sha256` pinning is unnecessary.
+pub(super) fn is_non_user_writable_install_dir(binary_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let normalized = binary_path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let mut protected_roots: Vec<String> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let clean = val.trim().replace('/', "\\").to_ascii_lowercase();
+                if !clean.is_empty() {
+                    protected_roots.push(clean);
+                }
+            }
+        }
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let clean = pd.trim().replace('/', "\\").to_ascii_lowercase();
+            if !clean.is_empty() {
+                protected_roots.push(format!("{clean}\\verve"));
+            }
+        }
+        protected_roots
+            .iter()
+            .any(|root| normalized.starts_with(&format!("{root}\\")))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let s = binary_path.to_string_lossy();
+        s.starts_with("/usr/")
+            || s.starts_with("/opt/")
+            || s.starts_with("/Applications/")
+            || s.starts_with("/Library/Application Support/Verve/")
+    }
+}
+
+async fn poll_service_ready(
     client: Option<Arc<dyn ServiceIpcClient>>,
-) -> ServiceStatus {
-    match client {
-        Some(client) => match client.query_remote_status().await {
-            Ok(remote) => ServiceStatus::Available {
-                running_pid: if remote.running { remote.pid } else { None },
+    max_wait: Duration,
+) -> ServiceProbeResult {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let probe = probe_service_status_detailed(client.clone()).await;
+        if matches!(probe.status, ServiceStatus::Available { .. }) {
+            return probe;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return probe;
+        }
+        let sleep_for = SERVICE_INSTALL_READY_POLL_INTERVAL.min(deadline - now);
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
+pub(super) async fn probe_service_status_detailed(
+    client: Option<Arc<dyn ServiceIpcClient>>,
+) -> ServiceProbeResult {
+    let Some(client) = client else {
+        return ServiceProbeResult {
+            status: ServiceStatus::Unavailable {
+                reason: Some("service IPC client is not configured".into()),
             },
-            Err(err) => ServiceStatus::Unavailable {
-                reason: Some(err.to_string()),
-            },
-        },
-        None => ServiceStatus::Unavailable {
-            reason: Some("service IPC client is not configured".into()),
-        },
+            service_version: None,
+            needs_repair: false,
+            error_kind: Some(ServiceErrorKind::Unreachable),
+            supports_staging: false,
+            last_exit_reason: None,
+            restart_count: 0,
+        };
+    };
+
+    match client.query_remote_service_info().await {
+        Ok(info) => {
+            let expected_version = env!("CARGO_PKG_VERSION");
+            let version_mismatch = info
+                .service_version
+                .as_deref()
+                .is_some_and(|v| !v.is_empty() && v != expected_version);
+            ServiceProbeResult {
+                status: ServiceStatus::Available {
+                    running_pid: if info.status.running {
+                        info.status.pid
+                    } else {
+                        None
+                    },
+                },
+                service_version: info.service_version,
+                needs_repair: version_mismatch,
+                error_kind: version_mismatch.then_some(ServiceErrorKind::UnsupportedVersion),
+                supports_staging: info.supports_stage_runtime,
+                last_exit_reason: info.last_exit_reason,
+                restart_count: info.restart_count,
+            }
+        }
+        Err(err) => {
+            let kind = ServiceErrorKind::from_kernel_error(&err);
+            ServiceProbeResult {
+                status: ServiceStatus::Unavailable {
+                    reason: Some(err.to_string()),
+                },
+                service_version: None,
+                needs_repair: kind.needs_service_repair(),
+                error_kind: Some(kind),
+                supports_staging: false,
+                last_exit_reason: None,
+                restart_count: 0,
+            }
+        }
     }
 }

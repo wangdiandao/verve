@@ -13,12 +13,14 @@ use verve_kernel::{
     ServiceIpcClient,
 };
 use verve_kernel_mihomo::{
-    DEFAULT_PREFLIGHT_TIMEOUT, MihomoKernel, MihomoKernelConfig, discover_mihomo_binary,
+    DEFAULT_PREFLIGHT_TIMEOUT, DEFAULT_RELOAD_TIMEOUT, MihomoKernel, MihomoKernelConfig,
+    discover_mihomo_binary,
 };
 use verve_sync::DynBackupBackend;
 use verve_sys::{
     AutoLaunchBackend, InMemoryAutoLaunchBackend, InMemorySystemProxyBackend, OsAutoLaunchBackend,
     OsEventBus, OsSystemProxyBackend, SysError, SystemProxyBackend, SystemProxySnapshot,
+    SystemProxyState,
 };
 
 use crate::commands::CommandBus;
@@ -307,6 +309,7 @@ pub fn resolve_default_mihomo_kernel(
         endpoint,
         secret,
         request_timeout,
+        reload_timeout: DEFAULT_RELOAD_TIMEOUT,
         preflight_timeout,
     });
     (kernel, discovered)
@@ -564,6 +567,7 @@ impl MihomoCoordinatorBuilder {
             endpoint: control_endpoint.clone(),
             secret: initial_secret,
             request_timeout: self.request_timeout,
+            reload_timeout: DEFAULT_RELOAD_TIMEOUT,
             preflight_timeout: self.preflight_timeout,
         }));
 
@@ -724,6 +728,14 @@ impl SystemProxyBackend for SharedSystemProxyBackend {
 
     fn apply(&self, snapshot: &SystemProxySnapshot) -> Result<(), SysError> {
         self.0.apply(snapshot)
+    }
+
+    fn get_detailed(&self) -> Result<SystemProxyState, SysError> {
+        self.0.get_detailed()
+    }
+
+    fn apply_detailed(&self, state: &SystemProxyState) -> Result<(), SysError> {
+        self.0.apply_detailed(state)
     }
 }
 
