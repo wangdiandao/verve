@@ -62,10 +62,17 @@ $Version = $Version.TrimStart('v', 'V')
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $repoRoot "target\nsis"
+} elseif (-not [System.IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir = Join-Path $repoRoot $OutDir
 }
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
+
 if ([string]::IsNullOrWhiteSpace($ReleaseDir)) {
     $ReleaseDir = Join-Path $repoRoot "target\release"
+} elseif (-not [System.IO.Path]::IsPathRooted($ReleaseDir)) {
+    $ReleaseDir = Join-Path $repoRoot $ReleaseDir
 }
+$ReleaseDir = [System.IO.Path]::GetFullPath($ReleaseDir)
 
 $stagingDir = Join-Path $OutDir ("staging-" + $Arch)
 $installerName = "Verve-$Version-windows-$Arch-setup.exe"

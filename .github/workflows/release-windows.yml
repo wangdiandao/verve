@@ -53,11 +53,14 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($version) -and "${{ github.ref_type }}" -eq "tag") {
             $version = "${{ github.ref_name }}".TrimStart('v', 'V')
           }
-          $args = @("-Arch", "x64", "-OutDir", "target\nsis")
-          if (-not [string]::IsNullOrWhiteSpace($version)) {
-            $args += @("-Version", $version)
+          $buildParams = @{
+            Arch   = "x64"
+            OutDir = "target\nsis"
           }
-          ./scripts/build-nsis-installer.ps1 @args
+          if (-not [string]::IsNullOrWhiteSpace($version)) {
+            $buildParams.Version = $version
+          }
+          ./scripts/build-nsis-installer.ps1 @buildParams
 
       - name: Upload NSIS installer artifact
         uses: actions/upload-artifact@v4
@@ -76,11 +79,11 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $ver = $tag.TrimStart('v', 'V')
-          $files = Get-ChildItem -Path "target\nsis" -File | Where-Object {
+          $files = @(Get-ChildItem -Path "target\nsis" -File | Where-Object {
             $_.Name -like "Verve-*-windows-x64-setup.exe" -or
             $_.Name -like "Verve-*-windows-x64-setup.exe.sha256" -or
             $_.Name -eq "SHA256SUMS.txt"
-          } | Select-Object -ExpandProperty FullName
+          } | Select-Object -ExpandProperty FullName)
 
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $changelog = Get-Content -LiteralPath "CHANGELOG.md" -Raw -Encoding UTF8
@@ -94,11 +97,18 @@ jobs:
             }
           }
 
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & gh release view $tag 2>&1 | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevErrorAction
+
+          if ($releaseExists) {
             gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ($hasNotes) {
               gh release edit $tag --notes-file $notesFile
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           } else {
             if ($hasNotes) {
@@ -106,4 +116,5 @@ jobs:
             } else {
               gh release create $tag @files --title "Verve $tag" --generate-notes
             }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
