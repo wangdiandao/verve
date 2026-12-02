@@ -7,23 +7,72 @@ use crate::sanitize::{sanitize_url_credentials_and_query, sanitize_yaml_secrets}
 
 use super::clean_string_list;
 
-/// Default Fake-IP CIDR range injected by curated DNS override mode.
+/// Default Fake-IP IPv4 CIDR range injected by curated DNS and TUN modes.
 pub const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+
+/// Default Fake-IP IPv6 CIDR range injected when IPv6 is enabled alongside Fake-IP DNS.
+pub const DEFAULT_FAKE_IP_RANGE6: &str = "2001:2::0/64";
+
+/// Default DNS servers used to resolve proxy node hostnames without looping through proxy rules.
+pub const DEFAULT_PROXY_SERVER_NAMESERVERS: &[&str] = &[
+    "https://doh.pub/dns-query",
+    "https://dns.alidns.com/dns-query",
+];
+
+/// Default Fake-IP filter list preserving LAN/mDNS, Windows NCSI connectivity probes, NTP, and STUN.
+pub const DEFAULT_FAKE_IP_FILTERS: &[&str] = &[
+    "*.lan",
+    "*.local",
+    "localhost.ptlogin2.qq.com",
+    "dns.msftncsi.com",
+    "www.msftconnecttest.com",
+    "+.msftconnecttest.com",
+    "+.msftncsi.com",
+    "time.*.com",
+    "ntp.*.com",
+    "+.pool.ntp.org",
+    "+.stun.*.*",
+    "+.stun.*.*.*",
+];
 
 /// Default curated DNS override YAML template used when switching to raw YAML mode.
 pub const DEFAULT_DNS_RAW_YAML: &str = "\
 enable: true
+use-hosts: true
+respect-rules: true
 enhanced-mode: fake-ip
 fake-ip-range: 198.18.0.1/16
+fake-ip-filter:
+  - \"*.lan\"
+  - \"*.local\"
+  - localhost.ptlogin2.qq.com
+  - dns.msftncsi.com
+  - www.msftconnecttest.com
+  - \"+.msftconnecttest.com\"
+  - \"+.msftncsi.com\"
+  - \"time.*.com\"
+  - \"ntp.*.com\"
+  - \"+.pool.ntp.org\"
+  - \"+.stun.*.*\"
+  - \"+.stun.*.*.*\"
 default-nameserver:
   - 223.5.5.5
   - 119.29.29.29
+proxy-server-nameserver:
+  - https://doh.pub/dns-query
+  - https://dns.alidns.com/dns-query
 nameserver:
   - https://doh.pub/dns-query
   - https://dns.alidns.com/dns-query
 fallback:
   - https://1.1.1.1/dns-query
   - https://dns.google/dns-query
+fallback-filter:
+  geoip: true
+  geoip-code: CN
+  ipcidr:
+    - 240.0.0.0/4
+    - 0.0.0.0/32
 ";
 
 /// DNS override configuration persisted in `settings.toml`.
@@ -71,11 +120,10 @@ impl DnsConfig {
             mode: "form".into(),
             enhanced_mode: "fake-ip".into(),
             fake_ip_range: DEFAULT_FAKE_IP_RANGE.into(),
-            fake_ip_filter: vec![
-                "*.lan".into(),
-                "*.local".into(),
-                "localhost.ptlogin2.qq.com".into(),
-            ],
+            fake_ip_filter: DEFAULT_FAKE_IP_FILTERS
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect(),
             default_nameserver: vec!["223.5.5.5".into(), "119.29.29.29".into()],
             nameserver: vec![
                 "https://doh.pub/dns-query".into(),

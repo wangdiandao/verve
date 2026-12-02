@@ -14,13 +14,16 @@ use crate::schema::{
     validate_safe_file_name,
 };
 
-pub use dns::{DEFAULT_DNS_RAW_YAML, DEFAULT_FAKE_IP_RANGE, DnsConfig};
+pub use dns::{
+    DEFAULT_DNS_RAW_YAML, DEFAULT_FAKE_IP_FILTERS, DEFAULT_FAKE_IP_RANGE, DEFAULT_FAKE_IP_RANGE6,
+    DEFAULT_PROXY_SERVER_NAMESERVERS, DnsConfig,
+};
 pub use external_controller::{
     DEFAULT_EXTERNAL_CONTROLLER_ADDR, ExternalControllerConfig, GENERATED_CONTROLLER_SECRET_LEN,
     MIN_EXTERNAL_CONTROLLER_SECRET_LEN, generate_controller_secret,
 };
 pub use hotkeys::{HotkeysConfig, normalize_hotkey_shortcut};
-pub use tun::TunConfig;
+pub use tun::{DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU, TunConfig};
 
 /// Origin metadata for an imported or local proxy profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

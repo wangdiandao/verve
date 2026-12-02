@@ -7,6 +7,12 @@ use super::clean_string_list;
 /// Minimum permitted IPv6/TUN interface MTU.
 const MIN_TUN_MTU: u16 = 1280;
 
+/// Default virtual TUN interface MTU (`1500` avoids fragmentation on PPPoE/VPN/Wintun links).
+pub const DEFAULT_TUN_MTU: u16 = 1500;
+
+/// Default TUN DNS hijack targets capturing both UDP and TCP DNS traffic.
+pub const DEFAULT_TUN_DNS_HIJACK: &[&str] = &["any:53", "tcp://any:53"];
+
 /// TUN virtual interface configuration persisted in `settings.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,7 +23,7 @@ pub struct TunConfig {
     pub auto_route: bool,
     /// Whether strict route enforcement is enabled.
     pub strict_route: bool,
-    /// DNS hijack rules (for example `["any:53"]`).
+    /// DNS hijack rules (for example `["any:53", "tcp://any:53"]`).
     pub dns_hijack: Vec<String>,
     /// Virtual interface MTU (validated `>= 1280`).
     pub mtu: u16,
@@ -31,15 +37,18 @@ impl Default for TunConfig {
             stack: "mixed".into(),
             auto_route: true,
             strict_route: true,
-            dns_hijack: vec!["any:53".to_owned()],
-            mtu: 9000,
+            dns_hijack: DEFAULT_TUN_DNS_HIJACK
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect(),
+            mtu: DEFAULT_TUN_MTU,
             route_exclude_address: Vec::new(),
         }
     }
 }
 
 impl TunConfig {
-    /// Returns the safe default TUN configuration (`stack = "mixed"`, `mtu = 9000`).
+    /// Returns the safe default TUN configuration (`stack = "mixed"`, `mtu = 1500`).
     pub fn safe_defaults() -> Self {
         Self::default()
     }

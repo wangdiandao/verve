@@ -824,3 +824,382 @@ rules:
     assert_eq!(addr_err.stage, "runtime-injection");
     assert!(addr_err.message.contains("external_controller.listen_addr"));
 }
+
+#[test]
+fn yaml_merge_keys_expand_and_map_order_is_preserved() {
+    let raw_profile = r#"
+node-base: &node_base
+  type: vless
+  udp: true
+  tls: true
+
+proxies:
+  - <<: *node_base
+    name: hk-01
+    server: hk.example.com
+    port: 443
+
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - hk-01
+
+dns:
+  enable: true
+  nameserver-policy:
+    "zeta.example.com": "1.1.1.1"
+    "alpha.example.com": "8.8.8.8"
+    "middle.example.com": "9.9.9.9"
+
+hosts:
+  "z.local": "10.0.0.3"
+  "a.local": "10.0.0.1"
+  "m.local": "10.0.0.2"
+
+rules:
+  - MATCH,Proxy
+"#;
+
+    let mut ctx = base_context();
+    ctx.profile_merge_yaml = Some(
+        r#"
+extra-base: &extra_base
+  type: trojan
+  udp: true
+
+append-proxies:
+  - <<: *extra_base
+    name: jp-01
+    server: jp.example.com
+    port: 443
+"#
+        .into(),
+    );
+
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &ctx)
+        .expect("YAML anchors and merge keys must compile");
+
+    let proxies = compiled.document["proxies"].as_array().unwrap();
+    assert_eq!(proxies[0]["name"], json!("hk-01"));
+    assert_eq!(proxies[0]["type"], json!("vless"));
+    assert_eq!(proxies[0]["udp"], json!(true));
+    assert_eq!(proxies[0]["tls"], json!(true));
+    assert!(proxies[0].get("<<").is_none());
+
+    assert_eq!(proxies[1]["name"], json!("jp-01"));
+    assert_eq!(proxies[1]["type"], json!("trojan"));
+    assert_eq!(proxies[1]["udp"], json!(true));
+    assert!(proxies[1].get("<<").is_none());
+
+    // Exact source insertion order must be preserved (not sorted alphabetically).
+    let ns_policy_keys: Vec<&str> = compiled.document["dns"]["nameserver-policy"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        ns_policy_keys,
+        vec![
+            "zeta.example.com",
+            "alpha.example.com",
+            "middle.example.com"
+        ]
+    );
+
+    let host_keys: Vec<&str> = compiled.document["hosts"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(host_keys, vec!["z.local", "a.local", "m.local"]);
+}
+
+#[test]
+fn strips_conflicting_listeners_sanitizes_bind_address_and_injects_profile_persistence() {
+    let raw_profile = r#"
+port: 7890
+socks-port: 7891
+redir-port: 7892
+tproxy-port: 7893
+bind-address: 127.0.0.1
+profile:
+  tracing: false
+rules:
+  - MATCH,DIRECT
+"#;
+
+    let mut ctx_lan = base_context();
+    ctx_lan.runtime.allow_lan = true;
+    ctx_lan.runtime.mixed_port = 17890;
+
+    let compiled_lan = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &ctx_lan)
+        .expect("allow-lan profile must compile");
+    let doc_lan = &compiled_lan.document;
+
+    for key in ["port", "socks-port", "redir-port", "tproxy-port"] {
+        assert!(
+            doc_lan.get(key).is_none(),
+            "conflicting listener `{key}` must be stripped"
+        );
+    }
+    assert_eq!(doc_lan["mixed-port"], json!(17890));
+    assert_eq!(doc_lan["bind-address"], json!("*"));
+    assert_eq!(doc_lan["profile"]["store-selected"], json!(true));
+    assert_eq!(doc_lan["profile"]["store-fake-ip"], json!(true));
+    assert_eq!(
+        doc_lan["profile"]["tracing"],
+        json!(false),
+        "existing profile keys must be preserved"
+    );
+
+    // When allow_lan is false, non-loopback bind-address must be sanitized back to 127.0.0.1.
+    let raw_wildcard = "bind-address: \"*\"\nrules:\n  - MATCH,DIRECT\n";
+    let mut ctx_local = base_context();
+    ctx_local.runtime.allow_lan = false;
+    let compiled_local = CompilerPipeline::default()
+        .compile_to_yaml(raw_wildcard, &ctx_local)
+        .expect("local bind sanitization must compile");
+    assert_eq!(compiled_local.document["bind-address"], json!("127.0.0.1"));
+}
+
+#[test]
+fn authoritative_control_plane_fields_cannot_be_overwritten_by_user_merges_or_scripts() {
+    let pipeline = CompilerPipeline::new(Arc::new(QuickJsScriptEngine));
+    let raw_profile = "rules:\n  - MATCH,DIRECT\n";
+
+    let mut ctx = base_context();
+    ctx.profile_merge_yaml = Some(
+        r#"
+mixed-port: 9999
+port: 8888
+socks-port: 8889
+allow-lan: true
+mode: direct
+external-controller: 0.0.0.0:9090
+external-controller-pipe: \\.\pipe\hijacked
+external-controller-unix: /tmp/hijacked.sock
+secret: hijacked-secret
+tun:
+  enable: true
+"#
+        .into(),
+    );
+    ctx.global_script = Some(
+        r#"
+        function main(config) {
+            config["mixed-port"] = 12345;
+            config["port"] = 12346;
+            config["allow-lan"] = true;
+            config["mode"] = "global";
+            config["external-controller"] = "0.0.0.0:19090";
+            config["external-controller-pipe"] = "\\\\.\\pipe\\evil";
+            config["secret"] = "evil-secret";
+            config["tun"] = { enable: true };
+            return config;
+        }
+        "#
+        .into(),
+    );
+    ctx.runtime.mixed_port = 7897;
+    ctx.runtime.allow_lan = false;
+    ctx.runtime.mode = ProxyMode::Rule;
+    ctx.runtime.tun_enabled = false;
+    ctx.runtime.control_endpoint =
+        ControlEndpoint::NamedPipe(r"\\.\pipe\verve-authoritative".into());
+
+    let compiled = pipeline
+        .compile_to_yaml(raw_profile, &ctx)
+        .expect("authoritative enforcement must succeed");
+    let doc = &compiled.document;
+
+    assert_eq!(doc["mixed-port"], json!(7897));
+    assert!(doc.get("port").is_none());
+    assert!(doc.get("socks-port").is_none());
+    assert_eq!(doc["allow-lan"], json!(false));
+    assert_eq!(doc["mode"], json!("rule"));
+    assert!(doc.get("external-controller").is_none());
+    assert!(doc.get("external-controller-unix").is_none());
+    assert!(doc.get("secret").is_none());
+    assert_eq!(
+        doc["external-controller-pipe"],
+        json!(r"\\.\pipe\verve-authoritative")
+    );
+    assert_eq!(doc["tun"]["enable"], json!(false));
+}
+
+#[test]
+fn cleanup_proxy_groups_prunes_dangling_refs_and_guards_empty_groups() {
+    let raw_profile = r#"
+proxies:
+  - name: hk-01
+    type: ss
+proxy-providers:
+  sub-a:
+    type: http
+    url: https://example.com/sub
+proxy-groups:
+  - name: Main
+    type: select
+    proxies:
+      - hk-01
+      - ghost-node
+      - Main
+      - DIRECT
+  - name: AllBroken
+    type: select
+    proxies:
+      - missing-1
+      - missing-2
+    use:
+      - missing-provider
+  - name: ProviderBacked
+    type: url-test
+    use:
+      - sub-a
+      - missing-provider
+  - name: IncludeAllGroup
+    type: url-test
+    include-all: true
+rules:
+  - MATCH,Main
+"#;
+
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &base_context())
+        .expect("proxy-group cleanup must succeed");
+    let groups = compiled.document["proxy-groups"].as_array().unwrap();
+
+    assert_eq!(groups[0]["proxies"], json!(["hk-01", "DIRECT"]));
+    assert_eq!(groups[1]["proxies"], json!(["DIRECT"]));
+    assert!(groups[1].get("use").is_none());
+    assert_eq!(groups[2]["use"], json!(["sub-a"]));
+    assert!(groups[2].get("proxies").is_none());
+    assert!(groups[3].get("proxies").is_none());
+}
+
+#[test]
+fn tun_dns_invariant_bootstraps_complete_dns_even_when_dns_override_is_disabled() {
+    // Profile has NO `dns:` block at all and `runtime.dns.enabled == false`.
+    let raw_profile = "rules:\n  - MATCH,DIRECT\n";
+
+    let mut ctx = base_context();
+    ctx.runtime.tun_enabled = true;
+    ctx.runtime.ipv6 = true;
+    ctx.runtime.dns.enabled = false;
+    ctx.runtime.tun = TunInjectionConfig {
+        stack: String::new(),
+        auto_route: true,
+        strict_route: true,
+        dns_hijack: Vec::new(),
+        mtu: 0,
+        route_exclude_address: Vec::new(),
+        interface_name: None,
+    };
+
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &ctx)
+        .expect("TUN invariant must compile");
+    let doc = &compiled.document;
+
+    assert_eq!(doc["tun"]["enable"], json!(true));
+    assert_eq!(doc["tun"]["stack"], json!("mixed"));
+    assert_eq!(doc["tun"]["auto-route"], json!(true));
+    assert_eq!(doc["tun"]["auto-detect-interface"], json!(true));
+    assert_eq!(doc["tun"]["mtu"], json!(1500));
+    assert_eq!(doc["tun"]["dns-hijack"], json!(["any:53", "tcp://any:53"]));
+
+    assert_eq!(doc["dns"]["enable"], json!(true));
+    assert_eq!(doc["dns"]["ipv6"], json!(true));
+    assert_eq!(doc["dns"]["enhanced-mode"], json!("fake-ip"));
+    assert_eq!(doc["dns"]["fake-ip-range"], json!("198.18.0.1/16"));
+    assert_eq!(doc["dns"]["fake-ip-range6"], json!("2001:2::0/64"));
+    let filters = doc["dns"]["fake-ip-filter"].as_array().unwrap();
+    assert!(filters.iter().any(|v| v == "dns.msftncsi.com"));
+    assert!(filters.iter().any(|v| v == "www.msftconnecttest.com"));
+    assert!(!doc["dns"]["nameserver"].as_array().unwrap().is_empty());
+    assert!(
+        !doc["dns"]["default-nameserver"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(doc["profile"]["store-fake-ip"], json!(true));
+    assert_eq!(doc["profile"]["store-selected"], json!(true));
+
+    // When profile explicitly chose `enhanced-mode: redir-host`, preserve it under TUN.
+    let redir_profile = "dns:\n  enable: false\n  enhanced-mode: redir-host\n  nameserver:\n    - 223.5.5.5\nrules:\n  - MATCH,DIRECT\n";
+    let compiled_redir = CompilerPipeline::default()
+        .compile_to_yaml(redir_profile, &ctx)
+        .expect("redir-host profile under TUN must compile");
+    assert_eq!(compiled_redir.document["dns"]["enable"], json!(true));
+    assert_eq!(
+        compiled_redir.document["dns"]["enhanced-mode"],
+        json!("redir-host")
+    );
+}
+
+#[test]
+fn curated_dns_sets_cn_safe_fields_and_preserves_airport_dns_overrides() {
+    let raw_profile = r#"
+dns:
+  enable: true
+  proxy-server-nameserver:
+    - https://airport-dns.example/dns-query
+  nameserver-policy:
+    "corp.internal": "10.0.0.53"
+    "dev.internal": "10.0.0.54"
+rules:
+  - MATCH,DIRECT
+"#;
+
+    let mut ctx = base_context();
+    ctx.runtime.ipv6 = true;
+    ctx.runtime.dns = verve_config::DnsConfig {
+        enabled: true,
+        ..verve_config::DnsConfig::safe_defaults()
+    };
+
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &ctx)
+        .expect("curated DNS must compile");
+    let dns = &compiled.document["dns"];
+
+    assert_eq!(dns["enable"], json!(true));
+    assert_eq!(dns["ipv6"], json!(true));
+    assert_eq!(dns["use-hosts"], json!(true));
+    assert_eq!(dns["respect-rules"], json!(true));
+    assert_eq!(dns["fake-ip-range6"], json!("2001:2::0/64"));
+    assert_eq!(dns["fallback-filter"]["geoip"], json!(true));
+    assert_eq!(dns["fallback-filter"]["geoip-code"], json!("CN"));
+    assert_eq!(
+        dns["fallback-filter"]["ipcidr"],
+        json!(["240.0.0.0/4", "0.0.0.0/32"])
+    );
+    // Airport-supplied proxy-server-nameserver and nameserver-policy must be preserved!
+    assert_eq!(
+        dns["proxy-server-nameserver"],
+        json!(["https://airport-dns.example/dns-query"])
+    );
+    assert_eq!(
+        dns["nameserver-policy"]["corp.internal"],
+        json!("10.0.0.53")
+    );
+    assert_eq!(dns["nameserver-policy"]["dev.internal"], json!("10.0.0.54"));
+
+    // Without profile-supplied proxy-server-nameserver, inject reliable domestic defaults.
+    let plain_compiled = CompilerPipeline::default()
+        .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &ctx)
+        .expect("curated DNS without profile dns must compile");
+    assert_eq!(
+        plain_compiled.document["dns"]["proxy-server-nameserver"],
+        json!([
+            "https://doh.pub/dns-query",
+            "https://dns.alidns.com/dns-query"
+        ])
+    );
+}
