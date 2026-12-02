@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-02
+
 ### Core & Kernel
 
 - Fixed Windows service-mode Mihomo startup failures by stripping the `\\?\` verbatim path prefix from canonicalized binary, working-directory, and config arguments after `verve-service` allowlist validation (preventing Go/Mihomo `ERROR_INVALID_NAME` errors when joining forward-slash paths such as `geoip.metadb`), and captured both child stdout and stderr into the diagnostic ring buffer.
@@ -36,6 +38,12 @@ See [versioning and releases](docs/release.md) for the version progression polic
 ### Breaking & Migration
 
 - **Privileged service Protocol v2 upgrade**: `verve-protocol` bumped to v2 (`PROTOCOL_VERSION = 2`) with canonical Windows service name `verve-service`. Existing installations with an older v1 service will see an actionable **Repair / Reinstall Service** prompt in Verve (or upgrade automatically when running the NSIS installer).
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.1.0...v0.2.0
 
 ## 0.1.0 - 2026-12-02
 

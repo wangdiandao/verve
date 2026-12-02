@@ -10,7 +10,7 @@
 
 Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture, currently focused on **Windows** through `0.1.0` (with macOS and Linux planned post-`0.1.0`). It targets the **Mihomo** kernel first with decoupled abstractions, native **YAML Merge** and sandboxed **JavaScript** configuration overrides, and a clean Material 3 Expressive interface.
 
-> **Status:** **`0.1.0`** released (Windows-only first stable-contract milestone): locks `verve-config` forward migration guarantees, freezes the `verve-protocol` v1 IPC contract, ships a locked Windows **NSIS** installer (`Verve-0.1.0-windows-x64-setup.exe`) with pinned Mihomo sidecar and full in-app updater; macOS/Linux targets and installer code signing are planned post-`0.1.0`. See [Versioning and releases](docs/release.md) for the full versioned roadmap.
+> **Status:** **`0.2.0`** released (Windows reliability overhaul & Privileged Service Protocol v2): unifies `verve-service` with service-private runtime staging, upgrades system proxy takeover to native WinINET with DNS flush and session-ending cleanup, hardens compiler YAML anchor/DNS/TUN invariants, delivers truthful error & service-repair UI, and ships a locked Windows **NSIS** installer (`Verve-0.2.0-windows-x64-setup.exe`) with pinned Mihomo sidecar and full in-app updater; macOS/Linux targets and installer code signing remain planned. See [Versioning and releases](docs/release.md) for the full versioned roadmap.
 
 ## Design goals
 
@@ -32,6 +32,7 @@ Development proceeds strictly by semantic milestones rather than abstract phases
 | `0.0.5` | `verve-sync` (local encrypted archive & WebDAV), DNS override dual-mode, GeoData updates, and full Settings coverage. |
 | `0.0.6` | Global hotkeys, on-demand exit IP lookup, external TCP controller (opt-in), closed connection history, sanitized diagnostics export, and Windows performance & polish (cold start, closed-window memory release, 10k+ rules/connections virtual lists). |
 | **`0.1.0`** | **First stable-contract milestone (Windows-only):** Lock `verve-config` forward migration guarantees and freeze the `verve-protocol` v1 IPC contract on Windows (macOS/Linux targets, installer signing, and automated release publishing deferred post-`0.1.0`). |
+| **`0.2.0`** | **End-to-end reliability overhaul & Privileged Service v2:** Upgrade `verve-protocol` to v2, unify `verve-service` with runtime staging and legacy migration, switch Windows system proxy to native WinINET, harden compiler YAML/DNS/TUN invariants, and enforce full UI state truthfulness. |
 
 ## Project documentation
 
