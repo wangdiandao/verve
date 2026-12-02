@@ -209,6 +209,7 @@ profiles:
   import_bar:
     url_label: "订阅链接"
     placeholder: "粘贴订阅链接 (https://...)"
+    clear_btn: "清除"
     paste_btn: "从剪贴板导入"
     invalid_url: "请输入以 http:// 或 https:// 开头的有效订阅链接"
   empty:

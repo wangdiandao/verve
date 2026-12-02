@@ -209,6 +209,7 @@ profiles:
   import_bar:
     url_label: "Subscription URL"
     placeholder: "Paste subscription URL (https://...)"
+    clear_btn: "Clear"
     paste_btn: "Import from clipboard"
     invalid_url: "Enter a valid subscription URL starting with http:// or https://"
   empty:

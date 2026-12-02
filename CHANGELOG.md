@@ -15,6 +15,7 @@ See [versioning and releases](docs/release.md) for the version progression polic
 - Removed the Light/Dark theme quick toggle button from the top-right `TitleBar` (theme mode remains configurable under **Settings → General & Appearance**).
 - Fixed garbled Simplified Chinese component names and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` and `/OUTPUTCHARSET UTF8` to `makensis.exe` in `scripts/build-nsis-installer.ps1`.
 - Removed the active connection count badge from the **Activity** sidebar navigation item.
+- Fixed vertical alignment of the subscription URL input bar on the **Profiles** page so the outlined `TextField` matches the `40px` visual height and vertical centerline of the adjacent clipboard paste and **Import** buttons, and replaced the built-in `clearable(true)` button with a compact `28px` localized clear button so entering text never expands the input height.
 
 ## 0.1.0 - 2026-12-02
 
