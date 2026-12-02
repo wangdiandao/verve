@@ -1107,3 +1107,279 @@ async fn set_mihomo_binary_path_validates_updates_dynamic_kernel_and_resets_to_a
 
     handle.shutdown().await.unwrap();
 }
+
+/// Configurable mock `verve-service` IPC client for testing remote startup crashes,
+/// already-running kernel adoption, and service-mode crash watchdog recovery.
+struct StatefulMockServiceIpc {
+    state: Mutex<RemoteKernelStatus>,
+    stderr: Mutex<Vec<String>>,
+    exit_immediately_on_start: AtomicBool,
+    next_pid: AtomicUsize,
+}
+
+impl StatefulMockServiceIpc {
+    fn new(initial: RemoteKernelStatus, stderr: Vec<String>) -> Self {
+        Self {
+            state: Mutex::new(initial),
+            stderr: Mutex::new(stderr),
+            exit_immediately_on_start: AtomicBool::new(false),
+            next_pid: AtomicUsize::new(51_756),
+        }
+    }
+
+    fn crash_remote(&self, stderr_lines: Vec<String>) {
+        let mut guard = self.state.lock().unwrap();
+        guard.running = false;
+        guard.pid = None;
+        *self.stderr.lock().unwrap() = stderr_lines;
+    }
+}
+
+impl ServiceIpcClient for StatefulMockServiceIpc {
+    fn start_remote<'a>(
+        &'a self,
+        _kernel_id: &'a str,
+        _bin_path: &'a Path,
+        _work_dir: &'a Path,
+        _config_path: &'a Path,
+        ctrl_endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().unwrap();
+            if guard.running {
+                return Err(KernelError::AlreadyRunning {
+                    pid: guard.pid.unwrap_or(0),
+                });
+            }
+            let pid = self.next_pid.fetch_add(1, Ordering::SeqCst) as u32;
+            if self.exit_immediately_on_start.load(Ordering::SeqCst) {
+                guard.running = false;
+                guard.pid = None;
+            } else {
+                guard.running = true;
+                guard.pid = Some(pid);
+                guard.ctrl_endpoint = Some(ctrl_endpoint.to_owned());
+            }
+            Ok(pid)
+        })
+    }
+
+    fn stop_remote<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().unwrap();
+            if !guard.running {
+                return Err(KernelError::NotRunning);
+            }
+            guard.running = false;
+            guard.pid = None;
+            Ok(())
+        })
+    }
+
+    fn query_remote_status<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteKernelStatus, KernelError>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.state.lock().unwrap().clone()) })
+    }
+
+    fn read_remote_stderr_tail<'a>(
+        &'a self,
+        max_lines: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let guard = self.stderr.lock().unwrap();
+            let skip = guard.len().saturating_sub(max_lines);
+            Ok(guard.iter().skip(skip).cloned().collect())
+        })
+    }
+}
+
+#[tokio::test]
+async fn service_mode_startup_crash_clears_stale_pid_and_allows_mode_switch_and_restart() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let fake_bin = dir.path().join("fake-mihomo");
+    std::fs::write(&fake_bin, b"stub").unwrap();
+
+    let cm = ConfigManager::open(dir.path()).unwrap();
+    let mut local = cm.load_local().unwrap();
+    local.service_mode_enabled = true;
+    local.mihomo_binary_path = Some(fake_bin.clone());
+    cm.save_local(&local).unwrap();
+
+    let ipc = Arc::new(StatefulMockServiceIpc::new(
+        RemoteKernelStatus::default(),
+        vec!["level=error msg=\"can't initial GeoIP\"".into()],
+    ));
+    ipc.exit_immediately_on_start.store(true, Ordering::SeqCst);
+
+    let endpoint = ControlEndpoint::default_for_session("service-startup-crash");
+    let supervisor = KernelSupervisor::Service(DaemonIpcSupervisor::new(
+        Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+        "mihomo",
+        endpoint.as_str_lossy().into_owned(),
+    ));
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let mut handle = AppCoordinator::spawn(
+        cm,
+        CompilerPipeline::default(),
+        supervisor,
+        kernel,
+        CoordinatorConfig {
+            control_endpoint: endpoint,
+            kernel_binary_path: Some(fake_bin),
+            startup_timeout: Duration::from_secs(5),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    handle
+        .bus()
+        .import_local_profile(
+            "main",
+            "Main",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile("main").await.unwrap();
+
+    // 1. Remote process exits immediately during startup: must fail fast with remote output
+    //    (NOT hang until startup_timeout and NOT leave stale PID 51756 cached).
+    let started_at = Instant::now();
+    let err = handle
+        .bus()
+        .start_kernel()
+        .await
+        .expect_err("immediately-exiting service kernel must fail startup");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(2),
+        "startup crash must be detected via remote status refresh without waiting for full timeout"
+    );
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("can't initial GeoIP"),
+        "expected remote output tail in startup error, got: {err_msg}"
+    );
+    assert!(!handle.snapshot().runtime.kernel_running);
+    assert_eq!(handle.snapshot().runtime.kernel_pid, None);
+
+    // 2. Switching service mode off must succeed cleanly without NotRunning error.
+    handle
+        .bus()
+        .set_service_mode(false)
+        .await
+        .expect("disabling service mode after remote startup crash must succeed");
+    assert!(!handle.snapshot().settings.local.service_mode_enabled);
+
+    // 3. Re-enabling service mode and starting after the remote binary succeeds must work
+    //    without returning a stale `AlreadyRunning (pid 51756)`.
+    ipc.exit_immediately_on_start.store(false, Ordering::SeqCst);
+    handle.bus().set_service_mode(true).await.unwrap();
+    let pid = handle
+        .bus()
+        .start_kernel()
+        .await
+        .expect("subsequent start_kernel must succeed without stale AlreadyRunning error");
+    assert_eq!(pid, 51_757);
+    assert!(handle.snapshot().runtime.kernel_running);
+    assert_eq!(handle.snapshot().runtime.kernel_pid, Some(51_757));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn service_mode_adopts_preexisting_live_kernel_and_watchdog_detects_remote_crash() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let fake_bin = dir.path().join("fake-mihomo");
+    std::fs::write(&fake_bin, b"stub").unwrap();
+
+    let cm = ConfigManager::open(dir.path()).unwrap();
+    let mut local = cm.load_local().unwrap();
+    local.service_mode_enabled = true;
+    local.mihomo_binary_path = Some(fake_bin.clone());
+    cm.save_local(&local).unwrap();
+
+    let endpoint = ControlEndpoint::default_for_session("service-adopt-watchdog");
+    let ipc = Arc::new(StatefulMockServiceIpc::new(
+        RemoteKernelStatus {
+            running: true,
+            pid: Some(7788),
+            ctrl_endpoint: Some(endpoint.as_str_lossy().into_owned()),
+        },
+        Vec::new(),
+    ));
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+
+    let supervisor = KernelSupervisor::Service(DaemonIpcSupervisor::new(
+        Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+        "mihomo",
+        endpoint.as_str_lossy().into_owned(),
+    ));
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let mut handle = AppCoordinator::spawn(
+        cm,
+        CompilerPipeline::default(),
+        supervisor,
+        kernel,
+        CoordinatorConfig {
+            control_endpoint: endpoint,
+            kernel_binary_path: Some(fake_bin),
+            kernel_watchdog_interval: Duration::from_millis(40),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(sysproxy_backend.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // RuntimeSlice initially shows stopped, while verve-service already has live PID 7788.
+    assert!(!handle.snapshot().runtime.kernel_running);
+
+    // Calling start_kernel must adopt the live remote kernel instead of failing AlreadyRunning.
+    let adopted_pid = handle
+        .bus()
+        .start_kernel()
+        .await
+        .expect("start_kernel must adopt live service-supervised kernel");
+    assert_eq!(adopted_pid, 7788);
+    assert!(handle.snapshot().runtime.kernel_running);
+    assert_eq!(handle.snapshot().runtime.kernel_pid, Some(7788));
+
+    // Enable system proxy, then simulate an unexpected remote crash in verve-service.
+    handle.bus().set_system_proxy(true).await.unwrap();
+    assert!(sysproxy_backend.get_current().unwrap().enable);
+
+    ipc.crash_remote(vec!["panic: remote mihomo crashed".into()]);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while handle.snapshot().runtime.kernel_running && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let snap = handle.snapshot();
+    assert!(
+        !snap.runtime.kernel_running,
+        "service-mode crash watchdog must detect remote kernel exit"
+    );
+    assert_eq!(snap.runtime.kernel_pid, None);
+    assert!(
+        !sysproxy_backend.get_current().unwrap().enable,
+        "service-mode crash watchdog must disable OS system proxy on remote crash"
+    );
+    assert!(
+        snap.runtime
+            .last_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("remote mihomo crashed")),
+        "expected remote crash output in last_error, got: {:?}",
+        snap.runtime.last_error
+    );
+
+    handle.shutdown().await.unwrap();
+}

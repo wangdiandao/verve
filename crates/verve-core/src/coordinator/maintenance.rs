@@ -352,6 +352,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let want_service = enabled && self.config.service_ipc_client.is_some();
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
+        let _ = self.supervisor.refresh_running().await;
         if self.supervisor.is_running() {
             if want_service != is_service {
                 self.handle_stop_kernel().await?;
@@ -359,6 +360,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.handle_start_kernel().await?;
             }
         } else {
+            if self.snapshots.snapshot().runtime.kernel_running {
+                self.kernel_expected_running = false;
+                self.snapshots.publish_runtime(|runtime| {
+                    runtime.kernel_running = false;
+                    runtime.kernel_pid = None;
+                    runtime.kernel_version = None;
+                    runtime.kernel_started_at_unix_secs = None;
+                });
+            }
             self.sync_supervisor_kind(enabled);
         }
 

@@ -214,9 +214,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Responds to `OsEvent::WakeUp` or `OsEvent::NetworkChanged` by checking kernel liveness,
     /// re-verifying System Proxy Guard if active, and asynchronously refreshing host netinfo.
-    pub(super) fn handle_os_wake_or_network_change(&mut self, reason: &'static str) {
+    pub(super) async fn handle_os_wake_or_network_change(&mut self, reason: &'static str) {
         tracing::info!(reason, "handling OS power/network transition event");
-        self.check_kernel_liveness();
+        self.check_kernel_liveness().await;
         if self.kernel_expected_running
             && self.supervisor.is_running()
             && self.sysproxy_applied
@@ -332,6 +332,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 local.service_mode_enabled && self.config.service_ipc_client.is_some();
             let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
 
+            let _ = self.supervisor.refresh_running().await;
             let apply_res: Result<(), CoreError> = if self.supervisor.is_running() {
                 if want_service != is_service {
                     match self.compile_and_commit_profile(&active_id).await {

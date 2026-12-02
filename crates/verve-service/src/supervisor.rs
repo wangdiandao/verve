@@ -60,6 +60,7 @@ struct SupervisedChild {
     ctrl_endpoint: String,
     pid: u32,
     child: Child,
+    stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     #[cfg(windows)]
     job: Option<crate::platform::KillOnCloseJob>,
@@ -131,9 +132,10 @@ impl ServiceSupervisor {
             {
                 entry.job = None;
             }
-            if let Some(task) = entry.stderr_task.take() {
-                task.abort();
-            }
+            // Detach rather than abort output readers so trailing error lines buffered in the
+            // pipe still drain into `stderr_ring` until EOF.
+            let _ = entry.stdout_task.take();
+            let _ = entry.stderr_task.take();
         }
     }
 
@@ -334,6 +336,18 @@ impl ServiceSupervisor {
         #[cfg(unix)]
         let pgid = i32::try_from(pid).ok();
 
+        let stdout_task = child.stdout.take().map(|stdout| {
+            let ring = Arc::clone(&self.stderr_ring);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    ring.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push_line(line);
+                }
+            })
+        });
+
         let stderr_task = child.stderr.take().map(|stderr| {
             let ring = Arc::clone(&self.stderr_ring);
             tokio::spawn(async move {
@@ -355,6 +369,7 @@ impl ServiceSupervisor {
             ctrl_endpoint: args.ctrl_endpoint,
             pid,
             child,
+            stdout_task,
             stderr_task,
             #[cfg(windows)]
             job,
@@ -374,6 +389,9 @@ impl Drop for ServiceSupervisor {
                 crate::platform::terminate_process_group(pgid, libc::SIGKILL);
             }
             let _ = entry.child.start_kill();
+            if let Some(task) = entry.stdout_task.take() {
+                task.abort();
+            }
             if let Some(task) = entry.stderr_task.take() {
                 task.abort();
             }
@@ -381,16 +399,64 @@ impl Drop for ServiceSupervisor {
     }
 }
 
+/// Converts a canonicalized path into a spawn-safe path for the kernel child process.
+///
+/// On Windows, `std::fs::canonicalize` returns verbatim `\\?\` paths which disable Win32 slash
+/// normalization. Go-based kernels such as Mihomo join `-d <work_dir>` with forward slashes
+/// (e.g. `.../geoip.metadb`), causing Windows to reject verbatim paths with `ERROR_INVALID_NAME`.
+/// Stripping the `\\?\` prefix after security validation preserves full canonicalization checks
+/// while passing standard Win32 paths to the child process.
+pub(crate) fn to_spawn_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        const MAX_STANDARD_WIN32_PATH_UTF16: usize = 248;
+
+        let Some(raw) = path.to_str() else {
+            return path.to_path_buf();
+        };
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            let candidate = format!(r"\\{rest}");
+            if candidate.encode_utf16().count() < MAX_STANDARD_WIN32_PATH_UTF16
+                && !candidate.ends_with([' ', '.'])
+            {
+                return PathBuf::from(candidate);
+            }
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            let is_drive_path = bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\';
+            if is_drive_path
+                && rest.encode_utf16().count() < MAX_STANDARD_WIN32_PATH_UTF16
+                && !rest.ends_with([' ', '.'])
+            {
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 fn build_kernel_command(bin_path: &Path, work_dir: &Path, config_path: &Path) -> Command {
-    let mut cmd = Command::new(bin_path);
+    let bin_path = to_spawn_path(bin_path);
+    let work_dir = to_spawn_path(work_dir);
+    let config_path = to_spawn_path(config_path);
+
+    let mut cmd = Command::new(&bin_path);
     // Fixed argument template: `<bin_path> -d <work_dir> -f <config_path>`
     cmd.arg("-d")
-        .arg(work_dir)
+        .arg(&work_dir)
         .arg("-f")
-        .arg(config_path)
-        .current_dir(work_dir)
+        .arg(&config_path)
+        .current_dir(&work_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
@@ -409,16 +475,18 @@ async fn stop_child(mut entry: SupervisedChild) {
     }
     #[cfg(windows)]
     {
-        // Drop Job Object before awaiting stderr EOF so inherited pipe handles are closed.
+        // Drop Job Object before awaiting stdout/stderr EOF so inherited pipe handles are closed.
         entry.job = None;
     }
-    if let Some(mut task) = entry.stderr_task.take()
-        && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
-            .await
-            .is_err()
-    {
-        task.abort();
-        let _ = task.await;
+    for task_slot in [entry.stdout_task.take(), entry.stderr_task.take()] {
+        if let Some(mut task) = task_slot
+            && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 
@@ -551,6 +619,32 @@ mod tests {
         assert!(
             exited.is_some(),
             "dropping KillOnCloseJob must cause Windows to terminate child PID {pid}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn to_spawn_path_strips_windows_verbatim_prefixes_for_standard_paths() {
+        assert_eq!(
+            to_spawn_path(Path::new(
+                r"\\?\C:\Users\Lenovo\AppData\Local\Verve\runtime"
+            )),
+            PathBuf::from(r"C:\Users\Lenovo\AppData\Local\Verve\runtime")
+        );
+        assert_eq!(
+            to_spawn_path(Path::new(r"\\?\UNC\fileserver\share\verve\active.yaml")),
+            PathBuf::from(r"\\fileserver\share\verve\active.yaml")
+        );
+        assert_eq!(
+            to_spawn_path(Path::new(r"D:\Program Files\Verve\mihomo.exe")),
+            PathBuf::from(r"D:\Program Files\Verve\mihomo.exe")
+        );
+
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(
+            to_spawn_path(Path::new(&long_path)),
+            PathBuf::from(&long_path),
+            "paths exceeding standard Win32 MAX_PATH limit must preserve verbatim prefix"
         );
     }
 }

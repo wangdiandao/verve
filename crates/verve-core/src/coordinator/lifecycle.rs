@@ -18,8 +18,9 @@ use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
 use crate::error::CoreError;
 
 impl<K: ProxyKernel> AppCoordinator<K> {
-    /// Async boot/runtime bootstrap: probes `verve-service` in the background, starts the kernel
-    /// if an active profile is configured, and applies desired OS system proxy intent once ready.
+    /// Async boot/runtime bootstrap: probes `verve-service` in the background, adopts any
+    /// already-running service-supervised kernel, starts the kernel if an active profile is
+    /// configured, and applies desired OS system proxy intent once ready.
     pub(super) async fn handle_bootstrap_runtime(&mut self) -> Result<(), CoreError> {
         // Probe privileged service status asynchronously so UI does not stay `Unknown`.
         if let Some(client) = self.config.service_ipc_client.clone() {
@@ -28,6 +29,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let status = probe_service_status(Some(client)).await;
                 let _ = tx.send(InternalEvent::ServiceProbe { status });
             });
+        }
+
+        if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+            let _ = self.supervisor.refresh_running().await;
+            if self.reconcile_existing_running_kernel().await?.is_some() {
+                return Ok(());
+            }
         }
 
         if self.syncable.active_profile_id.is_some() && !self.supervisor.is_running() {
@@ -42,14 +50,108 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) async fn handle_start_kernel(&mut self) -> Result<u32, CoreError> {
-        if let Some(pid) = self.supervisor.pid() {
+    /// Reconciles live supervisor state against `RuntimeSlice` before attempting a fresh start.
+    ///
+    /// - If `RuntimeSlice` already reports the kernel running, returns [`KernelError::AlreadyRunning`].
+    /// - If the supervisor reports a live PID while `RuntimeSlice` reports stopped (for example an
+    ///   already-running `verve-service` kernel after app restart), adopts it if the control plane
+    ///   responds or stops the unresponsive orphan so a clean start can proceed.
+    async fn reconcile_existing_running_kernel(&mut self) -> Result<Option<u32>, CoreError> {
+        let Some(pid) = self.supervisor.pid() else {
+            return Ok(None);
+        };
+
+        if self.snapshots.snapshot().runtime.kernel_running {
             return Err(CoreError::Kernel(KernelError::AlreadyRunning { pid }));
+        }
+
+        if self.kernel.fetch_proxies().await.is_ok() {
+            tracing::info!(
+                pid,
+                "adopted live kernel process whose state was not yet reflected in RuntimeSlice"
+            );
+            self.publish_kernel_running_and_sync(pid).await;
+            return Ok(Some(pid));
+        }
+
+        tracing::warn!(
+            pid,
+            "detected unresponsive orphaned kernel process in supervisor; stopping before restart"
+        );
+        if let Err(err) = self.stop_supervisor().await {
+            tracing::warn!(
+                pid,
+                error = %err,
+                "failed to stop unresponsive orphaned kernel process"
+            );
+        }
+        let _ = self.supervisor.refresh_running().await;
+        if let Some(still_pid) = self.supervisor.pid() {
+            return Err(CoreError::Kernel(KernelError::AlreadyRunning {
+                pid: still_pid,
+            }));
+        }
+
+        Ok(None)
+    }
+
+    async fn publish_kernel_running_and_sync(&mut self, pid: u32) {
+        let kernel_version = self.kernel.fetch_version().await.ok().flatten();
+        let started_at = now_unix_secs();
+
+        // Publish running state BEFORE non-fatal initial topology refresh so a transient proxy
+        // fetch error can never leave an orphaned running kernel invisible to the UI.
+        self.kernel_expected_running = true;
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.kernel_running = true;
+            runtime.kernel_pid = Some(pid);
+            runtime.kernel_version = kernel_version;
+            runtime.kernel_started_at_unix_secs =
+                runtime.kernel_started_at_unix_secs.or(Some(started_at));
+            runtime.control_endpoint = Some(self.config.control_endpoint.clone());
+            runtime.last_error = None;
+        });
+
+        if let Some(active_id) = self.syncable.active_profile_id.clone() {
+            self.apply_saved_selections(&active_id).await;
+        }
+        if let Err(err) = self.refresh_proxies_internal().await {
+            tracing::warn!(
+                error = %err,
+                "initial proxy topology refresh after kernel start failed (kernel remains running)"
+            );
+        }
+
+        // Re-apply desired OS system proxy intent now that the kernel is ready to accept traffic.
+        if self.syncable.system_proxy_enabled
+            && !self.sysproxy_applied
+            && let Err(err) = self.apply_os_sysproxy_enabled()
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to apply desired system proxy after kernel start"
+            );
+            let msg = err.to_string();
+            self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+        }
+    }
+
+    pub(super) async fn handle_start_kernel(&mut self) -> Result<u32, CoreError> {
+        let _ = self.supervisor.refresh_running().await;
+        if let Some(adopted_pid) = self.reconcile_existing_running_kernel().await? {
+            return Ok(adopted_pid);
         }
 
         let local = self.config_manager.load_local()?;
         self.local = local.clone();
         self.sync_supervisor_kind(local.service_mode_enabled);
+
+        if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+            let _ = self.supervisor.refresh_running().await;
+            if let Some(adopted_pid) = self.reconcile_existing_running_kernel().await? {
+                return Ok(adopted_pid);
+            }
+        }
 
         let resolution = self.resolve_kernel_binary_resolution();
         self.snapshots.publish_runtime(|runtime| {
@@ -93,7 +195,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .await?;
 
         if let Err(err) = self.wait_for_control_plane().await {
-            let _ = self.stop_supervisor().await;
+            if let Err(stop_err) = self.stop_supervisor().await {
+                tracing::warn!(
+                    error = %stop_err,
+                    "failed to stop kernel after startup control-plane failure"
+                );
+            }
+            let _ = self.supervisor.refresh_running().await;
             self.remove_stale_unix_socket();
             self.kernel_expected_running = false;
             self.snapshots.publish_runtime(|runtime| {
@@ -106,49 +214,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return Err(err);
         }
 
-        let kernel_version = self.kernel.fetch_version().await.ok().flatten();
-        let started_at = now_unix_secs();
-
-        // Publish running state BEFORE non-fatal initial topology refresh so a transient proxy
-        // fetch error can never leave an orphaned running kernel invisible to the UI.
-        self.kernel_expected_running = true;
-        self.snapshots.publish_runtime(|runtime| {
-            runtime.kernel_running = true;
-            runtime.kernel_pid = Some(pid);
-            runtime.kernel_version = kernel_version;
-            runtime.kernel_started_at_unix_secs = Some(started_at);
-            runtime.control_endpoint = Some(self.config.control_endpoint.clone());
-            runtime.last_error = None;
-        });
-
-        if let Some(active_id) = self.syncable.active_profile_id.clone() {
-            self.apply_saved_selections(&active_id).await;
-        }
-        if let Err(err) = self.refresh_proxies_internal().await {
-            tracing::warn!(
-                error = %err,
-                "initial proxy topology refresh after kernel start failed (kernel remains running)"
-            );
-        }
-
-        // Re-apply desired OS system proxy intent now that the kernel is ready to accept traffic.
-        if self.syncable.system_proxy_enabled
-            && !self.sysproxy_applied
-            && let Err(err) = self.apply_os_sysproxy_enabled()
-        {
-            tracing::warn!(
-                error = %err,
-                "failed to apply desired system proxy after kernel start"
-            );
-            let msg = err.to_string();
-            self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-        }
-
+        self.publish_kernel_running_and_sync(pid).await;
         Ok(pid)
     }
 
     pub(super) async fn handle_stop_kernel(&mut self) -> Result<(), CoreError> {
         self.kernel_expected_running = false;
+        let _ = self.supervisor.refresh_running().await;
         self.stop_supervisor().await?;
         self.remove_stale_unix_socket();
         self.snapshots.publish_runtime(|runtime| {
@@ -161,6 +233,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_restart_kernel(&mut self) -> Result<u32, CoreError> {
+        let _ = self.supervisor.refresh_running().await;
         if self.supervisor.is_running() {
             self.handle_stop_kernel().await?;
         }
@@ -171,16 +244,24 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ///
     /// Immediately disables/restores OS system proxy if applied so user internet is never
     /// blackholed against a dead local port, while preserving desired `syncable.system_proxy_enabled`.
-    pub(super) fn check_kernel_liveness(&mut self) {
+    pub(super) async fn check_kernel_liveness(&mut self) {
         if !self.kernel_expected_running {
             return;
         }
-        if self.supervisor.is_running() {
-            return;
+        match self.supervisor.refresh_running().await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to query supervisor liveness during crash watchdog tick"
+                );
+                return;
+            }
         }
 
         self.kernel_expected_running = false;
-        let stderr = self.supervisor.stderr_tail(10);
+        let stderr = self.supervisor.refresh_stderr_tail(10).await;
         let crash_msg = if stderr.is_empty() {
             "proxy kernel exited unexpectedly".to_owned()
         } else {
@@ -307,17 +388,38 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let mut backoff = Duration::from_millis(25);
 
         loop {
-            if !self.supervisor.is_running() {
-                let stderr = self.supervisor.stderr_tail(10);
-                let detail = if stderr.is_empty() {
-                    "kernel process exited unexpectedly during startup".to_owned()
-                } else {
-                    format!(
-                        "kernel process exited during startup: {}",
-                        stderr.join(" | ")
-                    )
-                };
-                return Err(CoreError::Kernel(KernelError::Protocol(detail)));
+            match self.supervisor.refresh_running().await {
+                Ok(false) => {
+                    let stderr = self.supervisor.refresh_stderr_tail(10).await;
+                    let detail = if stderr.is_empty() {
+                        "kernel process exited unexpectedly during startup".to_owned()
+                    } else {
+                        format!(
+                            "kernel process exited during startup: {}",
+                            stderr.join(" | ")
+                        )
+                    };
+                    return Err(CoreError::Kernel(KernelError::Protocol(detail)));
+                }
+                Ok(true) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "failed to query supervisor liveness during startup"
+                    );
+                    if !self.supervisor.is_running() {
+                        let stderr = self.supervisor.stderr_tail(10);
+                        let detail = if stderr.is_empty() {
+                            "kernel process exited unexpectedly during startup".to_owned()
+                        } else {
+                            format!(
+                                "kernel process exited during startup: {}",
+                                stderr.join(" | ")
+                            )
+                        };
+                        return Err(CoreError::Kernel(KernelError::Protocol(detail)));
+                    }
+                }
             }
 
             let now = tokio::time::Instant::now();
@@ -385,7 +487,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         match &self.supervisor {
             KernelSupervisor::Direct(_) => Ok(self.supervisor.stop().await?),
             KernelSupervisor::Service(_) if self.supervisor.is_running() => {
-                Ok(self.supervisor.stop().await?)
+                match self.supervisor.stop().await {
+                    Ok(()) | Err(KernelError::NotRunning) => Ok(()),
+                    Err(err) => Err(err.into()),
+                }
             }
             KernelSupervisor::Service(_) => Ok(()),
         }
