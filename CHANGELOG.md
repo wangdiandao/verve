@@ -16,6 +16,7 @@ See [versioning and releases](docs/release.md) for the version progression polic
 - Fixed garbled Simplified Chinese component names and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` and `/OUTPUTCHARSET UTF8` to `makensis.exe` in `scripts/build-nsis-installer.ps1`.
 - Removed the active connection count badge from the **Activity** sidebar navigation item.
 - Fixed vertical alignment of the subscription URL input bar on the **Profiles** page so the outlined `TextField` matches the `40px` visual height and vertical centerline of the adjacent clipboard paste and **Import** buttons, and replaced the built-in `clearable(true)` button with a compact `28px` localized clear button so entering text never expands the input height.
+- Upgraded `gpui-material` to `0.4.3` (paired with `gpui-base 0.12.0`, `gpui-pre` / `gpui-pre-platform` / `gpui-pre-sum-tree 0.3.15`, and Rust toolchain / MSRV `1.100.0`), removing the obsolete `rustybuzz` dev profile override and unused Cargo manifest dependencies flagged by Rust `1.100.0`.
 
 ## 0.1.0 - 2026-12-02
 
