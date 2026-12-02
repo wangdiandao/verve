@@ -107,14 +107,14 @@ jobs:
             gh release upload $tag @files --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ($hasNotes) {
-              gh release edit $tag --notes-file $notesFile
+              gh release edit $tag --title $tag --notes-file $notesFile
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           } else {
             if ($hasNotes) {
-              gh release create $tag @files --title "Verve $tag" --notes-file $notesFile
+              gh release create $tag @files --title $tag --notes-file $notesFile
             } else {
-              gh release create $tag @files --title "Verve $tag" --generate-notes
+              gh release create $tag @files --title $tag --generate-notes
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
