@@ -12,9 +12,9 @@ use gpui_material::window_chrome::{
     CaptionButtonLabels, TitleBar, title_bar_window_options_with_height,
 };
 use gpui_material::{
-    Badge, ControlSize, Icon, IconButton, IconName, NavigationItem, NavigationItems,
-    NavigationRail, NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone,
-    Snackbar, SnackbarHost,
+    ControlSize, Icon, IconButton, IconName, NavigationItem, NavigationItems, NavigationRail,
+    NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone, Snackbar,
+    SnackbarHost,
 };
 use verve_core::DomainKind;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
@@ -157,7 +157,6 @@ pub struct AppShell {
     active_route: RouteId,
     active_view: ActiveRouteView,
     sidebar_collapsed: bool,
-    last_conn_count: usize,
     rail_state: Entity<NavigationRailState>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
@@ -232,7 +231,6 @@ impl AppShell {
         let initial_route = RouteId::Overview;
         let active_view =
             Self::build_route_view(initial_route, &store, &commands, &shell_handle, cx);
-        let initial_conn_count = store.read(cx).activity().connections.len();
         let telemetry_lease = store.read(cx).acquire_telemetry(TelemetryKind::Traffic);
 
         let store_sub = cx.subscribe_in(
@@ -245,13 +243,6 @@ impl AppShell {
                 }
                 DomainKind::Telemetry => {
                     cx.notify();
-                }
-                DomainKind::Activity => {
-                    let next_count = store.read(cx).activity().connections.len();
-                    if next_count != this.last_conn_count {
-                        this.last_conn_count = next_count;
-                        cx.notify();
-                    }
                 }
                 DomainKind::Settings => {
                     let syncable = store.read(cx).settings().syncable.clone();
@@ -277,7 +268,7 @@ impl AppShell {
                     this.modal_host.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 }
-                DomainKind::Proxies | DomainKind::Profiles => {}
+                DomainKind::Activity | DomainKind::Proxies | DomainKind::Profiles => {}
             },
         );
 
@@ -307,7 +298,6 @@ impl AppShell {
             active_route: initial_route,
             active_view,
             sidebar_collapsed: false,
-            last_conn_count: initial_conn_count,
             rail_state,
             sheet_host,
             confirm_host,
@@ -545,7 +535,7 @@ impl AppShell {
             .into_any_element()
     }
 
-    fn render_sidebar(&self, conn_count: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = theme_tokens(cx);
         let collapsed = self.sidebar_collapsed;
 
@@ -564,9 +554,6 @@ impl AppShell {
                         LogicalEdges::symmetric(16.0, 8.0),
                         LogicalEdges::symmetric(16.0, 0.0),
                     );
-                }
-                if desc.route == RouteId::Activity && conn_count > 0 {
-                    item = item.badge(Badge::standalone_count(conn_count, 99));
                 }
                 item
             })
@@ -628,9 +615,7 @@ impl AppShell {
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let store = self.store.read(cx);
-        let runtime = store.runtime().clone();
-        let conn_count = store.activity().connections.len();
+        let runtime = self.store.read(cx).runtime().clone();
 
         let shell_entity = cx.weak_entity();
         let collapse_btn = IconButton::new(
@@ -695,7 +680,7 @@ impl Render for AppShell {
                     .child(HealthIndicator::new(health_state).label(health_label)),
             );
 
-        let sidebar = self.render_sidebar(conn_count, cx);
+        let sidebar = self.render_sidebar(cx);
 
         let content_outlet = div()
             .flex_1()
