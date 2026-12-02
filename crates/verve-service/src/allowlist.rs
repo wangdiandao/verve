@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use verve_protocol::ProtocolErrorCode;
+use verve_protocol::{ProtocolErrorCode, ServicePolicySummary};
 
 /// Allowed kernel identifier accepted by `verve-service`.
 const ALLOWED_KERNEL_ID: &str = "mihomo";
@@ -17,8 +17,9 @@ pub struct SecurityPolicy {
     pub trusted_dirs: Vec<PathBuf>,
     /// Optional lowercase/uppercase hex SHA-256 digests permitted for the kernel binary.
     ///
-    /// When empty, directory membership inside [`Self::trusted_dirs`] is enforced without
-    /// a fixed digest check; when non-empty, the binary digest must match one entry.
+    /// When empty, directory membership inside non-user-writable [`Self::trusted_dirs`] is
+    /// enforced without a fixed digest check (allowing smooth Mihomo upgrades inside protected
+    /// install directories); when non-empty, the binary digest must match one entry.
     pub allowed_sha256_hex: Vec<String>,
 }
 
@@ -29,9 +30,9 @@ pub struct ValidatedStartArgs {
     pub kernel_id: String,
     /// Canonicalized regular-file path to the kernel executable.
     pub bin_path: PathBuf,
-    /// Canonicalized working directory for the kernel process.
+    /// Canonicalized source working directory containing config/geo/provider assets.
     pub work_dir: PathBuf,
-    /// Canonicalized configuration file path passed via `-f`.
+    /// Canonicalized source configuration file path.
     pub config_path: PathBuf,
     /// Validated control-plane endpoint identifier.
     pub ctrl_endpoint: String,
@@ -63,6 +64,29 @@ impl ValidationError {
 }
 
 impl SecurityPolicy {
+    /// Builds a read-only policy summary exposed in `HandshakeAck` so `verve-core` can
+    /// detect trust/directory drift and offer one-click service repair.
+    pub fn summary(&self, runtime_dir: Option<&Path>) -> ServicePolicySummary {
+        let trusted_dirs = self
+            .trusted_dirs
+            .iter()
+            .map(|dir| {
+                crate::supervisor::to_spawn_path(dir)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        ServicePolicySummary {
+            trusted_dirs,
+            pinned_sha256_count: u32::try_from(self.allowed_sha256_hex.len()).unwrap_or(u32::MAX),
+            runtime_dir: runtime_dir.map(|dir| {
+                crate::supervisor::to_spawn_path(dir)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+        }
+    }
+
     /// Validates `StartKernel` inputs against the allowlist and returns canonicalized paths.
     pub fn validate_start(
         &self,
@@ -98,6 +122,24 @@ impl SecurityPolicy {
         validate_existing_file(config_path, "config_path")
     }
 
+    /// Validates `StageRuntime` caller paths (`config_path` and `work_dir`), rejecting symlinks
+    /// and reparse points before staging into the service-private runtime directory.
+    pub fn validate_stage_inputs(
+        &self,
+        config_path: &Path,
+        work_dir: &Path,
+    ) -> Result<(PathBuf, PathBuf), ValidationError> {
+        let cfg_str = config_path.to_str().ok_or_else(|| {
+            ValidationError::invalid_arg("config_path contains non-UTF-8 characters")
+        })?;
+        let dir_str = work_dir.to_str().ok_or_else(|| {
+            ValidationError::invalid_arg("work_dir contains non-UTF-8 characters")
+        })?;
+        let canon_config = validate_existing_file(cfg_str, "config_path")?;
+        let canon_work_dir = validate_existing_dir(dir_str, "work_dir")?;
+        Ok((canon_config, canon_work_dir))
+    }
+
     fn validate_binary_path(&self, bin_path: &str) -> Result<PathBuf, ValidationError> {
         if bin_path.trim().is_empty() || bin_path.contains('\0') {
             return Err(ValidationError::untrusted_binary(
@@ -110,7 +152,15 @@ impl SecurityPolicy {
             ));
         }
 
-        let canon_bin = std::fs::canonicalize(Path::new(bin_path)).map_err(|err| {
+        let raw_bin = Path::new(bin_path);
+        if crate::platform::is_reparse_or_symlink(raw_bin) {
+            return Err(ValidationError::untrusted_binary(format!(
+                "binary path '{}' is a symlink or reparse point",
+                raw_bin.display()
+            )));
+        }
+
+        let canon_bin = std::fs::canonicalize(raw_bin).map_err(|err| {
             ValidationError::untrusted_binary(format!(
                 "failed to canonicalize binary path '{bin_path}': {err}"
             ))
@@ -183,7 +233,13 @@ fn validate_existing_dir(raw: &str, label: &str) -> Result<PathBuf, ValidationEr
             "{label} must not be empty or contain NUL bytes"
         )));
     }
-    let canon = std::fs::canonicalize(Path::new(raw)).map_err(|err| {
+    let raw_path = Path::new(raw);
+    if crate::platform::is_reparse_or_symlink(raw_path) {
+        return Err(ValidationError::invalid_arg(format!(
+            "{label} '{raw}' must not be a symlink or reparse point"
+        )));
+    }
+    let canon = std::fs::canonicalize(raw_path).map_err(|err| {
         ValidationError::invalid_arg(format!("{label} '{raw}' cannot be resolved: {err}"))
     })?;
     if !canon.is_dir() {
@@ -201,7 +257,13 @@ fn validate_existing_file(raw: &str, label: &str) -> Result<PathBuf, ValidationE
             "{label} must not be empty or contain NUL bytes"
         )));
     }
-    let canon = std::fs::canonicalize(Path::new(raw)).map_err(|err| {
+    let raw_path = Path::new(raw);
+    if crate::platform::is_reparse_or_symlink(raw_path) {
+        return Err(ValidationError::invalid_arg(format!(
+            "{label} '{raw}' must not be a symlink or reparse point"
+        )));
+    }
+    let canon = std::fs::canonicalize(raw_path).map_err(|err| {
         ValidationError::invalid_arg(format!("{label} '{raw}' cannot be resolved: {err}"))
     })?;
     if !canon.is_file() {
@@ -394,5 +456,17 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn policy_summary_reports_trusted_dirs_and_pin_count() {
+        let policy = SecurityPolicy {
+            trusted_dirs: vec![PathBuf::from(r"C:\Program Files\Verve")],
+            allowed_sha256_hex: vec!["ab".repeat(32)],
+        };
+        let summary = policy.summary(Some(Path::new(r"C:\ProgramData\Verve\service-runtime")));
+        assert_eq!(summary.trusted_dirs.len(), 1);
+        assert_eq!(summary.pinned_sha256_count, 1);
+        assert!(summary.runtime_dir.is_some());
     }
 }

@@ -40,7 +40,10 @@ SetCompressor /SOLID lzma
 !define APP_EXE "verve-app.exe"
 !define SERVICE_EXE "verve-service.exe"
 !define KERNEL_EXE "mihomo.exe"
-!define SERVICE_NAME "VerveService"
+!define SERVICE_NAME "verve-service"
+!define LEGACY_SERVICE_NAME_1 "io.verve.verve-service"
+!define LEGACY_SERVICE_NAME_2 "VerveService"
+!define FIREWALL_RULE_NAME "Verve Privileged Mihomo Inbound"
 !define PUBLISHER "Verve Contributors"
 !define REPO_URL "https://github.com/wangdiandao/verve"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
@@ -143,6 +146,35 @@ Function un.onInit
   !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
 
+Function StopServiceWithWait
+  Exch $R0 ; service name
+  Push $R1
+  Push $0
+  Push $1
+
+  nsExec::ExecToStack 'sc stop "$R0"'
+  Pop $0
+  Pop $1
+
+  ; Poll up to 10 seconds (20 x 500ms) until SCM reports STOPPED.
+  StrCpy $R1 0
+  ${DoWhile} $R1 < 20
+    nsExec::ExecToStack 'cmd /C sc query "$R0" | findstr /C:"STOPPED"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      ${ExitDo}
+    ${EndIf}
+    Sleep 500
+    IntOp $R1 $R1 + 1
+  ${Loop}
+
+  Pop $1
+  Pop $0
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
 Function StopRunningInstances
   DetailPrint "$(MSG_STOPPING_APP)"
 
@@ -155,17 +187,40 @@ Function StopRunningInstances
   Pop $0
   Pop $1
 
-  ; Check whether privileged VerveService is running so we can stop before overwriting
-  ; and restart it automatically after upgrading binaries.
+  ; Check whether canonical privileged verve-service exists so we can stop it cleanly
+  ; before overwriting binaries and upgrade/re-register it after install.
   nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
   Pop $0
   Pop $1
   ${If} $0 == 0
     StrCpy $ServiceWasRunning "1"
-    nsExec::ExecToStack 'sc stop "${SERVICE_NAME}"'
+    Push "${SERVICE_NAME}"
+    Call StopServiceWithWait
+  ${EndIf}
+
+  ; Detect and clean up legacy SCM service names (`io.verve.verve-service`, `VerveService`).
+  nsExec::ExecToStack 'sc query "${LEGACY_SERVICE_NAME_1}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    StrCpy $ServiceWasRunning "1"
+    Push "${LEGACY_SERVICE_NAME_1}"
+    Call StopServiceWithWait
+    nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_1}"'
     Pop $0
     Pop $1
-    Sleep 1000
+  ${EndIf}
+
+  nsExec::ExecToStack 'sc query "${LEGACY_SERVICE_NAME_2}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    StrCpy $ServiceWasRunning "1"
+    Push "${LEGACY_SERVICE_NAME_2}"
+    Call StopServiceWithWait
+    nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_2}"'
+    Pop $0
+    Pop $1
   ${EndIf}
 
   nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
@@ -177,17 +232,84 @@ Function StopRunningInstances
   Sleep 400
 FunctionEnd
 
+Function un.RestoreLoopbackSysProxy
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+
+  ; Restore WinINET system proxy if it still points at a Verve loopback proxy (`127.0.0.1:` / `localhost:`).
+  ReadRegDWORD $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable"
+  ${If} $0 == 1
+    ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer"
+    StrCpy $2 $1 10
+    StrCpy $3 $1 15
+    StrCpy $4 "0"
+    ${If} $2 == "127.0.0.1:"
+    ${OrIf} $2 == "localhost:"
+    ${OrIf} $3 == "http=127.0.0.1:"
+    ${OrIf} $3 == "http=localhost:"
+      StrCpy $4 "1"
+    ${EndIf}
+    ${If} $4 == "1"
+      WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable" 0
+      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer" ""
+      ; Notify WinINET of proxy change (INTERNET_OPTION_SETTINGS_CHANGED = 39, INTERNET_OPTION_REFRESH = 37).
+      System::Call 'wininet::InternetSetOptionW(p 0, i 39, p 0, i 0)'
+      System::Call 'wininet::InternetSetOptionW(p 0, i 37, p 0, i 0)'
+    ${EndIf}
+  ${EndIf}
+
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 Function un.StopRunningInstances
+  ; Clear any stale loopback system proxy before tearing down the service and kernel.
+  Call un.RestoreLoopbackSysProxy
+
   nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}" /T'
   Pop $0
   Pop $1
+
+  ; Prefer native verve-service --uninstall (cleans canonical + legacy services & firewall rule).
+  ${If} ${FileExists} "$INSTDIR\${SERVICE_EXE}"
+    nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --uninstall'
+    Pop $0
+    Pop $1
+  ${EndIf}
+
+  ; Fallback SCM & firewall cleanup in case verve-service.exe was missing or damaged.
   nsExec::ExecToStack 'sc stop "${SERVICE_NAME}"'
   Pop $0
   Pop $1
-  Sleep 800
+  Sleep 500
   nsExec::ExecToStack 'sc delete "${SERVICE_NAME}"'
   Pop $0
   Pop $1
+
+  nsExec::ExecToStack 'sc stop "${LEGACY_SERVICE_NAME_1}"'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_1}"'
+  Pop $0
+  Pop $1
+
+  nsExec::ExecToStack 'sc stop "${LEGACY_SERVICE_NAME_2}"'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_2}"'
+  Pop $0
+  Pop $1
+
+  nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_NAME}"'
+  Pop $0
+  Pop $1
+
   nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
   Pop $0
   Pop $1
@@ -247,9 +369,9 @@ Section "$(SEC_CORE_NAME)" SecCore
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
 
-  ; Restart privileged service if it was running before upgrade
+  ; Idempotently upgrade/reconfigure and restart the privileged service if it was installed before upgrade
   ${If} $ServiceWasRunning == "1"
-    nsExec::ExecToStack 'sc start "${SERVICE_NAME}"'
+    nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --install --trusted-dir "$INSTDIR"'
     Pop $0
     Pop $1
   ${EndIf}

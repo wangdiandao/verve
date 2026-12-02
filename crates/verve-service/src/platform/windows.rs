@@ -1,47 +1,73 @@
-//! Windows-specific process supervision, Named Pipe ACLs, SCM dispatch, and path safety checks.
+//! Windows-specific process supervision, Named Pipe ACLs, native SCM management,
+//! firewall integration, orphan verification, and path safety checks.
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::RawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
+use verve_protocol::{
+    IpcRequest, IpcResponse, PROTOCOL_VERSION, WINDOWS_LEGACY_SERVICE_NAMES,
+    WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME,
+};
 use windows_service::define_windows_service;
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::service_dispatcher;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows_service::service_manager::{ServiceManager as WinServiceManager, ServiceManagerAccess};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANNOT_IMPERSONATE, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HLOCAL, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenIsAppContainer, TokenUser,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER, TokenIsAppContainer, TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
+    OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess,
 };
 
 use crate::allowlist::SecurityPolicy;
-use crate::ipc::{ShutdownSignal, run_ipc_server};
-use crate::os_service::{CliError, WINDOWS_SERVICE_NAME};
-use crate::supervisor::ServiceSupervisor;
+use crate::ipc::{ShutdownSignal, read_frame, run_ipc_server_with_ready, write_frame};
+use crate::os_service::CliError;
+use crate::supervisor::{ServiceSupervisor, to_spawn_path};
 
 /// Windows process creation flag suppressing console window flashes when spawning Mihomo.
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Windows process creation flag isolating the child in its own console process group so
+/// `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)` can target it without affecting the service.
+pub(crate) const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// Well-known SID for Windows `LocalSystem` (`NT AUTHORITY\SYSTEM`).
 pub(crate) const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
@@ -49,18 +75,255 @@ pub(crate) const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 pub(crate) const BUILTIN_ADMINS_SID: &str = "S-1-5-32-544";
 /// Well-known SID for `NT AUTHORITY\ANONYMOUS LOGON`.
 pub(crate) const ANONYMOUS_LOGON_SID: &str = "S-1-5-7";
+/// Well-known SID for `NT AUTHORITY\LOCAL SERVICE`.
+pub(crate) const LOCAL_SERVICE_SID: &str = "S-1-5-19";
+/// Well-known SID for `NT AUTHORITY\NETWORK SERVICE`.
+pub(crate) const NETWORK_SERVICE_SID: &str = "S-1-5-20";
+/// Well-known SID for `BUILTIN\IIS_IUSRS`.
+pub(crate) const IIS_IUSRS_SID: &str = "S-1-5-32-568";
 
-/// Configures platform-specific child spawn flags for Mihomo on Windows (`CREATE_NO_WINDOW`).
+/// Explicit Named Pipe client access mask granting read/write/attributes/sync WITHOUT
+/// `FILE_CREATE_PIPE_INSTANCE` (`0x0004`), preventing pipe squatting by unprivileged users.
+pub(crate) const HARDENED_PIPE_CLIENT_ACCESS_HEX: &str = "0x0012019b";
+
+/// SDDL injected via `LISTEN_NAMEDPIPE_SDDL` into spawned Mihomo child processes so unprivileged
+/// `verve-app` (including RDP sessions) can connect to Mihomo's Named Pipe safely.
+pub(crate) const MIHOMO_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;AU)";
+
+/// SDDL restricting service binary and isolated runtime directories strictly to SYSTEM + Admins.
+const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Windows Defender Firewall rule name managed by `verve-service`.
+const WINDOWS_FIREWALL_RULE_NAME: &str = "Verve Privileged Mihomo Inbound";
+
+/// Windows service description displayed in `services.msc`.
+const WINDOWS_SERVICE_DESCRIPTION: &str =
+    "Privileged proxy kernel supervisor for Verve (TUN and system integration).";
+
+/// Maximum wait time when stopping an existing Windows service during upgrade/uninstall.
+const SERVICE_STOP_POLL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum wait time polling `\\.\pipe\verve-service` readiness after starting the service.
+const SERVICE_READY_POLL_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn wide_null(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Returns `%ProgramData%\Verve` (falling back to `C:\ProgramData\Verve`).
+pub(crate) fn windows_program_data_verve_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("Verve")
+}
+
+/// Default isolated runtime directory for `verve-service` on Windows.
+pub(crate) fn default_service_runtime_dir() -> PathBuf {
+    if is_running_as_system_or_elevated() {
+        windows_program_data_verve_dir().join("service-runtime")
+    } else {
+        std::env::temp_dir().join(format!("verve-service-runtime-{}", std::process::id()))
+    }
+}
+
+/// Default persistent log file path for `verve-service` on Windows.
+pub(crate) fn default_service_log_path() -> PathBuf {
+    windows_program_data_verve_dir()
+        .join("logs")
+        .join("verve-service.log")
+}
+
+fn is_running_as_system_or_elevated() -> bool {
+    current_process_user_sid()
+        .map(|sid| sid == LOCAL_SYSTEM_SID)
+        .unwrap_or(false)
+}
+
+/// Returns `true` if `path` is a symbolic link, junction, or other Windows reparse point.
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(_) => false,
+    }
+}
+
+/// Ensures `dir` exists as a non-reparse directory, applying SYSTEM+Admins DACL when creating
+/// under `%ProgramData%` or running as `LocalSystem`.
+pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
+    if is_reparse_or_symlink(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to use reparse/symlink directory '{}'",
+                dir.display()
+            ),
+        ));
+    }
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let apply_hardened_acl = is_running_as_system_or_elevated()
+        || normalize_windows_path(dir)
+            .starts_with(&normalize_windows_path(&windows_program_data_verve_dir()));
+
+    if apply_hardened_acl && let Ok(sd) = PipeSecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL) {
+        let wide = wide_null(dir.as_os_str());
+        let mut sa = sd.security_attributes();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a live descriptor.
+        let created = unsafe { CreateDirectoryW(wide.as_ptr(), &raw mut sa) };
+        if created != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() && !is_reparse_or_symlink(dir)
+        {
+            return Ok(());
+        }
+        // Fall through to standard creation if running unprivileged in tests.
+        tracing::debug!(
+            dir = %dir.display(),
+            error = %err,
+            "CreateDirectoryW with protected SDDL fell back to std::fs::create_dir_all"
+        );
+    }
+
+    std::fs::create_dir_all(dir)
+}
+
+/// Configures platform-specific child spawn flags and Named Pipe SDDL for Mihomo on Windows.
 pub(crate) fn configure_kernel_command(cmd: &mut Command) {
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    cmd.env("LISTEN_NAMEDPIPE_SDDL", MIHOMO_PIPE_SDDL);
+}
+
+/// Attempts to deliver a graceful `CTRL_BREAK_EVENT` to a child process group on Windows.
+///
+/// Returns `true` only if Win32 reported that the control event was delivered.
+pub(crate) fn request_graceful_stop(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: Sending `CTRL_BREAK_EVENT` to an isolated `CREATE_NEW_PROCESS_GROUP` child PID.
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 }
+}
+
+/// Queries the normalized executable path and 100ns creation timestamp of a live Windows process.
+pub(crate) fn query_process_identity(pid: u32) -> Option<(String, u64)> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    let guard = OwnedHandle(raw);
+
+    let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+    let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+    let mut user: FILETIME = unsafe { std::mem::zeroed() };
+    // SAFETY: Valid process handle and FILETIME output pointers.
+    let times_ok = unsafe {
+        GetProcessTimes(
+            guard.0,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    if times_ok == 0 {
+        return None;
+    }
+    let creation_time =
+        (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+
+    let mut buf = vec![0u16; 1024];
+    let mut len = u32::try_from(buf.len()).unwrap_or(1024);
+    // SAFETY: `buf` has capacity `len` UTF-16 code units.
+    let name_ok = unsafe { QueryFullProcessImageNameW(guard.0, 0, buf.as_mut_ptr(), &raw mut len) };
+    if name_ok == 0 || len == 0 {
+        return None;
+    }
+    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+    Some((normalize_windows_path(Path::new(&path_str)), creation_time))
+}
+
+/// Captures the Win32 100ns process creation timestamp for `pid` for orphan verification.
+pub(crate) fn current_process_creation_time(pid: u32) -> Option<u64> {
+    query_process_identity(pid).map(|(_, ts)| ts)
+}
+
+/// Verifies `pid` still refers to the recorded executable (and creation time) before terminating it.
+pub(crate) fn terminate_verified_orphan(
+    pid: u32,
+    expected_exe: &str,
+    expected_creation_time: Option<u64>,
+) -> bool {
+    let Some((actual_exe, actual_creation)) = query_process_identity(pid) else {
+        return false;
+    };
+    let expected_norm = normalize_windows_path(Path::new(expected_exe));
+    if actual_exe != expected_norm {
+        tracing::info!(
+            pid,
+            actual = %actual_exe,
+            expected = %expected_norm,
+            "skipping orphan termination because PID was reused by another executable"
+        );
+        return false;
+    }
+    if let Some(expected_ts) = expected_creation_time
+        && expected_ts != actual_creation
+    {
+        tracing::info!(
+            pid,
+            actual_ts = actual_creation,
+            expected_ts,
+            "skipping orphan termination because process creation timestamp changed"
+        );
+        return false;
+    }
+
+    // SAFETY: Opening verified orphan process handle for termination.
+    let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if raw.is_null() {
+        tracing::warn!(
+            pid,
+            error = %io::Error::last_os_error(),
+            "failed to open orphaned kernel process for termination"
+        );
+        return false;
+    }
+    let guard = OwnedHandle(raw);
+    // SAFETY: `guard.0` is an owned process handle with `PROCESS_TERMINATE`.
+    let terminated = unsafe { TerminateProcess(guard.0, 1) != 0 };
+    if !terminated {
+        tracing::warn!(
+            pid,
+            error = %io::Error::last_os_error(),
+            "TerminateProcess failed for orphaned kernel process"
+        );
+    }
+    terminated
 }
 
 /// Returns `true` when `canon_path` lies inside an unprivileged user-writable Windows location
 /// (such as `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`, `%TEMP%`, `%TMP%`, `%PUBLIC%`,
 /// `\Users\`, or `\Windows\Temp\`).
-///
-/// Running an unpinned binary from these locations under `NT AUTHORITY\SYSTEM` would enable
-/// local privilege escalation (LPE) unless explicitly pinned via `--allow-sha256`.
 pub(crate) fn is_unprivileged_user_writable_path(canon_path: &Path) -> bool {
     let normalized = normalize_windows_path(canon_path);
 
@@ -100,7 +363,7 @@ pub(crate) fn is_unprivileged_user_writable_path(canon_path: &Path) -> bool {
     false
 }
 
-fn normalize_windows_path(path: &Path) -> String {
+pub(crate) fn normalize_windows_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
     let stripped = raw
         .strip_prefix(r"\\?\UNC\")
@@ -162,7 +425,6 @@ impl KillOnCloseJob {
 
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         let mut returned_len: u32 = 0;
-        // SAFETY: `self.0` is an owned valid job handle and `info` is sized for the query class.
         let ok = unsafe {
             QueryInformationJobObject(
                 self.0,
@@ -193,7 +455,6 @@ impl KillOnCloseJob {
 
         let mut buf: PidListBuffer = unsafe { std::mem::zeroed() };
         let mut returned_len: u32 = 0;
-        // SAFETY: `self.0` is an owned valid job handle and `buf` is large enough for 16 PIDs.
         let ok = unsafe {
             QueryInformationJobObject(
                 self.0,
@@ -208,8 +469,6 @@ impl KillOnCloseJob {
             return Err(io::Error::last_os_error());
         }
         let count = (buf.header.NumberOfProcessIdsInList as usize).min(16);
-        // SAFETY: `ProcessIdList` in `JOBOBJECT_BASIC_PROCESS_ID_LIST` is a trailing flexible
-        // array member backed by `PidListBuffer` with 16 `usize` slots total.
         let pids = unsafe { std::slice::from_raw_parts(buf.header.ProcessIdList.as_ptr(), count) };
         Ok(pids.contains(&(pid as usize)))
     }
@@ -229,9 +488,9 @@ impl Drop for KillOnCloseJob {
 pub(crate) struct WindowsPeerCredentials {
     /// Client OS process ID reported by `GetNamedPipeClientProcessId`.
     pub(crate) pid: u32,
-    /// String form of the client process token's user SID (for example `S-1-5-21-...`).
+    /// String form of the client process/impersonation token's user SID.
     pub(crate) user_sid: String,
-    /// Whether the client process token runs inside an AppContainer sandbox.
+    /// Whether the client token runs inside an AppContainer sandbox.
     pub(crate) is_app_container: bool,
 }
 
@@ -257,6 +516,17 @@ impl Drop for LocalAllocBuf {
     }
 }
 
+struct ImpersonationGuard;
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: Reverts thread impersonation acquired via `ImpersonateNamedPipeClient`.
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
+}
+
 /// Owned Win32 `SECURITY_DESCRIPTOR` parsed from an SDDL string.
 pub(crate) struct PipeSecurityDescriptor {
     raw: PSECURITY_DESCRIPTOR,
@@ -270,10 +540,7 @@ unsafe impl Sync for PipeSecurityDescriptor {}
 impl PipeSecurityDescriptor {
     /// Parses `sddl` via `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
     pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
-        let wide: Vec<u16> = OsStr::new(sddl)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let wide = wide_null(OsStr::new(sddl));
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated UTF-16 and `sd` receives the allocated descriptor.
         let ok = unsafe {
@@ -310,7 +577,12 @@ impl Drop for PipeSecurityDescriptor {
     }
 }
 
-/// Builds the strict protected Windows SDDL applied to the `verve-service` Named Pipe.
+/// Builds the hardened protected Windows SDDL applied to the `verve-service` Named Pipe.
+///
+/// Uses explicit access mask `0x0012019b` (`FILE_GENERIC_READ | FILE_WRITE_DATA |
+/// FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA` without `FILE_CREATE_PIPE_INSTANCE`) for
+/// Authenticated Users (`AU`) so unprivileged clients (including RDP/non-interactive sessions)
+/// can communicate without being able to squat/hijack the pipe.
 pub(crate) fn build_pipe_sddl(owner_sid: Option<&str>) -> String {
     let mut sddl = String::from("D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)");
     if let Some(sid) = owner_sid
@@ -322,7 +594,9 @@ pub(crate) fn build_pipe_sddl(owner_sid: Option<&str>) -> String {
         sddl.push_str(sid);
         sddl.push(')');
     }
-    sddl.push_str("(A;;GRGW;;;IU)");
+    sddl.push_str("(A;;");
+    sddl.push_str(HARDENED_PIPE_CLIENT_ACCESS_HEX);
+    sddl.push_str(";;;AU)");
     sddl
 }
 
@@ -331,19 +605,29 @@ pub(crate) fn is_windows_peer_authorized(server_sid: &str, peer: &WindowsPeerCre
     if peer.pid == 0 || peer.is_app_container {
         return false;
     }
-    if peer.user_sid.is_empty()
-        || peer.user_sid == ANONYMOUS_LOGON_SID
-        || peer.user_sid.ends_with("-501")
+    let sid = peer.user_sid.as_str();
+    if sid.is_empty()
+        || sid == ANONYMOUS_LOGON_SID
+        || sid == LOCAL_SERVICE_SID
+        || sid == NETWORK_SERVICE_SID
+        || sid == IIS_IUSRS_SID
+        || sid.ends_with("-501")
+        || sid.starts_with("S-1-5-80-")
+        || sid.starts_with("S-1-5-82-")
+        || sid.starts_with("S-1-5-90-")
     {
         return false;
     }
-    if peer.user_sid == server_sid {
+    if sid == server_sid {
         return true;
     }
     if server_sid == LOCAL_SYSTEM_SID {
-        return peer.user_sid.starts_with("S-1-5-");
+        return sid.starts_with("S-1-5-21-")
+            || sid.starts_with("S-1-12-1-")
+            || sid == BUILTIN_ADMINS_SID
+            || sid == LOCAL_SYSTEM_SID;
     }
-    peer.user_sid == LOCAL_SYSTEM_SID
+    sid == LOCAL_SYSTEM_SID
 }
 
 /// Returns the string SID of the current process's user token.
@@ -355,6 +639,11 @@ pub(crate) fn current_process_user_sid() -> io::Result<String> {
 }
 
 /// Inspects the connected client PID and token credentials for a Windows Named Pipe server handle.
+///
+/// Prefers `ImpersonateNamedPipeClient` + `OpenThreadToken` to inspect the exact pipe connection
+/// token. If called before the first read (when Windows returns `ERROR_CANNOT_IMPERSONATE`), falls
+/// back to `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` and re-verifies the pipe client PID
+/// afterward to eliminate PID-reuse races.
 pub(crate) fn inspect_pipe_peer_credentials(
     pipe_handle: RawHandle,
 ) -> io::Result<WindowsPeerCredentials> {
@@ -371,14 +660,55 @@ pub(crate) fn inspect_pipe_peer_credentials(
         ));
     }
 
-    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` opens a read-only process handle for token query.
+    // Attempt direct pipe token impersonation first.
+    // SAFETY: `pipe_handle` is a live connected server pipe handle.
+    let imp_ok = unsafe { ImpersonateNamedPipeClient(pipe_handle as HANDLE) };
+    if imp_ok != 0 {
+        let _revert = ImpersonationGuard;
+        let mut thread_token: HANDLE = std::ptr::null_mut();
+        // SAFETY: Opening the impersonation token of the current thread with `OpenAsSelf = TRUE`.
+        let tok_ok =
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut thread_token) };
+        if tok_ok != 0 && !thread_token.is_null() {
+            let token_guard = OwnedHandle(thread_token);
+            let (user_sid, is_app_container) = query_token_info(token_guard.0)?;
+            return Ok(WindowsPeerCredentials {
+                pid: client_pid,
+                user_sid,
+                is_app_container,
+            });
+        }
+    } else {
+        let imp_err = io::Error::last_os_error();
+        if imp_err.raw_os_error() != Some(ERROR_CANNOT_IMPERSONATE as i32) {
+            tracing::debug!(
+                pid = client_pid,
+                error = %imp_err,
+                "ImpersonateNamedPipeClient failed; falling back to verified process token query"
+            );
+        }
+    }
+
+    // Fallback when pipe has not received its first byte yet (`ERROR_CANNOT_IMPERSONATE`).
+    // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` opens a read-only process handle.
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid) };
     if proc_handle.is_null() {
         return Err(io::Error::last_os_error());
     }
     let proc_guard = OwnedHandle(proc_handle);
-
     let (user_sid, is_app_container) = query_process_token_info(proc_guard.0)?;
+
+    // Re-check pipe client PID to ensure the handle still belongs to the same process.
+    let mut verify_pid: u32 = 0;
+    let verify_ok =
+        unsafe { GetNamedPipeClientProcessId(pipe_handle as HANDLE, &raw mut verify_pid) };
+    if verify_ok == 0 || verify_pid != client_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "named pipe client PID changed during credential inspection",
+        ));
+    }
+
     Ok(WindowsPeerCredentials {
         pid: client_pid,
         user_sid,
@@ -394,11 +724,14 @@ fn query_process_token_info(process: HANDLE) -> io::Result<(String, bool)> {
         return Err(io::Error::last_os_error());
     }
     let token = OwnedHandle(token_raw);
+    query_token_info(token.0)
+}
 
+fn query_token_info(token: HANDLE) -> io::Result<(String, bool)> {
     let mut needed: u32 = 0;
     // SAFETY: Initial size query with null buffer returns required byte count in `needed`.
     unsafe {
-        GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &raw mut needed);
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &raw mut needed);
     }
     if needed == 0 {
         return Err(io::Error::last_os_error());
@@ -409,7 +742,7 @@ fn query_process_token_info(process: HANDLE) -> io::Result<(String, bool)> {
     // SAFETY: `aligned_buf` has `align_of::<usize>()` alignment and at least `needed` bytes.
     let info_ok = unsafe {
         GetTokenInformation(
-            token.0,
+            token,
             TokenUser,
             aligned_buf.as_mut_ptr().cast(),
             needed,
@@ -444,7 +777,7 @@ fn query_process_token_info(process: HANDLE) -> io::Result<(String, bool)> {
     // SAFETY: `app_container_flag` is a valid `u32` output buffer for `TokenIsAppContainer`.
     let ac_ok = unsafe {
         GetTokenInformation(
-            token.0,
+            token,
             TokenIsAppContainer,
             (&raw mut app_container_flag).cast(),
             u32::try_from(std::mem::size_of::<u32>()).expect("u32 size fits in u32"),
@@ -471,7 +804,512 @@ pub(crate) fn create_secured_pipe_server(
     unsafe { opts.create_with_security_attributes_raw(endpoint, (&raw mut sa).cast()) }
 }
 
-static WINDOWS_SERVICE_CONFIG: OnceLock<StdMutex<Option<(String, SecurityPolicy)>>> =
+/// Atomically replaces `dest` with `staged`, displacing a locked target to `*.displaced` if needed.
+pub(crate) fn replace_file_with_displace(staged: &Path, dest: &Path) -> io::Result<()> {
+    let staged_w = wide_null(staged.as_os_str());
+    let dest_w = wide_null(dest.as_os_str());
+    // SAFETY: Both wide paths are NUL-terminated UTF-16 buffers alive for the call.
+    let ok = unsafe {
+        MoveFileExW(
+            staged_w.as_ptr(),
+            dest_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+
+    let first_err = io::Error::last_os_error();
+    let os_code = first_err.raw_os_error();
+    let is_locked = os_code == Some(ERROR_ACCESS_DENIED as i32)
+        || os_code == Some(ERROR_SHARING_VIOLATION as i32);
+    if !is_locked || !dest.exists() {
+        return Err(first_err);
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let displaced = dest.with_extension(format!("exe.{ts}.displaced"));
+    let displaced_w = wide_null(displaced.as_os_str());
+    // SAFETY: Moving a running/locked executable to a sibling `*.displaced` name is permitted on Windows.
+    let displace_ok = unsafe {
+        MoveFileExW(
+            dest_w.as_ptr(),
+            displaced_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if displace_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let retry_ok = unsafe {
+        MoveFileExW(
+            staged_w.as_ptr(),
+            dest_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if retry_ok == 0 {
+        let retry_err = io::Error::last_os_error();
+        // Best-effort restore displaced original on failure.
+        let _ = unsafe {
+            MoveFileExW(
+                displaced_w.as_ptr(),
+                dest_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING,
+            )
+        };
+        return Err(retry_err);
+    }
+
+    Ok(())
+}
+
+/// Removes leftover `*.displaced` files from previous locked-EXE upgrades.
+pub(crate) fn sweep_displaced_binaries(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(".displaced"))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn stage_service_binary(current_exe: &Path) -> io::Result<PathBuf> {
+    let service_dir = windows_program_data_verve_dir().join("service");
+    ensure_protected_dir(&service_dir)?;
+    sweep_displaced_binaries(&service_dir);
+
+    let dest = service_dir.join("verve-service.exe");
+    let same_file = match (
+        std::fs::canonicalize(current_exe),
+        std::fs::canonicalize(&dest),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same_file {
+        return Ok(to_spawn_path(&dest));
+    }
+
+    let staged = service_dir.join(format!("verve-service.exe.staging.{}", std::process::id()));
+    std::fs::copy(current_exe, &staged)?;
+    if let Err(err) = replace_file_with_displace(&staged, &dest) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err);
+    }
+    Ok(to_spawn_path(&dest))
+}
+
+/// Adds or refreshes the Windows Defender Firewall inbound allow rule for a Mihomo binary path.
+pub(crate) fn ensure_mihomo_firewall_rule(mihomo_bin: &Path) {
+    let clean = to_spawn_path(mihomo_bin);
+    if !clean.is_file() {
+        return;
+    }
+    let program_arg = format!("program={}", clean.display());
+    let name_arg = format!("name={WINDOWS_FIREWALL_RULE_NAME}");
+
+    let _ = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &name_arg,
+            "dir=in",
+            "action=allow",
+            "profile=any",
+            &program_arg,
+            "enable=yes",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {
+            tracing::info!(
+                program = %clean.display(),
+                rule = WINDOWS_FIREWALL_RULE_NAME,
+                "configured Windows Firewall inbound allow rule for Mihomo"
+            );
+        }
+        Ok(status) => {
+            tracing::warn!(
+                program = %clean.display(),
+                code = ?status.code(),
+                "netsh advfirewall add rule exited non-zero"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                program = %clean.display(),
+                error = %err,
+                "failed to execute netsh for Windows Firewall rule"
+            );
+        }
+    }
+}
+
+/// Removes the managed Windows Defender Firewall rule during uninstall.
+pub(crate) fn remove_mihomo_firewall_rule() {
+    let name_arg = format!("name={WINDOWS_FIREWALL_RULE_NAME}");
+    let _ = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn is_service_not_found(err: &windows_service::Error) -> bool {
+    matches!(
+        err,
+        windows_service::Error::Winapi(io_err)
+            if io_err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32)
+    )
+}
+
+fn is_service_already_running(err: &windows_service::Error) -> bool {
+    matches!(
+        err,
+        windows_service::Error::Winapi(io_err)
+            if io_err.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32)
+    )
+}
+
+fn stop_service_and_wait(service: &Service, name: &str, timeout: Duration) {
+    let Ok(status) = service.query_status() else {
+        return;
+    };
+    if status.current_state == ServiceState::Stopped {
+        return;
+    }
+    if status.current_state != ServiceState::StopPending
+        && let Err(err) = service.stop()
+    {
+        tracing::debug!(service = name, error = %err, "pre-operation service.stop() returned error");
+    }
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match service.query_status() {
+            Ok(st) if st.current_state == ServiceState::Stopped => return,
+            Ok(_) => std::thread::sleep(Duration::from_millis(200)),
+            Err(_) => return,
+        }
+    }
+    tracing::warn!(
+        service = name,
+        "timed out waiting for Windows service to reach Stopped state"
+    );
+}
+
+fn cleanup_legacy_services(manager: &WinServiceManager) {
+    for legacy_name in WINDOWS_LEGACY_SERVICE_NAMES {
+        match manager.open_service(
+            legacy_name,
+            ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+        ) {
+            Ok(service) => {
+                tracing::info!(
+                    legacy_service = legacy_name,
+                    "stopping and deleting legacy Windows service"
+                );
+                stop_service_and_wait(&service, legacy_name, SERVICE_STOP_POLL_TIMEOUT);
+                if let Err(err) = service.delete() {
+                    tracing::warn!(
+                        legacy_service = legacy_name,
+                        error = %err,
+                        "failed to delete legacy Windows service"
+                    );
+                }
+            }
+            Err(err) if is_service_not_found(&err) => {}
+            Err(err) => {
+                tracing::warn!(
+                    legacy_service = legacy_name,
+                    error = %err,
+                    "failed to inspect legacy Windows service"
+                );
+            }
+        }
+    }
+}
+
+fn configure_service_recovery(service: &Service) {
+    let actions = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(10),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(30),
+            },
+        ]),
+    };
+    if let Err(err) = service.update_failure_actions(actions) {
+        tracing::warn!(error = %err, "failed to set Windows service failure recovery actions");
+    }
+    if let Err(err) = service.set_failure_actions_on_non_crash_failures(true) {
+        tracing::warn!(
+            error = %err,
+            "failed to enable Windows service recovery on non-crash failures"
+        );
+    }
+}
+
+fn wait_for_service_ipc_ready(endpoint: &str, timeout: Duration) -> Result<(), CliError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let endpoint = endpoint.to_owned();
+    rt.block_on(async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_err: Option<String> = None;
+
+        while tokio::time::Instant::now() < deadline {
+            match ClientOptions::new().open(&endpoint) {
+                Ok(mut client) => {
+                    let handshake = IpcRequest::Handshake {
+                        client_proto_ver: PROTOCOL_VERSION,
+                    };
+                    let probe = tokio::time::timeout(Duration::from_secs(2), async {
+                        write_frame(&mut client, &handshake).await?;
+                        read_frame::<_, IpcResponse>(&mut client).await
+                    })
+                    .await;
+                    match probe {
+                        Ok(Ok(Some(IpcResponse::HandshakeAck { .. }))) => {
+                            return Ok(());
+                        }
+                        Ok(Ok(other)) => {
+                            last_err = Some(format!("unexpected handshake reply: {other:?}"));
+                        }
+                        Ok(Err(err)) => {
+                            last_err = Some(err.to_string());
+                        }
+                        Err(_) => {
+                            last_err = Some("handshake probe timed out".into());
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        Err(CliError::ServiceManager(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "installed service '{WINDOWS_SERVICE_NAME}' did not become ready at '{endpoint}' within {}s (last error: {})",
+                timeout.as_secs(),
+                last_err.unwrap_or_else(|| "unknown".into())
+            ),
+        )))
+    })
+}
+
+/// Idempotently installs or upgrades `verve-service` in Windows SCM, migrates legacy services,
+/// stages the binary into `%ProgramData%\Verve\service`, configures failure recovery & firewall,
+/// starts the service, and verifies IPC readiness.
+pub(crate) fn install_windows_service(
+    ipc_endpoint: Option<String>,
+    trusted_dirs: Vec<PathBuf>,
+    allowed_sha256_hex: Vec<String>,
+    runtime_dir: Option<PathBuf>,
+    log_file: Option<PathBuf>,
+) -> Result<(), CliError> {
+    let current_exe = std::env::current_exe()?;
+    let manager = WinServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+
+    // 1. Clean up legacy service names (`io.verve.verve-service`, `VerveService`).
+    cleanup_legacy_services(&manager);
+
+    // 2. If canonical `verve-service` already exists, stop it before staging new binary.
+    let existing = match manager.open_service(WINDOWS_SERVICE_NAME, ServiceAccess::ALL_ACCESS) {
+        Ok(service) => {
+            tracing::info!(
+                service = WINDOWS_SERVICE_NAME,
+                "existing service detected; stopping before upgrade/reconfigure"
+            );
+            stop_service_and_wait(&service, WINDOWS_SERVICE_NAME, SERVICE_STOP_POLL_TIMEOUT);
+            Some(service)
+        }
+        Err(err) if is_service_not_found(&err) => None,
+        Err(err) => return Err(CliError::WindowsService(err)),
+    };
+
+    // 3. Stage service binary into protected `%ProgramData%\Verve\service\verve-service.exe`.
+    let staged_program = stage_service_binary(&current_exe)?;
+
+    // Ensure the install directory hosting `verve-service.exe` (e.g. `C:\Program Files\Verve`) is
+    // included in `trusted_dirs` if non-user-writable and not already present.
+    let mut effective_trusted = Vec::new();
+    for dir in trusted_dirs {
+        let clean = to_spawn_path(&dir);
+        if !effective_trusted.contains(&clean) {
+            effective_trusted.push(clean);
+        }
+    }
+    if let Some(exe_dir) = current_exe.parent() {
+        let clean_exe_dir = to_spawn_path(exe_dir);
+        if !is_unprivileged_user_writable_path(&clean_exe_dir)
+            && !effective_trusted.contains(&clean_exe_dir)
+        {
+            effective_trusted.push(clean_exe_dir);
+        }
+    }
+
+    let mut launch_arguments: Vec<OsString> = vec![OsString::from("--windows-service")];
+    let effective_endpoint = ipc_endpoint
+        .clone()
+        .unwrap_or_else(verve_protocol::default_service_endpoint);
+    if let Some(endpoint) = ipc_endpoint {
+        launch_arguments.push(OsString::from("--ipc-endpoint"));
+        launch_arguments.push(OsString::from(endpoint));
+    }
+    for dir in &effective_trusted {
+        launch_arguments.push(OsString::from("--trusted-dir"));
+        launch_arguments.push(dir.as_os_str().to_os_string());
+    }
+    for hex in allowed_sha256_hex {
+        let trimmed = hex.trim();
+        if !trimmed.is_empty() {
+            launch_arguments.push(OsString::from("--allow-sha256"));
+            launch_arguments.push(OsString::from(trimmed));
+        }
+    }
+    if let Some(rt_dir) = runtime_dir {
+        launch_arguments.push(OsString::from("--runtime-dir"));
+        launch_arguments.push(to_spawn_path(&rt_dir).into_os_string());
+    }
+    if let Some(log_path) = log_file {
+        launch_arguments.push(OsString::from("--log-file"));
+        launch_arguments.push(to_spawn_path(&log_path).into_os_string());
+    }
+
+    let service_info = ServiceInfo {
+        name: OsString::from(WINDOWS_SERVICE_NAME),
+        display_name: OsString::from(WINDOWS_SERVICE_DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: staged_program,
+        launch_arguments,
+        dependencies: Vec::new(),
+        account_name: None, // NT AUTHORITY\SYSTEM
+        account_password: None,
+    };
+
+    let service = match existing {
+        Some(svc) => {
+            svc.change_config(&service_info)?;
+            svc
+        }
+        None => manager.create_service(&service_info, ServiceAccess::ALL_ACCESS)?,
+    };
+
+    let _ = service.set_description(WINDOWS_SERVICE_DESCRIPTION);
+    configure_service_recovery(&service);
+
+    // Best-effort Windows Firewall inbound allow rule for any approved Mihomo binary found.
+    for dir in &effective_trusted {
+        for candidate in ["mihomo.exe", "verge-mihomo.exe"] {
+            let bin = dir.join(candidate);
+            if bin.is_file() {
+                ensure_mihomo_firewall_rule(&bin);
+                break;
+            }
+        }
+    }
+
+    if let Err(err) = service.start(&[] as &[&OsStr])
+        && !is_service_already_running(&err)
+    {
+        return Err(CliError::WindowsService(err));
+    }
+
+    wait_for_service_ipc_ready(&effective_endpoint, SERVICE_READY_POLL_TIMEOUT)?;
+    tracing::info!(
+        service = WINDOWS_SERVICE_NAME,
+        endpoint = %effective_endpoint,
+        "installed and verified Windows privileged service"
+    );
+    Ok(())
+}
+
+/// Stops and uninstalls `verve-service` along with any legacy service names and firewall rule.
+pub(crate) fn uninstall_windows_service() -> Result<(), CliError> {
+    let manager = WinServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+
+    cleanup_legacy_services(&manager);
+    remove_mihomo_firewall_rule();
+
+    match manager.open_service(
+        WINDOWS_SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+    ) {
+        Ok(service) => {
+            stop_service_and_wait(&service, WINDOWS_SERVICE_NAME, SERVICE_STOP_POLL_TIMEOUT);
+            service.delete()?;
+            tracing::info!(
+                service = WINDOWS_SERVICE_NAME,
+                "uninstalled Windows service"
+            );
+            Ok(())
+        }
+        Err(err) if is_service_not_found(&err) => {
+            tracing::info!(
+                service = WINDOWS_SERVICE_NAME,
+                "Windows service already absent; uninstall succeeded idempotently"
+            );
+            Ok(())
+        }
+        Err(err) => Err(CliError::WindowsService(err)),
+    }
+}
+
+struct WindowsServiceLaunchConfig {
+    endpoint: String,
+    policy: SecurityPolicy,
+    runtime_dir: Option<PathBuf>,
+}
+
+static WINDOWS_SERVICE_CONFIG: OnceLock<StdMutex<Option<WindowsServiceLaunchConfig>>> =
     OnceLock::new();
 
 define_windows_service!(ffi_service_main, windows_service_main);
@@ -480,9 +1318,14 @@ define_windows_service!(ffi_service_main, windows_service_main);
 pub(crate) fn run_windows_service(
     endpoint: String,
     policy: SecurityPolicy,
+    runtime_dir: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let slot = WINDOWS_SERVICE_CONFIG.get_or_init(|| StdMutex::new(None));
-    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some((endpoint, policy));
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(WindowsServiceLaunchConfig {
+        endpoint,
+        policy,
+        runtime_dir,
+    });
     service_dispatcher::start(WINDOWS_SERVICE_NAME, ffi_service_main)?;
     Ok(())
 }
@@ -493,24 +1336,52 @@ fn windows_service_main(_arguments: Vec<OsString>) {
     }
 }
 
+fn set_status_best_effort(
+    handle: ServiceStatusHandle,
+    state: ServiceState,
+    controls: ServiceControlAccept,
+    exit_code: ServiceExitCode,
+    wait_hint: Duration,
+) -> Result<(), windows_service::Error> {
+    handle.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: controls,
+        exit_code,
+        checkpoint: 0,
+        wait_hint,
+        process_id: None,
+    })
+}
+
 fn run_service_inner() -> Result<(), CliError> {
-    let (endpoint, policy) = WINDOWS_SERVICE_CONFIG
+    let launch = WINDOWS_SERVICE_CONFIG
         .get()
         .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).take())
-        .unwrap_or_else(|| {
-            (
-                verve_protocol::default_service_endpoint(),
-                SecurityPolicy::default(),
-            )
+        .unwrap_or_else(|| WindowsServiceLaunchConfig {
+            endpoint: verve_protocol::default_service_endpoint(),
+            policy: SecurityPolicy::default(),
+            runtime_dir: None,
         });
 
     let shutdown = ShutdownSignal::new();
     let handler_shutdown = shutdown.clone();
+    let handle_slot: Arc<StdMutex<Option<ServiceStatusHandle>>> = Arc::new(StdMutex::new(None));
+    let handler_slot = Arc::clone(&handle_slot);
 
     let status_handle =
         service_control_handler::register(WINDOWS_SERVICE_NAME, move |control_event| {
             match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
+                    if let Some(handle) = *handler_slot.lock().unwrap_or_else(|p| p.into_inner()) {
+                        let _ = set_status_best_effort(
+                            handle,
+                            ServiceState::StopPending,
+                            ServiceControlAccept::empty(),
+                            ServiceExitCode::Win32(0),
+                            Duration::from_secs(10),
+                        );
+                    }
                     handler_shutdown.trigger();
                     ServiceControlHandlerResult::NoError
                 }
@@ -519,22 +1390,62 @@ fn run_service_inner() -> Result<(), CliError> {
             }
         })?;
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
+    *handle_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(status_handle);
+
+    // Report StartPending BEFORE creating Tokio runtime or binding the Named Pipe.
+    set_status_best_effort(
+        status_handle,
+        ServiceState::StartPending,
+        ServiceControlAccept::empty(),
+        ServiceExitCode::Win32(0),
+        Duration::from_secs(10),
+    )?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let server_result = rt.block_on(async move {
-        let supervisor = Arc::new(Mutex::new(ServiceSupervisor::new(policy)));
-        let res = run_ipc_server(&endpoint, Arc::clone(&supervisor), shutdown).await;
+        let mut sup = ServiceSupervisor::with_runtime_dir(launch.policy, launch.runtime_dir);
+        tracing::info!(
+            endpoint = %launch.endpoint,
+            runtime_dir = %sup.runtime_dir().display(),
+            "starting Windows SCM verve-service IPC server"
+        );
+        sup.cleanup_orphaned_kernel();
+        let supervisor = Arc::new(Mutex::new(sup));
+
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let ready_handle = status_handle;
+        let ready_watcher = tokio::spawn(async move {
+            if ready_rx.await.is_ok()
+                && let Err(err) = set_status_best_effort(
+                    ready_handle,
+                    ServiceState::Running,
+                    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                    ServiceExitCode::Win32(0),
+                    Duration::default(),
+                )
+            {
+                tracing::error!(error = %err, "failed to report ServiceState::Running to SCM");
+            }
+        });
+
+        let res = run_ipc_server_with_ready(
+            &launch.endpoint,
+            Arc::clone(&supervisor),
+            shutdown,
+            Some(ready_tx),
+        )
+        .await;
+
+        let _ = ready_watcher.await;
+        let _ = set_status_best_effort(
+            status_handle,
+            ServiceState::StopPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::Win32(0),
+            Duration::from_secs(10),
+        );
         supervisor.lock().await.shutdown().await;
         res
     });
@@ -545,15 +1456,13 @@ fn run_service_inner() -> Result<(), CliError> {
         ServiceExitCode::ServiceSpecific(1)
     };
 
-    status_handle.set_service_status(ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Stopped,
-        controls_accepted: ServiceControlAccept::empty(),
+    set_status_best_effort(
+        status_handle,
+        ServiceState::Stopped,
+        ServiceControlAccept::empty(),
         exit_code,
-        checkpoint: 0,
-        wait_hint: Duration::default(),
-        process_id: None,
-    })?;
+        Duration::default(),
+    )?;
 
     server_result?;
     Ok(())

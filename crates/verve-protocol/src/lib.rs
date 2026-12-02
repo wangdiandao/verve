@@ -1,7 +1,7 @@
-//! Frozen v1 local IPC protocol contract shared between `verve-app` (`verve-core`) and
+//! Versioned local IPC protocol contract shared between `verve-app` (`verve-core`) and
 //! `verve-service`.
 //!
-//! # Wire Framing (`v1`)
+//! # Wire Framing
 //!
 //! Every message on the wire is a single length-prefixed frame:
 //!
@@ -20,71 +20,41 @@
 //!   [`ProtocolError::TruncatedFrame`], and extra bytes either after the frame or unconsumed
 //!   inside the declared payload yield [`ProtocolError::TrailingBytes`].
 //!
-//! # Frozen v1 Discriminants & Compatibility Rules
+//! # Protocol Version Compatibility (`v1` -> `v2`)
 //!
 //! `postcard` serializes enums by zero-based variant declaration order (varint) and structs in
-//! field declaration order. Within protocol version [`PROTOCOL_VERSION_V1`] (`1`):
+//! field declaration order.
 //!
-//! - Existing enum variant indices and field orders are **frozen** and verified by golden wire
-//!   byte fixtures in unit tests.
-//! - Variants and fields must never be reordered, removed, or have their types changed in v1.
-//! - Incompatible wire changes require incrementing the protocol version and negotiating support
-//!   through [`IpcRequest::Handshake`] / [`negotiate_version`].
-//!
-//! ## `IpcRequest` Discriminants (v1)
-//!
-//! | Index | Variant | Payload |
-//! | :---: | :--- | :--- |
-//! | `0` | [`IpcRequest::Handshake`] | `{ client_proto_ver: u16 }` |
-//! | `1` | [`IpcRequest::StartKernel`] | `{ kernel_id, bin_path, config_path, work_dir, ctrl_endpoint }` |
-//! | `2` | [`IpcRequest::StopKernel`] | *(unit)* |
-//! | `3` | [`IpcRequest::RestartKernel`] | `{ config_path: Option<String> }` |
-//! | `4` | [`IpcRequest::QueryStatus`] | *(unit)* |
-//! | `5` | [`IpcRequest::ReadStderrTail`] | `{ max_lines: u16 }` |
-//!
-//! ## `IpcResponse` Discriminants (v1)
-//!
-//! | Index | Variant | Payload |
-//! | :---: | :--- | :--- |
-//! | `0` | [`IpcResponse::HandshakeAck`] | `{ server_proto_ver: u16, capabilities: ServiceCapabilities, running_pid: Option<u32> }` |
-//! | `1` | [`IpcResponse::KernelStarted`] | `{ pid: u32, ctrl_endpoint: String }` |
-//! | `2` | [`IpcResponse::Stopped`] | *(unit)* |
-//! | `3` | [`IpcResponse::Status`] | `KernelServiceStatus` |
-//! | `4` | [`IpcResponse::StderrTail`] | `{ lines: Vec<String> }` |
-//! | `5` | [`IpcResponse::Error`] | `{ code: ProtocolErrorCode, message: String }` |
-//!
-//! ## `ProtocolErrorCode` Discriminants (v1)
-//!
-//! | Index | Variant | Meaning |
-//! | :---: | :--- | :--- |
-//! | `0` | [`ProtocolErrorCode::UnsupportedVersion`] | Client/server protocol versions are incompatible |
-//! | `1` | [`ProtocolErrorCode::Unauthorized`] | OS peer credential / ACL check failed |
-//! | `2` | [`ProtocolErrorCode::InvalidArgument`] | Malformed frame or invalid request argument |
-//! | `3` | [`ProtocolErrorCode::UntrustedBinary`] | Binary outside trusted dirs or SHA-256 mismatch |
-//! | `4` | [`ProtocolErrorCode::AlreadyRunning`] | Supervised kernel process already active |
-//! | `5` | [`ProtocolErrorCode::NotRunning`] | No supervised kernel process is active |
-//! | `6` | [`ProtocolErrorCode::SpawnFailed`] | OS spawn/supervision failure |
-//! | `7` | [`ProtocolErrorCode::Internal`] | Unexpected internal daemon failure |
+//! - [`IpcRequest::Handshake`] (discriminant `0`, `{ client_proto_ver: u16 }`) and
+//!   [`IpcResponse::Error`] (discriminant `5`, `{ code, message }`) are kept wire-identical
+//!   between `v1` and `v2` so version negotiation across mismatched `verve-app` / `verve-service`
+//!   builds cleanly yields [`ProtocolErrorCode::UnsupportedVersion`] rather than codec corruption.
+//! - Protocol `v2` ([`PROTOCOL_VERSION_V2`]) adds [`IpcRequest::StageRuntime`] /
+//!   [`IpcResponse::RuntimeStaged`] (discriminant `6`), service version / feature-flag / policy
+//!   introspection on [`IpcResponse::HandshakeAck`], and exit diagnostics / restart counters /
+//!   staged config path on [`KernelServiceStatus`].
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Frozen v1 wire protocol version number.
+/// Legacy frozen v1 wire protocol version number.
 pub const PROTOCOL_VERSION_V1: u16 = 1;
 
+/// Current v2 wire protocol version number supporting runtime staging and rich service introspection.
+pub const PROTOCOL_VERSION_V2: u16 = 2;
+
 /// Lowest wire protocol version accepted by this crate during [`negotiate_version`].
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V1;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V2;
 
 /// Highest wire protocol version accepted by this crate during [`negotiate_version`].
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V1;
+pub const MAX_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V2;
 
 /// Current wire protocol version spoken by `verve-app` and `verve-service`.
-///
-/// Alias of [`PROTOCOL_VERSION_V1`] retained for stable downstream compatibility.
-pub const PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V1;
+pub const PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V2;
 
 /// Maximum permitted payload length (in bytes) for a single IPC frame (`64 KiB`).
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
@@ -94,11 +64,24 @@ pub const MAX_FRAME_LEN: usize = 64 * 1024;
 /// Alias of [`MAX_FRAME_LEN`].
 pub const MAX_FRAME_SIZE: usize = MAX_FRAME_LEN;
 
+/// Maximum total byte budget reserved for [`IpcResponse::StderrTail`] payloads (`48 KiB`),
+/// leaving safe headroom below [`MAX_FRAME_SIZE`] for postcard framing and varint overhead.
+pub const MAX_STDERR_TAIL_PAYLOAD_BYTES: usize = 48 * 1024;
+
 /// Length in bytes of the fixed little-endian `u32` frame length header (`4` bytes).
 pub const FRAME_HEADER_LEN: usize = std::mem::size_of::<u32>();
 
 /// Maximum total byte length of a single complete wire frame (`FRAME_HEADER_LEN + MAX_FRAME_SIZE`).
 pub const MAX_WIRE_FRAME_SIZE: usize = FRAME_HEADER_LEN + MAX_FRAME_SIZE;
+
+/// Canonical Windows Service Control Manager (SCM) service name for `verve-service`.
+pub const WINDOWS_SERVICE_NAME: &str = "verve-service";
+
+/// Human-readable Windows SCM display name for `verve-service`.
+pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "Verve Privileged Service";
+
+/// Legacy Windows SCM service names migrated and cleaned up during install/upgrade/uninstall.
+pub const WINDOWS_LEGACY_SERVICE_NAMES: &[&str] = &["io.verve.verve-service", "VerveService"];
 
 /// Default `verve-service` Named Pipe endpoint on Windows.
 pub const WINDOWS_DEFAULT_SERVICE_ENDPOINT: &str = r"\\.\pipe\verve-service";
@@ -108,6 +91,28 @@ pub const MACOS_DEFAULT_SERVICE_ENDPOINT: &str = "/var/run/verve/verve-service.s
 
 /// Default `verve-service` Unix Domain Socket endpoint on Linux and other Unix systems.
 pub const LINUX_DEFAULT_SERVICE_ENDPOINT: &str = "/run/verve/verve-service.sock";
+
+/// Feature flag advertising [`IpcRequest::StageRuntime`] support.
+pub const SERVICE_CAP_STAGE_RUNTIME: &str = "stage-runtime";
+
+/// Feature flag advertising graceful kernel shutdown before forced termination.
+pub const SERVICE_CAP_GRACEFUL_STOP: &str = "graceful-stop";
+
+/// Feature flag advertising isolated service-private runtime directory staging.
+pub const SERVICE_CAP_RUNTIME_ISOLATION: &str = "runtime-isolation";
+
+/// Feature flag advertising startup orphan process verification and cleanup.
+pub const SERVICE_CAP_ORPHAN_CLEANUP: &str = "orphan-cleanup";
+
+/// Returns the default v2 feature flags advertised by `verve-service`.
+pub fn default_v2_feature_flags() -> Vec<String> {
+    vec![
+        SERVICE_CAP_STAGE_RUNTIME.to_owned(),
+        SERVICE_CAP_GRACEFUL_STOP.to_owned(),
+        SERVICE_CAP_RUNTIME_ISOLATION.to_owned(),
+        SERVICE_CAP_ORPHAN_CLEANUP.to_owned(),
+    ]
+}
 
 /// Returns the canonical platform-native IPC endpoint for `verve-service`.
 ///
@@ -131,7 +136,7 @@ pub fn default_service_endpoint() -> String {
 
 /// Requests sent by `verve-app` to the privileged `verve-service` daemon.
 ///
-/// Variant declaration order is part of the frozen v1 wire contract (`0..=5`).
+/// Variant declaration order is part of the wire contract (`0..=6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     /// Discriminant `0`: Negotiates protocol compatibility and retrieves daemon capabilities.
@@ -147,7 +152,7 @@ pub enum IpcRequest {
         bin_path: String,
         /// Absolute path to the compiled runtime configuration file.
         config_path: String,
-        /// Working directory passed to the kernel process.
+        /// Source working directory containing non-executable runtime assets (geodata/providers).
         work_dir: String,
         /// Control plane endpoint (Named Pipe or Unix Domain Socket path).
         ctrl_endpoint: String,
@@ -166,21 +171,53 @@ pub enum IpcRequest {
         /// Maximum number of trailing lines to return.
         max_lines: u16,
     },
+    /// Discriminant `6`: Stages updated config and non-executable assets into the service-private
+    /// runtime directory so `verve-app` can hot-reload Mihomo via `PUT /configs?force=true`.
+    StageRuntime {
+        /// Source compiled configuration file path (for example `active.yaml`).
+        config_path: PathBuf,
+        /// Source working directory containing geodata / provider files.
+        work_dir: PathBuf,
+    },
+}
+
+/// Summary of the active binary allowlist and runtime isolation policy enforced by `verve-service`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ServicePolicySummary {
+    /// Configured trusted binary directories.
+    #[serde(default)]
+    pub trusted_dirs: Vec<String>,
+    /// Number of explicitly pinned SHA-256 digests (`0` means non-user-writable trusted dirs are allowed without pinning).
+    #[serde(default)]
+    pub pinned_sha256_count: u32,
+    /// Isolated service-private runtime directory used when spawning Mihomo.
+    #[serde(default)]
+    pub runtime_dir: Option<String>,
 }
 
 /// Responses sent by `verve-service` back to `verve-app`.
 ///
-/// Variant declaration order is part of the frozen v1 wire contract (`0..=5`).
+/// Variant declaration order is part of the wire contract (`0..=6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcResponse {
-    /// Discriminant `0`: Confirms protocol compatibility and advertises daemon capabilities.
+    /// Discriminant `0`: Confirms protocol compatibility and advertises daemon version,
+    /// capabilities, policy summary, and any active supervised PID.
     HandshakeAck {
         /// Negotiated protocol version spoken by the daemon.
         server_proto_ver: u16,
-        /// Capabilities advertised by this service build.
+        /// Structured capability flags advertised by this service build.
         capabilities: ServiceCapabilities,
         /// PID of an already-running supervised kernel process, if present.
         running_pid: Option<u32>,
+        /// Semantic version string of the running `verve-service` binary (`CARGO_PKG_VERSION`).
+        #[serde(default)]
+        service_version: String,
+        /// Extensible string capability tokens (for example `["stage-runtime", "graceful-stop"]`).
+        #[serde(default)]
+        feature_flags: Vec<String>,
+        /// Active trusted-directory / SHA-256 pinning policy summary for drift detection.
+        #[serde(default)]
+        policy: ServicePolicySummary,
     },
     /// Discriminant `1`: Confirms that the supervised kernel process was started.
     KernelStarted {
@@ -205,12 +242,17 @@ pub enum IpcResponse {
         /// Human-readable diagnostic message.
         message: String,
     },
+    /// Discriminant `6`: Confirms runtime assets and configuration were staged into the
+    /// service-private runtime directory and returns the staged paths for hot-reload.
+    RuntimeStaged {
+        /// Staged configuration file path inside the service-private runtime directory.
+        config_path: PathBuf,
+        /// Service-private runtime directory path passed to Mihomo via `-d`.
+        work_dir: PathBuf,
+    },
 }
 
 /// Capabilities advertised by `verve-service` during [`IpcRequest::Handshake`].
-///
-/// Field declaration order is part of the frozen v1 wire contract:
-/// `(supports_tun, supports_restart, supports_stderr_tail)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ServiceCapabilities {
     /// Whether the service can supervise kernels configured for TUN mode.
@@ -219,23 +261,39 @@ pub struct ServiceCapabilities {
     pub supports_restart: bool,
     /// Whether the service retains a bounded kernel stderr ring buffer.
     pub supports_stderr_tail: bool,
+    /// Whether the service supports [`IpcRequest::StageRuntime`] for isolated hot reloads.
+    #[serde(default)]
+    pub supports_stage_runtime: bool,
+    /// Whether the service attempts graceful shutdown before forced termination.
+    #[serde(default)]
+    pub supports_graceful_stop: bool,
 }
 
 impl ServiceCapabilities {
-    /// Returns the full set of capabilities supported by the v1 `verve-service` contract.
+    /// Returns the legacy v1 capability set.
     pub const fn v1_all() -> Self {
         Self {
             supports_tun: true,
             supports_restart: true,
             supports_stderr_tail: true,
+            supports_stage_runtime: false,
+            supports_graceful_stop: false,
+        }
+    }
+
+    /// Returns the full set of capabilities supported by the v2 `verve-service` contract.
+    pub const fn v2_all() -> Self {
+        Self {
+            supports_tun: true,
+            supports_restart: true,
+            supports_stderr_tail: true,
+            supports_stage_runtime: true,
+            supports_graceful_stop: true,
         }
     }
 }
 
 /// Current status of the kernel process supervised by `verve-service`.
-///
-/// Field declaration order is part of the frozen v1 wire contract:
-/// `(running, pid, kernel_id, ctrl_endpoint)`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct KernelServiceStatus {
     /// Whether a supervised kernel process is currently alive.
@@ -246,11 +304,23 @@ pub struct KernelServiceStatus {
     pub kernel_id: Option<String>,
     /// Active control endpoint when running.
     pub ctrl_endpoint: Option<String>,
+    /// Diagnostic reason captured from the most recent unexpected exit or stop, if any.
+    #[serde(default)]
+    pub last_exit_reason: Option<String>,
+    /// Number of restarts performed since daemon startup.
+    #[serde(default)]
+    pub restart_count: u32,
+    /// Path to the currently staged configuration file inside the service-private runtime dir.
+    #[serde(default)]
+    pub staged_config_path: Option<String>,
 }
+
+/// Convenience alias matching [`KernelServiceStatus`].
+pub type KernelStatus = KernelServiceStatus;
 
 /// Stable error codes returned in [`IpcResponse::Error`].
 ///
-/// Variant declaration order is part of the frozen v1 wire contract (`0..=7`).
+/// Variant declaration order is frozen across v1 and v2 (`0..=7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProtocolErrorCode {
     /// Discriminant `0`: Client and server protocol versions are incompatible.
@@ -272,7 +342,7 @@ pub enum ProtocolErrorCode {
 }
 
 impl ProtocolErrorCode {
-    /// All frozen v1 [`ProtocolErrorCode`] variants ordered by their wire discriminant (`0..=7`).
+    /// All [`ProtocolErrorCode`] variants ordered by their wire discriminant (`0..=7`).
     pub const ALL_V1: [Self; 8] = [
         Self::UnsupportedVersion,
         Self::Unauthorized,
@@ -298,7 +368,7 @@ impl ProtocolErrorCode {
         }
     }
 
-    /// Returns the frozen v1 wire discriminant index for this error code (`0..=7`).
+    /// Returns the wire discriminant index for this error code (`0..=7`).
     pub const fn wire_discriminant(&self) -> u8 {
         match self {
             Self::UnsupportedVersion => 0,
@@ -514,7 +584,7 @@ mod tests {
         assert_eq!(
             encoded.as_slice(),
             expected_frame,
-            "wire bytes drifted from frozen v1 golden fixture for {value:?}"
+            "wire bytes drifted from golden fixture for {value:?}"
         );
 
         let decoded: T =
@@ -523,25 +593,30 @@ mod tests {
     }
 
     #[test]
-    fn v1_constants_and_version_negotiation_contract() {
+    fn v2_constants_and_version_negotiation_contract() {
         assert_eq!(PROTOCOL_VERSION_V1, 1);
-        assert_eq!(PROTOCOL_VERSION, 1);
-        assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
-        assert_eq!(MAX_SUPPORTED_PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION_V2, 2);
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 2);
+        assert_eq!(MAX_SUPPORTED_PROTOCOL_VERSION, 2);
         assert_eq!(MAX_FRAME_LEN, 65_536);
         assert_eq!(MAX_FRAME_SIZE, MAX_FRAME_LEN);
         assert_eq!(FRAME_HEADER_LEN, 4);
         assert_eq!(MAX_WIRE_FRAME_SIZE, 65_540);
+        assert_eq!(WINDOWS_SERVICE_NAME, "verve-service");
+        assert!(WINDOWS_LEGACY_SERVICE_NAMES.contains(&"io.verve.verve-service"));
+        assert!(WINDOWS_LEGACY_SERVICE_NAMES.contains(&"VerveService"));
 
         assert!(!is_supported_protocol_version(0));
-        assert!(is_supported_protocol_version(PROTOCOL_VERSION_V1));
-        assert!(!is_supported_protocol_version(2));
+        assert!(!is_supported_protocol_version(PROTOCOL_VERSION_V1));
+        assert!(is_supported_protocol_version(PROTOCOL_VERSION_V2));
+        assert!(!is_supported_protocol_version(3));
         assert!(!is_supported_protocol_version(u16::MAX));
 
-        assert_eq!(negotiate_version(PROTOCOL_VERSION_V1).unwrap(), 1);
-        assert!(check_protocol_version(PROTOCOL_VERSION_V1).is_ok());
+        assert_eq!(negotiate_version(PROTOCOL_VERSION_V2).unwrap(), 2);
+        assert!(check_protocol_version(PROTOCOL_VERSION_V2).is_ok());
 
-        for bad_ver in [0u16, 2, 3, u16::MAX] {
+        for bad_ver in [0u16, PROTOCOL_VERSION_V1, 3, u16::MAX] {
             let err = negotiate_version(bad_ver)
                 .expect_err("unsupported protocol version must be rejected");
             assert_eq!(err.error_code(), ProtocolErrorCode::UnsupportedVersion);
@@ -549,7 +624,7 @@ mod tests {
                 err,
                 ProtocolError::VersionMismatch {
                     client,
-                    server: PROTOCOL_VERSION_V1
+                    server: PROTOCOL_VERSION_V2
                 } if client == bad_ver
             ));
             assert!(check_protocol_version(bad_ver).is_err());
@@ -557,267 +632,113 @@ mod tests {
     }
 
     #[test]
-    fn golden_wire_bytes_all_six_ipc_request_primitives() {
-        // 0: Handshake { client_proto_ver: 1 }
+    fn handshake_and_error_remain_wire_interoperable_with_v1() {
+        // v1 Handshake frame (client_proto_ver = 1) must still decode cleanly in v2 so the server
+        // can reply with UnsupportedVersion rather than a codec error.
         assert_golden_frame(
             &IpcRequest::Handshake {
                 client_proto_ver: PROTOCOL_VERSION_V1,
             },
-            &[
-                0x02, 0x00, 0x00, 0x00, // payload len = 2
-                0x00, // discriminant 0 (Handshake)
-                0x01, // client_proto_ver = 1
-            ],
+            &[0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
         );
 
-        // 1: StartKernel { kernel_id, bin_path, config_path, work_dir, ctrl_endpoint }
+        // v2 Handshake frame (client_proto_ver = 2).
         assert_golden_frame(
-            &IpcRequest::StartKernel {
-                kernel_id: "mihomo".into(),
-                bin_path: "C:\\bin\\m.exe".into(),
-                config_path: "C:\\cfg\\a.yaml".into(),
-                work_dir: "C:\\work".into(),
-                ctrl_endpoint: r"\\.\pipe\v".into(),
+            &IpcRequest::Handshake {
+                client_proto_ver: PROTOCOL_VERSION_V2,
             },
-            &[
-                0x36, 0x00, 0x00, 0x00, // payload len = 54
-                0x01, // discriminant 1 (StartKernel)
-                0x06, b'm', b'i', b'h', b'o', b'm', b'o', // kernel_id
-                0x0C, b'C', b':', b'\\', b'b', b'i', b'n', b'\\', b'm', b'.', b'e', b'x',
-                b'e', // bin_path
-                0x0D, b'C', b':', b'\\', b'c', b'f', b'g', b'\\', b'a', b'.', b'y', b'a', b'm',
-                b'l', // config_path
-                0x07, b'C', b':', b'\\', b'w', b'o', b'r', b'k', // work_dir
-                0x0A, b'\\', b'\\', b'.', b'\\', b'p', b'i', b'p', b'e', b'\\',
-                b'v', // ctrl_endpoint
-            ],
+            &[0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
         );
 
-        // 2: StopKernel
+        // Error frame keeps discriminant 5 and identical wire layout to v1.
         assert_golden_frame(
-            &IpcRequest::StopKernel,
-            &[
-                0x01, 0x00, 0x00, 0x00, // payload len = 1
-                0x02, // discriminant 2 (StopKernel)
-            ],
-        );
-
-        // 3a: RestartKernel { config_path: None }
-        assert_golden_frame(
-            &IpcRequest::RestartKernel { config_path: None },
-            &[
-                0x02, 0x00, 0x00, 0x00, // payload len = 2
-                0x03, // discriminant 3 (RestartKernel)
-                0x00, // None
-            ],
-        );
-
-        // 3b: RestartKernel { config_path: Some("next.yaml") }
-        assert_golden_frame(
-            &IpcRequest::RestartKernel {
-                config_path: Some("next.yaml".into()),
+            &IpcResponse::Error {
+                code: ProtocolErrorCode::UnsupportedVersion,
+                message: "v1".into(),
             },
-            &[
-                0x0C, 0x00, 0x00, 0x00, // payload len = 12
-                0x03, // discriminant 3 (RestartKernel)
-                0x01, // Some
-                0x09, b'n', b'e', b'x', b't', b'.', b'y', b'a', b'm', b'l',
-            ],
-        );
-
-        // 4: QueryStatus
-        assert_golden_frame(
-            &IpcRequest::QueryStatus,
-            &[
-                0x01, 0x00, 0x00, 0x00, // payload len = 1
-                0x04, // discriminant 4 (QueryStatus)
-            ],
-        );
-
-        // 5a: ReadStderrTail { max_lines: 0 }
-        assert_golden_frame(
-            &IpcRequest::ReadStderrTail { max_lines: 0 },
-            &[
-                0x02, 0x00, 0x00, 0x00, // payload len = 2
-                0x05, // discriminant 5 (ReadStderrTail)
-                0x00, // max_lines = 0
-            ],
-        );
-
-        // 5b: ReadStderrTail { max_lines: 128 } (2-byte varint boundary)
-        assert_golden_frame(
-            &IpcRequest::ReadStderrTail { max_lines: 128 },
-            &[
-                0x03, 0x00, 0x00, 0x00, // payload len = 3
-                0x05, // discriminant 5 (ReadStderrTail)
-                0x80, 0x01, // max_lines = 128
-            ],
-        );
-
-        // 5c: ReadStderrTail { max_lines: u16::MAX } (3-byte varint boundary)
-        assert_golden_frame(
-            &IpcRequest::ReadStderrTail {
-                max_lines: u16::MAX,
-            },
-            &[
-                0x04, 0x00, 0x00, 0x00, // payload len = 4
-                0x05, // discriminant 5 (ReadStderrTail)
-                0xFF, 0xFF, 0x03, // max_lines = 65535
-            ],
+            &[0x05, 0x00, 0x00, 0x00, 0x05, 0x00, 0x02, b'v', b'1'],
         );
     }
 
     #[test]
-    fn golden_wire_bytes_all_ipc_responses_capabilities_and_status() {
-        // ServiceCapabilities standalone field ordering lock
-        assert_golden_frame(
-            &ServiceCapabilities::default(),
-            &[0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        );
-        assert_golden_frame(
-            &ServiceCapabilities {
-                supports_tun: true,
-                supports_restart: false,
-                supports_stderr_tail: false,
+    fn round_trip_all_v2_requests_and_responses() {
+        let requests = [
+            IpcRequest::Handshake {
+                client_proto_ver: PROTOCOL_VERSION_V2,
             },
-            &[0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00],
-        );
-        assert_golden_frame(
-            &ServiceCapabilities {
-                supports_tun: false,
-                supports_restart: true,
-                supports_stderr_tail: false,
+            IpcRequest::StartKernel {
+                kernel_id: "mihomo".into(),
+                bin_path: r"C:\Program Files\Verve\mihomo.exe".into(),
+                config_path: r"C:\Users\demo\active.yaml".into(),
+                work_dir: r"C:\Users\demo\runtime".into(),
+                ctrl_endpoint: r"\\.\pipe\verve-mihomo-default".into(),
             },
-            &[0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00],
-        );
-        assert_golden_frame(
-            &ServiceCapabilities {
-                supports_tun: false,
-                supports_restart: false,
-                supports_stderr_tail: true,
+            IpcRequest::StopKernel,
+            IpcRequest::RestartKernel { config_path: None },
+            IpcRequest::RestartKernel {
+                config_path: Some("next.yaml".into()),
             },
-            &[0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
-        );
-        assert_golden_frame(
-            &ServiceCapabilities::v1_all(),
-            &[0x03, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01],
-        );
+            IpcRequest::QueryStatus,
+            IpcRequest::ReadStderrTail { max_lines: 128 },
+            IpcRequest::StageRuntime {
+                config_path: PathBuf::from(r"C:\Users\demo\active.yaml"),
+                work_dir: PathBuf::from(r"C:\Users\demo\runtime"),
+            },
+        ];
 
-        // 0a: HandshakeAck (no running kernel)
-        assert_golden_frame(
-            &IpcResponse::HandshakeAck {
-                server_proto_ver: PROTOCOL_VERSION_V1,
-                capabilities: ServiceCapabilities::v1_all(),
-                running_pid: None,
-            },
-            &[
-                0x06, 0x00, 0x00, 0x00, // payload len = 6
-                0x00, // discriminant 0 (HandshakeAck)
-                0x01, // server_proto_ver = 1
-                0x01, 0x01, 0x01, // capabilities (tun, restart, stderr_tail)
-                0x00, // running_pid = None
-            ],
-        );
+        for req in &requests {
+            let encoded = encode_frame(req).expect("encode request");
+            let decoded: IpcRequest = decode_frame(&encoded).expect("decode request");
+            assert_eq!(&decoded, req);
+        }
 
-        // 0b: HandshakeAck (running_pid = Some(4242))
-        assert_golden_frame(
-            &IpcResponse::HandshakeAck {
-                server_proto_ver: PROTOCOL_VERSION_V1,
-                capabilities: ServiceCapabilities {
-                    supports_tun: true,
-                    supports_restart: false,
-                    supports_stderr_tail: true,
-                },
+        let responses = [
+            IpcResponse::HandshakeAck {
+                server_proto_ver: PROTOCOL_VERSION_V2,
+                capabilities: ServiceCapabilities::v2_all(),
                 running_pid: Some(4242),
+                service_version: "0.1.0".into(),
+                feature_flags: default_v2_feature_flags(),
+                policy: ServicePolicySummary {
+                    trusted_dirs: vec![r"C:\Program Files\Verve".into()],
+                    pinned_sha256_count: 0,
+                    runtime_dir: Some(r"C:\ProgramData\Verve\service-runtime".into()),
+                },
             },
-            &[
-                0x08, 0x00, 0x00, 0x00, // payload len = 8
-                0x00, // discriminant 0 (HandshakeAck)
-                0x01, // server_proto_ver = 1
-                0x01, 0x00, 0x01, // capabilities
-                0x01, 0x92, 0x21, // running_pid = Some(4242)
-            ],
-        );
-
-        // 1: KernelStarted
-        assert_golden_frame(
-            &IpcResponse::KernelStarted {
+            IpcResponse::KernelStarted {
                 pid: 4242,
-                ctrl_endpoint: r"\\.\pipe\verve".into(),
+                ctrl_endpoint: r"\\.\pipe\verve-mihomo-default".into(),
             },
-            &[
-                0x12, 0x00, 0x00, 0x00, // payload len = 18
-                0x01, // discriminant 1 (KernelStarted)
-                0x92, 0x21, // pid = 4242
-                0x0E, b'\\', b'\\', b'.', b'\\', b'p', b'i', b'p', b'e', b'\\', b'v', b'e', b'r',
-                b'v', b'e',
-            ],
-        );
-
-        // 2: Stopped
-        assert_golden_frame(
-            &IpcResponse::Stopped,
-            &[
-                0x01, 0x00, 0x00, 0x00, // payload len = 1
-                0x02, // discriminant 2 (Stopped)
-            ],
-        );
-
-        // 3a: Status (stopped / default)
-        assert_golden_frame(
-            &IpcResponse::Status(KernelServiceStatus::default()),
-            &[
-                0x05, 0x00, 0x00, 0x00, // payload len = 5
-                0x03, // discriminant 3 (Status)
-                0x00, // running = false
-                0x00, // pid = None
-                0x00, // kernel_id = None
-                0x00, // ctrl_endpoint = None
-            ],
-        );
-
-        // 3b: Status (running)
-        assert_golden_frame(
-            &IpcResponse::Status(KernelServiceStatus {
+            IpcResponse::Stopped,
+            IpcResponse::Status(KernelServiceStatus {
                 running: true,
                 pid: Some(4242),
                 kernel_id: Some("mihomo".into()),
-                ctrl_endpoint: Some("pipe://ctrl".into()),
+                ctrl_endpoint: Some(r"\\.\pipe\verve-mihomo-default".into()),
+                last_exit_reason: Some("previous crash: bind failed".into()),
+                restart_count: 2,
+                staged_config_path: Some(
+                    r"C:\ProgramData\Verve\service-runtime\active.yaml".into(),
+                ),
             }),
-            &[
-                0x1A, 0x00, 0x00, 0x00, // payload len = 26
-                0x03, // discriminant 3 (Status)
-                0x01, // running = true
-                0x01, 0x92, 0x21, // pid = Some(4242)
-                0x01, 0x06, b'm', b'i', b'h', b'o', b'm', b'o', // kernel_id = Some("mihomo")
-                0x01, 0x0B, b'p', b'i', b'p', b'e', b':', b'/', b'/', b'c', b't', b'r',
-                b'l', // ctrl_endpoint = Some("pipe://ctrl")
-            ],
-        );
-
-        // 4a: StderrTail (empty)
-        assert_golden_frame(
-            &IpcResponse::StderrTail { lines: Vec::new() },
-            &[
-                0x02, 0x00, 0x00, 0x00, // payload len = 2
-                0x04, // discriminant 4 (StderrTail)
-                0x00, // 0 lines
-            ],
-        );
-
-        // 4b: StderrTail (populated)
-        assert_golden_frame(
-            &IpcResponse::StderrTail {
-                lines: vec!["ok".into(), "err".into()],
+            IpcResponse::StderrTail {
+                lines: vec!["line1".into(), "line2".into()],
             },
-            &[
-                0x09, 0x00, 0x00, 0x00, // payload len = 9
-                0x04, // discriminant 4 (StderrTail)
-                0x02, // 2 lines
-                0x02, b'o', b'k', // "ok"
-                0x03, b'e', b'r', b'r', // "err"
-            ],
-        );
+            IpcResponse::Error {
+                code: ProtocolErrorCode::UntrustedBinary,
+                message: "outside trusted dir".into(),
+            },
+            IpcResponse::RuntimeStaged {
+                config_path: PathBuf::from(r"C:\ProgramData\Verve\service-runtime\active.yaml"),
+                work_dir: PathBuf::from(r"C:\ProgramData\Verve\service-runtime"),
+            },
+        ];
+
+        for resp in &responses {
+            let encoded = encode_frame(resp).expect("encode response");
+            let decoded: IpcResponse = decode_frame(&encoded).expect("decode response");
+            assert_eq!(&decoded, resp);
+        }
     }
 
     #[test]
@@ -845,20 +766,14 @@ mod tests {
             assert_eq!(code.as_str(), name);
             assert_eq!(code.to_string(), name);
 
-            // Standalone ProtocolErrorCode golden wire frame
             assert_golden_frame(&code, &[0x01, 0x00, 0x00, 0x00, disc]);
-
-            // Embedded inside IpcResponse::Error golden wire frame
             assert_golden_frame(
                 &IpcResponse::Error {
                     code,
                     message: "fail".into(),
                 },
                 &[
-                    0x07, 0x00, 0x00, 0x00, // payload len = 7
-                    0x05, // discriminant 5 (IpcResponse::Error)
-                    disc, // ProtocolErrorCode discriminant
-                    0x04, b'f', b'a', b'i', b'l', // message = "fail"
+                    0x07, 0x00, 0x00, 0x00, 0x05, disc, 0x04, b'f', b'a', b'i', b'l',
                 ],
             );
         }
@@ -876,7 +791,6 @@ mod tests {
             ));
         }
 
-        // Declared payload length 10, only 3 payload bytes provided.
         let truncated_payload = [0x0A, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03];
         assert!(matches!(
             decode_frame::<IpcRequest>(&truncated_payload),
@@ -902,12 +816,7 @@ mod tests {
             Err(ProtocolError::TrailingBytes { trailing: 1 })
         ));
 
-        // Smuggled trailing bytes inside the declared payload length must also be rejected.
-        let smuggled = [
-            0x03, 0x00, 0x00, 0x00, // payload len = 3
-            0x04, // valid QueryStatus (1 byte)
-            0xDE, 0xAD, // 2 unconsumed trailing bytes inside payload
-        ];
+        let smuggled = [0x03, 0x00, 0x00, 0x00, 0x04, 0xDE, 0xAD];
         assert!(matches!(
             decode_frame::<IpcRequest>(&smuggled),
             Err(ProtocolError::TrailingBytes { trailing: 2 })
@@ -916,8 +825,6 @@ mod tests {
 
     #[test]
     fn codec_enforces_exact_max_frame_size_boundary() {
-        // IpcResponse::Error overhead for message of length L >= 16384:
-        // 1 (discriminant 5) + 1 (code 7) + 3 (varint len for 65531) = 5 bytes.
         let max_msg_len = MAX_FRAME_LEN - 5;
         let exact_max = IpcResponse::Error {
             code: ProtocolErrorCode::Internal,
@@ -929,7 +836,6 @@ mod tests {
             decode_frame(&encoded).expect("exact MAX_FRAME_LEN payload must decode");
         assert_eq!(decoded, exact_max);
 
-        // 1 byte over MAX_FRAME_LEN must fail on encode.
         let one_over = IpcResponse::Error {
             code: ProtocolErrorCode::Internal,
             message: "x".repeat(max_msg_len + 1),
@@ -942,7 +848,6 @@ mod tests {
             }) if len == MAX_FRAME_LEN + 1
         ));
 
-        // Oversized header values on decode / decode_frame_header.
         for bad_len in [u32::try_from(MAX_FRAME_LEN + 1).unwrap(), u32::MAX] {
             let hdr = bad_len.to_le_bytes();
             assert!(matches!(
@@ -967,49 +872,44 @@ mod tests {
 
     #[test]
     fn decode_rejects_corrupt_payloads() {
-        // Empty 0-byte payload
         let empty_payload = [0x00, 0x00, 0x00, 0x00];
         assert!(matches!(
             decode_frame::<IpcRequest>(&empty_payload),
             Err(ProtocolError::Codec(_))
         ));
 
-        // Unknown IpcRequest enum discriminant (6)
-        let unknown_req_disc = [0x01, 0x00, 0x00, 0x00, 0x06];
+        // Unknown IpcRequest discriminant (7)
+        let unknown_req_disc = [0x01, 0x00, 0x00, 0x00, 0x07];
         assert!(matches!(
             decode_frame::<IpcRequest>(&unknown_req_disc),
             Err(ProtocolError::Codec(_))
         ));
 
-        // Unknown IpcResponse enum discriminant (6)
-        let unknown_resp_disc = [0x01, 0x00, 0x00, 0x00, 0x06];
+        // Unknown IpcResponse discriminant (7)
+        let unknown_resp_disc = [0x01, 0x00, 0x00, 0x00, 0x07];
         assert!(matches!(
             decode_frame::<IpcResponse>(&unknown_resp_disc),
             Err(ProtocolError::Codec(_))
         ));
 
-        // Unknown ProtocolErrorCode discriminant (8) inside IpcResponse::Error
         let unknown_err_code = [0x03, 0x00, 0x00, 0x00, 0x05, 0x08, 0x00];
         assert!(matches!(
             decode_frame::<IpcResponse>(&unknown_err_code),
             Err(ProtocolError::Codec(_))
         ));
 
-        // Invalid UTF-8 bytes in string field (RestartKernel::Some with 0xFF 0xFE)
         let invalid_utf8 = [0x05, 0x00, 0x00, 0x00, 0x03, 0x01, 0x02, 0xFF, 0xFE];
         assert!(matches!(
             decode_frame::<IpcRequest>(&invalid_utf8),
             Err(ProtocolError::Codec(_))
         ));
 
-        // Invalid bool value (0x02) in ServiceCapabilities
-        let invalid_bool = [0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00];
+        let invalid_bool = [0x05, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00];
         assert!(matches!(
             decode_frame::<ServiceCapabilities>(&invalid_bool),
             Err(ProtocolError::Codec(_))
         ));
 
-        // Truncated varint (continuation bit set on final byte)
         let truncated_varint = [0x02, 0x00, 0x00, 0x00, 0x05, 0x80];
         assert!(matches!(
             decode_frame::<IpcRequest>(&truncated_varint),

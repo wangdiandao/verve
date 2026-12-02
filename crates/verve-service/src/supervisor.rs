@@ -1,22 +1,111 @@
-//! Anti-zombie kernel process supervisor and IPC request dispatcher.
+//! Anti-zombie kernel process supervisor, isolated runtime staging, orphan cleanup,
+//! and IPC request dispatcher.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use verve_protocol::{
-    IpcRequest, IpcResponse, KernelServiceStatus, MAX_SUPPORTED_PROTOCOL_VERSION,
-    MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolErrorCode, ServiceCapabilities, negotiate_version,
+    IpcRequest, IpcResponse, KernelServiceStatus, MAX_STDERR_TAIL_PAYLOAD_BYTES,
+    MAX_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolErrorCode,
+    ServiceCapabilities, default_v2_feature_flags, negotiate_version,
 };
 
 use crate::allowlist::{SecurityPolicy, ValidatedStartArgs};
 
 /// Default bounded capacity of retained stderr lines.
 const STDERR_RING_CAPACITY: usize = 256;
+
+/// Maximum UTF-8 byte length stored per single stderr line before truncation.
+const MAX_STDERR_LINE_BYTES: usize = 2048;
+
+/// Maximum config file size allowed during runtime staging (32 MiB).
+const MAX_STAGED_CONFIG_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum individual asset file size copied during runtime staging (64 MiB).
+const MAX_STAGED_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of asset files staged per `stage_runtime_assets` call.
+const MAX_STAGED_ASSET_FILES: usize = 512;
+
+/// Maximum recursion depth for allowlisted subdirectories during asset staging.
+const MAX_STAGED_SUBDIR_DEPTH: usize = 4;
+
+/// Threshold below which asset files are unconditionally overwritten on stage to keep
+/// rapid updates deterministic even within 1-second filesystem mtime granularity.
+const ALWAYS_COPY_THRESHOLD_BYTES: u64 = 256 * 1024;
+
+/// Brief post-spawn observation window to detect immediate kernel startup crashes and surface
+/// captured stderr directly in the `SpawnFailed` response.
+const EARLY_EXIT_CHECK_WINDOW: Duration = Duration::from_millis(150);
+
+/// Polling interval for early-exit and graceful-stop waits.
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Graceful stop timeout on Unix after sending `SIGTERM` before escalating to `SIGKILL`.
+#[cfg(unix)]
+const GRACEFUL_STOP_TIMEOUT_UNIX: Duration = Duration::from_secs(3);
+
+/// Graceful stop timeout on Windows after sending `CTRL_BREAK_EVENT` before `TerminateProcess`.
+#[cfg(windows)]
+const GRACEFUL_STOP_TIMEOUT_WINDOWS: Duration = Duration::from_millis(2500);
+
+/// Filename for the persisted orphan PID record inside the service-private runtime directory.
+const ORPHAN_PID_RECORD_FILE: &str = "runtime_pid.json";
+
+/// Monotonic counter keeping fallback temporary runtime directories unique per supervisor instance.
+static RUNTIME_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Non-executable asset file extensions permitted during runtime staging.
+const ALLOWED_ASSET_EXTENSIONS: &[&str] = &[
+    "mmdb", "metadb", "dat", "yaml", "yml", "txt", "mrs", "list", "json", "crt", "pem",
+];
+
+/// Executable or library extensions explicitly denied (defense-in-depth).
+const DENIED_ASSET_EXTENSIONS: &[&str] = &[
+    "dll", "exe", "sys", "bat", "cmd", "ps1", "vbs", "js", "scr", "com", "msi", "so", "dylib",
+    "sh", "py", "rb", "pl",
+];
+
+/// Allowlisted subdirectories staged recursively from caller `work_dir`.
+const ALLOWED_ASSET_SUBDIRS: &[&str] = &[
+    "providers",
+    "ruleset",
+    "rulesets",
+    "proxy_providers",
+    "rule_providers",
+    "geo",
+];
+
+/// Filenames skipped during top-level asset copy so service-managed state is preserved.
+const SKIPPED_TOP_LEVEL_FILES: &[&str] = &[
+    "cache.db",
+    "cache.db-wal",
+    "cache.db-shm",
+    ORPHAN_PID_RECORD_FILE,
+    "sysproxy_takeover.json",
+    "last_known_good.yaml",
+];
+
+/// Persisted identity of the supervised kernel child for safe startup orphan cleanup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct OrphanPidRecord {
+    /// OS process ID.
+    pub pid: u32,
+    /// Canonical/spawn-safe executable path of the kernel binary.
+    pub exe_path: PathBuf,
+    /// Unix epoch timestamp in milliseconds when the kernel was spawned.
+    pub started_at_unix_ms: u64,
+    /// Windows 64-bit `FILETIME` process creation timestamp (if available).
+    pub windows_creation_time: Option<u64>,
+}
 
 #[derive(Debug)]
 struct StderrRingBuffer {
@@ -36,27 +125,61 @@ impl StderrRingBuffer {
         if self.capacity == 0 {
             return;
         }
+        let bounded = truncate_utf8_line(line, MAX_STDERR_LINE_BYTES);
         if self.lines.len() >= self.capacity {
             self.lines.pop_front();
         }
-        self.lines.push_back(line);
+        self.lines.push_back(bounded);
     }
 
-    fn tail(&self, max_lines: usize) -> Vec<String> {
-        if max_lines == 0 || self.lines.is_empty() {
+    fn tail_bounded(&self, max_lines: usize, max_total_bytes: usize) -> Vec<String> {
+        if max_lines == 0 || max_total_bytes == 0 || self.lines.is_empty() {
             return Vec::new();
         }
-        let skip = self.lines.len().saturating_sub(max_lines);
-        self.lines.iter().skip(skip).cloned().collect()
+
+        let mut selected = Vec::new();
+        let mut total_bytes = 0usize;
+        for line in self.lines.iter().rev().take(max_lines) {
+            // Reserve 8 bytes per line for postcard length varint + vector framing overhead.
+            let line_cost = line.len().saturating_add(8);
+            if total_bytes.saturating_add(line_cost) > max_total_bytes {
+                if selected.is_empty() && max_total_bytes > 16 {
+                    let truncated = truncate_utf8_line(line.clone(), max_total_bytes - 16);
+                    selected.push(truncated);
+                }
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(line_cost);
+            selected.push(line.clone());
+        }
+        selected.reverse();
+        selected
     }
+}
+
+fn truncate_utf8_line(line: String, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    const SUFFIX: &str = "...[truncated]";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(line.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&line[..end]);
+    out.push_str(SUFFIX);
+    out
 }
 
 #[derive(Debug)]
 struct SupervisedChild {
     kernel_id: String,
     bin_path: PathBuf,
-    work_dir: PathBuf,
-    config_path: PathBuf,
+    source_work_dir: PathBuf,
+    source_config_path: PathBuf,
+    staged_config_path: PathBuf,
     ctrl_endpoint: String,
     pid: u32,
     child: Child,
@@ -72,24 +195,97 @@ struct SupervisedChild {
 #[derive(Debug)]
 pub struct ServiceSupervisor {
     policy: SecurityPolicy,
+    runtime_dir: PathBuf,
+    cleanup_runtime_dir_on_drop: bool,
     active: Option<SupervisedChild>,
     stderr_ring: Arc<Mutex<StderrRingBuffer>>,
+    last_exit_reason: Option<String>,
+    restart_count: u32,
+    staged_config_path: Option<PathBuf>,
+    #[cfg(windows)]
+    firewall_configured_bins: HashSet<PathBuf>,
 }
 
 impl ServiceSupervisor {
-    /// Creates a new supervisor enforcing `policy`.
+    /// Creates a new supervisor enforcing `policy` with a temporary runtime directory for tests.
+    #[cfg(test)]
     pub fn new(policy: SecurityPolicy) -> Self {
+        Self::with_runtime_dir(policy, None)
+    }
+
+    /// Creates a new supervisor enforcing `policy` and staging kernel runtime files into
+    /// `runtime_dir` (or the platform default protected runtime directory when `None`).
+    pub fn with_runtime_dir(policy: SecurityPolicy, runtime_dir: Option<PathBuf>) -> Self {
+        let (resolved_dir, cleanup_on_drop) = match runtime_dir {
+            Some(dir) => (dir, false),
+            None => default_or_fallback_runtime_dir(),
+        };
+
         Self {
             policy,
+            runtime_dir: resolved_dir,
+            cleanup_runtime_dir_on_drop: cleanup_on_drop,
             active: None,
             stderr_ring: Arc::new(Mutex::new(StderrRingBuffer::new(STDERR_RING_CAPACITY))),
+            last_exit_reason: None,
+            restart_count: 0,
+            staged_config_path: None,
+            #[cfg(windows)]
+            firewall_configured_bins: HashSet::new(),
         }
+    }
+
+    /// Returns the service-private runtime directory used for staged configs and kernel assets.
+    pub fn runtime_dir(&self) -> &Path {
+        &self.runtime_dir
+    }
+
+    /// Checks for a persisted `runtime_pid.json` left by a crashed service instance, verifies
+    /// process identity (PID + executable path + creation time), terminates any confirmed
+    /// orphaned kernel process, and removes the stale PID record.
+    pub fn cleanup_orphaned_kernel(&mut self) {
+        let record_path = self.orphan_pid_record_path();
+        let Ok(raw) = std::fs::read(&record_path) else {
+            return;
+        };
+        match serde_json::from_slice::<OrphanPidRecord>(&raw) {
+            Ok(record) => {
+                let exe_str = record.exe_path.to_string_lossy();
+                if crate::platform::terminate_verified_orphan(
+                    record.pid,
+                    &exe_str,
+                    record.windows_creation_time,
+                ) {
+                    tracing::warn!(
+                        pid = record.pid,
+                        exe = %record.exe_path.display(),
+                        "terminated orphaned kernel process from previous service session"
+                    );
+                } else {
+                    tracing::debug!(
+                        pid = record.pid,
+                        exe = %record.exe_path.display(),
+                        "stale orphan PID record no longer matched a live kernel process"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %record_path.display(),
+                    error = %err,
+                    "ignoring corrupt orphan PID record"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&record_path);
     }
 
     /// Handles a single decoded [`IpcRequest`] and produces an [`IpcResponse`].
     pub async fn handle_request(&mut self, request: IpcRequest) -> IpcResponse {
         match request {
-            IpcRequest::Handshake { client_proto_ver } => self.handle_handshake(client_proto_ver),
+            IpcRequest::Handshake { client_proto_ver } => {
+                self.handle_handshake(client_proto_ver).await
+            }
             IpcRequest::StartKernel {
                 kernel_id,
                 bin_path,
@@ -110,8 +306,12 @@ impl ServiceSupervisor {
             IpcRequest::RestartKernel { config_path } => {
                 self.handle_restart(config_path.as_deref()).await
             }
-            IpcRequest::QueryStatus => self.handle_query_status(),
+            IpcRequest::QueryStatus => self.handle_query_status().await,
             IpcRequest::ReadStderrTail { max_lines } => self.handle_read_stderr(max_lines),
+            IpcRequest::StageRuntime {
+                config_path,
+                work_dir,
+            } => self.handle_stage_runtime(&config_path, &work_dir),
         }
     }
 
@@ -120,31 +320,88 @@ impl ServiceSupervisor {
         if let Some(child) = self.active.take() {
             stop_child(child).await;
         }
+        self.remove_orphan_pid_record();
     }
 
-    fn reap_if_exited(&mut self) {
-        let exited = match self.active.as_mut() {
-            Some(entry) => matches!(entry.child.try_wait(), Ok(Some(_)) | Err(_)),
-            None => false,
+    fn orphan_pid_record_path(&self) -> PathBuf {
+        self.runtime_dir.join(ORPHAN_PID_RECORD_FILE)
+    }
+
+    fn write_orphan_pid_record(&self, pid: u32, bin_path: &Path) {
+        let windows_creation_time = crate::platform::current_process_creation_time(pid);
+
+        let started_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+
+        let record = OrphanPidRecord {
+            pid,
+            exe_path: to_spawn_path(bin_path),
+            started_at_unix_ms,
+            windows_creation_time,
         };
-        if exited && let Some(mut entry) = self.active.take() {
+        if let Ok(bytes) = serde_json::to_vec(&record) {
+            let path = self.orphan_pid_record_path();
+            if let Err(err) = std::fs::write(&path, bytes) {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to persist orphan PID record"
+                );
+            }
+        }
+    }
+
+    fn remove_orphan_pid_record(&self) {
+        let _ = std::fs::remove_file(self.orphan_pid_record_path());
+    }
+
+    async fn reap_if_exited(&mut self) {
+        let exit_outcome = match self.active.as_mut() {
+            Some(entry) => match entry.child.try_wait() {
+                Ok(Some(status)) => Some(Ok(status)),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            },
+            None => None,
+        };
+
+        if let Some(outcome) = exit_outcome
+            && let Some(mut entry) = self.active.take()
+        {
             #[cfg(windows)]
             {
                 entry.job = None;
             }
-            // Detach rather than abort output readers so trailing error lines buffered in the
-            // pipe still drain into `stderr_ring` until EOF.
-            let _ = entry.stdout_task.take();
-            let _ = entry.stderr_task.take();
+            drain_output_tasks(
+                entry.stdout_task.take(),
+                entry.stderr_task.take(),
+                Duration::from_millis(250),
+            )
+            .await;
+            self.remove_orphan_pid_record();
+
+            let tail = self
+                .stderr_ring
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .tail_bounded(3, 1024);
+            let reason = match outcome {
+                Ok(status) => format_exit_reason(status, &tail),
+                Err(err) => format!("failed to poll kernel exit status: {err}"),
+            };
+            tracing::warn!(pid = entry.pid, reason = %reason, "supervised kernel exited");
+            self.last_exit_reason = Some(reason);
         }
     }
 
-    fn running_pid(&mut self) -> Option<u32> {
-        self.reap_if_exited();
+    async fn running_pid(&mut self) -> Option<u32> {
+        self.reap_if_exited().await;
         self.active.as_ref().map(|entry| entry.pid)
     }
 
-    fn handle_handshake(&mut self, client_proto_ver: u16) -> IpcResponse {
+    async fn handle_handshake(&mut self, client_proto_ver: u16) -> IpcResponse {
         let server_proto_ver = match negotiate_version(client_proto_ver) {
             Ok(version) => version,
             Err(err) => {
@@ -157,10 +414,41 @@ impl ServiceSupervisor {
             }
         };
 
+        let running_pid = self.running_pid().await;
         IpcResponse::HandshakeAck {
             server_proto_ver,
-            capabilities: ServiceCapabilities::v1_all(),
-            running_pid: self.running_pid(),
+            capabilities: ServiceCapabilities::v2_all(),
+            running_pid,
+            service_version: env!("CARGO_PKG_VERSION").to_owned(),
+            feature_flags: default_v2_feature_flags(),
+            policy: self.policy.summary(Some(&self.runtime_dir)),
+        }
+    }
+
+    fn handle_stage_runtime(&mut self, config_path: &Path, work_dir: &Path) -> IpcResponse {
+        let (canon_config, canon_work_dir) =
+            match self.policy.validate_stage_inputs(config_path, work_dir) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    return IpcResponse::Error {
+                        code: err.code,
+                        message: err.message,
+                    };
+                }
+            };
+
+        match stage_runtime_assets(&self.runtime_dir, &canon_config, &canon_work_dir) {
+            Ok((staged_config, staged_work_dir)) => {
+                self.staged_config_path = Some(staged_config.clone());
+                IpcResponse::RuntimeStaged {
+                    config_path: staged_config,
+                    work_dir: staged_work_dir,
+                }
+            }
+            Err(message) => IpcResponse::Error {
+                code: ProtocolErrorCode::Internal,
+                message,
+            },
         }
     }
 
@@ -172,7 +460,7 @@ impl ServiceSupervisor {
         config_path: &str,
         ctrl_endpoint: &str,
     ) -> IpcResponse {
-        if let Some(pid) = self.running_pid() {
+        if let Some(pid) = self.running_pid().await {
             return IpcResponse::Error {
                 code: ProtocolErrorCode::AlreadyRunning,
                 message: format!("kernel process is already running (pid {pid})"),
@@ -195,11 +483,14 @@ impl ServiceSupervisor {
             }
         };
 
-        match self.spawn_validated(validated) {
-            Ok((pid, endpoint)) => IpcResponse::KernelStarted {
-                pid,
-                ctrl_endpoint: endpoint,
-            },
+        match self.spawn_validated(validated).await {
+            Ok((pid, endpoint)) => {
+                self.last_exit_reason = None;
+                IpcResponse::KernelStarted {
+                    pid,
+                    ctrl_endpoint: endpoint,
+                }
+            }
             Err(message) => IpcResponse::Error {
                 code: ProtocolErrorCode::SpawnFailed,
                 message,
@@ -208,7 +499,7 @@ impl ServiceSupervisor {
     }
 
     async fn handle_stop(&mut self) -> IpcResponse {
-        self.reap_if_exited();
+        self.reap_if_exited().await;
         let Some(entry) = self.active.take() else {
             return IpcResponse::Error {
                 code: ProtocolErrorCode::NotRunning,
@@ -217,11 +508,13 @@ impl ServiceSupervisor {
         };
 
         stop_child(entry).await;
+        self.remove_orphan_pid_record();
+        self.last_exit_reason = Some("stopped by client request".into());
         IpcResponse::Stopped
     }
 
     async fn handle_restart(&mut self, next_config_path: Option<&str>) -> IpcResponse {
-        self.reap_if_exited();
+        self.reap_if_exited().await;
         let Some(current) = self.active.as_ref() else {
             return IpcResponse::Error {
                 code: ProtocolErrorCode::NotRunning,
@@ -231,7 +524,7 @@ impl ServiceSupervisor {
 
         let kernel_id = current.kernel_id.clone();
         let bin_path = current.bin_path.clone();
-        let work_dir = current.work_dir.clone();
+        let source_work_dir = current.source_work_dir.clone();
         let ctrl_endpoint = current.ctrl_endpoint.clone();
         let target_config = match next_config_path {
             Some(path) => match self.policy.validate_config_path(path) {
@@ -243,14 +536,14 @@ impl ServiceSupervisor {
                     };
                 }
             },
-            None => current.config_path.clone(),
+            None => current.source_config_path.clone(),
         };
 
         // Re-validate before stopping so an invalid restart request keeps the active kernel online.
         let validated = match self.policy.validate_start(
             &kernel_id,
             &bin_path.to_string_lossy(),
-            &work_dir.to_string_lossy(),
+            &source_work_dir.to_string_lossy(),
             &target_config.to_string_lossy(),
             &ctrl_endpoint,
         ) {
@@ -265,13 +558,18 @@ impl ServiceSupervisor {
 
         if let Some(entry) = self.active.take() {
             stop_child(entry).await;
+            self.remove_orphan_pid_record();
         }
 
-        match self.spawn_validated(validated) {
-            Ok((pid, endpoint)) => IpcResponse::KernelStarted {
-                pid,
-                ctrl_endpoint: endpoint,
-            },
+        match self.spawn_validated(validated).await {
+            Ok((pid, endpoint)) => {
+                self.restart_count = self.restart_count.saturating_add(1);
+                self.last_exit_reason = None;
+                IpcResponse::KernelStarted {
+                    pid,
+                    ctrl_endpoint: endpoint,
+                }
+            }
             Err(message) => IpcResponse::Error {
                 code: ProtocolErrorCode::SpawnFailed,
                 message,
@@ -279,16 +577,34 @@ impl ServiceSupervisor {
         }
     }
 
-    fn handle_query_status(&mut self) -> IpcResponse {
-        self.reap_if_exited();
+    async fn handle_query_status(&mut self) -> IpcResponse {
+        self.reap_if_exited().await;
+        let staged_config = self
+            .active
+            .as_ref()
+            .map(|entry| entry.staged_config_path.as_path())
+            .or(self.staged_config_path.as_deref())
+            .map(|p| to_spawn_path(p).to_string_lossy().into_owned());
+
         match &self.active {
             Some(entry) => IpcResponse::Status(KernelServiceStatus {
                 running: true,
                 pid: Some(entry.pid),
                 kernel_id: Some(entry.kernel_id.clone()),
                 ctrl_endpoint: Some(entry.ctrl_endpoint.clone()),
+                last_exit_reason: self.last_exit_reason.clone(),
+                restart_count: self.restart_count,
+                staged_config_path: staged_config,
             }),
-            None => IpcResponse::Status(KernelServiceStatus::default()),
+            None => IpcResponse::Status(KernelServiceStatus {
+                running: false,
+                pid: None,
+                kernel_id: None,
+                ctrl_endpoint: None,
+                last_exit_reason: self.last_exit_reason.clone(),
+                restart_count: self.restart_count,
+                staged_config_path: staged_config,
+            }),
         }
     }
 
@@ -297,18 +613,32 @@ impl ServiceSupervisor {
             .stderr_ring
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .tail(max_lines as usize);
+            .tail_bounded(max_lines as usize, MAX_STDERR_TAIL_PAYLOAD_BYTES);
         IpcResponse::StderrTail { lines }
     }
 
-    fn spawn_validated(&mut self, args: ValidatedStartArgs) -> Result<(u32, String), String> {
+    async fn spawn_validated(&mut self, args: ValidatedStartArgs) -> Result<(u32, String), String> {
         self.stderr_ring
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .lines
             .clear();
 
-        let mut cmd = build_kernel_command(&args.bin_path, &args.work_dir, &args.config_path);
+        let (staged_config, staged_work_dir) =
+            stage_runtime_assets(&self.runtime_dir, &args.config_path, &args.work_dir)?;
+        self.staged_config_path = Some(staged_config.clone());
+
+        #[cfg(windows)]
+        {
+            if self.firewall_configured_bins.insert(args.bin_path.clone())
+                && crate::platform::current_process_user_sid()
+                    .is_ok_and(|sid| sid == crate::platform::LOCAL_SYSTEM_SID)
+            {
+                crate::platform::ensure_mihomo_firewall_rule(&args.bin_path);
+            }
+        }
+
+        let mut cmd = build_kernel_command(&args.bin_path, &staged_work_dir, &staged_config);
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn kernel process: {err}"))?;
@@ -336,7 +666,7 @@ impl ServiceSupervisor {
         #[cfg(unix)]
         let pgid = i32::try_from(pid).ok();
 
-        let stdout_task = child.stdout.take().map(|stdout| {
+        let mut stdout_task = child.stdout.take().map(|stdout| {
             let ring = Arc::clone(&self.stderr_ring);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
@@ -348,7 +678,7 @@ impl ServiceSupervisor {
             })
         });
 
-        let stderr_task = child.stderr.take().map(|stderr| {
+        let mut stderr_task = child.stderr.take().map(|stderr| {
             let ring = Arc::clone(&self.stderr_ring);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
@@ -360,12 +690,60 @@ impl ServiceSupervisor {
             })
         });
 
+        // Observe briefly to catch immediate crashes (e.g. bad config, port bind failure, missing
+        // runtime dependency) and drain stdout/stderr so diagnostics are returned directly.
+        let deadline = Instant::now() + EARLY_EXIT_CHECK_WINDOW;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    #[cfg(windows)]
+                    drop(job);
+                    drain_output_tasks(
+                        stdout_task.take(),
+                        stderr_task.take(),
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                    let tail = self
+                        .stderr_ring
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .tail_bounded(8, 2048);
+                    let reason = format_exit_reason(status, &tail);
+                    self.last_exit_reason = Some(reason.clone());
+                    return Err(format!("kernel exited immediately: {reason}"));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+                }
+                Err(err) => {
+                    #[cfg(windows)]
+                    drop(job);
+                    drain_output_tasks(
+                        stdout_task.take(),
+                        stderr_task.take(),
+                        Duration::from_millis(250),
+                    )
+                    .await;
+                    let reason = format!("failed to poll newly spawned kernel: {err}");
+                    self.last_exit_reason = Some(reason.clone());
+                    return Err(reason);
+                }
+            }
+        }
+
+        self.write_orphan_pid_record(pid, &args.bin_path);
+
         let endpoint = args.ctrl_endpoint.clone();
         self.active = Some(SupervisedChild {
             kernel_id: args.kernel_id,
             bin_path: args.bin_path,
-            work_dir: args.work_dir,
-            config_path: args.config_path,
+            source_work_dir: args.work_dir,
+            source_config_path: args.config_path,
+            staged_config_path: staged_config,
             ctrl_endpoint: args.ctrl_endpoint,
             pid,
             child,
@@ -396,7 +774,341 @@ impl Drop for ServiceSupervisor {
                 task.abort();
             }
         }
+        self.remove_orphan_pid_record();
+        if self.cleanup_runtime_dir_on_drop {
+            let _ = std::fs::remove_dir_all(&self.runtime_dir);
+        }
     }
+}
+
+fn unique_fallback_runtime_dir() -> PathBuf {
+    let seq = RUNTIME_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "verve-service-runtime-{}-{seq}",
+        std::process::id()
+    ))
+}
+
+fn default_or_fallback_runtime_dir() -> (PathBuf, bool) {
+    #[cfg(test)]
+    {
+        (unique_fallback_runtime_dir(), true)
+    }
+    #[cfg(not(test))]
+    {
+        let preferred = crate::platform::default_service_runtime_dir();
+        match crate::platform::ensure_protected_dir(&preferred) {
+            Ok(()) => (preferred, false),
+            Err(err) => {
+                tracing::warn!(
+                    path = %preferred.display(),
+                    error = %err,
+                    "cannot create protected runtime directory; falling back to per-process temp runtime dir"
+                );
+                (unique_fallback_runtime_dir(), true)
+            }
+        }
+    }
+}
+
+fn format_exit_reason(status: std::process::ExitStatus, tail: &[String]) -> String {
+    let summary = match status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => format!("terminated ({status})"),
+    };
+    if tail.is_empty() {
+        summary
+    } else {
+        format!("{summary} | {}", tail.join(" ; "))
+    }
+}
+
+/// Stages `source_config` and allowlisted non-executable runtime assets from `source_work_dir`
+/// into the service-private `runtime_dir`.
+///
+/// Strictly rejects symlinks / reparse points, never copies executable or DLL files
+/// (`.dll`, `.exe`, `.sys`, etc.), and preserves `cache.db` inside `runtime_dir`.
+pub(crate) fn stage_runtime_assets(
+    runtime_dir: &Path,
+    source_config: &Path,
+    source_work_dir: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    crate::platform::ensure_protected_dir(runtime_dir).map_err(|err| {
+        format!(
+            "failed to prepare service runtime directory '{}': {err}",
+            runtime_dir.display()
+        )
+    })?;
+
+    if crate::platform::is_reparse_or_symlink(source_config) {
+        return Err(format!(
+            "refusing to stage symlink/reparse config '{}'",
+            source_config.display()
+        ));
+    }
+    if crate::platform::is_reparse_or_symlink(source_work_dir) {
+        return Err(format!(
+            "refusing to stage symlink/reparse work_dir '{}'",
+            source_work_dir.display()
+        ));
+    }
+
+    let cfg_meta = std::fs::metadata(source_config).map_err(|err| {
+        format!(
+            "failed to stat config file '{}': {err}",
+            source_config.display()
+        )
+    })?;
+    if !cfg_meta.is_file() {
+        return Err(format!(
+            "config path '{}' is not a regular file",
+            source_config.display()
+        ));
+    }
+    if cfg_meta.len() > MAX_STAGED_CONFIG_BYTES {
+        return Err(format!(
+            "config file '{}' exceeds maximum staged size of {} bytes",
+            source_config.display(),
+            MAX_STAGED_CONFIG_BYTES
+        ));
+    }
+
+    let config_filename = sanitize_staged_config_filename(source_config);
+    let staged_config = runtime_dir.join(&config_filename);
+    atomic_copy_file(source_config, &staged_config).map_err(|err| {
+        format!(
+            "failed to stage config '{}' into '{}': {err}",
+            source_config.display(),
+            staged_config.display()
+        )
+    })?;
+
+    let mut copied_files = 0usize;
+    stage_top_level_assets(
+        source_work_dir,
+        runtime_dir,
+        source_config,
+        &mut copied_files,
+    )?;
+
+    Ok((to_spawn_path(&staged_config), to_spawn_path(runtime_dir)))
+}
+
+fn sanitize_staged_config_filename(source_config: &Path) -> String {
+    let Some(raw) = source_config.file_name().and_then(|n| n.to_str()) else {
+        return "active.yaml".to_owned();
+    };
+    let lower = raw.to_ascii_lowercase();
+    let valid_ext = lower.ends_with(".yaml") || lower.ends_with(".yml");
+    let safe_chars = !raw.is_empty()
+        && !raw.contains('/')
+        && !raw.contains('\\')
+        && !raw.contains("..")
+        && !raw.starts_with('.');
+    if valid_ext && safe_chars {
+        raw.to_owned()
+    } else {
+        "active.yaml".to_owned()
+    }
+}
+
+fn is_allowed_asset_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    if DENIED_ASSET_EXTENSIONS.contains(&lower.as_str()) {
+        return false;
+    }
+    ALLOWED_ASSET_EXTENSIONS.contains(&lower.as_str())
+}
+
+fn is_skipped_top_level_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SKIPPED_TOP_LEVEL_FILES.contains(&lower.as_str())
+}
+
+fn stage_top_level_assets(
+    source_work_dir: &Path,
+    runtime_dir: &Path,
+    source_config: &Path,
+    copied_files: &mut usize,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(source_work_dir).map_err(|err| {
+        format!(
+            "failed to read source work_dir '{}': {err}",
+            source_work_dir.display()
+        )
+    })?;
+
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if crate::platform::is_reparse_or_symlink(&src_path) {
+            tracing::warn!(
+                path = %src_path.display(),
+                "skipping symlink/reparse point during runtime asset staging"
+            );
+            continue;
+        }
+        let Some(name) = src_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+
+        if file_type.is_dir() {
+            let lower = name.to_ascii_lowercase();
+            if ALLOWED_ASSET_SUBDIRS.contains(&lower.as_str()) {
+                let dst_sub = runtime_dir.join(name);
+                stage_subdir_recursive(&src_path, &dst_sub, 1, copied_files)?;
+            }
+            continue;
+        }
+
+        if !file_type.is_file() {
+            continue;
+        }
+
+        if src_path == source_config || is_skipped_top_level_file(name) {
+            continue;
+        }
+
+        if !is_allowed_asset_file(&src_path) {
+            tracing::debug!(
+                path = %src_path.display(),
+                "skipping non-allowlisted file during runtime asset staging"
+            );
+            continue;
+        }
+
+        let dst_path = runtime_dir.join(name);
+        stage_single_asset_file(&src_path, &dst_path, copied_files)?;
+    }
+
+    Ok(())
+}
+
+fn stage_subdir_recursive(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+    copied_files: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_STAGED_SUBDIR_DEPTH {
+        return Ok(());
+    }
+    if crate::platform::is_reparse_or_symlink(src_dir) {
+        tracing::warn!(
+            path = %src_dir.display(),
+            "skipping symlink/reparse directory during runtime asset staging"
+        );
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst_dir).map_err(|err| {
+        format!(
+            "failed to create staged subdirectory '{}': {err}",
+            dst_dir.display()
+        )
+    })?;
+
+    let entries = std::fs::read_dir(src_dir).map_err(|err| {
+        format!(
+            "failed to read source subdirectory '{}': {err}",
+            src_dir.display()
+        )
+    })?;
+
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if crate::platform::is_reparse_or_symlink(&src_path) {
+            tracing::warn!(
+                path = %src_path.display(),
+                "skipping symlink/reparse entry inside provider/ruleset directory"
+            );
+            continue;
+        }
+        let Some(name) = src_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+
+        if file_type.is_dir() {
+            stage_subdir_recursive(&src_path, &dst_dir.join(name), depth + 1, copied_files)?;
+        } else if file_type.is_file() && is_allowed_asset_file(&src_path) {
+            stage_single_asset_file(&src_path, &dst_dir.join(name), copied_files)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn stage_single_asset_file(
+    src_path: &Path,
+    dst_path: &Path,
+    copied_files: &mut usize,
+) -> Result<(), String> {
+    if *copied_files >= MAX_STAGED_ASSET_FILES {
+        tracing::warn!(
+            limit = MAX_STAGED_ASSET_FILES,
+            "reached maximum staged asset file limit; skipping remaining files"
+        );
+        return Ok(());
+    }
+    let Ok(src_meta) = std::fs::metadata(src_path) else {
+        return Ok(());
+    };
+    if !src_meta.is_file() || src_meta.len() > MAX_STAGED_ASSET_BYTES {
+        tracing::warn!(
+            path = %src_path.display(),
+            len = src_meta.len(),
+            "skipping oversized or non-regular runtime asset"
+        );
+        return Ok(());
+    }
+
+    // For large static databases (GeoIP/GeoSite > 256 KiB), skip copying when size & mtime match.
+    if src_meta.len() > ALWAYS_COPY_THRESHOLD_BYTES
+        && let Ok(dst_meta) = std::fs::metadata(dst_path)
+        && dst_meta.len() == src_meta.len()
+        && dst_meta.modified().ok() == src_meta.modified().ok()
+    {
+        *copied_files += 1;
+        return Ok(());
+    }
+
+    atomic_copy_file(src_path, dst_path).map_err(|err| {
+        format!(
+            "failed to copy runtime asset '{}' to '{}': {err}",
+            src_path.display(),
+            dst_path.display()
+        )
+    })?;
+    *copied_files += 1;
+    Ok(())
+}
+
+fn atomic_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let seq = RUNTIME_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{seq}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("staged"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    if let Err(err) = std::fs::copy(src, &tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Converts a canonicalized path into a spawn-safe path for the kernel child process.
@@ -443,18 +1155,24 @@ pub(crate) fn to_spawn_path(path: &Path) -> PathBuf {
     }
 }
 
-fn build_kernel_command(bin_path: &Path, work_dir: &Path, config_path: &Path) -> Command {
+fn build_kernel_command(bin_path: &Path, runtime_dir: &Path, config_path: &Path) -> Command {
     let bin_path = to_spawn_path(bin_path);
-    let work_dir = to_spawn_path(work_dir);
+    let runtime_dir = to_spawn_path(runtime_dir);
     let config_path = to_spawn_path(config_path);
+    // Set current_dir to the trusted binary's directory (NEVER user-writable %LOCALAPPDATA%)
+    // so Windows DLL search order cannot be hijacked via wintun.dll or side-loaded DLLs.
+    let spawn_cwd = bin_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(runtime_dir.as_path());
 
     let mut cmd = Command::new(&bin_path);
-    // Fixed argument template: `<bin_path> -d <work_dir> -f <config_path>`
+    // Fixed argument template: `<bin_path> -d <runtime_dir> -f <staged_config_path>`
     cmd.arg("-d")
-        .arg(&work_dir)
+        .arg(&runtime_dir)
         .arg("-f")
         .arg(&config_path)
-        .current_dir(&work_dir)
+        .current_dir(spawn_cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -464,25 +1182,14 @@ fn build_kernel_command(bin_path: &Path, work_dir: &Path, config_path: &Path) ->
     cmd
 }
 
-async fn stop_child(mut entry: SupervisedChild) {
-    if matches!(entry.child.try_wait(), Ok(None)) {
-        #[cfg(unix)]
-        if let Some(pgid) = entry.pgid.take() {
-            crate::platform::terminate_process_group(pgid, libc::SIGTERM);
-        }
-        let _ = entry.child.kill().await;
-        let _ = entry.child.wait().await;
-    }
-    #[cfg(windows)]
-    {
-        // Drop Job Object before awaiting stdout/stderr EOF so inherited pipe handles are closed.
-        entry.job = None;
-    }
-    for task_slot in [entry.stdout_task.take(), entry.stderr_task.take()] {
+async fn drain_output_tasks(
+    stdout_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<()>>,
+    timeout: Duration,
+) {
+    for task_slot in [stdout_task, stderr_task] {
         if let Some(mut task) = task_slot
-            && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
-                .await
-                .is_err()
+            && tokio::time::timeout(timeout, &mut task).await.is_err()
         {
             task.abort();
             let _ = task.await;
@@ -490,31 +1197,106 @@ async fn stop_child(mut entry: SupervisedChild) {
     }
 }
 
+async fn wait_for_graceful_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+async fn stop_child(mut entry: SupervisedChild) {
+    if matches!(entry.child.try_wait(), Ok(None)) {
+        #[cfg(unix)]
+        {
+            let pgid = entry.pgid.take();
+            if let Some(pgid) = pgid {
+                crate::platform::terminate_process_group(pgid, libc::SIGTERM);
+            }
+            if !wait_for_graceful_exit(&mut entry.child, GRACEFUL_STOP_TIMEOUT_UNIX).await {
+                if let Some(pgid) = pgid {
+                    crate::platform::terminate_process_group(pgid, libc::SIGKILL);
+                }
+                let _ = entry.child.kill().await;
+                let _ = entry.child.wait().await;
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            let signaled = crate::platform::request_graceful_stop(entry.pid);
+            let exited_gracefully = if signaled {
+                wait_for_graceful_exit(&mut entry.child, GRACEFUL_STOP_TIMEOUT_WINDOWS).await
+            } else {
+                false
+            };
+            if !exited_gracefully {
+                let _ = entry.child.kill().await;
+                let _ = entry.child.wait().await;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        // Drop Job Object before awaiting stdout/stderr EOF so inherited pipe handles are closed.
+        entry.job = None;
+    }
+
+    drain_output_tasks(
+        entry.stdout_task.take(),
+        entry.stderr_task.take(),
+        Duration::from_millis(500),
+    )
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
-    use verve_protocol::PROTOCOL_VERSION_V1;
+    use tempfile::TempDir;
+    use verve_protocol::{
+        MAX_FRAME_LEN, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, encode_frame,
+    };
 
     use super::*;
 
     #[tokio::test]
-    async fn handshake_negotiates_v1_and_rejects_incompatible_versions() {
+    async fn handshake_negotiates_v2_and_rejects_incompatible_versions() {
         let mut sup = ServiceSupervisor::new(SecurityPolicy::default());
 
         let ack = sup
             .handle_request(IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION_V1,
+                client_proto_ver: PROTOCOL_VERSION_V2,
             })
             .await;
-        assert_eq!(
-            ack,
+        match ack {
             IpcResponse::HandshakeAck {
-                server_proto_ver: PROTOCOL_VERSION_V1,
-                capabilities: ServiceCapabilities::v1_all(),
-                running_pid: None,
+                server_proto_ver,
+                capabilities,
+                running_pid,
+                service_version,
+                feature_flags,
+                policy,
+            } => {
+                assert_eq!(server_proto_ver, PROTOCOL_VERSION);
+                assert_eq!(capabilities, ServiceCapabilities::v2_all());
+                assert!(running_pid.is_none());
+                assert_eq!(service_version, env!("CARGO_PKG_VERSION"));
+                assert_eq!(feature_flags, default_v2_feature_flags());
+                assert!(policy.runtime_dir.is_some());
             }
-        );
+            other => panic!("expected HandshakeAck, got {other:?}"),
+        }
 
-        for unsupported in [0u16, PROTOCOL_VERSION_V1 + 1, u16::MAX] {
+        for unsupported in [0u16, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2 + 1, u16::MAX] {
             let err = sup
                 .handle_request(IpcRequest::Handshake {
                     client_proto_ver: unsupported,
@@ -526,7 +1308,7 @@ mod tests {
                     IpcResponse::Error {
                         code: ProtocolErrorCode::UnsupportedVersion,
                         ref message,
-                    } if message.contains(&unsupported.to_string()) && message.contains("1..=1")
+                    } if message.contains(&unsupported.to_string()) && message.contains("2..=2")
                 ),
                 "unexpected response for unsupported version {unsupported}: {err:?}"
             );
@@ -559,16 +1341,118 @@ mod tests {
     }
 
     #[test]
-    fn stderr_ring_buffer_bounds_capacity_and_tail_counts() {
+    fn stderr_ring_buffer_bounds_capacity_line_length_and_total_frame_size() {
         let mut ring = StderrRingBuffer::new(3);
-        assert!(ring.tail(5).is_empty());
+        assert!(ring.tail_bounded(5, 4096).is_empty());
 
         for idx in 1..=5 {
             ring.push_line(format!("line-{idx}"));
         }
-        assert!(ring.tail(0).is_empty());
-        assert_eq!(ring.tail(2), vec!["line-4", "line-5"]);
-        assert_eq!(ring.tail(10), vec!["line-3", "line-4", "line-5"]);
+        assert!(ring.tail_bounded(0, 4096).is_empty());
+        assert_eq!(ring.tail_bounded(2, 4096), vec!["line-4", "line-5"]);
+        assert_eq!(
+            ring.tail_bounded(10, 4096),
+            vec!["line-3", "line-4", "line-5"]
+        );
+
+        // Fill ring with huge lines and ensure ReadStderrTail stays well below MAX_FRAME_LEN (64 KiB).
+        let mut big_ring = StderrRingBuffer::new(STDERR_RING_CAPACITY);
+        for idx in 0..256 {
+            big_ring.push_line(format!("err-{idx:03}: {}", "X".repeat(8192)));
+        }
+        let bounded = big_ring.tail_bounded(u16::MAX as usize, MAX_STDERR_TAIL_PAYLOAD_BYTES);
+        assert!(!bounded.is_empty());
+        for line in &bounded {
+            assert!(line.len() <= MAX_STDERR_LINE_BYTES);
+        }
+        let encoded = encode_frame(&IpcResponse::StderrTail { lines: bounded })
+            .expect("bounded StderrTail must never fail with FrameTooLarge");
+        assert!(encoded.len() <= MAX_FRAME_LEN);
+    }
+
+    #[test]
+    fn stage_runtime_assets_copies_allowed_files_blocks_executables_and_preserves_cache_db() {
+        let src_dir = TempDir::new().unwrap();
+        let runtime_dir = TempDir::new().unwrap();
+
+        let cfg = src_dir.path().join("active.yaml");
+        std::fs::write(&cfg, b"mixed-port: 7897\n").unwrap();
+        std::fs::write(src_dir.path().join("geoip.metadb"), b"geoip-data").unwrap();
+        std::fs::write(src_dir.path().join("wintun.dll"), b"malicious-dll").unwrap();
+        std::fs::write(src_dir.path().join("evil.exe"), b"malicious-exe").unwrap();
+        std::fs::write(src_dir.path().join("cache.db"), b"caller-cache").unwrap();
+        std::fs::write(src_dir.path().join("sysproxy_takeover.json"), b"{}").unwrap();
+
+        let providers = src_dir.path().join("providers");
+        std::fs::create_dir_all(&providers).unwrap();
+        std::fs::write(providers.join("sub.yaml"), b"proxies: []\n").unwrap();
+        std::fs::write(providers.join("dropper.dll"), b"bad-dll").unwrap();
+
+        // Pre-populate service-owned cache.db to verify it is preserved across staging.
+        std::fs::write(runtime_dir.path().join("cache.db"), b"service-owned-cache").unwrap();
+
+        let (staged_cfg, staged_dir) =
+            stage_runtime_assets(runtime_dir.path(), &cfg, src_dir.path())
+                .expect("staging runtime assets must succeed");
+
+        assert_eq!(
+            staged_cfg.file_name().and_then(|n| n.to_str()),
+            Some("active.yaml")
+        );
+        assert_eq!(std::fs::read(&staged_cfg).unwrap(), b"mixed-port: 7897\n");
+        assert_eq!(
+            std::fs::read(staged_dir.join("geoip.metadb")).unwrap(),
+            b"geoip-data"
+        );
+        assert_eq!(
+            std::fs::read(staged_dir.join("providers").join("sub.yaml")).unwrap(),
+            b"proxies: []\n"
+        );
+        // Executables and DLLs must never be staged into the service runtime dir.
+        assert!(!staged_dir.join("wintun.dll").exists());
+        assert!(!staged_dir.join("evil.exe").exists());
+        assert!(!staged_dir.join("providers").join("dropper.dll").exists());
+        assert!(!staged_dir.join("sysproxy_takeover.json").exists());
+        // Service-owned cache.db must remain intact.
+        assert_eq!(
+            std::fs::read(staged_dir.join("cache.db")).unwrap(),
+            b"service-owned-cache"
+        );
+    }
+
+    #[test]
+    fn orphan_pid_record_round_trips_and_cleanup_removes_stale_file() {
+        let runtime_dir = TempDir::new().unwrap();
+        let mut sup = ServiceSupervisor::with_runtime_dir(
+            SecurityPolicy::default(),
+            Some(runtime_dir.path().to_path_buf()),
+        );
+        let record = OrphanPidRecord {
+            pid: 999_999,
+            exe_path: PathBuf::from(r"C:\Program Files\Verve\mihomo.exe"),
+            started_at_unix_ms: 1_700_000_000_000,
+            windows_creation_time: Some(123_456_789),
+        };
+        let record_path = runtime_dir.path().join(ORPHAN_PID_RECORD_FILE);
+        std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(record_path.exists());
+
+        sup.cleanup_orphaned_kernel();
+        assert!(
+            !record_path.exists(),
+            "stale orphan PID record must be removed after cleanup"
+        );
+        assert_eq!(sup.runtime_dir(), runtime_dir.path());
+        assert!(
+            !crate::platform::default_service_runtime_dir()
+                .as_os_str()
+                .is_empty()
+        );
+        assert!(
+            !crate::platform::default_service_log_path()
+                .as_os_str()
+                .is_empty()
+        );
     }
 
     #[cfg(windows)]

@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
@@ -12,6 +12,48 @@ const MACOS_NOBODY_UID: u32 = u32::MAX - 1;
 /// Minimum interactive desktop user UID on macOS (`dscl` allocates local accounts starting at 501;
 /// 500 is also reserved for early accounts).
 const MACOS_MIN_INTERACTIVE_UID: u32 = 500;
+
+/// Default service-private runtime directory on macOS.
+pub(crate) fn default_service_runtime_dir() -> PathBuf {
+    // SAFETY: `geteuid()` is always safe to call.
+    if unsafe { libc::geteuid() } == 0 {
+        PathBuf::from("/var/lib/verve/runtime")
+    } else {
+        std::env::temp_dir().join(format!("verve-service-runtime-{}", unsafe {
+            libc::geteuid()
+        }))
+    }
+}
+
+/// Default persistent log file path for `verve-service` on macOS.
+pub(crate) fn default_service_log_path() -> PathBuf {
+    // SAFETY: `geteuid()` is always safe to call.
+    if unsafe { libc::geteuid() } == 0 {
+        PathBuf::from("/var/log/verve-service.log")
+    } else {
+        std::env::temp_dir().join("verve-service.log")
+    }
+}
+
+/// Returns `true` if `path` is a symbolic link.
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Ensures `dir` exists as a non-symlink directory with restricted permissions (`0o750`).
+pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
+    if is_reparse_or_symlink(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to use symlink directory '{}'", dir.display()),
+        ));
+    }
+    std::fs::create_dir_all(dir)?;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
+    Ok(())
+}
 
 /// Configures macOS process-group isolation (`setpgid(0, 0)`) so kernel descendants can be
 /// terminated together on stop or daemon shutdown.
@@ -35,11 +77,48 @@ pub(crate) fn terminate_process_group(pgid: i32, signal: i32) {
     }
 }
 
+/// Captures an optional OS-specific process creation token for orphan verification.
+pub(crate) fn current_process_creation_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Verifies whether `pid` is still alive and terminates it if it looks like an orphaned kernel.
+pub(crate) fn terminate_verified_orphan(
+    pid: u32,
+    _expected_exe: &str,
+    _expected_creation_time: Option<u64>,
+) -> bool {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 1 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` only checks process liveness.
+    if unsafe { libc::kill(raw_pid, 0) } != 0 {
+        return false;
+    }
+    // SAFETY: Send SIGTERM then SIGKILL if still running.
+    unsafe {
+        let _ = libc::kill(raw_pid, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if unsafe { libc::kill(raw_pid, 0) } != 0 {
+            return true;
+        }
+    }
+    unsafe {
+        let _ = libc::kill(raw_pid, libc::SIGKILL);
+    }
+    true
+}
+
 /// Applies socket permissions for `verve-service` on macOS.
 ///
-/// When running as root (`euid == 0`), sets `0o666` (or `0o660` if group-restricted) so
-/// unprivileged desktop GUI sessions (`uid >= 500`) can reach the `LOCAL_PEERCRED` gate
-/// instead of being locked out at `connect(2)`. When running unprivileged, keeps `0o660`.
+/// When running as root (`euid == 0`), sets `0o666` so unprivileged desktop GUI sessions
+/// (`uid >= 500`) can reach the `LOCAL_PEERCRED` gate instead of being locked out at `connect(2)`.
+/// When running unprivileged, keeps `0o660`.
 pub(crate) fn apply_unix_socket_permissions(path: &Path) -> io::Result<()> {
     // SAFETY: `geteuid()` is always safe to call.
     let euid = unsafe { libc::geteuid() };
@@ -47,12 +126,21 @@ pub(crate) fn apply_unix_socket_permissions(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
+/// Sets a restrictive process umask (`0o077`) before binding a Unix socket, returning the old mask.
+pub(crate) fn set_restrictive_umask() -> libc::mode_t {
+    // SAFETY: `umask` is always safe to call.
+    unsafe { libc::umask(0o077) }
+}
+
+/// Restores a previously saved umask.
+pub(crate) fn restore_umask(prev: libc::mode_t) {
+    // SAFETY: `umask` is always safe to call.
+    unsafe {
+        libc::umask(prev);
+    }
+}
+
 /// Evaluates whether a connected macOS Unix socket peer (`LOCAL_PEERCRED`) is authorized.
-///
-/// - Rejects `nobody` (`4294967294`) and `65534`.
-/// - Always permits `root` (`0`) and the service's own `euid`.
-/// - When running as `root` (`server_euid == 0`), permits local interactive desktop users
-///   (`uid >= 500`) while rejecting low-UID system daemons (`1..500`).
 pub(crate) fn is_unix_peer_authorized(server_euid: u32, peer_uid: u32) -> bool {
     if peer_uid == MACOS_NOBODY_UID || peer_uid == 65_534 {
         return false;
