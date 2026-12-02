@@ -16,7 +16,6 @@ use gpui_material::{
     NavigationRail, NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone,
     Snackbar, SnackbarHost,
 };
-use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
 use verve_core::kernel::TelemetryKind;
@@ -32,7 +31,7 @@ use crate::features::overview::OverviewView;
 use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
 use crate::features::settings::SettingsView;
-use crate::shell::nav::{RouteId, route_registry, symbol_icon};
+use crate::shell::nav::{RouteId, route_registry};
 use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
 use crate::shell::update_dialog::{
     AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update, verve_brand_icon,
@@ -652,22 +651,6 @@ impl Render for AppShell {
             let _ = shell_entity.update(cx, |shell, cx| shell.toggle_sidebar(cx));
         });
 
-        let commands_theme = self.commands.clone();
-        let next_theme_mode = if tokens.is_dark { "light" } else { "dark" };
-        let theme_toggle_btn = IconButton::new(
-            "verve-theme-toggle",
-            rust_i18n::t!("shell.toggle_theme").into_owned(),
-            symbol_icon(if tokens.is_dark {
-                Symbol::LIGHT_MODE
-            } else {
-                Symbol::DARK_MODE
-            }),
-        )
-        .size(ControlSize::Small)
-        .on_activate(move |_, _| {
-            commands_theme.set_theme_mode(next_theme_mode);
-        });
-
         let (health_state, health_label) = if runtime.kernel_running {
             (
                 KernelHealthState::Running,
@@ -708,9 +691,7 @@ impl Render for AppShell {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
                     .pr(px(8.0))
-                    .child(theme_toggle_btn)
                     .child(HealthIndicator::new(health_state).label(health_label)),
             );
 
