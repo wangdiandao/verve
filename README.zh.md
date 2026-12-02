@@ -10,7 +10,7 @@
 
 Verve 是一款基于 **Rust** 与 **GPUI (`gpui-material`)**、按跨平台架构构建的原生桌面代理客户端，当前（截至 `0.1.0`）聚焦 **Windows** 平台（macOS 与 Linux 适配规划在 `0.1.0` 之后）。首期聚焦 **Mihomo** 内核并通过抽象边界保持低耦合，原生支持 **声明式 Merge** 与沙箱化 **JavaScript** 双配置覆写体系，采用克制、高密度的 Material 3 Expressive 原生界面。
 
-> **当前状态**：已发布 **`0.1.0`**（仅面向 Windows 的首个稳定契约里程碑）：锁定 `verve-config` 配置向前迁移保障与 `verve-protocol` v1 IPC 稳定契约，提供锁定 **NSIS** 方案的 Windows 安装包（内置锁定版本 Mihomo 侧车）及完整应用内更新能力；macOS / Linux 适配与安装包代码签名顺延至 `0.1.0` 之后。完整版本路线与递进规则见[版本与发布](docs/release.zh.md)。
+> **当前状态**：已发布 **`0.2.0`**（全链路可靠性升级与特权服务 Protocol v2）：统一 `verve-service` 及服务私有运行时隔离、升级原生 WinINET 全连接系统代理与 DNS 缓存刷新/会话退出兜底、强化配置编译器 YAML 锚点与 DNS/TUN 不变式、全面落地界面状态真实性与服务修复引导，并提供锁定 **NSIS** 方案的 Windows 安装包（`Verve-0.2.0-windows-x64-setup.exe`，内置锁定版本 Mihomo 侧车）及完整应用内更新能力；macOS / Linux 适配与安装包代码签名仍在后续规划中。完整版本路线与递进规则见[版本与发布](docs/release.zh.md)。
 
 ## 设计目标
 
@@ -32,6 +32,7 @@ Verve 是一款基于 **Rust** 与 **GPUI (`gpui-material`)**、按跨平台架�
 | `0.0.5` | `verve-sync`（本地加密归档与 WebDAV 同步）、DNS 覆写双模式、GeoData 更新与完整设置项。 |
 | `0.0.6` | 全局快捷键、出口 IP 按需检测、可选外部 TCP 控制、已关闭连接历史、脱敏诊断包导出，以及 Windows 端性能与体验深度打磨（冷启动、关窗内存释放、万级规则/连接虚拟列表）。 |
 | **`0.1.0`** | **首个稳定契约里程碑（仅 Windows）**：锁定 `verve-config` 配置向前迁移保障并冻结 `verve-protocol` v1 IPC 稳定契约，完成 Windows 端验收（macOS / Linux 适配、安装包签名与自动化发布顺延至 `0.1.0` 之后）。 |
+| **`0.2.0`** | **全链路可靠性与特权服务 v2 升级**：升级 `verve-protocol` v2、统一 `verve-service` 与服务私有运行时隔离、切换原生 WinINET 系统代理、强化编译器 YAML/DNS/TUN 不变式，并全面落地界面状态真实性。 |
 
 ## 项目文档
 
