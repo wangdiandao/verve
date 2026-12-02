@@ -54,15 +54,6 @@ RequestExecutionLevel admin
 ShowInstDetails show
 ShowUnInstDetails show
 
-; Installer / Uninstaller metadata
-VIProductVersion "${VERSION}.0"
-VIAddVersionKey "ProductName" "${APP_NAME}"
-VIAddVersionKey "CompanyName" "${PUBLISHER}"
-VIAddVersionKey "FileDescription" "${APP_NAME} Windows Installer"
-VIAddVersionKey "FileVersion" "${VERSION}"
-VIAddVersionKey "ProductVersion" "${VERSION}"
-VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
-
 ; Modern UI configuration
 !define MUI_ABORTWARNING
 !define MUI_ICON "${ICON_FILE}"
@@ -88,6 +79,16 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 ; Languages (Simplified Chinese & English)
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_RESERVEFILE_LANGDLL
+
+; Installer / Uninstaller metadata (defined after MUI_LANGUAGE so LANG_ENGLISH is loaded)
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "${PUBLISHER}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "${APP_NAME} Windows Installer"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "GPL-3.0-or-later"
 
 ; Localized strings
 LangString SEC_CORE_NAME ${LANG_SIMPCHINESE} "Verve 核心程序（必需）"
