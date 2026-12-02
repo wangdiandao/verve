@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Global, IntoElement,
     ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, px, size,
+    WindowBounds, WindowOptions, div, img, px, size,
 };
 use gpui_material::theme::LogicalEdges;
 use gpui_material::window_chrome::{
@@ -35,7 +35,7 @@ use crate::features::settings::SettingsView;
 use crate::shell::nav::{RouteId, route_registry, symbol_icon};
 use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
 use crate::shell::update_dialog::{
-    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update,
+    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update, verve_brand_icon,
 };
 
 const TITLE_BAR_HEIGHT_PX: f32 = 40.0;
@@ -694,7 +694,15 @@ impl Render for AppShell {
                 restore: rust_i18n::t!("shell.window.restore").into_owned().into(),
                 close: rust_i18n::t!("shell.window.close").into_owned().into(),
             })
-            .leading(collapse_btn)
+            .leading(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(collapse_btn)
+                    .child(img(verve_brand_icon()).size(px(20.0)).rounded(px(5.0))),
+            )
             .trailing(
                 div()
                     .flex()

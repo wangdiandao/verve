@@ -144,6 +144,8 @@ Write-Host "Compiling NSIS installer with $makensis -> $installerPath ..."
 
 & $makensis `
     "/V3" `
+    "/INPUTCHARSET" "UTF8" `
+    "/OUTPUTCHARSET" "UTF8" `
     "/DVERSION=$Version" `
     "/DARCH=$Arch" `
     "/DSTAGING_DIR=$stagingDir" `
