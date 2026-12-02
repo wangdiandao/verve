@@ -214,8 +214,9 @@ crates/verve-app/src/
 
 ### 5.1 状态管理、并发与双域持久化 (`verve-core` & `verve-config`)
 
-- **单写者 CQRS (`AppCoordinator`)**：按领域拆分为 `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` 与 `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`。所有来自 UI、托盘、全局热键、定时任务与 OS 事件的写请求均封装为 `AppCommand` 投递至有界 `mpsc` 通道；配置编译、事务式内核重载（失败自动回滚 `last_known_good.yaml`）与网络接管严格串行执行；耗时 I/O 任务（订阅下载、节点批量测速、WebDAV 传输、更新检测）在 `CancellationToken` 约束下并发派生，结果通过内部完成事件回流合并。
-- **开机自启与内核崩溃看门狗**：`MihomoCoordinatorBuilder::spawn_or_idle()` 使用支持动态路径更新的 `DynamicMihomoKernel`，启动时异步探测 `verve-service`，若存在激活配置则自动拉起内核；周期看门狗检测到内核异常退出时立即恢复 OS 系统代理（避免断网黑洞），同时保留用户期望的 `syncable.system_proxy_enabled` 配置意图。
+- **单写者 CQRS (`AppCoordinator`)**：按领域拆分为 `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` 与 `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`。所有来自 UI、托盘、全局热键、定时任务与 OS 事件的写请求均封装为 `AppCommand` 投递至有界 `mpsc` 通道；配置编译、事务式内核重载（服务模式下先经 `StageRuntime` 暂存，失败自动回滚 `last_known_good.yaml`）与网络接管严格串行执行；耗时 I/O 任务（带本地代理重试的订阅下载、节点批量测速、WebDAV 传输、特权服务安装/卸载、更新检测）在 `CancellationToken` 约束下脱离主循环并发派生，结果通过内部完成事件回流合并。
+- **启动重编译、服务接管与崩溃看门狗**：`MihomoCoordinatorBuilder::spawn_or_idle()` 使用支持动态路径更新的 `DynamicMihomoKernel`，通过带严格超时保护的 Protocol v2 IPC 异步探测 `verve-service`，每次启动/重启内核前始终新鲜编译 `active.yaml`，重启应用时自动接管并核对已运行的服务托管内核，修改 `external-controller` / `secret` 时执行完整重启以保证监听与密钥同步。主动停止内核或周期看门狗确认失活（连续 3 次 IPC 失败并经兜底健康探测确认）时，立即关闭 OS 系统代理、清空 `ProxiesSlice`、将实时 `RuntimeSlice::tun_enabled` 复位、在 TUN 活跃时刷新系统 DNS 缓存，并将可操作诊断写入 `RuntimeSlice::last_error` / `service_needs_repair`，同时保留用户期望的 `syncable.system_proxy_enabled` 配置意图。
+- **事务式网络、TUN 与服务控制**：内核未运行时拒绝 `SetSystemProxy(true)`（`KernelError::NotRunning`）；Windows 启用 TUN 严格校验 `(service_mode_enabled && service_ready)` 或进程提权（服务就绪时自动从直连升级为服务模式），切换后刷新系统 DNS 缓存并在出错时原子回滚；切换服务模式前先探测服务连通性与版本兼容性，失败时自动回滚回直连模式；全局覆写与快捷规则先编译预检并重载成功后再写入 `settings.toml`；`OsEvent::SessionEnding` 触发带 `2s` 硬超时的注销/关机清理。
 - **双域配置隔离与版本迁移 (`verve-config`)**：
   - **可同步域 (`SyncableConfig`, `settings.toml`)**：代理策略（含默认绕过列表、系统代理守卫、TUN/系统代理互斥策略）、DNS 覆写策略、订阅与覆写源文件及官网链接、外观/语言/热键偏好。备份与 WebDAV 仅同步此域，杜绝跨操作系统本机配置污染。
   - **本机环境域 (`LocalMachineConfig`, `local.toml`)**：持久化窗口几何尺寸、本机内核路径、服务模式状态、TUN 网卡偏好、开机自启与静默启动开关。
@@ -228,26 +229,28 @@ crates/verve-app/src/
 
 ```mermaid
 flowchart LR
-    Raw["Raw Profile (只读订阅)"] --> S1["Stage 1: Profile Merge (YAML + prepend/append)"]
+    Raw["Raw Profile (只读订阅，展开 << *anchor)"] --> S1["Stage 1: Profile Merge (YAML + prepend/append)"]
     S1 --> S2["Stage 2: Profile Script (QuickJS 沙箱)"]
     S2 --> S3["Stage 3: Global Merge"]
     S3 --> S4["Stage 4: Global Script"]
     S4 --> S5["Stage 5: Quick Rules Layer (连接页一键加规则)"]
-    S5 --> S6["Stage 6: Runtime Injection (Control Pipe / Port / TUN / DNS)"]
+    S5 --> S6["Stage 6: 权威运行时注入 (Pipe / Port / Profile / TUN / DNS)"]
     S6 --> S7["Preflight: 内核预检 (mihomo -t -f tmp)"]
     S7 -- "通过" --> Commit["原子切换 active.yaml + 保留 last_known_good.yaml"]
     S7 -- "失败" --> Keep["旧配置保持在线 + 返回结构化 CompileDiagnostic"]
 ```
 
+- **YAML 锚点展开与键序保留**：在转 JSON 前调用 `serde_yaml_ng::Value::apply_merge()` 递归展开 `<<: *anchor` 合并键，并开启 `serde_json` 的 `preserve_order` 特性，完整保留 `dns.nameserver-policy`、`hosts` 等顺序敏感映射的原始顺序。
 - **声明式 Merge**：支持深度映射合并与列表扩展原语（`prepend-rules` / `append-rules` / `prepend-proxies` / `append-proxies` / `prepend-proxy-groups` / `append-proxy-groups`）。
 - **连接页一键加规则层（Quick Rules Layer）**：不手工改写原始订阅 YAML，而是作为独立声明式规则片自动注入编译管线，订阅刷新后依然持久生效。
 - **沙箱化 JS 覆写 (`ScriptEngine`)**：兼容 `function main(config, profileName)`；基于 `rquickjs` 在 `spawn_blocking` 中以短生命周期 `Runtime/Context` 执行，强制内存上限与超时中断钩子，无文件/网络权限，执行完毕立即释放内存。
+- **权威控制面、TUN 与 DNS 不变量（`RuntimeInjectionStage`）**：注入 `mixed-port` 与 `allow-lan` 时自动剥离冲突的旧监听端口（`port`、`socks-port`、`redir-port`、`tproxy-port` 及冲突 `bind-address`）；注入 `profile: { store-selected: true, store-fake-ip: true }` 保持重载后的 Fake-IP 缓存连续；启用 TUN 时强制保证 `auto-detect-interface: true`、默认 `tcp://any:53` DNS 劫持与 `dns.enable: true` 不变量；精简 DNS 覆写补齐 `respect-rules`、`proxy-server-nameserver`、`fallback-filter` 与 Windows NCSI/NTP/LAN `fake-ip-filter`，避免大陆网络黑洞与任务栏假断网。
 - **可诊断闭环**：任一阶段出错均返回结构化 `CompileDiagnostic { stage, line, col, message }` 与脚本控制台输出，直接投射至 `verve-editor` 行内高亮；内核维持旧配置在线不断网。
 
 ### 5.3 内核适配与按需遥测 (`verve-kernel-mihomo` & `TelemetryHub`)
 
-- **默认本地管道控制面**：优先使用 Mihomo `external-controller-pipe`（Windows Named Pipe）或 `external-controller-unix`（Unix Domain Socket）进行 REST 与 WebSocket 通信，避免本地端口冲突与未授权访问；仅在用户显式启用外部控制时监听 TCP 并强制高熵 Secret。
-- **单一遥测中枢 (`TelemetryHub`)**：全局仅维持一套内核流连接，按 `TelemetryLease` 引用计数按需启停 `Traffic`、`Memory`、`Connections`、`Logs` 四类流；后台完成速率差分、固定容量 `VecDeque` 环形缓冲管理、过滤与排序，UI 线程零重计算。
+- **默认本地管道控制面**：优先使用 Mihomo `external-controller-pipe`（Windows Named Pipe）或 `external-controller-unix`（Unix Domain Socket）进行 REST 与 WebSocket 通信，解耦重载超时（`DEFAULT_RELOAD_TIMEOUT`）并内置瞬态重试退避，避免本地端口冲突与未授权访问；仅在用户显式启用外部控制时监听 TCP 并强制高熵 Secret。
+- **单一遥测中枢 (`TelemetryHub`)**：全局仅维持一套内核流连接，具备 WebSocket 空闲读超时与 `reconnect_all()` 唤醒/切网重连能力，按 `TelemetryLease` 引用计数按需启停 `Traffic`、`Memory`、`Connections`、`Logs` 四类流；后台完成速率差分、固定容量 `VecDeque` 环形缓冲管理、过滤与排序，UI 线程零重计算。
 
 ### 5.4 特权守护进程与安全 IPC (`verve-service` & `verve-protocol`)
 
@@ -260,27 +263,29 @@ sequenceDiagram
     participant Core as mihomo 内核进程
 
     App->>Svc: 连接 Named Pipe / UDS
-    Note over Svc: 校验对端凭据 (Windows Client Token / Unix SO_PEERCRED)
-    App->>Svc: Handshake { client_proto_ver }
-    Svc-->>App: HandshakeAck { server_proto_ver, capabilities, running_pid }
+    Note over Svc: 校验对端凭据 (ImpersonateNamedPipeClient / SO_PEERCRED)
+    App->>Svc: Handshake { client_proto_ver: 2 }
+    Svc-->>App: HandshakeAck { server_proto_ver, service_version, capabilities, policy, running_pid }
+    App->>Svc: StageRuntime { config_path, work_dir } (热重载暂存)
+    Svc-->>App: RuntimeStaged { config_path, work_dir }
     App->>Svc: StartKernel { kernel_id, config_path, work_dir, ctrl_pipe }
-    Note over Svc: 1. 校验内核位于受信任目录且 SHA-256 匹配<br/>2. 参数白名单校验，杜绝命令注入<br/>3. 绑定 OS 级父子进程防僵尸
-    Svc->>Core: spawn(mihomo, -d work_dir, -f config_path)
+    Note over Svc: 1. 校验受信任目录/SHA-256 白名单并拒绝符号链接<br/>2. 暂存配置与白名单非可执行资产至服务私有运行目录<br/>3. 绑定 OS 防僵尸生命周期并清理遗留孤儿 PID
+    Svc->>Core: spawn(mihomo, -d runtime_dir, -f staged_config)
     Svc-->>App: KernelStarted { pid, ctrl_pipe }
     App-->>Core: 后续业务控制与遥测直连 Mihomo Control Pipe
 ```
 
-- **三平台服务架构（`verve-service/src/platform/{windows,macos,linux}.rs`）**：各平台默认端点（Windows `\\.\pipe\verve-service`、macOS `/var/run/verve/verve-service.sock`、Linux `/run/verve/verve-service.sock`）、对端鉴权策略与 SCM/launchd/systemd 生命周期封装在独立平台模块中。
-- **通道与二进制安全**：Windows Named Pipe 配置严格 SDDL；Unix Domain Socket 使用 `0660`/`0666` 配合 `SO_PEERCRED`/`LOCAL_PEERCRED` 交互式本地用户校验；`allowlist.rs` 拒绝未通过 `--allow-sha256` 钉选的普通用户可写目录内内核二进制，阻断本地提权（LPE）。
-- **防僵尸保障**：Windows 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，Linux 使用 `PR_SET_PDEATHSIG` + `setpgid`，macOS 使用 `setpgid` 与进程组回收；启动时清理遗留状态。
-- **Linux 免常驻路径**：`verve_sys::check_tun_capability` 通过 `getcap` 检测 `cap_net_admin,cap_net_bind_service+ep`，支持无需常驻守护进程启用 TUN。
-- **协议稳定**：`verve-protocol` 仅保留 `Handshake` / `StartKernel` / `StopKernel` / `RestartKernel` / `QueryStatus` / `ReadStderrTail` 六类原语，主程序常规升级无需重装服务。已冻结的 `v1` 线缆契约（版本边界、枚举判别值、字段顺序与错误码）详见 [`crates/verve-protocol/CONTRACT_V1.md`](../crates/verve-protocol/CONTRACT_V1.md)。
+- **统一 Windows SCM 服务名与历史迁移**：在 `verve-protocol`、`verve-service` 与 Windows NSIS 安装脚本（`verve.nsi`）中统一采用规范服务名 `verve-service`（显示名 `"Verve Privileged Service"`）。原生 `windows-service` `--install` / `--uninstall` 自动迁移并删除旧服务名（`io.verve.verve-service`、`VerveService`），将服务二进制部署至受保护目录 `%ProgramData%\Verve\service\verve-service.exe`，配置 `AutoStart` 与 SCM 故障恢复（`5s/10s/30s`），管理 Windows 防火墙入站规则，严格在 Named Pipe 绑定成功后再向 SCM 上报 `ServiceState::Running`，并写入持久化轮转日志（`%ProgramData%\Verve\logs\verve-service.log` / `--log-file`）。
+- **Protocol v2 与服务私有运行时隔离（`StageRuntime`）**：`verve-protocol` v2 新增 `IpcRequest::StageRuntime` → `IpcResponse::RuntimeStaged`，扩展 `HandshakeAck`（`service_version`、`feature_flags`、`ServicePolicySummary`）与 `KernelServiceStatus`（`last_exit_reason`、`restart_count`、`staged_config_path`），并保持 `Handshake` / `Error` 判别值与 v1 线缆兼容以便安全协商版本。`verve-service` 仅将 `active.yaml` 及白名单非可执行资产（`.mmdb`、`.metadb`、`.dat`、`.yaml`、`.yml`、`.txt`、`.mrs`、`.list`、`.json`、`.crt`、`.pem` 及 `providers/`、`ruleset/`）暂存至受保护的 `%ProgramData%\Verve\service-runtime`（Unix 为 `/var/lib/verve/runtime`），拦截符号链接/重解析点与 `.dll`/`.exe`/`.sys` 投递，并将 Mihomo `current_dir` 锁定至受信任二进制目录，根除 `wintun.dll` 提权风险。
+- **加固 Named Pipe SDDL、对端鉴权与韧性 IPC 循环**：Windows Named Pipe 使用 `(A;;0x0012019b;;;AU)`（移除 `FILE_CREATE_PIPE_INSTANCE` 防止管道抢注并兼容 RDP/非交互会话），配合 `ImpersonateNamedPipeClient` + `OpenThreadToken` 拒绝 `LOCAL SERVICE`、`NETWORK SERVICE`、`IIS_IUSRS`、AppContainer、Anonymous 与 Guest 令牌；Unix Domain Socket 通过受限权限与 `SO_PEERCRED`/`LOCAL_PEERCRED` 校验本地交互用户。Accept 循环对瞬态错误执行有界退避重建而不退出，强制变更类指令先完成 `Handshake`，执行连接级超时与 `ReadStderrTail` 负载上限（`<= 48 KiB`）。
+- **优雅停止、防僵尸与孤儿清理**：直连与服务托管均先尝试优雅退出再强制终止（Windows `CTRL_BREAK_EVENT` `2.5s` → `TerminateProcess` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`；Unix `SIGTERM` `3s` → `SIGKILL` + `PR_SET_PDEATHSIG`/`setpgid`），确保 Mihomo 完整清理 Wintun 网卡与 DNS 状态；启动时通过 `runtime_pid.json` 身份校验清理异常崩溃遗留的孤儿 `mihomo` 进程。
+- **升级友好的二进制信任与 Linux 免常驻路径**：位于非用户可写系统安装目录（如 `Program Files\Verve`）的内核通过 `--trusted-dir` 放行而无需 `--allow-sha256` 钉选，常规应用升级不会破坏服务模式；用户可写目录仍强制要求 `--allow-sha256` 钉选。Linux 下 `verve_sys::check_tun_capability` 通过 `getcap` 检测 `cap_net_admin,cap_net_bind_service+ep`，支持免常驻守护进程启用 TUN。
 
 ### 5.5 网络接管、自愈与系统集成 (`verve-sys`)
 
 - **三平台模块目录（`verve-sys/src/platform/{windows,macos,linux}/`）**：将 `tray`、`hotkey`、`instance`、`netinfo`、`power_net`、`shell_open` 与 `elevation` 的平台实现完全收敛在 `platform/` 子树中，对外暴露统一 Trait 与 `PlatformCapabilities::current()`。
-- **代理接管状态机、默认绕过与系统代理守卫**：开启系统代理前持久化原始系统代理快照并写入异常恢复标记文件；按平台自动合并默认绕过列表（`use_default_bypass`），周期检测并修复外部篡改（`sysproxy_guard_enabled`），支持开启 TUN 时自动关闭系统代理（`auto_disable_sysproxy_on_tun`）。
-- **电源、网络拓扑与深链监听**：`PowerNetMonitor` 监听 Windows `WM_POWERBROADCAST` + `NotifyIpInterfaceChange`（macOS / Linux 保留对应平台模块边界），发射 `OsEvent::{WakeUp, NetworkChanged}`；`SingleInstanceGuard` + `ActivationListener` 支持将二次启动的 `clash://` 与 `clash-verge://` 深度链接转发至主实例。
+- **原生 WinINET `PerConnectionOption` + RAS 代理与 DNS 缓存刷新**：Windows 系统代理接管采用原生 WinINET `InternetQueryOptionW` / `InternetSetOptionW`（`INTERNET_PER_CONN_OPTION_LISTW`），同时覆盖默认 LAN 与活跃 RAS/拨号/VPN 连接并广播 `INTERNET_OPTION_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`；完整保留接管前 PAC/AutoDetect/代理快照与崩溃恢复标记，自动合并 OS 默认绕过列表（`use_default_bypass`），周期性检测代理、绕过与 PAC/AutoDetect 漂移（`sysproxy_guard_enabled`），并在 TUN/停止切换时调用 `flush_dns_cache()`（`DnsFlushResolverCache`）。
+- **电源、网络、`SessionEnding` 与提权诊断**：`PowerNetMonitor` 通过隐藏顶层 Windows 消息窗口（`HWND`）监听 `WM_POWERBROADCAST`、`NotifyIpInterfaceChange` 与 `WM_QUERYENDSESSION`/`WM_ENDSESSION`，发射 `OsEvent::{WakeUp, NetworkChanged, SessionEnding}` 确保系统注销/关机前恢复 WinINET 代理；`SingleInstanceGuard` + `ActivationListener` 转发 `clash://` 与 `clash-verge://` 深链至主实例；UAC 提权通过 `--log-file` 捕获安装/卸载诊断日志并回传 UI。
 - **富交互常驻托盘与窗口解耦**：Windows/macOS 使用 `tray-icon`（Windows 采用隐藏消息窗口防止关停死锁，macOS 严格在主线程操作），Linux 使用纯 D-Bus `ksni`（零 GTK 依赖）；支持动态「配置」与「出口节点」子菜单及「重启内核」快捷操作，关闭主窗口立即释放渲染资源。
 
 <a id="core-extension-contracts"></a>
@@ -345,7 +350,7 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **异步并发与切片共享** | `tokio` + `tokio-util` (`CancellationToken`) + `async-channel` + `arc-swap` | 分域 `Revision` 切片投影与 `TelemetryLease` RAII 租约 |
 | **本地 IPC 与管道通信** | `tokio`（Named Pipe / UDS）+ `hyper` + `hyper-util` + `tokio-tungstenite` + `postcard` | 对端凭据鉴权、IPC 帧封装与 Named Pipe / UDS 传输适配 |
 | **特权服务管理** | `service-manager` + `windows-service` | 极简 `verve-service` 白名单校验与防僵尸托管循环 |
-| **系统代理与 OS 集成** | `sysproxy`、`tray-icon` / `ksni`、`auto-launch`、`single-instance`、`windows-sys` / `libc` | 代理接管快照与异常自愈、安全 OS 打开/提权、Win32 热键与电源/网络监听、统一 `TrayBackend`、`OsEvent` 归一化 |
+| **系统代理与 OS 集成** | `tray-icon` / `ksni`、`auto-launch`、`single-instance`、`windows-sys` / `libc`（非 Windows 使用 `sysproxy`） | 原生 WinINET `PerConnectionOption` + RAS 代理与 DNS 缓存刷新、接管快照与异常自愈、安全 OS 打开/提权诊断、Win32 热键与电源/网络/`SessionEnding` 监听、统一 `TrayBackend`、`OsEvent` 归一化 |
 | **配置与持久化** | `serde_yaml_ng` + `toml` + `rusqlite` (bundled WAL) + `tempfile` + `directories` | 双域配置 Schema、版本迁移与原子落盘 |
 | **JS 覆写沙箱** | `rquickjs` (QuickJS-NG) | `ScriptEngine` 内存/超时沙箱隔离与日志捕获 |
 | **订阅拉取与加密同步** | `reqwest`（HTTP / WebDAV）+ `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` 实现与同步域加密归档 |

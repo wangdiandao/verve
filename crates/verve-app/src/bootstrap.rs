@@ -352,7 +352,7 @@ pub fn run_desktop_app() {
                                 .await;
                             });
                             let _ = cleanup_task.await;
-                            let _ = cx.update(|cx| cx.quit());
+                            cx.update(|cx| cx.quit());
                             break;
                         }
                         Ok(

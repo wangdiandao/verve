@@ -33,7 +33,12 @@ impl OverviewView {
             now_unix_secs,
         );
 
-        let (service_label, service_dot_color) = if settings.local.service_mode_enabled {
+        let (service_label, service_dot_color) = if runtime.service_needs_repair {
+            (
+                rust_i18n::t!("overview.status_bar.service_needs_repair").into_owned(),
+                tokens.error,
+            )
+        } else if settings.local.service_mode_enabled {
             match &runtime.service_status {
                 ServiceStatus::Available { .. } => (
                     rust_i18n::t!("overview.status_bar.service_active").into_owned(),

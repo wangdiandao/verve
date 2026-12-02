@@ -132,6 +132,10 @@ pub struct OverviewView {
     outbound_dropdown: Option<Entity<ExposedDropdownState>>,
     last_outbound_display: Option<String>,
     pending_refresh_ids: HashSet<String>,
+    pub(super) kernel_power_busy: bool,
+    pub(super) kernel_restart_busy: bool,
+    pub(super) sysproxy_toggling: bool,
+    pub(super) tun_toggling: bool,
     pub(super) exit_ip: Option<ExitIpInfo>,
     pub(super) exit_ip_loading: bool,
     pub(super) exit_ip_error: Option<String>,
@@ -173,6 +177,10 @@ impl OverviewView {
             outbound_dropdown: None,
             last_outbound_display: None,
             pending_refresh_ids: HashSet::new(),
+            kernel_power_busy: false,
+            kernel_restart_busy: false,
+            sysproxy_toggling: false,
+            tun_toggling: false,
             exit_ip: None,
             exit_ip_loading: false,
             exit_ip_error: None,
@@ -227,6 +235,152 @@ impl OverviewView {
                     if let Err(err) = result {
                         commands.notify_error(err.to_string());
                     }
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Returns `true` while a Start / Stop / Restart Kernel operation is in flight.
+    #[must_use]
+    pub const fn is_kernel_lifecycle_busy(&self) -> bool {
+        self.kernel_power_busy || self.kernel_restart_busy
+    }
+
+    /// Returns `true` while a System Proxy toggle is in flight.
+    #[must_use]
+    pub const fn is_sysproxy_toggling(&self) -> bool {
+        self.sysproxy_toggling
+    }
+
+    /// Returns `true` while a TUN mode toggle is in flight.
+    #[must_use]
+    pub const fn is_tun_toggling(&self) -> bool {
+        self.tun_toggling
+    }
+
+    /// Starts or stops the proxy kernel with an in-flight guard against double-clicks.
+    pub fn toggle_kernel_power(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_kernel_lifecycle_busy() {
+            return false;
+        }
+        let was_running = self.store.read(cx).runtime().kernel_running;
+        self.kernel_power_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res: Result<(), _> = if was_running {
+                    commands.request_stop_kernel().await
+                } else {
+                    commands.request_start_kernel().await.map(|_| ())
+                };
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel_power_busy = false;
+                        if let Err(err) = res {
+                            this.commands.notify_error(err.to_string());
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Restarts the proxy kernel with an in-flight guard against double-clicks.
+    pub fn restart_kernel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.is_kernel_lifecycle_busy() {
+            return false;
+        }
+        self.kernel_restart_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_restart_kernel().await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel_restart_busy = false;
+                        if let Err(err) = res {
+                            this.commands.notify_error(err.to_string());
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Toggles OS system proxy takeover with an in-flight guard and truthful error feedback.
+    pub fn set_system_proxy(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sysproxy_toggling {
+            return false;
+        }
+        if enabled && !self.store.read(cx).runtime().kernel_running {
+            self.commands
+                .notify_error(rust_i18n::t!("overview.system_proxy.requires_kernel").into_owned());
+            return false;
+        }
+        self.sysproxy_toggling = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_set_system_proxy(enabled).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.sysproxy_toggling = false;
+                        if let Err(err) = res {
+                            this.commands.notify_error(err.to_string());
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Toggles TUN virtual interface capture with an in-flight guard and truthful error feedback.
+    pub fn set_tun_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tun_toggling {
+            return false;
+        }
+        self.tun_toggling = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_set_tun_enabled(enabled).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.tun_toggling = false;
+                        if let Err(err) = res {
+                            this.commands.notify_error(err.to_string());
+                        }
+                        cx.notify();
+                    });
                 });
             })
             .detach();

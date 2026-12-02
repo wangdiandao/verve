@@ -12,7 +12,7 @@ use verve_core::sync::BackupMeta;
 use verve_core::sys::HotkeySyncReport;
 use verve_core::{
     AppDirectories, BatchRefreshResult, CommandBus, CoreError, DiagnosticPreview, ExitIpInfo,
-    OverrideCompileReport, OverrideTarget, ServiceControlAction, UpdateCheckResult,
+    OverrideCompileReport, OverrideTarget, ServiceControlAction, ServiceStatus, UpdateCheckResult,
 };
 
 /// Transient user-facing notification forwarded to shell snackbars.
@@ -108,6 +108,13 @@ impl CommandDispatcher {
         });
     }
 
+    /// Enables or disables OS system proxy takeover on Tokio and awaits completion.
+    pub async fn request_set_system_proxy(&self, enabled: bool) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_system_proxy(enabled).await })
+            .await
+    }
+
     /// Enables or disables TUN virtual interface capture.
     pub fn set_tun_enabled(&self, enabled: bool) {
         let bus = self.bus.clone();
@@ -116,10 +123,24 @@ impl CommandDispatcher {
         });
     }
 
+    /// Enables or disables TUN virtual interface capture on Tokio and awaits completion.
+    pub async fn request_set_tun_enabled(&self, enabled: bool) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_tun_enabled(enabled).await })
+            .await
+    }
+
     /// Starts the supervised proxy kernel process.
     pub fn start_kernel(&self) {
         let bus = self.bus.clone();
         self.spawn_result("start_kernel", async move { bus.start_kernel().await });
+    }
+
+    /// Starts the supervised proxy kernel process on Tokio and awaits its PID.
+    pub async fn request_start_kernel(&self) -> Result<u32, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.start_kernel().await })
+            .await
     }
 
     /// Stops the supervised proxy kernel process.
@@ -128,10 +149,24 @@ impl CommandDispatcher {
         self.spawn_unit("stop_kernel", async move { bus.stop_kernel().await });
     }
 
+    /// Stops the supervised proxy kernel process on Tokio and awaits completion.
+    pub async fn request_stop_kernel(&self) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.stop_kernel().await })
+            .await
+    }
+
     /// Restarts the supervised proxy kernel process cleanly.
     pub fn restart_kernel(&self) {
         let bus = self.bus.clone();
         self.spawn_result("restart_kernel", async move { bus.restart_kernel().await });
+    }
+
+    /// Restarts the supervised proxy kernel process cleanly on Tokio and awaits its new PID.
+    pub async fn request_restart_kernel(&self) -> Result<u32, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.restart_kernel().await })
+            .await
     }
 
     /// Refreshes proxy group and node topology from the running kernel.
@@ -265,6 +300,22 @@ impl CommandDispatcher {
         });
     }
 
+    /// Validates and persists inbound network settings on Tokio and awaits completion.
+    pub async fn request_update_network_settings(
+        &self,
+        mixed_port: u16,
+        allow_lan: bool,
+        ipv6: bool,
+        system_proxy_bypass: Vec<String>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move {
+            bus.update_network_settings(mixed_port, allow_lan, ipv6, system_proxy_bypass)
+                .await
+        })
+        .await
+    }
+
     /// Updates OS default bypass, System Proxy Guard, and TUN/sysproxy coexistence policies.
     pub fn update_sysproxy_policy(
         &self,
@@ -283,6 +334,28 @@ impl CommandDispatcher {
             )
             .await
         });
+    }
+
+    /// Updates OS default bypass, System Proxy Guard, and TUN/sysproxy coexistence policies on Tokio
+    /// and awaits completion.
+    pub async fn request_update_sysproxy_policy(
+        &self,
+        use_default_bypass: Option<bool>,
+        sysproxy_guard_enabled: Option<bool>,
+        sysproxy_guard_interval_secs: Option<u64>,
+        auto_disable_sysproxy_on_tun: Option<bool>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move {
+            bus.update_sysproxy_policy(
+                use_default_bypass,
+                sysproxy_guard_enabled,
+                sysproxy_guard_interval_secs,
+                auto_disable_sysproxy_on_tun,
+            )
+            .await
+        })
+        .await
     }
 
     /// Enables or disables OS-aware default bypass merging for system proxy takeover.
@@ -326,6 +399,17 @@ impl CommandDispatcher {
         });
     }
 
+    /// Validates and persists TUN parameters and device interface name on Tokio and awaits completion.
+    pub async fn request_update_tun_settings(
+        &self,
+        tun: TunConfig,
+        tun_interface_name: Option<String>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.update_tun_settings(tun, tun_interface_name).await })
+            .await
+    }
+
     /// Persists `syncable.theme_mode` (`"light"`, `"dark"`, or `"system"`).
     pub fn set_theme_mode(&self, mode: impl Into<String>) {
         let bus = self.bus.clone();
@@ -367,6 +451,14 @@ impl CommandDispatcher {
         });
     }
 
+    /// Persists `local.service_mode_enabled` and synchronizes kernel supervision on Tokio,
+    /// awaiting completion.
+    pub async fn request_set_service_mode(&self, enabled: bool) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_service_mode(enabled).await })
+            .await
+    }
+
     /// Dispatches a `verve-service` lifecycle action (`CheckStatus`, `Install`, `Uninstall`).
     pub fn service_action(&self, action: ServiceControlAction) {
         let bus = self.bus.clone();
@@ -374,6 +466,16 @@ impl CommandDispatcher {
             "service_action",
             async move { bus.service_action(action).await },
         );
+    }
+
+    /// Dispatches a `verve-service` lifecycle action on Tokio and awaits the resulting [`ServiceStatus`].
+    pub async fn request_service_action(
+        &self,
+        action: ServiceControlAction,
+    ) -> Result<ServiceStatus, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.service_action(action).await })
+            .await
     }
 
     /// Refreshes active routing rules and rule providers into `ActivitySlice`.
@@ -621,6 +723,31 @@ impl CommandDispatcher {
             )
             .await
         });
+    }
+
+    /// Updates kernel behavior settings on Tokio and awaits completion.
+    pub async fn request_update_kernel_settings(
+        &self,
+        log_level: impl Into<String>,
+        unified_delay: bool,
+        auto_close_connections: bool,
+        default_delay_test_url: impl Into<String>,
+        default_delay_test_timeout_ms: u64,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        let log_level = log_level.into();
+        let default_delay_test_url = default_delay_test_url.into();
+        self.call_on_tokio(async move {
+            bus.update_kernel_settings(
+                log_level,
+                unified_delay,
+                auto_close_connections,
+                default_delay_test_url,
+                default_delay_test_timeout_ms,
+            )
+            .await
+        })
+        .await
     }
 
     /// Validates and persists DNS override settings (`form` or `yaml` mode).

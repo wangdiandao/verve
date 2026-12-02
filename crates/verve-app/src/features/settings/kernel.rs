@@ -74,7 +74,13 @@ pub(super) struct KernelSectionState {
     pub(super) binary_path_saving: bool,
     pub(super) delay_url_error: Option<String>,
     pub(super) delay_timeout_error: Option<String>,
+    pub(super) kernel_apply_error: Option<String>,
+    pub(super) kernel_saving: bool,
+    pub(super) dns_apply_error: Option<String>,
+    pub(super) dns_saving: bool,
     pub(super) geodata_updating: bool,
+    pub(super) kernel_power_busy: bool,
+    pub(super) kernel_restarting: bool,
     pub(super) external_controller_expanded: bool,
     pub(super) ext_ctrl_enabled_draft: bool,
     pub(super) ext_ctrl_cors_private_draft: bool,
@@ -84,6 +90,10 @@ pub(super) struct KernelSectionState {
 }
 
 impl KernelSectionState {
+    pub(super) fn is_kernel_lifecycle_busy(&self) -> bool {
+        self.kernel_power_busy || self.kernel_restarting
+    }
+
     pub(super) fn new(initial: &ExternalControllerConfig) -> Self {
         Self {
             ext_ctrl_enabled_draft: initial.enabled,
@@ -566,6 +576,36 @@ impl SettingsView {
         self.kernel.delay_timeout_error.as_deref()
     }
 
+    /// Returns the backend error from the most recent kernel behavior save attempt, if any.
+    #[must_use]
+    pub fn kernel_apply_error(&self) -> Option<&str> {
+        self.kernel.kernel_apply_error.as_deref()
+    }
+
+    /// Returns `true` while a kernel behavior settings save is in flight.
+    #[must_use]
+    pub const fn is_kernel_saving(&self) -> bool {
+        self.kernel.kernel_saving
+    }
+
+    /// Returns the backend error from the most recent DNS save attempt, if any.
+    #[must_use]
+    pub fn dns_apply_error(&self) -> Option<&str> {
+        self.kernel.dns_apply_error.as_deref()
+    }
+
+    /// Returns `true` while a DNS settings save is in flight.
+    #[must_use]
+    pub const fn is_dns_saving(&self) -> bool {
+        self.kernel.dns_saving
+    }
+
+    /// Returns `true` while a Start / Stop / Restart Kernel operation is in flight.
+    #[must_use]
+    pub fn is_kernel_lifecycle_busy(&self) -> bool {
+        self.kernel.is_kernel_lifecycle_busy()
+    }
+
     /// Updates the delay test timeout draft input programmatically.
     pub fn set_delay_timeout_draft(
         &mut self,
@@ -583,11 +623,15 @@ impl SettingsView {
         field.update(cx, |state, cx| state.set_value(value, window, cx));
         self.kernel.dirty.delay_test_timeout_ms = true;
         self.kernel.delay_timeout_error = None;
+        self.kernel.kernel_apply_error = None;
         cx.notify();
     }
 
-    /// Validates kernel delay URL/timeout inputs and dispatches [`crate::bridge::CommandDispatcher::update_kernel_settings`].
+    /// Validates kernel delay URL/timeout inputs and dispatches [`crate::bridge::CommandDispatcher::request_update_kernel_settings`].
     pub fn apply_kernel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.kernel.kernel_saving {
+            return false;
+        }
         let settings = self.store.read(cx).settings().clone();
         let (url_ent, timeout_ent) = {
             let inputs = self.kernel.ensure_inputs(&settings, window, cx);
@@ -614,33 +658,67 @@ impl SettingsView {
         };
 
         let syncable = &settings.syncable;
+        let log_level = syncable.log_level.clone();
+        let unified_delay = syncable.unified_delay;
+        let auto_close = syncable.auto_close_connections;
+        let normalized_url = delay_url.clone();
+
         self.kernel.delay_url_error = None;
         self.kernel.delay_timeout_error = None;
-        self.kernel.dirty.delay_test_url = false;
-        self.kernel.dirty.delay_test_timeout_ms = false;
-
-        url_ent.update(cx, |state, cx| {
-            state.set_value(delay_url.clone(), window, cx)
-        });
-        timeout_ent.update(cx, |state, cx| {
-            state.set_value(timeout_ms.to_string(), window, cx)
-        });
-
-        self.commands.update_kernel_settings(
-            syncable.log_level.clone(),
-            syncable.unified_delay,
-            syncable.auto_close_connections,
-            delay_url,
-            timeout_ms,
-        );
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        self.kernel.kernel_apply_error = None;
+        self.kernel.kernel_saving = true;
         cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_update_kernel_settings(
+                        log_level,
+                        unified_delay,
+                        auto_close,
+                        delay_url,
+                        timeout_ms,
+                    )
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel.kernel_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.kernel.kernel_apply_error = None;
+                                this.kernel.dirty.delay_test_url = false;
+                                this.kernel.dirty.delay_test_timeout_ms = false;
+                                url_ent.update(cx, |state, cx| {
+                                    state.set_value(normalized_url, window, cx)
+                                });
+                                timeout_ent.update(cx, |state, cx| {
+                                    state.set_value(timeout_ms.to_string(), window, cx)
+                                });
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.saved_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.kernel.kernel_apply_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
         true
     }
 
     /// Persists curated DNS form inputs into `SyncableConfig::dns`.
     pub fn apply_dns_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.kernel.dns_saving {
+            return false;
+        }
         let settings = self.store.read(cx).settings().clone();
         let (range_e, filter_e, def_ns_e, ns_e, dir_ns_e, fb_e, hosts_e) = {
             let inputs = self.kernel.ensure_inputs(&settings, window, cx);
@@ -670,23 +748,51 @@ impl SettingsView {
             raw_yaml: current_dns.raw_yaml.clone(),
         };
 
-        self.kernel.dirty.dns_fake_ip_range = false;
-        self.kernel.dirty.dns_fake_ip_filter = false;
-        self.kernel.dirty.dns_default_nameserver = false;
-        self.kernel.dirty.dns_nameserver = false;
-        self.kernel.dirty.dns_direct_nameserver = false;
-        self.kernel.dirty.dns_fallback = false;
-        self.kernel.dirty.dns_hosts = false;
-
-        self.commands.update_dns_settings(next_dns);
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        self.kernel.dns_apply_error = None;
+        self.kernel.dns_saving = true;
         cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_update_dns_settings(next_dns).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel.dns_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.kernel.dns_apply_error = None;
+                                this.kernel.dirty.dns_fake_ip_range = false;
+                                this.kernel.dirty.dns_fake_ip_filter = false;
+                                this.kernel.dirty.dns_default_nameserver = false;
+                                this.kernel.dirty.dns_nameserver = false;
+                                this.kernel.dirty.dns_direct_nameserver = false;
+                                this.kernel.dirty.dns_fallback = false;
+                                this.kernel.dirty.dns_hosts = false;
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.saved_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.kernel.dns_apply_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
         true
     }
 
     /// Resets curated DNS fields to [`DnsConfig::safe_defaults()`], keeping current enabled flag.
     pub fn apply_dns_safe_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kernel.dns_saving {
+            return;
+        }
         let settings = self.store.read(cx).settings().clone();
         let (range_e, filter_e, def_ns_e, ns_e, dir_ns_e, fb_e, hosts_e) = {
             let inputs = self.kernel.ensure_inputs(&settings, window, cx);
@@ -703,43 +809,166 @@ impl SettingsView {
 
         let mut defaults = DnsConfig::safe_defaults();
         defaults.enabled = settings.syncable.dns.enabled;
+        let defaults_for_ui = defaults.clone();
 
-        range_e.update(cx, |s, cx| {
-            s.set_value(defaults.fake_ip_range.clone(), window, cx)
-        });
-        filter_e.update(cx, |s, cx| {
-            s.set_value(format_list_entries(&defaults.fake_ip_filter), window, cx)
-        });
-        def_ns_e.update(cx, |s, cx| {
-            s.set_value(
-                format_list_entries(&defaults.default_nameserver),
-                window,
-                cx,
-            )
-        });
-        ns_e.update(cx, |s, cx| {
-            s.set_value(format_list_entries(&defaults.nameserver), window, cx)
-        });
-        dir_ns_e.update(cx, |s, cx| {
-            s.set_value(format_list_entries(&defaults.direct_nameserver), window, cx)
-        });
-        fb_e.update(cx, |s, cx| {
-            s.set_value(format_list_entries(&defaults.fallback), window, cx)
-        });
-        hosts_e.update(cx, |s, cx| s.set_value("", window, cx));
-
-        self.kernel.dirty.dns_fake_ip_range = false;
-        self.kernel.dirty.dns_fake_ip_filter = false;
-        self.kernel.dirty.dns_default_nameserver = false;
-        self.kernel.dirty.dns_nameserver = false;
-        self.kernel.dirty.dns_direct_nameserver = false;
-        self.kernel.dirty.dns_fallback = false;
-        self.kernel.dirty.dns_hosts = false;
-
-        self.commands.update_dns_settings(defaults);
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        self.kernel.dns_apply_error = None;
+        self.kernel.dns_saving = true;
         cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_update_dns_settings(defaults).await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel.dns_saving = false;
+                        match res {
+                            Ok(()) => {
+                                this.kernel.dns_apply_error = None;
+                                this.kernel.dirty.dns_fake_ip_range = false;
+                                this.kernel.dirty.dns_fake_ip_filter = false;
+                                this.kernel.dirty.dns_default_nameserver = false;
+                                this.kernel.dirty.dns_nameserver = false;
+                                this.kernel.dirty.dns_direct_nameserver = false;
+                                this.kernel.dirty.dns_fallback = false;
+                                this.kernel.dirty.dns_hosts = false;
+                                range_e.update(cx, |s, cx| {
+                                    s.set_value(defaults_for_ui.fake_ip_range.clone(), window, cx)
+                                });
+                                filter_e.update(cx, |s, cx| {
+                                    s.set_value(
+                                        format_list_entries(&defaults_for_ui.fake_ip_filter),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                def_ns_e.update(cx, |s, cx| {
+                                    s.set_value(
+                                        format_list_entries(&defaults_for_ui.default_nameserver),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                ns_e.update(cx, |s, cx| {
+                                    s.set_value(
+                                        format_list_entries(&defaults_for_ui.nameserver),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                dir_ns_e.update(cx, |s, cx| {
+                                    s.set_value(
+                                        format_list_entries(&defaults_for_ui.direct_nameserver),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                fb_e.update(cx, |s, cx| {
+                                    s.set_value(
+                                        format_list_entries(&defaults_for_ui.fallback),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                hosts_e.update(cx, |s, cx| s.set_value("", window, cx));
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.saved_toast").into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.kernel.dns_apply_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Starts or stops the proxy kernel asynchronously with an in-flight guard.
+    pub fn trigger_kernel_power_toggle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.kernel.is_kernel_lifecycle_busy() {
+            return false;
+        }
+        let was_running = self.store.read(cx).runtime().kernel_running;
+        self.kernel.kernel_power_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res: Result<(), _> = if was_running {
+                    commands.request_stop_kernel().await
+                } else {
+                    commands.request_start_kernel().await.map(|_| ())
+                };
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel.kernel_power_busy = false;
+                        match res {
+                            Ok(()) => {
+                                let toast_key = if was_running {
+                                    "settings.kernel.kernel_stopped_toast"
+                                } else {
+                                    "settings.kernel.kernel_started_toast"
+                                };
+                                this.commands
+                                    .notify_info(rust_i18n::t!(toast_key).into_owned());
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Restarts the proxy kernel asynchronously with an in-flight guard.
+    pub fn trigger_kernel_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.kernel.is_kernel_lifecycle_busy() {
+            return false;
+        }
+        self.kernel.kernel_restarting = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_restart_kernel().await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel.kernel_restarting = false;
+                        match res {
+                            Ok(_) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.kernel.kernel_restarted_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
     }
 
     /// Opens the scoped 680px `verve-editor` [`DnsYamlEditorSheet`] side sheet.
@@ -902,6 +1131,9 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.kernel.ext_ctrl_saving {
+            return false;
+        }
         let settings = self.store.read(cx).settings().clone();
         let (addr_e, secret_e, cors_e) = {
             let inputs = self.kernel.ensure_inputs(&settings, window, cx);
@@ -928,11 +1160,6 @@ impl SettingsView {
 
         self.kernel.ext_ctrl_error = None;
         self.kernel.ext_ctrl_saving = true;
-        self.kernel.dirty.ext_ctrl_enabled = false;
-        self.kernel.dirty.ext_ctrl_listen_addr = false;
-        self.kernel.dirty.ext_ctrl_secret = false;
-        self.kernel.dirty.ext_ctrl_cors_origins = false;
-        self.kernel.dirty.ext_ctrl_cors_private_network = false;
         cx.notify();
 
         let commands = self.commands.clone();
@@ -948,6 +1175,11 @@ impl SettingsView {
                         match res {
                             Ok(()) => {
                                 this.kernel.ext_ctrl_error = None;
+                                this.kernel.dirty.ext_ctrl_enabled = false;
+                                this.kernel.dirty.ext_ctrl_listen_addr = false;
+                                this.kernel.dirty.ext_ctrl_secret = false;
+                                this.kernel.dirty.ext_ctrl_cors_origins = false;
+                                this.kernel.dirty.ext_ctrl_cors_private_network = false;
                                 this.commands.notify_info(
                                     rust_i18n::t!("settings.external_controller.saved_toast")
                                         .into_owned(),
@@ -1223,13 +1455,14 @@ impl SettingsView {
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CHECK))
+        .loading(self.kernel.kernel_saving)
         .on_activate(move |window, cx| {
             let _ = apply_view.update(cx, |this, cx| {
                 this.apply_kernel_form(window, cx);
             });
         });
 
-        SectionCard::new()
+        let mut card = SectionCard::new()
             .title(rust_i18n::t!("settings.kernel.title").into_owned())
             .child(InlineFieldRow::new(
                 rust_i18n::t!("settings.kernel.log_level_label").into_owned(),
@@ -1248,15 +1481,24 @@ impl SettingsView {
                     .gap(px(12.0))
                     .child(div().flex_1().min_w(px(260.0)).child(delay_url_field))
                     .child(div().w(px(180.0)).max_w_full().child(delay_timeout_field)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(apply_btn),
-            )
+            );
+
+        if let Some(err) = self.kernel.kernel_apply_error.as_ref() {
+            card = card.child(
+                Banner::new("settings-kernel-apply-error", err.clone())
+                    .tone(SemanticTone::Danger)
+                    .icon(symbol_icon(Symbol::ERROR)),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(apply_btn),
+        )
     }
 
     fn render_dns_override_card(
@@ -1424,6 +1666,7 @@ impl SettingsView {
             )
             .size(ControlSize::Small)
             .leading_icon(symbol_icon(Symbol::CHECK))
+            .loading(self.kernel.dns_saving)
             .on_activate(move |window, cx| {
                 let _ = apply_view.update(cx, |this, cx| {
                     this.apply_dns_form(window, cx);
@@ -1437,6 +1680,7 @@ impl SettingsView {
             )
             .size(ControlSize::Small)
             .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+            .disabled(self.kernel.dns_saving)
             .on_activate(move |window, cx| {
                 let _ = defaults_view.update(cx, |this, cx| {
                     this.apply_dns_safe_defaults(window, cx);
@@ -1477,24 +1721,35 @@ impl SettingsView {
                         .child(div().flex_1().min_w(px(220.0)).child(direct_ns_field))
                         .child(div().flex_1().min_w(px(220.0)).child(fallback_field)),
                 )
-                .child(hosts_field)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(apply_btn)
-                        .child(defaults_btn),
+                .child(hosts_field);
+
+            if let Some(err) = self.kernel.dns_apply_error.as_ref() {
+                card = card.child(
+                    Banner::new("settings-dns-apply-error", err.clone())
+                        .tone(SemanticTone::Danger)
+                        .icon(symbol_icon(Symbol::ERROR)),
                 );
+            }
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(apply_btn)
+                    .child(defaults_btn),
+            );
         }
 
         card
     }
 
     fn render_geodata_runtime_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let kernel_running = self.store.read(cx).runtime().kernel_running;
+        let runtime = self.store.read(cx).runtime().clone();
+        let kernel_running = runtime.kernel_running;
+        let lifecycle_busy = self.kernel.is_kernel_lifecycle_busy();
 
         let geo_view = cx.weak_entity();
         let geodata_btn = Button::tonal(
@@ -1524,32 +1779,76 @@ impl SettingsView {
             });
         });
 
-        let restart_cmd = self.commands.clone();
+        let power_view = cx.weak_entity();
+        let power_btn = if kernel_running {
+            Button::outlined(
+                "settings-kernel-power-toggle",
+                rust_i18n::t!("settings.kernel.stop_kernel").into_owned(),
+            )
+            .leading_icon(symbol_icon(Symbol::STOP))
+        } else {
+            Button::filled(
+                "settings-kernel-power-toggle",
+                rust_i18n::t!("settings.kernel.start_kernel").into_owned(),
+            )
+            .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
+        }
+        .size(ControlSize::Small)
+        .loading(self.kernel.kernel_power_busy)
+        .disabled(lifecycle_busy && !self.kernel.kernel_power_busy)
+        .on_activate(move |window, cx| {
+            let _ = power_view.update(cx, |this, cx| {
+                this.trigger_kernel_power_toggle(window, cx);
+            });
+        });
+
+        let restart_view = cx.weak_entity();
         let restart_btn = Button::outlined(
             "settings-kernel-restart",
             rust_i18n::t!("settings.kernel.restart_kernel").into_owned(),
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::RESTART_ALT))
-        .on_activate(move |_, _| {
-            restart_cmd.restart_kernel();
-            restart_cmd
-                .notify_info(rust_i18n::t!("settings.kernel.kernel_restarting_toast").into_owned());
+        .loading(self.kernel.kernel_restarting)
+        .disabled(lifecycle_busy && !self.kernel.kernel_restarting)
+        .on_activate(move |window, cx| {
+            let _ = restart_view.update(cx, |this, cx| {
+                this.trigger_kernel_restart(window, cx);
+            });
         });
 
-        SectionCard::new()
-            .title(rust_i18n::t!("settings.kernel.runtime_title").into_owned())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(geodata_btn)
-                    .child(preview_btn)
-                    .child(restart_btn),
-            )
+        let mut card =
+            SectionCard::new().title(rust_i18n::t!("settings.kernel.runtime_title").into_owned());
+
+        if let Some(exit_reason) = runtime
+            .service_last_exit_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            card = card.child(
+                Banner::new(
+                    "settings-kernel-service-last-exit-reason",
+                    exit_reason.to_owned(),
+                )
+                .title(rust_i18n::t!("settings.service.last_exit_reason_title").into_owned())
+                .tone(SemanticTone::Warning)
+                .icon(symbol_icon(Symbol::WARNING)),
+            );
+        }
+
+        card.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(power_btn)
+                .child(restart_btn)
+                .child(geodata_btn)
+                .child(preview_btn),
+        )
     }
 
     fn render_external_controller_card(

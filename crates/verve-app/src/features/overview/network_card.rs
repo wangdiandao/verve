@@ -55,8 +55,9 @@ impl OverviewView {
             }),
         );
 
-        let kernel_commands = self.commands.clone();
         let kernel_running = runtime.kernel_running;
+        let lifecycle_busy = self.is_kernel_lifecycle_busy();
+        let kernel_view = cx.weak_entity();
         let kernel_btn = if kernel_running {
             Button::new(
                 "overview-kernel-toggle",
@@ -65,7 +66,6 @@ impl OverviewView {
             .size(ControlSize::Small)
             .variant(ButtonVariant::Outlined)
             .leading_icon(symbol_icon(Symbol::STOP))
-            .on_activate(move |_, _| kernel_commands.stop_kernel())
         } else {
             Button::new(
                 "overview-kernel-toggle",
@@ -74,10 +74,16 @@ impl OverviewView {
             .size(ControlSize::Small)
             .variant(ButtonVariant::Filled)
             .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
-            .on_activate(move |_, _| kernel_commands.start_kernel())
-        };
+        }
+        .loading(self.kernel_power_busy)
+        .disabled(lifecycle_busy && !self.kernel_power_busy)
+        .on_activate(move |window, cx| {
+            let _ = kernel_view.update(cx, |this, cx| {
+                this.toggle_kernel_power(window, cx);
+            });
+        });
 
-        let restart_commands = self.commands.clone();
+        let restart_view = cx.weak_entity();
         let restart_btn = Button::new(
             "overview-kernel-restart",
             rust_i18n::t!("overview.restart_kernel").into_owned(),
@@ -85,32 +91,46 @@ impl OverviewView {
         .size(ControlSize::Small)
         .variant(ButtonVariant::FilledTonal)
         .leading_icon(symbol_icon(Symbol::RESTART_ALT))
-        .disabled(!kernel_running)
-        .on_activate(move |_, _| restart_commands.restart_kernel());
+        .loading(self.kernel_restart_busy)
+        .disabled(!kernel_running || (lifecycle_busy && !self.kernel_restart_busy))
+        .on_activate(move |window, cx| {
+            let _ = restart_view.update(cx, |this, cx| {
+                this.restart_kernel(window, cx);
+            });
+        });
 
-        let sysproxy_commands = self.commands.clone();
-        let tun_commands = self.commands.clone();
-        let switch_group = SwitchGroup::new()
-            .row(
-                SwitchRow::new(
-                    "overview-system-proxy",
-                    rust_i18n::t!("overview.system_proxy.title").into_owned(),
-                    runtime.system_proxy_enabled,
-                )
-                .on_change(move |enabled, _, _| {
-                    sysproxy_commands.set_system_proxy(enabled);
-                }),
-            )
-            .row(
-                SwitchRow::new(
-                    "overview-tun-mode",
-                    rust_i18n::t!("overview.tun.title").into_owned(),
-                    runtime.tun_enabled,
-                )
-                .on_change(move |enabled, _, _| {
-                    tun_commands.set_tun_enabled(enabled);
-                }),
-            );
+        let sysproxy_requires_kernel = !kernel_running && !runtime.system_proxy_enabled;
+        let sysproxy_view = cx.weak_entity();
+        let mut sysproxy_row = SwitchRow::new(
+            "overview-system-proxy",
+            rust_i18n::t!("overview.system_proxy.title").into_owned(),
+            runtime.system_proxy_enabled,
+        )
+        .disabled(self.sysproxy_toggling || sysproxy_requires_kernel)
+        .on_change(move |enabled, window, cx| {
+            let _ = sysproxy_view.update(cx, |this, cx| {
+                this.set_system_proxy(enabled, window, cx);
+            });
+        });
+        if sysproxy_requires_kernel {
+            sysproxy_row = sysproxy_row
+                .subtitle(rust_i18n::t!("overview.system_proxy.requires_kernel").into_owned());
+        }
+
+        let tun_view = cx.weak_entity();
+        let tun_row = SwitchRow::new(
+            "overview-tun-mode",
+            rust_i18n::t!("overview.tun.title").into_owned(),
+            runtime.tun_enabled,
+        )
+        .disabled(self.tun_toggling)
+        .on_change(move |enabled, window, cx| {
+            let _ = tun_view.update(cx, |this, cx| {
+                this.set_tun_enabled(enabled, window, cx);
+            });
+        });
+
+        let switch_group = SwitchGroup::new().row(sysproxy_row).row(tun_row);
 
         let active_shell = self.terminal_shell;
         let terminal_cmd =

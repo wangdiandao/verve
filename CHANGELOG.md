@@ -4,19 +4,38 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
-### Core & Service
+### Core & Kernel
 
 - Fixed Windows service-mode Mihomo startup failures by stripping the `\\?\` verbatim path prefix from canonicalized binary, working-directory, and config arguments after `verve-service` allowlist validation (preventing Go/Mihomo `ERROR_INVALID_NAME` errors when joining forward-slash paths such as `geoip.metadb`), and captured both child stdout and stderr into the diagnostic ring buffer.
 - Fixed stale kernel status desynchronization in `DaemonIpcSupervisor` and `AppCoordinator`: cleared cached running/PID state when `verve-service` reports `NotRunning`, made `stop_supervisor` idempotent on `NotRunning`, polled authoritative remote liveness and output tail during startup readiness and periodic crash watchdog ticks, and adopted already-running service-supervised kernels instead of failing with stale `AlreadyRunning` errors.
+- Overhauled kernel lifecycle, watchdog, and network reliability in `verve-core` & `verve-kernel-mihomo`: always recompile `active.yaml` fresh on start/restart; stage configs via `StageRuntime` before Service Mode hot-reloads; perform full restart on `external-controller` / `secret` changes; disable OS system proxy, clear `ProxiesSlice`, reset live `RuntimeSlice::tun_enabled`, and flush OS DNS cache on stop and confirmed watchdog loss; reject `SetSystemProxy(true)` while stopped; enforce Windows TUN privilege gating with Direct → Service auto-promotion; make Service Mode switches, global overrides, and quick rules transactional; offload Service Install/Uninstall off the coordinator loop; add strict timeouts to `ProtocolServiceIpcClient`, reload requests (`DEFAULT_RELOAD_TIMEOUT`), and Telemetry WebSockets (`reconnect_all()` on wake/network change); and wire `OsEvent::SessionEnding` to a 2-second hard-deadline shutdown cleanup.
+- Added graceful process shutdown (Windows `CTRL_BREAK_EVENT` / Unix `SIGTERM` grace period before forced kill) and startup identity-verified orphan `mihomo` cleanup across both direct and service supervisors.
+
+### Compiler & Overrides
+
+- Expanded YAML `<<: *anchor` merge keys recursively via `apply_merge()` and enabled `serde_json` `preserve_order` so profiles using anchors and order-sensitive maps (`dns.nameserver-policy`, `hosts`) compile without corruption.
+- Hardened `RuntimeInjectionStage` invariants: stripped conflicting legacy listener ports (`port`, `socks-port`, `redir-port`, `tproxy-port`, `bind-address`) when injecting `mixed-port`, injected `profile: { store-selected: true, store-fake-ip: true }`, enforced TUN `auto-detect-interface: true`, `tcp://any:53` default `dns-hijack`, and `dns.enable: true`, and upgraded curated DNS defaults with `respect-rules`, `proxy-server-nameserver`, `fallback-filter`, and Windows NCSI/NTP/LAN `fake-ip-filter` entries.
+
+### System & Service
+
+- Unified the Windows SCM service name to `verve-service` (`"Verve Privileged Service"`) across `verve-protocol`, `verve-service`, and the NSIS installer (`verve.nsi`) with automatic migration/cleanup of legacy service registrations (`io.verve.verve-service`, `VerveService`), protected binary staging under `%ProgramData%\Verve\service\`, SCM failure recovery, Windows Firewall rule management, persistent rotating service logs (`--log-file`), and stale loopback proxy cleanup on NSIS uninstall.
+- Upgraded `verve-protocol` to v2 (`StageRuntime` / `RuntimeStaged`, enriched `HandshakeAck` version/capabilities/policy and `KernelServiceStatus` exit diagnostics) with service-private runtime staging (`%ProgramData%\Verve\service-runtime`, non-executable asset allowlist, symlink/reparse rejection, trusted `current_dir` blocking `wintun.dll` LPE), hardened Windows Named Pipe SDDL (`(A;;0x0012019b;;;AU)`) + `ImpersonateNamedPipeClient` peer checks, resilient accept loops, and bounded `ReadStderrTail`.
+- Replaced Windows system proxy management with native WinINET `INTERNET_PER_CONN_OPTION_LISTW` across LAN and RAS/VPN connections (preserving PAC/AutoDetect/bypass drift detection), added `flush_dns_cache()` (`DnsFlushResolverCache`), added a hidden top-level Windows `PowerNetMonitor` HWND for `WM_QUERYENDSESSION`/`WM_ENDSESSION` (`OsEvent::SessionEnding`), and added diagnostic log capture (`--log-file`) for elevated UAC operations.
 
 ### UI & Packaging
 
+- Surfaced `RuntimeSlice::last_error` and `service_needs_repair` directly in `AppShell` via a dismissible Material 3 alert banner with actionable **Restart Kernel** / **Repair Service** and quick Settings navigation buttons, plus diagnostic tooltips on the TitleBar health indicator.
+- Upgraded Settings (**Network & Takeover** and **Kernel & Overrides**) and **Overview** for full state truthfulness: displayed live `verve-service` version, staging capability, restart count, last kernel exit reason, and actionable **Repair / Reinstall Service** highlights; awaited real `CommandBus` results before clearing `dirty` or showing "Saved" toasts (surfacing inline and snackbar errors on backend rollback); guarded the Overview **System Proxy** toggle when the kernel is stopped; and added in-flight loading/disabled guards across kernel Start/Stop/Restart, Service Check/Install/Uninstall, and Overview quick toggles.
 - Embedded `packaging/windows/verve.ico` (resource ID `1`, loaded by GPUI for window/taskbar/Alt+Tab chrome) and PE version metadata into `verve-app.exe` and `verve-service.exe`, and added the Verve brand icon to the client-drawn `TitleBar` and repository READMEs.
 - Removed the Light/Dark theme quick toggle button from the top-right `TitleBar` (theme mode remains configurable under **Settings → General & Appearance**).
 - Fixed garbled Simplified Chinese component names and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` and `/OUTPUTCHARSET UTF8` to `makensis.exe` in `scripts/build-nsis-installer.ps1`.
 - Removed the active connection count badge from the **Activity** sidebar navigation item.
 - Fixed vertical alignment of the subscription URL input bar on the **Profiles** page so the outlined `TextField` matches the `40px` visual height and vertical centerline of the adjacent clipboard paste and **Import** buttons, and replaced the built-in `clearable(true)` button with a compact `28px` localized clear button so entering text never expands the input height.
 - Upgraded `gpui-material` to `0.4.3` (paired with `gpui-base 0.12.0`, `gpui-pre` / `gpui-pre-platform` / `gpui-pre-sum-tree 0.3.15`, and Rust toolchain / MSRV `1.100.0`), removing the obsolete `rustybuzz` dev profile override and unused Cargo manifest dependencies flagged by Rust `1.100.0`.
+
+### Breaking & Migration
+
+- **Privileged service Protocol v2 upgrade**: `verve-protocol` bumped to v2 (`PROTOCOL_VERSION = 2`) with canonical Windows service name `verve-service`. Existing installations with an older v1 service will see an actionable **Repair / Reinstall Service** prompt in Verve (or upgrade automatically when running the NSIS installer).
 
 ## 0.1.0 - 2026-12-02
 
