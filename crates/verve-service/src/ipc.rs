@@ -1167,6 +1167,53 @@ mod tests {
         assert!(!staged.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_ensure_protected_dir_rejects_parent_junction_and_install_omits_log_file() {
+        let base = TempDir::new().unwrap();
+        let target = base.path().join("real-target");
+        std::fs::create_dir_all(&target).unwrap();
+        let junction = base.path().join("verve-junction");
+
+        // `mklink /J` creates a Windows directory junction without requiring SeCreateSymbolicLinkPrivilege.
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .expect("mklink /J must run");
+        assert!(
+            status.success(),
+            "creating test directory junction must succeed"
+        );
+
+        let nested = junction.join("service").join("sub");
+        let err = crate::platform::ensure_protected_dir(&nested)
+            .expect_err("ensure_protected_dir must reject directory beneath a parent junction");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let log_err = crate::open_rotating_log_file(&junction.join("verve-service.log"))
+            .expect_err("open_rotating_log_file must reject log inside a junction directory");
+        assert_eq!(log_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Verify installed Windows service launch arguments NEVER forward `--log-file`.
+        let launch_args = crate::platform::build_windows_service_launch_arguments(
+            Some(r"\\.\pipe\verve-service"),
+            &[PathBuf::from(r"C:\Program Files\Verve")],
+            &[],
+            None,
+        );
+        assert!(launch_args.iter().any(|a| a == "--windows-service"));
+        assert!(
+            !launch_args.iter().any(|a| a == "--log-file"),
+            "registered service launch_arguments must never include installer --log-file"
+        );
+    }
+
     #[tokio::test]
     async fn live_ipc_round_trip_handshake_stage_start_status_stderr_restart_stop() {
         let (_sock_dir, endpoint) = unique_test_endpoint("roundtrip");

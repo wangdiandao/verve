@@ -31,20 +31,25 @@ use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager as WinServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANNOT_IMPERSONATE, ERROR_SERVICE_ALREADY_RUNNING,
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HLOCAL, LocalFree,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL,
+    LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER, TokenIsAppContainer, TokenUser,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIsAppContainer, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
-use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -136,9 +141,33 @@ pub(crate) fn default_service_log_path() -> PathBuf {
 }
 
 fn is_running_as_system_or_elevated() -> bool {
-    current_process_user_sid()
+    if current_process_user_sid()
         .map(|sid| sid == LOCAL_SYSTEM_SID)
         .unwrap_or(false)
+    {
+        return true;
+    }
+
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: Querying our own process token with read-only `TOKEN_QUERY`.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) };
+    if opened == 0 || raw_token.is_null() {
+        return false;
+    }
+    let token = OwnedHandle(raw_token);
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned: u32 = 0;
+    // SAFETY: `elevation` matches `TokenElevation` output layout.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            (&raw mut elevation).cast::<c_void>(),
+            u32::try_from(std::mem::size_of::<TOKEN_ELEVATION>()).unwrap_or(4),
+            &raw mut returned,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
 }
 
 /// Returns `true` if `path` is a symbolic link, junction, or other Windows reparse point.
@@ -152,54 +181,183 @@ pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
     }
 }
 
-/// Ensures `dir` exists as a non-reparse directory, applying SYSTEM+Admins DACL when creating
-/// under `%ProgramData%` or running as `LocalSystem`.
-pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
-    if is_reparse_or_symlink(dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to use reparse/symlink directory '{}'",
-                dir.display()
-            ),
-        ));
+/// Returns `true` if `path` equals or is nested beneath `%ProgramData%\Verve`.
+pub(crate) fn is_under_program_data_verve(path: &Path) -> bool {
+    let base = normalize_windows_path(&windows_program_data_verve_dir());
+    let norm = normalize_windows_path(path);
+    norm == base || norm.starts_with(&format!("{base}\\"))
+}
+
+/// Collects every path segment that must be verified free of reparse points / junctions.
+///
+/// For paths under `%ProgramData%\Verve`, returns every segment from `%ProgramData%\Verve` down
+/// to `dir` (inclusive). For arbitrary paths outside `%ProgramData%\Verve`, returns every existing
+/// ancestor strictly below the volume root / `%TEMP%` plus `dir` itself.
+fn collect_checked_dir_segments(dir: &Path) -> Vec<PathBuf> {
+    let mut segments = Vec::new();
+    let program_data_verve = windows_program_data_verve_dir();
+    if is_under_program_data_verve(dir) {
+        let base_norm = normalize_windows_path(&program_data_verve);
+        let mut cur = Some(dir);
+        while let Some(p) = cur {
+            let p_norm = normalize_windows_path(p);
+            segments.push(p.to_path_buf());
+            if p_norm == base_norm {
+                break;
+            }
+            cur = p.parent();
+        }
+        segments.reverse();
+        return segments;
     }
-    if dir.is_dir() {
+
+    // Outside `%ProgramData%\Verve`: check `dir` and any parent segments down from the nearest
+    // existing root (excluding `%TEMP%` itself and drive roots so system mounts aren't false-positived).
+    let temp_norm = normalize_windows_path(&std::env::temp_dir());
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.parent().is_none() {
+            break;
+        }
+        let p_norm = normalize_windows_path(p);
+        if p_norm == temp_norm {
+            break;
+        }
+        segments.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    segments.reverse();
+    segments
+}
+
+/// Rejects any symlink, junction, or reparse point along `dir` or its checked parent segments.
+pub(crate) fn reject_reparse_in_dir_ancestry(dir: &Path) -> io::Result<()> {
+    for segment in collect_checked_dir_segments(dir) {
+        if is_reparse_or_symlink(&segment) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use directory '{}' because '{}' is a reparse point or symlink",
+                    dir.display(),
+                    segment.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Applies `PROTECTED_DIR_SDDL` (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`) to an existing directory
+/// via `SetNamedSecurityInfoW` with `DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION`,
+/// stripping inherited or pre-created `Users` / `CREATOR OWNER` ACEs.
+pub(crate) fn apply_protected_dacl(path: &Path) -> io::Result<()> {
+    let sd = PipeSecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL)?;
+    let mut dacl_present: i32 = 0;
+    let mut p_dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    // SAFETY: `sd.raw` is a valid security descriptor allocated by Win32 SDDL conversion.
+    let ok = unsafe {
+        GetSecurityDescriptorDacl(
+            sd.raw,
+            &raw mut dacl_present,
+            &raw mut p_dacl,
+            &raw mut dacl_defaulted,
+        )
+    };
+    if ok == 0 || dacl_present == 0 || p_dacl.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut wide = wide_null(path.as_os_str());
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `p_dacl` lives for the duration of `sd`.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            p_dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+/// Ensures `dir` exists as a non-reparse directory, verifying every parent segment under
+/// `%ProgramData%\Verve` against reparse/junction tampering and enforcing `PROTECTED_DIR_SDDL`
+/// even when the directory was pre-created.
+///
+/// Fails closed when elevated (`LocalSystem` / Admin) or when operating under `%ProgramData%\Verve`.
+pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
+    reject_reparse_in_dir_ancestry(dir)?;
+
+    let under_program_data = is_under_program_data_verve(dir);
+    let elevated = is_running_as_system_or_elevated();
+    let require_hardened_acl = elevated || under_program_data;
+
+    if !require_hardened_acl {
+        if dir.is_dir() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        reject_reparse_in_dir_ancestry(dir)?;
         return Ok(());
     }
-    if let Some(parent) = dir.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
+
+    // Ensure non-Verve ancestor (e.g. `%ProgramData%` itself) exists before hardening Verve segments.
+    let segments = collect_checked_dir_segments(dir);
+    if let Some(first) = segments.first()
+        && let Some(root_parent) = first.parent()
+        && !root_parent.as_os_str().is_empty()
+        && !root_parent.exists()
     {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(root_parent)?;
     }
 
-    let apply_hardened_acl = is_running_as_system_or_elevated()
-        || normalize_windows_path(dir)
-            .starts_with(&normalize_windows_path(&windows_program_data_verve_dir()));
+    let sd = PipeSecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL)?;
+    for segment in &segments {
+        if is_reparse_or_symlink(segment) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use reparse/symlink directory '{}'",
+                    segment.display()
+                ),
+            ));
+        }
 
-    if apply_hardened_acl && let Ok(sd) = PipeSecurityDescriptor::from_sddl(PROTECTED_DIR_SDDL) {
-        let wide = wide_null(dir.as_os_str());
-        let mut sa = sd.security_attributes();
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a live descriptor.
-        let created = unsafe { CreateDirectoryW(wide.as_ptr(), &raw mut sa) };
-        if created != 0 {
-            return Ok(());
+        if !segment.exists() {
+            let wide = wide_null(segment.as_os_str());
+            let mut sa = sd.security_attributes();
+            // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a live descriptor.
+            let created = unsafe { CreateDirectoryW(wide.as_ptr(), &raw mut sa) };
+            if created == 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() && !is_reparse_or_symlink(dir)
-        {
-            return Ok(());
+
+        // Re-verify after creation/existence check and ALWAYS enforce protected DACL on pre-existing
+        // or newly created segments (fail closed).
+        if is_reparse_or_symlink(segment) || !segment.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "path '{}' is not a regular non-reparse directory",
+                    segment.display()
+                ),
+            ));
         }
-        // Fall through to standard creation if running unprivileged in tests.
-        tracing::debug!(
-            dir = %dir.display(),
-            error = %err,
-            "CreateDirectoryW with protected SDDL fell back to std::fs::create_dir_all"
-        );
+        apply_protected_dacl(segment)?;
     }
 
-    std::fs::create_dir_all(dir)
+    Ok(())
 }
 
 /// Configures platform-specific child spawn flags and Named Pipe SDDL for Mihomo on Windows.
@@ -208,15 +366,57 @@ pub(crate) fn configure_kernel_command(cmd: &mut Command) {
     cmd.env("LISTEN_NAMEDPIPE_SDDL", MIHOMO_PIPE_SDDL);
 }
 
+static CONSOLE_CTRL_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+
+unsafe extern "system" fn ignore_ctrl_break_handler(_ctrl_type: u32) -> i32 {
+    1
+}
+
 /// Attempts to deliver a graceful `CTRL_BREAK_EVENT` to a child process group on Windows.
+///
+/// When running in Session 0 (no attached console, such as under Windows SCM), temporarily
+/// attaches to the child's `CREATE_NO_WINDOW` console via `AttachConsole(pid)` under a process-wide
+/// mutex, suppresses self-delivery, sends `CTRL_BREAK_EVENT` to process group `pid`, and detaches
+/// via `FreeConsole()`.
 ///
 /// Returns `true` only if Win32 reported that the control event was delivered.
 pub(crate) fn request_graceful_stop(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    // SAFETY: Sending `CTRL_BREAK_EVENT` to an isolated `CREATE_NEW_PROCESS_GROUP` child PID.
-    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 }
+
+    let lock = CONSOLE_CTRL_LOCK.get_or_init(|| StdMutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    // SAFETY: Protected by `CONSOLE_CTRL_LOCK`; `AttachConsole` only succeeds when the current
+    // process has no console (Session 0 service). If it fails with `ERROR_ACCESS_DENIED`, the
+    // caller already owns an interactive console which we MUST NOT detach via `FreeConsole()`.
+    let attached = unsafe { AttachConsole(pid) != 0 };
+    if attached {
+        // SAFETY: Suppress CTRL_C / CTRL_BREAK handling in our own service process while attached
+        // to the child console, then detach before returning.
+        unsafe {
+            let _ = SetConsoleCtrlHandler(None, 1);
+            let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 1);
+        }
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 };
+        unsafe {
+            let _ = FreeConsole();
+            let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 0);
+            let _ = SetConsoleCtrlHandler(None, 0);
+        }
+        return sent;
+    }
+
+    // Fallback when running interactively with an existing console (e.g. `--daemon` in terminal).
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 1);
+    }
+    let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 };
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 0);
+    }
+    sent
 }
 
 /// Queries the normalized executable path and 100ns creation timestamp of a live Windows process.
@@ -1140,6 +1340,40 @@ fn wait_for_service_ipc_ready(endpoint: &str, timeout: Duration) -> Result<(), C
     })
 }
 
+/// Builds the SCM `launch_arguments` for `verve-service --windows-service`.
+///
+/// Intentionally does NOT forward `--log-file` from the installer invocation so the `LocalSystem`
+/// daemon always writes to its protected default log path (`%ProgramData%\Verve\logs\verve-service.log`)
+/// rather than a user-writable temporary installer diagnostic path.
+pub(crate) fn build_windows_service_launch_arguments(
+    ipc_endpoint: Option<&str>,
+    effective_trusted: &[PathBuf],
+    allowed_sha256_hex: &[String],
+    runtime_dir: Option<&Path>,
+) -> Vec<OsString> {
+    let mut launch_arguments: Vec<OsString> = vec![OsString::from("--windows-service")];
+    if let Some(endpoint) = ipc_endpoint {
+        launch_arguments.push(OsString::from("--ipc-endpoint"));
+        launch_arguments.push(OsString::from(endpoint));
+    }
+    for dir in effective_trusted {
+        launch_arguments.push(OsString::from("--trusted-dir"));
+        launch_arguments.push(dir.as_os_str().to_os_string());
+    }
+    for hex in allowed_sha256_hex {
+        let trimmed = hex.trim();
+        if !trimmed.is_empty() {
+            launch_arguments.push(OsString::from("--allow-sha256"));
+            launch_arguments.push(OsString::from(trimmed));
+        }
+    }
+    if let Some(rt_dir) = runtime_dir {
+        launch_arguments.push(OsString::from("--runtime-dir"));
+        launch_arguments.push(to_spawn_path(rt_dir).into_os_string());
+    }
+    launch_arguments
+}
+
 /// Idempotently installs or upgrades `verve-service` in Windows SCM, migrates legacy services,
 /// stages the binary into `%ProgramData%\Verve\service`, configures failure recovery & firewall,
 /// starts the service, and verifies IPC readiness.
@@ -1148,7 +1382,6 @@ pub(crate) fn install_windows_service(
     trusted_dirs: Vec<PathBuf>,
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
-    log_file: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let current_exe = std::env::current_exe()?;
     let manager = WinServiceManager::local_computer(
@@ -1173,8 +1406,15 @@ pub(crate) fn install_windows_service(
         Err(err) => return Err(CliError::WindowsService(err)),
     };
 
-    // 3. Stage service binary into protected `%ProgramData%\Verve\service\verve-service.exe`.
+    // 3. Stage service binary into protected `%ProgramData%\Verve\service\verve-service.exe`
+    // and ensure protected logs & runtime directories have hardened SYSTEM+Admins DACLs.
     let staged_program = stage_service_binary(&current_exe)?;
+    ensure_protected_dir(&windows_program_data_verve_dir().join("logs"))?;
+    ensure_protected_dir(
+        runtime_dir
+            .as_deref()
+            .unwrap_or(&windows_program_data_verve_dir().join("service-runtime")),
+    )?;
 
     // Ensure the install directory hosting `verve-service.exe` (e.g. `C:\Program Files\Verve`) is
     // included in `trusted_dirs` if non-user-writable and not already present.
@@ -1194,33 +1434,15 @@ pub(crate) fn install_windows_service(
         }
     }
 
-    let mut launch_arguments: Vec<OsString> = vec![OsString::from("--windows-service")];
     let effective_endpoint = ipc_endpoint
         .clone()
         .unwrap_or_else(verve_protocol::default_service_endpoint);
-    if let Some(endpoint) = ipc_endpoint {
-        launch_arguments.push(OsString::from("--ipc-endpoint"));
-        launch_arguments.push(OsString::from(endpoint));
-    }
-    for dir in &effective_trusted {
-        launch_arguments.push(OsString::from("--trusted-dir"));
-        launch_arguments.push(dir.as_os_str().to_os_string());
-    }
-    for hex in allowed_sha256_hex {
-        let trimmed = hex.trim();
-        if !trimmed.is_empty() {
-            launch_arguments.push(OsString::from("--allow-sha256"));
-            launch_arguments.push(OsString::from(trimmed));
-        }
-    }
-    if let Some(rt_dir) = runtime_dir {
-        launch_arguments.push(OsString::from("--runtime-dir"));
-        launch_arguments.push(to_spawn_path(&rt_dir).into_os_string());
-    }
-    if let Some(log_path) = log_file {
-        launch_arguments.push(OsString::from("--log-file"));
-        launch_arguments.push(to_spawn_path(&log_path).into_os_string());
-    }
+    let launch_arguments = build_windows_service_launch_arguments(
+        ipc_endpoint.as_deref(),
+        &effective_trusted,
+        &allowed_sha256_hex,
+        runtime_dir.as_deref(),
+    );
 
     let service_info = ServiceInfo {
         name: OsString::from(WINDOWS_SERVICE_NAME),

@@ -82,10 +82,66 @@ pub(crate) fn current_process_creation_time(_pid: u32) -> Option<u64> {
     None
 }
 
-/// Verifies whether `pid` is still alive and terminates it if it looks like an orphaned kernel.
+/// Queries the executable path of a live macOS process via `proc_pidpath`, falling back to `ps`.
+fn query_macos_process_exe(pid: i32) -> Option<String> {
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+
+    // `PROC_PIDPATHINFO_MAXSIZE` on macOS is 4 * MAXPATHLEN (4096 bytes).
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is a valid writable buffer of length `buf.len()`.
+    let len = unsafe {
+        proc_pidpath(
+            pid,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            u32::try_from(buf.len()).unwrap_or(4096),
+        )
+    };
+    if len > 0 {
+        let slice = &buf[..usize::try_from(len).unwrap_or(0)];
+        let path = String::from_utf8_lossy(slice).trim().to_owned();
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+
+    // Fallback to `ps -p <pid> -o comm=`.
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let comm = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if comm.is_empty() { None } else { Some(comm) }
+}
+
+fn macos_exe_matches(actual_exe: &str, expected_exe: &str) -> bool {
+    if actual_exe.is_empty() || expected_exe.is_empty() {
+        return false;
+    }
+    if actual_exe == expected_exe {
+        return true;
+    }
+    let actual_canon = std::fs::canonicalize(actual_exe).ok();
+    let expected_canon = std::fs::canonicalize(expected_exe).ok();
+    match (actual_canon, expected_canon) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Verifies `pid` still resolves to `expected_exe` via `proc_pidpath`/`ps` (fail-closed) before
+/// terminating an orphaned kernel process.
 pub(crate) fn terminate_verified_orphan(
     pid: u32,
-    _expected_exe: &str,
+    expected_exe: &str,
     _expected_creation_time: Option<u64>,
 ) -> bool {
     let Ok(raw_pid) = i32::try_from(pid) else {
@@ -94,13 +150,29 @@ pub(crate) fn terminate_verified_orphan(
     if raw_pid <= 1 {
         return false;
     }
-    // SAFETY: `kill(pid, 0)` only checks process liveness.
-    if unsafe { libc::kill(raw_pid, 0) } != 0 {
+    let Some(actual_exe) = query_macos_process_exe(raw_pid) else {
+        tracing::info!(
+            pid,
+            expected = expected_exe,
+            "skipping orphan termination: unable to verify macOS process executable path"
+        );
+        return false;
+    };
+    if !macos_exe_matches(&actual_exe, expected_exe) {
+        tracing::info!(
+            pid,
+            actual = %actual_exe,
+            expected = expected_exe,
+            "skipping orphan termination because PID was reused by another executable"
+        );
         return false;
     }
-    // SAFETY: Send SIGTERM then SIGKILL if still running.
+
+    // SAFETY: Verified live process matching `expected_exe`; send SIGTERM then SIGKILL if needed.
     unsafe {
-        let _ = libc::kill(raw_pid, libc::SIGTERM);
+        if libc::kill(raw_pid, libc::SIGTERM) != 0 {
+            return false;
+        }
     }
     for _ in 0..20 {
         std::thread::sleep(std::time::Duration::from_millis(50));

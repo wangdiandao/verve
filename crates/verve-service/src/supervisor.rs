@@ -840,6 +840,9 @@ pub(crate) fn stage_runtime_assets(
         )
     })?;
 
+    #[cfg(windows)]
+    crate::platform::sweep_displaced_binaries(runtime_dir);
+
     if crate::platform::is_reparse_or_symlink(source_config) {
         return Err(format!(
             "refusing to stage symlink/reparse config '{}'",
@@ -1046,6 +1049,54 @@ fn stage_subdir_recursive(
     Ok(())
 }
 
+fn is_locked_file_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn is_identical_large_asset(
+    src_path: &Path,
+    src_meta: &std::fs::Metadata,
+    dst_path: &Path,
+) -> bool {
+    if src_meta.len() <= ALWAYS_COPY_THRESHOLD_BYTES {
+        return false;
+    }
+    let Ok(dst_meta) = std::fs::metadata(dst_path) else {
+        return false;
+    };
+    if dst_meta.len() != src_meta.len() {
+        return false;
+    }
+    if dst_meta.modified().ok() == src_meta.modified().ok() {
+        return true;
+    }
+    // Unix `std::fs::copy` does not preserve mtime, and Windows mtime precision can differ;
+    // fall back to SHA-256 comparison so unchanged GeoIP/GeoSite files are never rewritten.
+    matches!(
+        (
+            crate::allowlist::compute_sha256_hex(src_path),
+            crate::allowlist::compute_sha256_hex(dst_path),
+        ),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
 fn stage_single_asset_file(
     src_path: &Path,
     dst_path: &Path,
@@ -1070,25 +1121,69 @@ fn stage_single_asset_file(
         return Ok(());
     }
 
-    // For large static databases (GeoIP/GeoSite > 256 KiB), skip copying when size & mtime match.
-    if src_meta.len() > ALWAYS_COPY_THRESHOLD_BYTES
-        && let Ok(dst_meta) = std::fs::metadata(dst_path)
-        && dst_meta.len() == src_meta.len()
-        && dst_meta.modified().ok() == src_meta.modified().ok()
-    {
+    // For large static databases (GeoIP/GeoSite > 256 KiB), skip copying when unchanged.
+    if is_identical_large_asset(src_path, &src_meta, dst_path) {
         *copied_files += 1;
         return Ok(());
     }
 
-    atomic_copy_file(src_path, dst_path).map_err(|err| {
-        format!(
+    match atomic_copy_asset_file(src_path, dst_path) {
+        Ok(()) => {
+            *copied_files += 1;
+            Ok(())
+        }
+        Err(err) if is_locked_file_io_error(&err) && dst_path.is_file() => {
+            // During live `StageRuntime` hot-reload, Mihomo may hold `.metadb`/geo assets
+            // memory-mapped on Windows. Log and keep the existing staged file rather than
+            // aborting config hot-reload.
+            tracing::warn!(
+                src = %src_path.display(),
+                dst = %dst_path.display(),
+                error = %err,
+                "skipping locked/in-use runtime asset during live staging"
+            );
+            *copied_files += 1;
+            Ok(())
+        }
+        Err(err) => Err(format!(
             "failed to copy runtime asset '{}' to '{}': {err}",
             src_path.display(),
             dst_path.display()
-        )
-    })?;
-    *copied_files += 1;
-    Ok(())
+        )),
+    }
+}
+
+fn atomic_copy_asset_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let seq = RUNTIME_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{seq}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("staged"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    if let Err(err) = std::fs::copy(src, &tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match std::fs::rename(&tmp_path, dst) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            if is_locked_file_io_error(&err) {
+                match crate::platform::replace_file_with_displace(&tmp_path, dst) {
+                    Ok(()) => return Ok(()),
+                    Err(displace_err) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(displace_err);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
 }
 
 fn atomic_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -1418,6 +1513,52 @@ mod tests {
             std::fs::read(staged_dir.join("cache.db")).unwrap(),
             b"service-owned-cache"
         );
+    }
+
+    #[test]
+    fn stage_runtime_assets_skips_unchanged_large_asset_by_hash_and_tolerates_locked_metadb() {
+        let src_dir = TempDir::new().unwrap();
+        let runtime_dir = TempDir::new().unwrap();
+
+        let cfg = src_dir.path().join("active.yaml");
+        std::fs::write(&cfg, b"mixed-port: 7897\n").unwrap();
+
+        let large_geo = vec![0x5Au8; (ALWAYS_COPY_THRESHOLD_BYTES as usize) + 4096];
+        let src_geo = src_dir.path().join("geoip.metadb");
+        std::fs::write(&src_geo, &large_geo).unwrap();
+
+        let (_, staged_dir) = stage_runtime_assets(runtime_dir.path(), &cfg, src_dir.path())
+            .expect("initial staging must succeed");
+        let dst_geo = staged_dir.join("geoip.metadb");
+        assert_eq!(std::fs::read(&dst_geo).unwrap(), large_geo);
+
+        // Identical large asset with same size and content must be detected via hash check even
+        // when mtime differs.
+        let src_meta = std::fs::metadata(&src_geo).unwrap();
+        assert!(is_identical_large_asset(&src_geo, &src_meta, &dst_geo));
+
+        // Simulate a running Windows Mihomo holding an exclusive lock on staged `geoip.metadb`
+        // while `active.yaml` and `geoip.metadb` are updated for live `StageRuntime`.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let _exclusive_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&dst_geo)
+                .expect("opening staged geoip.metadb exclusively must succeed");
+
+            std::fs::write(&cfg, b"mixed-port: 7899\n").unwrap();
+            let mut updated_geo = large_geo.clone();
+            updated_geo[0] = 0xAA;
+            std::fs::write(&src_geo, &updated_geo).unwrap();
+
+            let (restaged_cfg, _) = stage_runtime_assets(runtime_dir.path(), &cfg, src_dir.path())
+                .expect("live StageRuntime must tolerate locked geoip.metadb and still stage active.yaml");
+            assert_eq!(std::fs::read(&restaged_cfg).unwrap(), b"mixed-port: 7899\n");
+        }
     }
 
     #[test]
