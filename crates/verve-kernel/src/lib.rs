@@ -37,6 +37,16 @@ pub trait ProxyKernel: Send + Sync + 'static {
     /// Hot-reloads the running kernel configuration from `path`.
     fn reload_config(&self, path: &Path) -> impl Future<Output = Result<(), KernelError>> + Send;
 
+    /// Switches the running kernel's routing mode in place (for example via `PATCH /configs`)
+    /// without dropping active connections.
+    ///
+    /// Kernels that do not override this method return `Ok(())` so mock/test kernels remain
+    /// backward-compatible.
+    fn set_mode(&self, mode: ProxyMode) -> impl Future<Output = Result<(), KernelError>> + Send {
+        let _ = mode;
+        async { Ok(()) }
+    }
+
     /// Fetches the current proxy group and outbound node topology.
     fn fetch_proxies(&self) -> impl Future<Output = Result<ProxyTopology, KernelError>> + Send;
 

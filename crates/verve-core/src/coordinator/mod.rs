@@ -1,0 +1,612 @@
+//! Single-writer CQRS [`AppCoordinator`], [`MihomoCoordinatorBuilder`], and domain handlers.
+
+mod builder;
+mod hotkeys;
+mod lifecycle;
+mod maintenance;
+mod network;
+mod overrides;
+mod profiles;
+mod proxies;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use verve_compiler::CompilerPipeline;
+use verve_config::{ConfigManager, LocalMachineConfig, ProfileEntry, StateStore, SyncableConfig};
+use verve_kernel::{KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, ProxyTopology};
+use verve_sync::{BackupMeta, DynBackupBackend};
+use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, SystemProxyManager};
+
+use crate::commands::{AppCommand, BatchDelayResults, BatchRefreshResult, CommandBus};
+use crate::error::CoreError;
+use crate::exit_ip::{ExitIpLookup, ReqwestExitIpLookup};
+use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend};
+use crate::snapshot::{
+    AppSnapshot, ProfilesSlice, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore,
+};
+use crate::subscription::{
+    FetchedSubscriptionDetails, ReqwestSubscriptionFetcher, SubscriptionFetcher,
+};
+use crate::telemetry::TelemetryHub;
+use crate::updater::{
+    GitHubUpdateChecker, ReqwestUpdateDownloader, UpdateCheckResult, UpdateChecker,
+    UpdateDownloader, UpdateInstaller, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller,
+};
+
+pub use builder::{
+    CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
+};
+
+use builder::{SharedSystemProxyBackend, default_system_proxy_backend};
+
+const AUTO_UPDATE_TICK_SECS: u64 = 60;
+
+/// Internal completion messages sent from spawned async I/O tasks back to the single-writer loop.
+pub(super) enum InternalEvent {
+    ImportRemote {
+        url: String,
+        name: Option<String>,
+        result: Result<FetchedSubscriptionDetails, CoreError>,
+        reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
+    },
+    RefreshProfile {
+        profile_id: String,
+        result: Result<FetchedSubscriptionDetails, CoreError>,
+        reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
+    },
+    BatchRefresh {
+        results: Vec<(String, Result<FetchedSubscriptionDetails, CoreError>)>,
+        reply: Option<oneshot::Sender<Result<BatchRefreshResult, CoreError>>>,
+    },
+    DelayBatch {
+        topology: ProxyTopology,
+        measured: Vec<(String, Option<u16>)>,
+        reply: Option<oneshot::Sender<Result<BatchDelayResults, CoreError>>>,
+    },
+    ServiceProbe {
+        status: ServiceStatus,
+    },
+    WebDavBackup {
+        result: Result<BackupMeta, CoreError>,
+        reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
+    },
+    UpdateChecked {
+        automatic: bool,
+        result: Result<UpdateCheckResult, CoreError>,
+        reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
+    },
+    UpdateDownloaded {
+        cancelled: bool,
+        result: Result<PathBuf, CoreError>,
+        reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
+    },
+}
+
+/// Single-writer CQRS orchestrator serializing configuration, compilation, and kernel control.
+pub struct AppCoordinator<K: ProxyKernel> {
+    pub(super) config_manager: ConfigManager,
+    pub(super) state_store: StateStore,
+    pub(super) syncable: SyncableConfig,
+    pub(super) local: LocalMachineConfig,
+    pub(super) compiler: Arc<CompilerPipeline>,
+    pub(super) supervisor: KernelSupervisor,
+    pub(super) kernel: Arc<K>,
+    pub(super) snapshots: Arc<SnapshotStore>,
+    pub(super) telemetry: TelemetryHub<K>,
+    pub(super) sysproxy_manager: SystemProxyManager<SharedSystemProxyBackend>,
+    pub(super) sysproxy_applied: bool,
+    pub(super) kernel_expected_running: bool,
+    pub(super) subscription_fetcher: Arc<dyn SubscriptionFetcher>,
+    pub(super) auto_launch_backend: Option<Arc<dyn AutoLaunchBackend>>,
+    pub(super) has_custom_auto_launch_backend: bool,
+    pub(super) service_control_backend: Arc<dyn ServiceControlBackend>,
+    pub(super) backup_backend: Option<Arc<dyn DynBackupBackend>>,
+    pub(super) update_checker: Arc<dyn UpdateChecker>,
+    pub(super) update_downloader: Arc<dyn UpdateDownloader>,
+    pub(super) update_installer: Arc<dyn UpdateInstaller>,
+    pub(super) update_download_cancel: Option<CancellationToken>,
+    pub(super) exit_ip_lookup: Arc<dyn ExitIpLookup>,
+    pub(super) os_events: Option<OsEventBus>,
+    pub(super) hotkey_manager: Option<GlobalHotkeyManager>,
+    pub(super) last_webdav_sync_unix_secs: Option<i64>,
+    pub(super) last_log_cleanup_unix_secs: Option<i64>,
+    pub(super) last_sysproxy_guard_check: Instant,
+    pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    pub(super) shutdown_token: CancellationToken,
+    pub(super) config: CoordinatorConfig,
+}
+
+impl<K: ProxyKernel> AppCoordinator<K> {
+    /// Initializes state from disk and spawns the single-writer coordinator loop on Tokio.
+    pub fn spawn(
+        config_manager: ConfigManager,
+        compiler: CompilerPipeline,
+        supervisor: KernelSupervisor,
+        kernel: Arc<K>,
+        config: CoordinatorConfig,
+    ) -> Result<CoordinatorHandle<K>, CoreError> {
+        let syncable = config_manager.load_syncable()?;
+        let local = config_manager.load_local()?;
+        Self::spawn_with_loaded(
+            config_manager,
+            syncable,
+            local,
+            compiler,
+            supervisor,
+            kernel,
+            config,
+        )
+    }
+
+    pub(super) fn spawn_with_loaded(
+        config_manager: ConfigManager,
+        syncable: SyncableConfig,
+        local: LocalMachineConfig,
+        compiler: CompilerPipeline,
+        supervisor: KernelSupervisor,
+        kernel: Arc<K>,
+        config: CoordinatorConfig,
+    ) -> Result<CoordinatorHandle<K>, CoreError> {
+        let state_store = config_manager.open_state_store()?;
+        let sysproxy_backend = config
+            .system_proxy_backend
+            .clone()
+            .unwrap_or_else(default_system_proxy_backend);
+        let sysproxy_manager = SystemProxyManager::with_backend(
+            config_manager.runtime_dir(),
+            SharedSystemProxyBackend(sysproxy_backend),
+        );
+
+        let subscription_fetcher = config
+            .subscription_fetcher
+            .clone()
+            .unwrap_or_else(|| Arc::new(ReqwestSubscriptionFetcher::default()));
+        let auto_launch_backend = config.auto_launch_backend.clone();
+        let has_custom_auto_launch_backend = auto_launch_backend.is_some();
+        let service_control_backend = config
+            .service_control_backend
+            .clone()
+            .unwrap_or_else(|| Arc::new(OsServiceControlBackend::default()));
+        let backup_backend = config.backup_backend.clone();
+        let update_checker = config
+            .update_checker
+            .clone()
+            .unwrap_or_else(|| Arc::new(GitHubUpdateChecker::default()));
+        let update_downloader = config
+            .update_downloader
+            .clone()
+            .unwrap_or_else(|| Arc::new(ReqwestUpdateDownloader::default()));
+        let update_installer = config
+            .update_installer
+            .clone()
+            .unwrap_or_else(|| Arc::new(WindowsNsisInstaller));
+        let exit_ip_lookup = config
+            .exit_ip_lookup
+            .clone()
+            .unwrap_or_else(|| Arc::new(ReqwestExitIpLookup::default()));
+        let os_events = config.os_events.clone();
+
+        if syncable.external_controller.enabled && !syncable.external_controller.secret.is_empty() {
+            kernel.set_secret(Some(syncable.external_controller.secret.clone()));
+        }
+
+        // Heal stale crash marker left by a previous unclean exit without erasing the user's
+        // persisted desired `syncable.system_proxy_enabled` intent.
+        match sysproxy_manager.heal_if_crashed() {
+            Ok(true) => {
+                tracing::warn!(
+                    "healed stale system proxy takeover marker from previous unclean exit"
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to heal stale system proxy marker on startup");
+            }
+        }
+
+        let usages_vec = state_store.list_profile_usages()?;
+        let usages: BTreeMap<String, _> = usages_vec
+            .into_iter()
+            .map(|usage| (usage.profile_id.clone(), usage))
+            .collect();
+
+        let active_profile_name = syncable.active_profile_id.as_deref().and_then(|active_id| {
+            syncable
+                .profiles
+                .iter()
+                .find(|entry| entry.id == active_id)
+                .map(|entry| entry.name.clone())
+        });
+
+        let initial_running = supervisor.is_running();
+        let initial_kernel_binary = lifecycle::resolve_kernel_binary_resolution_for(
+            &local,
+            config.kernel_binary_path.as_deref(),
+        );
+        let initial_snapshot = AppSnapshot {
+            runtime: Arc::new(RuntimeSlice {
+                revision: 0,
+                proxy_mode: parse_proxy_mode(&syncable.proxy_mode),
+                kernel_running: initial_running,
+                kernel_pid: supervisor.pid(),
+                kernel_version: None,
+                kernel_started_at_unix_secs: None,
+                active_profile_id: syncable.active_profile_id.clone(),
+                active_profile_name,
+                mixed_port: syncable.mixed_port,
+                system_proxy_enabled: false,
+                tun_enabled: syncable.tun_enabled,
+                control_endpoint: Some(config.control_endpoint.clone()),
+                service_status: ServiceStatus::Unknown,
+                kernel_binary: initial_kernel_binary,
+                update: UpdateRuntimeState::default(),
+                last_error: None,
+            }),
+            profiles: Arc::new(ProfilesSlice {
+                revision: 0,
+                profiles: syncable.profiles.clone(),
+                usages,
+                active_profile_id: syncable.active_profile_id.clone(),
+                refreshing_profile_ids: std::collections::BTreeSet::new(),
+                global_merge_enabled: syncable.global_merge_enabled,
+                global_script_enabled: syncable.global_script_enabled,
+                quick_rules: syncable.quick_rules.clone(),
+                last_compile_diagnostic: None,
+                last_compile_diagnostics: Vec::new(),
+                last_compile_logs: Vec::new(),
+            }),
+            settings: Arc::new(SettingsSlice {
+                revision: 0,
+                syncable: syncable.clone(),
+                local: local.clone(),
+            }),
+            ..Default::default()
+        };
+
+        let snapshots = Arc::new(SnapshotStore::new(initial_snapshot));
+        let telemetry = TelemetryHub::with_all_capacities(
+            Arc::clone(&kernel),
+            Arc::clone(&snapshots),
+            config.traffic_history_capacity,
+            config.log_capacity,
+            config.closed_connections_capacity,
+        );
+
+        let (tx, rx) = mpsc::channel(config.command_buffer_capacity.max(1));
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        let bus = CommandBus::new(tx);
+
+        let mut coordinator = Self {
+            config_manager,
+            state_store,
+            syncable,
+            local,
+            compiler: Arc::new(compiler),
+            supervisor,
+            kernel: Arc::clone(&kernel),
+            snapshots: Arc::clone(&snapshots),
+            telemetry: telemetry.clone(),
+            sysproxy_manager,
+            sysproxy_applied: false,
+            kernel_expected_running: initial_running,
+            subscription_fetcher,
+            auto_launch_backend,
+            has_custom_auto_launch_backend,
+            service_control_backend,
+            backup_backend,
+            update_checker,
+            update_downloader,
+            update_installer,
+            update_download_cancel: None,
+            exit_ip_lookup,
+            os_events,
+            hotkey_manager: None,
+            last_webdav_sync_unix_secs: None,
+            last_log_cleanup_unix_secs: None,
+            last_sysproxy_guard_check: Instant::now(),
+            internal_tx,
+            shutdown_token: CancellationToken::new(),
+            config,
+        };
+
+        if coordinator.syncable.hotkeys.enabled {
+            match coordinator.sync_hotkeys_with_os() {
+                Ok(report) if !report.is_ok() => {
+                    tracing::warn!(
+                        errors = ?report.errors,
+                        "some startup global hotkeys could not be registered"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "startup global hotkey initialization failed");
+                }
+            }
+        }
+
+        let task = tokio::spawn(coordinator.run_loop(rx, internal_rx));
+
+        Ok(CoordinatorHandle::new(
+            bus, snapshots, telemetry, kernel, task,
+        ))
+    }
+
+    async fn run_loop(
+        mut self,
+        mut rx: mpsc::Receiver<AppCommand>,
+        mut internal_rx: mpsc::UnboundedReceiver<InternalEvent>,
+    ) {
+        if self.syncable.log_retention_days > 0 {
+            self.last_log_cleanup_unix_secs = Some(now_unix_secs());
+            let manager = self.config_manager.clone();
+            let days = self.syncable.log_retention_days;
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = manager.cleanup_expired_logs(days) {
+                    tracing::warn!(error = %err, "background startup expired log cleanup failed");
+                }
+            });
+        }
+
+        if self.config.auto_start_on_boot
+            && let Err(err) = self.handle_bootstrap_runtime().await
+        {
+            tracing::warn!(error = %err, "automatic startup runtime bootstrap failed");
+        }
+
+        if self.config.auto_check_updates_on_boot && self.local.auto_check_updates {
+            self.spawn_check_for_updates(true, None);
+        }
+
+        let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
+        let mut auto_update_tick =
+            tokio::time::interval(Duration::from_secs(AUTO_UPDATE_TICK_SECS));
+        auto_update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        auto_update_tick.tick().await;
+
+        let watchdog_interval = self
+            .config
+            .kernel_watchdog_interval
+            .max(Duration::from_millis(25));
+        let mut watchdog_tick = tokio::time::interval(watchdog_interval);
+        watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        watchdog_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                maybe_cmd = rx.recv() => {
+                    let Some(command) = maybe_cmd else {
+                        break;
+                    };
+                    if self.dispatch_command(command).await {
+                        return;
+                    }
+                }
+                maybe_event = internal_rx.recv() => {
+                    if let Some(event) = maybe_event {
+                        self.handle_internal_event(event).await;
+                    }
+                }
+                os_event = recv_optional_os_event(&mut os_rx), if os_rx.is_some() => {
+                    match os_event {
+                        Ok(OsEvent::HotkeyTriggered(action)) => {
+                            self.handle_hotkey_triggered(action).await;
+                        }
+                        Ok(OsEvent::WakeUp) => {
+                            self.handle_os_wake_or_network_change("wake_up");
+                        }
+                        Ok(OsEvent::NetworkChanged) => {
+                            self.handle_os_wake_or_network_change("network_changed");
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "coordinator os_events subscriber lagged");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            os_rx = None;
+                        }
+                    }
+                }
+                _ = watchdog_tick.tick() => {
+                    self.check_kernel_liveness();
+                    self.check_sysproxy_guard_if_due();
+                }
+                _ = auto_update_tick.tick() => {
+                    self.schedule_due_profile_updates();
+                    self.check_due_log_cleanup();
+                    self.schedule_due_webdav_sync();
+                }
+            }
+        }
+
+        let _ = self.handle_shutdown().await;
+    }
+
+    async fn handle_internal_event(&mut self, event: InternalEvent) {
+        match event {
+            InternalEvent::ImportRemote {
+                url,
+                name,
+                result,
+                reply,
+            } => {
+                let res = self.commit_imported_remote_profile(url, name, result);
+                send_reply("import_remote_profile", reply, res);
+            }
+            InternalEvent::RefreshProfile {
+                profile_id,
+                result,
+                reply,
+            } => {
+                let res = self.commit_refreshed_profile(&profile_id, result).await;
+                send_reply("refresh_profile", reply, res);
+            }
+            InternalEvent::BatchRefresh { results, reply } => {
+                let res = self.commit_batch_refreshed_profiles(results).await;
+                send_reply("refresh_all_profiles", reply, Ok(res));
+            }
+            InternalEvent::DelayBatch {
+                topology,
+                measured,
+                reply,
+            } => {
+                let res = self.commit_delay_batch_results(topology, measured);
+                send_reply("test_group_delay", reply, res);
+            }
+            InternalEvent::ServiceProbe { status } => {
+                self.snapshots.publish_runtime(|runtime| {
+                    runtime.service_status = status;
+                });
+            }
+            InternalEvent::WebDavBackup { result, reply } => {
+                if result.is_ok() {
+                    self.last_webdav_sync_unix_secs = Some(now_unix_secs());
+                }
+                send_reply("webdav_backup_now", reply, result);
+            }
+            InternalEvent::UpdateChecked {
+                automatic,
+                result,
+                reply,
+            } => {
+                let checked_at = now_unix_secs();
+                match &result {
+                    Ok(checked) => {
+                        let next_stage = if checked.has_update {
+                            UpdateStage::Available
+                        } else {
+                            UpdateStage::UpToDate
+                        };
+                        let checked_clone = checked.clone();
+                        self.snapshots.publish_runtime(|runtime| {
+                            runtime.update.stage = next_stage;
+                            runtime.update.latest = Some(checked_clone);
+                            runtime.update.last_checked_unix_secs = Some(checked_at);
+                            runtime.update.triggered_automatically = automatic;
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.snapshots.publish_runtime(|runtime| {
+                            if !automatic {
+                                runtime.update.stage = UpdateStage::Failed { message: msg };
+                            } else if matches!(runtime.update.stage, UpdateStage::Checking) {
+                                runtime.update.stage = UpdateStage::Idle;
+                            }
+                            runtime.update.last_checked_unix_secs = Some(checked_at);
+                            runtime.update.triggered_automatically = automatic;
+                        });
+                    }
+                }
+                send_reply("check_for_updates", reply, result);
+            }
+            InternalEvent::UpdateDownloaded {
+                cancelled,
+                result,
+                reply,
+            } => {
+                self.update_download_cancel = None;
+                match &result {
+                    Ok(path) => {
+                        let installer_path = path.clone();
+                        self.snapshots.publish_runtime(|runtime| {
+                            runtime.update.stage = UpdateStage::ReadyToInstall { installer_path };
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.snapshots.publish_runtime(|runtime| {
+                            if cancelled {
+                                runtime.update.stage =
+                                    if runtime.update.latest.as_ref().is_some_and(|r| r.has_update)
+                                    {
+                                        UpdateStage::Available
+                                    } else {
+                                        UpdateStage::Idle
+                                    };
+                            } else {
+                                runtime.update.stage = UpdateStage::Failed { message: msg };
+                            }
+                        });
+                    }
+                }
+                send_reply("download_update", reply, result);
+            }
+        }
+    }
+
+    async fn dispatch_command(&mut self, command: AppCommand) -> bool {
+        match command {
+            AppCommand::Profile(cmd) => self.dispatch_profile_command(cmd).await,
+            AppCommand::Kernel(cmd) => self.dispatch_kernel_command(cmd).await,
+            AppCommand::Proxy(cmd) => self.dispatch_proxy_command(cmd).await,
+            AppCommand::Activity(cmd) => self.dispatch_activity_command(cmd).await,
+            AppCommand::Settings(cmd) => self.dispatch_settings_command(cmd).await,
+            AppCommand::Maintenance(cmd) => return self.dispatch_maintenance_command(cmd).await,
+        }
+        false
+    }
+}
+
+pub(super) fn parse_proxy_mode(raw: &str) -> ProxyMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "global" => ProxyMode::Global,
+        "direct" => ProxyMode::Direct,
+        _ => ProxyMode::Rule,
+    }
+}
+
+pub(super) fn proxy_mode_to_str(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::Rule => "rule",
+        ProxyMode::Global => "global",
+        ProxyMode::Direct => "direct",
+    }
+}
+
+pub(super) fn parse_log_level(raw: &str) -> LogLevel {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "debug" => LogLevel::Debug,
+        "warning" | "warn" => LogLevel::Warning,
+        "error" => LogLevel::Error,
+        _ => LogLevel::Info,
+    }
+}
+
+pub(super) fn now_unix_secs() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+pub(super) fn send_reply<T>(
+    action: &'static str,
+    reply: Option<oneshot::Sender<Result<T, CoreError>>>,
+    res: Result<T, CoreError>,
+) {
+    match reply {
+        Some(tx) => {
+            let _ = tx.send(res);
+        }
+        None => {
+            if let Err(err) = res {
+                tracing::warn!(action, error = %err, "fire-and-forget coordinator command failed");
+            }
+        }
+    }
+}
+
+async fn recv_optional_os_event(
+    rx: &mut Option<broadcast::Receiver<OsEvent>>,
+) -> Result<OsEvent, broadcast::error::RecvError> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}

@@ -21,10 +21,11 @@ pub enum OsEvent {
     HotkeyTriggered(HotkeyAction),
 }
 
-/// Broadcast bus for delivering [`OsEvent`] notifications to subscribers.
+/// Broadcast bus for delivering [`OsEvent`] and deep-link URL notifications to subscribers.
 #[derive(Debug, Clone)]
 pub struct OsEventBus {
     tx: broadcast::Sender<OsEvent>,
+    deep_link_tx: broadcast::Sender<String>,
 }
 
 impl Default for OsEventBus {
@@ -36,8 +37,10 @@ impl Default for OsEventBus {
 impl OsEventBus {
     /// Creates a new event bus with the given ring buffer `capacity`.
     pub fn new(capacity: usize) -> Self {
-        let (tx, _rx) = broadcast::channel(capacity.max(1));
-        Self { tx }
+        let cap = capacity.max(1);
+        let (tx, _rx) = broadcast::channel(cap);
+        let (deep_link_tx, _deep_rx) = broadcast::channel(cap);
+        Self { tx, deep_link_tx }
     }
 
     /// Emits `event` to all active subscribers and returns the number of notified receivers.
@@ -49,6 +52,16 @@ impl OsEventBus {
     pub fn subscribe(&self) -> broadcast::Receiver<OsEvent> {
         self.tx.subscribe()
     }
+
+    /// Emits a forwarded deep-link URL (for example `clash://install-config?...`) to subscribers.
+    pub fn emit_deep_link(&self, url: impl Into<String>) -> usize {
+        self.deep_link_tx.send(url.into()).unwrap_or(0)
+    }
+
+    /// Subscribes to forwarded deep-link URL notifications emitted on this bus.
+    pub fn subscribe_deep_links(&self) -> broadcast::Receiver<String> {
+        self.deep_link_tx.subscribe()
+    }
 }
 
 #[cfg(test)]
@@ -56,10 +69,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn event_bus_delivers_events_to_multiple_subscribers() {
+    async fn event_bus_delivers_events_and_deep_links_to_multiple_subscribers() {
         let bus = OsEventBus::default();
         let mut rx1 = bus.subscribe();
         let mut rx2 = bus.subscribe();
+        let mut dl_rx = bus.subscribe_deep_links();
 
         assert_eq!(bus.emit(OsEvent::WakeUp), 2);
         assert_eq!(bus.emit(OsEvent::NetworkChanged), 2);
@@ -67,6 +81,10 @@ mod tests {
         assert_eq!(
             bus.emit(OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow)),
             2
+        );
+        assert_eq!(
+            bus.emit_deep_link("clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub"),
+            1
         );
 
         for expected in [
@@ -78,5 +96,9 @@ mod tests {
             assert_eq!(rx1.recv().await.unwrap(), expected);
             assert_eq!(rx2.recv().await.unwrap(), expected);
         }
+        assert_eq!(
+            dl_rx.recv().await.unwrap(),
+            "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub"
+        );
     }
 }

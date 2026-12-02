@@ -4,7 +4,7 @@
 
 Verve 是一款基于 **Rust** 与 **GPUI (`gpui-material`)**、按跨平台架构构建的原生桌面代理客户端，当前（截至 `0.1.0`）聚焦 **Windows** 平台（macOS 与 Linux 适配规划在 `0.1.0` 之后）。首期聚焦 **Mihomo** 内核并通过抽象边界保持低耦合，原生支持 **声明式 Merge** 与沙箱化 **JavaScript** 双配置覆写体系，采用克制、高密度的 Material 3 Expressive 原生界面。
 
-> **当前状态**：`0.0.x` 早期开发中（截至 `0.1.0` 仅面向 Windows），已于 **`0.0.3`** 达到日常主力可用（P0 核心），目标在 **`0.1.0`** 完成仅限 Windows 的首个稳定契约里程碑（macOS / Linux 适配、安装包签名与自动化发布顺延至 `0.1.0` 之后）。完整版本路线与递进规则见[版本与发布](docs/release.zh.md)。
+> **当前状态**：已发布 **`0.1.0`**（仅面向 Windows 的首个稳定契约里程碑）：锁定 `verve-config` 配置向前迁移保障与 `verve-protocol` v1 IPC 稳定契约，提供锁定 **NSIS** 方案的 Windows 安装包（内置锁定版本 Mihomo 侧车）及完整应用内更新能力；macOS / Linux 适配与安装包代码签名顺延至 `0.1.0` 之后。完整版本路线与递进规则见[版本与发布](docs/release.zh.md)。
 
 ## 设计目标
 

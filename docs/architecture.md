@@ -162,30 +162,34 @@ To prevent monolithic pages, god-state structs, and global modal enums, `verve-a
 
 ```text
 crates/verve-app/src/
-├── main.rs                  # Entrypoint: single-instance lock, tracing init, composition root
-├── bootstrap.rs             # Tokio runtime + AppCoordinator + GPUI bridge wiring
+├── main.rs                  # Entrypoint: Windows GUI subsystem, delegates to bootstrap
+├── bootstrap.rs             # Single-instance + deep-link forwarding, PowerNetMonitor, Tokio + GPUI wiring
 ├── bridge/
 │   ├── store.rs             # UiStore: domain Arc<*Slice> + Revision subscriptions
-│   ├── commands.rs          # Command dispatch helpers & async feedback (Toast / Error)
+│   ├── commands.rs          # CommandDispatcher async wrappers & Toast/Error routing
 │   └── telemetry_lease.rs   # RAII TelemetryLease guard (auto-unsubscribe on Entity Drop)
 ├── shell/
-│   ├── window.rs            # Root window view (TitleBar + NavRail/Drawer + Outlet)
-│   ├── nav.rs               # Declarative RouteDescriptor registry
-│   ├── sheet_host.rs        # Shared right-hand SideSheet & ConfirmDialog host
-│   └── tray.rs              # Resident tray controller (survives window destruction)
+│   ├── window.rs            # Root window view (40px TitleBar + 196px NavRail + Outlet + geometry persistence)
+│   ├── nav.rs               # Declarative RouteDescriptor registry & cached symbol icons
+│   ├── sheet_host.rs        # SideSheetHost (layered below TitleBar), ConfirmDialogHost & ModalDialogHost
+│   ├── update_dialog.rs     # In-app Update Dialog (CHANGELOG viewer, skip/remind/download progress & NSIS handoff)
+│   ├── os_open.rs           # Safe OS file/URL opener delegating to verve-sys
+│   └── tray.rs              # Resident TrayController with dynamic Profiles/Outbound submenus
 └── features/                # Self-contained vertical slices with zero cross-imports
-    ├── overview/            # Overview dashboard view entity + card submodules
-    ├── proxies/             # Proxy groups + responsive node grid + Providers sheet
-    ├── profiles/            # Subscription import bar + cards + editor/override sheet
+    ├── profile_metrics.rs   # Shared pure quota & expiry formatting helpers
+    ├── overview/            # mod, status_bar, network_card, profile_card, traffic_card, terminal_proxy
+    ├── proxies/             # mod, model, group_card, providers_sheet
+    ├── profiles/            # mod, card, detail_sheet, import_sheet, meta_sheet, editor_sheet/
     ├── activity/            # Unified troubleshooting center (Connections / Rules / Logs)
-    │   ├── connections.rs   # Connection table + details & one-click Add Rule sheet
-    │   ├── rules.rs         # Rule search + Rule Providers sheet
-    │   └── logs.rs          # Live log stream + filter/pause/copy
-    └── settings/            # Left-category / right-form Settings split by subdomain
-        ├── network.rs       # System proxy / TUN / Service / mixed-port / LAN / IPv6
-        ├── kernel.rs        # DNS / unified delay / global overrides / GeoData / ext ctrl
-        ├── general.rs       # Theme / language / auto-launch / silent / tray / shell env
-        └── maintenance.rs   # Backup & sync / dirs / diagnostics / updates / reset
+    │   ├── connections/     # mod, model, row, detail_sheet, quick_rule_sheet
+    │   ├── rules.rs         # Virtualized rule search + Rule Providers sheet
+    │   └── logs.rs          # Live monospace log stream + filter/pause/copy/export
+    └── settings/            # Top horizontal 4-category tabs + progressive-disclosure forms
+        ├── validators.rs    # Pure form validation, projection & CSPRNG secret re-export
+        ├── network.rs       # Inbound port, bypass presets, Proxy Guard, TUN, Service mode
+        ├── kernel.rs        # Log level, unified delay, DNS override, GeoData, External TCP Controller
+        ├── general.rs       # Theme, accent seed, locale, auto-launch, silent start, hotkeys, exit confirm
+        └── maintenance.rs   # Local backup/WebDAV sheets, log retention, dirs, diagnostics, About (updates & reset)
 ```
 
 ### UI decoupling guardrails
@@ -210,12 +214,13 @@ crates/verve-app/src/
 
 ### 5.1 Single-writer state & dual-domain persistence (`verve-core` & `verve-config`)
 
-- **Single-writer CQRS (`AppCoordinator`)**: All writes from UI, tray, hotkeys, schedulers, and OS events enter a bounded `mpsc` queue as `AppCommand`. Config compilation, kernel reload, and network takeover execute serially; pure I/O tasks (subscription fetch, batch latency tests, WebDAV sync, GeoData downloads) spawn concurrently under `CancellationToken` and merge results back via internal events.
+- **Single-writer CQRS (`AppCoordinator`)**: Organized into domain modules under `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` and `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`. All writes from UI, tray, hotkeys, schedulers, and OS events enter a bounded `mpsc` queue as `AppCommand`. Config compilation, transactional kernel reload (with `last_known_good.yaml` rollback), and network takeover execute serially; slow I/O tasks (subscription fetch, batch latency tests, WebDAV sync, update checks) spawn concurrently under `CancellationToken` and merge results back via internal completion events.
+- **Boot auto-start & crash watchdog**: `MihomoCoordinatorBuilder::spawn_or_idle()` starts with a live-updatable `DynamicMihomoKernel`, probes `verve-service` asynchronously, auto-starts the kernel when an active profile exists, and runs a periodic watchdog that immediately restores OS system proxy on unexpected kernel exit without clobbering desired `syncable.system_proxy_enabled` intent.
 - **Dual-domain storage (`verve-config`)**:
-  - **Syncable domain (`SyncableConfig`, `settings.toml`)**: Proxy policy, DNS override settings, subscription/override sources, appearance/language/hotkeys. Backups and WebDAV sync operate exclusively on this domain.
-  - **Local machine domain (`LocalMachineConfig`, `local.toml`)**: Window geometry, local kernel path, service mode preference, TUN interface binding, auto-launch state.
+  - **Syncable domain (`SyncableConfig`, `settings.toml`)**: Proxy policy (including default bypass presets, System Proxy Guard, and TUN/sysproxy coexistence), DNS override settings, subscription/override sources and homepages, appearance/language/hotkeys. Backups and WebDAV sync operate exclusively on this domain.
+  - **Local machine domain (`LocalMachineConfig`, `local.toml`)**: Persisted window geometry, local kernel path, service mode preference, TUN interface binding, auto-launch & silent-start state.
   - **Runtime metadata (`state.db`, SQLite WAL)**: Subscription quota/expiry history, per-profile node selections, cached latency metadata.
-  - All config files carry `schema_version` for deterministic forward migrations and write via same-directory `tempfile -> sync_all -> atomic rename`. The `verve-config` v1 forward-migration pipeline rejects unknown future versions with `ConfigError::UnsupportedSchemaVersion`, writes atomic pre-migration `.v<old>.bak` backups before upgrading `settings.toml` / `local.toml`, and tracks `state.db` schema evolution via SQLite `PRAGMA user_version` migrations.
+  - All config files carry `schema_version` for deterministic forward migrations and write via same-directory `tempfile -> sync_all -> atomic rename`. Canonical App ID (`APP_ID`) and default data directory (`ConfigManager::default_data_dir()`) are owned in `verve-config`. The `verve-config` v1 forward-migration pipeline rejects unknown future versions with `ConfigError::UnsupportedSchemaVersion`, writes atomic pre-migration `.v<old>.bak` backups before upgrading `settings.toml` / `local.toml`, and tracks `state.db` schema evolution via SQLite `PRAGMA user_version` migrations.
 
 ### 5.2 Pluggable immutable compiler pipeline (`verve-compiler`)
 
@@ -265,16 +270,18 @@ sequenceDiagram
     App-->>Core: Direct business control & telemetry via Mihomo Control Pipe
 ```
 
-- **Channel authentication**: Strict SDDL on Windows Named Pipes; `0600` permissions + `SO_PEERCRED` / `LOCAL_PEERCRED` verification on Unix Domain Sockets.
-- **Anti-zombie guarantees**: Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Linux `PR_SET_PDEATHSIG` / pidfd, macOS process-group cleanup.
-- **Linux daemonless option**: Detects and guides `setcap cap_net_admin,cap_net_bind_service+ep` for TUN without a background privileged service.
+- **Tri-platform service layout (`verve-service/src/platform/{windows,macos,linux}.rs`)**: Platform-specific service endpoints (`\\.\pipe\verve-service` on Windows, `/var/run/verve/verve-service.sock` on macOS, `/run/verve/verve-service.sock` on Linux), peer authentication, and SCM/launchd/systemd lifecycle live in dedicated platform modules.
+- **Channel & binary security**: Strict SDDL on Windows Named Pipes; `0660`/`0666` socket permissions gated by `SO_PEERCRED` / `LOCAL_PEERCRED` interactive-user checks on Unix Domain Sockets; `allowlist.rs` rejects kernel binaries in unprivileged user-writable directories unless explicitly pinned via `--allow-sha256`.
+- **Anti-zombie guarantees**: Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Linux `PR_SET_PDEATHSIG` + `setpgid`, macOS `setpgid` + process-group termination.
+- **Linux daemonless option**: `verve_sys::check_tun_capability` probes `cap_net_admin,cap_net_bind_service+ep` (`getcap`) to support TUN without a background privileged service.
 - **Stable minimal protocol**: Length-prefixed `postcard` frames limited to `Handshake`, `StartKernel`, `StopKernel`, `RestartKernel`, `QueryStatus`, and `ReadStderrTail`. The frozen `v1` wire specification (version bounds, enum discriminants, field order, and error codes) is documented in [`crates/verve-protocol/CONTRACT_V1.md`](../crates/verve-protocol/CONTRACT_V1.md).
 
 ### 5.5 Network takeover, self-healing & OS integration (`verve-sys`)
 
-- **Takeover state machine & crash recovery**: Persists original OS proxy settings before enabling system proxy or TUN and writes an active marker file; if a prior crash left stale loopback proxy settings, startup detects and restores them automatically.
-- **Power & network topology listeners**: Cross-platform wake-from-sleep and interface-change observers (Windows `WM_POWERBROADCAST` + `NotifyIpInterfaceChange`, macOS `NSWorkspace` + `SCDynamicStore`, Linux `zbus` + Netlink) emit `OsEvent::{WakeUp, NetworkChanged}` to refresh kernel health and TUN/DNS state.
-- **Window-decoupled tray**: `tray-icon` on Windows/macOS (main-thread `NSStatusItem` on macOS) and pure D-Bus `ksni` on Linux (zero GTK dependency).
+- **Tri-platform module structure (`verve-sys/src/platform/{windows,macos,linux}/`)**: Platform implementations for `tray`, `hotkey`, `instance`, `netinfo`, `power_net`, `shell_open`, and `elevation` isolate OS-specific FFI behind OS-agnostic traits and `PlatformCapabilities::current()`.
+- **Takeover state machine, default bypass & System Proxy Guard**: Persists original OS proxy settings before enabling system proxy and writes an active crash-recovery marker file; merges OS-aware default bypass presets (`use_default_bypass`), periodically checks for external proxy drift (`sysproxy_guard_enabled`), and optionally disables system proxy when TUN activates (`auto_disable_sysproxy_on_tun`).
+- **Power, network & deep-link listeners**: `PowerNetMonitor` listens for Windows `WM_POWERBROADCAST` + `NotifyIpInterfaceChange` (with macOS/Linux platform modules ready for post-`0.1.0` hooks) emitting `OsEvent::{WakeUp, NetworkChanged}`; `SingleInstanceGuard` + `ActivationListener` forward `clash://` and `clash-verge://` deep-link URLs to the primary instance.
+- **Window-decoupled rich tray**: `tray-icon` on Windows/macOS (hidden message-only HWND on Windows for deadlock-free drops; main-thread `NSStatusItem` on macOS) and pure D-Bus `ksni` on Linux (zero GTK dependency), supporting dynamic **Profiles** and **Primary Outbound** submenus plus **Restart Kernel**.
 
 <a id="core-extension-contracts"></a>
 
@@ -336,9 +343,9 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **UI & Material 3** | `gpui` + `gpui-base` + `gpui-material` | `verve-ui-kit` theme tokens, shared composites, Canvas traffic chart |
 | **Native code editor** | Extracted `gpui-base` editor primitives + `ropey` + `tree-sitter` (YAML / JS) | `verve-editor`: M3 palette bridge, Mihomo completions, inline compiler diagnostics |
 | **Async & sliced sharing** | `tokio` + `tokio-util` (`CancellationToken`) + `async-channel` + `arc-swap` | Per-domain `Revision` projection & RAII `TelemetryLease` |
-| **Local IPC & kernel pipe** | `interprocess` + `hyper` + `hyper-util` + `tokio-tungstenite` + `postcard` | Peer credential auth, IPC framing, Pipe/UDS transport adapter |
+| **Local IPC & kernel pipe** | `tokio` (Named Pipe / UDS) + `hyper` + `hyper-util` + `tokio-tungstenite` + `postcard` | Peer credential auth, IPC framing, Pipe/UDS transport adapter |
 | **Privileged service** | `service-manager` + `windows-service` | Minimal `verve-service` supervision loop, allowlist & anti-zombie guards |
-| **System proxy & OS** | `sysproxy`, `tray-icon` / `ksni`, `auto-launch`, `global-hotkey`, `single-instance`, `notify-debouncer-mini` | Takeover snapshot/self-heal, unified `TrayAdapter`, normalized `OsEvent` |
+| **System proxy & OS** | `sysproxy`, `tray-icon` / `ksni`, `auto-launch`, `single-instance`, `windows-sys` / `libc` | Takeover snapshot/self-heal, OS shell/elevation, Win32 hotkeys & power/net listeners, unified `TrayBackend`, normalized `OsEvent` |
 | **Config & storage** | `serde_yaml_ng` + `toml` + `rusqlite` (bundled WAL) + `tempfile` + `directories` | Dual-domain schema, version migrations, atomic writes |
 | **JS override sandbox** | `rquickjs` (QuickJS-NG) | `ScriptEngine` memory/timeout sandbox & console capture |
 | **Fetch & encrypted sync** | `reqwest` (HTTP / WebDAV) + `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` implementations & encrypted syncable archive |

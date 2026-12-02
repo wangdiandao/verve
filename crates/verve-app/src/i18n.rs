@@ -1,5 +1,8 @@
 //! Application localization helpers backed by `rust-i18n` (`zh-CN` / `en-US`).
 
+use gpui::App;
+use verve_editor::{EditorLabels, set_editor_labels};
+
 /// Supported desktop UI locales for Verve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AppLocale {
@@ -40,4 +43,26 @@ pub fn apply_locale(raw: &str) -> AppLocale {
 /// Returns the currently active [`AppLocale`] from `rust_i18n::locale()`.
 pub fn current_locale() -> AppLocale {
     AppLocale::from_config_str(&rust_i18n::locale()).unwrap_or_default()
+}
+
+/// Synchronizes `verve-editor`'s Find/Replace and diagnostic severity labels with the active locale.
+pub fn sync_editor_labels(cx: &mut App) {
+    set_editor_labels(
+        EditorLabels {
+            find: rust_i18n::t!("editor.find").into_owned().into(),
+            replace: rust_i18n::t!("editor.replace").into_owned().into(),
+            match_case: rust_i18n::t!("editor.match_case").into_owned().into(),
+            previous_match: rust_i18n::t!("editor.previous_match").into_owned().into(),
+            next_match: rust_i18n::t!("editor.next_match").into_owned().into(),
+            toggle_replace: rust_i18n::t!("editor.toggle_replace").into_owned().into(),
+            close_search: rust_i18n::t!("editor.close_search").into_owned().into(),
+            replace_one: rust_i18n::t!("editor.replace_one").into_owned().into(),
+            replace_all: rust_i18n::t!("editor.replace_all").into_owned().into(),
+            severity_error: rust_i18n::t!("editor.severity_error").into_owned().into(),
+            severity_warning: rust_i18n::t!("editor.severity_warning").into_owned().into(),
+            severity_info: rust_i18n::t!("editor.severity_info").into_owned().into(),
+            severity_hint: rust_i18n::t!("editor.severity_hint").into_owned().into(),
+        },
+        cx,
+    );
 }

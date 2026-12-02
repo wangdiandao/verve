@@ -281,6 +281,10 @@ impl ProxyKernel for MihomoKernel {
         .await
     }
 
+    async fn set_mode(&self, mode: ProxyMode) -> Result<(), KernelError> {
+        MihomoKernel::set_mode(self, mode).await
+    }
+
     async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
         let raw: ProxiesResponse = self
             .request_json(

@@ -25,14 +25,19 @@ impl TerminalShell {
         Self::Cmd,
     ];
 
-    /// Returns the platform-appropriate default shell (`PowerShell` on Windows, `Bash` on Unix).
+    /// Returns the platform-appropriate default shell (`PowerShell` on Windows, `Zsh` on macOS,
+    /// `Bash` on Linux/other Unix).
     #[must_use]
     pub const fn default_for_platform() -> Self {
-        #[cfg(windows)]
+        #[cfg(target_os = "windows")]
         {
             Self::PowerShell
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            Self::Zsh
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             Self::Bash
         }
@@ -119,13 +124,16 @@ mod tests {
         );
         assert_eq!(TerminalShell::ALL.len(), 5);
 
-        #[cfg(windows)]
+        #[cfg(target_os = "windows")]
         assert_eq!(
             TerminalShell::default_for_platform(),
             TerminalShell::PowerShell
         );
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        assert_eq!(TerminalShell::default_for_platform(), TerminalShell::Zsh);
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         assert_eq!(TerminalShell::default_for_platform(), TerminalShell::Bash);
     }
 }

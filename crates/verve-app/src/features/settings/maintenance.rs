@@ -1,137 +1,450 @@
-//! Data & Maintenance settings category: local encrypted backup/restore, WebDAV sync
-//! and snapshot history, automatic log retention & cleanup, application directories,
-//! update checks, and reset to default settings.
+//! Data & Maintenance settings category: scoped form state, compact trigger cards for
+//! Local Backup (`LocalBackupSheet`) and WebDAV Cloud Sync (`WebDavConfigSheet` + `WebDavHistorySheet`),
+//! automatic log retention & directories, sanitized diagnostics, and inline update status & reset.
 
-use gpui::{Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div, img, px,
+};
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, SemanticTone, SwitchTile,
-    TextField, TextFieldVariant,
+    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, SemanticTone,
+    TextField, TextFieldEvent, TextFieldState, TextFieldVariant,
 };
 use gpui_material_symbols::Symbol;
-use verve_ui_kit::{HealthIndicator, KernelHealthState, SectionCard, theme_tokens};
+use verve_core::config::{DEFAULT_WEBDAV_REMOTE_DIR, WebDavConfig};
+use verve_core::{
+    DEFAULT_GITHUB_REPO_URL, Revision, SettingsSlice, UpdateCheckResult, UpdateStage,
+};
+use verve_ui_kit::{
+    HealthIndicator, InlineFieldRow, KernelHealthState, SectionCard, SheetBody, SheetFooter,
+    SwitchGroup, SwitchRow, format_bytes, segmented_group, theme_tokens,
+};
 
-use super::{AppDirKind, SettingsView, WebDavTestState, open_path_or_url_in_os};
+use super::SettingsView;
+use super::diagnostics_sheet::DiagnosticPreviewSheet;
+use super::validators::{
+    AppDirKind, WebDavTestState, open_path_or_url_in_os, parse_optional_interval_mins,
+    sync_single_input, validate_http_url,
+};
+use super::webdav_sheet::WebDavHistorySheet;
 use crate::shell::nav::symbol_icon;
+use crate::shell::{ConfirmDialogSpec, SideSheetSpec, open_update_dialog, verve_brand_icon};
 
 const LOG_RETENTION_PRESETS: [u32; 5] = [0, 3, 7, 14, 30];
 
-impl SettingsView {
-    pub(super) fn render_maintenance_category(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("settings-category-maintenance")
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .child(self.render_local_backup_card(cx))
-            .child(self.render_webdav_card(cx))
-            .child(self.render_logs_and_directories_card(cx))
-            .child(self.render_diagnostics_card(cx))
-            .child(self.render_updates_and_reset_card(cx))
+#[derive(Debug, Default)]
+pub(super) struct MaintenanceDirty {
+    pub(super) webdav_url: bool,
+    pub(super) webdav_username: bool,
+    pub(super) webdav_password: bool,
+    pub(super) webdav_remote_dir: bool,
+    pub(super) webdav_passphrase: bool,
+    pub(super) webdav_interval_mins: bool,
+}
+
+pub(super) struct MaintenanceInputs {
+    pub(super) local_backup_passphrase: Entity<TextFieldState>,
+    pub(super) local_backup_path: Entity<TextFieldState>,
+    pub(super) webdav_url: Entity<TextFieldState>,
+    pub(super) webdav_username: Entity<TextFieldState>,
+    pub(super) webdav_password: Entity<TextFieldState>,
+    pub(super) webdav_remote_dir: Entity<TextFieldState>,
+    pub(super) webdav_passphrase: Entity<TextFieldState>,
+    pub(super) webdav_interval_mins: Entity<TextFieldState>,
+    _subs: Vec<Subscription>,
+}
+
+/// Scoped form state for the Data & Maintenance settings category.
+#[derive(Default)]
+pub(super) struct MaintenanceSectionState {
+    inputs: Option<MaintenanceInputs>,
+    pub(super) dirty: MaintenanceDirty,
+    pub(super) local_backup_passphrase_error: Option<String>,
+    pub(super) local_backup_path_error: Option<String>,
+    pub(super) local_backup_busy: bool,
+    pub(super) webdav_url_error: Option<String>,
+    pub(super) webdav_interval_error: Option<String>,
+    pub(super) webdav_testing: bool,
+    pub(super) webdav_backing_up: bool,
+    pub(super) webdav_test_state: WebDavTestState,
+    pub(super) diagnostics_exporting: bool,
+    pub(super) checking_updates: bool,
+    pub(super) update_check_result: Option<UpdateCheckResult>,
+    synced_revision: Revision,
+}
+
+impl MaintenanceSectionState {
+    pub(super) fn clear_dirty(&mut self) {
+        self.dirty = MaintenanceDirty::default();
     }
 
-    fn render_local_backup_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let inputs = self
-            .inputs
-            .as_ref()
-            .expect("settings inputs must be initialized before render");
+    pub(super) fn ensure_inputs(
+        &mut self,
+        settings: &SettingsSlice,
+        window: &mut Window,
+        cx: &mut Context<SettingsView>,
+    ) -> &MaintenanceInputs {
+        let webdav = &settings.local.webdav;
+        let interval_str = webdav
+            .auto_sync_interval_mins
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+
+        if self.inputs.is_none() {
+            let local_backup_passphrase = cx.new(|cx| {
+                TextFieldState::new(window, cx).masked(true).placeholder(
+                    rust_i18n::t!("settings.maintenance.local_backup.passphrase_placeholder")
+                        .into_owned(),
+                )
+            });
+            let local_backup_path = cx.new(|cx| {
+                TextFieldState::new(window, cx).placeholder(
+                    rust_i18n::t!("settings.maintenance.local_backup.path_placeholder")
+                        .into_owned(),
+                )
+            });
+            let webdav_url = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(webdav.url.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.maintenance.webdav.url_placeholder").into_owned(),
+                    )
+            });
+            let webdav_username = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(webdav.username.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.maintenance.webdav.username_placeholder")
+                            .into_owned(),
+                    )
+            });
+            let webdav_password = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .masked(true)
+                    .default_value(webdav.password.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.maintenance.webdav.password_placeholder")
+                            .into_owned(),
+                    )
+            });
+            let webdav_remote_dir = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(webdav.remote_dir.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.maintenance.webdav.remote_dir_placeholder")
+                            .into_owned(),
+                    )
+            });
+            let webdav_passphrase = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .masked(true)
+                    .default_value(webdav.backup_passphrase.clone())
+                    .placeholder(
+                        rust_i18n::t!("settings.maintenance.webdav.passphrase_placeholder")
+                            .into_owned(),
+                    )
+            });
+            let webdav_interval_mins = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(interval_str)
+                    .placeholder(
+                        rust_i18n::t!("settings.maintenance.webdav.interval_placeholder")
+                            .into_owned(),
+                    )
+            });
+
+            let subs = vec![
+                cx.subscribe(
+                    &local_backup_passphrase,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.maintenance.local_backup_passphrase_error = None;
+                            cx.notify();
+                        }
+                    },
+                ),
+                cx.subscribe(&local_backup_path, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.maintenance.local_backup_path_error = None;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&webdav_url, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.maintenance.dirty.webdav_url = true;
+                        this.maintenance.webdav_url_error = None;
+                        this.maintenance.webdav_test_state = WebDavTestState::Idle;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&webdav_username, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.maintenance.dirty.webdav_username = true;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&webdav_password, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.maintenance.dirty.webdav_password = true;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&webdav_remote_dir, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.maintenance.dirty.webdav_remote_dir = true;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&webdav_passphrase, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.maintenance.dirty.webdav_passphrase = true;
+                        cx.notify();
+                    }
+                }),
+                cx.subscribe(&webdav_interval_mins, |this, _, ev: &TextFieldEvent, cx| {
+                    if matches!(ev, TextFieldEvent::Change) {
+                        this.maintenance.dirty.webdav_interval_mins = true;
+                        this.maintenance.webdav_interval_error = None;
+                        cx.notify();
+                    }
+                }),
+            ];
+
+            self.synced_revision = settings.revision;
+            return self.inputs.insert(MaintenanceInputs {
+                local_backup_passphrase,
+                local_backup_path,
+                webdav_url,
+                webdav_username,
+                webdav_password,
+                webdav_remote_dir,
+                webdav_passphrase,
+                webdav_interval_mins,
+                _subs: subs,
+            });
+        }
+
+        let inputs = self.inputs.as_ref().unwrap();
+        if settings.revision != self.synced_revision {
+            sync_single_input(
+                &inputs.webdav_url,
+                self.dirty.webdav_url,
+                &webdav.url,
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.webdav_username,
+                self.dirty.webdav_username,
+                &webdav.username,
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.webdav_password,
+                self.dirty.webdav_password,
+                &webdav.password,
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.webdav_remote_dir,
+                self.dirty.webdav_remote_dir,
+                &webdav.remote_dir,
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.webdav_passphrase,
+                self.dirty.webdav_passphrase,
+                &webdav.backup_passphrase,
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.webdav_interval_mins,
+                self.dirty.webdav_interval_mins,
+                &interval_str,
+                window,
+                cx,
+            );
+            self.synced_revision = settings.revision;
+        }
+        inputs
+    }
+}
+
+/// Scoped `440px` side sheet for local encrypted backup export and restore.
+pub struct LocalBackupSheet {
+    settings_view: Entity<SettingsView>,
+    _sub: Subscription,
+}
+
+impl LocalBackupSheet {
+    pub(super) fn new(settings_view: Entity<SettingsView>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&settings_view, |_, _, cx| cx.notify());
+        Self {
+            settings_view,
+            _sub: sub,
+        }
+    }
+}
+
+impl Render for LocalBackupSheet {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (pass_ent, path_ent, pass_err, path_err, busy) =
+            self.settings_view.update(cx, |v, cx| {
+                let settings = v.store.read(cx).settings().clone();
+                let inputs = v.maintenance.ensure_inputs(&settings, window, cx);
+                (
+                    inputs.local_backup_passphrase.clone(),
+                    inputs.local_backup_path.clone(),
+                    v.maintenance.local_backup_passphrase_error.clone(),
+                    v.maintenance.local_backup_path_error.clone(),
+                    v.maintenance.local_backup_busy,
+                )
+            });
 
         let mut pass_field = TextField::secure(
             "settings-local-backup-passphrase",
             rust_i18n::t!("settings.maintenance.local_backup.passphrase_label").into_owned(),
-            &inputs.local_backup_passphrase,
+            &pass_ent,
         )
         .variant(TextFieldVariant::Outlined);
-        if let Some(err) = self.local_backup_passphrase_error.as_ref() {
-            pass_field = pass_field.error(err.clone());
+        if let Some(err) = pass_err {
+            pass_field = pass_field.error(err);
         }
 
         let mut path_field = TextField::outlined(
             "settings-local-backup-path",
             rust_i18n::t!("settings.maintenance.local_backup.path_label").into_owned(),
-            &inputs.local_backup_path,
+            &path_ent,
         );
-        if let Some(err) = self.local_backup_path_error.as_ref() {
-            path_field = path_field.error(err.clone());
+        if let Some(err) = path_err {
+            path_field = path_field.error(err);
         }
 
-        let browse_view = cx.weak_entity();
+        let browse_view = self.settings_view.clone();
         let browse_btn = Button::outlined(
             "settings-local-backup-browse",
             rust_i18n::t!("settings.maintenance.local_backup.browse_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
         .on_activate(move |window, cx| {
-            let _ = browse_view.update(cx, |this, cx| {
+            browse_view.update(cx, |this, cx| {
                 this.browse_local_backup_file(window, cx);
             });
         });
 
-        let export_view = cx.weak_entity();
+        let export_view = self.settings_view.clone();
         let export_btn = Button::filled(
             "settings-local-backup-export",
             rust_i18n::t!("settings.maintenance.local_backup.export_btn").into_owned(),
         )
         .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-        .loading(self.local_backup_busy)
+        .loading(busy)
         .on_activate(move |window, cx| {
-            let _ = export_view.update(cx, |this, cx| {
+            export_view.update(cx, |this, cx| {
                 this.export_local_backup(window, cx);
             });
         });
 
-        let restore_view = cx.weak_entity();
+        let restore_view = self.settings_view.clone();
         let restore_btn = Button::outlined(
             "settings-local-backup-restore",
             rust_i18n::t!("settings.maintenance.local_backup.restore_btn").into_owned(),
         )
         .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
-        .disabled(self.local_backup_busy)
+        .disabled(busy)
         .on_activate(move |window, cx| {
-            let _ = restore_view.update(cx, |this, cx| {
+            restore_view.update(cx, |this, cx| {
                 this.request_restore_local_backup(window, cx);
             });
         });
 
-        SectionCard::new()
-            .title(rust_i18n::t!("settings.maintenance.local_backup.title").into_owned())
-            .child(div().w(px(360.0)).max_w_full().child(pass_field))
+        div()
+            .id("settings-local-backup-sheet")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(div().flex_1().min_w(px(260.0)).child(path_field))
-                    .child(div().pt(px(6.0)).child(browse_btn)),
+                SheetBody::new().child(pass_field).child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(path_field))
+                        .child(div().pt(px(8.0)).child(browse_btn)),
+                ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(export_btn)
-                    .child(restore_btn),
-            )
+            .child(SheetFooter::new().child(restore_btn).child(export_btn))
     }
+}
 
-    fn render_webdav_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let webdav = self.store.read(cx).settings().local.webdav.clone();
-        let inputs = self
-            .inputs
-            .as_ref()
-            .expect("settings inputs must be initialized before render");
+/// Scoped `480px` side sheet for configuring WebDAV cloud sync credentials and testing.
+pub struct WebDavConfigSheet {
+    settings_view: Entity<SettingsView>,
+    _sub: Subscription,
+}
 
-        let enable_view = cx.weak_entity();
-        let enable_switch = SwitchTile::new(
+impl WebDavConfigSheet {
+    pub(super) fn new(settings_view: Entity<SettingsView>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&settings_view, |_, _, cx| cx.notify());
+        Self {
+            settings_view,
+            _sub: sub,
+        }
+    }
+}
+
+impl Render for WebDavConfigSheet {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (
+            webdav_enabled,
+            url_e,
+            user_e,
+            pass_e,
+            dir_e,
+            phrase_e,
+            int_e,
+            url_err,
+            int_err,
+            testing,
+            backing_up,
+            test_state,
+        ) = self.settings_view.update(cx, |v, cx| {
+            let settings = v.store.read(cx).settings().clone();
+            let inputs = v.maintenance.ensure_inputs(&settings, window, cx);
+            (
+                settings.local.webdav.enabled,
+                inputs.webdav_url.clone(),
+                inputs.webdav_username.clone(),
+                inputs.webdav_password.clone(),
+                inputs.webdav_remote_dir.clone(),
+                inputs.webdav_passphrase.clone(),
+                inputs.webdav_interval_mins.clone(),
+                v.maintenance.webdav_url_error.clone(),
+                v.maintenance.webdav_interval_error.clone(),
+                v.maintenance.webdav_testing,
+                v.maintenance.webdav_backing_up,
+                v.maintenance.webdav_test_state.clone(),
+            )
+        });
+
+        let enable_view = self.settings_view.clone();
+        let enable_row = SwitchRow::new(
             "settings-webdav-enabled",
             rust_i18n::t!("settings.maintenance.webdav.enabled").into_owned(),
-            webdav.enabled,
+            webdav_enabled,
         )
         .on_change(move |enabled, window, cx| {
-            let _ = enable_view.update(cx, |this, cx| {
+            enable_view.update(cx, |this, cx| {
                 this.toggle_webdav_enabled(enabled, window, cx);
             });
         });
@@ -139,79 +452,1036 @@ impl SettingsView {
         let mut url_field = TextField::outlined(
             "settings-webdav-url",
             rust_i18n::t!("settings.maintenance.webdav.url_label").into_owned(),
-            &inputs.webdav_url,
+            &url_e,
         );
-        if let Some(err) = self.webdav_url_error.as_ref() {
-            url_field = url_field.error(err.clone());
+        if let Some(err) = url_err {
+            url_field = url_field.error(err);
         }
 
         let user_field = TextField::outlined(
             "settings-webdav-username",
             rust_i18n::t!("settings.maintenance.webdav.username_label").into_owned(),
-            &inputs.webdav_username,
+            &user_e,
         );
-
         let password_field = TextField::secure(
             "settings-webdav-password",
             rust_i18n::t!("settings.maintenance.webdav.password_label").into_owned(),
-            &inputs.webdav_password,
+            &pass_e,
         )
         .variant(TextFieldVariant::Outlined);
-
         let remote_dir_field = TextField::outlined(
             "settings-webdav-remote-dir",
             rust_i18n::t!("settings.maintenance.webdav.remote_dir_label").into_owned(),
-            &inputs.webdav_remote_dir,
+            &dir_e,
         );
-
         let passphrase_field = TextField::secure(
             "settings-webdav-passphrase",
             rust_i18n::t!("settings.maintenance.webdav.passphrase_label").into_owned(),
-            &inputs.webdav_passphrase,
+            &phrase_e,
         )
         .variant(TextFieldVariant::Outlined);
 
         let mut interval_field = TextField::outlined(
             "settings-webdav-interval",
             rust_i18n::t!("settings.maintenance.webdav.interval_label").into_owned(),
-            &inputs.webdav_interval_mins,
+            &int_e,
         );
-        if let Some(err) = self.webdav_interval_error.as_ref() {
-            interval_field = interval_field.error(err.clone());
+        if let Some(err) = int_err {
+            interval_field = interval_field.error(err);
         }
 
-        let save_view = cx.weak_entity();
+        let test_view = self.settings_view.clone();
+        let test_btn = Button::outlined(
+            "settings-webdav-test",
+            rust_i18n::t!("settings.maintenance.webdav.test_btn").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::SYNC))
+        .loading(testing)
+        .on_activate(move |window, cx| {
+            test_view.update(cx, |this, cx| {
+                this.test_webdav_connection(window, cx);
+            });
+        });
+
+        let backup_view = self.settings_view.clone();
+        let backup_btn = Button::tonal(
+            "settings-webdav-backup-now",
+            rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned(),
+        )
+        .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
+        .loading(backing_up)
+        .on_activate(move |window, cx| {
+            backup_view.update(cx, |this, cx| {
+                this.backup_webdav_now(window, cx);
+            });
+        });
+
+        let save_view = self.settings_view.clone();
         let save_btn = Button::filled(
             "settings-webdav-save",
             rust_i18n::t!("settings.maintenance.webdav.save_btn").into_owned(),
         )
         .leading_icon(symbol_icon(Symbol::SAVE))
         .on_activate(move |window, cx| {
-            let _ = save_view.update(cx, |this, cx| {
+            save_view.update(cx, |this, cx| {
                 this.save_webdav_form(window, cx);
             });
         });
 
-        let test_view = cx.weak_entity();
-        let test_btn = Button::outlined(
-            "settings-webdav-test",
-            rust_i18n::t!("settings.maintenance.webdav.test_btn").into_owned(),
+        let mut body = SheetBody::new().child(SwitchGroup::new().row(enable_row));
+        if let WebDavTestState::Failed(msg) = test_state {
+            body = body
+                .child(Banner::new("settings-webdav-test-error", msg).tone(SemanticTone::Danger));
+        }
+        body = body
+            .child(url_field)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w(px(180.0)).child(user_field))
+                    .child(div().flex_1().min_w(px(180.0)).child(password_field)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(10.0))
+                    .child(div().flex_1().min_w(px(180.0)).child(remote_dir_field))
+                    .child(div().flex_1().min_w(px(180.0)).child(passphrase_field)),
+            )
+            .child(interval_field);
+
+        div()
+            .id("settings-webdav-config-sheet")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(body)
+            .child(
+                SheetFooter::new()
+                    .child(test_btn)
+                    .child(backup_btn)
+                    .child(save_btn),
+            )
+    }
+}
+
+impl SettingsView {
+    /// Returns the latest update check result, if [`Self::check_for_updates`] has completed.
+    pub fn update_check_result(&self) -> Option<&UpdateCheckResult> {
+        self.maintenance.update_check_result.as_ref()
+    }
+
+    /// Returns the most recent WebDAV test status.
+    pub fn webdav_test_state(&self) -> &WebDavTestState {
+        &self.maintenance.webdav_test_state
+    }
+
+    /// Opens the scoped `440px` [`LocalBackupSheet`] drawer.
+    pub fn open_local_backup_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        let sheet = cx.new(|cx| LocalBackupSheet::new(view, cx));
+        let spec = SideSheetSpec::new(
+            rust_i18n::t!("settings.maintenance.local_backup.title").into_owned(),
+            sheet.into(),
         )
-        .leading_icon(symbol_icon(Symbol::SYNC))
-        .loading(self.webdav_testing)
+        .width(px(440.0));
+        self.shell.open_sheet(spec, window, cx);
+    }
+
+    /// Opens the scoped `480px` [`WebDavConfigSheet`] drawer.
+    pub fn open_webdav_config_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        let sheet = cx.new(|cx| WebDavConfigSheet::new(view, cx));
+        let spec = SideSheetSpec::new(
+            rust_i18n::t!("settings.maintenance.webdav.title").into_owned(),
+            sheet.into(),
+        )
+        .width(px(480.0));
+        self.shell.open_sheet(spec, window, cx);
+    }
+
+    /// Updates the local backup passphrase & path drafts programmatically (used by tests).
+    pub fn set_local_backup_drafts(
+        &mut self,
+        passphrase: impl Into<SharedString>,
+        path: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.store.read(cx).settings().clone();
+        let (pass_e, path_e) = {
+            let inputs = self.maintenance.ensure_inputs(&settings, window, cx);
+            (
+                inputs.local_backup_passphrase.clone(),
+                inputs.local_backup_path.clone(),
+            )
+        };
+        let passphrase = passphrase.into();
+        let path = path.into();
+        pass_e.update(cx, |state, cx| state.set_value(passphrase, window, cx));
+        path_e.update(cx, |state, cx| state.set_value(path, window, cx));
+        self.maintenance.local_backup_passphrase_error = None;
+        self.maintenance.local_backup_path_error = None;
+        cx.notify();
+    }
+
+    /// Updates WebDAV URL and passphrase drafts programmatically (used by tests).
+    pub fn set_webdav_drafts(
+        &mut self,
+        url: impl Into<SharedString>,
+        passphrase: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.store.read(cx).settings().clone();
+        let (url_e, phrase_e) = {
+            let inputs = self.maintenance.ensure_inputs(&settings, window, cx);
+            (inputs.webdav_url.clone(), inputs.webdav_passphrase.clone())
+        };
+        let url = url.into();
+        let passphrase = passphrase.into();
+        url_e.update(cx, |state, cx| state.set_value(url, window, cx));
+        phrase_e.update(cx, |state, cx| state.set_value(passphrase, window, cx));
+        self.maintenance.dirty.webdav_url = true;
+        self.maintenance.dirty.webdav_passphrase = true;
+        self.maintenance.webdav_url_error = None;
+        cx.notify();
+    }
+
+    /// Opens an OS file picker to select an existing `.verve-backup` archive path.
+    pub fn browse_local_backup_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(paths))) = receiver.await else {
+                    return;
+                };
+                if let Some(path) = paths.into_iter().next() {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let _ = cx.update(|window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let settings = this.store.read(cx).settings().clone();
+                            let path_e = this
+                                .maintenance
+                                .ensure_inputs(&settings, window, cx)
+                                .local_backup_path
+                                .clone();
+                            path_e.update(cx, |state, cx| {
+                                state.set_value(path_str, window, cx);
+                            });
+                            this.maintenance.local_backup_path_error = None;
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+    }
+
+    /// Validates passphrase & path (defaulting to `<backups_dir>/verve-backup.verve-backup`
+    /// if path is blank) and exports an encrypted local backup archive.
+    pub fn export_local_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.maintenance.local_backup_busy {
+            return false;
+        }
+        let settings = self.store.read(cx).settings().clone();
+        let (pass_e, path_e) = {
+            let inputs = self.maintenance.ensure_inputs(&settings, window, cx);
+            (
+                inputs.local_backup_passphrase.clone(),
+                inputs.local_backup_path.clone(),
+            )
+        };
+
+        let passphrase = pass_e.read(cx).value().to_string();
+        if passphrase.is_empty() {
+            self.maintenance.local_backup_passphrase_error = Some(
+                rust_i18n::t!("settings.maintenance.local_backup.passphrase_required").into_owned(),
+            );
+            cx.notify();
+            return false;
+        }
+
+        let explicit_path = path_e.read(cx).value().trim().to_owned();
+        self.maintenance.local_backup_passphrase_error = None;
+        self.maintenance.local_backup_path_error = None;
+        self.maintenance.local_backup_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let target_path = if !explicit_path.is_empty() {
+                    PathBuf::from(explicit_path)
+                } else {
+                    match commands.request_get_app_directories().await {
+                        Ok(dirs) => {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            dirs.backups_dir
+                                .join(format!("verve-backup-{ts}.verve-backup"))
+                        }
+                        Err(err) => {
+                            let _ = cx.update(|_, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.maintenance.local_backup_busy = false;
+                                    this.commands.notify_error(err.to_string());
+                                    cx.notify();
+                                });
+                            });
+                            return;
+                        }
+                    }
+                };
+
+                let res = commands
+                    .request_export_local_backup(target_path.clone(), passphrase)
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.local_backup_busy = false;
+                        match res {
+                            Ok(meta) => {
+                                if let Some(inputs) = this.maintenance.inputs.as_ref() {
+                                    let saved_path = target_path.to_string_lossy().into_owned();
+                                    inputs.local_backup_path.update(cx, |state, cx| {
+                                        state.set_value(saved_path, window, cx);
+                                    });
+                                }
+                                let size = format_bytes(meta.size_bytes);
+                                this.commands.notify_info(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.local_backup.exported_toast",
+                                        size = size.as_str()
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Validates passphrase & path and opens a destructive confirmation dialog before restoring.
+    pub fn request_restore_local_backup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let settings = self.store.read(cx).settings().clone();
+        let (pass_e, path_e) = {
+            let inputs = self.maintenance.ensure_inputs(&settings, window, cx);
+            (
+                inputs.local_backup_passphrase.clone(),
+                inputs.local_backup_path.clone(),
+            )
+        };
+
+        let passphrase = pass_e.read(cx).value().to_string();
+        if passphrase.is_empty() {
+            self.maintenance.local_backup_passphrase_error = Some(
+                rust_i18n::t!("settings.maintenance.local_backup.passphrase_required").into_owned(),
+            );
+            cx.notify();
+            return false;
+        }
+
+        let path_str = path_e.read(cx).value().trim().to_owned();
+        if path_str.is_empty() {
+            self.maintenance.local_backup_path_error =
+                Some(rust_i18n::t!("settings.maintenance.local_backup.path_required").into_owned());
+            cx.notify();
+            return false;
+        }
+
+        self.maintenance.local_backup_passphrase_error = None;
+        self.maintenance.local_backup_path_error = None;
+        cx.notify();
+
+        let weak = cx.weak_entity();
+        let src_path = PathBuf::from(path_str);
+        let spec = ConfirmDialogSpec::new(
+            rust_i18n::t!("settings.maintenance.local_backup.restore_confirm_title").into_owned(),
+            rust_i18n::t!("settings.maintenance.local_backup.restore_confirm_desc").into_owned(),
+            rust_i18n::t!("settings.maintenance.local_backup.restore_confirm_btn").into_owned(),
+            move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.execute_restore_local_backup(
+                        src_path.clone(),
+                        passphrase.clone(),
+                        window,
+                        cx,
+                    );
+                });
+            },
+        )
+        .destructive(true);
+        self.shell.open_confirm(spec, window, cx);
+        true
+    }
+
+    fn execute_restore_local_backup(
+        &mut self,
+        src_path: PathBuf,
+        passphrase: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.maintenance.local_backup_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_restore_local_backup(src_path, passphrase)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.local_backup_busy = false;
+                        match res {
+                            Ok(()) => {
+                                this.sync_appearance_from_store(cx);
+                                this.commands.notify_info(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.local_backup.restored_toast"
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn collect_webdav_config_from_form(
+        &mut self,
+        enabled_override: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<WebDavConfig> {
+        let settings = self.store.read(cx).settings().clone();
+        let (url_e, user_e, pass_e, dir_e, phrase_e, int_e) = {
+            let inputs = self.maintenance.ensure_inputs(&settings, window, cx);
+            (
+                inputs.webdav_url.clone(),
+                inputs.webdav_username.clone(),
+                inputs.webdav_password.clone(),
+                inputs.webdav_remote_dir.clone(),
+                inputs.webdav_passphrase.clone(),
+                inputs.webdav_interval_mins.clone(),
+            )
+        };
+
+        let enabled = enabled_override.unwrap_or(settings.local.webdav.enabled);
+        let url_raw = url_e.read(cx).value().trim().to_owned();
+        if (!url_raw.is_empty() || enabled) && validate_http_url(&url_raw).is_none() {
+            self.maintenance.webdav_url_error =
+                Some(rust_i18n::t!("settings.maintenance.webdav.url_invalid").into_owned());
+            cx.notify();
+            return None;
+        }
+
+        let interval_raw = int_e.read(cx).value();
+        let Ok(auto_sync_interval_mins) = parse_optional_interval_mins(interval_raw.as_ref())
+        else {
+            self.maintenance.webdav_interval_error =
+                Some(rust_i18n::t!("settings.maintenance.webdav.interval_invalid").into_owned());
+            cx.notify();
+            return None;
+        };
+
+        let remote_dir = {
+            let trimmed = dir_e.read(cx).value().trim().to_owned();
+            if trimmed.is_empty() {
+                DEFAULT_WEBDAV_REMOTE_DIR.to_owned()
+            } else {
+                trimmed
+            }
+        };
+
+        self.maintenance.webdav_url_error = None;
+        self.maintenance.webdav_interval_error = None;
+
+        Some(WebDavConfig {
+            enabled,
+            url: url_raw,
+            username: user_e.read(cx).value().trim().to_owned(),
+            password: pass_e.read(cx).value().to_string(),
+            remote_dir,
+            backup_passphrase: phrase_e.read(cx).value().to_string(),
+            auto_sync_interval_mins,
+        })
+    }
+
+    /// Toggles scheduled WebDAV auto-sync and validates/persists the current WebDAV form.
+    pub fn toggle_webdav_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(cfg) = self.collect_webdav_config_from_form(Some(enabled), window, cx) else {
+            return false;
+        };
+        self.maintenance.clear_dirty();
+        self.commands.update_webdav_settings(cfg);
+        cx.notify();
+        true
+    }
+
+    /// Validates and persists the WebDAV configuration form into `local.toml`.
+    pub fn save_webdav_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(cfg) = self.collect_webdav_config_from_form(None, window, cx) else {
+            return false;
+        };
+        self.maintenance.clear_dirty();
+        self.commands.update_webdav_settings(cfg);
+        self.commands
+            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        cx.notify();
+        true
+    }
+
+    /// Tests connectivity against the current WebDAV form configuration.
+    pub fn test_webdav_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.maintenance.webdav_testing {
+            return false;
+        }
+        let Some(cfg) = self.collect_webdav_config_from_form(None, window, cx) else {
+            return false;
+        };
+        if cfg.url.is_empty() {
+            self.maintenance.webdav_url_error =
+                Some(rust_i18n::t!("settings.maintenance.webdav.url_invalid").into_owned());
+            cx.notify();
+            return false;
+        }
+
+        self.maintenance.webdav_testing = true;
+        self.maintenance.webdav_test_state = WebDavTestState::Idle;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_test_webdav_connection(cfg).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.webdav_testing = false;
+                        match res {
+                            Ok(()) => {
+                                this.maintenance.webdav_test_state = WebDavTestState::Ok;
+                                this.commands.notify_info(
+                                    rust_i18n::t!("settings.maintenance.webdav.test_ok_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.maintenance.webdav_test_state =
+                                    WebDavTestState::Failed(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Saves WebDAV settings and immediately uploads an encrypted snapshot.
+    pub fn backup_webdav_now(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.maintenance.webdav_backing_up {
+            return false;
+        }
+        let Some(cfg) = self.collect_webdav_config_from_form(None, window, cx) else {
+            return false;
+        };
+        let passphrase = cfg.backup_passphrase.clone();
+        self.maintenance.clear_dirty();
+        self.maintenance.webdav_backing_up = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                if let Err(err) = commands.request_update_webdav_settings(cfg).await {
+                    let _ = cx.update(|_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.maintenance.webdav_backing_up = false;
+                            this.commands.notify_error(err.to_string());
+                            cx.notify();
+                        });
+                    });
+                    return;
+                }
+                let res = commands
+                    .request_webdav_backup_now((!passphrase.is_empty()).then_some(passphrase))
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.webdav_backing_up = false;
+                        match res {
+                            Ok(meta) => {
+                                let size = format_bytes(meta.size_bytes);
+                                this.commands.notify_info(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.webdav.backup_ok_toast",
+                                        id = meta.id.as_str(),
+                                        size = size.as_str()
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    /// Opens the scoped 480px [`WebDavHistorySheet`] side sheet listing remote snapshots.
+    pub fn open_webdav_history_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let commands = self.commands.clone();
+        let shell = self.shell.clone();
+        let sheet = cx.new(|cx| WebDavHistorySheet::new(store, commands, shell, window, cx));
+        let spec = SideSheetSpec::new(
+            rust_i18n::t!("settings.maintenance.webdav.history_title").into_owned(),
+            sheet.into(),
+        )
+        .width(px(480.0));
+        self.shell.open_sheet(spec, window, cx);
+    }
+
+    /// Persists automatic log retention days and runs immediate expired log cleanup.
+    pub fn apply_log_retention_days(
+        &mut self,
+        days: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |_| {
+                match commands.request_set_log_retention_days(days).await {
+                    Ok(deleted) if deleted > 0 => {
+                        commands.notify_info(
+                            rust_i18n::t!(
+                                "settings.maintenance.logs_dirs.cleanup_done_toast",
+                                count = deleted
+                            )
+                            .into_owned(),
+                        );
+                    }
+                    Ok(_) => {
+                        commands.notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+                    }
+                    Err(err) => {
+                        commands.notify_error(err.to_string());
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Immediately cleans up expired log files and displays a summary toast.
+    pub fn cleanup_logs_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |_| {
+                match commands.request_cleanup_logs_now().await {
+                    Ok(deleted) => {
+                        commands.notify_info(
+                            rust_i18n::t!(
+                                "settings.maintenance.logs_dirs.cleanup_done_toast",
+                                count = deleted
+                            )
+                            .into_owned(),
+                        );
+                    }
+                    Err(err) => {
+                        commands.notify_error(err.to_string());
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Resolves and opens one of Verve's managed application directories in the host OS file manager.
+    pub fn open_app_directory(
+        &self,
+        kind: AppDirKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |_| {
+                match commands.request_get_app_directories().await {
+                    Ok(dirs) => {
+                        let target = match kind {
+                            AppDirKind::Data => dirs.data_dir,
+                            AppDirKind::Logs => dirs.logs_dir,
+                            AppDirKind::Runtime => dirs.runtime_dir,
+                        };
+                        if let Err(err) = open_path_or_url_in_os(&target.to_string_lossy()) {
+                            commands.notify_error(
+                                rust_i18n::t!(
+                                    "settings.maintenance.logs_dirs.open_dir_error",
+                                    error = err.to_string()
+                                )
+                                .into_owned(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        commands.notify_error(err.to_string());
+                    }
+                }
+            })
+            .detach();
+    }
+
+    /// Opens the scoped `640px` [`DiagnosticPreviewSheet`] in the shell's right-hand side sheet host.
+    pub fn open_diagnostic_preview_sheet(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<DiagnosticPreviewSheet> {
+        let title = rust_i18n::t!("settings.maintenance.diagnostics.preview_title").into_owned();
+        let commands = self.commands.clone();
+        let sheet = cx.new(|cx| DiagnosticPreviewSheet::new(commands, window, cx));
+        self.shell.open_sheet(
+            SideSheetSpec::new(title, sheet.clone().into()).width(px(640.0)),
+            window,
+            cx,
+        );
+        sheet
+    }
+
+    /// Exports a sanitized `.zip` diagnostic bundle to the managed app data directory.
+    pub fn export_diagnostic_bundle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.maintenance.diagnostics_exporting {
+            return;
+        }
+        self.maintenance.diagnostics_exporting = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = async {
+                    let dirs = commands.request_get_app_directories().await?;
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let dest = dirs.data_dir.join(format!("verve-diagnostics-{ts}.zip"));
+                    commands.export_diagnostic_bundle(dest.clone()).await?;
+                    Ok::<PathBuf, verve_core::CoreError>(dest)
+                }
+                .await;
+
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.diagnostics_exporting = false;
+                        cx.notify();
+                    });
+                    match res {
+                        Ok(dest) => {
+                            let path_display = dest.display().to_string();
+                            commands.notify_info(
+                                rust_i18n::t!(
+                                    "settings.maintenance.diagnostics.export_success_toast",
+                                    path = path_display.as_str()
+                                )
+                                .into_owned(),
+                            );
+                        }
+                        Err(err) => commands.notify_error(err.to_string()),
+                    }
+                });
+            })
+            .detach();
+    }
+
+    /// Exports a sanitized `.zip` diagnostic bundle to an explicit destination file path.
+    pub fn export_diagnostic_bundle_to(
+        &mut self,
+        dest_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.maintenance.diagnostics_exporting {
+            return;
+        }
+        self.maintenance.diagnostics_exporting = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.export_diagnostic_bundle(dest_path.clone()).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.diagnostics_exporting = false;
+                        cx.notify();
+                    });
+                    match res {
+                        Ok(()) => {
+                            let path_display = dest_path.display().to_string();
+                            commands.notify_info(
+                                rust_i18n::t!(
+                                    "settings.maintenance.diagnostics.export_success_toast",
+                                    path = path_display.as_str()
+                                )
+                                .into_owned(),
+                            );
+                        }
+                        Err(err) => commands.notify_error(err.to_string()),
+                    }
+                });
+            })
+            .detach();
+    }
+
+    /// Queries upstream GitHub Releases for a newer version of Verve and opens the CHANGELOG
+    /// Update Dialog immediately when a newer release is available.
+    pub fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.maintenance.checking_updates {
+            return;
+        }
+        self.maintenance.checking_updates = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_check_for_updates().await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.checking_updates = false;
+                        match res {
+                            Ok(result) => {
+                                let has_update = result.has_update;
+                                let current_version = result.current_version.clone();
+                                this.maintenance.update_check_result = Some(result);
+                                if has_update {
+                                    this.open_update_changelog_dialog(window, cx);
+                                } else {
+                                    this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "settings.maintenance.about.up_to_date_toast",
+                                            version = current_version.as_str()
+                                        )
+                                        .into_owned(),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Opens the centered Update Dialog showing CHANGELOG and download/install controls.
+    pub fn open_update_changelog_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = open_update_dialog(
+            self.store.clone(),
+            self.commands.clone(),
+            self.shell.clone(),
+            window,
+            cx,
+        );
+    }
+
+    /// Toggles automatic startup update checks (`local.auto_check_updates`).
+    pub fn toggle_auto_check_updates(&self, enabled: bool) {
+        self.commands.set_auto_check_updates(enabled);
+    }
+
+    /// Opens the destructive confirmation dialog before resetting settings to safe defaults.
+    pub fn request_reset_default_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let spec = ConfirmDialogSpec::new(
+            rust_i18n::t!("settings.maintenance.updates_reset.reset_confirm_title").into_owned(),
+            rust_i18n::t!("settings.maintenance.updates_reset.reset_confirm_desc").into_owned(),
+            rust_i18n::t!("settings.maintenance.updates_reset.reset_confirm_btn").into_owned(),
+            move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.execute_reset_default_settings(window, cx);
+                });
+            },
+        )
+        .destructive(true);
+        self.shell.open_confirm(spec, window, cx);
+    }
+
+    fn execute_reset_default_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_reset_default_settings(true).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| match res {
+                        Ok(()) => {
+                            this.clear_all_dirty();
+                            this.sync_appearance_from_store(cx);
+                            this.commands.notify_info(
+                                rust_i18n::t!(
+                                    "settings.maintenance.updates_reset.reset_done_toast"
+                                )
+                                .into_owned(),
+                            );
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            this.commands.notify_error(err.to_string());
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    pub(super) fn render_maintenance_category(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let settings = self.store.read(cx).settings().clone();
+        let _ = self.maintenance.ensure_inputs(&settings, window, cx);
+
+        div()
+            .id("settings-category-maintenance")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.render_backup_and_sync_row(&settings, cx))
+            .child(self.render_logs_and_directories_card(&settings, cx))
+            .child(self.render_diagnostics_card(cx))
+            .child(self.render_about_card(&settings, cx))
+    }
+
+    /// Compact summary/trigger cards for Local Backup and WebDAV Sync (forms open in SideSheets)
+    /// so Logs/Dirs, Diagnostics, and Updates/Reset remain immediately visible above the fold.
+    fn render_backup_and_sync_row(
+        &self,
+        settings: &SettingsSlice,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
+        let webdav = &settings.local.webdav;
+
+        // 1. Local Encrypted Backup trigger card
+        let local_view = cx.weak_entity();
+        let open_local_btn = Button::tonal(
+            "settings-local-backup-open-sheet",
+            rust_i18n::t!("settings.maintenance.local_backup.open_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
         .on_activate(move |window, cx| {
-            let _ = test_view.update(cx, |this, cx| {
-                this.test_webdav_connection(window, cx);
+            let _ = local_view.update(cx, |this, cx| {
+                this.open_local_backup_sheet(window, cx);
+            });
+        });
+
+        let local_card = SectionCard::new()
+            .title(rust_i18n::t!("settings.maintenance.local_backup.title").into_owned())
+            .header_trailing(open_local_btn);
+
+        // 2. WebDAV Cloud Sync trigger card
+        let webdav_status_pill = match &self.maintenance.webdav_test_state {
+            WebDavTestState::Ok => Some(
+                HealthIndicator::new(KernelHealthState::Running)
+                    .label(rust_i18n::t!("settings.maintenance.webdav.status_ok").into_owned()),
+            ),
+            WebDavTestState::Failed(_) => Some(
+                HealthIndicator::new(KernelHealthState::Fault)
+                    .label(rust_i18n::t!("settings.maintenance.webdav.status_failed").into_owned()),
+            ),
+            WebDavTestState::Idle => {
+                if webdav.enabled {
+                    Some(
+                        HealthIndicator::new(KernelHealthState::Running).label(
+                            rust_i18n::t!("settings.maintenance.webdav.enabled").into_owned(),
+                        ),
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+
+        let config_view = cx.weak_entity();
+        let config_btn = Button::tonal(
+            "settings-webdav-open-config",
+            rust_i18n::t!("settings.maintenance.webdav.configure_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::TUNE))
+        .on_activate(move |window, cx| {
+            let _ = config_view.update(cx, |this, cx| {
+                this.open_webdav_config_sheet(window, cx);
             });
         });
 
         let backup_view = cx.weak_entity();
-        let backup_btn = Button::tonal(
+        let backup_btn = Button::outlined(
             "settings-webdav-backup-now",
             rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
-        .loading(self.webdav_backing_up)
+        .loading(self.maintenance.webdav_backing_up)
+        .disabled(webdav.url.trim().is_empty())
         .on_activate(move |window, cx| {
             let _ = backup_view.update(cx, |this, cx| {
                 this.backup_webdav_now(window, cx);
@@ -223,6 +1493,7 @@ impl SettingsView {
             "settings-webdav-history",
             rust_i18n::t!("settings.maintenance.webdav.history_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CLOUD_DOWNLOAD))
         .on_activate(move |window, cx| {
             let _ = history_view.update(cx, |this, cx| {
@@ -230,68 +1501,44 @@ impl SettingsView {
             });
         });
 
-        let mut card = SectionCard::new()
+        let mut webdav_card = SectionCard::new()
             .title(rust_i18n::t!("settings.maintenance.webdav.title").into_owned());
-
-        match &self.webdav_test_state {
-            WebDavTestState::Ok => {
-                card = card
-                    .header_trailing(HealthIndicator::new(KernelHealthState::Running).label(
-                        rust_i18n::t!("settings.maintenance.webdav.status_ok").into_owned(),
-                    ));
-            }
-            WebDavTestState::Failed(_) => {
-                card = card.header_trailing(HealthIndicator::new(KernelHealthState::Fault).label(
-                    rust_i18n::t!("settings.maintenance.webdav.status_failed").into_owned(),
-                ));
-            }
-            WebDavTestState::Idle => {}
-        }
-
-        if let WebDavTestState::Failed(msg) = &self.webdav_test_state {
-            card = card.child(
-                Banner::new("settings-webdav-test-error", msg.clone()).tone(SemanticTone::Danger),
+        if let Some(pill) = webdav_status_pill {
+            webdav_card = webdav_card.header_trailing(pill);
+        } else if !webdav.url.trim().is_empty() {
+            webdav_card = webdav_card.header_trailing(
+                div()
+                    .text_xs()
+                    .text_color(tokens.on_surface_variant)
+                    .child(webdav.url.clone()),
             );
         }
+        webdav_card = webdav_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(config_btn)
+                .child(backup_btn)
+                .child(history_btn),
+        );
 
-        card.child(enable_switch)
-            .child(url_field)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().flex_1().min_w(px(220.0)).child(user_field))
-                    .child(div().flex_1().min_w(px(220.0)).child(password_field)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().flex_1().min_w(px(220.0)).child(remote_dir_field))
-                    .child(div().flex_1().min_w(px(220.0)).child(passphrase_field)),
-            )
-            .child(div().w(px(260.0)).max_w_full().child(interval_field))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(save_btn)
-                    .child(test_btn)
-                    .child(backup_btn)
-                    .child(history_btn),
-            )
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(local_card)
+            .child(webdav_card)
     }
 
-    fn render_logs_and_directories_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let retention_days = self.store.read(cx).settings().syncable.log_retention_days;
+    fn render_logs_and_directories_card(
+        &self,
+        settings: &SettingsSlice,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let retention_days = settings.syncable.log_retention_days;
         let selected_preset = LOG_RETENTION_PRESETS
             .iter()
             .copied()
@@ -300,41 +1547,49 @@ impl SettingsView {
             .to_string();
 
         let retention_view = cx.weak_entity();
-        let retention_selector = ButtonGroup::connected(
-            "settings-log-retention",
-            rust_i18n::t!("settings.maintenance.logs_dirs.retention_label").into_owned(),
-            LOG_RETENTION_PRESETS
-                .iter()
-                .map(|&days| {
-                    let label = if days == 0 {
-                        rust_i18n::t!("settings.maintenance.logs_dirs.retention_off").into_owned()
-                    } else {
-                        rust_i18n::t!("settings.maintenance.logs_dirs.retention_days", days = days)
+        let retention_selector = segmented_group(
+            ButtonGroup::connected(
+                "settings-log-retention",
+                rust_i18n::t!("settings.maintenance.logs_dirs.retention_label").into_owned(),
+                LOG_RETENTION_PRESETS
+                    .iter()
+                    .map(|&days| {
+                        let label = if days == 0 {
+                            rust_i18n::t!("settings.maintenance.logs_dirs.retention_off")
+                                .into_owned()
+                        } else {
+                            rust_i18n::t!(
+                                "settings.maintenance.logs_dirs.retention_days",
+                                days = days
+                            )
                             .into_owned()
-                    };
-                    ButtonGroupItem::new(days.to_string(), label)
-                })
-                .collect::<Vec<_>>(),
-        )
-        .selection(
-            ButtonGroupSelection::SingleRequired,
-            [selected_preset.into()],
-        )
-        .on_change(move |selected, window, cx| {
-            if let Some(first) = selected.first()
-                && let Ok(days) = first.parse::<u32>()
-            {
-                let _ = retention_view.update(cx, |this, cx| {
-                    this.apply_log_retention_days(days, window, cx);
-                });
-            }
-        });
+                        };
+                        ButtonGroupItem::new(days.to_string(), label)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .size(ControlSize::Small)
+            .selection(
+                ButtonGroupSelection::SingleRequired,
+                [selected_preset.into()],
+            )
+            .on_change(move |selected, window, cx| {
+                if let Some(first) = selected.first()
+                    && let Ok(days) = first.parse::<u32>()
+                {
+                    let _ = retention_view.update(cx, |this, cx| {
+                        this.apply_log_retention_days(days, window, cx);
+                    });
+                }
+            }),
+        );
 
         let cleanup_view = cx.weak_entity();
         let cleanup_btn = Button::tonal(
             "settings-cleanup-logs-now",
             rust_i18n::t!("settings.maintenance.logs_dirs.cleanup_now_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::DELETE_SWEEP))
         .on_activate(move |window, cx| {
             let _ = cleanup_view.update(cx, |this, cx| {
@@ -347,6 +1602,7 @@ impl SettingsView {
             "settings-open-data-dir",
             rust_i18n::t!("settings.maintenance.logs_dirs.open_data_dir").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
         .on_activate(move |window, cx| {
             let _ = data_view.update(cx, |this, cx| {
@@ -359,6 +1615,7 @@ impl SettingsView {
             "settings-open-logs-dir",
             rust_i18n::t!("settings.maintenance.logs_dirs.open_logs_dir").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
         .on_activate(move |window, cx| {
             let _ = logs_view.update(cx, |this, cx| {
@@ -371,6 +1628,7 @@ impl SettingsView {
             "settings-open-runtime-dir",
             rust_i18n::t!("settings.maintenance.logs_dirs.open_runtime_dir").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
         .on_activate(move |window, cx| {
             let _ = runtime_view.update(cx, |this, cx| {
@@ -380,30 +1638,17 @@ impl SettingsView {
 
         SectionCard::new()
             .title(rust_i18n::t!("settings.maintenance.logs_dirs.title").into_owned())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface_variant)
-                            .child(
-                                rust_i18n::t!("settings.maintenance.logs_dirs.retention_label")
-                                    .into_owned(),
-                            ),
-                    )
-                    .child(retention_selector),
-            )
+            .child(InlineFieldRow::new(
+                rust_i18n::t!("settings.maintenance.logs_dirs.retention_label").into_owned(),
+                retention_selector,
+            ))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(cleanup_btn)
                     .child(open_data_btn)
                     .child(open_logs_btn)
@@ -417,6 +1662,7 @@ impl SettingsView {
             "settings-diagnostics-preview",
             rust_i18n::t!("settings.maintenance.diagnostics.preview_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::DESCRIPTION))
         .on_activate(move |window, cx| {
             let _ = preview_view.update(cx, |this, cx| {
@@ -429,8 +1675,9 @@ impl SettingsView {
             "settings-diagnostics-export",
             rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-        .loading(self.diagnostics_exporting)
+        .loading(self.maintenance.diagnostics_exporting)
         .on_activate(move |window, cx| {
             let _ = export_view.update(cx, |this, cx| {
                 this.export_diagnostic_bundle(window, cx);
@@ -439,23 +1686,36 @@ impl SettingsView {
 
         SectionCard::new()
             .title(rust_i18n::t!("settings.maintenance.diagnostics.title").into_owned())
-            .child(
+            .header_trailing(
                 div()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(preview_btn)
                     .child(export_btn),
             )
     }
 
-    fn render_updates_and_reset_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_about_card(
+        &self,
+        settings: &SettingsSlice,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let update_state = self.store.read(cx).runtime().update.clone();
+        let latest_result = update_state
+            .latest
+            .as_ref()
+            .or(self.maintenance.update_check_result.as_ref());
+        let is_checking = self.maintenance.checking_updates
+            || matches!(update_state.stage, UpdateStage::Checking);
+        let auto_check_updates = settings.local.auto_check_updates;
+        let skipped_version = settings.local.skipped_update_version.as_deref();
+
         let version_badge = div()
             .px(px(10.0))
-            .py(px(4.0))
+            .py(px(2.0))
             .rounded_full()
             .bg(tokens.secondary_container)
             .text_xs()
@@ -463,22 +1723,262 @@ impl SettingsView {
             .text_color(tokens.on_secondary_container)
             .child(
                 rust_i18n::t!(
-                    "settings.maintenance.updates_reset.current_version",
+                    "settings.maintenance.about.version_badge",
                     version = env!("CARGO_PKG_VERSION")
                 )
                 .into_owned(),
             );
 
+        let mut status_badges = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(version_badge);
+
+        match &update_state.stage {
+            UpdateStage::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let pct = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).round() as u32)
+                    .unwrap_or(0);
+                status_badges = status_badges.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(tokens.primary_container)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_primary_container)
+                        .child(
+                            rust_i18n::t!(
+                                "settings.maintenance.about.downloading_badge",
+                                percent = pct
+                            )
+                            .into_owned(),
+                        ),
+                );
+            }
+            UpdateStage::ReadyToInstall { .. } => {
+                status_badges = status_badges.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(tokens.success_container)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_success_container)
+                        .child(
+                            rust_i18n::t!("settings.maintenance.about.ready_to_install_badge")
+                                .into_owned(),
+                        ),
+                );
+            }
+            _ => {
+                if let Some(result) = latest_result {
+                    if result.has_update {
+                        status_badges = status_badges.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(tokens.primary_container)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.on_primary_container)
+                                .child(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.updates_reset.update_available_title",
+                                        latest = result.latest_version.as_str()
+                                    )
+                                    .into_owned(),
+                                ),
+                        );
+                    } else {
+                        status_badges = status_badges.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(tokens.success_container)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.on_success_container)
+                                .child(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.updates_reset.up_to_date_title"
+                                    )
+                                    .into_owned(),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(skipped) = skipped_version {
+            status_badges = status_badges.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(tokens.surface_container_high)
+                    .text_xs()
+                    .text_color(tokens.on_surface_variant)
+                    .child(
+                        rust_i18n::t!("settings.maintenance.about.skipped_hint", version = skipped)
+                            .into_owned(),
+                    ),
+            );
+        }
+
+        let repo_commands = self.commands.clone();
+        let repo_btn = Button::text(
+            "settings-about-github-repo",
+            rust_i18n::t!("settings.maintenance.about.repo_short").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::CODE))
+        .trailing_icon(symbol_icon(Symbol::OPEN_IN_NEW))
+        .on_activate(move |_, _| {
+            if let Err(err) = open_path_or_url_in_os(DEFAULT_GITHUB_REPO_URL) {
+                repo_commands.notify_error(err.to_string());
+            }
+        });
+
         let check_view = cx.weak_entity();
         let check_btn = Button::tonal(
             "settings-check-updates",
-            rust_i18n::t!("settings.maintenance.updates_reset.check_updates_btn").into_owned(),
+            rust_i18n::t!("settings.maintenance.about.check_updates_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::REFRESH))
-        .loading(self.checking_updates)
+        .loading(is_checking)
         .on_activate(move |window, cx| {
             let _ = check_view.update(cx, |this, cx| {
                 this.check_for_updates(window, cx);
+            });
+        });
+
+        let mut trailing_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(check_btn);
+
+        if let Some(result) = latest_result
+            && result.has_update
+        {
+            let view_update_ent = cx.weak_entity();
+            trailing_actions = trailing_actions.child(
+                Button::filled(
+                    "settings-view-update-dialog",
+                    rust_i18n::t!(
+                        "settings.maintenance.about.view_update_btn",
+                        latest = result.latest_version.as_str()
+                    )
+                    .into_owned(),
+                )
+                .size(ControlSize::Small)
+                .leading_icon(symbol_icon(Symbol::SYSTEM_UPDATE_ALT))
+                .on_activate(move |window, cx| {
+                    let _ = view_update_ent.update(cx, |this, cx| {
+                        this.open_update_changelog_dialog(window, cx);
+                    });
+                }),
+            );
+        }
+
+        let brand_row = div()
+            .id("settings-about-brand-row")
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.0))
+                    .min_w_0()
+                    .child(
+                        img(verve_brand_icon())
+                            .size(px(48.0))
+                            .rounded(px(12.0))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.on_surface)
+                                            .child(
+                                                rust_i18n::t!(
+                                                    "settings.maintenance.about.app_name"
+                                                )
+                                                .into_owned(),
+                                            ),
+                                    )
+                                    .child(status_badges),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(tokens.on_surface_variant)
+                                            .child(
+                                                rust_i18n::t!(
+                                                    "settings.maintenance.about.repo_label"
+                                                )
+                                                .into_owned(),
+                                            ),
+                                    )
+                                    .child(repo_btn),
+                            ),
+                    ),
+            )
+            .child(trailing_actions);
+
+        let auto_check_view = cx.weak_entity();
+        let auto_check_row = SwitchRow::new(
+            "settings-auto-check-updates",
+            rust_i18n::t!("settings.maintenance.about.auto_check_updates").into_owned(),
+            auto_check_updates,
+        )
+        .on_change(move |enabled, _, cx| {
+            let _ = auto_check_view.update(cx, |this, _| {
+                this.toggle_auto_check_updates(enabled);
             });
         });
 
@@ -487,6 +1987,7 @@ impl SettingsView {
             "settings-reset-defaults",
             rust_i18n::t!("settings.maintenance.updates_reset.reset_defaults_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .tone(SemanticTone::Danger)
         .leading_icon(symbol_icon(Symbol::RESTART_ALT))
         .on_activate(move |window, cx| {
@@ -495,75 +1996,19 @@ impl SettingsView {
             });
         });
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.maintenance.updates_reset.title").into_owned())
-            .header_trailing(version_badge)
+        SectionCard::new()
+            .title(rust_i18n::t!("settings.maintenance.about.title").into_owned())
+            .child(brand_row)
+            .child(SwitchGroup::new().row(auto_check_row))
             .child(
                 div()
+                    .w_full()
+                    .pt(px(4.0))
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(check_btn)
+                    .justify_end()
                     .child(reset_btn),
-            );
-
-        if let Some(result) = self.update_check_result.as_ref() {
-            if result.has_update {
-                let release_url = result.release_url.clone();
-                let open_commands = self.commands.clone();
-                let open_release_btn = Button::filled(
-                    "settings-open-release-page",
-                    rust_i18n::t!("settings.maintenance.updates_reset.open_release_btn")
-                        .into_owned(),
-                )
-                .leading_icon(symbol_icon(Symbol::OPEN_IN_NEW))
-                .on_activate(move |_, _| {
-                    if let Err(err) = open_path_or_url_in_os(&release_url) {
-                        open_commands.notify_error(err.to_string());
-                    }
-                });
-
-                card = card
-                    .child(
-                        Banner::new(
-                            "settings-update-available-banner",
-                            rust_i18n::t!(
-                                "settings.maintenance.updates_reset.update_available_desc",
-                                current = result.current_version.as_str()
-                            )
-                            .into_owned(),
-                        )
-                        .title(
-                            rust_i18n::t!(
-                                "settings.maintenance.updates_reset.update_available_title",
-                                latest = result.latest_version.as_str()
-                            )
-                            .into_owned(),
-                        )
-                        .icon(symbol_icon(Symbol::PUBLIC)),
-                    )
-                    .child(open_release_btn);
-            } else {
-                card = card.child(
-                    Banner::new(
-                        "settings-up-to-date-banner",
-                        rust_i18n::t!(
-                            "settings.maintenance.updates_reset.up_to_date_desc",
-                            version = result.current_version.as_str()
-                        )
-                        .into_owned(),
-                    )
-                    .title(
-                        rust_i18n::t!("settings.maintenance.updates_reset.up_to_date_title")
-                            .into_owned(),
-                    )
-                    .icon(symbol_icon(Symbol::CHECK)),
-                );
-            }
-        }
-
-        card
+            )
     }
 }

@@ -130,7 +130,7 @@ Priority tiers:
 | **Kernel**: DNS override (Fake-IP/Redir-Host, core nameservers, Fallback, Hosts + raw YAML mode) | **P1** | Compact curated form + raw YAML toggle; **drop** 20+ fragmented inputs. |
 | **Kernel**: External TCP controller (address / secret / CORS) | **P2** | Off by default (Pipe/UDS used natively); placed inside collapsed Advanced section. |
 | **Maintenance**: Local encrypted backup/restore + WebDAV sync & history | **P1** | Powered by `verve-sync` (syncable domain only). |
-| **Maintenance**: Open config/log dirs, sanitized diagnostics export, update check, reset defaults | **P1** | Grouped cleanly under Maintenance. |
+| **Maintenance**: Open config/log dirs, sanitized diagnostics export, About section (app name, icon, GitHub repo, version, auto-check toggle, in-app update download/install, reset defaults) | **P1** | Grouped cleanly under Maintenance with a bottom About card; startup auto-check and manual check open a CHANGELOG Update Dialog with auto-check checkbox, Skip This Version, Remind Me Later, and Download/Install Update. |
 | **Misc**: Auto-close connections on switch, auto log retention, default latency URL/timeout | **P1** | Folded into Kernel/Maintenance; eliminates catch-all "Misc" bucket. |
 | Multi-core switcher (Mihomo / Alpha binary manager) | **Drop** | Bundle one vetted Mihomo build; power users may override path in `local.toml`. |
 | Windows UWP loopback tool launcher | **Drop** | Obsolete Win10 workaround superseded by TUN mode. |
@@ -147,18 +147,18 @@ Priority tiers:
 ### 1. Design principles
 
 - **Native Material 3 Expressive**: Strictly use `gpui-material` semantic color roles (`SurfaceContainer*`, `PrimaryContainer`, `OutlineVariant`), typography scales, and shapes—never imitate Web/MUI drop shadows or ad-hoc colors.
-- **Hierarchy over modal sprawl**:
-  - Simple switches/selects → **inline on-page controls** (instant apply);
-  - Details, structured forms, code editing → **slide-over `SideSheet`**;
+- **Hierarchy & progressive disclosure over modal sprawl**:
+  - Simple switches/selects → **inline on-page controls** (instant apply) using hairline `SwitchGroup` rows and `InlineFieldRow`, collapsing secondary forms (DNS, Global Hotkeys, System Proxy Guard interval) when disabled;
+  - Details, structured forms, code editing → **slide-over `SideSheet`** layered strictly below the 40px `TitleBar`;
   - Destructive confirmations → **lightweight modal `Dialog`**;
   - **Never stack modals on top of modals.**
-- **Live-data only**: Every widget binds directly to a real `AppSnapshot` slice and `AppCommand` from `verve-core`.
+- **Live-data only & zero explanatory copy**: Every widget binds directly to a real `AppSnapshot` slice and `AppCommand` from `verve-core`, with concise scannable labels and borderless empty states.
 
 ### 2. Streamlined information architecture (8 pages → 5 pages)
 
 ```mermaid
 flowchart LR
-    Shell["Verve Window (40px TitleBar + Adaptive NavigationRail/Drawer)"]
+    Shell["Verve Window (40px TitleBar + 196px Collapsible NavigationRail)"]
     Shell --> P1["1. Overview"]
     Shell --> P2["2. Proxies"]
     Shell --> P3["3. Profiles"]
@@ -167,30 +167,31 @@ flowchart LR
 ```
 
 - **Navigation items (5)**: Overview, Proxies, Profiles, Activity (with active connection count badge), Settings.
-- **Sidebar footer**: Compact live throughput (Down/Up) + 40px sparkline + kernel RAM (collapses to a minimal download speed pill in `NavigationRail` mode).
-- **Titlebar trailing controls (2)**: Light/Dark quick toggle and Kernel Health indicator (hover shows kernel version and supervision mode).
+- **Sidebar footer**: Compact live throughput (Down/Up) + 40px sparkline + kernel RAM (collapses cleanly to icon-only `NavigationRail` mode).
+- **Titlebar controls**: Leading `ControlSize::Small` sidebar collapse toggle; trailing Light/Dark quick toggle and Kernel Health indicator (hover shows kernel version and supervision mode).
+- **Resident system tray**: Dynamic **Profiles** and **Primary Outbound** (with cached latencies) submenus alongside proxy mode, System Proxy, TUN, **Restart Kernel**, and Quit.
 
 ### 3. Page specifications
 
-1. **Overview** (`0.0.3`): Fixed 2-column responsive dashboard (collapses to 1 column on narrow windows):
-   - *Network & Mode Control Card*: `Rule` / `Global` / `Direct` segmented control, `System Proxy` & `TUN` switches (with service readiness state), quick actions (`Copy Shell Proxy Env`, `Restart Kernel`).
+1. **Overview** (`0.0.3`): Balanced 2-column responsive dashboard (collapses to 1 column on narrow windows) keeping the Live Traffic chart above the fold at `1080×720`:
+   - *Network & Mode Control Card*: `Rule` / `Global` / `Direct` shrink-wrapped segmented control, `System Proxy` & `TUN` switches (with service readiness state), compact 1-row Terminal Proxy copy bar (`Zsh` default on macOS, `PowerShell` on Windows).
    - *Active Profile & Quick Switch Card*: Active profile dropdown switcher, one-click refresh, quota bar & expiry, primary proxy group active node & delay.
    - *Live Traffic Card*: Instant throughput, session totals, smooth Canvas chart (`1m` / `5m`).
-   - *Footer Status Strip*: Kernel version, mixed port, uptime, on-demand exit IP button (`0.0.6`).
+   - *Footer Status Strip*: Kernel version, mixed port, uptime, restart/start/stop controls, on-demand exit IP button (`0.0.6`).
 2. **Proxies** (`0.0.3`, Providers in `0.0.4`):
-   - Top bar: Mode switch + global filter + test all + Proxy Providers sheet button.
-   - Collapsible group sections with strategy badge, current node & delay, inline sort/locate/test actions, and responsive auto-column node card grid (name, protocol + UDP tag, color-coded latency).
+   - Compact 1-row header: Mode switch + global filter + test all + Proxy Providers sheet button.
+   - Collapsible group sections with strategy badge, current node & delay, compact per-group sort menu/locate/test actions, and responsive auto-column node card grid (name, protocol + UDP tag, color-coded latency).
 3. **Profiles** (`0.0.3`, native editor & overrides in `0.0.4`):
-   - Top import bar: URL field + `Import`, `New Local`, `Update All`, `Global Overrides`.
-   - Clean profile cards with click-to-activate, quota bar, expiry, relative update time, refresh button, and concise overflow menu.
-   - Native `verve-editor` side sheet with embedded collapsible compiler diagnostics & QuickJS console panel.
+   - Sleek 1-row import bar: URL field + clipboard paste import + `Import` (plus `clash://` / `clash-verge://` deep-link support), with `Update All`, `Global Overrides`, and `New / Import Local` in the 1-row header.
+   - Responsive 2-column profile cards (`>= 960px`) with hostname-only URL redaction, click-to-activate, quota bar, expiry, relative update time, refresh button, and `⋯` overflow menu (including **Open Homepage** when `profile-web-page-url` is present).
+   - Native localized `verve-editor` side sheet with embedded collapsible compiler diagnostics & QuickJS console panel (collapsed by default unless diagnostics/logs are present).
 4. **Activity** (`0.0.4`):
-   - Top `SegmentedButton` switching between `Connections`, `Rules`, and `Logs`—only the active tab holds its RAII `TelemetryLease`.
-   - *Connections*: Virtualized table, filter/protocol/sort, pause, close single/all, detail side sheet, right-click one-click Add Rule.
-   - *Rules*: Virtualized list, search, copy, Rule Providers drawer.
-   - *Logs*: Level filter, search, pause, clear, monospace stream, click-to-copy.
+   - Compact 1-row page header with `SegmentedControl` switching between `Connections`, `Rules`, and `Logs`—only the active tab holds its RAII `TelemetryLease`.
+   - *Connections*: 1-row toolbar with inline counts/rates, unified active/closed virtualized table with responsive column hiding (`< 900px`), detail side sheet, quick-rule sheet, borderless empty state.
+   - *Rules*: 1-row toolbar, virtualized list, search, copy, Rule Providers drawer.
+   - *Logs*: 1-row filter toolbar with inline count pill, level filter, search, pause, clear, export, monospace stream, click-to-copy.
 5. **Settings** (`0.0.3` core, `0.0.5` complete):
-   - Left category list + right grouped inline forms (`Network`, `Kernel & Overrides`, `General & Appearance`, `Data & Maintenance`). Complex sub-views (DNS raw YAML, WebDAV snapshot history, diagnostic preview) open in a `SideSheet`.
+   - Top horizontal category tabs (`SegmentedControl`: `Network`, `Kernel`, `General`, `Maintenance`) above full-width grouped inline forms with progressive disclosure (System Proxy Guard interval, DNS override form, and Global Hotkeys form stay collapsed when disabled). Complex sub-views (DNS raw YAML, Local Backup, WebDAV config & snapshot history, diagnostic preview) open in scoped `SideSheet` drawers.
 
 <a id="part-3-versioned-delivery-plan"></a>
 

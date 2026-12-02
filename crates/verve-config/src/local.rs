@@ -128,6 +128,10 @@ pub struct LocalMachineConfig {
     pub auto_launch: bool,
     /// Whether Verve should start silently in the system tray without opening the main window.
     pub silent_start: bool,
+    /// Whether Verve should automatically check GitHub Releases for updates on startup.
+    pub auto_check_updates: bool,
+    /// Optional semantic version (without leading `v`) skipped by the user for automatic update prompts.
+    pub skipped_update_version: Option<String>,
     /// Machine-local WebDAV backup synchronization settings.
     pub webdav: WebDavConfig,
     /// Remembered main window width in logical pixels.
@@ -145,6 +149,8 @@ impl Default for LocalMachineConfig {
             tun_interface_name: None,
             auto_launch: false,
             silent_start: false,
+            auto_check_updates: true,
+            skipped_update_version: None,
             webdav: WebDavConfig::default(),
             window_width: None,
             window_height: None,
@@ -203,6 +209,18 @@ impl LocalMachineConfig {
                 self.tun_interface_name = None;
             } else if trimmed != name {
                 self.tun_interface_name = Some(trimmed.to_owned());
+            }
+        }
+        if let Some(ver) = &self.skipped_update_version {
+            let trimmed = ver
+                .trim()
+                .strip_prefix('v')
+                .or_else(|| ver.trim().strip_prefix('V'))
+                .unwrap_or(ver.trim());
+            if trimmed.is_empty() {
+                self.skipped_update_version = None;
+            } else if trimmed != ver {
+                self.skipped_update_version = Some(trimmed.to_owned());
             }
         }
         self.webdav.normalize_and_validate()?;

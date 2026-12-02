@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture, currently focused on **Windows** through `0.1.0` (with macOS and Linux planned post-`0.1.0`). It targets the **Mihomo** kernel first with decoupled abstractions, native **YAML Merge** and sandboxed **JavaScript** configuration overrides, and a clean Material 3 Expressive interface.
 
-> **Status:** Early pre-release development (`0.0.x` in progress, Windows-only through `0.1.0`), with daily-usable P0 parity from **`0.0.3`** and the first Windows-only stable-contract milestone targeted at **`0.1.0`** (macOS/Linux support, installer signing, and automated release publishing deferred post-`0.1.0`). See [Versioning and releases](docs/release.md) for the full versioned roadmap.
+> **Status:** **`0.1.0`** released (Windows-only first stable-contract milestone): locks `verve-config` forward migration guarantees, freezes the `verve-protocol` v1 IPC contract, ships a locked Windows **NSIS** installer (`Verve-0.1.0-windows-x64-setup.exe`) with pinned Mihomo sidecar and full in-app updater; macOS/Linux targets and installer code signing are planned post-`0.1.0`. See [Versioning and releases](docs/release.md) for the full versioned roadmap.
 
 ## Design goals
 

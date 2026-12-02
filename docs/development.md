@@ -16,10 +16,10 @@ English | [中文](development.zh.md)
 
 Verve enforces a unidirectional Cargo Workspace DAG documented in [System architecture](architecture.md#workspace-module-layout-and-dependency-dag):
 
-- **Headless core & adapters (`crates/verve-{protocol,config,kernel,kernel-mihomo,compiler,sys,sync,core}`)** contain all domain logic, persistence, compilation, IPC, and OS integration with zero GPUI dependencies.
-- **Privileged supervisor (`crates/verve-service`)** depends only on `verve-protocol` and OS primitives—never pull configuration parsers, JS engines, or business logic into it.
+- **Headless core & adapters (`crates/verve-{protocol,config,kernel,kernel-mihomo,compiler,sys,sync,core}`)** contain all domain logic, persistence, compilation, IPC, and OS integration with zero GPUI dependencies. `verve-core` decomposes orchestration into `src/coordinator/` and `src/commands/` domain modules; `verve-sys` isolates OS implementations under `src/platform/{windows,macos,linux}/`.
+- **Privileged supervisor (`crates/verve-service`)** depends only on `verve-protocol` and OS primitives (structured under `src/platform/{windows,macos,linux}.rs`)—never pull configuration parsers, JS engines, or business logic into it.
 - **UI foundation (`crates/verve-ui-kit`, `crates/verve-editor`)** wrap `gpui-material` tokens/primitives and the native YAML/JS editor without owning domain state.
-- **Desktop app (`crates/verve-app`)** uses a strict **Shell + Feature Slices** layout (`shell/` + `features/{overview,proxies,profiles,activity,settings}/`).
+- **Desktop app (`crates/verve-app`)** uses a strict **Shell + Feature Slices** layout (`shell/` + `features/{overview,proxies,profiles,activity,settings}/`). Workspace DAG invariants and zero cross-feature imports are enforced automatically by `crates/verve-core/tests/workspace_dag.rs`, and `[workspace.lints.rustdoc]` (`broken_intra_doc_links = "deny"`) is inherited across all 12 workspace crates.
 
 <a id="coding-conventions"></a>
 
@@ -65,7 +65,7 @@ Testing guidelines:
 
 ## Development environment
 
-Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in `rust-toolchain.toml` (once initialized in `0.0.1`).
+Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in `rust-toolchain.toml`.
 
 > Through `0.1.0`, **Windows** is the active development and CI target; macOS and Linux platform support are deferred post-`0.1.0`.
 
@@ -77,11 +77,46 @@ Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in 
 
 When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main checkout's `target` directory to reuse incremental build artifacts.
 
+<a id="mihomo-sidecar"></a>
+
+## Pinned Mihomo sidecar
+
+Verve pins official `MetaCubeX/mihomo` release assets and SHA-256 checksums in [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json). Fetch and verify the sibling sidecar into `target/debug` before local desktop runs:
+
+```powershell
+# Windows (PowerShell)
+./scripts/fetch-mihomo.ps1
+# Custom output directory or verification-only check
+./scripts/fetch-mihomo.ps1 -OutDir target/release
+./scripts/fetch-mihomo.ps1 -VerifyOnly
+```
+
+```sh
+# macOS / Linux
+./scripts/fetch-mihomo.sh
+```
+
+Both scripts strictly verify the downloaded archive's SHA-256 digest against `scripts/mihomo-sidecar.json` before extraction, install atomically, and check `mihomo -v`. Release packaging invokes the same script with the release output directory so `mihomo.exe` / `mihomo` ships alongside `verve-app` as a sibling sidecar. At runtime, binary resolution prioritizes: (1) explicit `local.mihomo_binary_path` (configurable in **Settings > Kernel & Overrides**), (2) `VERVE_MIHOMO_BIN`, (3) the sibling sidecar next to the executable, and (4) `PATH` / platform standard install paths.
+
+<a id="windows-nsis-build"></a>
+
+## Windows NSIS installer build
+
+Windows installer builds are locked to **NSIS 3.x** ([`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi)):
+
+```powershell
+# Build release binaries, stage pinned Mihomo sidecar, compile NSIS installer, and emit SHA-256 manifests
+./scripts/build-nsis-installer.ps1
+
+# Stage and verify payload inputs without requiring makensis locally
+./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
+```
+
 <a id="local-checks"></a>
 
 ## Local checks
 
-Before opening or updating a PR, run the checks matching your change scope (active once the Rust workspace is initialized in `0.0.1`):
+Before opening or updating a PR, run the checks matching your change scope:
 
 ```powershell
 git diff --check origin/main

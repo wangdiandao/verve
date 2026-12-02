@@ -5,23 +5,23 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
+    IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use gpui_material::{
-    Badge, Button, ButtonVariant, ControlSize, IconButton, TextField, TextFieldEvent,
-    TextFieldState,
+    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextField,
+    TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProviderKind, RuleEntry, RuleProviderInfo};
 use verve_core::{DomainKind, Revision};
-use verve_ui_kit::{EmptyState, ThemeTokens, theme_tokens};
+use verve_ui_kit::{EmptyState, SheetBody, ThemeTokens, mono_font_family, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
-use super::{ActivityView, contains_ignore_case, mono_font_family, prepare_search_needle};
+use super::{ActivityView, contains_ignore_case, prepare_search_needle};
 
 const RULE_ROW_HEIGHT_PX: f32 = 40.0;
 const RULE_PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
@@ -262,7 +262,7 @@ pub(crate) fn render_rules_tab(
         .as_ref()
         .map_or(total_count, |indices| indices.len());
 
-    let search_field = div().flex_1().min_w(px(200.0)).max_w(px(400.0)).child(
+    let search_field = div().flex_1().min_w(px(180.0)).max_w(px(360.0)).child(
         TextField::outlined(
             "activity-rules-search",
             rust_i18n::t!("activity.rules.search_label").into_owned(),
@@ -272,7 +272,7 @@ pub(crate) fn render_rules_tab(
         .leading(symbol_icon(Symbol::SEARCH))
         .clearable(true)
         .clear_label(rust_i18n::t!("activity.rules.clear_search").into_owned())
-        .min_height(px(40.0)),
+        .min_height(px(34.0)),
     );
 
     let count_text = if visible_count == total_count {
@@ -286,8 +286,8 @@ pub(crate) fn render_rules_tab(
         .into_owned()
     };
     let count_pill = div()
-        .px(px(10.0))
-        .py(px(4.0))
+        .px(px(8.0))
+        .py(px(3.0))
         .rounded_full()
         .bg(tokens.surface_container_high)
         .text_xs()
@@ -300,6 +300,7 @@ pub(crate) fn render_rules_tab(
         "activity-rules-providers",
         rust_i18n::t!("activity.rules.providers_btn").into_owned(),
     )
+    .size(ControlSize::Small)
     .variant(ButtonVariant::Outlined)
     .leading_icon(symbol_icon(Symbol::CLOUD_DOWNLOAD))
     .on_activate(move |window, cx| {
@@ -312,28 +313,30 @@ pub(crate) fn render_rules_tab(
     }
 
     let refresh_cmd = view.commands.clone();
-    let refresh_btn = Button::new(
+    let refresh_btn = IconButton::new(
         "activity-rules-refresh",
         rust_i18n::t!("activity.refresh_rules").into_owned(),
+        symbol_icon(Symbol::REFRESH),
     )
-    .variant(ButtonVariant::Outlined)
-    .leading_icon(symbol_icon(Symbol::REFRESH))
+    .size(ControlSize::Small)
+    .variant(IconButtonVariant::Outlined)
     .disabled(!kernel_running)
     .on_activate(move |_, _| {
         refresh_cmd.refresh_rules();
     });
 
     let toolbar = div()
+        .flex_none()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .child(
             div()
                 .flex_1()
-                .min_w(px(220.0))
+                .min_w(px(200.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -343,10 +346,11 @@ pub(crate) fn render_rules_tab(
         )
         .child(
             div()
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(providers_btn)
                 .child(refresh_btn),
         );
@@ -358,10 +362,10 @@ pub(crate) fn render_rules_tab(
             .flex()
             .items_center()
             .justify_center()
-            .child(EmptyState::new(
-                rust_i18n::t!("activity.rules.empty_title").into_owned(),
-                "",
-            ))
+            .child(
+                EmptyState::new(rust_i18n::t!("activity.rules.empty_title").into_owned(), "")
+                    .borderless(),
+            )
             .into_any_element()
     } else if visible_count == 0 {
         div()
@@ -370,10 +374,13 @@ pub(crate) fn render_rules_tab(
             .flex()
             .items_center()
             .justify_center()
-            .child(EmptyState::new(
-                rust_i18n::t!("activity.rules.search_empty_title").into_owned(),
-                "",
-            ))
+            .child(
+                EmptyState::new(
+                    rust_i18n::t!("activity.rules.search_empty_title").into_owned(),
+                    "",
+                )
+                .borderless(),
+            )
             .into_any_element()
     } else {
         let rules = Arc::clone(&activity.rules);
@@ -531,7 +538,6 @@ fn render_rule_row(
 pub struct RuleProvidersSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
-    scroll: ScrollHandle,
     _store_sub: Subscription,
 }
 
@@ -553,7 +559,6 @@ impl RuleProvidersSheet {
         Self {
             store,
             commands,
-            scroll: ScrollHandle::new(),
             _store_sub: store_sub,
         }
     }
@@ -725,29 +730,24 @@ impl Render for RuleProvidersSheet {
             )
             .child(update_all_btn);
 
-        let mut root = div()
-            .id("rule-providers-sheet")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(header);
+        let mut body = SheetBody::new().child(header);
 
         if providers.is_empty() {
-            return root.child(EmptyState::new(
-                rust_i18n::t!("activity.rules.providers_empty").into_owned(),
-                "",
-            ));
+            body = body.child(
+                EmptyState::new(
+                    rust_i18n::t!("activity.rules.providers_empty").into_owned(),
+                    "",
+                )
+                .borderless(),
+            );
+        } else {
+            for (idx, provider) in providers.iter().enumerate() {
+                body =
+                    body.child(self.render_provider_card(idx, provider, kernel_running, &tokens));
+            }
         }
 
-        for (idx, provider) in providers.iter().enumerate() {
-            root = root.child(self.render_provider_card(idx, provider, kernel_running, &tokens));
-        }
-
-        root
+        div().id("rule-providers-sheet").w_full().child(body)
     }
 }
 

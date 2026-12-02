@@ -1,18 +1,24 @@
 //! Main desktop application window root ([`AppShell`]).
 
+use std::path::PathBuf;
+
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Global, IntoElement,
     ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowAppearance,
     WindowBounds, WindowOptions, div, px, size,
 };
 use gpui_material::theme::LogicalEdges;
-use gpui_material::window_chrome::{TitleBar, title_bar_window_options_with_height};
-use gpui_material::{
-    Badge, Icon, IconButton, IconName, NavigationItem, NavigationItems, NavigationRail,
-    NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone, Snackbar,
-    SnackbarHost,
+use gpui_material::window_chrome::{
+    CaptionButtonLabels, TitleBar, title_bar_window_options_with_height,
 };
+use gpui_material::{
+    Badge, ControlSize, Icon, IconButton, IconName, NavigationItem, NavigationItems,
+    NavigationRail, NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone,
+    Snackbar, SnackbarHost,
+};
+use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
+use verve_core::config::{ConfigManager, LocalMachineConfig};
 use verve_core::kernel::TelemetryKind;
 use verve_ui_kit::{
     AppearanceMode, ChartWindow, DEFAULT_SEED_ARGB, HealthIndicator, KernelHealthState,
@@ -26,20 +32,70 @@ use crate::features::overview::OverviewView;
 use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
 use crate::features::settings::SettingsView;
-use crate::shell::nav::{RouteId, route_registry};
-use crate::shell::sheet_host::{ConfirmDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::nav::{RouteId, route_registry, symbol_icon};
+use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::update_dialog::{
+    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update,
+};
 
 const TITLE_BAR_HEIGHT_PX: f32 = 40.0;
+const DEFAULT_WINDOW_WIDTH_PX: f32 = 1080.0;
+const DEFAULT_WINDOW_HEIGHT_PX: f32 = 720.0;
+const MIN_WINDOW_WIDTH_PX: f32 = 760.0;
+const MIN_WINDOW_HEIGHT_PX: f32 = 520.0;
+const MAX_WINDOW_WIDTH_PX: f32 = 3840.0;
+const MAX_WINDOW_HEIGHT_PX: f32 = 2160.0;
+/// Narrowest expanded rail width accepted by [`NavigationRail::expanded_width`] (`220..=360` px).
+const SIDEBAR_EXPANDED_WIDTH_PX: f32 = 220.0;
+/// `TypeRole::TitleMedium` line-height reserved by `NavigationRail`'s empty expanded title slot.
+const RAIL_EMPTY_TITLE_OFFSET_PX: f32 = -24.0;
 
-/// Returns default [`WindowOptions`] configured for Verve's 40px client-drawn [`TitleBar`].
-pub fn default_main_window_options(cx: &App) -> WindowOptions {
+/// Global storing the application data directory so [`AppShell`] can persist window geometry
+/// into `local.toml` on close without requiring backend command churn.
+pub struct AppDataDir(pub PathBuf);
+
+impl Global for AppDataDir {}
+
+/// In-memory cache of the most recently closed window size so reopening from the tray
+/// preserves user-resized dimensions within the same session.
+#[derive(Default)]
+pub(crate) struct LastWindowSize(pub(crate) Option<(u32, u32)>);
+
+impl Global for LastWindowSize {}
+
+/// Resolves persisted `(width, height)` from [`LocalMachineConfig`], clamping to safe desktop bounds.
+pub fn resolve_saved_window_size(local: &LocalMachineConfig) -> Option<(u32, u32)> {
+    match (local.window_width, local.window_height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((
+            (w as f32).clamp(MIN_WINDOW_WIDTH_PX, MAX_WINDOW_WIDTH_PX) as u32,
+            (h as f32).clamp(MIN_WINDOW_HEIGHT_PX, MAX_WINDOW_HEIGHT_PX) as u32,
+        )),
+        _ => None,
+    }
+}
+
+/// Returns [`WindowOptions`] configured for Verve's 40px client-drawn [`TitleBar`], optionally
+/// restoring persisted logical window dimensions.
+pub fn default_main_window_options_with_size(
+    cx: &App,
+    saved_size: Option<(u32, u32)>,
+) -> WindowOptions {
+    let (width, height) = saved_size
+        .map(|(w, h)| {
+            (
+                (w as f32).clamp(MIN_WINDOW_WIDTH_PX, MAX_WINDOW_WIDTH_PX),
+                (h as f32).clamp(MIN_WINDOW_HEIGHT_PX, MAX_WINDOW_HEIGHT_PX),
+            )
+        })
+        .unwrap_or((DEFAULT_WINDOW_WIDTH_PX, DEFAULT_WINDOW_HEIGHT_PX));
+
     let base = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1080.0), px(720.0)),
+            size(px(width), px(height)),
             cx,
         ))),
-        window_min_size: Some(size(px(760.0), px(520.0))),
+        window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
         app_id: Some("io.github.wangdiandao.verve".into()),
         ..Default::default()
     };
@@ -49,6 +105,12 @@ pub fn default_main_window_options(cx: &App) -> WindowOptions {
         titlebar.title = Some("Verve".into());
     }
     options
+}
+
+/// Returns default [`WindowOptions`] configured for Verve's 40px client-drawn [`TitleBar`].
+pub fn default_main_window_options(cx: &App) -> WindowOptions {
+    let remembered = cx.try_global::<LastWindowSize>().and_then(|g| g.0);
+    default_main_window_options_with_size(cx, remembered)
 }
 
 enum ActiveRouteView {
@@ -88,7 +150,7 @@ pub(crate) struct ActiveAppShell(pub(crate) WeakEntity<AppShell>);
 
 impl Global for ActiveAppShell {}
 
-/// Root window view hosting the 40px TitleBar, animated expandable/collapsible NavigationRail,
+/// Root window view hosting the 40px TitleBar, animated expandable/collapsible [`NavigationRail`],
 /// bottom telemetry pod, active feature outlet, scoped sheet/dialog hosts, and error Snackbar.
 pub struct AppShell {
     store: Entity<UiStore>,
@@ -100,6 +162,7 @@ pub struct AppShell {
     rail_state: Entity<NavigationRailState>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
+    modal_host: Entity<ModalDialogHost>,
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
     _telemetry_lease: UiTelemetryLease,
@@ -116,13 +179,42 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        window.on_window_should_close(cx, |_, _| true);
+        window.on_window_should_close(cx, |window, cx| {
+            let viewport = window.viewport_size();
+            let width = f32::from(viewport.width).round().max(MIN_WINDOW_WIDTH_PX) as u32;
+            let height = f32::from(viewport.height).round().max(MIN_WINDOW_HEIGHT_PX) as u32;
+            if width >= MIN_WINDOW_WIDTH_PX as u32 && height >= MIN_WINDOW_HEIGHT_PX as u32 {
+                cx.set_global(LastWindowSize(Some((width, height))));
+                if let Some(dir) = cx.try_global::<AppDataDir>().map(|g| g.0.clone()) {
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Ok(mgr) = ConfigManager::open(&dir)
+                                && let Ok(mut local) = mgr.load_local()
+                                && (local.window_width != Some(width)
+                                    || local.window_height != Some(height))
+                            {
+                                local.window_width = Some(width);
+                                local.window_height = Some(height);
+                                if let Err(err) = mgr.save_local(&local) {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to persist window geometry"
+                                    );
+                                }
+                            }
+                        })
+                        .detach();
+                }
+            }
+            true
+        });
 
         let rail_state = cx.new(|_| NavigationRailState::new(RailMode::Expanded));
         let rail_obs = cx.observe(&rail_state, |_, _, cx| cx.notify());
 
         let sheet_host = cx.new(SideSheetHost::new);
         let confirm_host = cx.new(ConfirmDialogHost::new);
+        let modal_host = cx.new(ModalDialogHost::new);
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
@@ -130,6 +222,7 @@ impl AppShell {
         let shell_handle = ShellHandle::new(
             sheet_host.downgrade(),
             confirm_host.downgrade(),
+            modal_host.downgrade(),
             move |route, window, cx| {
                 let _ = weak_shell.update(cx, |shell, cx| {
                     shell.navigate(route, window, cx);
@@ -143,41 +236,51 @@ impl AppShell {
         let initial_conn_count = store.read(cx).activity().connections.len();
         let telemetry_lease = store.read(cx).acquire_telemetry(TelemetryKind::Traffic);
 
-        let store_sub = cx.subscribe(&store, |this, store, ev: &DomainChanged, cx| match ev.0 {
-            DomainKind::Runtime | DomainKind::Telemetry => {
-                cx.notify();
-            }
-            DomainKind::Activity => {
-                let next_count = store.read(cx).activity().connections.len();
-                if next_count != this.last_conn_count {
-                    this.last_conn_count = next_count;
+        let store_sub = cx.subscribe_in(
+            &store,
+            window,
+            |this, store, ev: &DomainChanged, window, cx| match ev.0 {
+                DomainKind::Runtime => {
+                    this.maybe_auto_prompt_update(window, cx);
                     cx.notify();
                 }
-            }
-            DomainKind::Settings => {
-                let syncable = store.read(cx).settings().syncable.clone();
-                if let Some(mode) = AppearanceMode::from_config_str(&syncable.theme_mode) {
-                    let system_dark = matches!(
-                        cx.window_appearance(),
-                        WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    );
-                    apply_theme(
-                        build_material_theme(
-                            mode,
-                            syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
-                            system_dark,
-                        ),
-                        cx,
-                    );
+                DomainKind::Telemetry => {
+                    cx.notify();
                 }
-                crate::i18n::apply_locale(&syncable.locale);
-                this.active_view.notify(cx);
-                this.sheet_host.update(cx, |_, cx| cx.notify());
-                this.confirm_host.update(cx, |_, cx| cx.notify());
-                cx.notify();
-            }
-            DomainKind::Proxies | DomainKind::Profiles => {}
-        });
+                DomainKind::Activity => {
+                    let next_count = store.read(cx).activity().connections.len();
+                    if next_count != this.last_conn_count {
+                        this.last_conn_count = next_count;
+                        cx.notify();
+                    }
+                }
+                DomainKind::Settings => {
+                    let syncable = store.read(cx).settings().syncable.clone();
+                    if let Some(mode) = AppearanceMode::from_config_str(&syncable.theme_mode) {
+                        let system_dark = matches!(
+                            cx.window_appearance(),
+                            WindowAppearance::Dark | WindowAppearance::VibrantDark
+                        );
+                        apply_theme(
+                            build_material_theme(
+                                mode,
+                                syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
+                                system_dark,
+                            ),
+                            cx,
+                        );
+                    }
+                    crate::i18n::apply_locale(&syncable.locale);
+                    crate::i18n::sync_editor_labels(cx);
+                    this.active_view.notify(cx);
+                    this.sheet_host.update(cx, |_, cx| cx.notify());
+                    this.confirm_host.update(cx, |_, cx| cx.notify());
+                    this.modal_host.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }
+                DomainKind::Proxies | DomainKind::Profiles => {}
+            },
+        );
 
         let toast_rx = commands.subscribe_toasts();
         let snackbar_weak = snackbar_host.downgrade();
@@ -199,7 +302,7 @@ impl AppShell {
             }
         });
 
-        Self {
+        let shell = Self {
             store,
             commands,
             active_route: initial_route,
@@ -209,12 +312,55 @@ impl AppShell {
             rail_state,
             sheet_host,
             confirm_host,
+            modal_host,
             snackbar_host,
             shell_handle,
             _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
             _rail_obs: rail_obs,
             _error_task: error_task,
+        };
+        shell.maybe_auto_prompt_update(window, cx);
+        shell
+    }
+
+    fn maybe_auto_prompt_update(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_host.read(cx).is_open(cx) {
+            return;
+        }
+        let (update, auto_check, skipped) = {
+            let store = self.store.read(cx);
+            (
+                store.runtime().update.clone(),
+                store.settings().local.auto_check_updates,
+                store.settings().local.skipped_update_version.clone(),
+            )
+        };
+        let already_prompted = cx
+            .try_global::<AutoUpdatePromptedVersion>()
+            .and_then(|g| g.0.clone());
+
+        if !should_auto_prompt_update(
+            update.latest.as_ref(),
+            &update.stage,
+            update.triggered_automatically,
+            auto_check,
+            skipped.as_deref(),
+            already_prompted.as_deref(),
+        ) {
+            return;
+        }
+        if let Some(latest) = update.latest.as_ref() {
+            cx.set_global(AutoUpdatePromptedVersion(Some(
+                latest.latest_version.clone(),
+            )));
+            let _ = open_update_dialog(
+                self.store.clone(),
+                self.commands.clone(),
+                self.shell_handle.clone(),
+                window,
+                cx,
+            );
         }
     }
 
@@ -228,8 +374,13 @@ impl AppShell {
         self.sidebar_collapsed
     }
 
+    /// Returns the retained [`NavigationRailState`] driving sidebar width transitions.
+    pub fn rail_state(&self) -> &Entity<NavigationRailState> {
+        &self.rail_state
+    }
+
     /// Toggles [`NavigationRail`] between [`RailMode::Expanded`] and [`RailMode::Collapsed`]
-    /// with a smooth width transition.
+    /// with a smooth Material 3 width transition.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         let target = if self.sidebar_collapsed {
@@ -271,6 +422,11 @@ impl AppShell {
     /// Returns the scoped [`ConfirmDialogHost`] entity.
     pub fn confirm_host(&self) -> &Entity<ConfirmDialogHost> {
         &self.confirm_host
+    }
+
+    /// Returns the scoped [`ModalDialogHost`] entity.
+    pub fn modal_host(&self) -> &Entity<ModalDialogHost> {
+        &self.modal_host
     }
 
     /// Returns the underlying [`UiStore`] entity.
@@ -317,13 +473,13 @@ impl AppShell {
         if collapsed {
             return div()
                 .w_full()
-                .px(px(6.0))
-                .py(px(8.0))
+                .px(px(4.0))
+                .py(px(6.0))
                 .flex()
                 .justify_center()
                 .child(
                     div()
-                        .px(px(8.0))
+                        .px(px(6.0))
                         .py(px(4.0))
                         .rounded_full()
                         .bg(tokens.surface_container_high)
@@ -332,7 +488,8 @@ impl AppShell {
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.primary)
-                        .child(format!("↓ {down_text}")),
+                        .truncate()
+                        .child(format!("↓{down_text}")),
                 )
                 .into_any_element();
         }
@@ -375,7 +532,7 @@ impl AppShell {
                     }),
                     ChartWindow::OneMinute,
                 )
-                .height(px(40.0)),
+                .height(px(36.0)),
             )
             .child(
                 div().text_xs().text_color(tokens.on_surface_variant).child(
@@ -388,64 +545,11 @@ impl AppShell {
             )
             .into_any_element()
     }
-}
 
-impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, conn_count: usize, cx: &mut Context<Self>) -> AnyElement {
         let tokens = theme_tokens(cx);
-        let store = self.store.read(cx);
-        let runtime = store.runtime().clone();
-        let conn_count = store.activity().connections.len();
-
-        let shell_entity = cx.weak_entity();
-        let collapse_btn = IconButton::new(
-            "verve-sidebar-toggle",
-            if self.sidebar_collapsed {
-                rust_i18n::t!("shell.expand_nav").into_owned()
-            } else {
-                rust_i18n::t!("shell.collapse_nav").into_owned()
-            },
-            Icon::new(if self.sidebar_collapsed {
-                IconName::LeftPanelOpen
-            } else {
-                IconName::LeftPanelClose
-            }),
-        )
-        .on_activate(move |_, cx| {
-            let _ = shell_entity.update(cx, |shell, cx| shell.toggle_sidebar(cx));
-        });
-
-        let (health_state, health_label) = if runtime.kernel_running {
-            (
-                KernelHealthState::Running,
-                rust_i18n::t!("shell.health.running", port = runtime.mixed_port).into_owned(),
-            )
-        } else if runtime.last_error.is_some() {
-            (
-                KernelHealthState::Fault,
-                rust_i18n::t!("shell.health.fault").into_owned(),
-            )
-        } else {
-            (
-                KernelHealthState::Stopped,
-                rust_i18n::t!("shell.health.stopped").into_owned(),
-            )
-        };
-
-        let title_bar = TitleBar::new("verve-title-bar")
-            .height(px(TITLE_BAR_HEIGHT_PX))
-            .title("Verve")
-            .leading(collapse_btn)
-            .trailing(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .pr(px(8.0))
-                    .child(HealthIndicator::new(health_state).label(health_label)),
-            );
-
         let collapsed = self.sidebar_collapsed;
+
         let nav_items_vec: Vec<NavigationItem> = route_registry()
             .iter()
             .map(|desc| {
@@ -486,24 +590,16 @@ impl Render for AppShell {
 
         let footer = div()
             .w_full()
-            .px(if self.sidebar_collapsed {
-                px(0.0)
-            } else {
-                px(8.0)
-            })
-            .pb(if self.sidebar_collapsed {
-                px(0.0)
-            } else {
-                px(4.0)
-            })
-            .child(self.render_telemetry_pod(self.sidebar_collapsed, cx));
+            .px(if collapsed { px(0.0) } else { px(8.0) })
+            .pb(if collapsed { px(0.0) } else { px(4.0) })
+            .child(self.render_telemetry_pod(collapsed, cx));
 
         let mut rail_slot = div().flex_1().min_h_0();
         if !collapsed {
-            rail_slot = rail_slot.mt(px(-24.0));
+            rail_slot = rail_slot.mt(px(RAIL_EMPTY_TITLE_OFFSET_PX));
         }
 
-        let sidebar = div()
+        div()
             .h_full()
             .flex()
             .flex_col()
@@ -515,7 +611,8 @@ impl Render for AppShell {
                 rail_slot.child(
                     NavigationRail::new("verve-nav-rail", nav_items)
                         .state(&self.rail_state)
-                        .expanded_width(px(236.0))
+                        .expanded_width(px(SIDEBAR_EXPANDED_WIDTH_PX))
+                        .content_padding(LogicalEdges::new(8.0, 4.0, 8.0, 4.0))
                         .header_spacing(px(0.0))
                         .title("")
                         .colors(NavigationRailColors {
@@ -525,7 +622,91 @@ impl Render for AppShell {
                         .footer(footer),
                 ),
             )
-            .into_any_element();
+            .into_any_element()
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
+        let store = self.store.read(cx);
+        let runtime = store.runtime().clone();
+        let conn_count = store.activity().connections.len();
+
+        let shell_entity = cx.weak_entity();
+        let collapse_btn = IconButton::new(
+            "verve-sidebar-toggle",
+            if self.sidebar_collapsed {
+                rust_i18n::t!("shell.expand_nav").into_owned()
+            } else {
+                rust_i18n::t!("shell.collapse_nav").into_owned()
+            },
+            Icon::new(if self.sidebar_collapsed {
+                IconName::LeftPanelOpen
+            } else {
+                IconName::LeftPanelClose
+            }),
+        )
+        .size(ControlSize::Small)
+        .on_activate(move |_, cx| {
+            let _ = shell_entity.update(cx, |shell, cx| shell.toggle_sidebar(cx));
+        });
+
+        let commands_theme = self.commands.clone();
+        let next_theme_mode = if tokens.is_dark { "light" } else { "dark" };
+        let theme_toggle_btn = IconButton::new(
+            "verve-theme-toggle",
+            rust_i18n::t!("shell.toggle_theme").into_owned(),
+            symbol_icon(if tokens.is_dark {
+                Symbol::LIGHT_MODE
+            } else {
+                Symbol::DARK_MODE
+            }),
+        )
+        .size(ControlSize::Small)
+        .on_activate(move |_, _| {
+            commands_theme.set_theme_mode(next_theme_mode);
+        });
+
+        let (health_state, health_label) = if runtime.kernel_running {
+            (
+                KernelHealthState::Running,
+                rust_i18n::t!("shell.health.running", port = runtime.mixed_port).into_owned(),
+            )
+        } else if runtime.last_error.is_some() {
+            (
+                KernelHealthState::Fault,
+                rust_i18n::t!("shell.health.fault").into_owned(),
+            )
+        } else {
+            (
+                KernelHealthState::Stopped,
+                rust_i18n::t!("shell.health.stopped").into_owned(),
+            )
+        };
+
+        let title_bar = TitleBar::new("verve-title-bar")
+            .height(px(TITLE_BAR_HEIGHT_PX))
+            .title("Verve")
+            .caption_labels(CaptionButtonLabels {
+                minimize: rust_i18n::t!("shell.window.minimize").into_owned().into(),
+                maximize: rust_i18n::t!("shell.window.maximize").into_owned().into(),
+                restore: rust_i18n::t!("shell.window.restore").into_owned().into(),
+                close: rust_i18n::t!("shell.window.close").into_owned().into(),
+            })
+            .leading(collapse_btn)
+            .trailing(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pr(px(8.0))
+                    .child(theme_toggle_btn)
+                    .child(HealthIndicator::new(health_state).label(health_label)),
+            );
+
+        let sidebar = self.render_sidebar(conn_count, cx);
 
         let content_outlet = div()
             .flex_1()
@@ -545,8 +726,16 @@ impl Render for AppShell {
             .bg(tokens.surface)
             .text_color(tokens.on_surface)
             .child(title_bar)
-            .child(div().flex_1().min_h_0().min_w_0().child(main_scaffold))
-            .child(self.sheet_host.clone())
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(main_scaffold)
+                    .child(self.sheet_host.clone()),
+            )
             .child(self.confirm_host.clone())
+            .child(self.modal_host.clone())
     }
 }

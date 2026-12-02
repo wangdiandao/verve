@@ -100,6 +100,35 @@ pub const FRAME_HEADER_LEN: usize = std::mem::size_of::<u32>();
 /// Maximum total byte length of a single complete wire frame (`FRAME_HEADER_LEN + MAX_FRAME_SIZE`).
 pub const MAX_WIRE_FRAME_SIZE: usize = FRAME_HEADER_LEN + MAX_FRAME_SIZE;
 
+/// Default `verve-service` Named Pipe endpoint on Windows.
+pub const WINDOWS_DEFAULT_SERVICE_ENDPOINT: &str = r"\\.\pipe\verve-service";
+
+/// Default `verve-service` Unix Domain Socket endpoint on macOS (`/var/run` since `/` is SIP read-only).
+pub const MACOS_DEFAULT_SERVICE_ENDPOINT: &str = "/var/run/verve/verve-service.sock";
+
+/// Default `verve-service` Unix Domain Socket endpoint on Linux and other Unix systems.
+pub const LINUX_DEFAULT_SERVICE_ENDPOINT: &str = "/run/verve/verve-service.sock";
+
+/// Returns the canonical platform-native IPC endpoint for `verve-service`.
+///
+/// - Windows: `\\.\pipe\verve-service`
+/// - macOS: `/var/run/verve/verve-service.sock`
+/// - Linux / other Unix: `/run/verve/verve-service.sock`
+pub fn default_service_endpoint() -> String {
+    #[cfg(windows)]
+    {
+        WINDOWS_DEFAULT_SERVICE_ENDPOINT.to_owned()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        MACOS_DEFAULT_SERVICE_ENDPOINT.to_owned()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        LINUX_DEFAULT_SERVICE_ENDPOINT.to_owned()
+    }
+}
+
 /// Requests sent by `verve-app` to the privileged `verve-service` daemon.
 ///
 /// Variant declaration order is part of the frozen v1 wire contract (`0..=5`).
@@ -370,6 +399,21 @@ pub fn check_protocol_version(client_proto_ver: u16) -> Result<(), ProtocolError
     negotiate_version(client_proto_ver).map(|_| ())
 }
 
+/// Encodes a 4-byte little-endian IPC frame length header after enforcing [`MAX_FRAME_SIZE`].
+pub fn encode_frame_header(payload_len: usize) -> Result<[u8; FRAME_HEADER_LEN], ProtocolError> {
+    if payload_len > MAX_FRAME_LEN {
+        return Err(ProtocolError::FrameTooLarge {
+            len: payload_len,
+            max: MAX_FRAME_LEN,
+        });
+    }
+    let len_u32 = u32::try_from(payload_len).map_err(|_| ProtocolError::FrameTooLarge {
+        len: payload_len,
+        max: MAX_FRAME_LEN,
+    })?;
+    Ok(len_u32.to_le_bytes())
+}
+
 /// Parses and validates a 4-byte little-endian IPC frame header, returning the payload byte length.
 ///
 /// Returns [`ProtocolError::FrameTooLarge`] if the declared length exceeds [`MAX_FRAME_SIZE`].
@@ -384,23 +428,31 @@ pub fn decode_frame_header(header: [u8; FRAME_HEADER_LEN]) -> Result<usize, Prot
     Ok(payload_len)
 }
 
-/// Encodes `message` as a length-prefixed `postcard` frame bounded by [`MAX_FRAME_SIZE`].
-pub fn encode_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
-    let payload = postcard::to_allocvec(message)?;
+/// Decodes a single `postcard` frame payload (without the 4-byte length prefix), rejecting
+/// oversized payloads and any trailing bytes left unconsumed inside the payload slice.
+pub fn decode_frame_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
     if payload.len() > MAX_FRAME_LEN {
         return Err(ProtocolError::FrameTooLarge {
             len: payload.len(),
             max: MAX_FRAME_LEN,
         });
     }
+    let (message, remaining) = postcard::take_from_bytes(payload)?;
+    if !remaining.is_empty() {
+        return Err(ProtocolError::TrailingBytes {
+            trailing: remaining.len(),
+        });
+    }
+    Ok(message)
+}
 
-    let len_u32 = u32::try_from(payload.len()).map_err(|_| ProtocolError::FrameTooLarge {
-        len: payload.len(),
-        max: MAX_FRAME_LEN,
-    })?;
+/// Encodes `message` as a length-prefixed `postcard` frame bounded by [`MAX_FRAME_SIZE`].
+pub fn encode_frame<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+    let payload = postcard::to_allocvec(message)?;
+    let header = encode_frame_header(payload.len())?;
 
     let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    frame.extend_from_slice(&len_u32.to_le_bytes());
+    frame.extend_from_slice(&header);
     frame.extend_from_slice(&payload);
     Ok(frame)
 }
@@ -435,13 +487,7 @@ pub fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Result<T, ProtocolError>
         });
     }
 
-    let (message, remaining) = postcard::take_from_bytes(&buf[FRAME_HEADER_LEN..total_len])?;
-    if !remaining.is_empty() {
-        return Err(ProtocolError::TrailingBytes {
-            trailing: remaining.len(),
-        });
-    }
-    Ok(message)
+    decode_frame_payload(&buf[FRAME_HEADER_LEN..total_len])
 }
 
 #[cfg(test)]

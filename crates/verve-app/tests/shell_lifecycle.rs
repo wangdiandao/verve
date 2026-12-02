@@ -29,6 +29,13 @@ impl verve_core::sys::TrayBackend for SharedHeadlessTray {
     ) -> Result<(), verve_core::sys::SysError> {
         self.0.lock().unwrap().update_state(state)
     }
+
+    fn update_dynamic_menu(
+        &mut self,
+        menu: &verve_core::sys::TrayDynamicMenu,
+    ) -> Result<(), verve_core::sys::SysError> {
+        self.0.lock().unwrap().update_dynamic_menu(menu)
+    }
 }
 use verve_core::compiler::CompilerPipeline;
 use verve_core::config::ConfigManager;
@@ -38,15 +45,29 @@ use verve_core::kernel::{
     ProxyTopology, RuleEntry, RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream,
     TrafficSample,
 };
-use verve_core::sys::{HeadlessTrayBackend, InMemorySystemProxyBackend, TrayAction};
+use verve_core::sys::{
+    HeadlessTrayBackend, InMemorySystemProxyBackend, TrayAction, TrayRichAction,
+};
 use verve_core::{AppCoordinator, CoordinatorConfig};
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, apply_theme, build_material_theme, init_ui_kit, theme_tokens,
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct TestKernel {
     stream_open: Arc<AtomicBool>,
+    selected_node: Arc<Mutex<String>>,
+    select_calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl Default for TestKernel {
+    fn default() -> Self {
+        Self {
+            stream_open: Arc::new(AtomicBool::new(false)),
+            selected_node: Arc::new(Mutex::new("hk-01".into())),
+            select_calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 impl ProxyKernel for TestKernel {
@@ -69,6 +90,7 @@ impl ProxyKernel for TestKernel {
     }
 
     async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+        let current = self.selected_node.lock().unwrap().clone();
         let mut nodes = BTreeMap::new();
         nodes.insert(
             "hk-01".into(),
@@ -80,20 +102,35 @@ impl ProxyKernel for TestKernel {
                 alive: true,
             },
         );
+        nodes.insert(
+            "jp-02".into(),
+            ProxyNode {
+                name: "jp-02".into(),
+                protocol: "vless".into(),
+                udp: true,
+                latest_delay_ms: Some(64),
+                alive: true,
+            },
+        );
         Ok(ProxyTopology {
             groups: vec![ProxyGroup {
                 name: "Proxy".into(),
                 kind: ProxyGroupKind::Select,
-                now: Some("hk-01".into()),
+                now: Some(current),
                 fixed: None,
-                all: vec!["hk-01".into(), "DIRECT".into()],
+                all: vec!["hk-01".into(), "jp-02".into(), "DIRECT".into()],
                 hidden: false,
             }],
             nodes,
         })
     }
 
-    async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+    async fn select_proxy(&self, group: &str, name: &str) -> Result<(), KernelError> {
+        *self.selected_node.lock().unwrap() = name.to_owned();
+        self.select_calls
+            .lock()
+            .unwrap()
+            .push((group.to_owned(), name.to_owned()));
         Ok(())
     }
 
@@ -259,20 +296,35 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
         assert_eq!(cx.read(|cx| shell.read(cx).active_route()), route);
     }
 
-    // Verify sidebar collapse and re-expand toggle through retained NavigationRailState.
+    // Verify sidebar collapse and re-expand toggle through retained NavigationRailState,
+    // including active width animation when reduced motion is disabled.
+    cx.update(|cx| cx.set_reduce_motion(false));
     cx.update_window(window.into(), |_, window, cx| {
         shell.update(cx, |s, cx| s.toggle_sidebar(cx));
         let _ = window.draw(cx);
     })
     .unwrap();
     assert!(cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
+    assert_eq!(
+        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
+        gpui_material::RailMode::Collapsed
+    );
+    assert!(
+        cx.read(|cx| shell.read(cx).rail_state().read(cx).is_animating()),
+        "collapsing sidebar must trigger NavigationRailState width transition"
+    );
 
+    cx.update(|cx| cx.set_reduce_motion(true));
     cx.update_window(window.into(), |_, window, cx| {
         shell.update(cx, |s, cx| s.toggle_sidebar(cx));
         let _ = window.draw(cx);
     })
     .unwrap();
     assert!(!cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
+    assert_eq!(
+        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
+        gpui_material::RailMode::Expanded
+    );
 
     // Toggle Light -> Dark theme and verify surface tokens flip.
     let light_surface = cx.read(|cx| theme_tokens(cx).surface);
@@ -692,4 +744,235 @@ fn bilingual_locale_switching_updates_ui_tray_and_persists(cx: &mut TestAppConte
         .load_syncable()
         .unwrap();
     assert_eq!(reloaded.locale, "zh-CN");
+}
+
+#[gpui::test]
+fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(TestKernel::default());
+
+    let fake_bin = dir.path().join("fake-mihomo.txt");
+    std::fs::write(&fake_bin, "not-an-executable").expect("write dummy file");
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-rich-tray"),
+                kernel_binary_path: Some(fake_bin),
+                startup_timeout: Duration::from_millis(200),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    rt.block_on(async {
+        handle.bus().set_locale("en-US").await.unwrap();
+        handle
+            .bus()
+            .import_local_profile(
+                "home",
+                "Home",
+                "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n",
+                None,
+            )
+            .await
+            .unwrap();
+        handle
+            .bus()
+            .import_local_profile(
+                "work",
+                "Work",
+                "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n",
+                None,
+            )
+            .await
+            .unwrap();
+        handle.bus().activate_profile("home").await.unwrap();
+        handle.bus().refresh_proxies().await.unwrap();
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (rich_tx, rich_rx) = tokio::sync::mpsc::unbounded_channel();
+    let tray_backend = HeadlessTrayBackend::with_rich_sender(action_tx, rich_tx);
+    let backend_handle = Arc::new(Mutex::new(tray_backend));
+
+    let open_store = store.clone();
+    let open_cmds = commands.clone();
+    let open_window = Rc::new(move |cx: &mut gpui::App| {
+        let opts = default_main_window_options(cx);
+        let store_c = open_store.clone();
+        let cmds_c = open_cmds.clone();
+        MaterialRoot::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+        })
+    });
+
+    let tray = cx.update(|cx| {
+        cx.new(|cx| {
+            TrayController::new_with_rich_actions(
+                Box::new(SharedHeadlessTray(Arc::clone(&backend_handle))),
+                action_rx,
+                Some(rich_rx),
+                store.clone(),
+                commands.clone(),
+                open_window,
+                Some(Rc::new(|_| {})),
+                cx,
+            )
+        })
+    });
+
+    // Verify initial dynamic menu captures Profiles, primary Selector group + cached delays, and Restart Kernel.
+    let initial_dynamic = backend_handle
+        .lock()
+        .unwrap()
+        .latest_dynamic_menu()
+        .cloned()
+        .expect("initial dynamic menu should be pushed");
+    assert!(initial_dynamic.show_restart_kernel);
+    assert_eq!(initial_dynamic.profiles_label, "Profiles");
+    assert_eq!(initial_dynamic.outbound_label, "Outbound");
+    assert_eq!(initial_dynamic.restart_kernel_label, "Restart Kernel");
+    assert_eq!(initial_dynamic.profiles.len(), 2);
+    assert!(
+        initial_dynamic
+            .profiles
+            .iter()
+            .any(|p| p.id == "home" && p.active)
+    );
+    assert!(
+        initial_dynamic
+            .profiles
+            .iter()
+            .any(|p| p.id == "work" && !p.active)
+    );
+
+    let group = initial_dynamic
+        .primary_group
+        .as_ref()
+        .expect("primary selector group should be present");
+    assert_eq!(group.name, "Proxy");
+    assert_eq!(group.selected.as_deref(), Some("hk-01"));
+    assert_eq!(group.nodes.len(), 3);
+    assert_eq!(group.nodes[0].name, "hk-01");
+    assert_eq!(group.nodes[0].delay_ms, Some(38));
+    assert!(group.nodes[0].active);
+    assert_eq!(group.nodes[1].name, "jp-02");
+    assert_eq!(group.nodes[1].delay_ms, Some(64));
+    assert!(!group.nodes[1].active);
+
+    // 1. Switch outbound node via rich tray action and verify kernel + dynamic menu update.
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_rich_action(TrayRichAction::SelectOutboundNode {
+            group: "Proxy".into(),
+            node: "jp-02".into(),
+        })
+        .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "rich tray SelectOutboundNode updates primary group",
+        |cx| {
+            cx.read(|cx| {
+                tray.read(cx)
+                    .dynamic_menu()
+                    .primary_group
+                    .as_ref()
+                    .and_then(|g| g.selected.as_deref())
+                    == Some("jp-02")
+            })
+        },
+    );
+    assert_eq!(
+        kernel.select_calls.lock().unwrap().last(),
+        Some(&("Proxy".to_owned(), "jp-02".to_owned()))
+    );
+
+    // 2. Switch active profile via rich tray action and verify active checkmark moves to "work".
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_rich_action(TrayRichAction::SelectProfile("work".into()))
+        .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "rich tray SelectProfile activates work profile",
+        |cx| {
+            cx.read(|cx| {
+                tray.read(cx)
+                    .dynamic_menu()
+                    .profiles
+                    .iter()
+                    .any(|p| p.id == "work" && p.active)
+            })
+        },
+    );
+
+    // 3. Emit RestartKernel rich tray action (dispatches cleanly without panic; reports error toast when no kernel binary).
+    let err_rx = commands.subscribe_errors();
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_rich_action(TrayRichAction::RestartKernel)
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "rich tray RestartKernel dispatches to coordinator",
+        |_| !err_rx.is_empty(),
+    );
+
+    // 4. Verify basic action emitted via emit_action is handled exactly once (not doubled by rich_rx).
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_action(TrayAction::ToggleSystemProxy)
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "basic action toggles system proxy once",
+        |cx| cx.read(|cx| store.read(cx).runtime().system_proxy_enabled),
+    );
+    cx.run_until_parked();
+    assert!(cx.read(|cx| store.read(cx).runtime().system_proxy_enabled));
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
 }

@@ -1,14 +1,24 @@
-//! Desktop window shell, declarative navigation, scoped sheet/dialog hosts, and tray controller.
+//! Desktop window shell, declarative navigation, scoped sheet/dialog hosts, OS launcher,
+//! and tray controller.
 
 pub mod nav;
+pub(crate) mod os_open;
 pub mod sheet_host;
 pub mod tray;
+pub mod update_dialog;
 pub mod window;
 
 pub use nav::{RouteDescriptor, RouteId, route_registry};
 pub use sheet_host::{
-    ConfirmCallback, ConfirmDialogHost, ConfirmDialogSpec, NavigateCallback, ShellHandle,
-    SideSheetHost, SideSheetSpec,
+    ConfirmCallback, ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ModalDialogSpec,
+    NavigateCallback, ShellHandle, SideSheetHost, SideSheetSpec,
 };
 pub use tray::{QuitCallback, TrayController, WindowOpener};
-pub use window::{AppShell, default_main_window_options};
+pub use update_dialog::{
+    AppQuitHandler, AutoUpdatePromptedVersion, UpdateDialogView, open_update_dialog,
+    should_auto_prompt_update, verve_brand_icon,
+};
+pub use window::{
+    AppDataDir, AppShell, default_main_window_options, default_main_window_options_with_size,
+    resolve_saved_window_size,
+};

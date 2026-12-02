@@ -1,12 +1,22 @@
-//! Pluggable application update checker targeting GitHub Releases.
+//! Pluggable application update checker, streaming NSIS installer downloader with SHA-256
+//! verification, and Windows NSIS installer launcher targeting GitHub Releases.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
+use crate::subscription::read_response_bytes_capped;
+
+/// Canonical GitHub repository URL for Verve.
+pub const DEFAULT_GITHUB_REPO_URL: &str = "https://github.com/wangdiandao/verve";
 
 /// Default GitHub Releases API endpoint for Verve.
 pub const DEFAULT_GITHUB_RELEASES_URL: &str =
@@ -16,6 +26,32 @@ pub const DEFAULT_GITHUB_RELEASES_URL: &str =
 pub const DEFAULT_GITHUB_RELEASES_PAGE: &str = "https://github.com/wangdiandao/verve/releases";
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const UPDATE_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_CHECKSUM_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_UPDATE_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CHECKSUM_BODY_BYTES: usize = 256 * 1024;
+/// Upper safety cap for downloaded installer binaries (512 MiB).
+pub const MAX_INSTALLER_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const DEFAULT_UPDATE_USER_AGENT: &str = concat!("verve/", env!("CARGO_PKG_VERSION"));
+
+/// Downloadable installer asset resolved from an upstream GitHub Release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAsset {
+    /// Original release asset file name (for example `Verve-0.1.0-windows-x64-setup.exe`).
+    pub name: String,
+    /// Direct download URL for the installer binary.
+    pub download_url: String,
+    /// Optional content size in bytes reported by GitHub Releases.
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    /// Optional expected lowercase SHA-256 hex digest (from GitHub asset digest metadata).
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// Optional URL to a sibling `.sha256` or `SHA256SUMS.txt` checksum manifest asset.
+    #[serde(default)]
+    pub checksum_url: Option<String>,
+}
 
 /// Result of checking for a newer Verve release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,10 +64,81 @@ pub struct UpdateCheckResult {
     pub has_update: bool,
     /// Human-clickable URL to the release page or downloads page.
     pub release_url: String,
-    /// Optional Markdown/plain-text release notes summary.
+    /// Optional Markdown/plain-text release notes (CHANGELOG).
     pub release_notes: Option<String>,
     /// Optional ISO-8601 publication timestamp reported by GitHub Releases.
     pub published_at: Option<String>,
+    /// Optional matched native Windows NSIS installer asset for one-click in-app updates.
+    #[serde(default)]
+    pub installer_asset: Option<UpdateAsset>,
+}
+
+/// Streaming download progress sample emitted during installer downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    /// Number of bytes written to disk so far.
+    pub downloaded_bytes: u64,
+    /// Expected total bytes from HTTP `Content-Length` or release metadata, if known.
+    pub total_bytes: Option<u64>,
+}
+
+/// Lifecycle stage of the in-app updater published inside [`crate::RuntimeSlice`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum UpdateStage {
+    /// No check has completed yet in this session.
+    #[default]
+    Idle,
+    /// Release check HTTP request is currently in flight.
+    Checking,
+    /// Running version is already equal to or newer than the latest release.
+    UpToDate,
+    /// A newer release is available and awaiting user action.
+    Available,
+    /// Currently downloading the matched Windows NSIS installer.
+    Downloading {
+        /// Bytes downloaded so far.
+        downloaded_bytes: u64,
+        /// Expected total bytes, if known.
+        total_bytes: Option<u64>,
+    },
+    /// Download finished; verifying SHA-256 integrity.
+    Verifying,
+    /// Installer has been downloaded and verified and is ready to launch.
+    ReadyToInstall {
+        /// Local filesystem path to the verified NSIS installer `.exe`.
+        installer_path: PathBuf,
+    },
+    /// Native NSIS installer has been launched and the application is handing off.
+    Installing,
+    /// Checking, downloading, verifying, or launching the update failed.
+    Failed {
+        /// Human-readable error detail.
+        message: String,
+    },
+}
+
+/// Aggregate updater state projected into [`crate::RuntimeSlice::update`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpdateRuntimeState {
+    /// Current updater lifecycle stage.
+    pub stage: UpdateStage,
+    /// Most recent release check payload, if any check has succeeded.
+    pub latest: Option<UpdateCheckResult>,
+    /// Unix timestamp (seconds) of the last completed check attempt.
+    pub last_checked_unix_secs: Option<i64>,
+    /// `true` when the latest check was triggered automatically on startup rather than manually.
+    pub triggered_automatically: bool,
+}
+
+impl UpdateRuntimeState {
+    /// Returns the local verified installer path if the updater is in [`UpdateStage::ReadyToInstall`].
+    pub fn ready_installer_path(&self) -> Option<&Path> {
+        match &self.stage {
+            UpdateStage::ReadyToInstall { installer_path } => Some(installer_path.as_path()),
+            _ => None,
+        }
+    }
 }
 
 /// Pluggable release update checker abstraction.
@@ -43,12 +150,52 @@ pub trait UpdateChecker: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>>;
 }
 
+/// Callback invoked periodically while downloading an installer asset.
+pub type UpdateDownloadProgressFn = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
+
+/// Pluggable installer binary downloader & SHA-256 verifier.
+pub trait UpdateDownloader: Send + Sync + 'static {
+    /// Downloads and verifies `asset` into `dest_dir`, returning the verified local file path.
+    fn download_installer<'a>(
+        &'a self,
+        asset: &'a UpdateAsset,
+        dest_dir: &'a Path,
+        cancel: CancellationToken,
+        on_progress: UpdateDownloadProgressFn,
+    ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>>;
+}
+
+/// Pluggable native installer launcher (locked to Windows NSIS in production).
+pub trait UpdateInstaller: Send + Sync + 'static {
+    /// Launches the downloaded and verified installer at `installer_path`.
+    fn launch_installer(&self, installer_path: &Path) -> Result<(), CoreError>;
+}
+
+/// Raw GitHub Release asset metadata deserialized from the Releases REST API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubReleaseAsset {
+    /// Release asset file name.
+    pub name: String,
+    /// Direct browser download URL.
+    pub browser_download_url: String,
+    /// File size in bytes.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Optional digest string returned by GitHub (for example `"sha256:..."`).
+    #[serde(default)]
+    pub digest: Option<String>,
+}
+
 /// Production [`UpdateChecker`] querying GitHub's `/releases/latest` REST API.
+///
+/// Reuses a lazily initialized `reqwest::Client` across checks to avoid repeatedly loading
+/// TLS roots on every invocation.
 #[derive(Debug, Clone)]
 pub struct GitHubUpdateChecker {
     api_url: String,
     fallback_page_url: String,
     timeout: Duration,
+    client: Arc<OnceLock<reqwest::Client>>,
 }
 
 impl Default for GitHubUpdateChecker {
@@ -57,6 +204,7 @@ impl Default for GitHubUpdateChecker {
             api_url: DEFAULT_GITHUB_RELEASES_URL.to_owned(),
             fallback_page_url: DEFAULT_GITHUB_RELEASES_PAGE.to_owned(),
             timeout: UPDATE_CHECK_TIMEOUT,
+            client: Arc::new(OnceLock::new()),
         }
     }
 }
@@ -69,6 +217,16 @@ impl GitHubUpdateChecker {
             ..Self::default()
         }
     }
+
+    fn http_client(&self) -> &reqwest::Client {
+        self.client.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(self.timeout)
+                .user_agent(DEFAULT_UPDATE_USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +235,8 @@ struct GitHubReleasePayload {
     html_url: Option<String>,
     body: Option<String>,
     published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
 }
 
 impl UpdateChecker for GitHubUpdateChecker {
@@ -86,17 +246,12 @@ impl UpdateChecker for GitHubUpdateChecker {
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             let current = strip_v_prefix(current_version).to_owned();
-            let client = reqwest::Client::builder()
-                .timeout(self.timeout)
-                .user_agent(format!("verve/{current}"))
-                .build()
-                .map_err(|err| {
-                    CoreError::UpdateCheck(format!("failed to initialize HTTP client: {err}"))
-                })?;
+            let client = self.http_client();
 
             let resp = client
                 .get(&self.api_url)
                 .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", format!("verve/{current}"))
                 .send()
                 .await
                 .map_err(|err| {
@@ -113,6 +268,7 @@ impl UpdateChecker for GitHubUpdateChecker {
                     release_url: self.fallback_page_url.clone(),
                     release_notes: None,
                     published_at: None,
+                    installer_asset: None,
                 });
             }
 
@@ -123,9 +279,11 @@ impl UpdateChecker for GitHubUpdateChecker {
                 )));
             }
 
-            let bytes = resp.bytes().await.map_err(|err| {
-                CoreError::UpdateCheck(format!("failed to read release response body: {err}"))
-            })?;
+            let bytes = read_response_bytes_capped(resp, MAX_UPDATE_BODY_BYTES)
+                .await
+                .map_err(|err| {
+                    CoreError::UpdateCheck(format!("failed to read release response body: {err}"))
+                })?;
             let payload: GitHubReleasePayload = serde_json::from_slice(&bytes).map_err(|err| {
                 CoreError::UpdateCheck(format!("failed to parse release response JSON: {err}"))
             })?;
@@ -144,6 +302,8 @@ impl UpdateChecker for GitHubUpdateChecker {
                     Some(trimmed.to_owned())
                 }
             });
+            let installer_asset =
+                select_windows_nsis_asset(&payload.assets, std::env::consts::ARCH);
 
             Ok(UpdateCheckResult {
                 current_version: current,
@@ -152,7 +312,257 @@ impl UpdateChecker for GitHubUpdateChecker {
                 release_url,
                 release_notes,
                 published_at: payload.published_at,
+                installer_asset,
             })
+        })
+    }
+}
+
+/// Production [`UpdateDownloader`] streaming installer binaries via `reqwest` with incremental
+/// SHA-256 verification and atomic `.part` -> final rename.
+#[derive(Debug, Clone, Default)]
+pub struct ReqwestUpdateDownloader {
+    client: Arc<OnceLock<reqwest::Client>>,
+}
+
+impl ReqwestUpdateDownloader {
+    fn http_client(&self) -> &reqwest::Client {
+        self.client.get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(UPDATE_DOWNLOAD_CONNECT_TIMEOUT)
+                .user_agent(DEFAULT_UPDATE_USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    }
+
+    async fn resolve_expected_sha256(
+        &self,
+        asset: &UpdateAsset,
+    ) -> Result<Option<String>, CoreError> {
+        if let Some(ref digest) = asset.sha256
+            && let Some(clean) = normalize_sha256_hex(digest)
+        {
+            return Ok(Some(clean));
+        }
+
+        let Some(ref checksum_url) = asset.checksum_url else {
+            return Ok(None);
+        };
+        validate_download_url(checksum_url)?;
+
+        let resp = self
+            .http_client()
+            .get(checksum_url)
+            .timeout(UPDATE_CHECKSUM_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| {
+                CoreError::UpdateCheck(format!("failed to download checksum manifest: {err}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(CoreError::UpdateCheck(format!(
+                "checksum manifest request returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let bytes = read_response_bytes_capped(resp, MAX_CHECKSUM_BODY_BYTES)
+            .await
+            .map_err(|err| {
+                CoreError::UpdateCheck(format!("failed to read checksum manifest: {err}"))
+            })?;
+        let text = String::from_utf8_lossy(&bytes);
+        parse_sha256_manifest(&text, &asset.name)
+            .map(Some)
+            .ok_or_else(|| {
+                CoreError::UpdateCheck(format!(
+                    "checksum manifest did not contain a valid SHA-256 entry for `{}`",
+                    asset.name
+                ))
+            })
+    }
+}
+
+impl UpdateDownloader for ReqwestUpdateDownloader {
+    fn download_installer<'a>(
+        &'a self,
+        asset: &'a UpdateAsset,
+        dest_dir: &'a Path,
+        cancel: CancellationToken,
+        on_progress: UpdateDownloadProgressFn,
+    ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            validate_download_url(&asset.download_url)?;
+            let safe_name = sanitize_asset_file_name(&asset.name)?;
+            tokio::fs::create_dir_all(dest_dir).await.map_err(|err| {
+                CoreError::UpdateCheck(format!(
+                    "failed to create update directory `{}`: {err}",
+                    dest_dir.display()
+                ))
+            })?;
+
+            let expected_sha256 = self.resolve_expected_sha256(asset).await?;
+            let final_path = dest_dir.join(&safe_name);
+            let part_path = dest_dir.join(format!("{safe_name}.part"));
+
+            if cancel.is_cancelled() {
+                return Err(CoreError::UpdateCheck("update download cancelled".into()));
+            }
+
+            let mut resp = self
+                .http_client()
+                .get(&asset.download_url)
+                .send()
+                .await
+                .map_err(|err| {
+                    CoreError::UpdateCheck(format!("installer download request failed: {err}"))
+                })?;
+
+            if !resp.status().is_success() {
+                return Err(CoreError::UpdateCheck(format!(
+                    "installer download returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+
+            let total_bytes = resp.content_length().or(asset.size_bytes);
+            if let Some(total) = total_bytes
+                && total > MAX_INSTALLER_DOWNLOAD_BYTES
+            {
+                return Err(CoreError::UpdateCheck(format!(
+                    "installer size {total} bytes exceeds safety limit of {MAX_INSTALLER_DOWNLOAD_BYTES} bytes"
+                )));
+            }
+
+            let mut file = tokio::fs::File::create(&part_path).await.map_err(|err| {
+                CoreError::UpdateCheck(format!(
+                    "failed to create staging installer file `{}`: {err}",
+                    part_path.display()
+                ))
+            })?;
+
+            let mut hasher = Sha256::new();
+            let mut downloaded: u64 = 0;
+            let mut last_emit = Instant::now();
+            on_progress(UpdateProgress {
+                downloaded_bytes: 0,
+                total_bytes,
+            });
+
+            let stream_result: Result<(), CoreError> = async {
+                loop {
+                    let next_chunk = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(CoreError::UpdateCheck("update download cancelled".into()));
+                        }
+                        chunk = resp.chunk() => chunk,
+                    };
+
+                    let chunk = next_chunk.map_err(|err| {
+                        CoreError::UpdateCheck(format!("installer stream read failed: {err}"))
+                    })?;
+                    let Some(bytes) = chunk else {
+                        break;
+                    };
+
+                    downloaded = downloaded.saturating_add(bytes.len() as u64);
+                    if downloaded > MAX_INSTALLER_DOWNLOAD_BYTES {
+                        return Err(CoreError::UpdateCheck(format!(
+                            "installer download exceeded safety limit of {MAX_INSTALLER_DOWNLOAD_BYTES} bytes"
+                        )));
+                    }
+
+                    file.write_all(&bytes).await.map_err(|err| {
+                        CoreError::UpdateCheck(format!("failed to write installer chunk: {err}"))
+                    })?;
+                    hasher.update(&bytes);
+
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        last_emit = Instant::now();
+                        on_progress(UpdateProgress {
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                        });
+                    }
+                }
+
+                file.flush().await.map_err(|err| {
+                    CoreError::UpdateCheck(format!("failed to flush installer file: {err}"))
+                })?;
+                file.sync_all().await.map_err(|err| {
+                    CoreError::UpdateCheck(format!("failed to sync installer file: {err}"))
+                })?;
+                Ok(())
+            }
+            .await;
+
+            drop(file);
+            if let Err(err) = stream_result {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err);
+            }
+
+            on_progress(UpdateProgress {
+                downloaded_bytes: downloaded,
+                total_bytes: total_bytes.or(Some(downloaded)),
+            });
+
+            if let Some(expected) = expected_sha256 {
+                let actual = format_sha256_hex(&hasher.finalize());
+                if !actual.eq_ignore_ascii_case(&expected) {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(CoreError::UpdateCheck(format!(
+                        "installer SHA-256 mismatch: expected {expected}, got {actual}"
+                    )));
+                }
+            }
+
+            if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
+                let _ = tokio::fs::remove_file(&final_path).await;
+            }
+            tokio::fs::rename(&part_path, &final_path)
+                .await
+                .map_err(|err| {
+                    CoreError::UpdateCheck(format!(
+                        "failed to finalize downloaded installer `{}`: {err}",
+                        final_path.display()
+                    ))
+                })?;
+
+            Ok(final_path)
+        })
+    }
+}
+
+/// Production [`UpdateInstaller`] invoking the downloaded Windows NSIS setup executable
+/// with `/VERVE_LAUNCH=1` via [`verve_sys::launch_installer`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WindowsNsisInstaller;
+
+impl UpdateInstaller for WindowsNsisInstaller {
+    fn launch_installer(&self, installer_path: &Path) -> Result<(), CoreError> {
+        if !installer_path.is_file() {
+            return Err(CoreError::UpdateCheck(format!(
+                "downloaded installer not found at `{}`",
+                installer_path.display()
+            )));
+        }
+        #[cfg(windows)]
+        {
+            let is_exe = installer_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+            if !is_exe {
+                return Err(CoreError::UpdateCheck(format!(
+                    "refusing to launch non-NSIS installer file `{}`",
+                    installer_path.display()
+                )));
+            }
+        }
+        verve_sys::launch_installer(installer_path, &["/VERVE_LAUNCH=1"]).map_err(|err| {
+            CoreError::UpdateCheck(format!("failed to launch NSIS installer: {err}"))
         })
     }
 }
@@ -180,6 +590,234 @@ impl UpdateChecker for StaticUpdateChecker {
     }
 }
 
+/// Deterministic [`UpdateDownloader`] writing fixed bytes into `dest_dir` (for tests).
+#[derive(Debug, Clone)]
+pub struct StaticUpdateDownloader {
+    payload: Vec<u8>,
+    delay: Duration,
+}
+
+impl StaticUpdateDownloader {
+    /// Creates a [`StaticUpdateDownloader`] emitting `payload`.
+    pub fn new(payload: impl Into<Vec<u8>>) -> Self {
+        Self {
+            payload: payload.into(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    /// Adds an artificial delay before completing (useful for testing download cancellation).
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+}
+
+impl UpdateDownloader for StaticUpdateDownloader {
+    fn download_installer<'a>(
+        &'a self,
+        asset: &'a UpdateAsset,
+        dest_dir: &'a Path,
+        cancel: CancellationToken,
+        on_progress: UpdateDownloadProgressFn,
+    ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
+        let payload = self.payload.clone();
+        let delay = self.delay;
+        Box::pin(async move {
+            let safe_name = sanitize_asset_file_name(&asset.name)?;
+            tokio::fs::create_dir_all(dest_dir)
+                .await
+                .map_err(|err| CoreError::UpdateCheck(err.to_string()))?;
+
+            let total = payload.len() as u64;
+            on_progress(UpdateProgress {
+                downloaded_bytes: total / 2,
+                total_bytes: Some(total),
+            });
+
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(CoreError::UpdateCheck("update download cancelled".into()));
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if cancel.is_cancelled() {
+                return Err(CoreError::UpdateCheck("update download cancelled".into()));
+            }
+
+            if let Some(ref expected) = asset.sha256 {
+                let actual = format_sha256_hex(&Sha256::digest(&payload));
+                if !actual.eq_ignore_ascii_case(expected.trim().trim_start_matches("sha256:")) {
+                    return Err(CoreError::UpdateCheck(format!(
+                        "installer SHA-256 mismatch: expected {expected}, got {actual}"
+                    )));
+                }
+            }
+
+            let out_path = dest_dir.join(safe_name);
+            tokio::fs::write(&out_path, &payload)
+                .await
+                .map_err(|err| CoreError::UpdateCheck(err.to_string()))?;
+
+            on_progress(UpdateProgress {
+                downloaded_bytes: total,
+                total_bytes: Some(total),
+            });
+            Ok(out_path)
+        })
+    }
+}
+
+/// Deterministic [`UpdateInstaller`] recording launched installer paths without executing binaries.
+#[derive(Debug, Default)]
+pub struct RecordingUpdateInstaller {
+    launched: Mutex<Vec<PathBuf>>,
+}
+
+impl RecordingUpdateInstaller {
+    /// Returns all installer paths passed to [`Self::launch_installer`].
+    pub fn launched_paths(&self) -> Vec<PathBuf> {
+        self.launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl UpdateInstaller for RecordingUpdateInstaller {
+    fn launch_installer(&self, installer_path: &Path) -> Result<(), CoreError> {
+        if !installer_path.is_file() {
+            return Err(CoreError::UpdateCheck(format!(
+                "installer does not exist: {}",
+                installer_path.display()
+            )));
+        }
+        self.launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(installer_path.to_path_buf());
+        Ok(())
+    }
+}
+
+/// Selects the best matching Windows NSIS setup `.exe` asset for `target_arch` (`x86_64` or `aarch64`)
+/// and attaches any sibling `.sha256` / `SHA256SUMS.txt` checksum URL.
+pub fn select_windows_nsis_asset(
+    assets: &[GitHubReleaseAsset],
+    target_arch: &str,
+) -> Option<UpdateAsset> {
+    let arch_tokens: &[&str] = match target_arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => &["arm64", "aarch64"],
+        _ => &["x64", "amd64", "x86_64"],
+    };
+
+    let mut best: Option<(u8, &GitHubReleaseAsset)> = None;
+    for asset in assets {
+        let lower = asset.name.to_ascii_lowercase();
+        if !lower.ends_with(".exe") || asset.browser_download_url.trim().is_empty() {
+            continue;
+        }
+        // Explicitly reject MSI/other formats if somehow suffixed, and keep NSIS setup preference.
+        let is_setup =
+            lower.contains("setup") || lower.contains("nsis") || lower.contains("installer");
+        let is_win = lower.contains("win");
+        let matches_arch = arch_tokens.iter().any(|tok| lower.contains(tok));
+        let matches_other_arch = if arch_tokens[0] == "arm64" {
+            ["x64", "amd64", "x86_64"]
+                .iter()
+                .any(|tok| lower.contains(tok))
+        } else {
+            ["arm64", "aarch64"].iter().any(|tok| lower.contains(tok))
+        };
+        if matches_other_arch {
+            continue;
+        }
+
+        let score = match (is_win, matches_arch, is_setup) {
+            (true, true, true) => 4,
+            (false, true, true) => 3,
+            (true, false, true) if arch_tokens[0] == "x64" => 2,
+            (true, true, false) => 1,
+            _ => 0,
+        };
+        if score == 0 {
+            continue;
+        }
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, asset));
+        }
+    }
+
+    let (_, chosen) = best?;
+    let sha256 = chosen.digest.as_deref().and_then(normalize_sha256_hex);
+
+    let exact_sha_name = format!("{}.sha256", chosen.name).to_ascii_lowercase();
+    let checksum_url = assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase() == exact_sha_name)
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower == "sha256sums.txt" || lower == "sha256sums"
+            })
+        })
+        .map(|a| a.browser_download_url.clone());
+
+    Some(UpdateAsset {
+        name: chosen.name.clone(),
+        download_url: chosen.browser_download_url.clone(),
+        size_bytes: chosen.size,
+        sha256,
+        checksum_url,
+    })
+}
+
+/// Parses a SHA-256 hex digest for `asset_name` from a `.sha256` or `SHA256SUMS.txt` manifest.
+pub fn parse_sha256_manifest(manifest_text: &str, asset_name: &str) -> Option<String> {
+    let target_lower = asset_name.trim().to_ascii_lowercase();
+    let mut bare_candidate: Option<String> = None;
+    let mut non_empty_lines = 0usize;
+
+    for raw_line in manifest_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        non_empty_lines += 1;
+
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Some(hex) = normalize_sha256_hex(first) else {
+            continue;
+        };
+
+        if let Some(rest_file) = parts.next() {
+            let cleaned = rest_file
+                .trim_start_matches('*')
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(rest_file)
+                .to_ascii_lowercase();
+            if cleaned == target_lower {
+                return Some(hex);
+            }
+        } else {
+            bare_candidate = Some(hex);
+        }
+    }
+
+    if non_empty_lines == 1 {
+        bare_candidate
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when semantic version `candidate` is strictly greater than `current`.
 pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
     let Some(cur) = parse_semver(current) else {
@@ -198,6 +836,63 @@ pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
         (None, None) => false,
         (Some(cur_pre), Some(cand_pre)) => cand_pre > cur_pre,
     }
+}
+
+/// Strips a leading `v` or `V` and surrounding whitespace from a version string.
+pub fn normalize_version_tag(raw: &str) -> &str {
+    strip_v_prefix(raw)
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn format_sha256_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn validate_download_url(url: &str) -> Result<(), CoreError> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_https = lower.starts_with("https://");
+    let is_loopback_http = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]");
+    if !is_https && !is_loopback_http {
+        return Err(CoreError::UpdateCheck(format!(
+            "refusing insecure update download URL `{trimmed}` (HTTPS required)"
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_asset_file_name(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::UpdateCheck(format!(
+            "unsafe release asset file name `{raw}`"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
 struct ParsedSemver<'a> {
@@ -243,5 +938,77 @@ mod tests {
         assert!(!is_newer_semver("0.0.5", "0.0.5"));
         assert!(!is_newer_semver("0.0.5", "0.0.4"));
         assert!(!is_newer_semver("0.0.5", "not-a-version"));
+    }
+
+    #[test]
+    fn selects_windows_nsis_asset_for_x64_and_arm64_with_checksum() {
+        let digest = "a".repeat(64);
+        let assets = vec![
+            GitHubReleaseAsset {
+                name: "Verve-0.1.0-windows-x64-setup.exe".into(),
+                browser_download_url: "https://example.com/Verve-0.1.0-windows-x64-setup.exe"
+                    .into(),
+                size: Some(12_345_678),
+                digest: Some(format!("sha256:{digest}")),
+            },
+            GitHubReleaseAsset {
+                name: "Verve-0.1.0-windows-x64-setup.exe.sha256".into(),
+                browser_download_url:
+                    "https://example.com/Verve-0.1.0-windows-x64-setup.exe.sha256".into(),
+                size: Some(100),
+                digest: None,
+            },
+            GitHubReleaseAsset {
+                name: "Verve-0.1.0-windows-arm64-setup.exe".into(),
+                browser_download_url: "https://example.com/Verve-0.1.0-windows-arm64-setup.exe"
+                    .into(),
+                size: Some(11_000_000),
+                digest: None,
+            },
+            GitHubReleaseAsset {
+                name: "SHA256SUMS.txt".into(),
+                browser_download_url: "https://example.com/SHA256SUMS.txt".into(),
+                size: Some(200),
+                digest: None,
+            },
+        ];
+
+        let x64 = select_windows_nsis_asset(&assets, "x86_64").expect("x64 asset");
+        assert_eq!(x64.name, "Verve-0.1.0-windows-x64-setup.exe");
+        assert_eq!(x64.sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            x64.checksum_url.as_deref(),
+            Some("https://example.com/Verve-0.1.0-windows-x64-setup.exe.sha256")
+        );
+
+        let arm64 = select_windows_nsis_asset(&assets, "aarch64").expect("arm64 asset");
+        assert_eq!(arm64.name, "Verve-0.1.0-windows-arm64-setup.exe");
+        assert_eq!(arm64.sha256, None);
+        assert_eq!(
+            arm64.checksum_url.as_deref(),
+            Some("https://example.com/SHA256SUMS.txt")
+        );
+    }
+
+    #[test]
+    fn parses_sha256_manifest_formats() {
+        let hex_a = "0123456789abcdef".repeat(4);
+        let hex_b = "fedcba9876543210".repeat(4);
+        let sums = format!(
+            "# Verve checksums\n{hex_a}  Verve-0.1.0-windows-x64-setup.exe\n{hex_b} *dist/Verve-0.1.0-windows-arm64-setup.exe\n"
+        );
+        assert_eq!(
+            parse_sha256_manifest(&sums, "Verve-0.1.0-windows-x64-setup.exe").as_deref(),
+            Some(hex_a.as_str())
+        );
+        assert_eq!(
+            parse_sha256_manifest(&sums, "Verve-0.1.0-windows-arm64-setup.exe").as_deref(),
+            Some(hex_b.as_str())
+        );
+        assert_eq!(
+            parse_sha256_manifest(&format!("{hex_a}\n"), "anything.exe").as_deref(),
+            Some(hex_a.as_str())
+        );
+        assert_eq!(parse_sha256_manifest(&sums, "missing.exe"), None);
     }
 }

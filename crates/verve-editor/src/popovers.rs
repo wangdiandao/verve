@@ -536,29 +536,30 @@ impl Render for DiagnosticPopover {
 
 fn severity_presentation(
     severity: DiagnosticSeverity,
+    labels: &crate::labels::EditorLabels,
     tokens: &ThemeTokens,
-) -> (&'static str, gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+) -> (SharedString, gpui::Hsla, gpui::Hsla, gpui::Hsla) {
     match severity {
         DiagnosticSeverity::Error => (
-            "Error",
+            labels.severity_error.clone(),
             tokens.error_container,
             tokens.on_error_container,
             tokens.error,
         ),
         DiagnosticSeverity::Warning => (
-            "Warning",
+            labels.severity_warning.clone(),
             tokens.warning_container,
             tokens.on_warning_container,
             tokens.warning,
         ),
         DiagnosticSeverity::Info => (
-            "Info",
+            labels.severity_info.clone(),
             tokens.primary_container,
             tokens.on_primary_container,
             tokens.primary,
         ),
         DiagnosticSeverity::Hint => (
-            "Hint",
+            labels.severity_hint.clone(),
             tokens.secondary_container,
             tokens.on_secondary_container,
             tokens.outline,
@@ -608,9 +609,10 @@ impl Element for RangeAnchoredDiagnosticCard {
         };
 
         let tokens = theme_tokens(cx);
+        let labels = crate::labels::editor_labels(cx);
         let shadow_color = role_color(material_theme(cx), ColorRole::Shadow);
         let (label, badge_bg, badge_fg, border_color) =
-            severity_presentation(self.diagnostic.severity, &tokens);
+            severity_presentation(self.diagnostic.severity, &labels, &tokens);
         let source = self.diagnostic.source.clone();
         let message = self.diagnostic.message.clone();
 

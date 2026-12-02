@@ -7,6 +7,10 @@ use std::time::Duration;
 use tokio::process::Command;
 use verve_kernel::ConfigDiagnostic;
 
+/// Windows process creation flag preventing a flashing console window when spawning `mihomo -t`.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Runs `mihomo -t -d <work_dir> -f <path>` and converts failures into structured diagnostics.
 pub(crate) async fn run_preflight(
     binary_path: &Path,
@@ -24,6 +28,10 @@ pub(crate) async fn run_preflight(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let output = match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(output)) => output,

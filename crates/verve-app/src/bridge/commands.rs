@@ -214,6 +214,15 @@ impl CommandDispatcher {
         });
     }
 
+    /// Parses a `clash://` or `clash-verge://` deep-link URL and imports the remote subscription.
+    pub fn import_deep_link(&self, deep_link_url: impl Into<String>) {
+        let bus = self.bus.clone();
+        let deep_link_url = deep_link_url.into();
+        self.spawn_result("import_deep_link", async move {
+            bus.import_deep_link(deep_link_url).await
+        });
+    }
+
     /// Re-fetches and validates an existing remote subscription profile.
     pub fn refresh_profile(&self, profile_id: impl Into<String>) {
         let bus = self.bus.clone();
@@ -254,6 +263,59 @@ impl CommandDispatcher {
             bus.update_network_settings(mixed_port, allow_lan, ipv6, system_proxy_bypass)
                 .await
         });
+    }
+
+    /// Updates OS default bypass, System Proxy Guard, and TUN/sysproxy coexistence policies.
+    pub fn update_sysproxy_policy(
+        &self,
+        use_default_bypass: Option<bool>,
+        sysproxy_guard_enabled: Option<bool>,
+        sysproxy_guard_interval_secs: Option<u64>,
+        auto_disable_sysproxy_on_tun: Option<bool>,
+    ) {
+        let bus = self.bus.clone();
+        self.spawn_unit("update_sysproxy_policy", async move {
+            bus.update_sysproxy_policy(
+                use_default_bypass,
+                sysproxy_guard_enabled,
+                sysproxy_guard_interval_secs,
+                auto_disable_sysproxy_on_tun,
+            )
+            .await
+        });
+    }
+
+    /// Enables or disables OS-aware default bypass merging for system proxy takeover.
+    pub fn set_use_default_bypass(&self, enabled: bool) {
+        self.update_sysproxy_policy(Some(enabled), None, None, None);
+    }
+
+    /// Enables or disables the periodic System Proxy Guard and optionally updates its interval.
+    pub fn set_sysproxy_guard(&self, enabled: bool, interval_secs: Option<u64>) {
+        self.update_sysproxy_policy(None, Some(enabled), interval_secs, None);
+    }
+
+    /// Enables or disables automatic system proxy deactivation when TUN mode turns on.
+    pub fn set_auto_disable_sysproxy_on_tun(&self, enabled: bool) {
+        self.update_sysproxy_policy(None, None, None, Some(enabled));
+    }
+
+    /// Persists an explicit Mihomo kernel binary path override (`None` reverts to auto-discovery).
+    pub fn set_mihomo_binary_path(&self, path: Option<PathBuf>) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_mihomo_binary_path", async move {
+            bus.set_mihomo_binary_path(path).await
+        });
+    }
+
+    /// Validates and persists an explicit Mihomo kernel binary path override on Tokio and awaits completion.
+    pub async fn request_set_mihomo_binary_path(
+        &self,
+        path: Option<PathBuf>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_mihomo_binary_path(path).await })
+            .await
     }
 
     /// Validates and persists TUN parameters and device interface name.
@@ -701,6 +763,44 @@ impl CommandDispatcher {
     pub async fn request_check_for_updates(&self) -> Result<UpdateCheckResult, CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.check_for_updates().await })
+            .await
+    }
+
+    /// Persists `local.auto_check_updates` in `local.toml` and publishes `SettingsSlice`.
+    pub fn set_auto_check_updates(&self, enabled: bool) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_auto_check_updates", async move {
+            bus.set_auto_check_updates(enabled).await
+        });
+    }
+
+    /// Persists `local.skipped_update_version` in `local.toml` and publishes `SettingsSlice`.
+    pub fn set_skipped_update_version(&self, version: Option<String>) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_skipped_update_version", async move {
+            bus.set_skipped_update_version(version).await
+        });
+    }
+
+    /// Downloads and SHA-256 verifies the Windows NSIS installer for the latest checked release.
+    pub async fn request_download_update(&self) -> Result<PathBuf, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.download_update().await })
+            .await
+    }
+
+    /// Cancels any currently active update installer download.
+    pub fn cancel_update_download(&self) {
+        let bus = self.bus.clone();
+        self.spawn_unit("cancel_update_download", async move {
+            bus.cancel_update_download().await
+        });
+    }
+
+    /// Launches the downloaded and verified Windows NSIS installer.
+    pub async fn request_install_update(&self) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.install_update().await })
             .await
     }
 

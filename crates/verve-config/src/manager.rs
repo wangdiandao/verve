@@ -11,6 +11,18 @@ use crate::{
     atomic_write_str,
 };
 
+/// Canonical reverse-DNS qualifier used with `directories::ProjectDirs`.
+pub const APP_QUALIFIER: &str = "io.github.wangdiandao";
+
+/// Canonical organization name used with `directories::ProjectDirs`.
+pub const APP_ORG: &str = "Verve";
+
+/// Canonical application name used with `directories::ProjectDirs`.
+pub const APP_NAME: &str = "Verve";
+
+/// Canonical application identifier shared across desktop shell, single-instance lock, and services.
+pub const APP_ID: &str = "io.github.wangdiandao.verve";
+
 /// Coordinates the on-disk layout of Verve's dual-domain configuration,
 /// profile/override files, compiled runtime artifacts, and SQLite metadata.
 #[derive(Debug, Clone)]
@@ -36,7 +48,7 @@ impl ConfigManager {
 
     /// Resolves the platform-native default application data directory via `directories`.
     pub fn default_data_dir() -> Option<PathBuf> {
-        directories::ProjectDirs::from("io", "verve", "verve")
+        directories::ProjectDirs::from(APP_QUALIFIER, APP_ORG, APP_NAME)
             .map(|dirs| dirs.data_local_dir().to_path_buf())
     }
 

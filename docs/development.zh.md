@@ -16,10 +16,10 @@
 
 Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统架构](architecture.zh.md#3-workspace-模块划分与依赖拓扑)：
 
-- **无头核心与适配层（`crates/verve-{protocol,config,kernel,kernel-mihomo,compiler,sys,sync,core}`）**：承载全部代理领域逻辑、持久化、配置编译、IPC 与系统集成，零 GPUI 依赖。
-- **特权守护进程（`crates/verve-service`）**：仅依赖 `verve-protocol` 与 OS 原语，严禁引入配置解析、JS 引擎或业务逻辑。
+- **无头核心与适配层（`crates/verve-{protocol,config,kernel,kernel-mihomo,compiler,sys,sync,core}`）**：承载全部代理领域逻辑、持久化、配置编译、IPC 与系统集成，零 GPUI 依赖；其中 `verve-core` 按域拆分为 `src/coordinator/` 与 `src/commands/`，`verve-sys` 将平台实现隔离在 `src/platform/{windows,macos,linux}/`。
+- **特权守护进程（`crates/verve-service`）**：仅依赖 `verve-protocol` 与 OS 原语（按 `src/platform/{windows,macos,linux}.rs` 分层），严禁引入配置解析、JS 引擎或业务逻辑。
 - **UI 底座（`crates/verve-ui-kit`、`crates/verve-editor`）**：封装 `gpui-material` 主题/复合件与原生 YAML/JS 编辑器，不持有业务领域状态。
-- **桌面主程序（`crates/verve-app`）**：严格采用 **Shell + 垂直功能切片** 结构（`shell/` + `features/{overview,proxies,profiles,activity,settings}/`）。
+- **桌面主程序（`crates/verve-app`）**：严格采用 **Shell + 垂直功能切片** 结构（`shell/` + `features/{overview,proxies,profiles,activity,settings}/`）。Workspace DAG 与功能切片零交叉依赖约束由 `crates/verve-core/tests/workspace_dag.rs` 自动守护，所有 12 个 crate 统一继承根 `Cargo.toml` 的 `[workspace.lints.rustdoc]`（`broken_intra_doc_links = "deny"`）。
 
 <a id="coding-conventions"></a>
 
@@ -65,7 +65,7 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 ## 开发环境
 
-安装 [Rustup](https://rustup.rs/) 并与 `rust-toolchain.toml`（于 `0.0.1` 初始化）中锁定的工具链版本保持一致。
+安装 [Rustup](https://rustup.rs/) 并与 `rust-toolchain.toml` 中锁定的工具链版本保持一致。
 
 > 当前（截至 `0.1.0`）仅以 **Windows** 作为活跃开发与 CI 验证目标；macOS 与 Linux 平台支持顺延至 `0.1.0` 之后。
 
@@ -77,11 +77,46 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 在并行 Git worktree 中开发时，将 `CARGO_TARGET_DIR` 指向主检出的 `target` 目录以复用增量构建缓存。
 
+<a id="mihomo-sidecar"></a>
+
+## 锁定版本的 Mihomo 侧车
+
+Verve 在 [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json) 中统一锁定官方 `MetaCubeX/mihomo` 发布版本、各平台产物与 SHA-256 校验和。本地运行桌面端前，先拉取并校验同目录侧车到 `target/debug`：
+
+```powershell
+# Windows (PowerShell)
+./scripts/fetch-mihomo.ps1
+# 指定输出目录或仅校验已有侧车版本
+./scripts/fetch-mihomo.ps1 -OutDir target/release
+./scripts/fetch-mihomo.ps1 -VerifyOnly
+```
+
+```sh
+# macOS / Linux
+./scripts/fetch-mihomo.sh
+```
+
+拉取脚本会在解压前严格校验下载归档的 SHA-256 摘要，原子落盘后通过 `mihomo -v` 验证版本。发布打包复用同一脚本并将 `mihomo.exe` / `mihomo` 与 `verve-app` 同目录打包作为内置侧车。运行时内核探测优先级为：（1）`local.mihomo_binary_path` 显式路径（可在 **设置 > 内核与覆写** 配置）、（2）`VERVE_MIHOMO_BIN` 环境变量、（3）当前可执行文件同目录的内置侧车、（4）系统 `PATH` 与平台默认安装路径。
+
+<a id="windows-nsis-build"></a>
+
+## Windows NSIS 安装包构建
+
+Windows 安装包锁定为 **NSIS 3.x** 方案（[`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi)），本地构建与打包校验命令如下：
+
+```powershell
+# 完整编译 Release 二进制、拉取锁定 Mihomo 侧车并构建 NSIS 安装包及 SHA-256 校验文件
+./scripts/build-nsis-installer.ps1
+
+# 仅执行负载暂存与侧车校验（未安装 makensis 时也可验证打包管线）
+./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
+```
+
 <a id="local-checks"></a>
 
 ## 本地检查
 
-提交或更新 PR 前，按改动范围运行检查（Rust Workspace 于 `0.0.1` 初始化后启用）：
+提交或更新 PR 前，按改动范围运行检查：
 
 ```powershell
 git diff --check origin/main

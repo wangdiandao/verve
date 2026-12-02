@@ -393,6 +393,8 @@ fn golden_0_0_1_v0_settings_and_local_migrate_with_atomic_backup_and_idempotency
     assert_eq!(local.tun_interface_name.as_deref(), Some("verve-tun0"));
     assert!(local.auto_launch);
     assert!(!local.silent_start);
+    assert!(local.auto_check_updates);
+    assert_eq!(local.skipped_update_version, None);
     assert_eq!(local.webdav, WebDavConfig::default());
     assert_eq!(local.window_width, Some(1280));
     assert_eq!(local.window_height, Some(800));

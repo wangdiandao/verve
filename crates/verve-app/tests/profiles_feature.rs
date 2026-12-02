@@ -604,50 +604,70 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
     let bad_yaml_path = dir.path().join("broken.yaml");
     std::fs::write(&bad_yaml_path, "proxies:\n  - [unclosed\n").expect("write bad yaml");
 
-    cx.update_window(window.into(), |_, window, cx| {
-        let shell_handle = shell.read(cx).shell_handle().clone();
-        let sheet = cx.new(|cx| {
-            NewLocalProfileSheet::new(
-                store.clone(),
-                commands.clone(),
-                shell_handle.clone(),
+    let import_sheet = cx
+        .update_window(window.into(), |_, window, cx| {
+            let shell_handle = shell.read(cx).shell_handle().clone();
+            let sheet = cx.new(|cx| {
+                NewLocalProfileSheet::new(
+                    store.clone(),
+                    commands.clone(),
+                    shell_handle.clone(),
+                    window,
+                    cx,
+                )
+            });
+            shell_handle.open_sheet(
+                SideSheetSpec::new("Import Local File", sheet.clone().into()),
                 window,
                 cx,
-            )
-        });
-        shell_handle.open_sheet(
-            SideSheetSpec::new("Import Local File", sheet.clone().into()),
-            window,
-            cx,
-        );
-        sheet.update(cx, |s, cx| {
-            s.set_mode(LocalImportMode::ImportFile, cx);
-        });
-        let _ = window.draw(cx);
+            );
+            sheet.update(cx, |s, cx| {
+                s.set_mode(LocalImportMode::ImportFile, cx);
+            });
+            let _ = window.draw(cx);
 
-        // Empty path rejected
-        sheet.update(cx, |s, cx| {
-            assert!(!s.submit(window, cx));
-            assert!(s.error_message().is_some());
-        });
+            // Empty path rejected synchronously
+            sheet.update(cx, |s, cx| {
+                assert!(!s.submit(window, cx));
+                assert!(s.error_message().is_some());
+            });
 
-        // Invalid YAML file rejected
-        sheet.update(cx, |s, cx| {
-            s.set_file_path(&bad_yaml_path.to_string_lossy(), window, cx);
-            assert!(!s.submit(window, cx));
-            assert!(s.error_message().is_some());
-        });
+            // Invalid YAML file dispatched off-thread and rejected asynchronously
+            sheet.update(cx, |s, cx| {
+                s.set_file_path(&bad_yaml_path.to_string_lossy(), window, cx);
+                assert!(s.submit(window, cx));
+            });
+            sheet
+        })
+        .unwrap();
 
-        // Valid YAML file with empty name defaults to file stem ("tokyo-custom")
-        sheet.update(cx, |s, cx| {
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "invalid YAML file import reports error asynchronously",
+        |cx| {
+            cx.read(|cx| {
+                let s = import_sheet.read(cx);
+                !s.is_importing() && s.error_message().is_some()
+            })
+        },
+    );
+
+    // Valid YAML file with empty name defaults to file stem ("tokyo-custom")
+    cx.update_window(window.into(), |_, window, cx| {
+        import_sheet.update(cx, |s, cx| {
             s.set_file_path(&yaml_file_path.to_string_lossy(), window, cx);
             assert!(s.submit(window, cx));
-            assert!(s.error_message().is_none());
         });
-        let _ = window.draw(cx);
-        assert!(!shell.read(cx).sheet_host().read(cx).is_open(cx));
     })
     .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "valid YAML file import closes sheet",
+        |cx| cx.read(|cx| !shell.read(cx).sheet_host().read(cx).is_open(cx)),
+    );
 
     wait_until(
         cx,

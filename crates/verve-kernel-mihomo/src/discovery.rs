@@ -3,6 +3,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// Environment variable overriding the Mihomo binary path.
 const ENV_MIHOMO_BIN: &str = "VERVE_MIHOMO_BIN";
 
@@ -15,39 +17,102 @@ const CANDIDATE_NAMES: &[&str] = &["mihomo", "verge-mihomo"];
 #[cfg(windows)]
 const STANDARD_INSTALL_PATHS: &[&str] = &[r"C:\Program Files\Clash Verge\verge-mihomo.exe"];
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const STANDARD_INSTALL_PATHS: &[&str] = &[
+    "/opt/homebrew/bin/mihomo",
+    "/usr/local/bin/mihomo",
+    "/usr/bin/mihomo",
+];
+
+#[cfg(all(unix, not(target_os = "macos")))]
 const STANDARD_INSTALL_PATHS: &[&str] = &["/usr/local/bin/mihomo", "/usr/bin/mihomo"];
 
-/// Discovers an executable Mihomo binary path according to precedence rules.
+/// Resolved Mihomo kernel executable path and the source tier that matched.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "source", content = "path", rename_all = "snake_case")]
+pub enum MihomoBinaryResolution {
+    /// Explicitly configured path (`local.mihomo_binary_path`) or `VERVE_MIHOMO_BIN` override.
+    Custom(PathBuf),
+    /// Bundled sibling sidecar located next to the current Verve executable.
+    Sidecar(PathBuf),
+    /// Discovered from `PATH` or platform standard installation directories.
+    SystemPath(PathBuf),
+    /// No usable Mihomo executable was found.
+    #[default]
+    NotFound,
+}
+
+impl MihomoBinaryResolution {
+    /// Returns the resolved executable path, if any.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Custom(path) | Self::Sidecar(path) | Self::SystemPath(path) => {
+                Some(path.as_path())
+            }
+            Self::NotFound => None,
+        }
+    }
+
+    /// Consumes this resolution and returns the resolved executable path, if any.
+    #[must_use]
+    pub fn into_path(self) -> Option<PathBuf> {
+        match self {
+            Self::Custom(path) | Self::Sidecar(path) | Self::SystemPath(path) => Some(path),
+            Self::NotFound => None,
+        }
+    }
+
+    /// Returns `true` when an executable Mihomo binary was found.
+    #[must_use]
+    pub const fn is_found(&self) -> bool {
+        !matches!(self, Self::NotFound)
+    }
+}
+
+/// Resolves an executable Mihomo binary path together with its discovery source tier.
 ///
 /// Lookup order:
-/// 1. `configured` if `Some(path)` and `path.is_file()`.
-/// 2. `VERVE_MIHOMO_BIN` environment variable if set and pointing to a file.
-/// 3. `PATH` entries for `mihomo` or `verge-mihomo` (with `.exe` on Windows).
-/// 4. Platform standard installation paths.
-pub fn discover_mihomo_binary(configured: Option<&Path>) -> Option<PathBuf> {
+/// 1. `configured` (`local.mihomo_binary_path`) if `Some(path)` and `path.is_file()` -> [`MihomoBinaryResolution::Custom`].
+/// 2. `VERVE_MIHOMO_BIN` environment variable if set and pointing to a file -> [`MihomoBinaryResolution::Custom`].
+/// 3. Sibling sidecar binary next to the current executable (`current_exe().parent()`) -> [`MihomoBinaryResolution::Sidecar`].
+/// 4. `PATH` entries for `mihomo` or `verge-mihomo` (with `.exe` on Windows) -> [`MihomoBinaryResolution::SystemPath`].
+/// 5. Platform standard installation paths (including `/opt/homebrew/bin/mihomo` on macOS) -> [`MihomoBinaryResolution::SystemPath`].
+#[must_use]
+pub fn resolve_mihomo_binary(configured: Option<&Path>) -> MihomoBinaryResolution {
     let env_bin = std::env::var_os(ENV_MIHOMO_BIN);
+    let sibling_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let env_path = std::env::var_os("PATH");
     let standard_paths: Vec<&Path> = STANDARD_INSTALL_PATHS.iter().map(Path::new).collect();
 
-    discover_mihomo_binary_with(
+    resolve_mihomo_binary_with(
         configured,
         env_bin.as_deref(),
+        sibling_dir.as_deref(),
         env_path.as_deref(),
         &standard_paths,
     )
 }
 
-fn discover_mihomo_binary_with(
+/// Discovers an executable Mihomo binary path according to [`resolve_mihomo_binary`] precedence.
+#[must_use]
+pub fn discover_mihomo_binary(configured: Option<&Path>) -> Option<PathBuf> {
+    resolve_mihomo_binary(configured).into_path()
+}
+
+fn resolve_mihomo_binary_with(
     configured: Option<&Path>,
     env_bin: Option<&OsStr>,
+    sibling_dir: Option<&Path>,
     env_path: Option<&OsStr>,
     standard_paths: &[&Path],
-) -> Option<PathBuf> {
+) -> MihomoBinaryResolution {
     if let Some(path) = configured
         && path.is_file()
     {
-        return Some(path.to_path_buf());
+        return MihomoBinaryResolution::Custom(path.to_path_buf());
     }
 
     if let Some(raw) = env_bin
@@ -55,7 +120,16 @@ fn discover_mihomo_binary_with(
     {
         let path = Path::new(raw);
         if path.is_file() {
-            return Some(path.to_path_buf());
+            return MihomoBinaryResolution::Custom(path.to_path_buf());
+        }
+    }
+
+    if let Some(dir) = sibling_dir {
+        for name in CANDIDATE_NAMES {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return MihomoBinaryResolution::Sidecar(candidate);
+            }
         }
     }
 
@@ -64,7 +138,7 @@ fn discover_mihomo_binary_with(
             for name in CANDIDATE_NAMES {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return MihomoBinaryResolution::SystemPath(candidate);
                 }
             }
         }
@@ -72,11 +146,11 @@ fn discover_mihomo_binary_with(
 
     for path in standard_paths {
         if path.is_file() {
-            return Some((*path).to_path_buf());
+            return MihomoBinaryResolution::SystemPath((*path).to_path_buf());
         }
     }
 
-    None
+    MihomoBinaryResolution::NotFound
 }
 
 #[cfg(test)]
@@ -122,10 +196,12 @@ mod tests {
     }
 
     #[test]
-    fn discovery_respects_precedence_order() {
+    fn discovery_respects_precedence_order_and_resolution_sources() {
         let dir = TestTempDir::new("precedence");
         let configured = touch(&dir.path().join("configured/mihomo.exe"));
         let env_bin = touch(&dir.path().join("env/mihomo.exe"));
+        let sibling_dir = dir.path().join("sibling-bin");
+        let sibling_bin = touch(&sibling_dir.join(CANDIDATE_NAMES[0]));
         let path_dir = dir.path().join("path-bin");
         let path_bin = touch(&path_dir.join(CANDIDATE_NAMES[1]));
         let standard_bin = touch(&dir.path().join("standard/verge-mihomo.exe"));
@@ -133,55 +209,105 @@ mod tests {
         let path_env = std::env::join_paths([&path_dir]).expect("join PATH");
         let standards = [standard_bin.as_path()];
 
-        // 1. Explicit configured path wins over everything.
-        assert_eq!(
-            discover_mihomo_binary_with(
-                Some(&configured),
-                Some(env_bin.as_os_str()),
-                Some(path_env.as_os_str()),
-                &standards,
-            ),
-            Some(configured.clone())
+        // 1. Explicit configured path wins over everything and reports Custom.
+        let res = resolve_mihomo_binary_with(
+            Some(&configured),
+            Some(env_bin.as_os_str()),
+            Some(&sibling_dir),
+            Some(path_env.as_os_str()),
+            &standards,
         );
+        assert_eq!(res, MihomoBinaryResolution::Custom(configured.clone()));
+        assert_eq!(res.path(), Some(configured.as_path()));
+        assert!(res.is_found());
 
-        // 2. Non-existent configured falls through to VERVE_MIHOMO_BIN.
+        // 2. Non-existent configured falls through to VERVE_MIHOMO_BIN (Custom).
         let missing = dir.path().join("missing/mihomo");
         assert_eq!(
-            discover_mihomo_binary_with(
+            resolve_mihomo_binary_with(
                 Some(&missing),
                 Some(env_bin.as_os_str()),
+                Some(&sibling_dir),
                 Some(path_env.as_os_str()),
                 &standards,
             ),
-            Some(env_bin)
+            MihomoBinaryResolution::Custom(env_bin)
         );
 
-        // 3. Missing env falls through to PATH lookup (finds verge-mihomo too).
+        // 3. Missing env falls through to sibling sidecar next to current_exe() (Sidecar).
         assert_eq!(
-            discover_mihomo_binary_with(
+            resolve_mihomo_binary_with(
                 None,
                 Some(OsStr::new("")),
+                Some(&sibling_dir),
                 Some(path_env.as_os_str()),
                 &standards,
             ),
-            Some(path_bin)
+            MihomoBinaryResolution::Sidecar(sibling_bin)
         );
 
-        // 4. Empty PATH falls through to standard install paths.
+        // 4. Missing sibling falls through to PATH lookup (SystemPath; finds verge-mihomo too).
         assert_eq!(
-            discover_mihomo_binary_with(None, None, Some(OsStr::new("")), &standards),
-            Some(standard_bin)
-        );
-
-        // 5. Directories do not count as files.
-        assert_eq!(
-            discover_mihomo_binary_with(
-                Some(dir.path()),
-                Some(OsString::from(dir.path()).as_os_str()),
+            resolve_mihomo_binary_with(
                 None,
-                &[dir.path()],
+                Some(OsStr::new("")),
+                None,
+                Some(path_env.as_os_str()),
+                &standards,
             ),
-            None
+            MihomoBinaryResolution::SystemPath(path_bin)
         );
+
+        // 5. Empty PATH falls through to standard install paths (SystemPath).
+        assert_eq!(
+            resolve_mihomo_binary_with(None, None, None, Some(OsStr::new("")), &standards),
+            MihomoBinaryResolution::SystemPath(standard_bin)
+        );
+
+        // 6. Directories do not count as files and resolve to NotFound.
+        let not_found = resolve_mihomo_binary_with(
+            Some(dir.path()),
+            Some(OsString::from(dir.path()).as_os_str()),
+            None,
+            None,
+            &[dir.path()],
+        );
+        assert_eq!(not_found, MihomoBinaryResolution::NotFound);
+        assert_eq!(not_found.path(), None);
+        assert!(!not_found.is_found());
+    }
+
+    #[test]
+    fn sibling_sidecar_prefers_primary_mihomo_name_over_verge_alias() {
+        let dir = TestTempDir::new("sibling-alias");
+        let sibling_dir = dir.path().join("app");
+        let alias_bin = touch(&sibling_dir.join(CANDIDATE_NAMES[1]));
+
+        assert_eq!(
+            resolve_mihomo_binary_with(None, None, Some(&sibling_dir), None, &[]),
+            MihomoBinaryResolution::Sidecar(alias_bin)
+        );
+
+        let primary_bin = touch(&sibling_dir.join(CANDIDATE_NAMES[0]));
+        assert_eq!(
+            resolve_mihomo_binary_with(None, None, Some(&sibling_dir), None, &[]),
+            MihomoBinaryResolution::Sidecar(primary_bin)
+        );
+    }
+
+    #[test]
+    fn resolution_serde_round_trip() {
+        let cases = [
+            MihomoBinaryResolution::Custom(PathBuf::from("C:/mihomo/mihomo.exe")),
+            MihomoBinaryResolution::Sidecar(PathBuf::from("C:/Verve/mihomo.exe")),
+            MihomoBinaryResolution::SystemPath(PathBuf::from("/usr/local/bin/mihomo")),
+            MihomoBinaryResolution::NotFound,
+        ];
+        for case in cases {
+            let json = serde_json::to_string(&case).expect("serialize resolution");
+            let parsed: MihomoBinaryResolution =
+                serde_json::from_str(&json).expect("deserialize resolution");
+            assert_eq!(parsed, case);
+        }
     }
 }

@@ -93,7 +93,7 @@ impl<K> Drop for TelemetryHubInner<K> {
 impl<K: ProxyKernel> LeaseReleaser for TelemetryHubInner<K> {
     fn release(&self, kind: TelemetryKind) {
         let should_clear_connections = {
-            let mut slots = self.slots.lock().expect("telemetry slots mutex poisoned");
+            let mut slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
             let slot = &mut slots[kind_index(kind)];
             slot.ref_count = slot.ref_count.saturating_sub(1);
             if slot.ref_count == 0 {
@@ -196,11 +196,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
     /// When the reference count transitions `0 -> 1`, a background task is spawned to open
     /// `kernel.open_telemetry(kind)` and publish updates into [`SnapshotStore`].
     pub fn acquire(&self, kind: TelemetryKind) -> TelemetryLease {
-        let mut slots = self
-            .inner
-            .slots
-            .lock()
-            .expect("telemetry slots mutex poisoned");
+        let mut slots = self.inner.slots.lock().unwrap_or_else(|p| p.into_inner());
         let slot = &mut slots[kind_index(kind)];
         slot.ref_count += 1;
 
@@ -232,11 +228,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
 
     /// Returns the active lease reference count for `kind`.
     pub fn ref_count(&self, kind: TelemetryKind) -> usize {
-        self.inner
-            .slots
-            .lock()
-            .expect("telemetry slots mutex poisoned")[kind_index(kind)]
-        .ref_count
+        self.inner.slots.lock().unwrap_or_else(|p| p.into_inner())[kind_index(kind)].ref_count
     }
 
     /// Cancels all active telemetry stream tasks and awaits their termination.
@@ -244,11 +236,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
         self.inner.root_token.cancel();
 
         let tasks: Vec<JoinHandle<()>> = {
-            let mut slots = self
-                .inner
-                .slots
-                .lock()
-                .expect("telemetry slots mutex poisoned");
+            let mut slots = self.inner.slots.lock().unwrap_or_else(|p| p.into_inner());
             slots
                 .iter_mut()
                 .filter_map(|slot| {

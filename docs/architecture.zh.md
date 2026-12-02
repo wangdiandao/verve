@@ -162,30 +162,34 @@ flowchart BT
 
 ```text
 crates/verve-app/src/
-├── main.rs                  # 入口：单实例检查、日志初始化、组合根装配
-├── bootstrap.rs             # Tokio 运行时 + AppCoordinator + GPUI 桥接装配
+├── main.rs                  # 入口：Windows GUI 子系统标记，委托 bootstrap 启动
+├── bootstrap.rs             # 单实例锁与深链转发、PowerNetMonitor、Tokio + GPUI 桥接装配
 ├── bridge/
 │   ├── store.rs             # UiStore：按域持有 Arc<*Slice> 与 Revision 订阅
-│   ├── commands.rs          # 命令派发辅助与异步结果回流（Toast / Error 映射）
+│   ├── commands.rs          # CommandDispatcher 异步派发封装与 Toast / Error 回流
 │   └── telemetry_lease.rs   # RAII TelemetryLease 封装（Entity Drop 自动退订）
 ├── shell/
-│   ├── window.rs            # 主窗口根视图（TitleBar + NavRail/Drawer + Outlet）
-│   ├── nav.rs               # 声明式 RouteDescriptor 注册表
-│   ├── sheet_host.rs        # 统一右侧抽屉 (SideSheet) 与确认弹窗宿主
-│   └── tray.rs              # 常驻托盘控制器（独立于主窗口存活）
+│   ├── window.rs            # 主窗口根视图（40px TitleBar + 196px NavRail + Outlet + 窗口几何持久化）
+│   ├── nav.rs               # 声明式 RouteDescriptor 注册表与图标字节缓存
+│   ├── sheet_host.rs        # 位于 TitleBar 下方的 SideSheetHost、ConfirmDialogHost 与 ModalDialogHost
+│   ├── update_dialog.rs     # 应用内更新弹窗（CHANGELOG 展示、跳过/稍后/下载进度与 NSIS 安装触发）
+│   ├── os_open.rs           # 委托 verve-sys 的安全 OS 文件/链接打开器
+│   └── tray.rs              # 常驻 TrayController（支持动态配置与主策略组出口子菜单）
 └── features/                # 各功能域完全自治，互不依赖
-    ├── overview/            # 概览页（View Entity + 局部状态 + 卡片子模块）
-    ├── proxies/             # 代理页（分组列表 + 响应式节点网格 + Provider 抽屉）
-    ├── profiles/            # 配置页（导入栏 + 卡片列表 + 编辑器/覆写抽屉）
+    ├── profile_metrics.rs   # 纯函数流量配额与到期时间共享格式化辅助
+    ├── overview/            # mod, status_bar, network_card, profile_card, traffic_card, terminal_proxy
+    ├── proxies/             # mod, model, group_card, providers_sheet
+    ├── profiles/            # mod, card, detail_sheet, import_sheet, meta_sheet, editor_sheet/
     ├── activity/            # 活动排障中心（Tab: connections / rules / logs）
-    │   ├── connections.rs   # 连接表 + 右键一键加规则抽屉
-    │   ├── rules.rs         # 规则搜索 + Rule Providers 面板
-    │   └── logs.rs          # 日志流 + 过滤/暂停/复制
-    └── settings/            # 设置页（左分类 + 右表单，按子域拆分为独立小文件）
-        ├── network.rs       # 系统代理 / TUN / 服务模式 / 端口 / LAN / IPv6
-        ├── kernel.rs        # DNS / 统一延迟 / 全局覆写 / GeoData / 外部控制
-        ├── general.rs       # 主题 / 语言 / 自启 / 静默 / 托盘 / 终端环境变量
-        └── maintenance.rs   # 备份同步 / 目录 / 诊断 / 更新 / 重置
+    │   ├── connections/     # mod, model, row, detail_sheet, quick_rule_sheet
+    │   ├── rules.rs         # 虚拟滚动规则搜索 + Rule Providers 面板
+    │   └── logs.rs          # 等宽实时日志流 + 过滤/暂停/复制/导出
+    └── settings/            # 顶部水平 4 分类标签栏 + 渐进式披露子表单
+        ├── validators.rs    # 纯表单校验、草稿投影与 CSPRNG 密钥生成重导出
+        ├── network.rs       # 入站端口 / 默认绕过 / 代理守卫 / TUN / 特权服务模式
+        ├── kernel.rs        # 日志级别 / 统一延迟 / DNS 覆写 / GeoData / 外部 TCP 控制器
+        ├── general.rs       # 主题 / 动态色 / 语言 / 自启 / 静默 / 热键 / 退出确认
+        └── maintenance.rs   # 本地备份与 WebDAV 抽屉 / 日志清理 / 目录 / 诊断 / 关于（含更新与重置）
 ```
 
 ### UI 解耦约束（工程红线）
@@ -210,12 +214,13 @@ crates/verve-app/src/
 
 ### 5.1 状态管理、并发与双域持久化 (`verve-core` & `verve-config`)
 
-- **单写者 CQRS (`AppCoordinator`)**：所有来自 UI、托盘、全局热键、定时任务与 OS 事件的写请求均封装为 `AppCommand` 投递至有界 `mpsc` 通道；配置编译、内核重载、网络接管严格串行执行；耗时纯 I/O 任务（订阅下载、节点批量测速、WebDAV 传输、GeoData 更新）在 `CancellationToken` 约束下并发派生，结果通过内部事件回流合并。
+- **单写者 CQRS (`AppCoordinator`)**：按领域拆分为 `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` 与 `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`。所有来自 UI、托盘、全局热键、定时任务与 OS 事件的写请求均封装为 `AppCommand` 投递至有界 `mpsc` 通道；配置编译、事务式内核重载（失败自动回滚 `last_known_good.yaml`）与网络接管严格串行执行；耗时 I/O 任务（订阅下载、节点批量测速、WebDAV 传输、更新检测）在 `CancellationToken` 约束下并发派生，结果通过内部完成事件回流合并。
+- **开机自启与内核崩溃看门狗**：`MihomoCoordinatorBuilder::spawn_or_idle()` 使用支持动态路径更新的 `DynamicMihomoKernel`，启动时异步探测 `verve-service`，若存在激活配置则自动拉起内核；周期看门狗检测到内核异常退出时立即恢复 OS 系统代理（避免断网黑洞），同时保留用户期望的 `syncable.system_proxy_enabled` 配置意图。
 - **双域配置隔离与版本迁移 (`verve-config`)**：
-  - **可同步域 (`SyncableConfig`, `settings.toml`)**：代理策略、DNS 覆写策略、订阅与覆写源文件、外观/语言/热键偏好。备份与 WebDAV 仅同步此域，杜绝跨操作系统本机配置污染。
-  - **本机环境域 (`LocalMachineConfig`, `local.toml`)**：窗口几何、本机内核路径、服务模式状态、TUN 网卡偏好、开机自启开关。
+  - **可同步域 (`SyncableConfig`, `settings.toml`)**：代理策略（含默认绕过列表、系统代理守卫、TUN/系统代理互斥策略）、DNS 覆写策略、订阅与覆写源文件及官网链接、外观/语言/热键偏好。备份与 WebDAV 仅同步此域，杜绝跨操作系统本机配置污染。
+  - **本机环境域 (`LocalMachineConfig`, `local.toml`)**：持久化窗口几何尺寸、本机内核路径、服务模式状态、TUN 网卡偏好、开机自启与静默启动开关。
   - **运行元数据 (`state.db`, SQLite WAL)**：订阅流量与到期记录、各配置的节点选择记忆、延迟缓存。
-  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`。`verve-config` v1 向前迁移管线会对未知未来版本返回 `ConfigError::UnsupportedSchemaVersion`，在升级 `settings.toml` / `local.toml` 前原子生成 `.v<old>.bak` 预迁移备份，并通过 SQLite `PRAGMA user_version` 管理 `state.db` 架构迁移。
+  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`；统一的 `APP_ID` 与默认数据目录（`ConfigManager::default_data_dir()`）收敛在 `verve-config` 中。`verve-config` v1 向前迁移管线会对未知未来版本返回 `ConfigError::UnsupportedSchemaVersion`，在升级 `settings.toml` / `local.toml` 前原子生成 `.v<old>.bak` 预迁移备份，并通过 SQLite `PRAGMA user_version` 管理 `state.db` 架构迁移。
 
 ### 5.2 可插拔不可变配置编译管线 (`verve-compiler`)
 
@@ -265,16 +270,18 @@ sequenceDiagram
     App-->>Core: 后续业务控制与遥测直连 Mihomo Control Pipe
 ```
 
-- **通道鉴权**：Windows Named Pipe 配置严格 SDDL，Unix Domain Socket 限制权限 `0600` + `SO_PEERCRED`/`LOCAL_PEERCRED`。
-- **防僵尸保障**：Windows 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，Linux 使用 `PR_SET_PDEATHSIG` / pidfd，macOS 进程组回收；启动时清理遗留状态。
-- **Linux 免常驻路径**：除 `systemd` 服务外，支持检测与引导配置 `cap_net_admin,cap_net_bind_service+ep`（`setcap`），无需常驻守护进程即可启用 TUN。
+- **三平台服务架构（`verve-service/src/platform/{windows,macos,linux}.rs`）**：各平台默认端点（Windows `\\.\pipe\verve-service`、macOS `/var/run/verve/verve-service.sock`、Linux `/run/verve/verve-service.sock`）、对端鉴权策略与 SCM/launchd/systemd 生命周期封装在独立平台模块中。
+- **通道与二进制安全**：Windows Named Pipe 配置严格 SDDL；Unix Domain Socket 使用 `0660`/`0666` 配合 `SO_PEERCRED`/`LOCAL_PEERCRED` 交互式本地用户校验；`allowlist.rs` 拒绝未通过 `--allow-sha256` 钉选的普通用户可写目录内内核二进制，阻断本地提权（LPE）。
+- **防僵尸保障**：Windows 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，Linux 使用 `PR_SET_PDEATHSIG` + `setpgid`，macOS 使用 `setpgid` 与进程组回收；启动时清理遗留状态。
+- **Linux 免常驻路径**：`verve_sys::check_tun_capability` 通过 `getcap` 检测 `cap_net_admin,cap_net_bind_service+ep`，支持无需常驻守护进程启用 TUN。
 - **协议稳定**：`verve-protocol` 仅保留 `Handshake` / `StartKernel` / `StopKernel` / `RestartKernel` / `QueryStatus` / `ReadStderrTail` 六类原语，主程序常规升级无需重装服务。已冻结的 `v1` 线缆契约（版本边界、枚举判别值、字段顺序与错误码）详见 [`crates/verve-protocol/CONTRACT_V1.md`](../crates/verve-protocol/CONTRACT_V1.md)。
 
 ### 5.5 网络接管、自愈与系统集成 (`verve-sys`)
 
-- **代理接管状态机与异常自愈**：开启系统代理或 TUN 前持久化原始系统代理快照；写入运行标记文件，若检测到上次异常崩溃残留本地代理指向，下次启动自动校验并恢复。
-- **电源与网络拓扑监听**：跨平台监听休眠唤醒与物理网卡切换（Windows `WM_POWERBROADCAST` + `NotifyIpInterfaceChange`、macOS `NSWorkspace` + `SCDynamicStore`、Linux `zbus` + Netlink），发射 `OsEvent::{WakeUp, NetworkChanged}` 触发内核健康检查与 TUN/DNS 刷新。
-- **托盘常驻与窗口解耦**：Windows/macOS 使用 `tray-icon`（macOS 严格在主线程操作），Linux 使用纯 D-Bus `ksni`（零 GTK 依赖）；关闭主窗口仅销毁 GPUI 窗口释放渲染资源，托盘点击瞬间重建窗口并直接挂载当前 `AppSnapshot`。
+- **三平台模块目录（`verve-sys/src/platform/{windows,macos,linux}/`）**：将 `tray`、`hotkey`、`instance`、`netinfo`、`power_net`、`shell_open` 与 `elevation` 的平台实现完全收敛在 `platform/` 子树中，对外暴露统一 Trait 与 `PlatformCapabilities::current()`。
+- **代理接管状态机、默认绕过与系统代理守卫**：开启系统代理前持久化原始系统代理快照并写入异常恢复标记文件；按平台自动合并默认绕过列表（`use_default_bypass`），周期检测并修复外部篡改（`sysproxy_guard_enabled`），支持开启 TUN 时自动关闭系统代理（`auto_disable_sysproxy_on_tun`）。
+- **电源、网络拓扑与深链监听**：`PowerNetMonitor` 监听 Windows `WM_POWERBROADCAST` + `NotifyIpInterfaceChange`（macOS / Linux 保留对应平台模块边界），发射 `OsEvent::{WakeUp, NetworkChanged}`；`SingleInstanceGuard` + `ActivationListener` 支持将二次启动的 `clash://` 与 `clash-verge://` 深度链接转发至主实例。
+- **富交互常驻托盘与窗口解耦**：Windows/macOS 使用 `tray-icon`（Windows 采用隐藏消息窗口防止关停死锁，macOS 严格在主线程操作），Linux 使用纯 D-Bus `ksni`（零 GTK 依赖）；支持动态「配置」与「出口节点」子菜单及「重启内核」快捷操作，关闭主窗口立即释放渲染资源。
 
 <a id="core-extension-contracts"></a>
 
@@ -336,9 +343,9 @@ pub trait BackupBackend: Send + Sync + 'static {
 | **UI 与 Material 3 体系** | `gpui` + `gpui-base` + `gpui-material` | `verve-ui-kit` 主题 Token、少量业务复合件与 Canvas 流量图 |
 | **原生代码编辑器** | 抽取 `gpui-component` 基于 `gpui-base` 的 `Editor` 核心 + `ropey` + `tree-sitter`（YAML / JS） | `verve-editor`：M3 配色桥接、Mihomo 静态补全与编译诊断渲染 |
 | **异步并发与切片共享** | `tokio` + `tokio-util` (`CancellationToken`) + `async-channel` + `arc-swap` | 分域 `Revision` 切片投影与 `TelemetryLease` RAII 租约 |
-| **本地 IPC 与管道通信** | `interprocess` + `hyper` + `hyper-util` + `tokio-tungstenite` + `postcard` | 对端凭据鉴权、IPC 帧封装与 Named Pipe / UDS 传输适配 |
+| **本地 IPC 与管道通信** | `tokio`（Named Pipe / UDS）+ `hyper` + `hyper-util` + `tokio-tungstenite` + `postcard` | 对端凭据鉴权、IPC 帧封装与 Named Pipe / UDS 传输适配 |
 | **特权服务管理** | `service-manager` + `windows-service` | 极简 `verve-service` 白名单校验与防僵尸托管循环 |
-| **系统代理与 OS 集成** | `sysproxy`、`tray-icon` / `ksni`、`auto-launch`、`global-hotkey`、`single-instance`、`notify-debouncer-mini` | 代理接管快照与异常自愈、跨平台 `TrayAdapter`、`OsEvent` 归一化 |
+| **系统代理与 OS 集成** | `sysproxy`、`tray-icon` / `ksni`、`auto-launch`、`single-instance`、`windows-sys` / `libc` | 代理接管快照与异常自愈、安全 OS 打开/提权、Win32 热键与电源/网络监听、统一 `TrayBackend`、`OsEvent` 归一化 |
 | **配置与持久化** | `serde_yaml_ng` + `toml` + `rusqlite` (bundled WAL) + `tempfile` + `directories` | 双域配置 Schema、版本迁移与原子落盘 |
 | **JS 覆写沙箱** | `rquickjs` (QuickJS-NG) | `ScriptEngine` 内存/超时沙箱隔离与日志捕获 |
 | **订阅拉取与加密同步** | `reqwest`（HTTP / WebDAV）+ `quick-xml` + `argon2` + `aes-gcm` + `zip` | `BackupBackend` 实现与同步域加密归档 |

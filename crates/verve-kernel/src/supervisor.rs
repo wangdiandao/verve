@@ -18,6 +18,10 @@ use crate::KernelError;
 /// Default maximum number of stderr lines retained in memory per supervised kernel.
 const DEFAULT_STDERR_CAPACITY: usize = 256;
 
+/// Windows process creation flag suppressing console window flashes on child spawn.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Bounded ring buffer of trailing stderr lines.
 #[derive(Debug)]
 struct StderrRingBuffer {
@@ -122,7 +126,6 @@ mod windows_job {
 
 /// Process supervisor strategy selected via static enum dispatch.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 pub enum KernelSupervisor {
     /// Spawns and supervises the kernel directly as an unprivileged child process.
     Direct(DirectProcessSupervisor),
@@ -177,14 +180,21 @@ impl KernelSupervisor {
     }
 }
 
-/// Direct unprivileged child-process supervisor with bounded stderr capture and anti-orphan cleanup.
 #[derive(Debug)]
-pub struct DirectProcessSupervisor {
+struct DirectProcessInner {
     child: Mutex<Option<Child>>,
     stderr_ring: Arc<Mutex<StderrRingBuffer>>,
     stderr_task: Option<JoinHandle<()>>,
     #[cfg(windows)]
     job: Option<windows_job::KillOnCloseJob>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+/// Direct unprivileged child-process supervisor with bounded stderr capture and anti-orphan cleanup.
+#[derive(Debug)]
+pub struct DirectProcessSupervisor {
+    inner: Box<DirectProcessInner>,
 }
 
 impl Default for DirectProcessSupervisor {
@@ -202,11 +212,15 @@ impl DirectProcessSupervisor {
     /// Creates a new direct process supervisor retaining at most `stderr_capacity` stderr lines.
     pub fn with_stderr_capacity(stderr_capacity: usize) -> Self {
         Self {
-            child: Mutex::new(None),
-            stderr_ring: Arc::new(Mutex::new(StderrRingBuffer::new(stderr_capacity))),
-            stderr_task: None,
-            #[cfg(windows)]
-            job: None,
+            inner: Box::new(DirectProcessInner {
+                child: Mutex::new(None),
+                stderr_ring: Arc::new(Mutex::new(StderrRingBuffer::new(stderr_capacity))),
+                stderr_task: None,
+                #[cfg(windows)]
+                job: None,
+                #[cfg(unix)]
+                pgid: None,
+            }),
         }
     }
 
@@ -242,9 +256,12 @@ impl DirectProcessSupervisor {
         }
 
         self.cleanup_finished_tasks().await;
-        if let Ok(mut ring) = self.stderr_ring.lock() {
-            ring.lines.clear();
-        }
+        self.inner
+            .stderr_ring
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lines
+            .clear();
 
         let mut cmd = Command::new(bin_path);
         cmd.args(args)
@@ -254,6 +271,40 @@ impl DirectProcessSupervisor {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `setpgid` and `prctl(PR_SET_PDEATHSIG, SIGTERM)` are async-signal-safe
+            // and prevent orphaned child/descendant processes if Verve exits unexpectedly.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child into its own
+            // process group so `stop`/`Drop` can terminate the entire subtree cleanly on macOS.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
         let mut child = cmd.spawn().map_err(KernelError::ProcessSpawn)?;
         let pid = child.id().ok_or_else(|| {
             KernelError::ProcessSpawn(std::io::Error::other("spawned child process has no PID"))
@@ -261,7 +312,7 @@ impl DirectProcessSupervisor {
 
         #[cfg(windows)]
         {
-            self.job = child.raw_handle().and_then(|handle| {
+            self.inner.job = child.raw_handle().and_then(|handle| {
                 match windows_job::KillOnCloseJob::attach(handle) {
                     Ok(job) => Some(job),
                     Err(err) => {
@@ -276,28 +327,49 @@ impl DirectProcessSupervisor {
             });
         }
 
+        #[cfg(unix)]
+        {
+            self.inner.pgid = i32::try_from(pid).ok();
+        }
+
         if let Some(stderr) = child.stderr.take() {
-            let ring = Arc::clone(&self.stderr_ring);
-            self.stderr_task = Some(tokio::spawn(async move {
+            let ring = Arc::clone(&self.inner.stderr_ring);
+            self.inner.stderr_task = Some(tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Ok(mut guard) = ring.lock() {
-                        guard.push_line(line);
-                    }
+                    ring.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push_line(line);
                 }
             }));
         }
 
-        *self.child.get_mut().expect("child mutex poisoned") = Some(child);
+        *self.inner.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
         Ok(pid)
     }
 
     /// Stops the supervised child process and waits for it and its stderr reader to exit.
     pub async fn stop(&mut self) -> Result<(), KernelError> {
-        let maybe_child = self.child.get_mut().expect("child mutex poisoned").take();
+        let maybe_child = self
+            .inner
+            .child
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+
+        #[cfg(unix)]
+        let pgid = self.inner.pgid.take();
+
         if let Some(mut child) = maybe_child
             && child.try_wait()?.is_none()
         {
+            #[cfg(unix)]
+            if let Some(pgid) = pgid {
+                // SAFETY: Signaling the isolated child process group `-pgid` terminates descendants.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGTERM);
+                }
+            }
             if let Err(err) = child.kill().await
                 && err.kind() != std::io::ErrorKind::InvalidInput
             {
@@ -310,7 +382,7 @@ impl DirectProcessSupervisor {
         {
             // Closing the kill-on-close Job Object before awaiting stderr EOF terminates any
             // descendant processes that may have inherited the stderr pipe handle.
-            self.job = None;
+            self.inner.job = None;
         }
         self.cleanup_finished_tasks().await;
         Ok(())
@@ -318,7 +390,7 @@ impl DirectProcessSupervisor {
 
     /// Returns the OS process ID if the child process is still alive.
     pub fn pid(&self) -> Option<u32> {
-        let mut guard = self.child.lock().expect("child mutex poisoned");
+        let mut guard = self.inner.child.lock().unwrap_or_else(|p| p.into_inner());
         let exited = {
             let child = guard.as_mut()?;
             matches!(child.try_wait(), Ok(Some(_)) | Err(_))
@@ -337,14 +409,15 @@ impl DirectProcessSupervisor {
 
     /// Returns up to `max_lines` trailing stderr lines ordered oldest-to-newest.
     pub fn stderr_tail(&self, max_lines: usize) -> Vec<String> {
-        self.stderr_ring
+        self.inner
+            .stderr_ring
             .lock()
-            .expect("stderr ring mutex poisoned")
+            .unwrap_or_else(|p| p.into_inner())
             .tail(max_lines)
     }
 
     async fn cleanup_finished_tasks(&mut self) {
-        if let Some(mut task) = self.stderr_task.take()
+        if let Some(mut task) = self.inner.stderr_task.take()
             && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
                 .await
                 .is_err()
@@ -357,12 +430,23 @@ impl DirectProcessSupervisor {
 
 impl Drop for DirectProcessSupervisor {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
+        #[cfg(unix)]
+        if let Some(pgid) = self.inner.pgid.take() {
+            // SAFETY: Terminate isolated child process group on supervisor drop.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        if let Some(mut child) = self
+            .inner
+            .child
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
         {
             let _ = child.start_kill();
         }
-        if let Some(task) = self.stderr_task.take() {
+        if let Some(task) = self.inner.stderr_task.take() {
             task.abort();
         }
     }
@@ -410,8 +494,7 @@ pub trait ServiceIpcClient: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, KernelError>> + Send + 'a>>;
 }
 
-/// Supervisor that delegates privileged kernel execution over local IPC to `verve-service`.
-pub struct DaemonIpcSupervisor {
+struct DaemonIpcInner {
     client: Option<Arc<dyn ServiceIpcClient>>,
     kernel_id: String,
     ctrl_endpoint: String,
@@ -420,14 +503,19 @@ pub struct DaemonIpcSupervisor {
     cached_stderr: Mutex<Vec<String>>,
 }
 
+/// Supervisor that delegates privileged kernel execution over local IPC to `verve-service`.
+pub struct DaemonIpcSupervisor {
+    inner: Box<DaemonIpcInner>,
+}
+
 impl fmt::Debug for DaemonIpcSupervisor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonIpcSupervisor")
-            .field("configured", &self.client.is_some())
-            .field("kernel_id", &self.kernel_id)
-            .field("ctrl_endpoint", &self.ctrl_endpoint)
-            .field("running", &self.running)
-            .field("pid", &self.pid)
+            .field("configured", &self.inner.client.is_some())
+            .field("kernel_id", &self.inner.kernel_id)
+            .field("ctrl_endpoint", &self.inner.ctrl_endpoint)
+            .field("running", &self.inner.running)
+            .field("pid", &self.inner.pid)
             .finish()
     }
 }
@@ -442,12 +530,14 @@ impl DaemonIpcSupervisor {
     /// Creates an unconfigured daemon supervisor whose operations return [`KernelError::ServiceUnavailable`].
     pub fn unconfigured() -> Self {
         Self {
-            client: None,
-            kernel_id: String::from("mihomo"),
-            ctrl_endpoint: String::new(),
-            running: false,
-            pid: None,
-            cached_stderr: Mutex::new(Vec::new()),
+            inner: Box::new(DaemonIpcInner {
+                client: None,
+                kernel_id: String::from("mihomo"),
+                ctrl_endpoint: String::new(),
+                running: false,
+                pid: None,
+                cached_stderr: Mutex::new(Vec::new()),
+            }),
         }
     }
 
@@ -458,23 +548,25 @@ impl DaemonIpcSupervisor {
         ctrl_endpoint: impl Into<String>,
     ) -> Self {
         Self {
-            client: Some(client),
-            kernel_id: kernel_id.into(),
-            ctrl_endpoint: ctrl_endpoint.into(),
-            running: false,
-            pid: None,
-            cached_stderr: Mutex::new(Vec::new()),
+            inner: Box::new(DaemonIpcInner {
+                client: Some(client),
+                kernel_id: kernel_id.into(),
+                ctrl_endpoint: ctrl_endpoint.into(),
+                running: false,
+                pid: None,
+                cached_stderr: Mutex::new(Vec::new()),
+            }),
         }
     }
 
     /// Returns the logical kernel identifier passed to the remote service.
     pub fn kernel_id(&self) -> &str {
-        &self.kernel_id
+        &self.inner.kernel_id
     }
 
     /// Returns the control endpoint string configured for this supervisor, if non-empty.
     pub fn ctrl_endpoint(&self) -> Option<&str> {
-        (!self.ctrl_endpoint.is_empty()).then_some(self.ctrl_endpoint.as_str())
+        (!self.inner.ctrl_endpoint.is_empty()).then_some(self.inner.ctrl_endpoint.as_str())
     }
 
     /// Delegates kernel startup to the remote `verve-service` over IPC.
@@ -485,49 +577,54 @@ impl DaemonIpcSupervisor {
         config_path: &Path,
     ) -> Result<u32, KernelError> {
         let client = self
+            .inner
             .client
             .as_ref()
             .ok_or(KernelError::ServiceUnavailable)?;
         let pid = client
             .start_remote(
-                &self.kernel_id,
+                &self.inner.kernel_id,
                 bin_path,
                 work_dir,
                 config_path,
-                &self.ctrl_endpoint,
+                &self.inner.ctrl_endpoint,
             )
             .await?;
-        self.running = true;
-        self.pid = Some(pid);
-        if let Ok(mut guard) = self.cached_stderr.lock() {
-            guard.clear();
-        }
+        self.inner.running = true;
+        self.inner.pid = Some(pid);
+        self.inner
+            .cached_stderr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         Ok(pid)
     }
 
     /// Delegates stopping the remote kernel process to `verve-service`.
     pub async fn stop(&mut self) -> Result<(), KernelError> {
         let client = self
+            .inner
             .client
             .as_ref()
             .ok_or(KernelError::ServiceUnavailable)?;
         client.stop_remote().await?;
-        self.running = false;
-        self.pid = None;
+        self.inner.running = false;
+        self.inner.pid = None;
         Ok(())
     }
 
     /// Refreshes cached running/PID status from the remote daemon.
     pub async fn refresh_status(&mut self) -> Result<RemoteKernelStatus, KernelError> {
         let client = self
+            .inner
             .client
             .as_ref()
             .ok_or(KernelError::ServiceUnavailable)?;
         let status = client.query_remote_status().await?;
-        self.running = status.running;
-        self.pid = status.pid;
+        self.inner.running = status.running;
+        self.inner.pid = status.pid;
         if let Some(endpoint) = &status.ctrl_endpoint {
-            self.ctrl_endpoint = endpoint.clone();
+            self.inner.ctrl_endpoint = endpoint.clone();
         }
         Ok(status)
     }
@@ -535,24 +632,27 @@ impl DaemonIpcSupervisor {
     /// Fetches up to `max_lines` trailing stderr lines from the remote daemon and updates cache.
     pub async fn fetch_stderr_tail(&self, max_lines: usize) -> Result<Vec<String>, KernelError> {
         let client = self
+            .inner
             .client
             .as_ref()
             .ok_or(KernelError::ServiceUnavailable)?;
         let lines = client.read_remote_stderr_tail(max_lines).await?;
-        if let Ok(mut guard) = self.cached_stderr.lock() {
-            *guard = lines.clone();
-        }
+        *self
+            .inner
+            .cached_stderr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = lines.clone();
         Ok(lines)
     }
 
     /// Returns the cached OS process ID if the remote kernel is thought to be running.
     pub fn pid(&self) -> Option<u32> {
-        self.pid
+        self.inner.pid
     }
 
     /// Returns the cached running state from the last `start`, `stop`, or `refresh_status`.
     pub fn is_running(&self) -> bool {
-        self.running
+        self.inner.running
     }
 
     /// Returns up to `max_lines` cached trailing stderr lines fetched via [`Self::fetch_stderr_tail`].
@@ -561,9 +661,10 @@ impl DaemonIpcSupervisor {
             return Vec::new();
         }
         let guard = self
+            .inner
             .cached_stderr
             .lock()
-            .expect("cached stderr mutex poisoned");
+            .unwrap_or_else(|p| p.into_inner());
         let skip = guard.len().saturating_sub(max_lines);
         guard.iter().skip(skip).cloned().collect()
     }

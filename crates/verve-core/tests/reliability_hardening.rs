@@ -1,0 +1,1109 @@
+//! Integration tests for Wave 2 CVR daily-driver reliability hardening:
+//! - Non-blocking `AppCoordinator::run_loop` during slow delay tests & remote subscription fetches
+//! - Clearing stale SQLite delay cache on probe timeout
+//! - Live kernel crash watchdog restoring OS system proxy while preserving desired intent
+//! - Transactional config reloads & profile refresh with real `last_known_good.yaml` rollback
+//! - System Proxy Guard re-applying drifted OS proxy + OS-aware default bypass + WakeUp recovery
+//! - `mixed_port` bindability precheck, fast `PATCH /configs` mode switch, `clash://` deep-link
+//!   import with CVR headers, `--allow-sha256` service installation, `spawn_or_idle` dynamic binary
+//!   path updates, and boot auto-start / `bootstrap_runtime`.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use verve_compiler::CompilerPipeline;
+use verve_config::{ConfigManager, ProfileSource};
+use verve_core::{
+    AppCoordinator, CoordinatorConfig, CoreError, FetchOptions, FetchedSubscription,
+    FetchedSubscriptionDetails, MihomoCoordinatorBuilder, ServiceControlAction,
+    ServiceControlBackend, SubscriptionFetcher,
+};
+use verve_kernel::{
+    ConfigDiagnostic, ControlEndpoint, DaemonIpcSupervisor, DirectProcessSupervisor,
+    KernelCapabilities, KernelError, KernelSupervisor, ProviderKind, ProxyGroup, ProxyGroupKind,
+    ProxyKernel, ProxyMode, ProxyNode, ProxyTopology, RemoteKernelStatus, RuleSnapshot,
+    ServiceIpcClient, TelemetryKind, TelemetryStream,
+};
+use verve_sync::sha256_hex;
+use verve_sys::{
+    InMemorySystemProxyBackend, OsEvent, OsEventBus, SystemProxyBackend, SystemProxySnapshot,
+    default_sysproxy_bypass,
+};
+
+#[derive(Default)]
+struct ReliabilityKernelState {
+    topology: Mutex<ProxyTopology>,
+    fail_next_reload: AtomicBool,
+    reload_calls: AtomicUsize,
+    set_mode_calls: Mutex<Vec<ProxyMode>>,
+    delay_gate: Option<watch::Receiver<bool>>,
+    delay_started: Option<watch::Sender<bool>>,
+    delays: Mutex<BTreeMap<String, Result<u16, String>>>,
+}
+
+#[derive(Clone)]
+struct ReliabilityMockKernel {
+    state: Arc<ReliabilityKernelState>,
+}
+
+impl ReliabilityMockKernel {
+    fn new() -> Self {
+        let mut nodes = BTreeMap::new();
+        for name in ["hk-01", "jp-timeout"] {
+            nodes.insert(
+                name.to_owned(),
+                ProxyNode {
+                    name: name.to_owned(),
+                    protocol: "vless".into(),
+                    udp: true,
+                    latest_delay_ms: None,
+                    alive: true,
+                },
+            );
+        }
+        let topology = ProxyTopology {
+            groups: vec![ProxyGroup {
+                name: "Proxy".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-01".into()),
+                fixed: None,
+                all: vec!["hk-01".into(), "jp-timeout".into()],
+                hidden: false,
+            }],
+            nodes,
+        };
+        let mut delays = BTreeMap::new();
+        delays.insert("hk-01".into(), Ok(42));
+        delays.insert("jp-timeout".into(), Err("timeout".into()));
+
+        Self {
+            state: Arc::new(ReliabilityKernelState {
+                topology: Mutex::new(topology),
+                fail_next_reload: AtomicBool::new(false),
+                reload_calls: AtomicUsize::new(0),
+                set_mode_calls: Mutex::new(Vec::new()),
+                delay_gate: None,
+                delay_started: None,
+                delays: Mutex::new(delays),
+            }),
+        }
+    }
+
+    fn with_delay_gate(
+        delay_started: watch::Sender<bool>,
+        delay_gate: watch::Receiver<bool>,
+    ) -> Self {
+        let base = Self::new();
+        let mut inner = ReliabilityKernelState {
+            topology: Mutex::new(base.state.topology.lock().unwrap().clone()),
+            fail_next_reload: AtomicBool::new(false),
+            reload_calls: AtomicUsize::new(0),
+            set_mode_calls: Mutex::new(Vec::new()),
+            delay_gate: Some(delay_gate),
+            delay_started: Some(delay_started),
+            delays: Mutex::new(base.state.delays.lock().unwrap().clone()),
+        };
+        inner
+            .delays
+            .get_mut()
+            .unwrap()
+            .insert("hk-01".into(), Ok(35));
+        Self {
+            state: Arc::new(inner),
+        }
+    }
+}
+
+impl ProxyKernel for ReliabilityMockKernel {
+    fn capabilities(&self) -> KernelCapabilities {
+        KernelCapabilities::default()
+    }
+
+    async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+        Ok(())
+    }
+
+    async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+        self.state.reload_calls.fetch_add(1, Ordering::SeqCst);
+        if self.state.fail_next_reload.swap(false, Ordering::SeqCst) {
+            return Err(KernelError::Protocol(
+                "simulated kernel reload failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn set_mode(&self, mode: ProxyMode) -> Result<(), KernelError> {
+        self.state.set_mode_calls.lock().unwrap().push(mode);
+        Ok(())
+    }
+
+    async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+        Ok(self.state.topology.lock().unwrap().clone())
+    }
+
+    async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn test_delay(
+        &self,
+        name: &str,
+        _url: &str,
+        _timeout: Duration,
+    ) -> Result<u16, KernelError> {
+        if let Some(ref started) = self.state.delay_started {
+            let _ = started.send(true);
+        }
+        if let Some(ref gate) = self.state.delay_gate {
+            let mut rx = gate.clone();
+            let _ = rx.wait_for(|&open| open).await;
+        }
+        let res = self.state.delays.lock().unwrap().get(name).cloned();
+        match res {
+            Some(Ok(ms)) => Ok(ms),
+            Some(Err(msg)) => Err(KernelError::Protocol(msg)),
+            None => Err(KernelError::Timeout),
+        }
+    }
+
+    async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+        Ok(RuleSnapshot::default())
+    }
+
+    async fn update_provider(&self, _kind: ProviderKind, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn open_telemetry(&self, _kind: TelemetryKind) -> Result<TelemetryStream, KernelError> {
+        Ok(Box::pin(futures_util::stream::pending()))
+    }
+}
+
+struct GatedDetailedFetcher {
+    started: watch::Sender<bool>,
+    release: watch::Receiver<bool>,
+    response: Mutex<Result<FetchedSubscriptionDetails, String>>,
+}
+
+impl SubscriptionFetcher for GatedDetailedFetcher {
+    fn fetch<'a>(
+        &'a self,
+        _url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            let _ = self.started.send(true);
+            let mut rx = self.release.clone();
+            let _ = rx.wait_for(|&open| open).await;
+            let guard = self.response.lock().unwrap();
+            match &*guard {
+                Ok(det) => Ok(det.subscription.clone()),
+                Err(msg) => Err(CoreError::Subscription(msg.clone())),
+            }
+        })
+    }
+
+    fn fetch_detailed_with_options<'a>(
+        &'a self,
+        _url: &'a str,
+        _options: &'a FetchOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscriptionDetails, CoreError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = self.started.send(true);
+            let mut rx = self.release.clone();
+            let _ = rx.wait_for(|&open| open).await;
+            let guard = self.response.lock().unwrap();
+            match &*guard {
+                Ok(det) => Ok(det.clone()),
+                Err(msg) => Err(CoreError::Subscription(msg.clone())),
+            }
+        })
+    }
+}
+
+struct InstantMockServiceIpc {
+    running: AtomicBool,
+}
+
+impl InstantMockServiceIpc {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+        }
+    }
+}
+
+impl ServiceIpcClient for InstantMockServiceIpc {
+    fn start_remote<'a>(
+        &'a self,
+        _kernel_id: &'a str,
+        _bin_path: &'a Path,
+        _work_dir: &'a Path,
+        _config_path: &'a Path,
+        _ctrl_endpoint: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<u32, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.running.store(true, Ordering::SeqCst);
+            Ok(9001)
+        })
+    }
+
+    fn stop_remote<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn query_remote_status<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<RemoteKernelStatus, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let running = self.running.load(Ordering::SeqCst);
+            Ok(RemoteKernelStatus {
+                running,
+                pid: running.then_some(9001),
+                ctrl_endpoint: None,
+            })
+        })
+    }
+
+    fn read_remote_stderr_tail<'a>(
+        &'a self,
+        _max_lines: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, KernelError>> + Send + 'a>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+}
+
+#[derive(Default)]
+struct RecordingServiceControl {
+    trusted_dirs: Mutex<Vec<PathBuf>>,
+    allowed_sha256: Mutex<Vec<String>>,
+}
+
+impl ServiceControlBackend for RecordingServiceControl {
+    fn install_service<'a>(
+        &'a self,
+        trusted_dirs: &'a [PathBuf],
+    ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+        let dirs = trusted_dirs.to_vec();
+        Box::pin(async move {
+            *self.trusted_dirs.lock().unwrap() = dirs;
+            Ok(())
+        })
+    }
+
+    fn install_service_with_options<'a>(
+        &'a self,
+        trusted_dirs: &'a [PathBuf],
+        allowed_sha256_hex: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+        let dirs = trusted_dirs.to_vec();
+        let hashes = allowed_sha256_hex.to_vec();
+        Box::pin(async move {
+            *self.trusted_dirs.lock().unwrap() = dirs;
+            *self.allowed_sha256.lock().unwrap() = hashes;
+            Ok(())
+        })
+    }
+
+    fn uninstall_service<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+fn create_dummy_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).expect("write dummy file");
+    path
+}
+
+fn create_short_lived_crashing_script(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = dir.join("crash-mihomo.cmd");
+        std::fs::write(
+            &path,
+            "@echo off\r\nping -n 2 127.0.0.1 >nul\r\necho simulated-crash 1>&2\r\nexit /b 1\r\n",
+        )
+        .expect("write windows crash script");
+        path
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("crash-mihomo.sh");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nsleep 0.35\necho simulated-crash >&2\nexit 1\n",
+        )
+        .expect("write unix crash script");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+}
+
+#[tokio::test]
+async fn coordinator_is_non_blocking_during_slow_delay_test_and_fetch_and_clears_stale_delays() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    // Pre-seed a stale cached delay for `jp-timeout` in SQLite `state.db`.
+    cfg_mgr
+        .open_state_store()
+        .unwrap()
+        .set_delay_ms("jp-timeout", 123, 1_700_000_000)
+        .unwrap();
+
+    let (delay_started_tx, mut delay_started_rx) = watch::channel(false);
+    let (delay_gate_tx, delay_gate_rx) = watch::channel(false);
+    let kernel = Arc::new(ReliabilityMockKernel::with_delay_gate(
+        delay_started_tx,
+        delay_gate_rx,
+    ));
+
+    let (fetch_started_tx, mut fetch_started_rx) = watch::channel(false);
+    let (fetch_gate_tx, fetch_gate_rx) = watch::channel(false);
+    let fetcher = Arc::new(GatedDetailedFetcher {
+        started: fetch_started_tx,
+        release: fetch_gate_rx,
+        response: Mutex::new(Ok(FetchedSubscriptionDetails {
+            subscription: FetchedSubscription {
+                raw_yaml: "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n".into(),
+                suggested_name: Some("Slow Sub".into()),
+                usage: None,
+            },
+            update_interval_mins: Some(720),
+            web_page_url: Some("https://provider.example.com".into()),
+        })),
+    });
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("non-blocking-test"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            subscription_fetcher: Some(fetcher),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    // Verify stale delay currently overlays before the batch probe runs.
+    handle.bus().refresh_proxies().await.unwrap();
+    assert_eq!(
+        handle.snapshot().proxies.nodes["jp-timeout"].latest_delay_ms,
+        Some(123)
+    );
+
+    // Launch slow batch delay test and slow remote import concurrently.
+    let bus_delay = handle.bus().clone();
+    let delay_task = tokio::spawn(async move {
+        bus_delay
+            .test_group_delay("Proxy", "http://example.com", Duration::from_secs(2))
+            .await
+    });
+    let bus_fetch = handle.bus().clone();
+    let fetch_task = tokio::spawn(async move {
+        bus_fetch
+            .import_remote_profile("https://sub.example.com/slow.yaml", None)
+            .await
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        delay_started_rx.wait_for(|&started| started),
+    )
+    .await
+    .expect("delay probe must start")
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fetch_started_rx.wait_for(|&started| started),
+    )
+    .await
+    .expect("subscription fetch must start")
+    .unwrap();
+
+    // While BOTH slow tasks are blocked, coordinator commands MUST execute immediately!
+    let t0 = Instant::now();
+    handle
+        .bus()
+        .set_proxy_mode(ProxyMode::Global)
+        .await
+        .expect("mode switch must not be blocked by slow I/O");
+    handle
+        .bus()
+        .set_confirm_on_exit(true)
+        .await
+        .expect("settings write must not be blocked by slow I/O");
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "run_loop must remain responsive during slow delay probes and remote fetches"
+    );
+    assert_eq!(handle.snapshot().runtime.proxy_mode, ProxyMode::Global);
+
+    // Release both gates and verify results + stale delay clearing.
+    let _ = delay_gate_tx.send(true);
+    let _ = fetch_gate_tx.send(true);
+
+    let delay_results = delay_task.await.unwrap().expect("batch delay succeeds");
+    assert_eq!(delay_results.get("hk-01"), Some(&Some(35)));
+    assert_eq!(delay_results.get("jp-timeout"), Some(&None));
+
+    // Refreshing proxies again MUST NOT resurrect the stale 123ms latency from SQLite!
+    handle.bus().refresh_proxies().await.unwrap();
+    assert_eq!(
+        handle.snapshot().proxies.nodes["hk-01"].latest_delay_ms,
+        Some(35)
+    );
+    assert_eq!(
+        handle.snapshot().proxies.nodes["jp-timeout"].latest_delay_ms,
+        None,
+        "timed-out node must clear stale cached latency in SQLite state.db"
+    );
+
+    let imported = fetch_task.await.unwrap().expect("remote import succeeds");
+    assert_eq!(
+        handle
+            .snapshot()
+            .settings
+            .syncable
+            .profile_web_page_url(&imported.id),
+        Some("https://provider.example.com")
+    );
+    match imported.source {
+        ProfileSource::Remote {
+            update_interval_mins,
+            ..
+        } => assert_eq!(update_interval_mins, Some(720)),
+        ProfileSource::Local => panic!("expected remote profile"),
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn kernel_crash_watchdog_restores_os_sysproxy_and_preserves_desired_intent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = create_short_lived_crashing_script(dir.path());
+    let original = SystemProxySnapshot {
+        enable: false,
+        host: String::new(),
+        port: 0,
+        bypass: String::new(),
+    };
+    let sysproxy_backend = InMemorySystemProxyBackend::new(original.clone());
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(ReliabilityMockKernel::new()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("crash-watchdog"),
+            kernel_binary_path: Some(script),
+            kernel_watchdog_interval: Duration::from_millis(40),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    handle
+        .bus()
+        .import_local_profile(
+            "p1",
+            "P1",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle
+        .bus()
+        .start_kernel()
+        .await
+        .expect("start crashing script");
+    handle.bus().set_system_proxy(true).await.unwrap();
+
+    assert!(handle.snapshot().runtime.kernel_running);
+    assert!(handle.snapshot().runtime.system_proxy_enabled);
+    assert!(sysproxy_backend.snapshot().enable);
+
+    // Wait for the short-lived process to exit and the watchdog tick to fire.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.snapshot().runtime.kernel_running && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let snap = handle.snapshot();
+    assert!(
+        !snap.runtime.kernel_running,
+        "watchdog must mark kernel stopped"
+    );
+    assert!(
+        !snap.runtime.system_proxy_enabled,
+        "watchdog must clear applied system proxy so user internet is not blackholed"
+    );
+    assert!(
+        snap.runtime
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("exited unexpectedly")),
+        "watchdog must surface crash diagnostic: {:?}",
+        snap.runtime.last_error
+    );
+    assert_eq!(
+        sysproxy_backend.snapshot(),
+        original,
+        "OS system proxy must be restored immediately on unexpected kernel crash"
+    );
+    assert!(
+        snap.settings.syncable.system_proxy_enabled,
+        "desired syncable.system_proxy_enabled must remain preserved for recovery/restart"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn transactional_reloads_rollback_active_yaml_and_profile_yaml_on_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dummy_bin = create_dummy_file(dir.path(), "dummy-mihomo.bin", b"fake-mihomo-binary");
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let (fetch_started_tx, _fetch_started_rx) = watch::channel(false);
+    let (_fetch_gate_tx, fetch_gate_rx) = watch::channel(true);
+    let fetcher = Arc::new(GatedDetailedFetcher {
+        started: fetch_started_tx,
+        release: fetch_gate_rx,
+        response: Mutex::new(Ok(FetchedSubscriptionDetails {
+            subscription: FetchedSubscription {
+                raw_yaml: "mixed-port: 7897\nproxies:\n  - { name: v1, type: ss, server: a.example, port: 443 }\nrules:\n  - MATCH,DIRECT\n".into(),
+                suggested_name: Some("Sub".into()),
+                usage: None,
+            },
+            update_interval_mins: None,
+            web_page_url: None,
+        })),
+    });
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let runtime_dir = cfg_mgr.runtime_dir();
+    let profiles_dir = cfg_mgr.profiles_dir();
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://tx-rollback",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("tx-rollback"),
+            kernel_binary_path: Some(dummy_bin),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            subscription_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn SubscriptionFetcher>),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    // Import & activate remote profile v1 and start kernel.
+    let entry = handle
+        .bus()
+        .import_remote_profile("https://sub.example.com/v1.yaml", Some("Sub".into()))
+        .await
+        .expect("import v1");
+    handle.bus().activate_profile(&entry.id).await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+
+    let good_active_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(good_active_yaml.contains("mixed-port: 7897"));
+    assert!(!good_active_yaml.contains("enable: true"));
+
+    // 1. Failing reload during SetTunEnabled(true) rolls back active.yaml and preserves tun_enabled=false.
+    kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
+    let err = handle
+        .bus()
+        .set_tun_enabled(true)
+        .await
+        .expect_err("failed TUN reload must return Err");
+    assert!(matches!(err, CoreError::Kernel(_)));
+    assert!(!handle.snapshot().runtime.tun_enabled);
+    assert!(!handle.snapshot().settings.syncable.tun_enabled);
+    assert_eq!(
+        std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap(),
+        good_active_yaml,
+        "active.yaml must be rolled back from last_known_good.yaml on TUN reload failure"
+    );
+
+    // 2. Failing reload during UpdateNetworkSettings rolls back active.yaml and preserves mixed_port=7897.
+    kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
+    let net_err = handle
+        .bus()
+        .update_network_settings(18888, true, true, vec!["corp.lan".into()])
+        .await
+        .expect_err("failed network reload must return Err");
+    assert!(matches!(net_err, CoreError::Kernel(_)));
+    assert_eq!(handle.snapshot().runtime.mixed_port, 7897);
+    assert!(!handle.snapshot().settings.syncable.allow_lan);
+    assert_eq!(
+        std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap(),
+        good_active_yaml
+    );
+
+    // 3. Failing reload during RefreshProfile restores previous profiles/<id>.yaml AND active.yaml.
+    let v1_profile_yaml = std::fs::read_to_string(profiles_dir.join(&entry.file_name)).unwrap();
+    *fetcher.response.lock().unwrap() = Ok(FetchedSubscriptionDetails {
+        subscription: FetchedSubscription {
+            raw_yaml: "mixed-port: 7897\nproxies:\n  - { name: broken-v2, type: ss, server: b.example, port: 443 }\nrules:\n  - MATCH,DIRECT\n".into(),
+            suggested_name: Some("Sub".into()),
+            usage: None,
+        },
+        update_interval_mins: None,
+        web_page_url: None,
+    });
+    kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
+    let refresh_err = handle
+        .bus()
+        .refresh_profile(entry.id.clone())
+        .await
+        .expect_err("failed refresh reload must return Err");
+    assert!(matches!(refresh_err, CoreError::Kernel(_)));
+    assert_eq!(
+        std::fs::read_to_string(profiles_dir.join(&entry.file_name)).unwrap(),
+        v1_profile_yaml,
+        "previous profile YAML must be restored when refresh reload fails"
+    );
+    assert_eq!(
+        std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap(),
+        good_active_yaml
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sysproxy_guard_default_bypass_wake_recovery_and_tun_coexistence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dummy_bin = create_dummy_file(dir.path(), "dummy-mihomo.bin", b"fake-mihomo-binary");
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let os_events = OsEventBus::default();
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://sysproxy-guard",
+        )),
+        Arc::new(ReliabilityMockKernel::new()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("sysproxy-guard"),
+            kernel_binary_path: Some(dummy_bin),
+            kernel_watchdog_interval: Duration::from_millis(30),
+            sysproxy_guard_interval_override: Some(Duration::from_millis(40)),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            os_events: Some(os_events.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    handle
+        .bus()
+        .import_local_profile(
+            "p1",
+            "P1",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+    handle.bus().set_system_proxy(true).await.unwrap();
+
+    // Default OS bypass entries must be merged automatically when `use_default_bypass == true`.
+    let applied = sysproxy_backend.snapshot();
+    assert!(applied.enable);
+    for expected in default_sysproxy_bypass().iter().take(2) {
+        assert!(
+            applied.bypass.contains(expected),
+            "applied bypass `{}` must contain OS default entry `{expected}`",
+            applied.bypass
+        );
+    }
+
+    // Externally tamper OS system proxy; System Proxy Guard must re-apply automatically!
+    sysproxy_backend
+        .apply(&SystemProxySnapshot {
+            enable: false,
+            host: "10.0.0.9".into(),
+            port: 9999,
+            bypass: String::new(),
+        })
+        .unwrap();
+    assert!(!sysproxy_backend.snapshot().enable);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !sysproxy_backend.snapshot().enable && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        sysproxy_backend.snapshot().enable && sysproxy_backend.snapshot().port == 7897,
+        "System Proxy Guard must restore Verve takeover after external overwrite"
+    );
+
+    // Tamper again and verify immediate recovery on OsEvent::WakeUp.
+    sysproxy_backend
+        .apply(&SystemProxySnapshot::default())
+        .unwrap();
+    os_events.emit(OsEvent::WakeUp);
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while !sysproxy_backend.snapshot().enable && Instant::now() < deadline2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sysproxy_backend.snapshot().enable);
+
+    // Disabling default bypass removes default entries from applied OS bypass immediately.
+    handle
+        .bus()
+        .set_use_default_bypass(false)
+        .await
+        .expect("disable default bypass");
+    assert!(sysproxy_backend.snapshot().bypass.is_empty());
+
+    // Enabling `auto_disable_sysproxy_on_tun` automatically disables OS proxy when TUN turns on.
+    handle
+        .bus()
+        .set_auto_disable_sysproxy_on_tun(true)
+        .await
+        .unwrap();
+    handle.bus().set_tun_enabled(true).await.unwrap();
+    assert!(handle.snapshot().runtime.tun_enabled);
+    assert!(!handle.snapshot().runtime.system_proxy_enabled);
+    assert!(!sysproxy_backend.snapshot().enable);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn port_precheck_fast_mode_switch_deep_link_sha256_service_dynamic_binary_and_boot_autostart()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dummy_bytes = b"mihomo-binary-payload-for-sha256-pin";
+    let expected_sha256 = sha256_hex(dummy_bytes);
+    let dummy_bin = create_dummy_file(dir.path(), "mihomo.bin", dummy_bytes);
+
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let service_ctrl = Arc::new(RecordingServiceControl::default());
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let (dl_started_tx, _dl_started_rx) = watch::channel(false);
+    let (_dl_gate_tx, dl_gate_rx) = watch::channel(true);
+    let fetcher = Arc::new(GatedDetailedFetcher {
+        started: dl_started_tx,
+        release: dl_gate_rx,
+        response: Mutex::new(Ok(FetchedSubscriptionDetails {
+            subscription: FetchedSubscription {
+                raw_yaml: "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n".into(),
+                suggested_name: Some("HeaderName".into()),
+                usage: None,
+            },
+            update_interval_mins: Some(360),
+            web_page_url: Some("https://dash.example.com".into()),
+        })),
+    });
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://misc-hardening",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("misc-hardening"),
+            kernel_binary_path: Some(dummy_bin.clone()),
+            precheck_mixed_port: true,
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            service_control_backend: Some(
+                Arc::clone(&service_ctrl) as Arc<dyn ServiceControlBackend>
+            ),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            subscription_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn SubscriptionFetcher>),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    // 1. Deep-link import (`clash://install-config?url=...&name=...`).
+    let imported = handle
+        .bus()
+        .import_deep_link(
+            "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fcfg&name=DeepLinkSub",
+        )
+        .await
+        .expect("deep link import");
+    assert_eq!(imported.name, "DeepLinkSub");
+    assert_eq!(
+        handle
+            .snapshot()
+            .settings
+            .syncable
+            .profile_web_page_url(&imported.id),
+        Some("https://dash.example.com")
+    );
+
+    // 2. Port conflict precheck blocks changing mixed_port to an already-bound TCP port.
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    let busy_port = occupied.local_addr().unwrap().port();
+    let port_err = handle
+        .bus()
+        .update_network_settings(busy_port, false, false, Vec::new())
+        .await
+        .expect_err("bound port must fail precheck");
+    assert!(matches!(port_err, CoreError::InvalidInput(_)));
+    assert_eq!(handle.snapshot().runtime.mixed_port, 7897);
+
+    // Switch to a guaranteed-free ephemeral port so start_kernel succeeds even if 7897 is busy.
+    let free_port = {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    handle
+        .bus()
+        .update_network_settings(free_port, false, false, Vec::new())
+        .await
+        .unwrap();
+    drop(occupied);
+
+    // 3. Fast `PATCH /configs` mode switch uses `set_mode` WITHOUT calling `reload_config`.
+    handle.bus().activate_profile(&imported.id).await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+    let reloads_before = kernel.state.reload_calls.load(Ordering::SeqCst);
+    handle
+        .bus()
+        .set_proxy_mode(ProxyMode::Global)
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.state.reload_calls.load(Ordering::SeqCst),
+        reloads_before,
+        "set_proxy_mode must use fast PATCH /configs set_mode without reload_config"
+    );
+    assert_eq!(
+        *kernel.state.set_mode_calls.lock().unwrap(),
+        vec![ProxyMode::Global]
+    );
+
+    // 4. Service installation computes and forwards `--allow-sha256` for the resolved binary.
+    handle
+        .bus()
+        .service_action(ServiceControlAction::Install)
+        .await
+        .unwrap();
+    assert_eq!(
+        *service_ctrl.allowed_sha256.lock().unwrap(),
+        vec![expected_sha256]
+    );
+
+    // 5. Preserve desired sysproxy across shutdown & verify `auto_start_on_boot` re-applies it!
+    handle.bus().set_system_proxy(true).await.unwrap();
+    handle.shutdown().await.unwrap();
+    assert!(!sysproxy_backend.snapshot().enable);
+
+    let cfg_mgr_reboot = ConfigManager::open(dir.path()).expect("reopen config");
+    let mut handle_reboot = AppCoordinator::spawn(
+        cfg_mgr_reboot,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://misc-hardening-reboot",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("misc-hardening-reboot"),
+            kernel_binary_path: Some(dummy_bin.clone()),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        }
+        .with_auto_start_on_boot(true),
+    )
+    .expect("spawn rebooted coordinator");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (!handle_reboot.snapshot().runtime.kernel_running
+        || !handle_reboot.snapshot().runtime.system_proxy_enabled)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        handle_reboot.snapshot().runtime.kernel_running,
+        "auto_start_on_boot must start kernel for active profile"
+    );
+    assert!(
+        handle_reboot.snapshot().runtime.system_proxy_enabled && sysproxy_backend.snapshot().enable,
+        "auto_start_on_boot must re-apply preserved desired system_proxy_enabled intent"
+    );
+    handle_reboot.shutdown().await.unwrap();
+
+    // 6. `MihomoCoordinatorBuilder::spawn_or_idle` works without a binary and updates dynamically.
+    let idle_dir = tempfile::tempdir().expect("idle tempdir");
+    let mut idle_handle = MihomoCoordinatorBuilder::new(idle_dir.path())
+        .system_proxy_backend(Arc::new(InMemorySystemProxyBackend::default()))
+        .spawn_or_idle()
+        .expect("spawn_or_idle must succeed even when mihomo binary is missing");
+    idle_handle
+        .bus()
+        .set_mihomo_binary_path(Some(dummy_bin.clone()))
+        .await
+        .expect("set_mihomo_binary_path must succeed");
+    assert_eq!(idle_handle.kernel().binary_path(), dummy_bin);
+    idle_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_mihomo_binary_path_validates_updates_dynamic_kernel_and_resets_to_auto_detect() {
+    use verve_core::MihomoBinaryResolution;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_bin = dir.path().join("custom-mihomo.exe");
+    std::fs::write(&custom_bin, b"stub-mihomo-binary").expect("write stub binary");
+    let missing_bin = dir.path().join("does-not-exist-mihomo.exe");
+
+    let mut handle = MihomoCoordinatorBuilder::new(dir.path())
+        .system_proxy_backend(Arc::new(InMemorySystemProxyBackend::default()))
+        .spawn_or_idle()
+        .expect("spawn_or_idle must succeed");
+
+    // 1. Non-existent path must be rejected with InvalidInput and leave local.toml untouched.
+    let err = handle
+        .bus()
+        .set_mihomo_binary_path(Some(missing_bin))
+        .await
+        .expect_err("non-existent path must fail validation");
+    assert!(
+        matches!(err, CoreError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+    assert!(
+        handle
+            .snapshot()
+            .settings
+            .local
+            .mihomo_binary_path
+            .is_none()
+    );
+
+    // 2. Directory path must also be rejected.
+    let dir_err = handle
+        .bus()
+        .set_mihomo_binary_path(Some(dir.path().to_path_buf()))
+        .await
+        .expect_err("directory path must fail validation");
+    assert!(
+        matches!(dir_err, CoreError::InvalidInput(_)),
+        "expected InvalidInput for directory, got {dir_err:?}"
+    );
+
+    // 3. Valid file path persists to local.toml, updates DynamicMihomoKernel, and publishes snapshots.
+    handle
+        .bus()
+        .set_mihomo_binary_path(Some(custom_bin.clone()))
+        .await
+        .expect("valid custom binary path must succeed");
+    assert_eq!(handle.kernel().binary_path(), custom_bin);
+    let snap = handle.snapshot();
+    assert_eq!(
+        snap.settings.local.mihomo_binary_path.as_ref(),
+        Some(&custom_bin)
+    );
+    assert_eq!(
+        snap.runtime.kernel_binary,
+        MihomoBinaryResolution::Custom(custom_bin.clone())
+    );
+
+    let reloaded = ConfigManager::open(dir.path())
+        .expect("reopen config")
+        .load_local()
+        .expect("load local");
+    assert_eq!(reloaded.mihomo_binary_path.as_ref(), Some(&custom_bin));
+
+    // 4. Resetting with None clears local.toml and reverts runtime resolution to auto-detect.
+    handle
+        .bus()
+        .set_mihomo_binary_path(None)
+        .await
+        .expect("resetting binary path to auto-detect must succeed");
+    let snap_after = handle.snapshot();
+    assert!(snap_after.settings.local.mihomo_binary_path.is_none());
+    assert_ne!(
+        snap_after.runtime.kernel_binary,
+        MihomoBinaryResolution::Custom(custom_bin.clone()),
+        "resetting to auto-detect must no longer resolve to cleared custom path"
+    );
+    assert_ne!(
+        handle.kernel().binary_path(),
+        custom_bin,
+        "DynamicMihomoKernel must no longer retain cleared custom path"
+    );
+
+    let reloaded_after = ConfigManager::open(dir.path())
+        .expect("reopen config")
+        .load_local()
+        .expect("load local");
+    assert!(reloaded_after.mihomo_binary_path.is_none());
+
+    handle.shutdown().await.unwrap();
+}

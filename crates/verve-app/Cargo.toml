@@ -8,25 +8,21 @@ repository.workspace = true
 readme.workspace = true
 publish.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 test-support = ["gpui/test-support", "gpui-base/test-support", "verve-ui-kit/test-support"]
 
 [dependencies]
-arc-swap.workspace = true
 async-channel.workspace = true
-directories.workspace = true
-futures-util.workspace = true
 gpui.workspace = true
 gpui-base.workspace = true
 gpui-material.workspace = true
 gpui-material-symbols.workspace = true
 gpui_platform.workspace = true
 rust-i18n.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
@@ -35,7 +31,9 @@ verve-editor.workspace = true
 verve-ui-kit.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui-base = { workspace = true, features = ["test-support"] }
 gpui-material.workspace = true
 tempfile.workspace = true
+verve-ui-kit = { workspace = true, features = ["test-support"] }

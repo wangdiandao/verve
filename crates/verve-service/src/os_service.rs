@@ -6,7 +6,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use service_manager::{
-    RestartPolicy, ServiceInstallCtx, ServiceLabel, ServiceManager, ServiceUninstallCtx,
+    RestartPolicy, ServiceInstallCtx, ServiceLabel, ServiceManager, ServiceStartCtx,
+    ServiceStopCtx, ServiceUninstallCtx,
 };
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -15,12 +16,12 @@ use crate::allowlist::SecurityPolicy;
 use crate::ipc::{IpcError, ShutdownSignal, run_ipc_server};
 use crate::supervisor::ServiceSupervisor;
 
-/// Canonical OS service identifier used during registration and Windows SCM dispatch.
-const SERVICE_LABEL: &str = "io.verve.service";
+/// Canonical OS service identifier whose application component matches [`WINDOWS_SERVICE_NAME`].
+const SERVICE_LABEL: &str = "io.verve.verve-service";
 
-/// Windows SCM service name.
+/// Windows SCM service name aligned with `SERVICE_LABEL`'s application component.
 #[cfg(windows)]
-const WINDOWS_SERVICE_NAME: &str = "verve-service";
+pub(crate) const WINDOWS_SERVICE_NAME: &str = "verve-service";
 
 /// Errors returned by `verve-service` CLI and OS service setup.
 #[derive(Debug, Error)]
@@ -166,14 +167,7 @@ fn set_mode(slot: &mut Option<&'static str>, next: &'static str) -> Result<(), C
 
 /// Returns the default platform IPC endpoint for `verve-service`.
 pub fn default_service_endpoint() -> String {
-    #[cfg(windows)]
-    {
-        r"\\.\pipe\verve-service".to_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        "/run/verve/verve-service.sock".to_owned()
-    }
+    verve_protocol::default_service_endpoint()
 }
 
 /// Prints CLI usage instructions.
@@ -217,7 +211,7 @@ pub fn execute_command(cmd: ServiceCommand) -> Result<(), CliError> {
             ipc_endpoint,
             trusted_dirs,
             allowed_sha256_hex,
-        } => windows_scm::run(
+        } => crate::platform::run_windows_service(
             ipc_endpoint,
             SecurityPolicy {
                 trusted_dirs,
@@ -281,7 +275,7 @@ fn install_service(
     }
 
     manager.install(ServiceInstallCtx {
-        label,
+        label: label.clone(),
         program,
         args,
         contents: None,
@@ -291,6 +285,7 @@ fn install_service(
         autostart: true,
         restart_policy: RestartPolicy::default(),
     })?;
+    manager.start(ServiceStartCtx { label })?;
 
     Ok(())
 }
@@ -298,108 +293,13 @@ fn install_service(
 fn uninstall_service() -> Result<(), CliError> {
     let manager = <dyn ServiceManager>::native()?;
     let label = ServiceLabel::from_str(SERVICE_LABEL)?;
+    if let Err(err) = manager.stop(ServiceStopCtx {
+        label: label.clone(),
+    }) {
+        tracing::debug!(error = %err, "ignoring pre-uninstall service stop error (service may already be stopped)");
+    }
     manager.uninstall(ServiceUninstallCtx { label })?;
     Ok(())
-}
-
-#[cfg(windows)]
-mod windows_scm {
-    use std::ffi::OsString;
-    use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-    use std::time::Duration;
-
-    use tokio::sync::Mutex;
-    use windows_service::define_windows_service;
-    use windows_service::service::{
-        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-        ServiceType,
-    };
-    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
-    use windows_service::service_dispatcher;
-
-    use super::{CliError, WINDOWS_SERVICE_NAME};
-    use crate::allowlist::SecurityPolicy;
-    use crate::ipc::{ShutdownSignal, run_ipc_server};
-    use crate::supervisor::ServiceSupervisor;
-
-    static WINDOWS_SERVICE_CONFIG: OnceLock<StdMutex<Option<(String, SecurityPolicy)>>> =
-        OnceLock::new();
-
-    define_windows_service!(ffi_service_main, windows_service_main);
-
-    pub(super) fn run(endpoint: String, policy: SecurityPolicy) -> Result<(), CliError> {
-        let slot = WINDOWS_SERVICE_CONFIG.get_or_init(|| StdMutex::new(None));
-        *slot.lock().expect("windows service config mutex poisoned") = Some((endpoint, policy));
-        service_dispatcher::start(WINDOWS_SERVICE_NAME, ffi_service_main)?;
-        Ok(())
-    }
-
-    fn windows_service_main(_arguments: Vec<OsString>) {
-        if let Err(err) = run_service_inner() {
-            tracing::error!(error = %err, "Windows service exited with error");
-        }
-    }
-
-    fn run_service_inner() -> Result<(), CliError> {
-        let (endpoint, policy) = WINDOWS_SERVICE_CONFIG
-            .get()
-            .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()))
-            .unwrap_or_else(|| (super::default_service_endpoint(), SecurityPolicy::default()));
-
-        let shutdown = ShutdownSignal::new();
-        let handler_shutdown = shutdown.clone();
-
-        let status_handle =
-            service_control_handler::register(WINDOWS_SERVICE_NAME, move |control_event| {
-                match control_event {
-                    ServiceControl::Stop | ServiceControl::Shutdown => {
-                        handler_shutdown.trigger();
-                        ServiceControlHandlerResult::NoError
-                    }
-                    ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-                    _ => ServiceControlHandlerResult::NotImplemented,
-                }
-            })?;
-
-        status_handle.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Running,
-            controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        })?;
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        let server_result = rt.block_on(async move {
-            let supervisor = Arc::new(Mutex::new(ServiceSupervisor::new(policy)));
-            let res = run_ipc_server(&endpoint, Arc::clone(&supervisor), shutdown).await;
-            supervisor.lock().await.shutdown().await;
-            res
-        });
-
-        let exit_code = if server_result.is_ok() {
-            ServiceExitCode::Win32(0)
-        } else {
-            ServiceExitCode::ServiceSpecific(1)
-        };
-
-        status_handle.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: ServiceState::Stopped,
-            controls_accepted: ServiceControlAccept::empty(),
-            exit_code,
-            checkpoint: 0,
-            wait_hint: Duration::default(),
-            process_id: None,
-        })?;
-
-        server_result?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

@@ -1,29 +1,33 @@
-//! Length-prefixed `verve-protocol` IPC client implementing [`verve_kernel::ServiceIpcClient`].
+//! Length-prefixed `verve-protocol` IPC client and elevated service control backend.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use verve_kernel::{KernelError, RemoteKernelStatus, ServiceIpcClient};
 use verve_protocol::{
-    IpcRequest, IpcResponse, MAX_FRAME_LEN, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-    decode_frame, encode_frame,
+    FRAME_HEADER_LEN, IpcRequest, IpcResponse, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
+    decode_frame_header, decode_frame_payload, encode_frame, is_supported_protocol_version,
 };
+use verve_sys::{OsPrivilegeElevator, PrivilegeElevator};
 
 use crate::error::CoreError;
 
-const FRAME_HEADER_LEN: usize = std::mem::size_of::<u32>();
-
-/// Returns the platform-native default IPC endpoint for `verve-service`.
+/// Returns the canonical platform-native default IPC endpoint for `verve-service`.
 pub fn default_service_ipc_endpoint() -> &'static str {
     #[cfg(windows)]
     {
-        r"\\.\pipe\verve-service"
+        verve_protocol::WINDOWS_DEFAULT_SERVICE_ENDPOINT
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        "/run/verve/verve-service.sock"
+        verve_protocol::MACOS_DEFAULT_SERVICE_ENDPOINT
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        verve_protocol::LINUX_DEFAULT_SERVICE_ENDPOINT
     }
 }
 
@@ -35,17 +39,57 @@ pub trait ServiceControlBackend: Send + Sync {
         trusted_dirs: &'a [PathBuf],
     ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>>;
 
+    /// Installs `verve-service` with both trusted binary directories and SHA-256 binary pins
+    /// (`--allow-sha256`).
+    ///
+    /// Defaults to calling [`Self::install_service`] for backward compatibility with existing mocks.
+    fn install_service_with_options<'a>(
+        &'a self,
+        trusted_dirs: &'a [PathBuf],
+        allowed_sha256_hex: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+        let _ = allowed_sha256_hex;
+        self.install_service(trusted_dirs)
+    }
+
     /// Uninstalls `verve-service` from the host OS service manager.
     fn uninstall_service<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>>;
 }
 
-/// Production [`ServiceControlBackend`] invoking the sibling `verve-service` executable.
-#[derive(Debug, Clone, Default)]
-pub struct OsServiceControlBackend;
+/// Production [`ServiceControlBackend`] invoking the sibling `verve-service` executable under
+/// OS privilege elevation (`ShellExecuteExW("runas")` on Windows, `osascript` on macOS, `pkexec` on Linux).
+#[derive(Clone)]
+pub struct OsServiceControlBackend {
+    elevator: Arc<dyn PrivilegeElevator>,
+}
+
+impl std::fmt::Debug for OsServiceControlBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OsServiceControlBackend").finish()
+    }
+}
+
+impl Default for OsServiceControlBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl OsServiceControlBackend {
+    /// Creates an [`OsServiceControlBackend`] backed by [`OsPrivilegeElevator`].
+    pub fn new() -> Self {
+        Self {
+            elevator: Arc::new(OsPrivilegeElevator),
+        }
+    }
+
+    /// Creates an [`OsServiceControlBackend`] with a custom [`PrivilegeElevator`] (useful for tests).
+    pub fn with_elevator(elevator: Arc<dyn PrivilegeElevator>) -> Self {
+        Self { elevator }
+    }
+
     fn locate_service_binary() -> PathBuf {
         let bin_name = if cfg!(windows) {
             "verve-service.exe"
@@ -74,33 +118,22 @@ impl OsServiceControlBackend {
         PathBuf::from(bin_name)
     }
 
-    async fn run_service_cli(args: Vec<std::ffi::OsString>) -> Result<(), CoreError> {
+    async fn run_service_cli_elevated(&self, args: Vec<String>) -> Result<(), CoreError> {
         let bin = Self::locate_service_binary();
-        let output = tokio::process::Command::new(&bin)
-            .args(&args)
-            .output()
-            .await
-            .map_err(|err| {
-                CoreError::Kernel(KernelError::Protocol(format!(
-                    "failed to launch `{}`: {err}",
-                    bin.display()
-                )))
-            })?;
+        let elevator = Arc::clone(&self.elevator);
+        let result = tokio::task::spawn_blocking(move || {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            elevator.run_elevated(&bin, &arg_refs)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
 
-        if output.status.success() {
+        if result.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let detail = if !stderr.is_empty() {
-                stderr
-            } else if !stdout.is_empty() {
-                stdout
-            } else {
-                format!("exit status {}", output.status)
-            };
             Err(CoreError::Kernel(KernelError::Protocol(format!(
-                "verve-service command failed: {detail}"
+                "elevated verve-service command failed with exit code {}",
+                result.exit_code
             ))))
         }
     }
@@ -111,13 +144,28 @@ impl ServiceControlBackend for OsServiceControlBackend {
         &'a self,
         trusted_dirs: &'a [PathBuf],
     ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+        self.install_service_with_options(trusted_dirs, &[])
+    }
+
+    fn install_service_with_options<'a>(
+        &'a self,
+        trusted_dirs: &'a [PathBuf],
+        allowed_sha256_hex: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
         Box::pin(async move {
-            let mut args = vec![std::ffi::OsString::from("--install")];
+            let mut args = vec!["--install".to_owned()];
             for dir in trusted_dirs {
-                args.push(std::ffi::OsString::from("--trusted-dir"));
-                args.push(dir.as_os_str().to_owned());
+                args.push("--trusted-dir".to_owned());
+                args.push(dir.to_string_lossy().into_owned());
             }
-            Self::run_service_cli(args).await
+            for hash in allowed_sha256_hex {
+                let trimmed = hash.trim();
+                if !trimmed.is_empty() {
+                    args.push("--allow-sha256".to_owned());
+                    args.push(trimmed.to_owned());
+                }
+            }
+            self.run_service_cli_elevated(args).await
         })
     }
 
@@ -125,7 +173,8 @@ impl ServiceControlBackend for OsServiceControlBackend {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
         Box::pin(async move {
-            Self::run_service_cli(vec![std::ffi::OsString::from("--uninstall")]).await
+            self.run_service_cli_elevated(vec!["--uninstall".to_owned()])
+                .await
         })
     }
 }
@@ -142,6 +191,11 @@ impl ProtocolServiceIpcClient {
         Self {
             endpoint: endpoint.into(),
         }
+    }
+
+    /// Creates a new IPC client targeting the platform-native default service endpoint.
+    pub fn with_default_endpoint() -> Self {
+        Self::new(verve_protocol::default_service_endpoint())
     }
 
     /// Returns the configured IPC endpoint path.
@@ -161,7 +215,7 @@ impl ProtocolServiceIpcClient {
             IpcResponse::HandshakeAck {
                 server_proto_ver, ..
             } => {
-                if server_proto_ver != PROTOCOL_VERSION {
+                if !is_supported_protocol_version(server_proto_ver) {
                     return Err(KernelError::Protocol(format!(
                         "service protocol version mismatch: server {server_proto_ver}, client {PROTOCOL_VERSION}"
                     )));
@@ -321,22 +375,11 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<IpcResponse,
         read_so_far += n;
     }
 
-    let payload_len = u32::from_le_bytes(header) as usize;
-    if payload_len > MAX_FRAME_LEN {
-        return Err(KernelError::Protocol(
-            ProtocolError::FrameTooLarge {
-                len: payload_len,
-                max: MAX_FRAME_LEN,
-            }
-            .to_string(),
-        ));
-    }
+    let payload_len = decode_frame_header(header).map_err(map_codec_error)?;
+    let mut payload = vec![0u8; payload_len];
+    reader.read_exact(&mut payload).await?;
 
-    let mut frame = vec![0u8; FRAME_HEADER_LEN + payload_len];
-    frame[..FRAME_HEADER_LEN].copy_from_slice(&header);
-    reader.read_exact(&mut frame[FRAME_HEADER_LEN..]).await?;
-
-    decode_frame(&frame).map_err(map_codec_error)
+    decode_frame_payload(&payload).map_err(map_codec_error)
 }
 
 fn map_codec_error(err: ProtocolError) -> KernelError {

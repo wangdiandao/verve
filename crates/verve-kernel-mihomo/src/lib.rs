@@ -7,4 +7,4 @@ mod schema;
 mod transport;
 
 pub use client::{DEFAULT_PREFLIGHT_TIMEOUT, MihomoKernel, MihomoKernelConfig};
-pub use discovery::discover_mihomo_binary;
+pub use discovery::{MihomoBinaryResolution, discover_mihomo_binary, resolve_mihomo_binary};

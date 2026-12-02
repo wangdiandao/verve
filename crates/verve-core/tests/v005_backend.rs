@@ -135,6 +135,7 @@ fn spawn_test_coordinator(
         release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.0.5".into(),
         release_notes: Some("0.0.5 release notes".into()),
         published_at: Some("2026-12-01T00:00:00Z".into()),
+        installer_asset: None,
     }));
 
     let handle = AppCoordinator::spawn(
@@ -352,6 +353,115 @@ async fn local_and_webdav_encrypted_backup_and_restore_preserve_local_config() {
 
     bus.webdav_delete_snapshot(&remote_meta.id).await.unwrap();
     assert!(bus.webdav_list_snapshots().await.unwrap().is_empty());
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn updater_boot_autocheck_skip_download_verify_and_nsis_install_lifecycle() {
+    use verve_core::{RecordingUpdateInstaller, StaticUpdateDownloader, UpdateAsset, UpdateStage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let kernel = Arc::new(V005MockKernel::default());
+    let payload = b"MZ-stub-nsis-installer-payload".to_vec();
+    let installer = Arc::new(RecordingUpdateInstaller::default());
+    let downloader = Arc::new(StaticUpdateDownloader::new(payload.clone()));
+
+    let release = UpdateCheckResult {
+        current_version: "0.0.5".into(),
+        latest_version: "0.1.0".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.1.0".into(),
+        release_notes: Some("## 0.1.0\n- Locked Windows NSIS installer\n- Full in-app updater".into()),
+        published_at: Some("2026-12-01T12:00:00Z".into()),
+        installer_asset: Some(UpdateAsset {
+            name: "Verve-0.1.0-windows-x64-setup.exe".into(),
+            download_url: "https://github.com/wangdiandao/verve/releases/download/v0.1.0/Verve-0.1.0-windows-x64-setup.exe".into(),
+            size_bytes: Some(payload.len() as u64),
+            sha256: None,
+            checksum_url: None,
+        }),
+    };
+
+    let mut handle = AppCoordinator::spawn(
+        manager,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("updater-lifecycle"),
+            auto_check_updates_on_boot: true,
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::new(false))),
+            update_checker: Some(Arc::new(StaticUpdateChecker::new(release.clone()))),
+            update_downloader: Some(downloader),
+            update_installer: Some(Arc::clone(&installer) as Arc<dyn verve_core::UpdateInstaller>),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Boot auto-check populates RuntimeSlice::update automatically when auto_check_updates is true.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = handle.snapshot();
+        if snap.runtime.update.stage == UpdateStage::Available {
+            assert!(snap.runtime.update.triggered_automatically);
+            assert_eq!(snap.runtime.update.latest.as_ref(), Some(&release));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for boot auto-check; stage={:?}",
+            snap.runtime.update.stage
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let bus = handle.bus().clone();
+
+    // 2. Auto-check toggle & skip version persist cleanly to local.toml.
+    bus.set_auto_check_updates(false).await.unwrap();
+    bus.set_skipped_update_version(Some("v0.1.0".into()))
+        .await
+        .unwrap();
+    assert!(!handle.snapshot().settings.local.auto_check_updates);
+    assert_eq!(
+        handle
+            .snapshot()
+            .settings
+            .local
+            .skipped_update_version
+            .as_deref(),
+        Some("0.1.0")
+    );
+    bus.set_auto_check_updates(true).await.unwrap();
+    bus.set_skipped_update_version(None).await.unwrap();
+    assert!(handle.snapshot().settings.local.auto_check_updates);
+    assert_eq!(
+        handle.snapshot().settings.local.skipped_update_version,
+        None
+    );
+
+    // 3. Download writes the NSIS installer into runtime/updates and transitions to ReadyToInstall.
+    let downloaded_path = bus.download_update().await.unwrap();
+    assert!(downloaded_path.is_file());
+    assert_eq!(std::fs::read(&downloaded_path).unwrap(), payload);
+    assert_eq!(
+        handle.snapshot().runtime.update.stage,
+        UpdateStage::ReadyToInstall {
+            installer_path: downloaded_path.clone(),
+        }
+    );
+
+    // 4. Install hands off to UpdateInstaller and transitions to Installing.
+    bus.install_update().await.unwrap();
+    assert_eq!(installer.launched_paths(), vec![downloaded_path]);
+    assert_eq!(
+        handle.snapshot().runtime.update.stage,
+        UpdateStage::Installing
+    );
 
     handle.shutdown().await.unwrap();
 }

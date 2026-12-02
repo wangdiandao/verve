@@ -1,0 +1,293 @@
+; Verve Windows Installer Script (NSIS 3.x / MUI2)
+; Locked Windows packaging format for Verve desktop releases.
+;
+; Expected defines passed via makensis:
+;   /DVERSION=0.1.0
+;   /DARCH=x64
+;   /DSTAGING_DIR=path\to\staging
+;   /DOUTFILE=path\to\Verve-0.1.0-windows-x64-setup.exe
+;   /DICON_FILE=path\to\verve.ico
+;   /DLICENSE_FILE=path\to\LICENSE
+
+Unicode true
+SetCompressor /SOLID lzma
+
+!include "MUI2.nsh"
+!include "x64.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+
+!ifndef VERSION
+  !define VERSION "0.1.0"
+!endif
+!ifndef ARCH
+  !define ARCH "x64"
+!endif
+!ifndef STAGING_DIR
+  !error "STAGING_DIR must be defined (e.g. /DSTAGING_DIR=target\nsis-staging)"
+!endif
+!ifndef OUTFILE
+  !define OUTFILE "Verve-${VERSION}-windows-${ARCH}-setup.exe"
+!endif
+!ifndef ICON_FILE
+  !define ICON_FILE "..\verve.ico"
+!endif
+!ifndef LICENSE_FILE
+  !define LICENSE_FILE "..\..\..\LICENSE"
+!endif
+
+!define APP_NAME "Verve"
+!define APP_EXE "verve-app.exe"
+!define SERVICE_EXE "verve-service.exe"
+!define KERNEL_EXE "mihomo.exe"
+!define SERVICE_NAME "VerveService"
+!define PUBLISHER "Verve Contributors"
+!define REPO_URL "https://github.com/wangdiandao/verve"
+!define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+!define INSTALL_REG_KEY "Software\${APP_NAME}"
+
+Name "${APP_NAME} ${VERSION}"
+OutFile "${OUTFILE}"
+InstallDir "$PROGRAMFILES64\${APP_NAME}"
+InstallDirRegKey HKLM "${INSTALL_REG_KEY}" "InstallDir"
+RequestExecutionLevel admin
+ShowInstDetails show
+ShowUnInstDetails show
+
+; Installer / Uninstaller metadata
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "CompanyName" "${PUBLISHER}"
+VIAddVersionKey "FileDescription" "${APP_NAME} Windows Installer"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
+
+; Modern UI configuration
+!define MUI_ABORTWARNING
+!define MUI_ICON "${ICON_FILE}"
+!define MUI_UNICON "${ICON_FILE}"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "$(LAUNCH_VERVE)"
+!define MUI_LANGDLL_REGISTRY_ROOT "HKLM"
+!define MUI_LANGDLL_REGISTRY_KEY "${INSTALL_REG_KEY}"
+!define MUI_LANGDLL_REGISTRY_VALUENAME "InstallerLanguage"
+
+; Installer pages
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${LICENSE_FILE}"
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+; Uninstaller pages
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+; Languages (Simplified Chinese & English)
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+
+; Localized strings
+LangString SEC_CORE_NAME ${LANG_SIMPCHINESE} "Verve 核心程序（必需）"
+LangString SEC_CORE_NAME ${LANG_ENGLISH} "Verve Core Application (Required)"
+LangString SEC_CORE_DESC ${LANG_SIMPCHINESE} "安装 Verve 桌面客户端、内置 Mihomo 侧车内核与特权服务二进制，并注册 clash:// 协议。"
+LangString SEC_CORE_DESC ${LANG_ENGLISH} "Install the Verve desktop client, bundled Mihomo sidecar, privileged service binary, and register clash:// deep links."
+
+LangString SEC_DESKTOP_NAME ${LANG_SIMPCHINESE} "创建桌面快捷方式"
+LangString SEC_DESKTOP_NAME ${LANG_ENGLISH} "Create Desktop Shortcut"
+LangString SEC_DESKTOP_DESC ${LANG_SIMPCHINESE} "在桌面创建 Verve 启动快捷方式。"
+LangString SEC_DESKTOP_DESC ${LANG_ENGLISH} "Create a Verve shortcut on the Desktop."
+
+LangString LAUNCH_VERVE ${LANG_SIMPCHINESE} "安装完成后启动 Verve"
+LangString LAUNCH_VERVE ${LANG_ENGLISH} "Launch Verve after installation"
+
+LangString ERR_64BIT_ONLY ${LANG_SIMPCHINESE} "Verve 仅支持 64 位 Windows 系统。"
+LangString ERR_64BIT_ONLY ${LANG_ENGLISH} "Verve requires a 64-bit version of Windows."
+
+LangString MSG_STOPPING_APP ${LANG_SIMPCHINESE} "正在停止正在运行的 Verve 进程…"
+LangString MSG_STOPPING_APP ${LANG_ENGLISH} "Stopping running Verve processes..."
+
+Var ServiceWasRunning
+Var ShouldRelaunchSilent
+
+Function .onInit
+  ${If} ${RunningX64}
+    SetRegView 64
+  ${Else}
+    MessageBox MB_OK|MB_ICONSTOP "$(ERR_64BIT_ONLY)"
+    Abort
+  ${EndIf}
+
+  StrCpy $ServiceWasRunning "0"
+  StrCpy $ShouldRelaunchSilent "0"
+
+  ; Check /VERVE_LAUNCH=1 flag passed by in-app updater for post-upgrade launch.
+  ${GetParameters} $R0
+  ${GetOptions} $R0 "/VERVE_LAUNCH=" $R1
+  ${If} $R1 == "1"
+    StrCpy $ShouldRelaunchSilent "1"
+  ${EndIf}
+
+  ${IfNot} ${Silent}
+    !insertmacro MUI_LANGDLL_DISPLAY
+  ${EndIf}
+FunctionEnd
+
+Function un.onInit
+  ${If} ${RunningX64}
+    SetRegView 64
+  ${EndIf}
+  !insertmacro MUI_UNGETLANGUAGE
+FunctionEnd
+
+Function StopRunningInstances
+  DetailPrint "$(MSG_STOPPING_APP)"
+
+  ; Stop verve-app.exe gracefully first, then force if still running.
+  nsExec::ExecToStack 'taskkill /IM "${APP_EXE}" /T'
+  Pop $0
+  Pop $1
+  Sleep 800
+  nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}" /T'
+  Pop $0
+  Pop $1
+
+  ; Check whether privileged VerveService is running so we can stop before overwriting
+  ; and restart it automatically after upgrading binaries.
+  nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    StrCpy $ServiceWasRunning "1"
+    nsExec::ExecToStack 'sc stop "${SERVICE_NAME}"'
+    Pop $0
+    Pop $1
+    Sleep 1000
+  ${EndIf}
+
+  nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM "${KERNEL_EXE}" /T'
+  Pop $0
+  Pop $1
+  Sleep 400
+FunctionEnd
+
+Function un.StopRunningInstances
+  nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}" /T'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'sc stop "${SERVICE_NAME}"'
+  Pop $0
+  Pop $1
+  Sleep 800
+  nsExec::ExecToStack 'sc delete "${SERVICE_NAME}"'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM "${KERNEL_EXE}" /T'
+  Pop $0
+  Pop $1
+FunctionEnd
+
+Section "$(SEC_CORE_NAME)" SecCore
+  SectionIn RO
+
+  Call StopRunningInstances
+
+  SetOutPath "$INSTDIR"
+  File "${STAGING_DIR}\${APP_EXE}"
+  File "${STAGING_DIR}\${SERVICE_EXE}"
+  File "${STAGING_DIR}\${KERNEL_EXE}"
+  File "${STAGING_DIR}\verve.ico"
+  File "${STAGING_DIR}\LICENSE"
+
+  ; Write uninstaller
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Start Menu shortcuts
+  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\verve.ico" 0
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\verve.ico" 0
+
+  ; Persist installation directory & metadata
+  WriteRegStr HKLM "${INSTALL_REG_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "${INSTALL_REG_KEY}" "Version" "${VERSION}"
+
+  ; Register clash:// and clash-verge:// deep-link URI handlers
+  WriteRegStr HKCR "clash" "" "URL:Clash Subscription Protocol"
+  WriteRegStr HKCR "clash" "URL Protocol" ""
+  WriteRegStr HKCR "clash\DefaultIcon" "" "$INSTDIR\verve.ico,0"
+  WriteRegStr HKCR "clash\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+
+  WriteRegStr HKCR "clash-verge" "" "URL:Clash Verge Subscription Protocol"
+  WriteRegStr HKCR "clash-verge" "URL Protocol" ""
+  WriteRegStr HKCR "clash-verge\DefaultIcon" "" "$INSTDIR\verve.ico,0"
+  WriteRegStr HKCR "clash-verge\shell\open\command" "" '"$INSTDIR\${APP_EXE}" "%1"'
+
+  ; Register Add/Remove Programs entry
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "URLInfoAbout" "${REPO_URL}"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\verve.ico,0"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKLM "${UNINSTALL_REG_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "NoRepair" 1
+
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  IntFmt $0 "0x%08X" $0
+  WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
+
+  ; Restart privileged service if it was running before upgrade
+  ${If} $ServiceWasRunning == "1"
+    nsExec::ExecToStack 'sc start "${SERVICE_NAME}"'
+    Pop $0
+    Pop $1
+  ${EndIf}
+
+  ; Auto-relaunch when triggered silently with /VERVE_LAUNCH=1 by the in-app updater
+  ${If} ${Silent}
+    ${If} $ShouldRelaunchSilent == "1"
+      Exec '"$INSTDIR\${APP_EXE}"'
+    ${EndIf}
+  ${EndIf}
+SectionEnd
+
+Section "$(SEC_DESKTOP_NAME)" SecDesktop
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\verve.ico" 0
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "$(SEC_CORE_DESC)"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "$(SEC_DESKTOP_DESC)"
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Section "Uninstall"
+  Call un.StopRunningInstances
+
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\${SERVICE_EXE}"
+  Delete "$INSTDIR\${KERNEL_EXE}"
+  Delete "$INSTDIR\verve.ico"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+
+  DeleteRegKey HKCR "clash"
+  DeleteRegKey HKCR "clash-verge"
+  DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
+  DeleteRegKey HKLM "${INSTALL_REG_KEY}"
+SectionEnd

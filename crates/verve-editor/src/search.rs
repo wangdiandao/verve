@@ -16,6 +16,7 @@ use gpui_material::{Button, ControlSize, IconButton, IconToggleButton, TextField
 use gpui_material_symbols::Symbol;
 use verve_ui_kit::theme_tokens;
 
+use crate::labels::{EditorLabels, editor_labels};
 use crate::theme::symbol_icon;
 
 const SEARCH_PANEL_KEY_CONTEXT: &str = "VerveEditorSearchPanel";
@@ -25,6 +26,7 @@ pub(crate) struct SearchPanel {
     editor: WeakEntity<EditorState>,
     search_input: Entity<TextFieldState>,
     replace_input: Entity<TextFieldState>,
+    synced_placeholders: (SharedString, SharedString),
     session: SearchSession,
     _subscriptions: Vec<Subscription>,
 }
@@ -35,8 +37,13 @@ impl SearchPanel {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
-        let search_input = cx.new(|cx| TextFieldState::new(window, cx).placeholder("Find"));
-        let replace_input = cx.new(|cx| TextFieldState::new(window, cx).placeholder("Replace"));
+        let labels = editor_labels(cx);
+        let find_placeholder = labels.find.clone();
+        let replace_placeholder = labels.replace.clone();
+        let search_input =
+            cx.new(|cx| TextFieldState::new(window, cx).placeholder(find_placeholder.clone()));
+        let replace_input =
+            cx.new(|cx| TextFieldState::new(window, cx).placeholder(replace_placeholder.clone()));
 
         cx.new(|cx| {
             let _subscriptions =
@@ -52,6 +59,7 @@ impl SearchPanel {
                 editor: editor.downgrade(),
                 search_input,
                 replace_input,
+                synced_placeholders: (find_placeholder, replace_placeholder),
                 session: SearchSession::default(),
                 _subscriptions,
             }
@@ -247,9 +255,21 @@ impl Focusable for SearchPanel {
 }
 
 impl Render for SearchPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.session.open {
             return Empty.into_any_element();
+        }
+
+        let labels: EditorLabels = editor_labels(cx);
+        if self.synced_placeholders.0 != labels.find || self.synced_placeholders.1 != labels.replace
+        {
+            self.synced_placeholders = (labels.find.clone(), labels.replace.clone());
+            self.search_input.update(cx, |input, cx| {
+                input.set_placeholder(labels.find.clone(), window, cx);
+            });
+            self.replace_input.update(cx, |input, cx| {
+                input.set_placeholder(labels.replace.clone(), window, cx);
+            });
         }
 
         let tokens = theme_tokens(cx);
@@ -296,7 +316,7 @@ impl Render for SearchPanel {
                         div().flex_1().min_w(px(110.0)).child(
                             TextField::outlined(
                                 "verve-editor-search-input",
-                                "Find",
+                                labels.find.clone(),
                                 &self.search_input,
                             )
                             .show_label(false)
@@ -304,7 +324,7 @@ impl Render for SearchPanel {
                             .trailing(
                                 IconToggleButton::standard(
                                     "verve-editor-case-toggle",
-                                    "Match case",
+                                    labels.match_case.clone(),
                                     symbol_icon(Symbol::MATCH_CASE),
                                     !self.session.case_insensitive,
                                 )
@@ -338,7 +358,7 @@ impl Render for SearchPanel {
                     .child(
                         IconButton::standard(
                             "verve-editor-search-prev",
-                            "Previous match",
+                            labels.previous_match.clone(),
                             symbol_icon(Symbol::KEYBOARD_ARROW_UP),
                         )
                         .size(ControlSize::ExtraSmall)
@@ -353,7 +373,7 @@ impl Render for SearchPanel {
                     .child(
                         IconButton::standard(
                             "verve-editor-search-next",
-                            "Next match",
+                            labels.next_match.clone(),
                             symbol_icon(Symbol::KEYBOARD_ARROW_DOWN),
                         )
                         .size(ControlSize::ExtraSmall)
@@ -369,7 +389,7 @@ impl Render for SearchPanel {
                         this.child(
                             IconToggleButton::standard(
                                 "verve-editor-toggle-replace",
-                                "Toggle replace",
+                                labels.toggle_replace.clone(),
                                 symbol_icon(Symbol::FIND_REPLACE),
                                 self.session.replace_mode,
                             )
@@ -387,7 +407,7 @@ impl Render for SearchPanel {
                     .child(
                         IconButton::standard(
                             "verve-editor-search-close",
-                            "Close search",
+                            labels.close_search.clone(),
                             symbol_icon(Symbol::CLOSE),
                         )
                         .size(ControlSize::ExtraSmall)
@@ -411,7 +431,7 @@ impl Render for SearchPanel {
                             div().flex_1().min_w(px(110.0)).child(
                                 TextField::outlined(
                                     "verve-editor-replace-input",
-                                    "Replace",
+                                    labels.replace.clone(),
                                     &self.replace_input,
                                 )
                                 .show_label(false)
@@ -419,7 +439,7 @@ impl Render for SearchPanel {
                             ),
                         )
                         .child(
-                            Button::tonal("verve-editor-replace-one", "Replace")
+                            Button::tonal("verve-editor-replace-one", labels.replace_one.clone())
                                 .size(ControlSize::ExtraSmall)
                                 .disabled(!has_matches)
                                 .on_activate({
@@ -431,16 +451,19 @@ impl Render for SearchPanel {
                                 }),
                         )
                         .child(
-                            Button::outlined("verve-editor-replace-all", "Replace All")
-                                .size(ControlSize::ExtraSmall)
-                                .disabled(!has_matches)
-                                .on_activate({
-                                    let panel = weak_panel.clone();
-                                    move |window, cx| {
-                                        let _ = panel
-                                            .update(cx, |this, cx| this.replace_all(window, cx));
-                                    }
-                                }),
+                            Button::outlined(
+                                "verve-editor-replace-all",
+                                labels.replace_all.clone(),
+                            )
+                            .size(ControlSize::ExtraSmall)
+                            .disabled(!has_matches)
+                            .on_activate({
+                                let panel = weak_panel.clone();
+                                move |window, cx| {
+                                    let _ =
+                                        panel.update(cx, |this, cx| this.replace_all(window, cx));
+                                }
+                            }),
                         ),
                 )
             })
