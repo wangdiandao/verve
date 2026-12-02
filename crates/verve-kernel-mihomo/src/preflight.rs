@@ -12,12 +12,34 @@ use verve_kernel::ConfigDiagnostic;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Runs `mihomo -t -d <work_dir> -f <path>` and converts failures into structured diagnostics.
+///
+/// Fails explicitly when `binary_path` is empty or missing, when `mihomo -t` exits non-zero,
+/// OR when stdout/stderr contains fatal Mihomo diagnostics even on a zero exit code.
 pub(crate) async fn run_preflight(
     binary_path: &Path,
     work_dir: &Path,
     config_path: &Path,
     timeout: Duration,
 ) -> Result<(), Vec<ConfigDiagnostic>> {
+    if binary_path.as_os_str().is_empty() {
+        return Err(vec![ConfigDiagnostic {
+            line: None,
+            column: None,
+            message: "mihomo binary path is empty; cannot validate configuration".into(),
+        }]);
+    }
+    if (binary_path.is_absolute() || binary_path.components().count() > 1) && !binary_path.exists()
+    {
+        return Err(vec![ConfigDiagnostic {
+            line: None,
+            column: None,
+            message: format!(
+                "mihomo binary not found at `{}`; cannot validate configuration",
+                binary_path.display()
+            ),
+        }]);
+    }
+
     let mut cmd = Command::new(binary_path);
     cmd.arg("-t")
         .arg("-d")
@@ -50,14 +72,38 @@ pub(crate) async fn run_preflight(
         }
     };
 
-    if output.status.success() {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() && !has_fatal_preflight_output(&stdout, &stderr) {
         return Ok(());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let diagnostics = parse_preflight_diagnostics(&stdout, &stderr, output.status.code());
     Err(diagnostics)
+}
+
+/// Returns `true` if `mihomo -t` output contains fatal diagnostic markers that indicate
+/// configuration failure even if the process reported exit status `0`.
+pub(crate) fn has_fatal_preflight_output(stdout: &str, stderr: &str) -> bool {
+    for text in [stderr, stdout] {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains("FATA[") || trimmed.contains("FATA ") {
+                return true;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("level=fatal")
+                || lower.contains("parse config error")
+                || lower.contains("test failed")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn timeout_diagnostic(timeout: Duration) -> ConfigDiagnostic {
@@ -91,11 +137,15 @@ pub(crate) fn parse_preflight_diagnostics(
 
     for raw in raw_lines {
         let is_info = raw.contains("level=info") || raw.contains("level=debug");
-        let is_error_line = raw.contains("level=error")
-            || raw.contains("level=fatal")
-            || raw.contains("level=warn")
-            || raw.to_ascii_lowercase().contains("failed")
-            || raw.to_ascii_lowercase().contains("error");
+        let lower = raw.to_ascii_lowercase();
+        let is_error_line = raw.contains("FATA[")
+            || raw.contains("FATA ")
+            || lower.contains("level=error")
+            || lower.contains("level=fatal")
+            || lower.contains("level=warn")
+            || lower.contains("parse config error")
+            || lower.contains("failed")
+            || lower.contains("error");
 
         let extracted = extract_logrus_msg(raw).unwrap_or_else(|| raw.to_string());
         for subline in split_escaped_newlines(&extracted) {
@@ -260,5 +310,97 @@ configuration file C:\temp\broken.yaml test failed"#;
         assert_eq!(diag.column, None);
         assert!(diag.message.contains("60000ms"));
         assert!(diag.message.contains("GeoIP/GeoSite"));
+    }
+
+    #[test]
+    fn detects_fatal_preflight_markers_even_on_zero_exit_code() {
+        assert!(has_fatal_preflight_output(
+            "",
+            "FATA[0000] Parse config error: yaml: line 4: found unexpected end of stream"
+        ));
+        assert!(has_fatal_preflight_output(
+            r#"time="2026-12-01T00:00:00Z" level=fatal msg="initial configuration failed""#,
+            ""
+        ));
+        assert!(has_fatal_preflight_output(
+            "configuration file active.yaml test failed",
+            ""
+        ));
+        assert!(!has_fatal_preflight_output(
+            "configuration file active.yaml test is successful",
+            ""
+        ));
+
+        let diags = parse_preflight_diagnostics(
+            "",
+            "FATA[0000] Parse config error: line 9: unknown proxy type",
+            Some(0),
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].line, Some(9));
+        assert!(diags[0].message.contains("Parse config error"));
+    }
+
+    #[tokio::test]
+    async fn run_preflight_rejects_empty_and_missing_binary_explicitly() {
+        let work_dir = std::env::temp_dir();
+        let cfg = work_dir.join("dummy.yaml");
+
+        let empty_err = run_preflight(Path::new(""), &work_dir, &cfg, Duration::from_secs(2))
+            .await
+            .expect_err("empty binary path must never silently succeed");
+        assert!(empty_err[0].message.contains("empty"));
+
+        let missing = work_dir.join("verve-nonexistent-mihomo-binary-99999.exe");
+        let missing_err = run_preflight(&missing, &work_dir, &cfg, Duration::from_secs(2))
+            .await
+            .expect_err("missing binary must never silently succeed");
+        assert!(missing_err[0].message.contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn run_preflight_fails_when_process_exits_zero_with_fatal_stderr() {
+        let dir = std::env::temp_dir().join(format!("verve-preflight-fata-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        #[cfg(windows)]
+        let fake_bin = {
+            let script = dir.join("fake-mihomo.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\necho FATA[0000] Parse config error: line 5: bad proxy 1>&2\r\nexit /b 0\r\n",
+            )
+            .expect("write fake cmd");
+            script
+        };
+
+        #[cfg(unix)]
+        let fake_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("fake-mihomo.sh");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\necho 'FATA[0000] Parse config error: line 5: bad proxy' >&2\nexit 0\n",
+            )
+            .expect("write fake sh");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake sh");
+            script
+        };
+
+        let cfg = dir.join("config.yaml");
+        std::fs::write(&cfg, "mode: rule\n").expect("write dummy config");
+
+        let diags = run_preflight(&fake_bin, &dir, &cfg, Duration::from_secs(5))
+            .await
+            .expect_err("exit 0 with FATA stderr must still fail preflight");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.line == Some(5) && d.message.contains("Parse config error")),
+            "expected fatal stderr diagnostic, got: {diags:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

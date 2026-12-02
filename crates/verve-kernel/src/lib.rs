@@ -14,8 +14,8 @@ pub use model::{
     RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream, TrafficSample,
 };
 pub use supervisor::{
-    DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor, RemoteKernelStatus,
-    ServiceIpcClient,
+    DIRECT_PID_FILE_NAME, DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor,
+    RemoteKernelStatus, ServiceIpcClient,
 };
 
 /// Abstract control-plane contract implemented by concrete proxy kernel adapters.

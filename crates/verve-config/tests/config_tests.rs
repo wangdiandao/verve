@@ -1206,3 +1206,54 @@ fn state_store_remove_proxy_selection_deletes_single_group() {
 
     store.remove_proxy_selection("p1", "NonExistent").unwrap();
 }
+
+#[test]
+fn tun_and_dns_defaults_include_ncsi_safe_filters_and_preserve_legacy_toml_compat() {
+    let tun = TunConfig::default();
+    assert_eq!(tun.mtu, 1500);
+    assert_eq!(tun.dns_hijack, vec!["any:53", "tcp://any:53"]);
+    assert!(tun.auto_route);
+
+    let dns = DnsConfig::safe_defaults();
+    for expected_filter in [
+        "*.lan",
+        "*.local",
+        "localhost.ptlogin2.qq.com",
+        "dns.msftncsi.com",
+        "www.msftconnecttest.com",
+        "+.msftconnecttest.com",
+        "+.msftncsi.com",
+        "+.pool.ntp.org",
+        "+.stun.*.*",
+        "+.stun.*.*.*",
+    ] {
+        assert!(
+            dns.fake_ip_filter.iter().any(|f| f == expected_filter),
+            "missing fake-ip-filter entry `{expected_filter}`"
+        );
+    }
+
+    assert!(DEFAULT_DNS_RAW_YAML.contains("respect-rules: true"));
+    assert!(DEFAULT_DNS_RAW_YAML.contains("use-hosts: true"));
+    assert!(DEFAULT_DNS_RAW_YAML.contains("proxy-server-nameserver:"));
+    assert!(DEFAULT_DNS_RAW_YAML.contains("fallback-filter:"));
+    assert!(DEFAULT_DNS_RAW_YAML.contains("dns.msftncsi.com"));
+
+    // Backward compatibility: legacy settings.toml with minimal fields still parses cleanly.
+    let legacy_toml = r#"
+schema_version = 1
+mixed_port = 7897
+allow_lan = false
+proxy_mode = "rule"
+"#;
+    let parsed = SyncableConfig::from_toml_str(legacy_toml).expect("legacy TOML must parse");
+    assert_eq!(parsed.tun.mtu, 1500);
+    assert_eq!(parsed.tun.dns_hijack, vec!["any:53", "tcp://any:53"]);
+    assert!(
+        parsed
+            .dns
+            .fake_ip_filter
+            .iter()
+            .any(|f| f == "www.msftconnecttest.com")
+    );
+}

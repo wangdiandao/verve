@@ -5,10 +5,11 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use verve_kernel::{
@@ -26,11 +27,26 @@ use crate::transport::{
     HttpResponse, IpcStream, encode_segment, open_websocket, send_http_request,
 };
 
+/// Default timeout for fast Mihomo REST control-plane requests.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default timeout for heavy Mihomo operations such as `PUT /configs?force=true`
+/// and proxy/rule provider updates.
+pub const DEFAULT_RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Default timeout for `mihomo -t` configuration preflight checks.
 ///
 /// Generous enough to accommodate first-time GeoIP/GeoSite database or remote
 /// provider downloads without prematurely killing the validation process.
 pub const DEFAULT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Interval between WebSocket Ping keepalive frames on telemetry streams.
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Maximum idle duration without receiving any WebSocket frame (including Pong)
+/// before terminating the stream with [`KernelError::Timeout`] so callers reconnect
+/// cleanly after OS sleep/wake or a half-open IPC pipe.
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Configuration for connecting to and validating a Mihomo proxy kernel instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,10 +59,26 @@ pub struct MihomoKernelConfig {
     pub endpoint: ControlEndpoint,
     /// Optional Bearer secret configured on Mihomo's REST/WebSocket controller.
     pub secret: Option<String>,
-    /// Per-request IPC connect and response timeout.
+    /// Per-request IPC connect and response timeout for fast REST calls.
     pub request_timeout: Duration,
+    /// Timeout for slow control-plane mutations (`PUT /configs?force=true`, provider updates).
+    pub reload_timeout: Duration,
     /// Timeout for `mihomo -t` configuration preflight validation.
     pub preflight_timeout: Duration,
+}
+
+impl Default for MihomoKernelConfig {
+    fn default() -> Self {
+        Self {
+            binary_path: PathBuf::new(),
+            work_dir: PathBuf::new(),
+            endpoint: ControlEndpoint::default_for_session("default"),
+            secret: None,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            reload_timeout: DEFAULT_RELOAD_TIMEOUT,
+            preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
+        }
+    }
 }
 
 /// Mihomo control-plane adapter implementing [`ProxyKernel`].
@@ -107,7 +139,12 @@ impl MihomoKernel {
         Ok(resp.version)
     }
 
-    /// Polls `GET /version` with short backoff until Mihomo responds or `timeout` elapses.
+    /// Polls `GET /version` and `GET /proxies` with short backoff until Mihomo's controller
+    /// responds and its proxy topology is initialized, or `timeout` elapses.
+    ///
+    /// Checking `GET /proxies` after `GET /version` prevents a real Mihomo startup race where
+    /// the controller pipe accepts `/version` a few milliseconds before `updateProxies` finishes
+    /// registering proxy groups.
     pub async fn wait_until_ready(&self, timeout: Duration) -> Result<String, KernelError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut backoff = Duration::from_millis(25);
@@ -121,7 +158,37 @@ impl MihomoKernel {
             let attempt_timeout = remaining.min(self.config.request_timeout);
 
             match tokio::time::timeout(attempt_timeout, self.fetch_version()).await {
-                Ok(Ok(version)) => return Ok(version),
+                Ok(Ok(version)) => {
+                    let proxy_remaining =
+                        deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if proxy_remaining.is_zero() {
+                        return Err(KernelError::Timeout);
+                    }
+                    let proxy_timeout = proxy_remaining.min(self.config.request_timeout);
+                    match tokio::time::timeout(proxy_timeout, ProxyKernel::fetch_proxies(self))
+                        .await
+                    {
+                        Ok(Ok(topology))
+                            if !topology.groups.is_empty() || !topology.nodes.is_empty() =>
+                        {
+                            return Ok(version);
+                        }
+                        Ok(Ok(_)) => {
+                            tracing::debug!(
+                                "mihomo /version responded but proxy topology not yet initialized"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            tracing::debug!(
+                                error = %err,
+                                "mihomo /proxies readiness probe not ready yet"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::debug!("mihomo /proxies readiness probe timed out");
+                        }
+                    }
+                }
                 Ok(Err(err)) => {
                     tracing::debug!(error = %err, "mihomo controller not ready yet");
                 }
@@ -150,6 +217,14 @@ impl MihomoKernel {
             self.config.request_timeout,
         )
         .await
+    }
+
+    fn effective_reload_timeout(&self) -> Duration {
+        if self.config.reload_timeout.is_zero() {
+            DEFAULT_RELOAD_TIMEOUT
+        } else {
+            self.config.reload_timeout
+        }
     }
 
     async fn request_raw<B: Serialize>(
@@ -276,7 +351,7 @@ impl ProxyKernel for MihomoKernel {
             Method::PUT,
             "/configs?force=true",
             Some(&body),
-            self.config.request_timeout,
+            self.effective_reload_timeout(),
         )
         .await
     }
@@ -438,8 +513,13 @@ impl ProxyKernel for MihomoKernel {
             ProviderKind::Rule => "/providers/rules",
         };
         let path = format!("{prefix}/{}", encode_segment(name));
-        self.request_empty(Method::PUT, &path, None::<&()>, self.config.request_timeout)
-            .await
+        self.request_empty(
+            Method::PUT,
+            &path,
+            None::<&()>,
+            self.effective_reload_timeout(),
+        )
+        .await
     }
 
     async fn update_geodata(&self) -> Result<(), KernelError> {
@@ -490,55 +570,144 @@ fn telemetry_stream_from_ws(
     kind: TelemetryKind,
     ws: WebSocketStream<IpcStream>,
 ) -> TelemetryStream {
-    enum WsState {
-        Open(Box<WebSocketStream<IpcStream>>),
+    telemetry_stream_from_ws_with_timeouts(kind, ws, WS_PING_INTERVAL, WS_IDLE_TIMEOUT)
+}
+
+fn telemetry_stream_from_ws_with_timeouts<S>(
+    kind: TelemetryKind,
+    ws: WebSocketStream<S>,
+    ping_interval: Duration,
+    idle_timeout: Duration,
+) -> TelemetryStream
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    struct OpenWs<S> {
+        ws: Box<WebSocketStream<S>>,
+        last_activity: tokio::time::Instant,
+        next_ping: tokio::time::Instant,
+    }
+
+    enum WsState<S> {
+        Open(OpenWs<S>),
         Closed,
     }
 
-    let stream =
-        futures_util::stream::unfold(WsState::Open(Box::new(ws)), move |state| async move {
-            let mut ws = match state {
-                WsState::Open(ws) => ws,
-                WsState::Closed => return None,
-            };
+    let now = tokio::time::Instant::now();
+    let initial = WsState::Open(OpenWs {
+        ws: Box::new(ws),
+        last_activity: now,
+        next_ping: now + ping_interval,
+    });
 
-            loop {
-                match ws.next().await {
-                    Some(Ok(Message::Text(text))) => {
-                        let parsed = parse_telemetry_frame(kind, text.as_str());
-                        let next_state = if parsed.is_ok() {
-                            WsState::Open(ws)
-                        } else {
-                            WsState::Closed
-                        };
-                        return Some((parsed, next_state));
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if let Ok(text) = std::str::from_utf8(&bytes)
-                            && !text.trim().is_empty()
-                        {
-                            let parsed = parse_telemetry_frame(kind, text);
+    let stream = futures_util::stream::unfold(initial, move |state| async move {
+        let mut open = match state {
+            WsState::Open(open) => open,
+            WsState::Closed => return None,
+        };
+
+        loop {
+            let idle_deadline = open.last_activity + idle_timeout;
+            let now = tokio::time::Instant::now();
+            if now >= idle_deadline {
+                return Some((Err(KernelError::Timeout), WsState::Closed));
+            }
+
+            let ping_at = open.next_ping.min(idle_deadline);
+
+            tokio::select! {
+                biased;
+                frame = open.ws.next() => {
+                    match frame {
+                        Some(Ok(Message::Text(text))) => {
+                            let seen = tokio::time::Instant::now();
+                            open.last_activity = seen;
+                            open.next_ping = seen + ping_interval;
+                            let parsed = parse_telemetry_frame(kind, text.as_str());
                             let next_state = if parsed.is_ok() {
-                                WsState::Open(ws)
+                                WsState::Open(open)
                             } else {
                                 WsState::Closed
                             };
                             return Some((parsed, next_state));
                         }
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let seen = tokio::time::Instant::now();
+                            open.last_activity = seen;
+                            open.next_ping = seen + ping_interval;
+                            if let Ok(text) = std::str::from_utf8(&bytes)
+                                && !text.trim().is_empty()
+                            {
+                                let parsed = parse_telemetry_frame(kind, text);
+                                let next_state = if parsed.is_ok() {
+                                    WsState::Open(open)
+                                } else {
+                                    WsState::Closed
+                                };
+                                return Some((parsed, next_state));
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let seen = tokio::time::Instant::now();
+                            open.last_activity = seen;
+                            open.next_ping = seen + ping_interval;
+                            let remaining = idle_timeout;
+                            if let Ok(Err(err)) = tokio::time::timeout(
+                                remaining,
+                                open.ws.send(Message::Pong(payload)),
+                            )
+                            .await
+                            {
+                                return Some((
+                                    Err(KernelError::Protocol(format!(
+                                        "telemetry websocket pong reply failed: {err}"
+                                    ))),
+                                    WsState::Closed,
+                                ));
+                            }
+                        }
+                        Some(Ok(Message::Pong(_) | Message::Frame(_))) => {
+                            open.last_activity = tokio::time::Instant::now();
+                        }
+                        Some(Ok(Message::Close(_))) | None => return None,
+                        Some(Err(err)) => {
+                            return Some((
+                                Err(KernelError::Protocol(format!(
+                                    "telemetry websocket stream error: {err}"
+                                ))),
+                                WsState::Closed,
+                            ));
+                        }
                     }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
-                    Some(Ok(Message::Close(_))) | None => return None,
-                    Some(Err(err)) => {
-                        return Some((
-                            Err(KernelError::Protocol(format!(
-                                "telemetry websocket stream error: {err}"
-                            ))),
-                            WsState::Closed,
-                        ));
+                }
+                _ = tokio::time::sleep_until(idle_deadline) => {
+                    return Some((Err(KernelError::Timeout), WsState::Closed));
+                }
+                _ = tokio::time::sleep_until(ping_at) => {
+                    let remaining = idle_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Some((Err(KernelError::Timeout), WsState::Closed));
+                    }
+                    match tokio::time::timeout(remaining, open.ws.send(Message::Ping(Bytes::new()))).await {
+                        Ok(Ok(())) => {
+                            open.next_ping = tokio::time::Instant::now() + ping_interval;
+                        }
+                        Ok(Err(err)) => {
+                            return Some((
+                                Err(KernelError::Protocol(format!(
+                                    "telemetry websocket keepalive ping failed: {err}"
+                                ))),
+                                WsState::Closed,
+                            ));
+                        }
+                        Err(_) => {
+                            return Some((Err(KernelError::Timeout), WsState::Closed));
+                        }
                     }
                 }
             }
-        });
+        }
+    });
 
     Box::pin(stream)
 }
@@ -555,6 +724,7 @@ mod tests {
             endpoint: ControlEndpoint::default_for_session("secret-unit"),
             secret: Some("initial-secret".into()),
             request_timeout: Duration::from_secs(2),
+            reload_timeout: DEFAULT_RELOAD_TIMEOUT,
             preflight_timeout: DEFAULT_PREFLIGHT_TIMEOUT,
         });
         let cloned = kernel.clone();
@@ -569,5 +739,82 @@ mod tests {
 
         kernel.set_secret(Some(String::new()));
         assert_eq!(cloned.current_secret(), None);
+    }
+
+    #[test]
+    fn config_default_sets_expected_timeouts() {
+        let cfg = MihomoKernelConfig::default();
+        assert_eq!(cfg.request_timeout, DEFAULT_REQUEST_TIMEOUT);
+        assert_eq!(cfg.reload_timeout, DEFAULT_RELOAD_TIMEOUT);
+        assert_eq!(cfg.reload_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.preflight_timeout, DEFAULT_PREFLIGHT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn ws_stream_keepalive_ping_keeps_idle_stream_open_and_times_out_silent_peer() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        // 1. Live peer responds to Ping with Pong -> stream stays open past idle_timeout.
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+
+        let server_task = tokio::spawn(async move {
+            let mut pings_seen = 0usize;
+            while let Some(Ok(msg)) = server_ws.next().await {
+                if let Message::Ping(payload) = msg {
+                    pings_seen += 1;
+                    server_ws.send(Message::Pong(payload)).await.unwrap();
+                    if pings_seen >= 2 {
+                        server_ws
+                            .send(Message::Text(r#"{"up":123,"down":456}"#.into()))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            pings_seen
+        });
+
+        let mut stream = telemetry_stream_from_ws_with_timeouts(
+            TelemetryKind::Traffic,
+            client_ws,
+            Duration::from_millis(30),
+            Duration::from_millis(90),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("must receive traffic sample")
+            .expect("stream must yield item")
+            .expect("pong keepalive must prevent idle timeout");
+        assert_eq!(
+            first,
+            verve_kernel::TelemetryEvent::Traffic(verve_kernel::TrafficSample {
+                up_bps: 123,
+                down_bps: 456,
+            })
+        );
+        assert!(server_task.await.unwrap() >= 2);
+
+        // 2. Frozen peer ignores Pings (simulating half-open pipe after OS sleep/wake) -> Timeout.
+        let (client_io2, _frozen_server_io) = tokio::io::duplex(4096);
+        let client_ws2 = WebSocketStream::from_raw_socket(client_io2, Role::Client, None).await;
+        let mut frozen_stream = telemetry_stream_from_ws_with_timeouts(
+            TelemetryKind::Traffic,
+            client_ws2,
+            Duration::from_millis(25),
+            Duration::from_millis(80),
+        );
+        let err = tokio::time::timeout(Duration::from_secs(2), frozen_stream.next())
+            .await
+            .expect("idle timeout must trigger promptly")
+            .expect("stream must yield timeout error")
+            .expect_err("frozen peer must produce Timeout error");
+        assert!(matches!(err, KernelError::Timeout));
+        assert!(
+            frozen_stream.next().await.is_none(),
+            "stream must terminate cleanly after idle timeout"
+        );
     }
 }

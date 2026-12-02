@@ -51,6 +51,22 @@ pub(crate) fn normalize_pipe_name(pipe: &str) -> Result<String, KernelError> {
     }
 }
 
+/// Bounded retry backoff schedule (ms) for Windows Named Pipe transient errors
+/// (`ERROR_FILE_NOT_FOUND` while pipe listener recreates during reload/startup,
+/// and `ERROR_PIPE_BUSY` when all server pipe instances are momentarily occupied).
+#[cfg(windows)]
+const PIPE_TRANSIENT_BACKOFF_MS: [u64; 5] = [50, 75, 100, 125, 150];
+
+#[cfg(windows)]
+fn is_transient_pipe_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32
+                || code == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32
+    )
+}
+
 /// Connects to the configured local control IPC endpoint within `timeout`.
 pub(crate) async fn connect_ipc(
     endpoint: &ControlEndpoint,
@@ -62,19 +78,29 @@ pub(crate) async fn connect_ipc(
             ControlEndpoint::NamedPipe(pipe) => {
                 let normalized = normalize_pipe_name(pipe)?;
                 let deadline = tokio::time::Instant::now() + timeout;
+                let mut attempt = 0usize;
                 loop {
                     match tokio::net::windows::named_pipe::ClientOptions::new().open(&normalized) {
                         Ok(client) => return Ok(client),
                         Err(err)
-                            if err.raw_os_error()
-                                == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
+                            if is_transient_pipe_error(&err)
+                                && attempt < PIPE_TRANSIENT_BACKOFF_MS.len() =>
                         {
                             let now = tokio::time::Instant::now();
                             if now >= deadline {
                                 return Err(KernelError::Timeout);
                             }
-                            let backoff = Duration::from_millis(10).min(deadline - now);
-                            tokio::time::sleep(backoff).await;
+                            let delay = Duration::from_millis(PIPE_TRANSIENT_BACKOFF_MS[attempt])
+                                .min(deadline - now);
+                            attempt += 1;
+                            tracing::debug!(
+                                pipe = %normalized,
+                                attempt,
+                                os_error = ?err.raw_os_error(),
+                                delay_ms = delay.as_millis(),
+                                "transient named pipe connect error; retrying"
+                            );
+                            tokio::time::sleep(delay).await;
                         }
                         Err(err) => {
                             return Err(KernelError::ControlEndpoint(format!(
@@ -261,6 +287,30 @@ mod tests {
             r"\\.\pipe\verve-test"
         );
         assert!(normalize_pipe_name("   ").is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn connect_ipc_retries_transient_pipe_not_found_until_server_appears() {
+        let pipe = format!(r"\\.\pipe\verve-retry-test-{}", std::process::id());
+        let endpoint = ControlEndpoint::NamedPipe(pipe.clone());
+
+        // Start the Named Pipe server 80ms *after* connect_ipc begins, triggering
+        // ERROR_FILE_NOT_FOUND on the first attempt and succeeding on retry.
+        let server_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let server = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&pipe)
+                .expect("create delayed named pipe server");
+            server.connect().await.expect("accept retried client");
+        });
+
+        let client = connect_ipc(&endpoint, Duration::from_secs(2))
+            .await
+            .expect("connect_ipc must recover from transient ERROR_FILE_NOT_FOUND");
+        drop(client);
+        server_task.await.expect("server task completed");
     }
 
     #[cfg(windows)]
