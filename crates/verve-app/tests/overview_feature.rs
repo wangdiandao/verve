@@ -381,7 +381,8 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     // Sanity-check primary group and quota helpers on seeded snapshot.
     let seeded = snapshots.snapshot();
     assert_eq!(
-        select_primary_proxy_group(&seeded.proxies.groups).map(|g| g.name.as_str()),
+        select_primary_proxy_group(&seeded.proxies.groups, seeded.runtime.proxy_mode)
+            .map(|g| g.name.as_str()),
         Some("Proxy")
     );
     let quota = compute_quota_summary(seeded.profiles.usages.get("remote-main").unwrap());

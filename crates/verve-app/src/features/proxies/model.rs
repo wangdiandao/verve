@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
+use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode};
+
+/// Reserved Mihomo built-in global routing group name.
+pub const GLOBAL_PROXY_GROUP: &str = "GLOBAL";
 
 const DEFAULT_DELAY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 pub(crate) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -85,6 +88,55 @@ pub fn is_group_fixed(group: &ProxyGroup) -> bool {
             .fixed
             .as_deref()
             .is_some_and(|node| !node.trim().is_empty())
+}
+
+/// Filters and orders visible proxy groups for the active routing mode (matching Clash Verge Rev).
+///
+/// - [`ProxyMode::Direct`]: returns an empty list (all traffic bypasses proxy groups).
+/// - [`ProxyMode::Global`]: focuses the reserved `GLOBAL` group (falling back to all non-hidden
+///   groups when `GLOBAL` is absent from the snapshot).
+/// - [`ProxyMode::Rule`]: returns non-hidden profile-ordered groups excluding `GLOBAL` (falling
+///   back to a non-hidden `GLOBAL` group only if no other visible groups exist).
+#[must_use]
+pub fn visible_groups_for_mode(groups: &[ProxyGroup], mode: ProxyMode) -> Vec<&ProxyGroup> {
+    match mode {
+        ProxyMode::Direct => Vec::new(),
+        ProxyMode::Global => {
+            if let Some(global) = groups.iter().find(|g| g.name == GLOBAL_PROXY_GROUP) {
+                vec![global]
+            } else {
+                groups.iter().filter(|g| !g.hidden).collect()
+            }
+        }
+        ProxyMode::Rule => {
+            let rule_groups: Vec<&ProxyGroup> = groups
+                .iter()
+                .filter(|g| !g.hidden && g.name != GLOBAL_PROXY_GROUP)
+                .collect();
+            if rule_groups.is_empty() {
+                groups
+                    .iter()
+                    .filter(|g| !g.hidden && g.name == GLOBAL_PROXY_GROUP)
+                    .collect()
+            } else {
+                rule_groups
+            }
+        }
+    }
+}
+
+/// Selects the primary manual [`ProxyGroupKind::Select`] group for the active routing mode.
+///
+/// Used by the system tray outbound quick-switch submenu so it tracks the first visible
+/// profile-ordered selector under Rule mode, `GLOBAL` under Global mode, and hides under Direct.
+#[must_use]
+pub fn select_primary_selector_group(
+    groups: &[ProxyGroup],
+    mode: ProxyMode,
+) -> Option<&ProxyGroup> {
+    visible_groups_for_mode(groups, mode)
+        .into_iter()
+        .find(|g| g.kind == ProxyGroupKind::Select)
 }
 
 /// Filters `members` using case-insensitive substring/fuzzy matching against
@@ -375,5 +427,83 @@ mod tests {
             ProxySortMode::from_id_str("unknown"),
             ProxySortMode::Default
         );
+    }
+
+    #[test]
+    fn filters_visible_groups_and_primary_selector_by_proxy_mode() {
+        let groups = vec![
+            ProxyGroup {
+                name: "Hidden".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-01".into()),
+                fixed: None,
+                all: vec!["hk-01".into()],
+                hidden: true,
+            },
+            ProxyGroup {
+                name: "♻️ 自动选择".into(),
+                kind: ProxyGroupKind::UrlTest,
+                now: Some("hk-01".into()),
+                fixed: None,
+                all: vec!["hk-01".into()],
+                hidden: false,
+            },
+            ProxyGroup {
+                name: "🚀 节点选择".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("♻️ 自动选择".into()),
+                fixed: None,
+                all: vec!["♻️ 自动选择".into(), "hk-01".into()],
+                hidden: false,
+            },
+            ProxyGroup {
+                name: "GLOBAL".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("🚀 节点选择".into()),
+                fixed: None,
+                all: vec!["🚀 节点选择".into(), "DIRECT".into()],
+                hidden: false,
+            },
+        ];
+
+        let rule_names: Vec<&str> = visible_groups_for_mode(&groups, ProxyMode::Rule)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(rule_names, vec!["♻️ 自动选择", "🚀 节点选择"]);
+        assert_eq!(
+            select_primary_selector_group(&groups, ProxyMode::Rule).map(|g| g.name.as_str()),
+            Some("🚀 节点选择")
+        );
+
+        let global_names: Vec<&str> = visible_groups_for_mode(&groups, ProxyMode::Global)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(global_names, vec!["GLOBAL"]);
+        assert_eq!(
+            select_primary_selector_group(&groups, ProxyMode::Global).map(|g| g.name.as_str()),
+            Some("GLOBAL")
+        );
+
+        assert!(visible_groups_for_mode(&groups, ProxyMode::Direct).is_empty());
+        assert!(select_primary_selector_group(&groups, ProxyMode::Direct).is_none());
+
+        // Rule mode falls back to GLOBAL when no non-GLOBAL visible groups exist.
+        let global_only = vec![groups[3].clone()];
+        let fallback_rule: Vec<&str> = visible_groups_for_mode(&global_only, ProxyMode::Rule)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(fallback_rule, vec!["GLOBAL"]);
+
+        // Global mode falls back to visible groups when GLOBAL is absent.
+        let without_global = vec![groups[1].clone(), groups[2].clone()];
+        let fallback_global: Vec<&str> =
+            visible_groups_for_mode(&without_global, ProxyMode::Global)
+                .into_iter()
+                .map(|g| g.name.as_str())
+                .collect();
+        assert_eq!(fallback_global, vec!["♻️ 自动选择", "🚀 节点选择"]);
     }
 }

@@ -113,14 +113,24 @@ impl ProxyKernel for TestKernel {
             },
         );
         Ok(ProxyTopology {
-            groups: vec![ProxyGroup {
-                name: "Proxy".into(),
-                kind: ProxyGroupKind::Select,
-                now: Some(current),
-                fixed: None,
-                all: vec!["hk-01".into(), "jp-02".into(), "DIRECT".into()],
-                hidden: false,
-            }],
+            groups: vec![
+                ProxyGroup {
+                    name: "Proxy".into(),
+                    kind: ProxyGroupKind::Select,
+                    now: Some(current),
+                    fixed: None,
+                    all: vec!["hk-01".into(), "jp-02".into(), "DIRECT".into()],
+                    hidden: false,
+                },
+                ProxyGroup {
+                    name: "GLOBAL".into(),
+                    kind: ProxyGroupKind::Select,
+                    now: Some("Proxy".into()),
+                    fixed: None,
+                    all: vec!["Proxy".into(), "hk-01".into(), "DIRECT".into()],
+                    hidden: false,
+                },
+            ],
             nodes,
         })
     }
@@ -1016,6 +1026,61 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
     assert_eq!(
         err_count, 1,
         "basic TrayAction must be dispatched once, not duplicated by rich_rx"
+    );
+
+    // 5. Switching proxy mode updates the tray's primary outbound submenu (Global -> GLOBAL, Direct -> None, Rule -> Proxy).
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_action(TrayAction::SetProxyMode("global".into()))
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "global mode switches tray primary group to GLOBAL",
+        |cx| {
+            cx.read(|cx| {
+                tray.read(cx)
+                    .dynamic_menu()
+                    .primary_group
+                    .as_ref()
+                    .map(|g| g.name.as_str())
+                    == Some("GLOBAL")
+            })
+        },
+    );
+
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_action(TrayAction::SetProxyMode("direct".into()))
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "direct mode hides tray primary outbound submenu",
+        |cx| cx.read(|cx| tray.read(cx).dynamic_menu().primary_group.is_none()),
+    );
+
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_action(TrayAction::SetProxyMode("rule".into()))
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "rule mode restores first visible selector group in tray",
+        |cx| {
+            cx.read(|cx| {
+                tray.read(cx)
+                    .dynamic_menu()
+                    .primary_group
+                    .as_ref()
+                    .map(|g| g.name.as_str())
+                    == Some("Proxy")
+            })
+        },
     );
 
     rt.block_on(async {

@@ -169,18 +169,18 @@ flowchart LR
 - **Navigation items (5)**: Overview, Proxies, Profiles, Activity, Settings.
 - **Sidebar footer**: Compact live throughput (Down/Up) + 40px sparkline + kernel RAM (collapses cleanly to icon-only `NavigationRail` mode).
 - **Titlebar controls**: Leading `ControlSize::Small` sidebar collapse toggle and brand icon; trailing Kernel Health indicator (hover shows kernel version and supervision mode).
-- **Resident system tray**: Dynamic **Profiles** and **Primary Outbound** (with cached latencies) submenus alongside proxy mode, System Proxy, TUN, **Restart Kernel**, and Quit.
+- **Resident system tray**: Dynamic **Profiles** and **Primary Outbound** (with cached latencies; tracks the first visible Selector group in profile order under Rule mode, switches to `GLOBAL` under Global mode, and hides under Direct mode) submenus alongside proxy mode, System Proxy, TUN, **Restart Kernel**, and Quit.
 
 ### 3. Page specifications
 
 1. **Overview**: Balanced 2-column responsive dashboard (collapses to 1 column on narrow windows) keeping the Live Traffic chart above the fold at `1080×720`:
    - *Network & Mode Control Card*: `Rule` / `Global` / `Direct` shrink-wrapped segmented control, `System Proxy` & `TUN` switches (with service readiness state; both reflect the live OS proxy / kernel TUN device read back by the core, never just the saved intent, and a TUN device that cannot be created stays OFF with an actionable error), compact 1-row Terminal Proxy copy bar (`Zsh` default on macOS, `PowerShell` on Windows).
-   - *Active Profile & Quick Switch Card*: Active profile dropdown switcher, one-click refresh, quota bar & expiry, primary proxy group active node & delay.
+   - *Active Profile & Quick Switch Card*: Active profile dropdown switcher, one-click refresh, quota bar & expiry, mode-aware primary proxy group active node & delay (first visible profile-ordered group in Rule mode, `GLOBAL` in Global mode).
    - *Live Traffic Card*: Instant throughput, session totals, smooth Canvas chart (`1m` / `5m`).
    - *Footer Status Strip*: Kernel version, mixed port, uptime, restart/start/stop controls, on-demand exit IP button.
 2. **Proxies**:
    - Compact 1-row header: Mode switch + global filter + test all + Proxy Providers sheet button.
-   - Collapsible group sections with strategy badge, current node & delay, compact per-group sort menu/locate/test actions, and responsive auto-column node card grid (name, protocol + UDP tag, color-coded latency).
+   - Collapsible group sections: Preserves subscription `proxy-groups` declaration order (via `GLOBAL.all`) and filters by proxy mode (hides `GLOBAL` in Rule mode, focuses `GLOBAL` in Global mode, shows direct empty state in Direct mode), with strategy badge, current node & delay, compact per-group sort menu/locate/test actions, and responsive auto-column node card grid (name, protocol + UDP tag, color-coded latency).
 3. **Profiles**:
    - Sleek 1-row import bar: URL field + clipboard paste import + `Import` (plus `clash://` / `clash-verge://` deep-link support), with `Update All`, `Global Overrides`, and `New / Import Local` in the 1-row header.
    - Responsive 2-column profile cards (`>= 960px`) with hostname-only URL redaction, click-to-activate, quota bar, expiry, relative update time, refresh button, and `⋯` overflow menu (including **Open Homepage** when `profile-web-page-url` is present).

@@ -17,7 +17,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_material::ExposedDropdownState;
-use verve_core::kernel::{ProxyGroup, ProxyGroupKind, TelemetryKind};
+use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
     DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, RuntimeSlice, SettingsSlice,
     TelemetrySlice,
@@ -39,16 +39,22 @@ pub const TWO_COLUMN_BREAKPOINT_PX: f32 = 920.0;
 pub(super) const LOOPBACK_PROXY_HOST: &str = "127.0.0.1";
 pub(super) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Selects the primary visible proxy group for Overview quick-switching.
+/// Selects the primary visible proxy group for Overview quick-switching according to the active
+/// routing mode (matching Clash Verge Rev semantics).
 ///
-/// Prefers the first non-hidden [`ProxyGroupKind::Select`] group; falls back to the first
-/// non-hidden group of any kind when no selector group is present.
+/// - [`ProxyMode::Direct`]: returns `None`.
+/// - [`ProxyMode::Global`]: prefers `GLOBAL` (falling back to the first visible group if absent).
+/// - [`ProxyMode::Rule`]: prefers the first visible non-`GLOBAL` [`ProxyGroupKind::Select`] group
+///   in profile declaration order, falling back to the first visible non-`GLOBAL` group of any kind
+///   (and finally a visible `GLOBAL` group if no other groups exist).
 #[must_use]
-pub fn select_primary_proxy_group(groups: &[ProxyGroup]) -> Option<&ProxyGroup> {
-    groups
+pub fn select_primary_proxy_group(groups: &[ProxyGroup], mode: ProxyMode) -> Option<&ProxyGroup> {
+    let visible = crate::features::proxies::visible_groups_for_mode(groups, mode);
+    visible
         .iter()
-        .find(|g| !g.hidden && g.kind == ProxyGroupKind::Select)
-        .or_else(|| groups.iter().find(|g| !g.hidden))
+        .copied()
+        .find(|g| g.kind == ProxyGroupKind::Select)
+        .or_else(|| visible.into_iter().next())
 }
 
 /// Formats kernel uptime via [`format_duration_hms`], or `"--"` when the kernel is stopped.
@@ -634,21 +640,36 @@ mod tests {
             hidden: false,
         };
 
+        let global_select = ProxyGroup {
+            name: "GLOBAL".into(),
+            kind: ProxyGroupKind::Select,
+            now: Some("Proxy".into()),
+            fixed: None,
+            all: vec!["Proxy".into(), "DIRECT".into()],
+            hidden: false,
+        };
+
         let mixed = [
             hidden_select.clone(),
             url_test.clone(),
             visible_select.clone(),
+            global_select.clone(),
         ];
-        let picked = select_primary_proxy_group(&mixed);
+        let picked = select_primary_proxy_group(&mixed, ProxyMode::Rule);
         assert_eq!(picked.map(|g| g.name.as_str()), Some("Proxy"));
+        assert_eq!(
+            select_primary_proxy_group(&mixed, ProxyMode::Global).map(|g| g.name.as_str()),
+            Some("GLOBAL")
+        );
+        assert!(select_primary_proxy_group(&mixed, ProxyMode::Direct).is_none());
 
-        let non_select = [hidden_select.clone(), url_test];
-        let fallback = select_primary_proxy_group(&non_select);
+        let non_select = [hidden_select.clone(), url_test, global_select];
+        let fallback = select_primary_proxy_group(&non_select, ProxyMode::Rule);
         assert_eq!(fallback.map(|g| g.name.as_str()), Some("Auto"));
 
         let only_hidden = [hidden_select];
-        assert!(select_primary_proxy_group(&only_hidden).is_none());
-        assert!(select_primary_proxy_group(&[]).is_none());
+        assert!(select_primary_proxy_group(&only_hidden, ProxyMode::Rule).is_none());
+        assert!(select_primary_proxy_group(&[], ProxyMode::Rule).is_none());
     }
 
     #[test]

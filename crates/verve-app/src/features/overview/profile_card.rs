@@ -242,7 +242,7 @@ impl OverviewView {
 
         // Primary Proxy Group Outbound Quick-Switch section.
         let proxies_shell = self.shell.clone();
-        let primary_group = select_primary_proxy_group(&proxies.groups);
+        let primary_group = select_primary_proxy_group(&proxies.groups, runtime.proxy_mode);
 
         let outbound_header = div()
             .w_full()

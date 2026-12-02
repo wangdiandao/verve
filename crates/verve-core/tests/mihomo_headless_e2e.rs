@@ -103,12 +103,12 @@ proxies:
     password: test-password
     udp: true
 proxy-groups:
-  - name: Proxy
+  - name: 🚀 节点选择
     type: select
     proxies:
-      - hk-01
-      - jp-01
       - Auto
+      - Proxy
+      - hk-01
       - DIRECT
   - name: Auto
     type: url-test
@@ -117,9 +117,16 @@ proxy-groups:
       - jp-01
     url: http://www.gstatic.com/generate_204
     interval: 300
+  - name: Proxy
+    type: select
+    proxies:
+      - hk-01
+      - jp-01
+      - Auto
+      - DIRECT
 rules:
   - DOMAIN-SUFFIX,local,DIRECT
-  - MATCH,Proxy
+  - MATCH,🚀 节点选择
 "#;
 
     let merge_yaml = r#"
@@ -187,6 +194,18 @@ prepend-rules:
     let snap_after_start = handle.snapshot();
     assert!(snap_after_start.runtime.kernel_running);
     assert_eq!(snap_after_start.runtime.kernel_pid, Some(pid));
+
+    let group_names: Vec<&str> = snap_after_start
+        .proxies
+        .groups
+        .iter()
+        .map(|g| g.name.as_str())
+        .collect();
+    assert_eq!(
+        group_names,
+        vec!["🚀 节点选择", "Auto", "Proxy", "GLOBAL"],
+        "real Mihomo topology must preserve profile proxy-groups declaration order via GLOBAL.all"
+    );
 
     let proxy_group = snap_after_start
         .proxies
