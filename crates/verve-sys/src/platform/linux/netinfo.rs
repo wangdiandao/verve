@@ -77,3 +77,34 @@ pub(crate) fn collect() -> Vec<NetworkInterfaceSummary> {
 
     by_name.into_values().collect()
 }
+
+/// Best-effort Linux DNS cache flush via `resolvectl flush-caches` or `systemd-resolve --flush-caches`.
+pub(crate) fn flush_dns_cache() -> Result<(), crate::SysError> {
+    use std::process::{Command, Stdio};
+
+    for (program, arg) in [
+        ("resolvectl", "flush-caches"),
+        ("systemd-resolve", "--flush-caches"),
+    ] {
+        match Command::new(program)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(status) => {
+                tracing::debug!(program, status = %status, "DNS flush helper exited non-zero");
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::debug!(program, %err, "DNS flush helper failed to spawn");
+                return Ok(());
+            }
+        }
+    }
+
+    Ok(())
+}

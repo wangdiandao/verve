@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::SysError;
+
 /// Sanitized summary of a local network interface suitable for diagnostic bundles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkInterfaceSummary {
@@ -31,6 +33,18 @@ pub fn collect_network_interfaces() -> Vec<NetworkInterfaceSummary> {
     let mut interfaces = crate::platform::netinfo::collect();
     sort_interfaces(&mut interfaces);
     interfaces
+}
+
+/// Flushes the operating system DNS resolver cache.
+///
+/// Useful after toggling system proxy / TUN mode or recovering from sleep/network transitions so
+/// stale Fake-IP or direct DNS entries are evicted promptly:
+/// - **Windows**: dynamically calls `DnsFlushResolverCache` in `dnsapi.dll` (loaded from System32),
+///   falling back to hidden `ipconfig /flushdns` (`CREATE_NO_WINDOW`) if needed.
+/// - **macOS**: best-effort `dscacheutil -flushcache` (plus `killall -HUP mDNSResponder` when permitted).
+/// - **Linux**: best-effort `resolvectl flush-caches` (falling back to `systemd-resolve --flush-caches`).
+pub fn flush_dns_cache() -> Result<(), SysError> {
+    crate::platform::netinfo::flush_dns_cache()
 }
 
 /// Sanitizes an OS-supplied adapter label by trimming whitespace, collapsing control characters,
@@ -265,5 +279,10 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flush_dns_cache_smoke_test_succeeds() {
+        flush_dns_cache().expect("OS DNS cache flush should succeed");
     }
 }

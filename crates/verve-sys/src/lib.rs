@@ -29,8 +29,10 @@ pub use autolaunch::{
 };
 pub use capabilities::{DefaultShellKind, PlatformCapabilities, PlatformKind};
 pub use elevation::{
-    ElevatedCommandResult, OsPrivilegeElevator, PrivilegeElevator, TunCapabilityStatus,
-    check_tun_capability, run_elevated,
+    DEFAULT_DIAGNOSTIC_TAIL_LINES, DEFAULT_ELEVATED_TIMEOUT, ElevatedCommandResult,
+    ElevatedRunOptions, OsPrivilegeElevator, PrivilegeElevator, TunCapabilityStatus,
+    check_tun_capability, is_process_elevated, read_diagnostic_log_tail, run_elevated,
+    run_elevated_with_options,
 };
 pub use events::{DEFAULT_EVENT_BUS_CAPACITY, OsEvent, OsEventBus};
 pub use hotkey::{
@@ -41,14 +43,16 @@ pub use instance::{
     ActivationListener, SingleInstanceGuard, default_activation_endpoint,
     extract_deep_link_from_args, notify_primary_instance, notify_primary_instance_with_url,
 };
-pub use netinfo::{NetworkInterfaceSummary, collect_network_interfaces};
+pub use netinfo::{NetworkInterfaceSummary, collect_network_interfaces, flush_dns_cache};
 pub use power_net::PowerNetMonitor;
 pub use shell_open::{
     OsShellOpener, ShellOpener, launch_installer, open_path, open_url, reveal_in_file_manager,
 };
 pub use sysproxy::{
-    InMemorySystemProxyBackend, OsSystemProxyBackend, SystemProxyBackend, SystemProxyManager,
-    SystemProxySnapshot, TakeoverMarker, default_sysproxy_bypass, effective_sysproxy_bypass,
+    InMemorySystemProxyBackend, OsSystemProxyBackend, ParsedProxyServer, SystemProxyBackend,
+    SystemProxyManager, SystemProxySnapshot, SystemProxyState, TakeoverMarker,
+    default_sysproxy_bypass, effective_sysproxy_bypass, format_proxy_server, join_bypass_list,
+    normalize_bypass_entries, parse_proxy_server,
 };
 #[cfg(target_os = "linux")]
 pub use tray::LinuxKsniTray;
