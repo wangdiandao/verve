@@ -1,6 +1,12 @@
-# Verve
+<p align="center">
+  <img src="assets/verve-icon.png" alt="Verve" width="88" height="88" />
+</p>
 
-[English](README.md) | 中文
+<h1 align="center">Verve</h1>
+
+<p align="center">
+  <a href="README.md">English</a> | 中文
+</p>
 
 Verve 是一款基于 **Rust** 与 **GPUI (`gpui-material`)**、按跨平台架构构建的原生桌面代理客户端，当前（截至 `0.1.0`）聚焦 **Windows** 平台（macOS 与 Linux 适配规划在 `0.1.0` 之后）。首期聚焦 **Mihomo** 内核并通过抽象边界保持低耦合，原生支持 **声明式 Merge** 与沙箱化 **JavaScript** 双配置覆写体系，采用克制、高密度的 Material 3 Expressive 原生界面。
 

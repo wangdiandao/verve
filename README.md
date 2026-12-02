@@ -1,6 +1,12 @@
-# Verve
+<p align="center">
+  <img src="assets/verve-icon.png" alt="Verve" width="88" height="88" />
+</p>
 
-English | [中文](README.zh.md)
+<h1 align="center">Verve</h1>
+
+<p align="center">
+  English | <a href="README.zh.md">中文</a>
+</p>
 
 Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture, currently focused on **Windows** through `0.1.0` (with macOS and Linux planned post-`0.1.0`). It targets the **Mihomo** kernel first with decoupled abstractions, native **YAML Merge** and sandboxed **JavaScript** configuration overrides, and a clean Material 3 Expressive interface.
 

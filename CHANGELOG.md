@@ -4,6 +4,11 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+### UI & Packaging
+
+- Embedded `packaging/windows/verve.ico` (resource ID `1`, loaded by GPUI for window/taskbar/Alt+Tab chrome) and PE version metadata into `verve-app.exe` and `verve-service.exe`, and added the Verve brand icon to the client-drawn `TitleBar` and repository READMEs.
+- Fixed garbled Simplified Chinese component names and descriptions in the Windows NSIS installer by passing `/INPUTCHARSET UTF8` and `/OUTPUTCHARSET UTF8` to `makensis.exe` in `scripts/build-nsis-installer.ps1`.
+
 ## 0.1.0 - 2026-12-02
 
 ### Core & Kernel

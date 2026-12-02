@@ -30,6 +30,9 @@ verve-core.workspace = true
 verve-editor.workspace = true
 verve-ui-kit.workspace = true
 
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
 [dev-dependencies]
 futures-util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
