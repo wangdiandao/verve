@@ -262,6 +262,13 @@ impl PlatformPowerNetMonitor {
                         CancelMibChangeNotify2(notify_handle);
                     }
                 }
+                // SAFETY: Clear `GWLP_USERDATA` and destroy `hwnd` before dropping `ctx` in case
+                // `GetMessageW` exited via `-1` or an external `WM_QUIT` rather than `WM_CLOSE`.
+                // Both calls are harmless no-ops if `WM_CLOSE` already destroyed the window.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DestroyWindow(hwnd);
+                }
                 active_worker.store(false, Ordering::SeqCst);
                 drop(ctx);
             })?;

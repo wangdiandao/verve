@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::SysError;
-use crate::elevation::{ElevatedCommandResult, ElevatedRunOptions, TunCapabilityStatus};
+use crate::elevation::{
+    ElevatedCommandResult, ElevatedRunOptions, TunCapabilityStatus, format_elevated_timeout,
+};
 
 pub(crate) fn is_process_elevated() -> bool {
     // SAFETY: `geteuid` is always safe to call and has no preconditions.
@@ -17,10 +19,17 @@ pub(crate) fn run_elevated(
     args: &[&str],
     options: &ElevatedRunOptions,
 ) -> Result<ElevatedCommandResult, SysError> {
+    let initial_log_offset = options
+        .diagnostic_log_path
+        .as_deref()
+        .and_then(|path| std::fs::metadata(path).ok().map(|m| m.len()));
+
     let mut child = Command::new("pkexec")
         .arg(program)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|err| SysError::Elevation(format!("failed to execute pkexec: {err}")))?;
 
@@ -33,10 +42,12 @@ pub(crate) fn run_elevated(
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(SysError::Elevation(format!(
-                            "elevated command `{}` timed out after {} ms",
-                            program.display(),
-                            timeout.as_millis()
+                        return Err(SysError::Elevation(format_elevated_timeout(
+                            program,
+                            timeout.as_millis(),
+                            options.diagnostic_log_path.as_deref(),
+                            initial_log_offset,
+                            options.diagnostic_tail_lines,
                         )));
                     }
                     std::thread::sleep(Duration::from_millis(50));

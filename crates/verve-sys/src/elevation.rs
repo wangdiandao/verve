@@ -273,6 +273,31 @@ pub(crate) fn format_elevated_failure(
         "elevated command `{}` exited with non-zero status code {exit_code}",
         program.display()
     );
+    append_diagnostic_log_tail(&mut message, diagnostic_log, initial_offset, max_lines);
+    message
+}
+
+pub(crate) fn format_elevated_timeout(
+    program: &Path,
+    timeout_ms: u128,
+    diagnostic_log: Option<&Path>,
+    initial_offset: Option<u64>,
+    max_lines: usize,
+) -> String {
+    let mut message = format!(
+        "elevated command `{}` timed out after {timeout_ms} ms",
+        program.display()
+    );
+    append_diagnostic_log_tail(&mut message, diagnostic_log, initial_offset, max_lines);
+    message
+}
+
+fn append_diagnostic_log_tail(
+    message: &mut String,
+    diagnostic_log: Option<&Path>,
+    initial_offset: Option<u64>,
+    max_lines: usize,
+) {
     if let Some(log_path) = diagnostic_log
         && let Some(tail) = read_diagnostic_log_tail_since(log_path, initial_offset, max_lines)
             .or_else(|| read_diagnostic_log_tail(log_path, max_lines))
@@ -282,7 +307,6 @@ pub(crate) fn format_elevated_failure(
             log_path.display()
         ));
     }
-    message
 }
 
 /// Validates `program` and `args` before invoking OS privilege elevation APIs.
@@ -477,6 +501,16 @@ mod tests {
             format_elevated_failure(Path::new("verve-service.exe"), 5, Some(&log_path), None, 2);
         assert!(formatted.contains("status code 5"));
         assert!(formatted.contains("line 3\nline 4"));
+
+        let timed_out = format_elevated_timeout(
+            Path::new("verve-service.exe"),
+            5_000,
+            Some(&log_path),
+            None,
+            2,
+        );
+        assert!(timed_out.contains("timed out after 5000 ms"));
+        assert!(timed_out.contains("line 3\nline 4"));
     }
 
     #[test]
