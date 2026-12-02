@@ -37,11 +37,14 @@ pub(crate) fn trim_process_working_set() -> bool {
 }
 
 /// Battle-tested default Windows system proxy bypass patterns (WinINET wildcard syntax).
+///
+/// Note: WinINET `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION)` interprets `:` as a
+/// `host:port` separator and rejects bare IPv6 literals like `::1` with `ERROR_INVALID_PARAMETER`
+/// (os error 87), so IPv6 entries must use bracketed form (`[::1]`).
 pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
     [
         "localhost",
         "127.*",
-        "::1",
         "[::1]",
         "10.*",
         "172.16.*",
