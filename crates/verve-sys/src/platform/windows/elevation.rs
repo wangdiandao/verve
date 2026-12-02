@@ -21,8 +21,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::SysError;
 use crate::elevation::{
-    ElevatedCommandResult, ElevatedRunOptions, TunCapabilityStatus, quote_windows_arg,
-    read_diagnostic_log_tail_since,
+    ElevatedCommandResult, ElevatedRunOptions, TunCapabilityStatus, format_elevated_timeout,
+    quote_windows_arg,
 };
 
 struct HandleGuard(HANDLE);
@@ -135,24 +135,13 @@ pub(crate) fn run_elevated(
     // SAFETY: Waiting on a valid process handle owned by `handle`.
     let wait_status = unsafe { WaitForSingleObject(handle.0, timeout_ms) };
     if wait_status == WAIT_TIMEOUT {
-        let mut msg = format!(
-            "elevated command `{}` timed out after {} ms",
-            program.display(),
-            timeout_ms
-        );
-        if let Some(log_path) = options.diagnostic_log_path.as_deref()
-            && let Some(tail) = read_diagnostic_log_tail_since(
-                log_path,
-                initial_log_offset,
-                options.diagnostic_tail_lines,
-            )
-        {
-            msg.push_str(&format!(
-                "\n--- diagnostic log ({}) ---\n{tail}",
-                log_path.display()
-            ));
-        }
-        return Err(SysError::Elevation(msg));
+        return Err(SysError::Elevation(format_elevated_timeout(
+            program,
+            u128::from(timeout_ms),
+            options.diagnostic_log_path.as_deref(),
+            initial_log_offset,
+            options.diagnostic_tail_lines,
+        )));
     }
     if wait_status != WAIT_OBJECT_0 {
         return Err(SysError::Elevation(format!(
