@@ -258,14 +258,8 @@ pub fn execute_command(cmd: ServiceCommand) -> Result<(), CliError> {
             trusted_dirs,
             allowed_sha256_hex,
             runtime_dir,
-            log_file,
-        } => install_service(
-            ipc_endpoint,
-            trusted_dirs,
-            allowed_sha256_hex,
-            runtime_dir,
-            log_file,
-        ),
+            log_file: _,
+        } => install_service(ipc_endpoint, trusted_dirs, allowed_sha256_hex, runtime_dir),
         ServiceCommand::Uninstall { log_file: _ } => uninstall_service(),
         #[cfg(windows)]
         ServiceCommand::WindowsService {
@@ -327,14 +321,12 @@ fn install_service(
     trusted_dirs: Vec<PathBuf>,
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
-    log_file: Option<PathBuf>,
 ) -> Result<(), CliError> {
     crate::platform::install_windows_service(
         ipc_endpoint,
         trusted_dirs,
         allowed_sha256_hex,
         runtime_dir,
-        log_file,
     )
 }
 
@@ -344,7 +336,6 @@ fn install_service(
     trusted_dirs: Vec<PathBuf>,
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
-    log_file: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let manager = <dyn ServiceManager>::native()?;
     let label = ServiceLabel::from_str(SERVICE_LABEL)?;
@@ -355,6 +346,8 @@ fn install_service(
         label: label.clone(),
     });
 
+    // Intentionally do NOT forward `--log-file` from the installer invocation into the
+    // installed systemd/launchd daemon so it uses its root-owned default log path.
     let mut args: Vec<OsString> = vec![OsString::from("--daemon")];
     if let Some(endpoint) = ipc_endpoint {
         args.push(OsString::from("--ipc-endpoint"));
@@ -371,10 +364,6 @@ fn install_service(
     if let Some(dir) = runtime_dir {
         args.push(OsString::from("--runtime-dir"));
         args.push(dir.into_os_string());
-    }
-    if let Some(path) = log_file {
-        args.push(OsString::from("--log-file"));
-        args.push(path.into_os_string());
     }
 
     manager.install(ServiceInstallCtx {

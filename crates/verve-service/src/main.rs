@@ -58,22 +58,89 @@ impl Write for DualLogWriter {
     }
 }
 
-fn open_rotating_log_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_rotating_log_file(path: &Path) -> io::Result<File> {
+    if platform::is_reparse_or_symlink(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write log to symlink/reparse path '{}'",
+                path.display()
+            ),
+        ));
+    }
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        if platform::is_reparse_or_symlink(parent) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to create log inside symlink/reparse directory '{}'",
+                    parent.display()
+                ),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            if platform::is_under_program_data_verve(parent) {
+                platform::ensure_protected_dir(parent)?;
+            } else {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::create_dir_all(parent)?;
+        }
     }
 
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.len() >= MAX_LOG_FILE_BYTES
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || platform::is_reparse_or_symlink(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to rotate symlink/reparse log '{}'",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.len() >= MAX_LOG_FILE_BYTES {
+            let backup = PathBuf::from(format!("{}.1", path.display()));
+            if platform::is_reparse_or_symlink(&backup) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to overwrite symlink/reparse backup log '{}'",
+                        backup.display()
+                    ),
+                ));
+            }
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(path, &backup);
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
-        let backup = PathBuf::from(format!("{}.1", path.display()));
-        let _ = std::fs::remove_file(&backup);
-        let _ = std::fs::rename(path, &backup);
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let file = opts.open(path)?;
 
-    OpenOptions::new().create(true).append(true).open(path)
+    // Post-open verification on Windows (no O_NOFOLLOW equivalent) to close TOCTOU window.
+    if platform::is_reparse_or_symlink(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "log path '{}' became a symlink/reparse point",
+                path.display()
+            ),
+        ));
+    }
+    Ok(file)
 }
 
 fn init_logging(explicit_log_file: Option<&Path>) -> Option<PathBuf> {

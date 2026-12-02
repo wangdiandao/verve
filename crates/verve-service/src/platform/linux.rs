@@ -105,7 +105,12 @@ pub(crate) fn terminate_verified_orphan(
         };
         let actual_str = actual.to_string_lossy();
         let cleaned = actual_str.trim_end_matches(" (deleted)");
-        if cleaned != expected_exe {
+        let matches_direct = cleaned == expected_exe;
+        let matches_canon = matches!(
+            (std::fs::canonicalize(cleaned), std::fs::canonicalize(expected_exe)),
+            (Ok(a), Ok(b)) if a == b
+        );
+        if !matches_direct && !matches_canon {
             return false;
         }
     }
