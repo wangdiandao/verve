@@ -18,7 +18,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.0.5"
+  !define VERSION "0.1.0"
 !endif
 !ifndef ARCH
   !define ARCH "x64"

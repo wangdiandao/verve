@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-02
+
 ### Core & Kernel
 
 - Added boot auto-start (`auto_start_on_boot`) and a live kernel crash watchdog that immediately restores OS system proxy on unexpected kernel exits while preserving desired system proxy intent across restarts.
@@ -44,6 +46,8 @@ See [versioning and releases](docs/release.md) for the version progression polic
 - **Windows-only `0.1.0` delivery scope**: Scoped `0.1.0` deliverables, packaging, and release verification to **Windows** (`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`) while preserving cross-platform architectural boundaries for post-`0.1.0` macOS and Linux support.
 - **Frozen `verve-protocol` v1 IPC contract**: Formalized and froze the v1 length-prefixed `postcard` IPC wire format (`PROTOCOL_VERSION_V1 = 1`, `MIN_SUPPORTED_PROTOCOL_VERSION = 1`, `MAX_SUPPORTED_PROTOCOL_VERSION = 1`, enum discriminants, field ordering, and `UnsupportedVersion` negotiation) in [`crates/verve-protocol/CONTRACT_V1.md`](crates/verve-protocol/CONTRACT_V1.md) with wire-level golden vector tests.
 - **`verve-config` v1 forward migration guarantees**: Added deterministic forward migration guards for `settings.toml`, `local.toml`, and SQLite `state.db` (`PRAGMA user_version`), rejecting unknown future versions with `ConfigError::UnsupportedSchemaVersion` and creating atomic pre-migration `.v<old>.bak` backups before rewriting upgraded configs.
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.0.5...v0.1.0
 
 ## 0.0.5 - 2026-12-01
 
