@@ -425,38 +425,60 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
             let apply_res: Result<(), CoreError> = if was_running {
                 if want_service != is_service {
-                    match self.compile_and_commit_profile(&active_id).await {
-                        Ok((_profile, committed)) => {
-                            self.stop_supervisor().await?;
-                            self.kernel_expected_running = false;
-                            self.remove_stale_unix_socket();
-                            self.snapshots.publish_runtime(|runtime| {
-                                runtime.kernel_running = false;
-                                runtime.kernel_pid = None;
-                                runtime.kernel_version = None;
-                                runtime.kernel_started_at_unix_secs = None;
-                                runtime.tun_enabled = false;
-                            });
-                            self.sync_supervisor_kind(self.local.service_mode_enabled);
-                            match self.handle_start_kernel().await {
-                                Ok(_) => Ok(()),
-                                Err(start_err) => {
-                                    // Roll back active.yaml, supervisor, local, syncable and
-                                    // restore the previously running kernel so traffic recovers.
-                                    self.syncable = prev_syncable.clone();
-                                    self.local = prev_local.clone();
-                                    if committed.backup_path.is_some() {
+                    // Preflight without committing so `active.yaml` / `last_known_good.yaml` are
+                    // NOT mutated if `stop_supervisor` fails, and `handle_start_kernel` performs
+                    // the single authoritative commit preserving the pre-change `last_known_good.yaml`.
+                    match self.preflight_compile_profile(&active_id).await {
+                        Ok(()) => match self.stop_supervisor().await {
+                            Ok(()) => {
+                                self.kernel_expected_running = false;
+                                self.remove_stale_unix_socket();
+                                self.snapshots.publish_runtime(|runtime| {
+                                    runtime.kernel_running = false;
+                                    runtime.kernel_pid = None;
+                                    runtime.kernel_version = None;
+                                    runtime.kernel_started_at_unix_secs = None;
+                                    runtime.tun_enabled = false;
+                                });
+                                self.sync_supervisor_kind(self.local.service_mode_enabled);
+                                match self.handle_start_kernel().await {
+                                    Ok(_) => Ok(()),
+                                    Err(start_err) => {
+                                        // Roll back active.yaml, supervisor, local, syncable and
+                                        // restore the previously running kernel so traffic recovers.
+                                        self.syncable = prev_syncable.clone();
+                                        self.local = prev_local.clone();
                                         let runtime_dir = self.config_manager.runtime_dir();
                                         let _ =
                                             CompilerPipeline::restore_last_known_good(&runtime_dir)
                                                 .await;
+                                        self.sync_supervisor_kind(prev_local.service_mode_enabled);
+                                        if let Err(rollback_err) = self.handle_start_kernel().await
+                                        {
+                                            tracing::error!(
+                                                error = %rollback_err,
+                                                "rollback kernel start failed after TUN supervisor switch failure; disabling OS system proxy"
+                                            );
+                                            self.disable_os_sysproxy_best_effort(
+                                                "tun_switch_double_failure",
+                                            )
+                                            .await;
+                                            self.clear_proxies_slice();
+                                            self.snapshots.publish_runtime(|runtime| {
+                                                runtime.kernel_running = false;
+                                                runtime.kernel_pid = None;
+                                                runtime.kernel_version = None;
+                                                runtime.kernel_started_at_unix_secs = None;
+                                                runtime.system_proxy_enabled = false;
+                                                runtime.tun_enabled = false;
+                                            });
+                                        }
+                                        Err(start_err)
                                     }
-                                    self.sync_supervisor_kind(prev_local.service_mode_enabled);
-                                    let _ = self.handle_start_kernel().await;
-                                    Err(start_err)
                                 }
                             }
-                        }
+                            Err(stop_err) => Err(stop_err),
+                        },
                         Err(err) => Err(err),
                     }
                 } else {
@@ -798,23 +820,37 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if self.supervisor.is_running()
             && let Some(active_id) = self.syncable.active_profile_id.clone()
         {
-            let committed = match self.compile_and_commit_profile(&active_id).await {
-                Ok((_profile, committed)) => committed,
-                Err(err) => {
-                    self.syncable = prev_syncable;
-                    return Err(err);
-                }
-            };
+            // Preflight without committing so `handle_restart_kernel` -> `handle_start_kernel`
+            // performs the single authoritative commit and preserves the pre-change backup in
+            // `last_known_good.yaml`.
+            if let Err(err) = self.preflight_compile_profile(&active_id).await {
+                self.syncable = prev_syncable;
+                return Err(err);
+            }
 
             let restart_res = self.handle_restart_kernel().await;
             if let Err(err) = restart_res {
                 self.syncable = prev_syncable;
                 self.kernel.set_secret(prev_secret);
-                if committed.backup_path.is_some() {
-                    let runtime_dir = self.config_manager.runtime_dir();
-                    let _ = CompilerPipeline::restore_last_known_good(&runtime_dir).await;
+                let runtime_dir = self.config_manager.runtime_dir();
+                let _ = CompilerPipeline::restore_last_known_good(&runtime_dir).await;
+                if let Err(rollback_err) = self.handle_start_kernel().await {
+                    tracing::error!(
+                        error = %rollback_err,
+                        "rollback kernel start failed after external-controller restart failure"
+                    );
+                    self.disable_os_sysproxy_best_effort("ext_ctrl_rollback_failed")
+                        .await;
+                    self.clear_proxies_slice();
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.kernel_running = false;
+                        runtime.kernel_pid = None;
+                        runtime.kernel_version = None;
+                        runtime.kernel_started_at_unix_secs = None;
+                        runtime.system_proxy_enabled = false;
+                        runtime.tun_enabled = false;
+                    });
                 }
-                let _ = self.handle_start_kernel().await;
                 return Err(err);
             }
         } else {
@@ -992,14 +1028,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 pub(super) fn is_non_user_writable_install_dir(binary_path: &Path) -> bool {
     #[cfg(windows)]
     {
-        let normalized = binary_path
+        let raw = binary_path
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase();
+        let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         let mut protected_roots: Vec<String> = Vec::new();
         for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
             if let Ok(val) = std::env::var(env_key) {
                 let clean = val.trim().replace('/', "\\").to_ascii_lowercase();
+                let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean).to_owned();
                 if !clean.is_empty() {
                     protected_roots.push(clean);
                 }
@@ -1007,6 +1045,7 @@ pub(super) fn is_non_user_writable_install_dir(binary_path: &Path) -> bool {
         }
         if let Ok(pd) = std::env::var("ProgramData") {
             let clean = pd.trim().replace('/', "\\").to_ascii_lowercase();
+            let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean).to_owned();
             if !clean.is_empty() {
                 protected_roots.push(format!("{clean}\\verve"));
             }
@@ -1098,6 +1137,41 @@ pub(super) async fn probe_service_status_detailed(
                 last_exit_reason: None,
                 restart_count: 0,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_user_writable_install_dir_handles_verbatim_prefix_and_rejects_temp() {
+        #[cfg(windows)]
+        {
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                let normal = PathBuf::from(&pf).join("Verve").join("mihomo.exe");
+                let verbatim = PathBuf::from(format!(r"\\?\{}", normal.display()));
+                assert!(is_non_user_writable_install_dir(&normal));
+                assert!(
+                    is_non_user_writable_install_dir(&verbatim),
+                    "verbatim \\\\?\\ prefix must be stripped before matching protected install dir"
+                );
+            }
+            let temp_bin = std::env::temp_dir()
+                .join("verve-user-bin")
+                .join("mihomo.exe");
+            assert!(!is_non_user_writable_install_dir(&temp_bin));
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert!(is_non_user_writable_install_dir(Path::new(
+                "/usr/local/bin/mihomo"
+            )));
+            assert!(!is_non_user_writable_install_dir(Path::new(
+                "/tmp/user/mihomo"
+            )));
         }
     }
 }

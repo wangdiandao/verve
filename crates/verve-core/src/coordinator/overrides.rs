@@ -650,6 +650,53 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         res.map_err(config_diagnostics_to_compile_diags)
     }
 
+    /// Compiles and preflight-validates `profile_id` with current in-memory settings WITHOUT
+    /// committing `active.yaml` or overwriting `last_known_good.yaml`.
+    ///
+    /// Used before full kernel restarts or supervisor switches where `handle_start_kernel()` will
+    /// perform the single authoritative commit so `last_known_good.yaml` preserves the pre-change
+    /// working configuration.
+    pub(super) async fn preflight_compile_profile(
+        &mut self,
+        profile_id: &str,
+    ) -> Result<(), CoreError> {
+        let (_profile, raw_yaml, ctx) = self.build_compile_inputs(profile_id)?;
+        let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
+
+        if !report.diagnostics.is_empty() {
+            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
+            let first = report
+                .diagnostics
+                .into_iter()
+                .next()
+                .unwrap_or(CompileDiagnostic {
+                    stage: "compile".into(),
+                    line: None,
+                    column: None,
+                    message: "configuration compilation failed".into(),
+                });
+            return Err(CoreError::Compile(first));
+        }
+
+        let yaml = report.yaml.unwrap_or_default();
+        match self.run_preflight_dry_run(&yaml).await {
+            Ok(()) => {
+                self.publish_compile_report_to_profiles(&[], &report.logs);
+                Ok(())
+            }
+            Err(diags) => {
+                self.publish_compile_report_to_profiles(&diags, &report.logs);
+                let first = diags.into_iter().next().unwrap_or(CompileDiagnostic {
+                    stage: "preflight".into(),
+                    line: None,
+                    column: None,
+                    message: "kernel preflight validation failed".into(),
+                });
+                Err(CoreError::Compile(first))
+            }
+        }
+    }
+
     pub(super) async fn compile_and_commit_profile(
         &mut self,
         profile_id: &str,

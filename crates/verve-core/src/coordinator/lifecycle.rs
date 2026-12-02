@@ -611,45 +611,119 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         committed: &CommittedConfig,
         original_err: &KernelError,
     ) {
-        if committed.backup_path.is_none() {
-            return;
-        }
         let runtime_dir = self.config_manager.runtime_dir();
-        match CompilerPipeline::restore_last_known_good(&runtime_dir).await {
-            Ok(restored_path) => {
-                let reload_target = if matches!(self.supervisor, KernelSupervisor::Service(_)) {
-                    match self
-                        .supervisor
-                        .stage_runtime(&restored_path, &runtime_dir)
-                        .await
-                    {
-                        Ok(Some(staged)) => staged.config_path,
-                        _ => restored_path.clone(),
-                    }
-                } else {
-                    restored_path.clone()
-                };
-
-                if let Err(rb_reload_err) = self.kernel.reload_config(&reload_target).await {
+        let restored_path = if committed.backup_path.is_some() {
+            match CompilerPipeline::restore_last_known_good(&runtime_dir).await {
+                Ok(path) => Some(path),
+                Err(rb_err) => {
                     tracing::error!(
                         original_error = %original_err,
-                        rollback_error = %rb_reload_err,
-                        "failed to reload restored last_known_good.yaml after reload failure"
+                        rollback_error = %rb_err,
+                        "failed to restore last_known_good.yaml after reload failure"
                     );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let still_running = self.supervisor.refresh_running().await.unwrap_or(false);
+        let mut recovered = false;
+
+        if let Some(ref restored) = restored_path {
+            if still_running {
+                let reload_target = if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+                    match self.supervisor.stage_runtime(restored, &runtime_dir).await {
+                        Ok(Some(staged)) => staged.config_path,
+                        _ => restored.clone(),
+                    }
                 } else {
+                    restored.clone()
+                };
+
+                if self.kernel.reload_config(&reload_target).await.is_ok() {
                     tracing::warn!(
                         error = %original_err,
                         "rolled back active.yaml to last_known_good.yaml after kernel reload failure"
                     );
+                    recovered = true;
                 }
             }
-            Err(rb_err) => {
-                tracing::error!(
-                    original_error = %original_err,
-                    rollback_error = %rb_err,
-                    "failed to restore last_known_good.yaml after reload failure"
-                );
+
+            // If the kernel died during a failed clean-restart fallback OR hot-reloading the
+            // restored backup failed, restart the kernel with `restored_path` to recover traffic.
+            if !recovered {
+                let restart_res = if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+                    self.try_clean_restart_service_config(restored)
+                        .await
+                        .map(|_| ())
+                } else if let Some(bin_path) = self.resolve_kernel_binary() {
+                    let _ = self.stop_supervisor().await;
+                    self.remove_stale_unix_socket();
+                    match self
+                        .supervisor
+                        .start(&bin_path, &runtime_dir, restored)
+                        .await
+                    {
+                        Ok(pid) => match self.wait_for_control_plane().await {
+                            Ok(_) => {
+                                self.snapshots.publish_runtime(|runtime| {
+                                    runtime.kernel_running = true;
+                                    runtime.kernel_pid = Some(pid);
+                                });
+                                Ok(())
+                            }
+                            Err(err) => {
+                                let _ = self.stop_supervisor().await;
+                                Err(err)
+                            }
+                        },
+                        Err(err) => Err(CoreError::Kernel(err)),
+                    }
+                } else {
+                    Err(CoreError::KernelBinaryNotFound)
+                };
+
+                match restart_res {
+                    Ok(()) => {
+                        tracing::warn!(
+                            error = %original_err,
+                            "restarted kernel with restored last_known_good.yaml after reload/restart failure"
+                        );
+                        recovered = true;
+                    }
+                    Err(rb_restart_err) => {
+                        tracing::error!(
+                            original_error = %original_err,
+                            rollback_error = %rb_restart_err,
+                            "failed to recover kernel with restored last_known_good.yaml"
+                        );
+                    }
+                }
             }
+        }
+
+        // If recovery failed and the kernel is no longer running, immediately disable OS System
+        // Proxy and publish dead runtime state so user internet is never blackholed.
+        if !recovered && !self.supervisor.refresh_running().await.unwrap_or(false) {
+            self.kernel_expected_running = false;
+            self.disable_os_sysproxy_best_effort("reload_rollback_failed")
+                .await;
+            self.remove_stale_unix_socket();
+            self.clear_proxies_slice();
+            let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.kernel_running = false;
+                runtime.kernel_pid = None;
+                runtime.kernel_version = None;
+                runtime.kernel_started_at_unix_secs = None;
+                runtime.system_proxy_enabled = false;
+                runtime.tun_enabled = false;
+                if is_service && matches!(runtime.service_status, ServiceStatus::Available { .. }) {
+                    runtime.service_status = ServiceStatus::Available { running_pid: None };
+                }
+            });
         }
     }
 

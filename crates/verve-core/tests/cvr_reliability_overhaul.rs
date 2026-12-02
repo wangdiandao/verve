@@ -157,6 +157,7 @@ struct ConfigurableServiceIpc {
     pid: AtomicU32,
     available: AtomicBool,
     fail_start: AtomicBool,
+    fail_restart: AtomicBool,
     fail_status_with: Mutex<Option<String>>,
     stage_dir: Mutex<Option<PathBuf>>,
     stage_calls: AtomicUsize,
@@ -172,6 +173,7 @@ impl Default for ConfigurableServiceIpc {
             pid: AtomicU32::new(7000),
             available: AtomicBool::new(true),
             fail_start: AtomicBool::new(false),
+            fail_restart: AtomicBool::new(false),
             fail_status_with: Mutex::new(None),
             stage_dir: Mutex::new(None),
             stage_calls: AtomicUsize::new(0),
@@ -268,6 +270,12 @@ impl ServiceIpcClient for ConfigurableServiceIpc {
     ) -> Pin<Box<dyn Future<Output = Result<u32, KernelError>> + Send + 'a>> {
         Box::pin(async move {
             self.restart_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_restart.load(Ordering::SeqCst) {
+                self.running.store(false, Ordering::SeqCst);
+                return Err(KernelError::Protocol(
+                    "SpawnFailed: simulated restart failure".into(),
+                ));
+            }
             let pid = self.pid.fetch_add(1, Ordering::SeqCst) + 1;
             self.running.store(true, Ordering::SeqCst);
             Ok(pid)
@@ -1189,6 +1197,282 @@ async fn subscription_import_falls_back_to_local_proxy_when_kernel_running() {
         *fetcher.observed_use_proxy.lock().unwrap(),
         vec![(false, 7897), (true, 7897)]
     );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_rollback_disables_sysproxy_and_marks_stopped_when_service_restart_recovery_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = create_dummy_bin(dir.path());
+    let staged_root = dir.path().join("service-private-runtime");
+    let ipc = Arc::new(ConfigurableServiceIpc::default());
+    *ipc.stage_dir.lock().unwrap() = Some(staged_root);
+    let kernel = Arc::new(TestKernel::default());
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+
+    let cfg_mgr = ConfigManager::open(dir.path()).unwrap();
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+    let runtime_dir = cfg_mgr.runtime_dir();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://reload-double-fail",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            kernel_binary_path: Some(bin),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    handle
+        .bus()
+        .import_local_profile("p1", "P1", "rules:\n  - MATCH,DIRECT\n", None)
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+    handle.bus().set_system_proxy(true).await.unwrap();
+    assert!(sysproxy_backend.snapshot().enable);
+
+    let working_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+
+    // Fail staged hot-reload AND fail both restart_remote and start_remote so recovery fails too.
+    kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
+    ipc.fail_restart.store(true, Ordering::SeqCst);
+    ipc.fail_start.store(true, Ordering::SeqCst);
+
+    let err = handle
+        .bus()
+        .update_network_settings(19333, false, false, vec![])
+        .await
+        .expect_err("failed staged reload + restart must return error");
+    assert!(matches!(err, CoreError::Kernel(_)));
+
+    // `active.yaml` must be restored to last_known_good, OS sysproxy MUST be disabled (no blackhole),
+    // and RuntimeSlice must reflect kernel_running == false!
+    assert_eq!(
+        std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap(),
+        working_yaml
+    );
+    let snap = handle.snapshot();
+    assert!(
+        !snap.runtime.kernel_running,
+        "dead kernel after failed reload/restart recovery must not remain kernel_running = true"
+    );
+    assert!(
+        !snap.runtime.system_proxy_enabled && !sysproxy_backend.snapshot().enable,
+        "OS System Proxy must be disabled immediately when reload rollback recovery fails"
+    );
+    assert!(snap.proxies.groups.is_empty());
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn service_to_direct_mode_switch_guards_unprivileged_tun_and_rolls_back_to_service_on_failure()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let ipc = Arc::new(ConfigurableServiceIpc::default());
+    let kernel = Arc::new(TestKernel::default());
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+
+    // Non-executable binary file that Service mock accepts, while Direct `Command::spawn` fails on it!
+    let unlaunchable_bin = dir.path().join("not-an-executable.bin");
+    std::fs::write(&unlaunchable_bin, b"not-a-valid-pe-or-elf").unwrap();
+
+    let cfg_mgr = ConfigManager::open(dir.path()).unwrap();
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://svc-to-direct-rb",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            kernel_binary_path: Some(unlaunchable_bin),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    handle
+        .bus()
+        .import_local_profile("p1", "P1", "rules:\n  - MATCH,DIRECT\n", None)
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+    handle.bus().set_tun_enabled(true).await.unwrap();
+    assert!(handle.snapshot().runtime.tun_enabled);
+
+    // 1. Switching Service -> Direct with an unlaunchable binary fails Direct spawn, rolls back
+    //    `service_mode_enabled = true` AND `tun_enabled = true`, and restarts the Service kernel!
+    let err = handle
+        .bus()
+        .set_service_mode(false)
+        .await
+        .expect_err("Service -> Direct with invalid Direct binary must fail and roll back");
+    assert!(matches!(err, CoreError::Kernel(_)));
+
+    let after_rb = handle.snapshot();
+    assert!(
+        after_rb.settings.local.service_mode_enabled,
+        "Service -> Direct failure must keep service_mode_enabled = true"
+    );
+    assert!(
+        after_rb.runtime.kernel_running,
+        "Service -> Direct rollback must restart the working Service kernel"
+    );
+    assert!(
+        after_rb.settings.syncable.tun_enabled && after_rb.runtime.tun_enabled,
+        "Service -> Direct rollback must preserve TUN enabled state"
+    );
+
+    // 2. With a launchable Direct script, Service -> Direct succeeds and disables unprivileged
+    //    Windows TUN automatically instead of trapping Direct Mihomo on Wintun!
+    #[cfg(windows)]
+    let script_path = {
+        let p = dir.path().join("stay-alive-direct.cmd");
+        std::fs::write(&p, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let script_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("stay-alive-direct.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    handle
+        .bus()
+        .set_mihomo_binary_path(Some(script_path))
+        .await
+        .unwrap();
+    handle
+        .bus()
+        .set_service_mode(false)
+        .await
+        .expect("Service -> Direct must succeed with launchable binary");
+
+    let after_direct = handle.snapshot();
+    assert!(!after_direct.settings.local.service_mode_enabled);
+    assert!(after_direct.runtime.kernel_running);
+    if cfg!(windows) && !verve_sys::is_process_elevated() {
+        assert!(
+            !after_direct.settings.syncable.tun_enabled && !after_direct.runtime.tun_enabled,
+            "switching Service -> unprivileged Direct on Windows must disable TUN cleanly"
+        );
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tun_supervisor_switch_double_failure_restores_prechange_backup_and_disables_sysproxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let ipc = Arc::new(ConfigurableServiceIpc::default());
+    // Service probes Available (so Direct -> Service TUN promotion triggers), but start_remote fails!
+    ipc.fail_start.store(true, Ordering::SeqCst);
+    let kernel = Arc::new(TestKernel::default());
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+
+    #[cfg(windows)]
+    let script_path = {
+        let p = dir.path().join("direct-ephemeral.cmd");
+        std::fs::write(&p, "@echo off\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+        p
+    };
+    #[cfg(unix)]
+    let script_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("direct-ephemeral.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    let cfg_mgr = ConfigManager::open(dir.path()).unwrap();
+    let runtime_dir = cfg_mgr.runtime_dir();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            kernel_binary_path: Some(script_path.clone()),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    handle
+        .bus()
+        .import_local_profile("p1", "P1", "rules:\n  - MATCH,DIRECT\n", None)
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+    handle.bus().set_system_proxy(true).await.unwrap();
+    assert!(sysproxy_backend.snapshot().enable);
+
+    let pre_tun_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(!pre_tun_yaml.contains("enable: true"));
+
+    // Switch custom binary path to an unlaunchable file (kept on disk so auto-discovery does NOT
+    // fall back to any system Mihomo) BEFORE calling set_tun_enabled(true), so BOTH Service
+    // `start_remote` AND Direct rollback `Command::spawn` fail deterministically!
+    if cfg!(windows) && !verve_sys::is_process_elevated() {
+        let bad_bin = dir.path().join("broken-rollback.bin");
+        std::fs::write(&bad_bin, b"not-a-valid-executable").unwrap();
+        handle
+            .bus()
+            .set_mihomo_binary_path(Some(bad_bin))
+            .await
+            .unwrap();
+        let err = handle
+            .bus()
+            .set_tun_enabled(true)
+            .await
+            .expect_err("double-failure TUN switch must return error");
+        assert!(matches!(err, CoreError::Kernel(_)));
+
+        let snap = handle.snapshot();
+        assert!(!snap.runtime.kernel_running);
+        assert!(
+            !snap.runtime.system_proxy_enabled && !sysproxy_backend.snapshot().enable,
+            "OS System Proxy must be disabled on TUN supervisor-switch double failure"
+        );
+        assert!(!snap.settings.syncable.tun_enabled);
+        assert!(!snap.settings.local.service_mode_enabled);
+        assert_eq!(
+            std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap(),
+            pre_tun_yaml,
+            "last_known_good.yaml must preserve pre-change config (not be clobbered by double-commit)"
+        );
+    }
 
     handle.shutdown().await.unwrap();
 }

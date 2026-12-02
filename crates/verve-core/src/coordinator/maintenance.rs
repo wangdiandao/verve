@@ -16,6 +16,7 @@ use verve_sys::{is_process_elevated, trim_process_working_set};
 
 use crate::commands::{ActivityCommand, AppDirectories, MaintenanceCommand, SettingsCommand};
 use crate::coordinator::builder::default_auto_launch_backend;
+use crate::coordinator::lifecycle::flush_dns_cache_best_effort;
 use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
@@ -389,6 +390,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         let prev_local = self.local.clone();
+        let prev_syncable = self.syncable.clone();
+        let mut disabled_unprivileged_tun = false;
+
+        // Guard against the unprivileged Windows TUN trap when switching Service -> Direct:
+        // Direct Mihomo without Admin privileges cannot open Wintun, so disable TUN cleanly
+        // before restarting in Direct Mode (rolling it back if Direct start fails).
+        if !enabled && cfg!(windows) && self.syncable.tun_enabled && !is_process_elevated() {
+            tracing::info!(
+                "disabling unprivileged TUN mode while switching from Service Mode to Direct Mode on Windows"
+            );
+            self.syncable.tun_enabled = false;
+            disabled_unprivileged_tun = true;
+        }
+
         let want_service = enabled && self.config.service_ipc_client.is_some();
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
         let was_running = self
@@ -430,6 +445,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             error = %fallback_err,
                             "Direct Mode fallback kernel start also failed after Service Mode rollback"
                         );
+                        self.disable_os_sysproxy_best_effort("service_mode_fallback_failed")
+                            .await;
+                        self.clear_proxies_slice();
                     }
                     let msg = format!(
                         "Service Mode startup failed and fell back to Direct Mode: {start_err}"
@@ -438,9 +456,32 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     return Err(start_err);
                 }
 
-                // Switching Service -> Direct failed; restore previous local setting.
+                // Switching Service -> Direct failed; restore previous local + syncable (including
+                // TUN) and restart the previously working Service kernel!
+                tracing::warn!(
+                    error = %start_err,
+                    "starting kernel in Direct Mode failed; rolling back to Service Mode"
+                );
                 self.local = prev_local;
+                self.syncable = prev_syncable;
                 self.sync_supervisor_kind(self.local.service_mode_enabled);
+                if let Err(recovery_err) = self.handle_start_kernel().await {
+                    tracing::error!(
+                        error = %recovery_err,
+                        "Service Mode rollback kernel start also failed after Direct Mode switch failure"
+                    );
+                    self.disable_os_sysproxy_best_effort("direct_mode_rollback_failed")
+                        .await;
+                    self.clear_proxies_slice();
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.kernel_running = false;
+                        runtime.kernel_pid = None;
+                        runtime.kernel_version = None;
+                        runtime.kernel_started_at_unix_secs = None;
+                        runtime.system_proxy_enabled = false;
+                        runtime.tun_enabled = false;
+                    });
+                }
                 return Err(start_err);
             }
         } else {
@@ -459,9 +500,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.config_manager.save_local(&self.local)?;
+        if disabled_unprivileged_tun {
+            self.config_manager.save_syncable(&self.syncable)?;
+            flush_dns_cache_best_effort("service_to_direct_disable_tun").await;
+        }
         self.snapshots.publish_settings(|settings| {
             settings.local = self.local.clone();
+            if disabled_unprivileged_tun {
+                settings.syncable = self.syncable.clone();
+            }
         });
+        if disabled_unprivileged_tun {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.tun_enabled = false;
+            });
+        }
 
         Ok(())
     }
