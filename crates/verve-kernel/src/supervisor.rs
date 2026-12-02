@@ -178,12 +178,34 @@ impl KernelSupervisor {
             Self::Service(sup) => sup.stderr_tail(max_lines),
         }
     }
+
+    /// Queries authoritative liveness from the underlying OS child handle or remote service
+    /// daemon, updating cached status for [`Self::Service`] supervisors.
+    pub async fn refresh_running(&mut self) -> Result<bool, KernelError> {
+        match self {
+            Self::Direct(sup) => Ok(sup.is_running()),
+            Self::Service(sup) => sup.refresh_status().await.map(|status| status.running),
+        }
+    }
+
+    /// Fetches up to `max_lines` trailing output lines from the supervised process, querying the
+    /// remote daemon for [`Self::Service`] and falling back to cached lines on IPC error.
+    pub async fn refresh_stderr_tail(&self, max_lines: usize) -> Vec<String> {
+        match self {
+            Self::Direct(sup) => sup.stderr_tail(max_lines),
+            Self::Service(sup) => sup
+                .fetch_stderr_tail(max_lines)
+                .await
+                .unwrap_or_else(|_| sup.stderr_tail(max_lines)),
+        }
+    }
 }
 
 #[derive(Debug)]
 struct DirectProcessInner {
     child: Mutex<Option<Child>>,
     stderr_ring: Arc<Mutex<StderrRingBuffer>>,
+    stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     #[cfg(windows)]
     job: Option<windows_job::KillOnCloseJob>,
@@ -215,6 +237,7 @@ impl DirectProcessSupervisor {
             inner: Box::new(DirectProcessInner {
                 child: Mutex::new(None),
                 stderr_ring: Arc::new(Mutex::new(StderrRingBuffer::new(stderr_capacity))),
+                stdout_task: None,
                 stderr_task: None,
                 #[cfg(windows)]
                 job: None,
@@ -267,7 +290,7 @@ impl DirectProcessSupervisor {
         cmd.args(args)
             .current_dir(work_dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
@@ -330,6 +353,18 @@ impl DirectProcessSupervisor {
         #[cfg(unix)]
         {
             self.inner.pgid = i32::try_from(pid).ok();
+        }
+
+        if let Some(stdout) = child.stdout.take() {
+            let ring = Arc::clone(&self.inner.stderr_ring);
+            self.inner.stdout_task = Some(tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    ring.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push_line(line);
+                }
+            }));
         }
 
         if let Some(stderr) = child.stderr.take() {
@@ -417,13 +452,15 @@ impl DirectProcessSupervisor {
     }
 
     async fn cleanup_finished_tasks(&mut self) {
-        if let Some(mut task) = self.inner.stderr_task.take()
-            && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            let _ = task.await;
+        for task_slot in [self.inner.stdout_task.take(), self.inner.stderr_task.take()] {
+            if let Some(mut task) = task_slot
+                && tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -445,6 +482,9 @@ impl Drop for DirectProcessSupervisor {
             .take()
         {
             let _ = child.start_kill();
+        }
+        if let Some(task) = self.inner.stdout_task.take() {
+            task.abort();
         }
         if let Some(task) = self.inner.stderr_task.take() {
             task.abort();
@@ -601,16 +641,29 @@ impl DaemonIpcSupervisor {
     }
 
     /// Delegates stopping the remote kernel process to `verve-service`.
+    ///
+    /// Clears cached running/PID state both on success and when the remote daemon reports
+    /// [`KernelError::NotRunning`] (process already exited on its own), preventing stale cached
+    /// PIDs from permanently blocking subsequent start/mode-switch operations.
     pub async fn stop(&mut self) -> Result<(), KernelError> {
         let client = self
             .inner
             .client
             .as_ref()
             .ok_or(KernelError::ServiceUnavailable)?;
-        client.stop_remote().await?;
-        self.inner.running = false;
-        self.inner.pid = None;
-        Ok(())
+        match client.stop_remote().await {
+            Ok(()) => {
+                self.inner.running = false;
+                self.inner.pid = None;
+                Ok(())
+            }
+            Err(KernelError::NotRunning) => {
+                self.inner.running = false;
+                self.inner.pid = None;
+                Err(KernelError::NotRunning)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Refreshes cached running/PID status from the remote daemon.
@@ -622,7 +675,7 @@ impl DaemonIpcSupervisor {
             .ok_or(KernelError::ServiceUnavailable)?;
         let status = client.query_remote_status().await?;
         self.inner.running = status.running;
-        self.inner.pid = status.pid;
+        self.inner.pid = if status.running { status.pid } else { None };
         if let Some(endpoint) = &status.ctrl_endpoint {
             self.inner.ctrl_endpoint = endpoint.clone();
         }
@@ -884,5 +937,45 @@ mod tests {
         sup.stop().await.expect("mock remote stop should succeed");
         assert!(!sup.is_running());
         assert_eq!(sup.pid(), None);
+    }
+
+    #[tokio::test]
+    async fn daemon_supervisor_stop_clears_cached_state_on_not_running() {
+        let client = Arc::new(MockServiceIpcClient::new(vec!["fatal crash".into()]));
+        let mut sup = DaemonIpcSupervisor::new(client.clone(), "mihomo", r"\\.\pipe\verve-test");
+
+        let pid = sup
+            .start(
+                Path::new("mihomo"),
+                Path::new("."),
+                Path::new("config.yaml"),
+            )
+            .await
+            .expect("mock remote start should succeed");
+        assert_eq!(pid, 9527);
+        assert!(sup.is_running());
+        assert_eq!(sup.pid(), Some(9527));
+
+        // Simulate the remote kernel process exiting on its own before `stop()` is called.
+        {
+            let mut state = client.state.lock().unwrap();
+            state.running = false;
+            state.pid = None;
+        }
+
+        let err = sup
+            .stop()
+            .await
+            .expect_err("stopping an already-exited remote kernel must report NotRunning");
+        assert!(matches!(err, KernelError::NotRunning));
+        assert!(
+            !sup.is_running(),
+            "DaemonIpcSupervisor must clear cached running flag on NotRunning"
+        );
+        assert_eq!(
+            sup.pid(),
+            None,
+            "DaemonIpcSupervisor must clear cached PID on NotRunning"
+        );
     }
 }

@@ -397,10 +397,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             self.handle_hotkey_triggered(action).await;
                         }
                         Ok(OsEvent::WakeUp) => {
-                            self.handle_os_wake_or_network_change("wake_up");
+                            self.handle_os_wake_or_network_change("wake_up").await;
                         }
                         Ok(OsEvent::NetworkChanged) => {
-                            self.handle_os_wake_or_network_change("network_changed");
+                            self.handle_os_wake_or_network_change("network_changed").await;
                         }
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -412,7 +412,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                 }
                 _ = watchdog_tick.tick() => {
-                    self.check_kernel_liveness();
+                    self.check_kernel_liveness().await;
                     self.check_sysproxy_guard_if_due();
                 }
                 _ = auto_update_tick.tick() => {

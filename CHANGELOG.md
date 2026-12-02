@@ -4,6 +4,11 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+### Core & Service
+
+- Fixed Windows service-mode Mihomo startup failures by stripping the `\\?\` verbatim path prefix from canonicalized binary, working-directory, and config arguments after `verve-service` allowlist validation (preventing Go/Mihomo `ERROR_INVALID_NAME` errors when joining forward-slash paths such as `geoip.metadb`), and captured both child stdout and stderr into the diagnostic ring buffer.
+- Fixed stale kernel status desynchronization in `DaemonIpcSupervisor` and `AppCoordinator`: cleared cached running/PID state when `verve-service` reports `NotRunning`, made `stop_supervisor` idempotent on `NotRunning`, polled authoritative remote liveness and output tail during startup readiness and periodic crash watchdog ticks, and adopted already-running service-supervised kernels instead of failing with stale `AlreadyRunning` errors.
+
 ### UI & Packaging
 
 - Embedded `packaging/windows/verve.ico` (resource ID `1`, loaded by GPUI for window/taskbar/Alt+Tab chrome) and PE version metadata into `verve-app.exe` and `verve-service.exe`, and added the Verve brand icon to the client-drawn `TitleBar` and repository READMEs.
