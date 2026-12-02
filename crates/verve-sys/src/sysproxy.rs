@@ -16,7 +16,7 @@ const TAKEOVER_MARKER_FILE: &str = "sysproxy_takeover.json";
 
 /// Returns the battle-tested default OS system proxy bypass list for the current platform.
 ///
-/// - **Windows**: WinINET wildcard list (`localhost`, `127.*`, `::1`, `[::1]`, `10.*`,
+/// - **Windows**: WinINET wildcard list (`localhost`, `127.*`, `[::1]`, `10.*`,
 ///   `172.16.*`–`172.31.*`, `192.168.*`, `169.254.*`, `*.local`, `<local>`).
 /// - **macOS**: CIDR + local domain list (`127.0.0.1`, `192.168.0.0/16`, `10.0.0.0/8`,
 ///   `172.16.0.0/12`, `100.64.0.0/10`, `localhost`, `*.local`, `::1`, `<local>`).
@@ -26,41 +26,108 @@ pub fn default_sysproxy_bypass() -> Vec<String> {
     crate::platform::default_sysproxy_bypass()
 }
 
+/// Normalizes a single proxy bypass entry for Windows WinINET compatibility.
+///
+/// WinINET `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION)` treats `:` as a
+/// `host:port` delimiter and rejects unbracketed IPv6 literals or wildcards (such as `::1`,
+/// `fe80::1`, `fe80::*`, or `http://::1`) with `ERROR_INVALID_PARAMETER` (os error 87).
+/// Wrapping bare IPv6 host tokens in square brackets preserves bypass semantics while satisfying
+/// WinINET validation.
+pub(crate) fn normalize_windows_bypass_entry(entry: &str) -> String {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let (scheme_prefix, host_part) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+
+    let is_bare_ipv6 = !host_part.starts_with('[')
+        && !host_part.ends_with(']')
+        && !host_part.contains('/')
+        && host_part.matches(':').count() >= 2;
+
+    if is_bare_ipv6 {
+        match scheme_prefix {
+            Some(scheme) => format!("{scheme}://[{host_part}]"),
+            None => format!("[{host_part}]"),
+        }
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Splits, normalizes bare IPv6 entries for WinINET, deduplicates case-insensitively in order,
+/// and rejoins a raw Windows bypass list with `;`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn sanitize_windows_bypass_list(raw: &str) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for entry in raw.split([';', ',', '\n', '\r']) {
+        let normalized = normalize_windows_bypass_entry(entry);
+        if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
+            out.push(normalized);
+        }
+    }
+
+    out.join(";")
+}
+
+fn normalize_platform_bypass_entry(entry: &str) -> String {
+    #[cfg(windows)]
+    {
+        normalize_windows_bypass_entry(entry)
+    }
+    #[cfg(not(windows))]
+    {
+        entry.trim().to_owned()
+    }
+}
+
 /// Builds the effective system proxy bypass list by optionally merging
-/// [`default_sysproxy_bypass`] with `custom` entries while trimming whitespace and deduplicating
-/// case-insensitively in order.
+/// [`default_sysproxy_bypass`] with `custom` entries while trimming whitespace, applying
+/// platform-required syntax normalization (such as bracketing bare IPv6 entries for Windows
+/// WinINET), and deduplicating case-insensitively in order.
 pub fn effective_sysproxy_bypass(custom: &[String], use_default_bypass: bool) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
 
     if use_default_bypass {
         for entry in default_sysproxy_bypass() {
-            let trimmed = entry.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
-                out.push(trimmed.to_owned());
+            let normalized = normalize_platform_bypass_entry(&entry);
+            if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
+                out.push(normalized);
             }
         }
     }
 
     for entry in custom {
-        let trimmed = entry.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
-            out.push(trimmed.to_owned());
+        let normalized = normalize_platform_bypass_entry(entry);
+        if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
+            out.push(normalized);
         }
     }
 
     out
 }
 
-/// Joins `bypass` entries using the current platform's separator (`;` on Windows, `,` on Unix).
+/// Joins `bypass` entries using the current platform's separator (`;` on Windows, `,` on Unix),
+/// applying platform-required entry normalization and deduplicating case-insensitively in order.
 pub fn join_bypass_list(bypass: &[String]) -> String {
-    bypass
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .collect::<Vec<_>>()
-        .join(crate::platform::SYSPROXY_BYPASS_SEPARATOR)
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for entry in bypass {
+        let normalized = normalize_platform_bypass_entry(entry);
+        if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
+            out.push(normalized);
+        }
+    }
+
+    out.join(crate::platform::SYSPROXY_BYPASS_SEPARATOR)
 }
 
 /// Splits and normalizes a raw OS bypass string into a sorted, deduplicated lowercase list
@@ -68,9 +135,9 @@ pub fn join_bypass_list(bypass: &[String]) -> String {
 pub fn normalize_bypass_entries(raw: &str) -> Vec<String> {
     let set: BTreeSet<String> = raw
         .split([';', ',', '\n', '\r'])
-        .map(str::trim)
+        .map(normalize_platform_bypass_entry)
         .filter(|entry| !entry.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(|entry| entry.to_ascii_lowercase())
         .collect();
     set.into_iter().collect()
 }
@@ -79,9 +146,9 @@ fn normalize_bypass_slice(entries: &[String]) -> Vec<String> {
     let set: BTreeSet<String> = entries
         .iter()
         .flat_map(|item| item.split([';', ',', '\n', '\r']))
-        .map(str::trim)
+        .map(normalize_platform_bypass_entry)
         .filter(|entry| !entry.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(|entry| entry.to_ascii_lowercase())
         .collect();
     set.into_iter().collect()
 }
@@ -837,9 +904,14 @@ mod tests {
     fn default_bypass_presets_and_merge_dedup() {
         let defaults = default_sysproxy_bypass();
         assert!(defaults.iter().any(|e| e == "localhost"));
+        #[cfg(not(windows))]
         assert!(defaults.iter().any(|e| e == "::1"));
         #[cfg(windows)]
         {
+            assert!(
+                !defaults.iter().any(|e| e == "::1"),
+                "Windows WinINET rejects unbracketed IPv6 literal `::1` with ERROR_INVALID_PARAMETER (87)"
+            );
             assert!(defaults.iter().any(|e| e == "<local>"));
             assert!(defaults.iter().any(|e| e == "[::1]"));
             assert!(defaults.iter().any(|e| e == "192.168.*"));
@@ -855,6 +927,7 @@ mod tests {
                 "corp.internal".into(),
                 "".into(),
                 "CORP.INTERNAL".into(),
+                "::1".into(),
             ],
             true,
         );
@@ -872,9 +945,59 @@ mod tests {
                 .count(),
             1
         );
+        #[cfg(windows)]
+        {
+            assert!(!merged.iter().any(|e| e == "::1"));
+            assert_eq!(merged.iter().filter(|e| e.as_str() == "[::1]").count(), 1);
+        }
 
         let custom_only = effective_sysproxy_bypass(&["custom.lan".into()], false);
         assert_eq!(custom_only, vec!["custom.lan"]);
+    }
+
+    #[test]
+    fn windows_bypass_normalization_brackets_bare_ipv6_entries() {
+        assert_eq!(normalize_windows_bypass_entry("::1"), "[::1]");
+        assert_eq!(normalize_windows_bypass_entry("  fe80::1  "), "[fe80::1]");
+        assert_eq!(normalize_windows_bypass_entry("fe80::*"), "[fe80::*]");
+        assert_eq!(normalize_windows_bypass_entry("http://::1"), "http://[::1]");
+        assert_eq!(normalize_windows_bypass_entry("[::1]"), "[::1]");
+        assert_eq!(normalize_windows_bypass_entry("[::1]:8080"), "[::1]:8080");
+        assert_eq!(
+            normalize_windows_bypass_entry("http://[::1]:8080"),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            normalize_windows_bypass_entry("127.0.0.1:8080"),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_windows_bypass_entry("http://localhost:8080"),
+            "http://localhost:8080"
+        );
+        assert_eq!(normalize_windows_bypass_entry("localhost"), "localhost");
+        assert_eq!(normalize_windows_bypass_entry("127.*"), "127.*");
+        assert_eq!(normalize_windows_bypass_entry("*.local"), "*.local");
+        assert_eq!(normalize_windows_bypass_entry("<local>"), "<local>");
+        assert_eq!(normalize_windows_bypass_entry("fc00::/7"), "fc00::/7");
+
+        assert_eq!(
+            sanitize_windows_bypass_list("localhost; ::1; [::1]; fe80::1, <local>"),
+            "localhost;[::1];[fe80::1];<local>"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drift_check_treats_bare_and_bracketed_ipv6_equivalently() {
+        let tmp = TempDir::new().unwrap();
+        let backend = InMemorySystemProxyBackend::default();
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        let bypass = vec!["localhost".into(), "::1".into(), "<local>".into()];
+
+        manager.enable("127.0.0.1", 7897, &bypass).unwrap();
+        assert_eq!(backend.snapshot().bypass, "localhost;[::1];<local>");
+        assert!(!manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
     }
 
     #[test]

@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version progression polic
 
 ## Unreleased
 
+### System & Service
+
+- Fixed Windows system proxy activation failing with `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION) failed: ERROR_INVALID_PARAMETER (os error 87)`: removed the unbracketed IPv6 literal `::1` from Windows' default WinINET bypass list (retaining `[::1]`), normalized bare IPv6 bypass entries (e.g., `::1`, `fe80::1`, `fe80::*`, `http://::1`) to bracketed WinINET syntax across takeover and drift detection, and added an invalid-bypass fallback when restoring a disabled pre-takeover proxy state.
+
 ## 0.2.0 - 2026-12-02
 
 ### Core & Kernel

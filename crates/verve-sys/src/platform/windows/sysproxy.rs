@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GlobalFree, HGLOBAL};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GlobalFree, HGLOBAL};
 use windows_sys::Win32::NetworkManagement::Rras::{RASENTRYNAMEW, RasEnumEntriesW};
 use windows_sys::Win32::Networking::WinInet::{
     INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_PROXY_SETTINGS_CHANGED,
@@ -22,7 +22,9 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::SysError;
-use crate::sysproxy::{SystemProxyState, format_proxy_server, parse_proxy_server};
+use crate::sysproxy::{
+    SystemProxyState, format_proxy_server, parse_proxy_server, sanitize_windows_bypass_list,
+};
 
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -399,7 +401,7 @@ fn set_wininet_options(
     server: &str,
     bypass: &str,
     pac_url: &str,
-) -> Result<(), SysError> {
+) -> std::io::Result<()> {
     let mut server_w = wide_null(server);
     let mut bypass_w = wide_null(bypass);
     let mut pac_w = wide_null(pac_url);
@@ -448,12 +450,42 @@ fn set_wininet_options(
         )
     };
     if ok == 0 {
-        return Err(SysError::Proxy(format!(
-            "InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION) failed: {}",
-            std::io::Error::last_os_error()
-        )));
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn map_set_option_err(err: &std::io::Error) -> SysError {
+    SysError::Proxy(format!(
+        "InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION) failed: {err}"
+    ))
+}
+
+fn set_wininet_options_with_fallback(
+    connection_wide: Option<&[u16]>,
+    flags: u32,
+    server: &str,
+    bypass: &str,
+    pac_url: &str,
+    allow_bypass_clear_on_invalid_param: bool,
+) -> Result<(), SysError> {
+    match set_wininet_options(connection_wide, flags, server, bypass, pac_url) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if allow_bypass_clear_on_invalid_param
+                && !bypass.is_empty()
+                && err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) =>
+        {
+            tracing::warn!(
+                error = %err,
+                bypass = %bypass,
+                "WinINET rejected legacy bypass list while restoring disabled proxy; retrying with empty bypass"
+            );
+            set_wininet_options(connection_wide, flags, server, "", pac_url)
+                .map_err(|retry_err| map_set_option_err(&retry_err))
+        }
+        Err(err) => Err(map_set_option_err(&err)),
+    }
 }
 
 fn broadcast_wininet_refresh() {
@@ -482,7 +514,8 @@ fn broadcast_wininet_refresh() {
 
 /// Applies `state` to Windows WinINET across LAN (`NULL`) and all RAS/VPN dial-up connections,
 /// clearing conflicting PAC/AutoDetect first when enabling a manual proxy, never writing `":0"`,
-/// and broadcasting `INTERNET_OPTION_PROXY_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`.
+/// normalizing bare IPv6 bypass entries to WinINET bracketed syntax, and broadcasting
+/// `INTERNET_OPTION_PROXY_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`.
 pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
     let server = format_proxy_server(state);
     let pac_url = state
@@ -491,7 +524,7 @@ pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("");
-    let bypass = state.bypass.as_str();
+    let bypass = sanitize_windows_bypass_list(&state.bypass);
 
     let mut flags = PROXY_TYPE_DIRECT;
     if state.enable && !server.is_empty() {
@@ -507,6 +540,7 @@ pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
     let ras_connections = enumerate_ras_connections();
     let is_manual_takeover =
         state.enable && !server.is_empty() && pac_url.is_empty() && !state.auto_detect;
+    let allow_bypass_clear_on_restore = !state.enable;
 
     // CVR step ordering: when enabling manual proxy takeover, clear any conflicting PAC /
     // AutoDetect state first so WinINET does not retain stale auto-proxy flags alongside manual proxy.
@@ -518,11 +552,25 @@ pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
     }
 
     // Apply to LAN (default connection, pszConnection = NULL) — authoritative failure propagates.
-    set_wininet_options(None, flags, &server, bypass, pac_url)?;
+    set_wininet_options_with_fallback(
+        None,
+        flags,
+        &server,
+        &bypass,
+        pac_url,
+        allow_bypass_clear_on_restore,
+    )?;
 
     // Apply best-effort to every RAS/VPN dial-up entry so VPN connections stay consistent with LAN.
     for conn in &ras_connections {
-        if let Err(err) = set_wininet_options(Some(conn), flags, &server, bypass, pac_url) {
+        if let Err(err) = set_wininet_options_with_fallback(
+            Some(conn),
+            flags,
+            &server,
+            &bypass,
+            pac_url,
+            allow_bypass_clear_on_restore,
+        ) {
             let name = String::from_utf16_lossy(&conn[..conn.len().saturating_sub(1)]);
             tracing::warn!(
                 ras_connection = %name,
