@@ -842,10 +842,11 @@ fn apply_dns_override(
             map
         } else {
             parsed_map
-                .entry("enable".to_owned())
-                .or_insert(Value::Bool(true));
-            parsed_map
         };
+
+        dns_map
+            .entry("enable".to_owned())
+            .or_insert(Value::Bool(true));
 
         if let Some(proxy_ns) = preserved_proxy_server_ns {
             dns_map
@@ -924,6 +925,8 @@ fn apply_dns_override(
 
     if !dns.nameserver.is_empty() {
         dns_map.insert("nameserver".into(), string_list_value(&dns.nameserver));
+    } else {
+        dns_map.insert("nameserver".into(), str_slice_value(&FALLBACK_NAMESERVERS));
     }
     if !dns.direct_nameserver.is_empty() {
         dns_map.insert(

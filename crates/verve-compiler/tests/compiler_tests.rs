@@ -1202,4 +1202,48 @@ rules:
             "https://dns.alidns.com/dns-query"
         ])
     );
+
+    // Regression: when curated DNS has empty `nameserver` and `tun_enabled == false`,
+    // it must still fall back to sane default nameservers so Mihomo does not reject the config.
+    let mut ctx_empty_ns = base_context();
+    ctx_empty_ns.runtime.tun_enabled = false;
+    ctx_empty_ns.runtime.dns = verve_config::DnsConfig {
+        enabled: true,
+        nameserver: Vec::new(),
+        default_nameserver: Vec::new(),
+        ..verve_config::DnsConfig::safe_defaults()
+    };
+    let compiled_empty_ns = CompilerPipeline::default()
+        .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &ctx_empty_ns)
+        .expect("curated DNS with empty nameserver must fall back cleanly");
+    assert_eq!(
+        compiled_empty_ns.document["dns"]["nameserver"],
+        json!([
+            "https://doh.pub/dns-query",
+            "https://dns.alidns.com/dns-query"
+        ])
+    );
+    assert_eq!(
+        compiled_empty_ns.document["dns"]["default-nameserver"],
+        json!(["223.5.5.5", "119.29.29.29"])
+    );
+
+    // Regression: wrapped raw DNS YAML (`dns: { ... }`) without explicit `enable` must default
+    // `enable: true` even when `tun_enabled == false`, while still respecting explicit `enable: false`.
+    let mut ctx_wrapped = base_context();
+    ctx_wrapped.runtime.tun_enabled = false;
+    ctx_wrapped.runtime.dns.enabled = true;
+    ctx_wrapped.runtime.dns.mode = "yaml".into();
+    ctx_wrapped.runtime.dns.raw_yaml = "dns:\n  nameserver:\n    - 1.1.1.1\n".into();
+    let compiled_wrapped = CompilerPipeline::default()
+        .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &ctx_wrapped)
+        .expect("wrapped raw DNS YAML without enable must compile");
+    assert_eq!(compiled_wrapped.document["dns"]["enable"], json!(true));
+
+    ctx_wrapped.runtime.dns.raw_yaml =
+        "dns:\n  enable: false\n  nameserver:\n    - 1.1.1.1\n".into();
+    let compiled_wrapped_off = CompilerPipeline::default()
+        .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &ctx_wrapped)
+        .expect("wrapped raw DNS YAML with explicit enable: false must compile");
+    assert_eq!(compiled_wrapped_off.document["dns"]["enable"], json!(false));
 }

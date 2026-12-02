@@ -26,10 +26,6 @@ pub const DIRECT_PID_FILE_NAME: &str = "verve-mihomo-direct.pid";
 #[cfg(unix)]
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Short grace window on Windows before falling back to `TerminateProcess`.
-#[cfg(windows)]
-const WINDOWS_EXIT_GRACE_WAIT: Duration = Duration::from_millis(250);
-
 /// Bounded drain timeout for stdout/stderr reader tasks after child termination or unexpected exit.
 const TASK_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -558,23 +554,15 @@ impl DirectProcessSupervisor {
 
                     #[cfg(windows)]
                     {
-                        // Give an already-exiting child a brief grace window before falling back
-                        // to TerminateProcess.
-                        match tokio::time::timeout(WINDOWS_EXIT_GRACE_WAIT, child.wait()).await {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(err)) => stop_err = Some(KernelError::Io(err)),
-                            Err(_) => {
-                                if let Err(err) = child.kill().await
-                                    && err.kind() != std::io::ErrorKind::InvalidInput
-                                {
-                                    stop_err = Some(KernelError::Io(err));
-                                }
-                                if stop_err.is_none()
-                                    && let Err(err) = child.wait().await
-                                {
-                                    stop_err = Some(KernelError::Io(err));
-                                }
-                            }
+                        if let Err(err) = child.kill().await
+                            && err.kind() != std::io::ErrorKind::InvalidInput
+                        {
+                            stop_err = Some(KernelError::Io(err));
+                        }
+                        if stop_err.is_none()
+                            && let Err(err) = child.wait().await
+                        {
+                            stop_err = Some(KernelError::Io(err));
                         }
                     }
                 }
@@ -722,7 +710,21 @@ fn parse_pid_file(contents: &str) -> Option<(u32, PathBuf)> {
     Some((pid?, bin?))
 }
 
+/// Strips Linux's `" (deleted)"` suffix appended to `/proc/<pid>/exe` when an executable
+/// has been unlinked or replaced on disk while a process is still running.
+fn strip_deleted_exe_suffix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn executable_matches(running_exe: &Path, recorded_bin: &Path) -> bool {
+    let running_normalized = strip_deleted_exe_suffix(running_exe);
+    let running_exe = running_normalized.as_path();
+
     if let (Ok(a), Ok(b)) = (
         std::fs::canonicalize(running_exe),
         std::fs::canonicalize(recorded_bin),
@@ -872,7 +874,9 @@ fn terminate_verified_orphan(pid: u32, recorded_bin: &Path) -> bool {
 fn query_unix_process_exe(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| strip_deleted_exe_suffix(&p))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1364,6 +1368,30 @@ mod tests {
         assert!(!work_dir.join(DIRECT_PID_FILE_NAME).exists());
 
         let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn executable_matches_strips_linux_deleted_exe_suffix() {
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/local/bin/mihomo (deleted)")),
+            PathBuf::from("/usr/local/bin/mihomo")
+        );
+        assert_eq!(
+            strip_deleted_exe_suffix(Path::new("/usr/local/bin/mihomo")),
+            PathBuf::from("/usr/local/bin/mihomo")
+        );
+        assert!(executable_matches(
+            Path::new("/usr/local/bin/mihomo (deleted)"),
+            Path::new("/usr/local/bin/mihomo")
+        ));
+        assert!(executable_matches(
+            Path::new("/usr/local/bin/mihomo (deleted)"),
+            Path::new("mihomo")
+        ));
+        assert!(!executable_matches(
+            Path::new("/usr/bin/python3 (deleted)"),
+            Path::new("/usr/local/bin/mihomo")
+        ));
     }
 
     #[tokio::test]
