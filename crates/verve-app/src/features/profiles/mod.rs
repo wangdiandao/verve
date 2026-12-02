@@ -12,9 +12,9 @@ pub mod meta_sheet;
 use std::collections::HashSet;
 
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    AccessibleAction, App, AppContext, ClipboardItem, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::{
     Banner, Button, ButtonVariant, ControlSize, IconButton, SemanticTone, TextField,
@@ -170,6 +170,7 @@ pub struct ProfilesView {
     shell: ShellHandle,
     scroll: ScrollHandle,
     url_input: Option<Entity<TextFieldState>>,
+    url_has_text: bool,
     url_error: Option<String>,
     refreshing_all: bool,
     pending_refresh_ids: HashSet<String>,
@@ -199,6 +200,7 @@ impl ProfilesView {
             shell,
             scroll: ScrollHandle::new(),
             url_input: None,
+            url_has_text: false,
             url_error: None,
             refreshing_all: false,
             pending_refresh_ids: HashSet::new(),
@@ -317,6 +319,7 @@ impl ProfilesView {
         input.update(cx, |state, cx| {
             state.set_value(value, window, cx);
         });
+        self.url_has_text = !url.is_empty();
         self.url_error = None;
         cx.notify();
     }
@@ -340,6 +343,7 @@ impl ProfilesView {
         input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+        self.url_has_text = false;
         cx.notify();
         true
     }
@@ -653,9 +657,12 @@ impl ProfilesView {
         let sub = cx.subscribe_in(
             &input,
             window,
-            |this, _, event: &TextFieldEvent, window, cx| match event {
+            |this, input, event: &TextFieldEvent, window, cx| match event {
                 TextFieldEvent::Change => {
-                    if this.url_error.take().is_some() {
+                    let has_text = !input.read(cx).value().is_empty();
+                    let visibility_changed = this.url_has_text != has_text;
+                    this.url_has_text = has_text;
+                    if visibility_changed || this.url_error.take().is_some() {
                         cx.notify();
                     }
                 }
@@ -759,14 +766,63 @@ impl Render for ProfilesView {
                     ),
             );
 
+        // `ControlSize::Small` action controls render a 40dp visual container centered inside a
+        // 48dp minimum interactive target (4dp vertical inset). Match the field's visual height
+        // and apply the same 4dp top inset under `items_start` so the input and buttons stay
+        // edge- and center-aligned even when inline `url_error` text expands below the field.
+        // Render a compact 28dp trailing clear control instead of `TextField::clearable(true)`,
+        // whose built-in 48dp-target `IconButton` would expand the 40dp field to 56dp once text
+        // is entered.
         let mut url_field = TextField::outlined(
             "profiles-url-input",
             rust_i18n::t!("profiles.import_bar.url_label").into_owned(),
             &url_input,
         )
         .show_label(false)
-        .clearable(true)
-        .min_height(px(36.0));
+        .min_height(px(40.0));
+
+        if !url_input.read(cx).value().is_empty() {
+            let clear_label = rust_i18n::t!("profiles.import_bar.clear_btn").into_owned();
+            let weak_clear_click = cx.weak_entity();
+            let weak_clear_a11y = cx.weak_entity();
+            let clear_focus_click = url_input.read(cx).presentation().focus_handle().clone();
+            let clear_focus_a11y = clear_focus_click.clone();
+            url_field = url_field.trailing(
+                div()
+                    .flex_none()
+                    .capture_any_mouse_down(|event, window, _| {
+                        if event.button == MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    })
+                    .child(
+                        gpui_base::Button::new("profiles-url-clear-btn")
+                            .accessibility_label(clear_label)
+                            .size(px(28.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(tokens.on_surface_variant)
+                            .hover(|style| style.bg(tokens.on_surface.opacity(0.08)))
+                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                                let _ = weak_clear_a11y.update(cx, |this, cx| {
+                                    this.set_remote_url_input("", window, cx);
+                                });
+                                clear_focus_a11y.focus(window, cx);
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = weak_clear_click.update(cx, |this, cx| {
+                                    this.set_remote_url_input("", window, cx);
+                                });
+                                clear_focus_click.focus(window, cx);
+                            })
+                            .child(symbol_icon(Symbol::CLOSE).size(px(18.0))),
+                    ),
+            );
+        }
 
         if let Some(err) = self.url_error.as_ref() {
             url_field = url_field.error(err.clone());
@@ -780,7 +836,7 @@ impl Render for ProfilesView {
             .flex_row()
             .items_start()
             .gap(px(8.0))
-            .child(div().flex_1().min_w_0().child(url_field))
+            .child(div().flex_1().min_w_0().pt(px(4.0)).child(url_field))
             .child(
                 div().flex_none().child(
                     IconButton::outlined(
