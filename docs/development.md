@@ -98,6 +98,20 @@ Verve pins official `MetaCubeX/mihomo` release assets and SHA-256 checksums in [
 
 Both scripts strictly verify the downloaded archive's SHA-256 digest against `scripts/mihomo-sidecar.json` before extraction, install atomically, and check `mihomo -v`. Release packaging invokes the same script with the release output directory so `mihomo.exe` / `mihomo` ships alongside `verve-app` as a sibling sidecar. At runtime, binary resolution prioritizes: (1) explicit `local.mihomo_binary_path` (configurable in **Settings > Kernel & Overrides**), (2) `VERVE_MIHOMO_BIN`, (3) the sibling sidecar next to the executable, and (4) `PATH` / platform standard install paths.
 
+<a id="windows-nsis-build"></a>
+
+## Windows NSIS installer build
+
+Windows installer builds are locked to **NSIS 3.x** ([`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi)):
+
+```powershell
+# Build release binaries, stage pinned Mihomo sidecar, compile NSIS installer, and emit SHA-256 manifests
+./scripts/build-nsis-installer.ps1
+
+# Stage and verify payload inputs without requiring makensis locally
+./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
+```
+
 <a id="local-checks"></a>
 
 ## Local checks

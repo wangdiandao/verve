@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div, px,
+    PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div, img, px,
 };
 use gpui_material::{
     Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, SemanticTone,
@@ -15,7 +15,9 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{DEFAULT_WEBDAV_REMOTE_DIR, WebDavConfig};
-use verve_core::{Revision, SettingsSlice, UpdateCheckResult};
+use verve_core::{
+    DEFAULT_GITHUB_REPO_URL, Revision, SettingsSlice, UpdateCheckResult, UpdateStage,
+};
 use verve_ui_kit::{
     HealthIndicator, InlineFieldRow, KernelHealthState, SectionCard, SheetBody, SheetFooter,
     SwitchGroup, SwitchRow, format_bytes, segmented_group, theme_tokens,
@@ -29,7 +31,7 @@ use super::validators::{
 };
 use super::webdav_sheet::WebDavHistorySheet;
 use crate::shell::nav::symbol_icon;
-use crate::shell::{ConfirmDialogSpec, SideSheetSpec};
+use crate::shell::{ConfirmDialogSpec, SideSheetSpec, open_update_dialog, verve_brand_icon};
 
 const LOG_RETENTION_PRESETS: [u32; 5] = [0, 3, 7, 14, 30];
 
@@ -1282,7 +1284,8 @@ impl SettingsView {
             .detach();
     }
 
-    /// Queries upstream GitHub Releases for a newer version of Verve.
+    /// Queries upstream GitHub Releases for a newer version of Verve and opens the CHANGELOG
+    /// Update Dialog immediately when a newer release is available.
     pub fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.maintenance.checking_updates {
             return;
@@ -1295,12 +1298,25 @@ impl SettingsView {
         window
             .spawn(cx, async move |cx| {
                 let res = commands.request_check_for_updates().await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.maintenance.checking_updates = false;
                         match res {
                             Ok(result) => {
+                                let has_update = result.has_update;
+                                let current_version = result.current_version.clone();
                                 this.maintenance.update_check_result = Some(result);
+                                if has_update {
+                                    this.open_update_changelog_dialog(window, cx);
+                                } else {
+                                    this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "settings.maintenance.about.up_to_date_toast",
+                                            version = current_version.as_str()
+                                        )
+                                        .into_owned(),
+                                    );
+                                }
                             }
                             Err(err) => {
                                 this.commands.notify_error(err.to_string());
@@ -1311,6 +1327,22 @@ impl SettingsView {
                 });
             })
             .detach();
+    }
+
+    /// Opens the centered Update Dialog showing CHANGELOG and download/install controls.
+    pub fn open_update_changelog_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = open_update_dialog(
+            self.store.clone(),
+            self.commands.clone(),
+            self.shell.clone(),
+            window,
+            cx,
+        );
+    }
+
+    /// Toggles automatic startup update checks (`local.auto_check_updates`).
+    pub fn toggle_auto_check_updates(&self, enabled: bool) {
+        self.commands.set_auto_check_updates(enabled);
     }
 
     /// Opens the destructive confirmation dialog before resetting settings to safe defaults.
@@ -1374,7 +1406,7 @@ impl SettingsView {
             .child(self.render_backup_and_sync_row(&settings, cx))
             .child(self.render_logs_and_directories_card(&settings, cx))
             .child(self.render_diagnostics_card(cx))
-            .child(self.render_updates_and_reset_card(cx))
+            .child(self.render_about_card(&settings, cx))
     }
 
     /// Compact summary/trigger cards for Local Backup and WebDAV Sync (forms open in SideSheets)
@@ -1665,11 +1697,25 @@ impl SettingsView {
             )
     }
 
-    fn render_updates_and_reset_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_about_card(
+        &self,
+        settings: &SettingsSlice,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let update_state = self.store.read(cx).runtime().update.clone();
+        let latest_result = update_state
+            .latest
+            .as_ref()
+            .or(self.maintenance.update_check_result.as_ref());
+        let is_checking = self.maintenance.checking_updates
+            || matches!(update_state.stage, UpdateStage::Checking);
+        let auto_check_updates = settings.local.auto_check_updates;
+        let skipped_version = settings.local.skipped_update_version.as_deref();
+
         let version_badge = div()
             .px(px(10.0))
-            .py(px(3.0))
+            .py(px(2.0))
             .rounded_full()
             .bg(tokens.secondary_container)
             .text_xs()
@@ -1677,25 +1723,33 @@ impl SettingsView {
             .text_color(tokens.on_secondary_container)
             .child(
                 rust_i18n::t!(
-                    "settings.maintenance.updates_reset.current_version",
+                    "settings.maintenance.about.version_badge",
                     version = env!("CARGO_PKG_VERSION")
                 )
                 .into_owned(),
             );
 
-        let mut header_badges = div()
+        let mut status_badges = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .child(version_badge);
 
-        if let Some(result) = self.maintenance.update_check_result.as_ref() {
-            if result.has_update {
-                header_badges = header_badges.child(
+        match &update_state.stage {
+            UpdateStage::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let pct = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).round() as u32)
+                    .unwrap_or(0);
+                status_badges = status_badges.child(
                     div()
                         .px(px(10.0))
-                        .py(px(3.0))
+                        .py(px(2.0))
                         .rounded_full()
                         .bg(tokens.primary_container)
                         .text_xs()
@@ -1703,41 +1757,228 @@ impl SettingsView {
                         .text_color(tokens.on_primary_container)
                         .child(
                             rust_i18n::t!(
-                                "settings.maintenance.updates_reset.update_available_title",
-                                latest = result.latest_version.as_str()
+                                "settings.maintenance.about.downloading_badge",
+                                percent = pct
                             )
                             .into_owned(),
                         ),
                 );
-            } else {
-                header_badges = header_badges.child(
+            }
+            UpdateStage::ReadyToInstall { .. } => {
+                status_badges = status_badges.child(
                     div()
                         .px(px(10.0))
-                        .py(px(3.0))
+                        .py(px(2.0))
                         .rounded_full()
                         .bg(tokens.success_container)
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.on_success_container)
                         .child(
-                            rust_i18n::t!("settings.maintenance.updates_reset.up_to_date_title")
+                            rust_i18n::t!("settings.maintenance.about.ready_to_install_badge")
                                 .into_owned(),
                         ),
                 );
             }
+            _ => {
+                if let Some(result) = latest_result {
+                    if result.has_update {
+                        status_badges = status_badges.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(tokens.primary_container)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.on_primary_container)
+                                .child(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.updates_reset.update_available_title",
+                                        latest = result.latest_version.as_str()
+                                    )
+                                    .into_owned(),
+                                ),
+                        );
+                    } else {
+                        status_badges = status_badges.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(tokens.success_container)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.on_success_container)
+                                .child(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.updates_reset.up_to_date_title"
+                                    )
+                                    .into_owned(),
+                                ),
+                        );
+                    }
+                }
+            }
         }
+
+        if let Some(skipped) = skipped_version {
+            status_badges = status_badges.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(tokens.surface_container_high)
+                    .text_xs()
+                    .text_color(tokens.on_surface_variant)
+                    .child(
+                        rust_i18n::t!("settings.maintenance.about.skipped_hint", version = skipped)
+                            .into_owned(),
+                    ),
+            );
+        }
+
+        let repo_commands = self.commands.clone();
+        let repo_btn = Button::text(
+            "settings-about-github-repo",
+            rust_i18n::t!("settings.maintenance.about.repo_short").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::CODE))
+        .trailing_icon(symbol_icon(Symbol::OPEN_IN_NEW))
+        .on_activate(move |_, _| {
+            if let Err(err) = open_path_or_url_in_os(DEFAULT_GITHUB_REPO_URL) {
+                repo_commands.notify_error(err.to_string());
+            }
+        });
 
         let check_view = cx.weak_entity();
         let check_btn = Button::tonal(
             "settings-check-updates",
-            rust_i18n::t!("settings.maintenance.updates_reset.check_updates_btn").into_owned(),
+            rust_i18n::t!("settings.maintenance.about.check_updates_btn").into_owned(),
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::REFRESH))
-        .loading(self.maintenance.checking_updates)
+        .loading(is_checking)
         .on_activate(move |window, cx| {
             let _ = check_view.update(cx, |this, cx| {
                 this.check_for_updates(window, cx);
+            });
+        });
+
+        let mut trailing_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(check_btn);
+
+        if let Some(result) = latest_result
+            && result.has_update
+        {
+            let view_update_ent = cx.weak_entity();
+            trailing_actions = trailing_actions.child(
+                Button::filled(
+                    "settings-view-update-dialog",
+                    rust_i18n::t!(
+                        "settings.maintenance.about.view_update_btn",
+                        latest = result.latest_version.as_str()
+                    )
+                    .into_owned(),
+                )
+                .size(ControlSize::Small)
+                .leading_icon(symbol_icon(Symbol::SYSTEM_UPDATE_ALT))
+                .on_activate(move |window, cx| {
+                    let _ = view_update_ent.update(cx, |this, cx| {
+                        this.open_update_changelog_dialog(window, cx);
+                    });
+                }),
+            );
+        }
+
+        let brand_row = div()
+            .id("settings-about-brand-row")
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.0))
+                    .min_w_0()
+                    .child(
+                        img(verve_brand_icon())
+                            .size(px(48.0))
+                            .rounded(px(12.0))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.on_surface)
+                                            .child(
+                                                rust_i18n::t!(
+                                                    "settings.maintenance.about.app_name"
+                                                )
+                                                .into_owned(),
+                                            ),
+                                    )
+                                    .child(status_badges),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(tokens.on_surface_variant)
+                                            .child(
+                                                rust_i18n::t!(
+                                                    "settings.maintenance.about.repo_label"
+                                                )
+                                                .into_owned(),
+                                            ),
+                                    )
+                                    .child(repo_btn),
+                            ),
+                    ),
+            )
+            .child(trailing_actions);
+
+        let auto_check_view = cx.weak_entity();
+        let auto_check_row = SwitchRow::new(
+            "settings-auto-check-updates",
+            rust_i18n::t!("settings.maintenance.about.auto_check_updates").into_owned(),
+            auto_check_updates,
+        )
+        .on_change(move |enabled, _, cx| {
+            let _ = auto_check_view.update(cx, |this, _| {
+                this.toggle_auto_check_updates(enabled);
             });
         });
 
@@ -1755,40 +1996,19 @@ impl SettingsView {
             });
         });
 
-        let mut action_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(check_btn);
-
-        if let Some(result) = self.maintenance.update_check_result.as_ref()
-            && result.has_update
-        {
-            let release_url = result.release_url.clone();
-            let open_commands = self.commands.clone();
-            action_row = action_row.child(
-                Button::filled(
-                    "settings-open-release-page",
-                    rust_i18n::t!("settings.maintenance.updates_reset.open_release_btn")
-                        .into_owned(),
-                )
-                .size(ControlSize::Small)
-                .leading_icon(symbol_icon(Symbol::OPEN_IN_NEW))
-                .on_activate(move |_, _| {
-                    if let Err(err) = open_path_or_url_in_os(&release_url) {
-                        open_commands.notify_error(err.to_string());
-                    }
-                }),
-            );
-        }
-
-        action_row = action_row.child(reset_btn);
-
         SectionCard::new()
-            .title(rust_i18n::t!("settings.maintenance.updates_reset.title").into_owned())
-            .header_trailing(header_badges)
-            .child(action_row)
+            .title(rust_i18n::t!("settings.maintenance.about.title").into_owned())
+            .child(brand_row)
+            .child(SwitchGroup::new().row(auto_check_row))
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(4.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .child(reset_btn),
+            )
     }
 }

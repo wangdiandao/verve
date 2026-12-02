@@ -285,12 +285,102 @@ impl Render for ConfirmDialogHost {
     }
 }
 
+/// Descriptor submitted by any feature or shell view to present a centered custom [`Dialog`].
+#[derive(Clone)]
+pub struct ModalDialogSpec {
+    /// Accessible dialog title.
+    pub title: SharedString,
+    /// Arbitrary self-contained GPUI view entity rendered inside the modal dialog.
+    pub view: AnyView,
+    /// Optional dialog width override in logical pixels (defaults to `560px`).
+    pub width: Option<Pixels>,
+}
+
+impl ModalDialogSpec {
+    /// Creates a new [`ModalDialogSpec`] wrapping `view`.
+    pub fn new(title: impl Into<SharedString>, view: AnyView) -> Self {
+        Self {
+            title: title.into(),
+            view,
+            width: None,
+        }
+    }
+
+    /// Sets an explicit dialog width in logical pixels.
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = Some(width);
+        self
+    }
+}
+
+/// Generic centered modal dialog host retaining no feature-specific enums or state.
+pub struct ModalDialogHost {
+    dialog_state: Entity<DialogState>,
+    active: Option<ModalDialogSpec>,
+}
+
+impl ModalDialogHost {
+    /// Creates a closed [`ModalDialogHost`].
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let dialog_state = cx.new(DialogState::new);
+        Self {
+            dialog_state,
+            active: None,
+        }
+    }
+
+    /// Opens the modal dialog displaying `spec`.
+    pub fn open(&mut self, spec: ModalDialogSpec, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = Some(spec);
+        self.dialog_state.update(cx, |state, cx| {
+            state.open(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Programmatically closes the active modal dialog and drops its view.
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog_state.update(cx, |state, cx| {
+            state.close(window, cx);
+        });
+        self.active = None;
+        cx.notify();
+    }
+
+    /// Returns `true` when a modal dialog is currently open.
+    pub fn is_open(&self, cx: &App) -> bool {
+        self.active.is_some() && self.dialog_state.read(cx).is_open()
+    }
+}
+
+impl Render for ModalDialogHost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(spec) = self.active.as_ref() else {
+            return div().into_any_element();
+        };
+
+        let weak = cx.weak_entity();
+        let width = spec.width.unwrap_or(px(560.0));
+        Dialog::unstructured("verve-modal-dialog", &self.dialog_state, spec.title.clone())
+            .width(width)
+            .body(spec.view.clone())
+            .on_closed(move |_, _, cx| {
+                let _ = weak.update(cx, |host, cx| {
+                    host.active = None;
+                    cx.notify();
+                });
+            })
+            .into_any_element()
+    }
+}
+
 /// Capability handle passed to vertical feature slices for opening scoped sheets,
-/// confirmation dialogs, and triggering shell navigation.
+/// confirmation dialogs, centered custom modals, and triggering shell navigation.
 #[derive(Clone)]
 pub struct ShellHandle {
     sheet_host: WeakEntity<SideSheetHost>,
     confirm_host: WeakEntity<ConfirmDialogHost>,
+    modal_host: WeakEntity<ModalDialogHost>,
     on_navigate: NavigateCallback,
 }
 
@@ -298,11 +388,13 @@ impl ShellHandle {
     pub(crate) fn new(
         sheet_host: WeakEntity<SideSheetHost>,
         confirm_host: WeakEntity<ConfirmDialogHost>,
+        modal_host: WeakEntity<ModalDialogHost>,
         on_navigate: impl Fn(RouteId, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             sheet_host,
             confirm_host,
+            modal_host,
             on_navigate: Rc::new(on_navigate),
         }
     }
@@ -331,6 +423,20 @@ impl ShellHandle {
     /// Closes the currently open confirmation dialog, if any.
     pub fn close_confirm(&self, window: &mut Window, cx: &mut App) {
         let _ = self.confirm_host.update(cx, |host, cx| {
+            host.close(window, cx);
+        });
+    }
+
+    /// Opens a centered self-contained view inside the shell's [`ModalDialogHost`].
+    pub fn open_modal(&self, spec: ModalDialogSpec, window: &mut Window, cx: &mut App) {
+        let _ = self.modal_host.update(cx, |host, cx| {
+            host.open(spec, window, cx);
+        });
+    }
+
+    /// Closes the currently open centered modal dialog, if any.
+    pub fn close_modal(&self, window: &mut Window, cx: &mut App) {
+        let _ = self.modal_host.update(cx, |host, cx| {
             host.close(window, cx);
         });
     }

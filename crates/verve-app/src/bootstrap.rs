@@ -116,6 +116,7 @@ fn spawn_backend(data_dir: &Path, os_events: OsEventBus) -> Result<BootBackend, 
         .service_ipc_client(service_ipc_client)
         .os_events(os_events)
         .auto_start_on_boot(true)
+        .auto_check_updates_on_boot(true)
         .spawn_or_idle()?;
 
     let bus = handle.bus().clone();
@@ -288,6 +289,10 @@ pub fn run_desktop_app() {
                 )
             });
             cx.set_global(AppTray(tray.clone()));
+            let quit_tray = tray.downgrade();
+            cx.set_global(crate::shell::AppQuitHandler(Rc::new(move |cx| {
+                let _ = quit_tray.update(cx, |ctrl, cx| ctrl.quit_immediately(cx));
+            })));
 
             if start_silently {
                 tracing::info!("silent start active; staying resident in system tray");

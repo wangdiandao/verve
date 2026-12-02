@@ -43,7 +43,9 @@ pub use instance::{
 };
 pub use netinfo::{NetworkInterfaceSummary, collect_network_interfaces};
 pub use power_net::PowerNetMonitor;
-pub use shell_open::{OsShellOpener, ShellOpener, open_path, open_url, reveal_in_file_manager};
+pub use shell_open::{
+    OsShellOpener, ShellOpener, launch_installer, open_path, open_url, reveal_in_file_manager,
+};
 pub use sysproxy::{
     InMemorySystemProxyBackend, OsSystemProxyBackend, SystemProxyBackend, SystemProxyManager,
     SystemProxySnapshot, TakeoverMarker, default_sysproxy_bypass, effective_sysproxy_bypass,

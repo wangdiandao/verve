@@ -48,8 +48,12 @@ pub use telemetry::{
     TelemetryHub, TelemetryLease,
 };
 pub use updater::{
-    DEFAULT_GITHUB_RELEASES_PAGE, DEFAULT_GITHUB_RELEASES_URL, GitHubUpdateChecker,
-    StaticUpdateChecker, UpdateCheckResult, UpdateChecker, is_newer_semver,
+    DEFAULT_GITHUB_RELEASES_PAGE, DEFAULT_GITHUB_RELEASES_URL, DEFAULT_GITHUB_REPO_URL,
+    GitHubReleaseAsset, GitHubUpdateChecker, MAX_INSTALLER_DOWNLOAD_BYTES,
+    RecordingUpdateInstaller, ReqwestUpdateDownloader, StaticUpdateChecker, StaticUpdateDownloader,
+    UpdateAsset, UpdateCheckResult, UpdateChecker, UpdateDownloadProgressFn, UpdateDownloader,
+    UpdateInstaller, UpdateProgress, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller,
+    is_newer_semver, normalize_version_tag, parse_sha256_manifest, select_windows_nsis_asset,
 };
 pub use verve_kernel::ClosedConnectionInfo;
 pub use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};

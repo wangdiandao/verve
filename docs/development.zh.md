@@ -98,6 +98,20 @@ Verve 在 [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json) 中统
 
 拉取脚本会在解压前严格校验下载归档的 SHA-256 摘要，原子落盘后通过 `mihomo -v` 验证版本。发布打包复用同一脚本并将 `mihomo.exe` / `mihomo` 与 `verve-app` 同目录打包作为内置侧车。运行时内核探测优先级为：（1）`local.mihomo_binary_path` 显式路径（可在 **设置 > 内核与覆写** 配置）、（2）`VERVE_MIHOMO_BIN` 环境变量、（3）当前可执行文件同目录的内置侧车、（4）系统 `PATH` 与平台默认安装路径。
 
+<a id="windows-nsis-build"></a>
+
+## Windows NSIS 安装包构建
+
+Windows 安装包锁定为 **NSIS 3.x** 方案（[`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi)），本地构建与打包校验命令如下：
+
+```powershell
+# 完整编译 Release 二进制、拉取锁定 Mihomo 侧车并构建 NSIS 安装包及 SHA-256 校验文件
+./scripts/build-nsis-installer.ps1
+
+# 仅执行负载暂存与侧车校验（未安装 makensis 时也可验证打包管线）
+./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
+```
+
 <a id="local-checks"></a>
 
 ## 本地检查

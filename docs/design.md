@@ -130,7 +130,7 @@ Priority tiers:
 | **Kernel**: DNS override (Fake-IP/Redir-Host, core nameservers, Fallback, Hosts + raw YAML mode) | **P1** | Compact curated form + raw YAML toggle; **drop** 20+ fragmented inputs. |
 | **Kernel**: External TCP controller (address / secret / CORS) | **P2** | Off by default (Pipe/UDS used natively); placed inside collapsed Advanced section. |
 | **Maintenance**: Local encrypted backup/restore + WebDAV sync & history | **P1** | Powered by `verve-sync` (syncable domain only). |
-| **Maintenance**: Open config/log dirs, sanitized diagnostics export, update check, reset defaults | **P1** | Grouped cleanly under Maintenance. |
+| **Maintenance**: Open config/log dirs, sanitized diagnostics export, About section (app name, icon, GitHub repo, version, auto-check toggle, in-app update download/install, reset defaults) | **P1** | Grouped cleanly under Maintenance with a bottom About card; startup auto-check and manual check open a CHANGELOG Update Dialog with auto-check checkbox, Skip This Version, Remind Me Later, and Download/Install Update. |
 | **Misc**: Auto-close connections on switch, auto log retention, default latency URL/timeout | **P1** | Folded into Kernel/Maintenance; eliminates catch-all "Misc" bucket. |
 | Multi-core switcher (Mihomo / Alpha binary manager) | **Drop** | Bundle one vetted Mihomo build; power users may override path in `local.toml`. |
 | Windows UWP loopback tool launcher | **Drop** | Obsolete Win10 workaround superseded by TUN mode. |

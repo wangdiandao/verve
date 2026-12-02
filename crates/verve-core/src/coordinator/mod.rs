@@ -10,6 +10,7 @@ mod profiles;
 mod proxies;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,7 +33,10 @@ use crate::subscription::{
     FetchedSubscriptionDetails, ReqwestSubscriptionFetcher, SubscriptionFetcher,
 };
 use crate::telemetry::TelemetryHub;
-use crate::updater::{GitHubUpdateChecker, UpdateChecker};
+use crate::updater::{
+    GitHubUpdateChecker, ReqwestUpdateDownloader, UpdateCheckResult, UpdateChecker,
+    UpdateDownloader, UpdateInstaller, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller,
+};
 
 pub use builder::{
     CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
@@ -71,6 +75,16 @@ pub(super) enum InternalEvent {
         result: Result<BackupMeta, CoreError>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     },
+    UpdateChecked {
+        automatic: bool,
+        result: Result<UpdateCheckResult, CoreError>,
+        reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
+    },
+    UpdateDownloaded {
+        cancelled: bool,
+        result: Result<PathBuf, CoreError>,
+        reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
+    },
 }
 
 /// Single-writer CQRS orchestrator serializing configuration, compilation, and kernel control.
@@ -93,6 +107,9 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) service_control_backend: Arc<dyn ServiceControlBackend>,
     pub(super) backup_backend: Option<Arc<dyn DynBackupBackend>>,
     pub(super) update_checker: Arc<dyn UpdateChecker>,
+    pub(super) update_downloader: Arc<dyn UpdateDownloader>,
+    pub(super) update_installer: Arc<dyn UpdateInstaller>,
+    pub(super) update_download_cancel: Option<CancellationToken>,
     pub(super) exit_ip_lookup: Arc<dyn ExitIpLookup>,
     pub(super) os_events: Option<OsEventBus>,
     pub(super) hotkey_manager: Option<GlobalHotkeyManager>,
@@ -160,6 +177,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .update_checker
             .clone()
             .unwrap_or_else(|| Arc::new(GitHubUpdateChecker::default()));
+        let update_downloader = config
+            .update_downloader
+            .clone()
+            .unwrap_or_else(|| Arc::new(ReqwestUpdateDownloader::default()));
+        let update_installer = config
+            .update_installer
+            .clone()
+            .unwrap_or_else(|| Arc::new(WindowsNsisInstaller));
         let exit_ip_lookup = config
             .exit_ip_lookup
             .clone()
@@ -219,6 +244,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 control_endpoint: Some(config.control_endpoint.clone()),
                 service_status: ServiceStatus::Unknown,
                 kernel_binary: initial_kernel_binary,
+                update: UpdateRuntimeState::default(),
                 last_error: None,
             }),
             profiles: Arc::new(ProfilesSlice {
@@ -274,6 +300,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             service_control_backend,
             backup_backend,
             update_checker,
+            update_downloader,
+            update_installer,
+            update_download_cancel: None,
             exit_ip_lookup,
             os_events,
             hotkey_manager: None,
@@ -327,6 +356,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             && let Err(err) = self.handle_bootstrap_runtime().await
         {
             tracing::warn!(error = %err, "automatic startup runtime bootstrap failed");
+        }
+
+        if self.config.auto_check_updates_on_boot && self.local.auto_check_updates {
+            self.spawn_check_for_updates(true, None);
         }
 
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
@@ -434,6 +467,74 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     self.last_webdav_sync_unix_secs = Some(now_unix_secs());
                 }
                 send_reply("webdav_backup_now", reply, result);
+            }
+            InternalEvent::UpdateChecked {
+                automatic,
+                result,
+                reply,
+            } => {
+                let checked_at = now_unix_secs();
+                match &result {
+                    Ok(checked) => {
+                        let next_stage = if checked.has_update {
+                            UpdateStage::Available
+                        } else {
+                            UpdateStage::UpToDate
+                        };
+                        let checked_clone = checked.clone();
+                        self.snapshots.publish_runtime(|runtime| {
+                            runtime.update.stage = next_stage;
+                            runtime.update.latest = Some(checked_clone);
+                            runtime.update.last_checked_unix_secs = Some(checked_at);
+                            runtime.update.triggered_automatically = automatic;
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.snapshots.publish_runtime(|runtime| {
+                            if !automatic {
+                                runtime.update.stage = UpdateStage::Failed { message: msg };
+                            } else if matches!(runtime.update.stage, UpdateStage::Checking) {
+                                runtime.update.stage = UpdateStage::Idle;
+                            }
+                            runtime.update.last_checked_unix_secs = Some(checked_at);
+                            runtime.update.triggered_automatically = automatic;
+                        });
+                    }
+                }
+                send_reply("check_for_updates", reply, result);
+            }
+            InternalEvent::UpdateDownloaded {
+                cancelled,
+                result,
+                reply,
+            } => {
+                self.update_download_cancel = None;
+                match &result {
+                    Ok(path) => {
+                        let installer_path = path.clone();
+                        self.snapshots.publish_runtime(|runtime| {
+                            runtime.update.stage = UpdateStage::ReadyToInstall { installer_path };
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.snapshots.publish_runtime(|runtime| {
+                            if cancelled {
+                                runtime.update.stage =
+                                    if runtime.update.latest.as_ref().is_some_and(|r| r.has_update)
+                                    {
+                                        UpdateStage::Available
+                                    } else {
+                                        UpdateStage::Idle
+                                    };
+                            } else {
+                                runtime.update.stage = UpdateStage::Failed { message: msg };
+                            }
+                        });
+                    }
+                }
+                send_reply("download_update", reply, result);
             }
         }
     }

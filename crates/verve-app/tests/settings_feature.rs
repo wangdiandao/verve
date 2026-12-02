@@ -20,8 +20,8 @@ use gpui::{
 use gpui_material::MaterialRoot;
 use verve_app::features::settings::{SettingsCategory, SettingsView, WebDavTestState};
 use verve_app::{
-    AppShell, CommandDispatcher, ConfirmDialogHost, ShellHandle, SideSheetHost, TelemetrySource,
-    UiStore,
+    AppQuitHandler, AppShell, AutoUpdatePromptedVersion, CommandDispatcher, ConfirmDialogHost,
+    ModalDialogHost, ShellHandle, SideSheetHost, TelemetrySource, UiStore,
 };
 use verve_core::compiler::CompilerPipeline;
 use verve_core::config::{ConfigManager, TunConfig};
@@ -181,6 +181,7 @@ struct SettingsTestHost {
     settings: Entity<SettingsView>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
+    modal_host: Entity<ModalDialogHost>,
 }
 
 impl Render for SettingsTestHost {
@@ -191,6 +192,7 @@ impl Render for SettingsTestHost {
             .child(self.settings.clone())
             .child(self.sheet_host.clone())
             .child(self.confirm_host.clone())
+            .child(self.modal_host.clone())
     }
 }
 
@@ -329,6 +331,7 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
                     let handle: ShellHandle = shell.read(cx).shell_handle().clone();
                     let sheet_host = shell.read(cx).sheet_host().clone();
                     let confirm_host = shell.read(cx).confirm_host().clone();
+                    let modal_host = shell.read(cx).modal_host().clone();
                     let settings =
                         cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
                     *view_cap_c.borrow_mut() = Some(settings.clone());
@@ -336,6 +339,7 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
                         settings,
                         sheet_host,
                         confirm_host,
+                        modal_host,
                     })
                 })
             })
@@ -438,6 +442,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
                 let shell_handle = shell.read(cx).shell_handle().clone();
                 let sheet_host = shell.read(cx).sheet_host().clone();
                 let confirm_host = shell.read(cx).confirm_host().clone();
+                let modal_host = shell.read(cx).modal_host().clone();
                 *confirm_cap_c.borrow_mut() = Some(confirm_host.clone());
                 let settings = cx
                     .new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
@@ -446,6 +451,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
                     settings,
                     sheet_host,
                     confirm_host,
+                    modal_host,
                 })
             })
         })
@@ -784,6 +790,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
                 let shell_handle = shell.read(cx).shell_handle().clone();
                 let sheet_host = shell.read(cx).sheet_host().clone();
                 let confirm_host = shell.read(cx).confirm_host().clone();
+                let modal_host = shell.read(cx).modal_host().clone();
                 let settings = cx
                     .new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
                 *view_cap_c.borrow_mut() = Some(settings.clone());
@@ -791,6 +798,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
                     settings,
                     sheet_host,
                     confirm_host,
+                    modal_host,
                 })
             })
         })
@@ -953,6 +961,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.0.5".into(),
         release_notes: Some("0.0.5 release".into()),
         published_at: None,
+        installer_asset: None,
     }));
 
     let mut handle = rt.block_on(async {
@@ -1000,12 +1009,13 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
 
     let window = cx
         .update(|cx| {
-            let opts = window_options_with_size(1100.0, 760.0, cx);
+            let opts = window_options_with_size(1100.0, 1040.0, cx);
             MaterialRoot::open_window(opts, cx, move |window, cx| {
                 let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
                 let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
                 let sheet_host = shell.read(cx).sheet_host().clone();
                 let confirm_host = shell.read(cx).confirm_host().clone();
+                let modal_host = shell.read(cx).modal_host().clone();
                 let settings = cx
                     .new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
                 *view_slot_init.borrow_mut() = Some(settings.clone());
@@ -1015,6 +1025,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
                     settings,
                     sheet_host,
                     confirm_host,
+                    modal_host,
                 })
             })
         })
@@ -1181,6 +1192,251 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         let _ = window.draw(cx);
         assert!(confirm_host.read(cx).is_open(cx));
 
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
+    cx: &mut TestAppContext,
+) {
+    use verve_core::{
+        RecordingUpdateInstaller, StaticUpdateDownloader, UpdateAsset, UpdateInstaller, UpdateStage,
+    };
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let payload = b"MZ-ui-test-nsis-installer".to_vec();
+    let installer = Arc::new(RecordingUpdateInstaller::default());
+    let downloader = Arc::new(StaticUpdateDownloader::new(payload.clone()));
+    let updater = Arc::new(StaticUpdateChecker::new(UpdateCheckResult {
+        current_version: "0.0.5".into(),
+        latest_version: "0.1.0".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.1.0".into(),
+        release_notes: Some(
+            "## What's New\n- Locked Windows NSIS installer\n- Added Settings About card & auto-updater"
+                .into(),
+        ),
+        published_at: Some("2026-12-01T10:00:00Z".into()),
+        installer_asset: Some(UpdateAsset {
+            name: "Verve-0.1.0-windows-x64-setup.exe".into(),
+            download_url: "https://github.com/wangdiandao/verve/releases/download/v0.1.0/Verve-0.1.0-windows-x64-setup.exe".into(),
+            size_bytes: Some(payload.len() as u64),
+            sha256: None,
+            checksum_url: None,
+        }),
+    }));
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-about-updater"),
+                auto_check_updates_on_boot: true,
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                update_checker: Some(updater),
+                update_downloader: Some(downloader),
+                update_installer: Some(Arc::clone(&installer) as Arc<dyn UpdateInstaller>),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let quit_triggered = Arc::new(AtomicBool::new(false));
+    let quit_flag = Arc::clone(&quit_triggered);
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+        cx.set_global(AutoUpdatePromptedVersion::default());
+        cx.set_global(AppQuitHandler(Rc::new(move |_| {
+            quit_flag.store(true, Ordering::SeqCst);
+        })));
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let shell_cap: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let shell_cap_c = Rc::clone(&shell_cap);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+
+    let window = cx
+        .update(|cx| {
+            let opts = window_options_with_size(1100.0, 1040.0, cx);
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+                *shell_cap_c.borrow_mut() = Some(shell.clone());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+
+    let shell = shell_cap.borrow().clone().expect("AppShell captured");
+    let modal_host = cx.read(|cx| shell.read(cx).modal_host().clone());
+
+    // 1. Startup automatic update check opens the CHANGELOG Update Dialog automatically.
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "startup auto-check opens Update Dialog",
+        |cx| cx.read(|cx| modal_host.read(cx).is_open(cx)),
+    );
+
+    // 2. Render Update Dialog in zh-CN & en-US and click Skip This Version.
+    for locale in ["zh-CN", "en-US"] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+    }
+    verve_app::i18n::apply_locale("zh-CN");
+
+    // Toggle auto-check checkbox inside the dialog -> persists false.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, "verve-update-auto-check", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "auto_check_updates toggled off via dialog checkbox",
+        |cx| cx.read(|cx| !store.read(cx).settings().local.auto_check_updates),
+    );
+
+    // Click Skip This Version -> persists skipped_update_version and closes dialog.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, "verve-update-skip-version", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "skip version persisted and dialog closed",
+        |cx| {
+            cx.read(|cx| {
+                !modal_host.read(cx).is_open(cx)
+                    && store
+                        .read(cx)
+                        .settings()
+                        .local
+                        .skipped_update_version
+                        .as_deref()
+                        == Some("0.1.0")
+            })
+        },
+    );
+
+    // 3. Navigate to Settings -> Maintenance, toggle auto-check back on, and manually open Update Dialog.
+    cx.update_window(window.into(), |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.navigate(verve_app::RouteId::Settings, window, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    // Switch to Maintenance tab and verify About card renders + Check for Updates re-opens dialog.
+    let maint_tab_id = ElementId::from((
+        ElementId::from("settings-category-tabs"),
+        SharedString::from("maintenance"),
+    ));
+    cx.update_window(window.into(), |_, window, cx| {
+        click_observed_element(window, maint_tab_id, cx);
+        let _ = window.draw(cx);
+        click_observed_element(window, "settings-auto-check-updates", cx);
+        let _ = window.draw(cx);
+        click_observed_element(window, "settings-check-updates", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "manual check from About card re-opens Update Dialog and auto-check switch synced",
+        |cx| {
+            cx.read(|cx| {
+                modal_host.read(cx).is_open(cx)
+                    && store.read(cx).settings().local.auto_check_updates
+            })
+        },
+    );
+
+    // 4. Click Download Update -> downloads NSIS installer -> ReadyToInstall -> click Install & Restart.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, "verve-update-download", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "installer downloaded and transitioned to ReadyToInstall",
+        |cx| {
+            cx.read(|cx| {
+                matches!(
+                    store.read(cx).runtime().update.stage,
+                    UpdateStage::ReadyToInstall { .. }
+                )
+            })
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, "verve-update-install-now", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "NSIS installer launched and AppQuitHandler triggered",
+        |cx| {
+            installer.launched_paths().len() == 1
+                && quit_triggered.load(Ordering::SeqCst)
+                && cx.read(|cx| store.read(cx).runtime().update.stage == UpdateStage::Installing)
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, _| {
         window.remove_window();
     })
     .unwrap();

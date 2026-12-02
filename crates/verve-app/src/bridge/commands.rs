@@ -766,6 +766,44 @@ impl CommandDispatcher {
             .await
     }
 
+    /// Persists `local.auto_check_updates` in `local.toml` and publishes `SettingsSlice`.
+    pub fn set_auto_check_updates(&self, enabled: bool) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_auto_check_updates", async move {
+            bus.set_auto_check_updates(enabled).await
+        });
+    }
+
+    /// Persists `local.skipped_update_version` in `local.toml` and publishes `SettingsSlice`.
+    pub fn set_skipped_update_version(&self, version: Option<String>) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_skipped_update_version", async move {
+            bus.set_skipped_update_version(version).await
+        });
+    }
+
+    /// Downloads and SHA-256 verifies the Windows NSIS installer for the latest checked release.
+    pub async fn request_download_update(&self) -> Result<PathBuf, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.download_update().await })
+            .await
+    }
+
+    /// Cancels any currently active update installer download.
+    pub fn cancel_update_download(&self) {
+        let bus = self.bus.clone();
+        self.spawn_unit("cancel_update_download", async move {
+            bus.cancel_update_download().await
+        });
+    }
+
+    /// Launches the downloaded and verified Windows NSIS installer.
+    pub async fn request_install_update(&self) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.install_update().await })
+            .await
+    }
+
     /// Resets syncable settings to defaults (preserving profiles when `preserve_profiles` is `true`).
     pub async fn request_reset_default_settings(
         &self,

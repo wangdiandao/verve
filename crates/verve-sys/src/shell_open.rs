@@ -95,6 +95,28 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), SysError> {
     crate::platform::shell_open::reveal_in_file_manager(path)
 }
 
+/// Launches a downloaded native installer executable detached with optional arguments.
+///
+/// On Windows this invokes `ShellExecuteW("open", ...)` so NSIS installers with
+/// `RequestExecutionLevel admin` trigger standard UAC elevation cleanly without `cmd.exe`.
+pub fn launch_installer(installer_path: &Path, args: &[&str]) -> Result<(), SysError> {
+    validate_local_path(installer_path)?;
+    if !installer_path.is_file() {
+        return Err(SysError::ShellOpen(format!(
+            "installer path `{}` does not exist or is not a file",
+            installer_path.display()
+        )));
+    }
+    for arg in args {
+        if arg.chars().any(char::is_control) {
+            return Err(SysError::ShellOpen(
+                "installer argument must not contain control characters".into(),
+            ));
+        }
+    }
+    crate::platform::shell_open::launch_installer(installer_path, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,162 @@
+<#
+.SYNOPSIS
+    Builds the locked Windows NSIS installer (`Verve-<version>-windows-<arch>-setup.exe`) and SHA-256 checksums.
+
+.DESCRIPTION
+    1. Resolves workspace version from Cargo.toml (unless -Version is explicitly passed).
+    2. Builds `verve-app` and `verve-service` in release mode (unless -SkipBuild is set).
+    3. Fetches and SHA-256 verifies the pinned Mihomo sidecar via `scripts/fetch-mihomo.ps1`.
+    4. Stages `verve-app.exe`, `verve-service.exe`, `mihomo.exe`, `verve.ico`, and `LICENSE`.
+    5. Compiles `packaging/windows/nsis/verve.nsi` with `makensis.exe` (unless -StageOnly is set).
+    6. Writes `<setup>.sha256` and `SHA256SUMS.txt` into `-OutDir`.
+
+.PARAMETER Version
+    Override semantic version (without leading `v`). Defaults to `[workspace.package].version` in Cargo.toml.
+
+.PARAMETER Arch
+    Target Windows architecture (`x64` or `arm64`). Defaults to `x64`.
+
+.PARAMETER OutDir
+    Destination directory for the compiled NSIS installer and SHA-256 manifests. Defaults to `target/nsis`.
+
+.PARAMETER ReleaseDir
+    Directory containing compiled `verve-app.exe` and `verve-service.exe`. Defaults to `target/release`.
+
+.PARAMETER SkipBuild
+    Skip `cargo build --release` and reuse existing binaries in `-ReleaseDir`.
+
+.PARAMETER StageOnly
+    Stage all installer payload files and verify inputs without invoking `makensis.exe`.
+#>
+[CmdletBinding()]
+param(
+    [string]$Version = "",
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
+    [string]$OutDir = "",
+    [string]$ReleaseDir = "",
+    [switch]$SkipBuild,
+    [switch]$StageOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $scriptDir
+$cargoToml = Join-Path $repoRoot "Cargo.toml"
+$nsisScript = Join-Path $repoRoot "packaging\windows\nsis\verve.nsi"
+$iconFile = Join-Path $repoRoot "packaging\windows\verve.ico"
+$licenseFile = Join-Path $repoRoot "LICENSE"
+$fetchMihomo = Join-Path $scriptDir "fetch-mihomo.ps1"
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $tomlText = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
+    if ($tomlText -match '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1].Trim()
+    } else {
+        throw "Could not determine [workspace.package].version from $cargoToml"
+    }
+}
+$Version = $Version.TrimStart('v', 'V')
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $repoRoot "target\nsis"
+}
+if ([string]::IsNullOrWhiteSpace($ReleaseDir)) {
+    $ReleaseDir = Join-Path $repoRoot "target\release"
+}
+
+$stagingDir = Join-Path $OutDir ("staging-" + $Arch)
+$installerName = "Verve-$Version-windows-$Arch-setup.exe"
+$installerPath = Join-Path $OutDir $installerName
+
+if (-not $SkipBuild) {
+    Write-Host "Building verve-app and verve-service (release)..."
+    Push-Location $repoRoot
+    try {
+        & cargo build --locked --release -p verve-app -p verve-service
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+$appExe = Join-Path $ReleaseDir "verve-app.exe"
+$serviceExe = Join-Path $ReleaseDir "verve-service.exe"
+
+foreach ($required in @($appExe, $serviceExe, $nsisScript, $iconFile, $licenseFile, $fetchMihomo)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Required packaging input not found: $required"
+    }
+}
+
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+if (Test-Path -LiteralPath $stagingDir) {
+    Remove-Item -LiteralPath $stagingDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+
+Write-Host "Staging NSIS payload in $stagingDir..."
+Copy-Item -LiteralPath $appExe -Destination (Join-Path $stagingDir "verve-app.exe") -Force
+Copy-Item -LiteralPath $serviceExe -Destination (Join-Path $stagingDir "verve-service.exe") -Force
+Copy-Item -LiteralPath $iconFile -Destination (Join-Path $stagingDir "verve.ico") -Force
+Copy-Item -LiteralPath $licenseFile -Destination (Join-Path $stagingDir "LICENSE") -Force
+
+$mihomoArch = if ($Arch -eq "arm64") { "arm64" } else { "amd64" }
+& $fetchMihomo -OutDir $stagingDir -Arch $mihomoArch
+if ($LASTEXITCODE -ne 0) {
+    throw "fetch-mihomo.ps1 failed with exit code $LASTEXITCODE"
+}
+
+if ($StageOnly) {
+    Write-Host "Stage-only mode complete. Payload staged at: $stagingDir"
+    exit 0
+}
+
+function Find-MakeNsis {
+    $cmd = Get-Command "makensis.exe" -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+        return $cmd.Source
+    }
+    foreach ($candidate in @(
+        "C:\Program Files (x86)\NSIS\makensis.exe",
+        "C:\Program Files\NSIS\makensis.exe"
+    )) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+    throw "makensis.exe not found. Install NSIS 3.x (e.g. `winget install NSIS.NSIS` or `choco install nsis`) and ensure makensis.exe is on PATH."
+}
+
+$makensis = Find-MakeNsis
+Write-Host "Compiling NSIS installer with $makensis -> $installerPath ..."
+
+& $makensis `
+    "/V3" `
+    "/DVERSION=$Version" `
+    "/DARCH=$Arch" `
+    "/DSTAGING_DIR=$stagingDir" `
+    "/DOUTFILE=$installerPath" `
+    "/DICON_FILE=$iconFile" `
+    "/DLICENSE_FILE=$licenseFile" `
+    $nsisScript
+
+if ($LASTEXITCODE -ne 0) {
+    throw "makensis.exe failed with exit code $LASTEXITCODE"
+}
+
+if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+    throw "Expected NSIS installer was not produced at $installerPath"
+}
+
+$sha256 = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$checksumLine = "$sha256  $installerName"
+Set-Content -LiteralPath "$installerPath.sha256" -Value $checksumLine -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $OutDir "SHA256SUMS.txt") -Value $checksumLine -Encoding ASCII
+
+Write-Host "Built Windows NSIS installer: $installerPath"
+Write-Host "SHA-256: $sha256"

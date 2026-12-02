@@ -52,10 +52,21 @@ Verve **不使用抽象的 Phase 划分开发顺序**，所有里程碑直接以
 2. 将本次变更移至 `## X.Y.Z - YYYY-MM-DD` 标题下，并在顶部保留空的 `## Unreleased` 节。
 3. 对外发布 GitHub Release 时，在版本节末尾附贡献者列表与 `Full Changelog` 对比链接，直接作为发布正文。
 
+<a id="windows-nsis-packaging"></a>
+
+## Windows 安装包方案（锁定 NSIS）
+
+Windows 平台安装包统一锁定为 **NSIS 3.x（MUI2）** 方案，不引入 WiX/MSI 或多套并行安装包格式：
+
+- **安装脚本与图标**：[`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi) 与多分辨率图标 [`packaging/windows/verve.ico`](../packaging/windows/verve.ico)。
+- **打包内容**：`verve-app.exe`、`verve-service.exe`、由 [`scripts/fetch-mihomo.ps1`](../scripts/fetch-mihomo.ps1) 拉取并完成 SHA-256 校验的锁定版本 `mihomo.exe`、`verve.ico` 与 `LICENSE`，默认安装至受信任的只读目录 `$PROGRAMFILES64\Verve`（满足 `verve-service` 二进制安全白名单要求）。
+- **安装器能力**：支持简体中文 / English 双语向导、注册 `clash://` 与 `clash-verge://` 协议、开始菜单/桌面快捷方式、添加/删除程序注册、覆盖升级前优雅关闭运行中的进程与特权服务、`/S` 静默升级与 `/VERVE_LAUNCH=1` 升级后自动拉起客户端。
+- **构建脚本与产物命名**：[`scripts/build-nsis-installer.ps1`](../scripts/build-nsis-installer.ps1) 统一产出 `Verve-<version>-windows-<arch>-setup.exe`（默认 `x64`）、同名 `.sha256` 文件及 `SHA256SUMS.txt`，并与应用内更新器的 Windows NSIS 产物匹配及 SHA-256 校验契约保持一致；自动化发布流水线定义于 [`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml)。
+
 <a id="prepare-and-publish"></a>
 
 ## 准备与发布
 
 1. **发布 PR**：更新 `[workspace.package].version`（及内部 crate 依赖版本）、刷新 `Cargo.lock`、整理 `CHANGELOG.md` 并同步文档中的版本说明。
 2. **CI 与桌面冒烟检查**：确认 `main` 上全部 Windows CI 检查通过（`verve-core` 无头测试、`verve-compiler` 沙箱测试、`gpui_material::test` 界面测试、Clippy、Rustdoc），并执行 Windows 桌面冒烟检查（托盘常驻、关窗再打开、配置编译、节点切换、系统代理与 TUN 异常恢复）。
-3. **打标与后续分发**：按需在 `main` 上创建带附注的 `vX.Y.Z` tag；`0.1.0` 严格作为仅限 Windows 的稳定契约里程碑，不包含安装包打包签名或跨平台 GitHub Release 产物发布（均顺延至 `0.1.0` 之后）。
+3. **打标与 Windows NSIS 分发**：在 `main` 上创建带附注的 `vX.Y.Z` tag 时，由 [`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml) 调用 `scripts/build-nsis-installer.ps1` 构建并附加 `Verve-X.Y.Z-windows-x64-setup.exe` 与 `SHA256SUMS.txt` 至对应 GitHub Release；代码签名与 macOS / Linux 跨平台分发按需在后续版本扩展。

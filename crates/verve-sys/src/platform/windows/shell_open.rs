@@ -62,3 +62,42 @@ pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), SysError> {
         .map_err(|err| SysError::ShellOpen(format!("failed to spawn explorer.exe: {err}")))?;
     Ok(())
 }
+
+pub(crate) fn launch_installer(installer_path: &Path, args: &[&str]) -> Result<(), SysError> {
+    let verb = to_wide_null(OsStr::new("open"));
+    let file = to_wide_null(installer_path.as_os_str());
+    let joined_params = args
+        .iter()
+        .map(|arg| crate::elevation::quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = to_wide_null(OsStr::new(&joined_params));
+    let work_dir = installer_path
+        .parent()
+        .map(|dir| to_wide_null(dir.as_os_str()));
+
+    // SAFETY: All wide string buffers are valid NUL-terminated UTF-16 slices alive for the call.
+    // `ShellExecuteW` returns an HINSTANCE > 32 on success or an error code <= 32 on failure.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            if joined_params.is_empty() {
+                std::ptr::null()
+            } else {
+                params.as_ptr()
+            },
+            work_dir.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code <= 32 {
+        return Err(SysError::ShellOpen(format!(
+            "ShellExecuteW failed with code {code} while launching installer `{}`",
+            installer_path.display()
+        )));
+    }
+    Ok(())
+}

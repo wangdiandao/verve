@@ -89,6 +89,21 @@ pub enum MaintenanceCommand {
         /// Optional reply channel receiving [`UpdateCheckResult`].
         reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
     },
+    /// Downloads and SHA-256 verifies the matched Windows NSIS installer for the latest checked release.
+    DownloadUpdate {
+        /// Optional reply channel receiving the verified local installer path.
+        reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
+    },
+    /// Cancels any currently in-flight update installer download.
+    CancelUpdateDownload {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Launches the downloaded and verified Windows NSIS installer.
+    InstallUpdate {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Builds a sanitized in-memory diagnostic preview without writing to disk.
     BuildDiagnosticPreview {
         /// Optional reply channel receiving [`DiagnosticPreview`].
@@ -238,6 +253,30 @@ impl CommandBus {
     pub async fn check_for_updates(&self) -> Result<UpdateCheckResult, CoreError> {
         self.call(|reply| {
             AppCommand::Maintenance(MaintenanceCommand::CheckForUpdates { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Downloads and SHA-256 verifies the matched Windows NSIS installer for the latest checked release.
+    pub async fn download_update(&self) -> Result<PathBuf, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::DownloadUpdate { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Cancels an in-flight update installer download, if any.
+    pub async fn cancel_update_download(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::CancelUpdateDownload { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Launches the downloaded and verified Windows NSIS installer.
+    pub async fn install_update(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::InstallUpdate { reply: Some(reply) })
         })
         .await
     }

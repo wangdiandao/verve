@@ -14,6 +14,8 @@ use verve_kernel::{
 };
 use verve_kernel_mihomo::MihomoBinaryResolution;
 
+use crate::updater::UpdateRuntimeState;
+
 mod serde_arc {
     use std::sync::Arc;
 
@@ -119,6 +121,9 @@ pub struct RuntimeSlice {
     /// Resolved Mihomo kernel executable path and discovery source tier.
     #[serde(default)]
     pub kernel_binary: MihomoBinaryResolution,
+    /// In-app release update check, download progress, and installer readiness state.
+    #[serde(default)]
+    pub update: UpdateRuntimeState,
     /// Most recent runtime/lifecycle error message, if any.
     pub last_error: Option<String>,
 }
@@ -141,6 +146,7 @@ impl Default for RuntimeSlice {
             control_endpoint: None,
             service_status: ServiceStatus::Unknown,
             kernel_binary: MihomoBinaryResolution::NotFound,
+            update: UpdateRuntimeState::default(),
             last_error: None,
         }
     }

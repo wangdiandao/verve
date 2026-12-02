@@ -33,7 +33,7 @@ use crate::telemetry::{
     DEFAULT_CLOSED_CONNECTIONS_CAPACITY, DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY,
     TelemetryHub,
 };
-use crate::updater::UpdateChecker;
+use crate::updater::{UpdateChecker, UpdateDownloader, UpdateInstaller};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -66,6 +66,12 @@ pub struct CoordinatorConfig {
     /// Defaults to `false` so headless unit/integration tests remain deterministic; desktop
     /// bootstrap should enable this via [`Self::with_auto_start_on_boot`].
     pub auto_start_on_boot: bool,
+    /// Whether the coordinator should trigger an automatic startup release check when
+    /// `local.auto_check_updates` is `true`.
+    ///
+    /// Defaults to `false` so headless tests never hit the network unexpectedly; desktop
+    /// bootstrap enables this via [`MihomoCoordinatorBuilder::auto_check_updates_on_boot`].
+    pub auto_check_updates_on_boot: bool,
     /// Whether to precheck TCP bindability of `mixed_port` before starting the kernel or
     /// changing `mixed_port`.
     ///
@@ -95,6 +101,10 @@ pub struct CoordinatorConfig {
     pub backup_backend: Option<Arc<dyn DynBackupBackend>>,
     /// Optional override release update checker (defaults to [`crate::GitHubUpdateChecker`]).
     pub update_checker: Option<Arc<dyn UpdateChecker>>,
+    /// Optional override installer binary downloader (defaults to [`crate::ReqwestUpdateDownloader`]).
+    pub update_downloader: Option<Arc<dyn UpdateDownloader>>,
+    /// Optional override native installer launcher (defaults to [`crate::WindowsNsisInstaller`]).
+    pub update_installer: Option<Arc<dyn UpdateInstaller>>,
     /// Optional override on-demand exit IP lookup client (defaults to [`crate::ReqwestExitIpLookup`]).
     pub exit_ip_lookup: Option<Arc<dyn ExitIpLookup>>,
     /// Optional shared OS event bus for global hotkey registration and event dispatch.
@@ -105,6 +115,12 @@ impl CoordinatorConfig {
     /// Enables or disables automatic boot-time service probe, kernel start, and sysproxy apply.
     pub fn with_auto_start_on_boot(mut self, enabled: bool) -> Self {
         self.auto_start_on_boot = enabled;
+        self
+    }
+
+    /// Enables or disables automatic boot-time release update checking (respecting `local.auto_check_updates`).
+    pub fn with_auto_check_updates_on_boot(mut self, enabled: bool) -> Self {
+        self.auto_check_updates_on_boot = enabled;
         self
     }
 
@@ -129,6 +145,10 @@ impl fmt::Debug for CoordinatorConfig {
                 &self.closed_connections_capacity,
             )
             .field("auto_start_on_boot", &self.auto_start_on_boot)
+            .field(
+                "auto_check_updates_on_boot",
+                &self.auto_check_updates_on_boot,
+            )
             .field("precheck_mixed_port", &self.precheck_mixed_port)
             .field("kernel_watchdog_interval", &self.kernel_watchdog_interval)
             .field(
@@ -158,6 +178,14 @@ impl fmt::Debug for CoordinatorConfig {
             )
             .field("has_custom_backup_backend", &self.backup_backend.is_some())
             .field("has_custom_update_checker", &self.update_checker.is_some())
+            .field(
+                "has_custom_update_downloader",
+                &self.update_downloader.is_some(),
+            )
+            .field(
+                "has_custom_update_installer",
+                &self.update_installer.is_some(),
+            )
             .field("has_custom_exit_ip_lookup", &self.exit_ip_lookup.is_some())
             .field("has_os_events", &self.os_events.is_some())
             .finish()
@@ -175,6 +203,7 @@ impl Default for CoordinatorConfig {
             log_capacity: DEFAULT_LOG_CAPACITY,
             closed_connections_capacity: DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
             auto_start_on_boot: false,
+            auto_check_updates_on_boot: false,
             precheck_mixed_port: false,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
             sysproxy_guard_interval_override: None,
@@ -186,6 +215,8 @@ impl Default for CoordinatorConfig {
             service_control_backend: None,
             backup_backend: None,
             update_checker: None,
+            update_downloader: None,
+            update_installer: None,
             exit_ip_lookup: None,
             os_events: None,
         }
@@ -296,6 +327,7 @@ pub struct MihomoCoordinatorBuilder {
     log_capacity: usize,
     closed_connections_capacity: usize,
     auto_start_on_boot: bool,
+    auto_check_updates_on_boot: bool,
     precheck_mixed_port: bool,
     kernel_watchdog_interval: Duration,
     system_proxy_backend: Option<Arc<dyn SystemProxyBackend>>,
@@ -305,6 +337,8 @@ pub struct MihomoCoordinatorBuilder {
     service_control_backend: Option<Arc<dyn ServiceControlBackend>>,
     backup_backend: Option<Arc<dyn DynBackupBackend>>,
     update_checker: Option<Arc<dyn UpdateChecker>>,
+    update_downloader: Option<Arc<dyn UpdateDownloader>>,
+    update_installer: Option<Arc<dyn UpdateInstaller>>,
     exit_ip_lookup: Option<Arc<dyn ExitIpLookup>>,
     os_events: Option<OsEventBus>,
 }
@@ -326,6 +360,7 @@ impl MihomoCoordinatorBuilder {
             log_capacity: DEFAULT_LOG_CAPACITY,
             closed_connections_capacity: DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
             auto_start_on_boot: false,
+            auto_check_updates_on_boot: false,
             precheck_mixed_port: true,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
             system_proxy_backend: None,
@@ -335,6 +370,8 @@ impl MihomoCoordinatorBuilder {
             service_control_backend: None,
             backup_backend: None,
             update_checker: None,
+            update_downloader: None,
+            update_installer: None,
             exit_ip_lookup: None,
             os_events: None,
         }
@@ -406,6 +443,12 @@ impl MihomoCoordinatorBuilder {
         self
     }
 
+    /// Enables or disables automatic boot-time release update checks (when `local.auto_check_updates` is `true`).
+    pub fn auto_check_updates_on_boot(mut self, enabled: bool) -> Self {
+        self.auto_check_updates_on_boot = enabled;
+        self
+    }
+
     /// Enables or disables TCP bindability prechecks on `mixed_port` (defaults to `true`).
     pub fn precheck_mixed_port(mut self, enabled: bool) -> Self {
         self.precheck_mixed_port = enabled;
@@ -451,6 +494,18 @@ impl MihomoCoordinatorBuilder {
     /// Overrides the release update checker used by `CheckForUpdates`.
     pub fn update_checker(mut self, checker: Arc<dyn UpdateChecker>) -> Self {
         self.update_checker = Some(checker);
+        self
+    }
+
+    /// Overrides the installer downloader used by `DownloadUpdate`.
+    pub fn update_downloader(mut self, downloader: Arc<dyn UpdateDownloader>) -> Self {
+        self.update_downloader = Some(downloader);
+        self
+    }
+
+    /// Overrides the native installer launcher used by `InstallUpdate`.
+    pub fn update_installer(mut self, installer: Arc<dyn UpdateInstaller>) -> Self {
+        self.update_installer = Some(installer);
         self
     }
 
@@ -527,6 +582,7 @@ impl MihomoCoordinatorBuilder {
             log_capacity: self.log_capacity,
             closed_connections_capacity: self.closed_connections_capacity,
             auto_start_on_boot: self.auto_start_on_boot,
+            auto_check_updates_on_boot: self.auto_check_updates_on_boot,
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
@@ -538,6 +594,8 @@ impl MihomoCoordinatorBuilder {
             service_control_backend: self.service_control_backend,
             backup_backend: self.backup_backend,
             update_checker: self.update_checker,
+            update_downloader: self.update_downloader,
+            update_installer: self.update_installer,
             exit_ip_lookup: self.exit_ip_lookup,
             os_events: self.os_events,
         };
@@ -610,6 +668,7 @@ impl MihomoCoordinatorBuilder {
             log_capacity: self.log_capacity,
             closed_connections_capacity: self.closed_connections_capacity,
             auto_start_on_boot: self.auto_start_on_boot,
+            auto_check_updates_on_boot: self.auto_check_updates_on_boot,
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
@@ -621,6 +680,8 @@ impl MihomoCoordinatorBuilder {
             service_control_backend: self.service_control_backend,
             backup_backend: self.backup_backend,
             update_checker: self.update_checker,
+            update_downloader: self.update_downloader,
+            update_installer: self.update_installer,
             exit_ip_lookup: self.exit_ip_lookup,
             os_events: self.os_events,
         };

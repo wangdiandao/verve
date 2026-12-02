@@ -171,7 +171,8 @@ crates/verve-app/src/
 ├── shell/
 │   ├── window.rs            # 主窗口根视图（40px TitleBar + 196px NavRail + Outlet + 窗口几何持久化）
 │   ├── nav.rs               # 声明式 RouteDescriptor 注册表与图标字节缓存
-│   ├── sheet_host.rs        # 位于 TitleBar 下方的 SideSheetHost 与 ConfirmDialogHost
+│   ├── sheet_host.rs        # 位于 TitleBar 下方的 SideSheetHost、ConfirmDialogHost 与 ModalDialogHost
+│   ├── update_dialog.rs     # 应用内更新弹窗（CHANGELOG 展示、跳过/稍后/下载进度与 NSIS 安装触发）
 │   ├── os_open.rs           # 委托 verve-sys 的安全 OS 文件/链接打开器
 │   └── tray.rs              # 常驻 TrayController（支持动态配置与主策略组出口子菜单）
 └── features/                # 各功能域完全自治，互不依赖
@@ -188,7 +189,7 @@ crates/verve-app/src/
         ├── network.rs       # 入站端口 / 默认绕过 / 代理守卫 / TUN / 特权服务模式
         ├── kernel.rs        # 日志级别 / 统一延迟 / DNS 覆写 / GeoData / 外部 TCP 控制器
         ├── general.rs       # 主题 / 动态色 / 语言 / 自启 / 静默 / 热键 / 退出确认
-        └── maintenance.rs   # 本地备份与 WebDAV 抽屉 / 日志清理 / 目录 / 诊断 / 更新 / 重置
+        └── maintenance.rs   # 本地备份与 WebDAV 抽屉 / 日志清理 / 目录 / 诊断 / 关于（含更新与重置）
 ```
 
 ### UI 解耦约束（工程红线）

@@ -268,6 +268,8 @@ fn syncable_and_local_configs_round_trip() {
         tun_interface_name: Some("verve-tun0".into()),
         auto_launch: true,
         silent_start: true,
+        auto_check_updates: false,
+        skipped_update_version: Some("0.1.0".into()),
         webdav: WebDavConfig {
             enabled: true,
             url: "https://dav.example.com/dav".into(),

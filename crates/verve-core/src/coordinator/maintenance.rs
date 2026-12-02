@@ -25,7 +25,7 @@ use crate::diagnostics::{
 };
 use crate::error::CoreError;
 use crate::exit_ip::ExitIpInfo;
-use crate::updater::UpdateCheckResult;
+use crate::updater::{UpdateCheckResult, UpdateProgress, UpdateStage};
 
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_activity_command(&mut self, command: ActivityCommand) {
@@ -102,6 +102,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_set_confirm_on_exit(enabled);
                 send_reply("set_confirm_on_exit", reply, res);
             }
+            SettingsCommand::SetAutoCheckUpdates { enabled, reply } => {
+                let res = self.handle_set_auto_check_updates(enabled);
+                send_reply("set_auto_check_updates", reply, res);
+            }
+            SettingsCommand::SetSkippedUpdateVersion { version, reply } => {
+                let res = self.handle_set_skipped_update_version(version);
+                send_reply("set_skipped_update_version", reply, res);
+            }
             SettingsCommand::ResetDefaultSettings {
                 preserve_profiles,
                 reply,
@@ -169,7 +177,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("get_app_directories", reply, res);
             }
             MaintenanceCommand::CheckForUpdates { reply } => {
-                self.spawn_check_for_updates(reply);
+                self.spawn_check_for_updates(false, reply);
+            }
+            MaintenanceCommand::DownloadUpdate { reply } => {
+                self.spawn_download_update(reply);
+            }
+            MaintenanceCommand::CancelUpdateDownload { reply } => {
+                self.handle_cancel_update_download();
+                send_reply("cancel_update_download", reply, Ok(()));
+            }
+            MaintenanceCommand::InstallUpdate { reply } => {
+                let res = self.handle_install_update();
+                send_reply("install_update", reply, res);
             }
             MaintenanceCommand::BuildDiagnosticPreview { reply } => {
                 let res = self.handle_build_diagnostic_preview().await;
@@ -367,6 +386,30 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.config_manager.save_syncable(&self.syncable)?;
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_auto_check_updates(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.local.auto_check_updates = enabled;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_skipped_update_version(
+        &mut self,
+        version: Option<String>,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.local.clone();
+        candidate.skipped_update_version = version;
+        candidate.normalize_and_validate()?;
+        self.local = candidate;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
         });
         Ok(())
     }
@@ -603,21 +646,155 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
-    /// Spawns GitHub release check off `run_loop`.
+    /// Spawns GitHub release check off `run_loop` and merges the result back into `RuntimeSlice::update`.
     pub(super) fn spawn_check_for_updates(
         &self,
+        automatic: bool,
         reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
     ) {
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.update.stage = UpdateStage::Checking;
+            runtime.update.triggered_automatically = automatic;
+        });
+
         let checker = Arc::clone(&self.update_checker);
         let cancel = self.shutdown_token.child_token();
+        let internal_tx = self.internal_tx.clone();
         tokio::spawn(async move {
-            let res = tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
                 checked = checker.check_latest(env!("CARGO_PKG_VERSION")) => checked,
             };
-            send_reply("check_for_updates", reply, res);
+            let _ = internal_tx.send(InternalEvent::UpdateChecked {
+                automatic,
+                result,
+                reply,
+            });
         });
+    }
+
+    /// Spawns streaming download + SHA-256 verification of the matched NSIS installer off `run_loop`.
+    pub(super) fn spawn_download_update(
+        &mut self,
+        reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
+    ) {
+        let snap = self.snapshots.snapshot();
+        let Some(latest) = snap.runtime.update.latest.as_ref() else {
+            send_reply(
+                "download_update",
+                reply,
+                Err(CoreError::UpdateCheck(
+                    "check for updates before downloading".into(),
+                )),
+            );
+            return;
+        };
+        if !latest.has_update {
+            send_reply(
+                "download_update",
+                reply,
+                Err(CoreError::UpdateCheck(
+                    "application is already up to date".into(),
+                )),
+            );
+            return;
+        }
+        let Some(asset) = latest.installer_asset.clone() else {
+            send_reply(
+                "download_update",
+                reply,
+                Err(CoreError::UpdateCheck(
+                    "no Windows NSIS installer asset was published for this release".into(),
+                )),
+            );
+            return;
+        };
+
+        if let Some(prev_cancel) = self.update_download_cancel.take() {
+            prev_cancel.cancel();
+        }
+        let download_cancel = self.shutdown_token.child_token();
+        self.update_download_cancel = Some(download_cancel.clone());
+
+        let total_hint = asset.size_bytes;
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.update.stage = UpdateStage::Downloading {
+                downloaded_bytes: 0,
+                total_bytes: total_hint,
+            };
+        });
+
+        let downloader = Arc::clone(&self.update_downloader);
+        let dest_dir = self.config_manager.runtime_dir().join("updates");
+        let snapshots = Arc::clone(&self.snapshots);
+        let internal_tx = self.internal_tx.clone();
+
+        tokio::spawn(async move {
+            let progress_snapshots = Arc::clone(&snapshots);
+            let on_progress = Arc::new(move |progress: UpdateProgress| {
+                progress_snapshots.publish_runtime(|runtime| {
+                    if matches!(runtime.update.stage, UpdateStage::Downloading { .. }) {
+                        runtime.update.stage = UpdateStage::Downloading {
+                            downloaded_bytes: progress.downloaded_bytes,
+                            total_bytes: progress.total_bytes,
+                        };
+                    }
+                });
+            });
+
+            let result = downloader
+                .download_installer(&asset, &dest_dir, download_cancel.clone(), on_progress)
+                .await;
+            let cancelled = download_cancel.is_cancelled();
+            let _ = internal_tx.send(InternalEvent::UpdateDownloaded {
+                cancelled,
+                result,
+                reply,
+            });
+        });
+    }
+
+    /// Cancels any active installer download task and restores the update stage.
+    pub(super) fn handle_cancel_update_download(&mut self) {
+        if let Some(token) = self.update_download_cancel.take() {
+            token.cancel();
+        }
+        self.snapshots.publish_runtime(|runtime| {
+            if matches!(
+                runtime.update.stage,
+                UpdateStage::Downloading { .. } | UpdateStage::Verifying
+            ) {
+                runtime.update.stage =
+                    if runtime.update.latest.as_ref().is_some_and(|r| r.has_update) {
+                        UpdateStage::Available
+                    } else {
+                        UpdateStage::Idle
+                    };
+            }
+        });
+    }
+
+    /// Launches the downloaded and SHA-256 verified Windows NSIS installer.
+    pub(super) fn handle_install_update(&mut self) -> Result<(), CoreError> {
+        let snap = self.snapshots.snapshot();
+        let Some(installer_path) = snap.runtime.update.ready_installer_path() else {
+            return Err(CoreError::UpdateCheck(
+                "no verified installer is ready to launch".into(),
+            ));
+        };
+        let installer_path = installer_path.to_path_buf();
+        if let Err(err) = self.update_installer.launch_installer(&installer_path) {
+            let msg = err.to_string();
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.update.stage = UpdateStage::Failed { message: msg };
+            });
+            return Err(err);
+        }
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.update.stage = UpdateStage::Installing;
+        });
+        Ok(())
     }
 
     pub(super) async fn handle_reset_default_settings(

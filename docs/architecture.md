@@ -171,7 +171,8 @@ crates/verve-app/src/
 ├── shell/
 │   ├── window.rs            # Root window view (40px TitleBar + 196px NavRail + Outlet + geometry persistence)
 │   ├── nav.rs               # Declarative RouteDescriptor registry & cached symbol icons
-│   ├── sheet_host.rs        # SideSheetHost (layered below TitleBar) & ConfirmDialogHost
+│   ├── sheet_host.rs        # SideSheetHost (layered below TitleBar), ConfirmDialogHost & ModalDialogHost
+│   ├── update_dialog.rs     # In-app Update Dialog (CHANGELOG viewer, skip/remind/download progress & NSIS handoff)
 │   ├── os_open.rs           # Safe OS file/URL opener delegating to verve-sys
 │   └── tray.rs              # Resident TrayController with dynamic Profiles/Outbound submenus
 └── features/                # Self-contained vertical slices with zero cross-imports
@@ -188,7 +189,7 @@ crates/verve-app/src/
         ├── network.rs       # Inbound port, bypass presets, Proxy Guard, TUN, Service mode
         ├── kernel.rs        # Log level, unified delay, DNS override, GeoData, External TCP Controller
         ├── general.rs       # Theme, accent seed, locale, auto-launch, silent start, hotkeys, exit confirm
-        └── maintenance.rs   # Local backup/WebDAV sheets, log retention, dirs, diagnostics, updates, reset
+        └── maintenance.rs   # Local backup/WebDAV sheets, log retention, dirs, diagnostics, About (updates & reset)
 ```
 
 ### UI decoupling guardrails

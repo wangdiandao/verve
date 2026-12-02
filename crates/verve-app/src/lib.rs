@@ -15,7 +15,9 @@ pub use bridge::{
 };
 pub use i18n::AppLocale;
 pub use shell::{
-    AppShell, ConfirmCallback, ConfirmDialogHost, ConfirmDialogSpec, NavigateCallback,
-    QuitCallback, RouteDescriptor, RouteId, ShellHandle, SideSheetHost, SideSheetSpec,
-    TrayController, WindowOpener, default_main_window_options, route_registry,
+    AppQuitHandler, AppShell, AutoUpdatePromptedVersion, ConfirmCallback, ConfirmDialogHost,
+    ConfirmDialogSpec, ModalDialogHost, ModalDialogSpec, NavigateCallback, QuitCallback,
+    RouteDescriptor, RouteId, ShellHandle, SideSheetHost, SideSheetSpec, TrayController,
+    UpdateDialogView, WindowOpener, default_main_window_options, open_update_dialog,
+    route_registry, verve_brand_icon,
 };

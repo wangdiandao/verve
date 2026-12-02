@@ -81,6 +81,20 @@ pub enum SettingsCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Persists `local.auto_check_updates` in `local.toml` and publishes `SettingsSlice`.
+    SetAutoCheckUpdates {
+        /// Whether Verve automatically checks for updates on startup.
+        enabled: bool,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Persists `local.skipped_update_version` in `local.toml` and publishes `SettingsSlice`.
+    SetSkippedUpdateVersion {
+        /// Optional semantic version (without leading `v`) to skip, or `None` to clear.
+        version: Option<String>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Resets syncable settings to safe defaults (optionally preserving registered profiles).
     ResetDefaultSettings {
         /// When `true`, keeps registered `profiles` and `active_profile_id` while resetting settings.
@@ -201,6 +215,31 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Settings(SettingsCommand::SetConfirmOnExit {
                 enabled,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Persists `local.auto_check_updates` in `local.toml` and publishes `SettingsSlice`.
+    pub async fn set_auto_check_updates(&self, enabled: bool) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Settings(SettingsCommand::SetAutoCheckUpdates {
+                enabled,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Persists `local.skipped_update_version` in `local.toml` and publishes `SettingsSlice`.
+    pub async fn set_skipped_update_version(
+        &self,
+        version: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Settings(SettingsCommand::SetSkippedUpdateVersion {
+                version,
                 reply: Some(reply),
             })
         })

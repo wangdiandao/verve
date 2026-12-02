@@ -33,7 +33,10 @@ use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
 use crate::features::settings::SettingsView;
 use crate::shell::nav::{RouteId, route_registry, symbol_icon};
-use crate::shell::sheet_host::{ConfirmDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::update_dialog::{
+    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update,
+};
 
 const TITLE_BAR_HEIGHT_PX: f32 = 40.0;
 const DEFAULT_WINDOW_WIDTH_PX: f32 = 1080.0;
@@ -159,6 +162,7 @@ pub struct AppShell {
     rail_state: Entity<NavigationRailState>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
+    modal_host: Entity<ModalDialogHost>,
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
     _telemetry_lease: UiTelemetryLease,
@@ -210,6 +214,7 @@ impl AppShell {
 
         let sheet_host = cx.new(SideSheetHost::new);
         let confirm_host = cx.new(ConfirmDialogHost::new);
+        let modal_host = cx.new(ModalDialogHost::new);
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
@@ -217,6 +222,7 @@ impl AppShell {
         let shell_handle = ShellHandle::new(
             sheet_host.downgrade(),
             confirm_host.downgrade(),
+            modal_host.downgrade(),
             move |route, window, cx| {
                 let _ = weak_shell.update(cx, |shell, cx| {
                     shell.navigate(route, window, cx);
@@ -230,42 +236,51 @@ impl AppShell {
         let initial_conn_count = store.read(cx).activity().connections.len();
         let telemetry_lease = store.read(cx).acquire_telemetry(TelemetryKind::Traffic);
 
-        let store_sub = cx.subscribe(&store, |this, store, ev: &DomainChanged, cx| match ev.0 {
-            DomainKind::Runtime | DomainKind::Telemetry => {
-                cx.notify();
-            }
-            DomainKind::Activity => {
-                let next_count = store.read(cx).activity().connections.len();
-                if next_count != this.last_conn_count {
-                    this.last_conn_count = next_count;
+        let store_sub = cx.subscribe_in(
+            &store,
+            window,
+            |this, store, ev: &DomainChanged, window, cx| match ev.0 {
+                DomainKind::Runtime => {
+                    this.maybe_auto_prompt_update(window, cx);
                     cx.notify();
                 }
-            }
-            DomainKind::Settings => {
-                let syncable = store.read(cx).settings().syncable.clone();
-                if let Some(mode) = AppearanceMode::from_config_str(&syncable.theme_mode) {
-                    let system_dark = matches!(
-                        cx.window_appearance(),
-                        WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    );
-                    apply_theme(
-                        build_material_theme(
-                            mode,
-                            syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
-                            system_dark,
-                        ),
-                        cx,
-                    );
+                DomainKind::Telemetry => {
+                    cx.notify();
                 }
-                crate::i18n::apply_locale(&syncable.locale);
-                crate::i18n::sync_editor_labels(cx);
-                this.active_view.notify(cx);
-                this.sheet_host.update(cx, |_, cx| cx.notify());
-                this.confirm_host.update(cx, |_, cx| cx.notify());
-                cx.notify();
-            }
-            DomainKind::Proxies | DomainKind::Profiles => {}
-        });
+                DomainKind::Activity => {
+                    let next_count = store.read(cx).activity().connections.len();
+                    if next_count != this.last_conn_count {
+                        this.last_conn_count = next_count;
+                        cx.notify();
+                    }
+                }
+                DomainKind::Settings => {
+                    let syncable = store.read(cx).settings().syncable.clone();
+                    if let Some(mode) = AppearanceMode::from_config_str(&syncable.theme_mode) {
+                        let system_dark = matches!(
+                            cx.window_appearance(),
+                            WindowAppearance::Dark | WindowAppearance::VibrantDark
+                        );
+                        apply_theme(
+                            build_material_theme(
+                                mode,
+                                syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
+                                system_dark,
+                            ),
+                            cx,
+                        );
+                    }
+                    crate::i18n::apply_locale(&syncable.locale);
+                    crate::i18n::sync_editor_labels(cx);
+                    this.active_view.notify(cx);
+                    this.sheet_host.update(cx, |_, cx| cx.notify());
+                    this.confirm_host.update(cx, |_, cx| cx.notify());
+                    this.modal_host.update(cx, |_, cx| cx.notify());
+                    cx.notify();
+                }
+                DomainKind::Proxies | DomainKind::Profiles => {}
+            },
+        );
 
         let toast_rx = commands.subscribe_toasts();
         let snackbar_weak = snackbar_host.downgrade();
@@ -287,7 +302,7 @@ impl AppShell {
             }
         });
 
-        Self {
+        let shell = Self {
             store,
             commands,
             active_route: initial_route,
@@ -297,12 +312,55 @@ impl AppShell {
             rail_state,
             sheet_host,
             confirm_host,
+            modal_host,
             snackbar_host,
             shell_handle,
             _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
             _rail_obs: rail_obs,
             _error_task: error_task,
+        };
+        shell.maybe_auto_prompt_update(window, cx);
+        shell
+    }
+
+    fn maybe_auto_prompt_update(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_host.read(cx).is_open(cx) {
+            return;
+        }
+        let (update, auto_check, skipped) = {
+            let store = self.store.read(cx);
+            (
+                store.runtime().update.clone(),
+                store.settings().local.auto_check_updates,
+                store.settings().local.skipped_update_version.clone(),
+            )
+        };
+        let already_prompted = cx
+            .try_global::<AutoUpdatePromptedVersion>()
+            .and_then(|g| g.0.clone());
+
+        if !should_auto_prompt_update(
+            update.latest.as_ref(),
+            &update.stage,
+            update.triggered_automatically,
+            auto_check,
+            skipped.as_deref(),
+            already_prompted.as_deref(),
+        ) {
+            return;
+        }
+        if let Some(latest) = update.latest.as_ref() {
+            cx.set_global(AutoUpdatePromptedVersion(Some(
+                latest.latest_version.clone(),
+            )));
+            let _ = open_update_dialog(
+                self.store.clone(),
+                self.commands.clone(),
+                self.shell_handle.clone(),
+                window,
+                cx,
+            );
         }
     }
 
@@ -364,6 +422,11 @@ impl AppShell {
     /// Returns the scoped [`ConfirmDialogHost`] entity.
     pub fn confirm_host(&self) -> &Entity<ConfirmDialogHost> {
         &self.confirm_host
+    }
+
+    /// Returns the scoped [`ModalDialogHost`] entity.
+    pub fn modal_host(&self) -> &Entity<ModalDialogHost> {
+        &self.modal_host
     }
 
     /// Returns the underlying [`UiStore`] entity.
@@ -673,5 +736,6 @@ impl Render for AppShell {
                     .child(self.sheet_host.clone()),
             )
             .child(self.confirm_host.clone())
+            .child(self.modal_host.clone())
     }
 }

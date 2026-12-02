@@ -29,3 +29,9 @@ pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), SysError> {
         .map_err(|err| SysError::ShellOpen(format!("failed to invoke /usr/bin/open -R: {err}")))?;
     Ok(())
 }
+
+pub(crate) fn launch_installer(_installer_path: &Path, _args: &[&str]) -> Result<(), SysError> {
+    Err(SysError::Unsupported(
+        "NSIS installer launch is only supported on Windows",
+    ))
+}

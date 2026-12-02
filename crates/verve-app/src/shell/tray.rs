@@ -334,6 +334,11 @@ impl TrayController {
         }
     }
 
+    /// Gracefully closes the main window, shuts down the coordinator, and exits the app.
+    pub fn quit_immediately(&mut self, cx: &mut Context<Self>) {
+        self.perform_quit(cx);
+    }
+
     fn perform_quit(&mut self, cx: &mut Context<Self>) {
         self.quitting = true;
         self.pending_trim_task = None;
