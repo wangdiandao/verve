@@ -1,7 +1,7 @@
 //! System proxy takeover, OS-aware default bypass presets, atomic snapshot persistence,
-//! and resilient crash self-healing.
+//! drift detection, and resilient crash self-healing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,8 @@ const TAKEOVER_MARKER_FILE: &str = "sysproxy_takeover.json";
 
 /// Returns the battle-tested default OS system proxy bypass list for the current platform.
 ///
-/// - **Windows**: WinINET wildcard list (`localhost`, `127.*`, `10.*`, `172.16.*`–`172.31.*`,
-///   `192.168.*`, `::1`, `<local>`).
+/// - **Windows**: WinINET wildcard list (`localhost`, `127.*`, `::1`, `[::1]`, `10.*`,
+///   `172.16.*`–`172.31.*`, `192.168.*`, `169.254.*`, `*.local`, `<local>`).
 /// - **macOS**: CIDR + local domain list (`127.0.0.1`, `192.168.0.0/16`, `10.0.0.0/8`,
 ///   `172.16.0.0/12`, `100.64.0.0/10`, `localhost`, `*.local`, `::1`, `<local>`).
 /// - **Linux**: CIDR + local domain list (`localhost`, `127.0.0.1`, `10.0.0.0/8`,
@@ -52,6 +52,193 @@ pub fn effective_sysproxy_bypass(custom: &[String], use_default_bypass: bool) ->
     out
 }
 
+/// Joins `bypass` entries using the current platform's separator (`;` on Windows, `,` on Unix).
+pub fn join_bypass_list(bypass: &[String]) -> String {
+    bypass
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>()
+        .join(crate::platform::SYSPROXY_BYPASS_SEPARATOR)
+}
+
+/// Splits and normalizes a raw OS bypass string into a sorted, deduplicated lowercase list
+/// suitable for drift comparison across separator/casing variations.
+pub fn normalize_bypass_entries(raw: &str) -> Vec<String> {
+    let set: BTreeSet<String> = raw
+        .split([';', ',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    set.into_iter().collect()
+}
+
+fn normalize_bypass_slice(entries: &[String]) -> Vec<String> {
+    let set: BTreeSet<String> = entries
+        .iter()
+        .flat_map(|item| item.split([';', ',', '\n', '\r']))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    set.into_iter().collect()
+}
+
+fn normalize_host_for_compare(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.to_ascii_lowercase()
+}
+
+/// Parsed representation of a raw OS `ProxyServer` string (for example `127.0.0.1:7897`,
+/// `localhost:7890`, `http://127.0.0.1:7897`, or `http=127.0.0.1:7890;https=127.0.0.1:7890`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedProxyServer {
+    /// Parsed hostname or IP address (empty if unavailable).
+    pub host: String,
+    /// Parsed TCP port (`0` if unavailable).
+    pub port: u16,
+    /// Original raw server string preserved for lossless restoration when the format is
+    /// non-canonical (per-protocol list, scheme-prefixed, or port-less).
+    pub raw_server: Option<String>,
+}
+
+/// Parses a raw OS proxy server string without ever failing on empty, hostname, scheme-prefixed,
+/// per-protocol (`http=...;https=...`), IPv6, or malformed inputs.
+pub fn parse_proxy_server(raw: &str) -> ParsedProxyServer {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == ":0" {
+        return ParsedProxyServer::default();
+    }
+
+    // Per-protocol WinINET format: `http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891`
+    if trimmed.contains('=') {
+        let mut preferred: Option<&str> = None;
+        let mut fallback: Option<&str> = None;
+        for part in trimmed.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((proto, addr)) = part.split_once('=') {
+                let proto_lc = proto.trim().to_ascii_lowercase();
+                let addr = addr.trim();
+                if addr.is_empty() {
+                    continue;
+                }
+                if proto_lc == "http" {
+                    preferred = Some(addr);
+                    break;
+                }
+                if proto_lc == "https" && preferred.is_none() {
+                    preferred = Some(addr);
+                } else if fallback.is_none() {
+                    fallback = Some(addr);
+                }
+            } else if fallback.is_none() {
+                fallback = Some(part);
+            }
+        }
+
+        let target = preferred.or(fallback).unwrap_or("");
+        let (host, port) = parse_single_host_port(target);
+        return ParsedProxyServer {
+            host,
+            port,
+            raw_server: Some(trimmed.to_owned()),
+        };
+    }
+
+    let has_scheme = trimmed.contains("://");
+    let (host, port) = parse_single_host_port(trimmed);
+    let preserve_raw = has_scheme || host.is_empty() || port == 0;
+
+    ParsedProxyServer {
+        host,
+        port,
+        raw_server: preserve_raw.then(|| trimmed.to_owned()),
+    }
+}
+
+fn parse_single_host_port(input: &str) -> (String, u16) {
+    let mut s = input.trim();
+    if s.is_empty() || s == ":0" {
+        return (String::new(), 0);
+    }
+
+    // Strip optional scheme (`http://`, `https://`, `socks5://`, etc.)
+    if let Some((_scheme, rest)) = s.split_once("://") {
+        s = rest.trim();
+    }
+    // Strip optional trailing path/query (`127.0.0.1:7897/`)
+    if let Some((authority, _path)) = s.split_once('/') {
+        s = authority.trim();
+    }
+    // Strip optional credentials (`user:pass@host:port`)
+    if let Some((_userinfo, hostport)) = s.rsplit_once('@') {
+        s = hostport.trim();
+    }
+    if s.is_empty() {
+        return (String::new(), 0);
+    }
+
+    // Bracketed IPv6: `[::1]:7897` or `[::1]`
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((ipv6, after_bracket)) = rest.split_once(']') {
+            let host = ipv6.trim().to_owned();
+            if let Some(port_str) = after_bracket.strip_prefix(':')
+                && let Ok(port) = port_str.trim().parse::<u16>()
+            {
+                return (host, port);
+            }
+            return (host, 0);
+        }
+        return (s.to_owned(), 0);
+    }
+
+    // Standard `host:port` (exactly one colon; bare unbracketed IPv6 has multiple colons).
+    if let Some((host_part, port_part)) = s.rsplit_once(':')
+        && !host_part.contains(':')
+    {
+        let host = host_part.trim();
+        if let Ok(port) = port_part.trim().parse::<u16>() {
+            if host.is_empty() && port == 0 {
+                return (String::new(), 0);
+            }
+            return (host.to_owned(), port);
+        }
+    }
+
+    (s.to_owned(), 0)
+}
+
+/// Formats `state` into a Windows/OS `ProxyServer` string, preserving `raw_server` when present
+/// and returning an empty string (never `":0"`) when host or port is unset.
+pub fn format_proxy_server(state: &SystemProxyState) -> String {
+    if let Some(raw) = state.raw_server.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != ":0" {
+            return trimmed.to_owned();
+        }
+    }
+
+    let host = state.host.trim();
+    if host.is_empty() || state.port == 0 {
+        return String::new();
+    }
+
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{}", state.port)
+    } else {
+        format!("{host}:{}", state.port)
+    }
+}
+
 /// Serializable snapshot of host OS proxy configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemProxySnapshot {
@@ -65,6 +252,85 @@ pub struct SystemProxySnapshot {
     pub bypass: String,
 }
 
+impl SystemProxySnapshot {
+    /// Returns `true` when this snapshot matches the desired Verve takeover (`enable == true`,
+    /// matching host/port, and matching normalized bypass list).
+    pub fn matches_takeover(&self, host: &str, port: u16, bypass: &[String]) -> bool {
+        self.enable
+            && normalize_host_for_compare(&self.host) == normalize_host_for_compare(host)
+            && self.port == port
+            && normalize_bypass_entries(&self.bypass) == normalize_bypass_slice(bypass)
+    }
+}
+
+/// Extended OS system proxy state preserving Windows PAC (`AutoConfigURL`), `AutoDetect`,
+/// and non-canonical `ProxyServer` formats (such as per-protocol `http=...;https=...`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemProxyState {
+    /// Whether the manual OS system proxy (`PROXY_TYPE_PROXY`) is enabled.
+    pub enable: bool,
+    /// Parsed proxy hostname or IP address.
+    pub host: String,
+    /// Parsed proxy listening port (`0` when unset).
+    pub port: u16,
+    /// Platform-formatted proxy bypass list.
+    pub bypass: String,
+    /// Optional raw `ProxyServer` string preserved losslessly for restoration.
+    #[serde(default)]
+    pub raw_server: Option<String>,
+    /// Active PAC script URL (`AutoConfigURL`) if `PROXY_TYPE_AUTO_PROXY_URL` is set.
+    #[serde(default)]
+    pub auto_config_url: Option<String>,
+    /// Whether automatic proxy discovery (`PROXY_TYPE_AUTO_DETECT` / WPAD) is enabled.
+    #[serde(default)]
+    pub auto_detect: bool,
+}
+
+impl SystemProxyState {
+    /// Converts a basic [`SystemProxySnapshot`] into a [`SystemProxyState`].
+    pub fn from_snapshot(snapshot: SystemProxySnapshot) -> Self {
+        Self {
+            enable: snapshot.enable,
+            host: snapshot.host,
+            port: snapshot.port,
+            bypass: snapshot.bypass,
+            raw_server: None,
+            auto_config_url: None,
+            auto_detect: false,
+        }
+    }
+
+    /// Projects this extended state down to a basic [`SystemProxySnapshot`].
+    pub fn to_snapshot(&self) -> SystemProxySnapshot {
+        SystemProxySnapshot {
+            enable: self.enable,
+            host: self.host.clone(),
+            port: self.port,
+            bypass: self.bypass.clone(),
+        }
+    }
+
+    /// Returns `true` when a PAC auto-config URL is currently active.
+    pub fn has_active_pac(&self) -> bool {
+        self.auto_config_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+    }
+
+    /// Returns `true` when this OS proxy state matches Verve's manual proxy takeover
+    /// (manual proxy enabled on `host:port`, matching normalized bypass list, no conflicting PAC
+    /// or AutoDetect, and no per-protocol raw override).
+    pub fn matches_takeover(&self, host: &str, port: u16, bypass: &[String]) -> bool {
+        self.enable
+            && !self.has_active_pac()
+            && !self.auto_detect
+            && self.raw_server.is_none()
+            && normalize_host_for_compare(&self.host) == normalize_host_for_compare(host)
+            && self.port == port
+            && normalize_bypass_entries(&self.bypass) == normalize_bypass_slice(bypass)
+    }
+}
+
 /// Persisted crash-recovery marker written before applying proxy takeover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverMarker {
@@ -74,6 +340,21 @@ pub struct TakeoverMarker {
     pub takeover_host: String,
     /// Proxy port applied during takeover.
     pub takeover_port: u16,
+    /// Extended pre-takeover OS proxy state (including Windows PAC, AutoDetect, and raw server).
+    #[serde(default)]
+    pub original_detailed: Option<SystemProxyState>,
+    /// Joined bypass string applied during takeover.
+    #[serde(default)]
+    pub takeover_bypass: Option<String>,
+}
+
+impl TakeoverMarker {
+    /// Returns the richest available pre-takeover OS proxy state for clean restoration.
+    pub fn original_state(&self) -> SystemProxyState {
+        self.original_detailed
+            .clone()
+            .unwrap_or_else(|| SystemProxyState::from_snapshot(self.original.clone()))
+    }
 }
 
 /// Platform abstraction for reading and applying OS system proxy settings.
@@ -83,34 +364,82 @@ pub trait SystemProxyBackend: Send + Sync {
 
     /// Applies `snapshot` to the host OS proxy configuration.
     fn apply(&self, snapshot: &SystemProxySnapshot) -> Result<(), SysError>;
+
+    /// Reads the extended host OS proxy configuration (including PAC, AutoDetect, and raw server).
+    fn get_detailed(&self) -> Result<SystemProxyState, SysError> {
+        Ok(SystemProxyState::from_snapshot(self.get_current()?))
+    }
+
+    /// Applies an extended [`SystemProxyState`] to the host OS proxy configuration.
+    fn apply_detailed(&self, state: &SystemProxyState) -> Result<(), SysError> {
+        self.apply(&state.to_snapshot())
+    }
 }
 
-/// Production [`SystemProxyBackend`] backed by the `sysproxy` crate.
+/// Production [`SystemProxyBackend`] backed by native WinINET (`InternetQueryOptionW` /
+/// `InternetSetOptionW` + `RasEnumEntriesW`) on Windows and `sysproxy` on macOS/Linux.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsSystemProxyBackend;
 
 impl SystemProxyBackend for OsSystemProxyBackend {
     fn get_current(&self) -> Result<SystemProxySnapshot, SysError> {
-        let current = sysproxy::Sysproxy::get_system_proxy()
-            .map_err(|err| SysError::Proxy(err.to_string()))?;
-        Ok(SystemProxySnapshot {
-            enable: current.enable,
-            host: current.host,
-            port: current.port,
-            bypass: current.bypass,
-        })
+        #[cfg(windows)]
+        {
+            crate::platform::sysproxy::get_current_detailed().map(|state| state.to_snapshot())
+        }
+        #[cfg(not(windows))]
+        {
+            let current = sysproxy::Sysproxy::get_system_proxy()
+                .map_err(|err| SysError::Proxy(err.to_string()))?;
+            Ok(SystemProxySnapshot {
+                enable: current.enable,
+                host: current.host,
+                port: current.port,
+                bypass: current.bypass,
+            })
+        }
     }
 
     fn apply(&self, snapshot: &SystemProxySnapshot) -> Result<(), SysError> {
-        let target = sysproxy::Sysproxy {
-            enable: snapshot.enable,
-            host: snapshot.host.clone(),
-            port: snapshot.port,
-            bypass: snapshot.bypass.clone(),
-        };
-        target
-            .set_system_proxy()
-            .map_err(|err| SysError::Proxy(err.to_string()))
+        #[cfg(windows)]
+        {
+            let state = SystemProxyState::from_snapshot(snapshot.clone());
+            crate::platform::sysproxy::apply_detailed(&state)
+        }
+        #[cfg(not(windows))]
+        {
+            let target = sysproxy::Sysproxy {
+                enable: snapshot.enable,
+                host: snapshot.host.clone(),
+                port: snapshot.port,
+                bypass: snapshot.bypass.clone(),
+            };
+            target
+                .set_system_proxy()
+                .map_err(|err| SysError::Proxy(err.to_string()))
+        }
+    }
+
+    fn get_detailed(&self) -> Result<SystemProxyState, SysError> {
+        #[cfg(windows)]
+        {
+            crate::platform::sysproxy::get_current_detailed()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(SystemProxyState::from_snapshot(self.get_current()?))
+        }
+    }
+
+    fn apply_detailed(&self, state: &SystemProxyState) -> Result<(), SysError> {
+        #[cfg(windows)]
+        {
+            crate::platform::sysproxy::apply_detailed(state)
+        }
+        #[cfg(not(windows))]
+        {
+            self.apply(&state.to_snapshot())
+        }
     }
 }
 
@@ -119,12 +448,17 @@ impl SystemProxyBackend for OsSystemProxyBackend {
 /// Using this backend guarantees tests never mutate the developer or CI runner's host OS proxy.
 #[derive(Debug, Clone, Default)]
 pub struct InMemorySystemProxyBackend {
-    state: Arc<Mutex<SystemProxySnapshot>>,
+    state: Arc<Mutex<SystemProxyState>>,
 }
 
 impl InMemorySystemProxyBackend {
-    /// Creates an in-memory backend seeded with `initial` proxy state.
+    /// Creates an in-memory backend seeded with `initial` proxy snapshot.
     pub fn new(initial: SystemProxySnapshot) -> Self {
+        Self::new_detailed(SystemProxyState::from_snapshot(initial))
+    }
+
+    /// Creates an in-memory backend seeded with an extended [`SystemProxyState`] (including PAC/AutoDetect).
+    pub fn new_detailed(initial: SystemProxyState) -> Self {
         Self {
             state: Arc::new(Mutex::new(initial)),
         }
@@ -132,6 +466,11 @@ impl InMemorySystemProxyBackend {
 
     /// Returns a cloned copy of the current in-memory proxy snapshot.
     pub fn snapshot(&self) -> SystemProxySnapshot {
+        self.detailed_snapshot().to_snapshot()
+    }
+
+    /// Returns a cloned copy of the current extended in-memory proxy state.
+    pub fn detailed_snapshot(&self) -> SystemProxyState {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
@@ -142,12 +481,22 @@ impl SystemProxyBackend for InMemorySystemProxyBackend {
     }
 
     fn apply(&self, snapshot: &SystemProxySnapshot) -> Result<(), SysError> {
-        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = snapshot.clone();
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) =
+            SystemProxyState::from_snapshot(snapshot.clone());
+        Ok(())
+    }
+
+    fn get_detailed(&self) -> Result<SystemProxyState, SysError> {
+        Ok(self.detailed_snapshot())
+    }
+
+    fn apply_detailed(&self, state: &SystemProxyState) -> Result<(), SysError> {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = state.clone();
         Ok(())
     }
 }
 
-/// Manages system proxy takeover and crash self-healing via an atomic disk marker.
+/// Manages system proxy takeover, drift detection, and crash self-healing via an atomic disk marker.
 #[derive(Debug, Clone)]
 pub struct SystemProxyManager<B: SystemProxyBackend = OsSystemProxyBackend> {
     backend: B,
@@ -182,36 +531,46 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
 
     /// Enables system proxy takeover for `host:port` with `bypass` entries.
     ///
-    /// Reads the current system proxy and atomically writes the takeover marker file
-    /// *before* applying the new proxy configuration. If `backend.apply()` fails, any newly
-    /// created marker is cleaned up (or the previous marker is restored) so no stale marker
-    /// remains on disk. Corrupted marker JSON is recovered gracefully instead of permanently
-    /// blocking future enable/disable operations.
+    /// Reads the current system proxy (including PAC / AutoDetect / raw server on Windows) and
+    /// atomically writes the takeover marker file *before* applying the new proxy configuration.
+    /// If `backend.apply_detailed()` fails, any newly created marker is cleaned up (or the
+    /// previous marker is restored) so no stale marker remains on disk. Corrupted marker JSON is
+    /// recovered gracefully instead of permanently blocking future enable/disable operations.
     pub fn enable(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), SysError> {
+        let bypass_joined = join_bypass_list(bypass);
         let previous_marker = self.read_marker_lenient()?;
         let marker = match previous_marker.as_ref() {
             Some(existing) => TakeoverMarker {
                 original: existing.original.clone(),
                 takeover_host: host.to_owned(),
                 takeover_port: port,
+                original_detailed: existing.original_detailed.clone(),
+                takeover_bypass: Some(bypass_joined.clone()),
             },
-            None => TakeoverMarker {
-                original: self.backend.get_current()?,
-                takeover_host: host.to_owned(),
-                takeover_port: port,
-            },
+            None => {
+                let current = self.backend.get_detailed()?;
+                TakeoverMarker {
+                    original: current.to_snapshot(),
+                    takeover_host: host.to_owned(),
+                    takeover_port: port,
+                    original_detailed: Some(current),
+                    takeover_bypass: Some(bypass_joined.clone()),
+                }
+            }
         };
 
         self.write_marker_atomic(&marker)?;
 
-        let bypass_joined = join_bypass_list(bypass);
-        let desired = SystemProxySnapshot {
+        let desired = SystemProxyState {
             enable: true,
             host: host.to_owned(),
             port,
             bypass: bypass_joined,
+            raw_server: None,
+            auto_config_url: None,
+            auto_detect: false,
         };
-        if let Err(err) = self.backend.apply(&desired) {
+        if let Err(err) = self.backend.apply_detailed(&desired) {
             match previous_marker.as_ref() {
                 Some(prev) => {
                     let _ = self.write_marker_atomic(prev);
@@ -225,7 +584,34 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
         Ok(())
     }
 
-    /// Restores the pre-takeover system proxy snapshot and removes the marker file.
+    /// Checks whether the live OS system proxy has drifted from Verve's desired takeover target
+    /// (`enable`, `host`, `port`, normalized `bypass`, and absence of conflicting PAC/AutoDetect).
+    ///
+    /// Returns `Ok(true)` if drift is detected, or `Ok(false)` when the OS proxy matches.
+    pub fn check_drift(&self, host: &str, port: u16, bypass: &[String]) -> Result<bool, SysError> {
+        let current = self.backend.get_detailed()?;
+        Ok(!current.matches_takeover(host, port, bypass))
+    }
+
+    /// Verifies the live OS system proxy against `host:port` + `bypass` and re-applies takeover if
+    /// drift is detected. Returns `Ok(true)` if the proxy was re-applied, or `Ok(false)` if it
+    /// already matched.
+    pub fn ensure_takeover(
+        &self,
+        host: &str,
+        port: u16,
+        bypass: &[String],
+    ) -> Result<bool, SysError> {
+        if self.check_drift(host, port, bypass)? {
+            self.enable(host, port, bypass)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Restores the pre-takeover system proxy state (including PAC / AutoDetect / raw server)
+    /// and removes the marker file.
     ///
     /// If the crash marker JSON on disk is corrupted, removes the corrupted marker and
     /// succeeds cleanly instead of permanently bricking system proxy control.
@@ -234,7 +620,8 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             return Ok(());
         };
 
-        self.backend.apply(&marker.original)?;
+        let original = marker.original_state();
+        self.backend.apply_detailed(&original)?;
         remove_file_if_exists(&self.marker_path)?;
         Ok(())
     }
@@ -251,12 +638,14 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             return Ok(true);
         };
 
-        let current = self.backend.get_current()?;
+        let current = self.backend.get_detailed()?;
         if current.enable
-            && current.host == marker.takeover_host
+            && normalize_host_for_compare(&current.host)
+                == normalize_host_for_compare(&marker.takeover_host)
             && current.port == marker.takeover_port
         {
-            self.backend.apply(&marker.original)?;
+            let original = marker.original_state();
+            self.backend.apply_detailed(&original)?;
         }
 
         remove_file_if_exists(&self.marker_path)?;
@@ -303,16 +692,6 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
     }
 }
 
-fn join_bypass_list(bypass: &[String]) -> String {
-    bypass
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .collect::<Vec<_>>()
-        .join(crate::platform::SYSPROXY_BYPASS_SEPARATOR)
-}
-
 fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -342,6 +721,119 @@ mod tests {
     }
 
     #[test]
+    fn parse_proxy_server_handles_empty_hostname_scheme_ipv6_and_per_protocol() {
+        // Empty and bogus `:0` produce empty host/port and no raw_server.
+        assert_eq!(parse_proxy_server(""), ParsedProxyServer::default());
+        assert_eq!(parse_proxy_server("   "), ParsedProxyServer::default());
+        assert_eq!(parse_proxy_server(":0"), ParsedProxyServer::default());
+
+        // Standard IPv4:port.
+        assert_eq!(
+            parse_proxy_server("127.0.0.1:7897"),
+            ParsedProxyServer {
+                host: "127.0.0.1".into(),
+                port: 7897,
+                raw_server: None,
+            }
+        );
+
+        // Hostname:port (previously broke sysproxy 0.3.0 SocketAddr::from_str!).
+        assert_eq!(
+            parse_proxy_server("localhost:7890"),
+            ParsedProxyServer {
+                host: "localhost".into(),
+                port: 7890,
+                raw_server: None,
+            }
+        );
+        assert_eq!(
+            parse_proxy_server("proxy.corp.local:8080"),
+            ParsedProxyServer {
+                host: "proxy.corp.local".into(),
+                port: 8080,
+                raw_server: None,
+            }
+        );
+
+        // Scheme-prefixed proxy string preserves raw_server for lossless restore.
+        assert_eq!(
+            parse_proxy_server("http://127.0.0.1:7897/"),
+            ParsedProxyServer {
+                host: "127.0.0.1".into(),
+                port: 7897,
+                raw_server: Some("http://127.0.0.1:7897/".into()),
+            }
+        );
+
+        // Per-protocol WinINET format preserves raw_server and prefers `http=`.
+        let per_proto = "https=127.0.0.1:8443;http=127.0.0.1:7890;socks=127.0.0.1:7891";
+        assert_eq!(
+            parse_proxy_server(per_proto),
+            ParsedProxyServer {
+                host: "127.0.0.1".into(),
+                port: 7890,
+                raw_server: Some(per_proto.into()),
+            }
+        );
+
+        // Bracketed IPv6:port.
+        assert_eq!(
+            parse_proxy_server("[::1]:7897"),
+            ParsedProxyServer {
+                host: "::1".into(),
+                port: 7897,
+                raw_server: None,
+            }
+        );
+
+        // Port-less hostname never fails and preserves raw string.
+        assert_eq!(
+            parse_proxy_server("corp-proxy.internal"),
+            ParsedProxyServer {
+                host: "corp-proxy.internal".into(),
+                port: 0,
+                raw_server: Some("corp-proxy.internal".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn format_proxy_server_never_emits_colon_zero_for_empty_original() {
+        assert_eq!(format_proxy_server(&SystemProxyState::default()), "");
+        assert_eq!(
+            format_proxy_server(&SystemProxyState {
+                enable: false,
+                host: String::new(),
+                port: 0,
+                bypass: String::new(),
+                raw_server: Some(":0".into()),
+                auto_config_url: None,
+                auto_detect: false,
+            }),
+            ""
+        );
+        assert_eq!(
+            format_proxy_server(&SystemProxyState {
+                enable: true,
+                host: "::1".into(),
+                port: 7897,
+                ..Default::default()
+            }),
+            "[::1]:7897"
+        );
+        assert_eq!(
+            format_proxy_server(&SystemProxyState {
+                enable: true,
+                host: "127.0.0.1".into(),
+                port: 7890,
+                raw_server: Some("http=127.0.0.1:7890;https=127.0.0.1:7890".into()),
+                ..Default::default()
+            }),
+            "http=127.0.0.1:7890;https=127.0.0.1:7890"
+        );
+    }
+
+    #[test]
     fn default_bypass_presets_and_merge_dedup() {
         let defaults = default_sysproxy_bypass();
         assert!(defaults.iter().any(|e| e == "localhost"));
@@ -349,7 +841,10 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(defaults.iter().any(|e| e == "<local>"));
+            assert!(defaults.iter().any(|e| e == "[::1]"));
             assert!(defaults.iter().any(|e| e == "192.168.*"));
+            assert!(defaults.iter().any(|e| e == "169.254.*"));
+            assert!(defaults.iter().any(|e| e == "*.local"));
             assert!(defaults.iter().any(|e| e == "172.16.*"));
             assert!(defaults.iter().any(|e| e == "172.31.*"));
         }
@@ -380,6 +875,72 @@ mod tests {
 
         let custom_only = effective_sysproxy_bypass(&["custom.lan".into()], false);
         assert_eq!(custom_only, vec!["custom.lan"]);
+    }
+
+    #[test]
+    fn bypass_normalization_and_drift_detection_catch_bypass_and_pac_tampering() {
+        let tmp = TempDir::new().unwrap();
+        let backend = InMemorySystemProxyBackend::new_detailed(SystemProxyState {
+            enable: false,
+            host: String::new(),
+            port: 0,
+            bypass: String::new(),
+            raw_server: None,
+            auto_config_url: Some("http://corp.local/proxy.pac".into()),
+            auto_detect: true,
+        });
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        let bypass = vec!["localhost".into(), "127.*".into(), "<local>".into()];
+
+        // Enable clears PAC & AutoDetect while preserving original in marker.
+        manager.enable("127.0.0.1", 7897, &bypass).unwrap();
+        let active = backend.detailed_snapshot();
+        assert!(active.enable);
+        assert!(!active.has_active_pac());
+        assert!(!active.auto_detect);
+        assert!(!manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
+
+        // Bypass-list drift (even with identical host/port) is detected!
+        backend
+            .apply_detailed(&SystemProxyState {
+                enable: true,
+                host: "127.0.0.1".into(),
+                port: 7897,
+                bypass: "localhost".into(),
+                raw_server: None,
+                auto_config_url: None,
+                auto_detect: false,
+            })
+            .unwrap();
+        assert!(manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
+        assert!(manager.ensure_takeover("127.0.0.1", 7897, &bypass).unwrap());
+        assert!(!manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
+
+        // External PAC injection is also detected as drift!
+        backend
+            .apply_detailed(&SystemProxyState {
+                enable: true,
+                host: "127.0.0.1".into(),
+                port: 7897,
+                bypass: join_bypass_list(&bypass),
+                raw_server: None,
+                auto_config_url: Some("http://evil.local/pac".into()),
+                auto_detect: false,
+            })
+            .unwrap();
+        assert!(manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
+        assert!(manager.ensure_takeover("127.0.0.1", 7897, &bypass).unwrap());
+
+        // Disable restores original PAC & AutoDetect cleanly!
+        manager.disable().unwrap();
+        let restored = backend.detailed_snapshot();
+        assert!(!restored.enable);
+        assert_eq!(
+            restored.auto_config_url.as_deref(),
+            Some("http://corp.local/proxy.pac")
+        );
+        assert!(restored.auto_detect);
+        assert_eq!(format_proxy_server(&restored), "");
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub(crate) mod instance;
 pub(crate) mod netinfo;
 pub(crate) mod power_net;
 pub(crate) mod shell_open;
+pub(crate) mod sysproxy;
 pub(crate) mod tray;
 
 use crate::capabilities::{DefaultShellKind, PlatformCapabilities, PlatformKind};
@@ -40,6 +41,8 @@ pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
     [
         "localhost",
         "127.*",
+        "::1",
+        "[::1]",
         "10.*",
         "172.16.*",
         "172.17.*",
@@ -58,7 +61,8 @@ pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
         "172.30.*",
         "172.31.*",
         "192.168.*",
-        "::1",
+        "169.254.*",
+        "*.local",
         "<local>",
     ]
     .into_iter()

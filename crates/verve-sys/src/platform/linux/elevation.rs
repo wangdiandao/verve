@@ -1,20 +1,54 @@
 //! Linux privilege elevation via `pkexec` and `setcap`/`getcap` TUN capability probing.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::SysError;
-use crate::elevation::{ElevatedCommandResult, TunCapabilityStatus};
+use crate::elevation::{ElevatedCommandResult, ElevatedRunOptions, TunCapabilityStatus};
+
+pub(crate) fn is_process_elevated() -> bool {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
 
 pub(crate) fn run_elevated(
     program: &Path,
     args: &[&str],
+    options: &ElevatedRunOptions,
 ) -> Result<ElevatedCommandResult, SysError> {
-    let status = Command::new("pkexec")
+    let mut child = Command::new("pkexec")
         .arg(program)
         .args(args)
-        .status()
+        .stdin(Stdio::null())
+        .spawn()
         .map_err(|err| SysError::Elevation(format!("failed to execute pkexec: {err}")))?;
+
+    let status = if let Some(timeout) = options.timeout {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SysError::Elevation(format!(
+                            "elevated command `{}` timed out after {} ms",
+                            program.display(),
+                            timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => return Err(SysError::Io(err)),
+            }
+        }
+    } else {
+        child
+            .wait()
+            .map_err(|err| SysError::Elevation(format!("failed to wait on pkexec: {err}")))?
+    };
 
     let exit_code = status.code().unwrap_or(1);
     if exit_code == 126 {
@@ -26,10 +60,12 @@ pub(crate) fn run_elevated(
 }
 
 pub(crate) fn check_tun_capability(kernel_bin: Option<&Path>) -> TunCapabilityStatus {
+    let elevated = is_process_elevated();
     let Some(bin) = kernel_bin else {
         return TunCapabilityStatus {
             privileged_service_supported: true,
             has_setcap_net_admin: false,
+            is_elevated: elevated,
             detail: "Linux TUN supports systemd verve-service or `setcap cap_net_admin,cap_net_bind_service=+ep <mihomo>`".into(),
         };
     };
@@ -55,12 +91,14 @@ pub(crate) fn check_tun_capability(kernel_bin: Option<&Path>) -> TunCapabilitySt
             TunCapabilityStatus {
                 privileged_service_supported: true,
                 has_setcap_net_admin: has_net_admin,
+                is_elevated: elevated,
                 detail,
             }
         }
         _ => TunCapabilityStatus {
             privileged_service_supported: true,
             has_setcap_net_admin: false,
+            is_elevated: elevated,
             detail: format!(
                 "unable to query file capabilities for `{}` via getcap; use systemd verve-service or setcap",
                 bin.display()
