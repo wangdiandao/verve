@@ -31,7 +31,6 @@ shell:
   primary_nav: "Primary Navigation"
   expand_nav: "Expand navigation"
   collapse_nav: "Collapse navigation"
-  toggle_theme: "Toggle light/dark theme"
   window:
     minimize: "Minimize"
     maximize: "Maximize"

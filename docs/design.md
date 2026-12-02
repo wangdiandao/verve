@@ -168,7 +168,7 @@ flowchart LR
 
 - **Navigation items (5)**: Overview, Proxies, Profiles, Activity (with active connection count badge), Settings.
 - **Sidebar footer**: Compact live throughput (Down/Up) + 40px sparkline + kernel RAM (collapses cleanly to icon-only `NavigationRail` mode).
-- **Titlebar controls**: Leading `ControlSize::Small` sidebar collapse toggle; trailing Light/Dark quick toggle and Kernel Health indicator (hover shows kernel version and supervision mode).
+- **Titlebar controls**: Leading `ControlSize::Small` sidebar collapse toggle and brand icon; trailing Kernel Health indicator (hover shows kernel version and supervision mode).
 - **Resident system tray**: Dynamic **Profiles** and **Primary Outbound** (with cached latencies) submenus alongside proxy mode, System Proxy, TUN, **Restart Kernel**, and Quit.
 
 ### 3. Page specifications

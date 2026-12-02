@@ -31,7 +31,6 @@ shell:
   primary_nav: "主导航栏"
   expand_nav: "展开导航栏"
   collapse_nav: "收起导航栏"
-  toggle_theme: "切换深浅色主题"
   window:
     minimize: "最小化"
     maximize: "最大化"
