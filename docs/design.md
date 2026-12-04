@@ -5,7 +5,7 @@ English | [中文](design.zh.md)
 This specification serves two purposes:
 
 1. **Complete feature audit** of the earlier Clash Verge Rev–style prototype (8 pages, 35+ modals, ~100 settings), classifying every capability into **P0 core**, **P1 daily high-value**, **P2 optional power-user**, or **Drop legacy baggage**.
-2. **Ground-up native design** for Verve built directly around GPUI + `gpui-material` (Material 3 Expressive) and delivered strictly by semantic version milestones in [Versioning and releases](release.md#versioned-roadmap).
+2. **Ground-up native design** for Verve built directly around GPUI + `gpui-material` (Material 3 Expressive).
 
 <a id="part-1-complete-feature-audit-and-triage"></a>
 
@@ -13,9 +13,9 @@ This specification serves two purposes:
 
 Priority tiers:
 
-- **P0 (Core must-have, targeted for `0.0.3`)**: Minimum end-to-end daily proxy client loop.
-- **P1 (Daily high-value, targeted for `0.0.4` – `0.0.5`)**: High-frequency workflows completing the everyday experience.
-- **P2 (Optional power-user, targeted for `0.0.6`)**: Useful advanced capabilities kept out of the primary visual path.
+- **P0 (Core must-have)**: Minimum end-to-end daily proxy client loop.
+- **P1 (Daily high-value)**: High-frequency workflows completing the everyday experience.
+- **P2 (Optional power-user)**: Useful advanced capabilities kept out of the primary visual path.
 - **Drop (Legacy baggage)**: Inherited Web-client sprawl, high-maintenance/low-value scrapers, or patterns conflicting with native GPUI architecture—**explicitly excluded**.
 
 ### 1. Global shell and OS integration
@@ -27,7 +27,7 @@ Priority tiers:
 | Light / Dark / System appearance & dynamic accent color | **P0** | Driven by `gpui-material` seed schemes. |
 | Resident system tray & release GPU resources on window close | **P0** | Closing main window destroys the GPUI window; tray menu exposes Mode / SysProxy / TUN / Quit. |
 | Single instance, auto-launch, silent start | **P1** | Built into `verve-sys` and General settings. |
-| Bilingual UI (`zh-CN` / `en-US`) | **P0 (`0.0.2`)** | Delivered with the `0.0.2` UI shell foundation; managed via `rust-i18n` across desktop UI and tray menu with instant switching and no inline `if zh {} else {}` branching. |
+| Bilingual UI (`zh-CN` / `en-US`) | **P0** | Managed via `rust-i18n` across desktop UI and tray menu with instant switching and no inline `if zh {} else {}` branching. |
 | Global hotkeys (System Proxy / TUN / Mode / Toggle Window) | **P2** | Restricted to 4–5 core actions; drop obscure actions like reactivate profile. |
 | Exit confirmation dialog | **P2** | Optional on tray quit; window close defaults to minimize-to-tray. |
 | Sidebar icon modes (monochrome / colorful / hidden) | **Drop** | Breaks M3 visual hierarchy; use consistent M3 icon styling. |
@@ -173,28 +173,22 @@ flowchart LR
 
 ### 3. Page specifications
 
-1. **Overview** (`0.0.3`): Balanced 2-column responsive dashboard (collapses to 1 column on narrow windows) keeping the Live Traffic chart above the fold at `1080×720`:
+1. **Overview**: Balanced 2-column responsive dashboard (collapses to 1 column on narrow windows) keeping the Live Traffic chart above the fold at `1080×720`:
    - *Network & Mode Control Card*: `Rule` / `Global` / `Direct` shrink-wrapped segmented control, `System Proxy` & `TUN` switches (with service readiness state), compact 1-row Terminal Proxy copy bar (`Zsh` default on macOS, `PowerShell` on Windows).
    - *Active Profile & Quick Switch Card*: Active profile dropdown switcher, one-click refresh, quota bar & expiry, primary proxy group active node & delay.
    - *Live Traffic Card*: Instant throughput, session totals, smooth Canvas chart (`1m` / `5m`).
-   - *Footer Status Strip*: Kernel version, mixed port, uptime, restart/start/stop controls, on-demand exit IP button (`0.0.6`).
-2. **Proxies** (`0.0.3`, Providers in `0.0.4`):
+   - *Footer Status Strip*: Kernel version, mixed port, uptime, restart/start/stop controls, on-demand exit IP button.
+2. **Proxies**:
    - Compact 1-row header: Mode switch + global filter + test all + Proxy Providers sheet button.
    - Collapsible group sections with strategy badge, current node & delay, compact per-group sort menu/locate/test actions, and responsive auto-column node card grid (name, protocol + UDP tag, color-coded latency).
-3. **Profiles** (`0.0.3`, native editor & overrides in `0.0.4`):
+3. **Profiles**:
    - Sleek 1-row import bar: URL field + clipboard paste import + `Import` (plus `clash://` / `clash-verge://` deep-link support), with `Update All`, `Global Overrides`, and `New / Import Local` in the 1-row header.
    - Responsive 2-column profile cards (`>= 960px`) with hostname-only URL redaction, click-to-activate, quota bar, expiry, relative update time, refresh button, and `⋯` overflow menu (including **Open Homepage** when `profile-web-page-url` is present).
    - Native localized `verve-editor` side sheet with embedded collapsible compiler diagnostics & QuickJS console panel (collapsed by default unless diagnostics/logs are present).
-4. **Activity** (`0.0.4`):
+4. **Activity**:
    - Compact 1-row page header with `SegmentedControl` switching between `Connections`, `Rules`, and `Logs`—only the active tab holds its RAII `TelemetryLease`.
    - *Connections*: 1-row toolbar with inline counts/rates, unified active/closed virtualized table with responsive column hiding (`< 900px`), detail side sheet, quick-rule sheet, borderless empty state.
    - *Rules*: 1-row toolbar, virtualized list, search, copy, Rule Providers drawer.
    - *Logs*: 1-row filter toolbar with inline count pill, level filter, search, pause, clear, export, monospace stream, click-to-copy.
-5. **Settings** (`0.0.3` core, `0.0.5` complete):
+5. **Settings**:
    - Top horizontal category tabs (`SegmentedControl`: `Network`, `Kernel`, `General`, `Maintenance`) above full-width grouped inline forms with progressive disclosure (System Proxy Guard interval, DNS override form, and Global Hotkeys form stay collapsed when disabled). Complex sub-views (DNS raw YAML, Local Backup, WebDAV config & snapshot history, diagnostic preview) open in scoped `SideSheet` drawers.
-
-<a id="part-3-versioned-delivery-plan"></a>
-
-## Part 3: Versioned delivery plan
-
-Verve delivers strictly by semantic version milestones rather than abstract phases—building the headless kernel loop and UI shell first (`0.0.1` → `0.0.2`), reaching full daily usability at **`0.0.3`**, expanding incrementally through `0.0.4` → `0.0.5` → `0.0.6` (P2 capabilities and Windows polish), and locking the first Windows-only stable-contract milestone at **`0.1.0`** (with macOS/Linux support and multi-platform distribution deferred post-`0.1.0`). See the full milestone table and exit criteria in [Versioning and releases](release.md#versioned-roadmap).

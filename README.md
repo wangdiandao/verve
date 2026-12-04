@@ -5,45 +5,74 @@
 <h1 align="center">Verve</h1>
 
 <p align="center">
+  A fast, native desktop client for the <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> proxy kernel.
+</p>
+
+<p align="center">
   English | <a href="README.zh.md">中文</a>
 </p>
 
-Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture, currently focused on **Windows** through `0.1.0` (with macOS and Linux planned post-`0.1.0`). It targets the **Mihomo** kernel first with decoupled abstractions, native **YAML Merge** and sandboxed **JavaScript** configuration overrides, and a clean Material 3 Expressive interface.
+Verve is a proxy client built with **Rust** and **GPUI**. It manages Mihomo subscriptions, proxy groups, system proxy and TUN mode through a compact Material 3 interface, and keeps nothing but a light background core and tray icon running once its window is closed.
 
-> **Status:** **`0.2.0`** released (Windows reliability overhaul & Privileged Service Protocol v2): unifies `verve-service` with service-private runtime staging, upgrades system proxy takeover to native WinINET with DNS flush and session-ending cleanup, hardens compiler YAML anchor/DNS/TUN invariants, delivers truthful error & service-repair UI, and ships a locked Windows **NSIS** installer (`Verve-0.2.0-windows-x64-setup.exe`) with pinned Mihomo sidecar and full in-app updater; macOS/Linux targets and installer code signing remain planned. See [Versioning and releases](docs/release.md) for the full versioned roadmap.
+## Features
 
-## Design goals
+- **Profiles**: import subscriptions by URL, `clash://` / `clash-verge://` links or local YAML files; scheduled updates with traffic and expiry info.
+- **Proxies**: proxy groups with node search, sorting and single/group latency tests; your selections are remembered.
+- **System proxy and TUN**: one-click system proxy takeover with automatic restore on exit or crash; TUN mode through a minimal privileged service, so the app itself never runs as administrator.
+- **Overrides**: per-profile and global YAML Merge and sandboxed JavaScript scripts, edited in a built-in editor with highlighting, completion and live diagnostics.
+- **Activity**: live connections, rules and logs, with one-click rule creation from a connection.
+- **DNS, GeoData and kernel settings**: a simple DNS form or raw YAML, GeoData updates, mixed port, LAN access, IPv6 and more.
+- **Backup and sync**: encrypted local archives and WebDAV sync.
+- **Everyday comfort**: tray menu, global hotkeys, autostart, silent start, in-app updates, English and Simplified Chinese.
 
-- **Native and window-decoupled.** GPU-rendered via GPUI; closing the main window releases all window and rendering resources while the headless core and system tray remain resident.
-- **Modular and decoupled.** Strict compile-time Cargo Workspace DAG, headless backend core (`verve-core`), feature-sliced UI modules (`verve-app`), and explicit extension traits (`ProxyKernel`, `CompilerStage`, `ScriptEngine`, `BackupBackend`).
-- **Streamlined daily UX.** Five focused views (`Overview`, `Proxies`, `Profiles`, `Activity`, `Settings`) following Material 3 inline controls and slide-over side sheets—no legacy modal sprawl.
-- **Least privilege and safety.** The GUI runs unprivileged; TUN mode delegates kernel spawning via authenticated local IPC to a minimal privileged supervisor (`verve-service`). Configuration compilation runs in an immutable preflight pipeline with atomic rollback.
+## Requirements
 
-## Versioned roadmap overview
+- Windows 10 or 11 (x64). macOS and Linux are not supported yet.
+- The installer bundles a verified Mihomo build; no separate download is needed.
 
-Development proceeds strictly by semantic milestones rather than abstract phases:
+## Installation
 
-| Target Version | Scope |
-| --- | --- |
-| `0.0.1` | Workspace skeleton and headless kernel loop (`verve-config`, `verve-kernel`, `verve-kernel-mihomo`, `verve-compiler` Merge + preflight, `verve-core`). |
-| `0.0.2` | Native UI kit (`verve-ui-kit`), OS integration (`verve-sys`), privileged supervisor (`verve-service`), and `verve-app` shell + tray + `UiStore` bridge + `rust-i18n` bilingual localization (`zh-CN` / `en-US`). |
-| **`0.0.3`** | **First daily-usable milestone (P0 core):** Overview, Proxies, Profiles, essential Network & Appearance Settings, system proxy, and TUN mode. |
-| `0.0.4` | Native `verve-editor` (YAML/JS + diagnostics), QuickJS override sandbox, Activity center (Connections + one-click Add Rule, Rules, Logs), and Proxy/Rule Providers. |
-| `0.0.5` | `verve-sync` (local encrypted archive & WebDAV), DNS override dual-mode, GeoData updates, and full Settings coverage. |
-| `0.0.6` | Global hotkeys, on-demand exit IP lookup, external TCP controller (opt-in), closed connection history, sanitized diagnostics export, and Windows performance & polish (cold start, closed-window memory release, 10k+ rules/connections virtual lists). |
-| **`0.1.0`** | **First stable-contract milestone (Windows-only):** Lock `verve-config` forward migration guarantees and freeze the `verve-protocol` v1 IPC contract on Windows (macOS/Linux targets, installer signing, and automated release publishing deferred post-`0.1.0`). |
-| **`0.2.0`** | **End-to-end reliability overhaul & Privileged Service v2:** Upgrade `verve-protocol` to v2, unify `verve-service` with runtime staging and legacy migration, switch Windows system proxy to native WinINET, harden compiler YAML/DNS/TUN invariants, and enforce full UI state truthfulness. |
+1. Download `Verve-<version>-windows-x64-setup.exe` from the [latest release](https://github.com/wangdiandao/verve/releases/latest).
+2. Optionally verify it against `SHA256SUMS.txt` from the same release.
+3. Run the installer. Verve installs into `Program Files` and registers the `clash://` link handler.
 
-## Project documentation
+Later versions are offered in the app and installed after checksum verification.
+
+## Getting started
+
+1. Open **Profiles**, paste your subscription URL and select **Import**.
+2. Activate the profile. The kernel starts automatically.
+3. On **Overview**, turn on **System Proxy** for browsers and most apps, or **TUN** to capture all traffic.
+4. Pick nodes on **Proxies** and switch between **Rule**, **Global** and **Direct** mode as needed.
+
+### TUN mode
+
+TUN needs administrator rights to create a virtual network adapter. Install the small `verve-service` background service once under **Settings → Network & Takeover** (Windows asks for permission), then turn on **TUN**. Verve itself keeps running as a normal user.
+
+### Troubleshooting
+
+- **"Port is already in use"**: another proxy client (for example Clash Verge Rev) is using the same mixed port. Quit it, or change the port under **Settings → Network & Takeover**.
+- **Subscription fails to update**: check the URL in a browser. If the provider returns share links instead of a Clash/Mihomo config, request the Clash subscription format from your provider.
+- **No internet after a crash**: start Verve again and it restores the original system proxy automatically, or turn off the proxy in Windows Settings.
+- Logs are stored in `%LOCALAPPDATA%\Verve\Verve\data\logs`; **Settings → Data & Maintenance** can export a sanitized diagnostics bundle for bug reports.
+
+## Building from source
+
+Install the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and Visual Studio Build Tools (Desktop development with C++), then:
+
+```powershell
+./scripts/fetch-mihomo.ps1
+cargo run -p verve-app
+```
+
+See the [development guide](docs/development.md) for checks, tests and packaging.
+
+## Documentation
 
 - [Documentation index](docs/index.md)
-- [System architecture](docs/architecture.md)
-- [Product design and feature audit](docs/design.md)
-- [Development guide](docs/development.md)
-- [Versioning and releases](docs/release.md)
-- [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
 
 ## License
 
-Verve is planned under **GPL-3.0-or-later**.
+Verve is licensed under [GPL-3.0-or-later](LICENSE). Mihomo is a separate project distributed under its own license.
