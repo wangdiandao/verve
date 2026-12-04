@@ -207,7 +207,11 @@ fn collect_checked_dir_segments(dir: &Path) -> Vec<PathBuf> {
 
     // Outside `%ProgramData%\Verve`: check `dir` and any parent segments down from the nearest
     // existing root (excluding `%TEMP%` itself and drive roots so system mounts aren't false-positived).
-    let temp_norm = normalize_windows_path(&std::env::temp_dir());
+    // `std::env::temp_dir()` ends with a separator on Windows (`GetTempPath2W`), while
+    // `Path::parent()` never does: compare without trailing separators.
+    let temp_norm = normalize_windows_path(&std::env::temp_dir())
+        .trim_end_matches('\\')
+        .to_owned();
     let mut cur = Some(dir);
     while let Some(p) = cur {
         if p.parent().is_none() {
@@ -324,7 +328,8 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
             ));
         }
 
-        if !segment.exists() {
+        let pre_existing = segment.exists();
+        if !pre_existing {
             let wide = wide_null(segment.as_os_str());
             let mut sa = sd.security_attributes();
             // SAFETY: `wide` is NUL-terminated UTF-16 and `sa` points to a live descriptor.
@@ -337,8 +342,10 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
             }
         }
 
-        // Re-verify after creation/existence check and ALWAYS enforce protected DACL on pre-existing
-        // or newly created segments (fail closed).
+        // Re-verify after creation/existence check. Under `%ProgramData%\Verve` ALWAYS enforce the
+        // protected DACL on every pre-existing or newly created segment (fail closed). Elsewhere
+        // only harden `dir` itself and segments created here: never rewrite (and recursively
+        // propagate) DACLs on pre-existing ancestors such as a user profile or `C:\Windows`.
         if is_reparse_or_symlink(segment) || !segment.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -348,7 +355,9 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
                 ),
             ));
         }
-        apply_protected_dacl(segment)?;
+        if under_program_data || !pre_existing || segment.as_path() == dir {
+            apply_protected_dacl(segment)?;
+        }
     }
 
     Ok(())
@@ -1747,4 +1756,28 @@ fn run_service_inner() -> Result<(), CliError> {
 
     server_result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_segments_for_temp_paths_stop_below_the_temp_directory() {
+        let temp = std::env::temp_dir();
+        let nested = temp.join("verve-segments-test").join("kernel");
+        let segments = collect_checked_dir_segments(&nested);
+        assert_eq!(
+            segments,
+            vec![temp.join("verve-segments-test"), nested.clone()],
+            "only segments strictly below %TEMP% may be hardened"
+        );
+        let temp_trimmed = normalize_windows_path(&temp)
+            .trim_end_matches('\\')
+            .to_owned();
+        for segment in &segments {
+            assert!(normalize_windows_path(segment).starts_with(&temp_trimmed));
+            assert_ne!(normalize_windows_path(segment), temp_trimmed);
+        }
+    }
 }

@@ -252,6 +252,19 @@ impl SecurityPolicy {
         #[cfg(windows)]
         crate::platform::sweep_displaced_binaries(kernel_dir);
 
+        let dest = kernel_dir.join(KERNEL_SNAPSHOT_FILE_NAME);
+
+        // Fast path: when the protected snapshot already holds exactly the source bytes, keep it
+        // instead of rewriting the executable (and having antivirus re-scan it) on every start.
+        // Safety does not depend on the source: the digest checked below is the digest of the
+        // protected file that is actually executed.
+        if let Ok(existing) = compute_sha256_hex(&dest)
+            && compute_sha256_hex(source).is_ok_and(|current| current == existing)
+        {
+            self.check_pinned_digest(source, &existing)?;
+            return Ok(dest);
+        }
+
         let seq = SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = kernel_dir.join(format!(
             ".{KERNEL_SNAPSHOT_FILE_NAME}.{}.{seq}.tmp",
@@ -265,21 +278,11 @@ impl SecurityPolicy {
             }
         };
 
-        if !self.allowed_sha256_hex.is_empty()
-            && !self
-                .allowed_sha256_hex
-                .iter()
-                .any(|allowed| allowed.trim().eq_ignore_ascii_case(&digest))
-        {
+        if let Err(err) = self.check_pinned_digest(source, &digest) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(ValidationError::untrusted_binary(format!(
-                "kernel binary '{}' has SHA-256 {digest}, which is not approved by this service installation ({} pinned digest(s)). The Mihomo binary changed after the service was installed (for example after a kernel update); re-run the service install / repair from Verve to approve the new binary (requires administrator approval)",
-                source.display(),
-                self.allowed_sha256_hex.len()
-            )));
+            return Err(err);
         }
 
-        let dest = kernel_dir.join(KERNEL_SNAPSHOT_FILE_NAME);
         if let Err(err) = install_snapshot(&tmp_path, &dest) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(ValidationError::internal(format!(
@@ -294,6 +297,23 @@ impl SecurityPolicy {
             "staged verified kernel snapshot"
         );
         Ok(dest)
+    }
+
+    /// Rejects `digest` (of the protected snapshot) when pins are configured and none matches.
+    fn check_pinned_digest(&self, source: &Path, digest: &str) -> Result<(), ValidationError> {
+        if self.allowed_sha256_hex.is_empty()
+            || self
+                .allowed_sha256_hex
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(digest))
+        {
+            return Ok(());
+        }
+        Err(ValidationError::untrusted_binary(format!(
+            "kernel binary '{}' has SHA-256 {digest}, which is not approved by this service installation ({} pinned digest(s)). The Mihomo binary changed after the service was installed (for example after a kernel update); re-run the service install / repair from Verve to approve the new binary (requires administrator approval)",
+            source.display(),
+            self.allowed_sha256_hex.len()
+        )))
     }
 }
 
@@ -586,6 +606,18 @@ mod tests {
             .expect("matching trusted binary must be snapshotted");
         assert_eq!(snapshot, kernel_dir.join(KERNEL_SNAPSHOT_FILE_NAME));
         assert_eq!(compute_sha256_hex(&snapshot).unwrap(), expected_hex);
+
+        // An unchanged source reuses the existing snapshot instead of rewriting the executable.
+        let first_mtime = std::fs::metadata(&snapshot).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let again = good_policy
+            .snapshot_kernel(&validated.bin_path, &kernel_dir)
+            .expect("unchanged binary must be reused");
+        assert_eq!(again, snapshot);
+        assert_eq!(
+            std::fs::metadata(&snapshot).unwrap().modified().unwrap(),
+            first_mtime
+        );
 
         // Swapping the source after the snapshot never changes what would be executed.
         std::fs::write(&bin_path, b"malicious-swap").unwrap();
