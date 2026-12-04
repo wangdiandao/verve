@@ -47,6 +47,16 @@ pub trait ProxyKernel: Send + Sync + 'static {
         async { Ok(()) }
     }
 
+    /// Reports whether the running kernel actually has its TUN device up (for example Mihomo's
+    /// `GET /configs` → `tun.enable`, which Mihomo resets to `false` when creating the device
+    /// fails).
+    ///
+    /// Returns `Ok(None)` when the kernel cannot report live TUN state; callers then fall back to
+    /// the configured intent. Kernels that do not override this method return `Ok(None)`.
+    fn fetch_tun_active(&self) -> impl Future<Output = Result<Option<bool>, KernelError>> + Send {
+        async { Ok(None) }
+    }
+
     /// Fetches the current proxy group and outbound node topology.
     fn fetch_proxies(&self) -> impl Future<Output = Result<ProxyTopology, KernelError>> + Send;
 

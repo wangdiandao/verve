@@ -62,6 +62,11 @@ pub enum CoreError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// TUN mode was requested but the running kernel reports that its TUN device is not up
+    /// (for example missing privileges or a conflicting TUN adapter).
+    #[error("{0}")]
+    TunUnavailable(String),
+
     /// Coordinator command channel or reply channel closed before completing the request.
     #[error("coordinator command channel closed")]
     ChannelClosed,

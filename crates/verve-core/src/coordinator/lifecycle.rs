@@ -27,6 +27,22 @@ pub(super) const WATCHDOG_IPC_FAILURE_THRESHOLD: u32 = 3;
 /// Per-probe fallback timeout when checking Mihomo's control plane during a service IPC hiccup.
 const WATCHDOG_CONTROL_PLANE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum time to wait for Mihomo to report its TUN device up after a fresh kernel start.
+///
+/// Mihomo serves its controller concurrently with applying the initial config, so `GET /configs`
+/// can briefly report `tun.enable == false` before the device has been created.
+const TUN_START_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Poll interval while waiting for the TUN device after a fresh kernel start.
+const TUN_START_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Per-request timeout for live TUN state probes (`GET /configs`).
+const TUN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Common prefix of the actionable error published when TUN is requested but not actually up.
+pub(super) const TUN_UNAVAILABLE_PREFIX: &str =
+    "TUN mode is enabled but Mihomo could not create the TUN device";
+
 /// Hard total deadline for OS session-ending (logoff/shutdown) cleanup so Windows never kills the
 /// process before OS System Proxy is restored.
 const SESSION_ENDING_HARD_DEADLINE: Duration = Duration::from_secs(2);
@@ -161,7 +177,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let kernel_version = self.kernel.fetch_version().await.ok().flatten();
         let started_at = now_unix_secs();
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
-        let tun_active = self.syncable.tun_enabled;
 
         // Publish running state BEFORE non-fatal initial topology refresh so a transient proxy
         // fetch error can never leave an orphaned running kernel invisible to the UI.
@@ -173,7 +188,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.kernel_version = kernel_version;
             runtime.kernel_started_at_unix_secs =
                 runtime.kernel_started_at_unix_secs.or(Some(started_at));
-            runtime.tun_enabled = tun_active;
             runtime.control_endpoint = Some(self.config.control_endpoint.clone());
             if is_service {
                 runtime.service_status = ServiceStatus::Available {
@@ -194,6 +208,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 "initial proxy topology refresh after kernel start failed (kernel remains running)"
             );
         }
+
+        // Publish the TUN switch from Mihomo's live state rather than the configured intent, so a
+        // device that could not be created (missing privileges, adapter conflict) never shows ON.
+        self.verify_live_tun_state(true).await;
 
         // Re-apply desired OS system proxy intent now that the kernel is ready to accept traffic.
         if self.syncable.system_proxy_enabled
@@ -344,6 +362,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         });
         self.clear_proxies_slice();
+        // If restoring the OS proxy failed it may still point at the dead port; show the truth so
+        // the user can switch it off.
+        self.publish_sysproxy_readback().await;
 
         if was_tun_active {
             flush_dns_cache_best_effort("stop_kernel").await;
@@ -468,6 +489,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             runtime.last_error = Some(loss_msg);
         });
+        self.publish_sysproxy_readback().await;
 
         if was_tun_active {
             flush_dns_cache_best_effort("watchdog_kernel_loss").await;
@@ -500,6 +522,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     "post-reload proxy topology refresh failed transiently; keeping applied config"
                 );
             }
+            // Mihomo applies `PUT /configs` synchronously, so the TUN state is final here.
+            self.verify_live_tun_state(false).await;
         } else if let Some(secret) = post_reload_secret {
             self.kernel.set_secret(secret);
         }
@@ -603,6 +627,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 running_pid: Some(pid),
             };
         });
+        // A clean restart re-creates the TUN device; wait for it like a fresh start.
+        self.verify_live_tun_state(true).await;
         Ok(pid)
     }
 
@@ -808,6 +834,107 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         stop_res
     }
 
+    /// Confirms the live TUN state with the running kernel and publishes it to
+    /// `RuntimeSlice::tun_enabled`.
+    ///
+    /// - TUN not requested or kernel stopped: publishes `false`.
+    /// - Kernel reports the device up (or cannot report live state): publishes `true`.
+    /// - Kernel reports the device down: publishes `false` plus an actionable `last_error` and
+    ///   returns that message. With `wait_for_device`, polls up to [`TUN_START_VERIFY_TIMEOUT`]
+    ///   first because Mihomo answers its controller before the initial config is fully applied.
+    ///
+    /// Probe failures (controller unreachable) keep the previously published value, except when
+    /// waiting after a fresh start where the configured intent is published as a fallback.
+    pub(super) async fn verify_live_tun_state(&mut self, wait_for_device: bool) -> Option<String> {
+        let requested = self.syncable.tun_enabled
+            && self.kernel_expected_running
+            && self.supervisor.is_running();
+        if !requested {
+            self.publish_tun_truth(false, None);
+            return None;
+        }
+
+        let deadline = tokio::time::Instant::now()
+            + if wait_for_device {
+                TUN_START_VERIFY_TIMEOUT
+            } else {
+                Duration::ZERO
+            };
+        let mut confirmed_down = false;
+        loop {
+            match tokio::time::timeout(TUN_PROBE_TIMEOUT, self.kernel.fetch_tun_active()).await {
+                Ok(Ok(Some(true) | None)) => {
+                    self.publish_tun_truth(true, None);
+                    return None;
+                }
+                Ok(Ok(Some(false))) => confirmed_down = true,
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "live TUN state probe failed");
+                }
+                Err(_) => {
+                    tracing::debug!("live TUN state probe timed out");
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(TUN_START_VERIFY_POLL_INTERVAL.min(deadline - now)).await;
+        }
+
+        if !confirmed_down {
+            if wait_for_device {
+                self.publish_tun_truth(true, None);
+            }
+            return None;
+        }
+
+        let message = self.tun_unavailable_message();
+        tracing::warn!(detail = %message, "kernel reports the TUN device is not up");
+        self.publish_tun_truth(false, Some(message.clone()));
+        Some(message)
+    }
+
+    /// Publishes `tun_enabled = live` only when something changed, attaching `error` as
+    /// `last_error` (or clearing a stale TUN-unavailable error once the device is confirmed up).
+    fn publish_tun_truth(&self, live: bool, error: Option<String>) {
+        let snapshot = self.snapshots.snapshot();
+        let runtime = &snapshot.runtime;
+        let clear_stale_tun_error = live
+            && runtime
+                .last_error
+                .as_deref()
+                .is_some_and(|err| err.starts_with(TUN_UNAVAILABLE_PREFIX));
+        let error_changed = error.is_some() && runtime.last_error != error;
+        if runtime.tun_enabled == live && !clear_stale_tun_error && !error_changed {
+            return;
+        }
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.tun_enabled = live;
+            if clear_stale_tun_error {
+                runtime.last_error = None;
+            }
+            if let Some(error) = error {
+                runtime.last_error = Some(error);
+            }
+        });
+    }
+
+    /// Builds an actionable explanation for a TUN device that Mihomo failed to create.
+    pub(super) fn tun_unavailable_message(&self) -> String {
+        let privileged = matches!(self.supervisor, KernelSupervisor::Service(_))
+            || verve_sys::is_process_elevated();
+        if privileged {
+            format!(
+                "{TUN_UNAVAILABLE_PREFIX}; check the kernel log for the TUN error (for example a conflicting TUN adapter, VPN, or driver)"
+            )
+        } else {
+            format!(
+                "{TUN_UNAVAILABLE_PREFIX}: it requires the Verve Privileged Service (install it in Settings) or running Verve with administrator/root privileges"
+            )
+        }
+    }
+
     pub(super) async fn wait_for_control_plane(&mut self) -> Result<ProxyTopology, CoreError> {
         let deadline = tokio::time::Instant::now() + self.config.startup_timeout;
         let mut backoff = Duration::from_millis(25);
@@ -929,13 +1056,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     /// Runs WinINET / OS system proxy enable on a blocking thread so `run_loop` never stalls.
+    ///
+    /// On failure the live OS proxy is read back and published so the switch reflects reality.
     pub(super) async fn apply_os_sysproxy_enabled(&mut self) -> Result<(), CoreError> {
         let bypass = self.effective_bypass_list();
         let port = self.syncable.mixed_port;
         let manager = self.sysproxy_manager.clone();
-        tokio::task::spawn_blocking(move || manager.enable("127.0.0.1", port, &bypass))
+        let res = tokio::task::spawn_blocking(move || manager.enable("127.0.0.1", port, &bypass))
             .await
-            .map_err(|_| CoreError::ChannelClosed)??;
+            .map_err(|_| CoreError::ChannelClosed)
+            .and_then(|res| res.map_err(CoreError::from));
+        if let Err(err) = res {
+            if let Some(live) = self.read_os_sysproxy_routes_to_verve().await {
+                self.publish_sysproxy_truth(live);
+            }
+            return Err(err);
+        }
         self.sysproxy_applied = true;
         self.last_sysproxy_guard_check = Instant::now();
         self.snapshots.publish_runtime(|runtime| {

@@ -111,10 +111,16 @@ pub struct RuntimeSlice {
     pub active_profile_name: Option<String>,
     /// Combined HTTP/SOCKS5 inbound listening port (`mixed-port`).
     pub mixed_port: u16,
-    /// Whether OS system proxy takeover is enabled.
+    /// Whether the host OS proxy currently routes through Verve (read back from the OS, not the
+    /// persisted intent in `SyncableConfig::system_proxy_enabled`).
     pub system_proxy_enabled: bool,
-    /// Whether TUN virtual interface capture is enabled.
+    /// Whether the running kernel actually has its TUN device up (confirmed via the kernel
+    /// control plane, not the persisted intent in `SyncableConfig::tun_enabled`).
     pub tun_enabled: bool,
+    /// User-supplied system proxy bypass entries that the host OS proxy cannot express and are
+    /// therefore ignored when applying the takeover (for example IPv6 CIDR on Windows).
+    #[serde(default)]
+    pub sysproxy_bypass_dropped: Vec<String>,
     /// Active control-plane IPC endpoint, if configured.
     pub control_endpoint: Option<ControlEndpoint>,
     /// Last probed availability status of the privileged `verve-service` daemon.
@@ -163,6 +169,7 @@ impl Default for RuntimeSlice {
             mixed_port: defaults.mixed_port,
             system_proxy_enabled: false,
             tun_enabled: false,
+            sysproxy_bypass_dropped: Vec::new(),
             control_endpoint: None,
             service_status: ServiceStatus::Unknown,
             service_version: None,

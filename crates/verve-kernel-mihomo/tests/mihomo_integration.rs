@@ -162,6 +162,11 @@ async fn handle_http_request(
     let (status, json_body): (StatusCode, String) = match (method.as_str(), path_and_query.as_str())
     {
         ("GET", "/version") => (StatusCode::OK, r#"{"meta":true,"version":"v1.19.33"}"#.into()),
+        ("GET", "/configs") => (
+            StatusCode::OK,
+            r#"{"mixed-port":7897,"mode":"rule","tun":{"enable":true,"device":"Mihomo","stack":"mixed"}}"#
+                .into(),
+        ),
         ("PATCH", "/configs") => {
             let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
             if let Some(mode) = val.get("mode").and_then(|v| v.as_str()) {
@@ -554,6 +559,14 @@ async fn mock_ipc_rest_control_plane_round_trip() {
         .expect("set_mode succeeds");
     assert_eq!(state.lock().expect("lock").mode, "global");
 
+    assert_eq!(
+        kernel
+            .fetch_tun_active()
+            .await
+            .expect("GET /configs succeeds"),
+        Some(true)
+    );
+
     let cfg_path = Path::new("/tmp/verve-active.yaml");
     kernel
         .reload_config(cfg_path)
@@ -900,6 +913,13 @@ rules:
             .await
             .map_err(|err| format!("fetch_rules failed: {err}"))?;
         assert!(!rules.rules.is_empty());
+
+        // The preflight config does not enable TUN, so real Mihomo must report it down.
+        let tun_active = kernel
+            .fetch_tun_active()
+            .await
+            .map_err(|err| format!("fetch_tun_active failed: {err}"))?;
+        assert_eq!(tun_active, Some(false));
 
         kernel
             .set_mode(ProxyMode::Direct)

@@ -19,9 +19,9 @@ use verve_kernel::{
 
 use crate::preflight;
 use crate::schema::{
-    DelayResponse, ErrorMessageResponse, PatchModeRequest, ProxiesResponse, ProxyProvidersResponse,
-    ReloadConfigRequest, RuleProvidersResponse, RulesResponse, SelectProxyRequest, VersionResponse,
-    into_rule_snapshot, parse_telemetry_frame,
+    ConfigsResponse, DelayResponse, ErrorMessageResponse, PatchModeRequest, ProxiesResponse,
+    ProxyProvidersResponse, ReloadConfigRequest, RuleProvidersResponse, RulesResponse,
+    SelectProxyRequest, VersionResponse, into_rule_snapshot, parse_telemetry_frame,
 };
 use crate::transport::{
     HttpResponse, IpcStream, encode_segment, open_websocket, send_http_request,
@@ -358,6 +358,18 @@ impl ProxyKernel for MihomoKernel {
 
     async fn set_mode(&self, mode: ProxyMode) -> Result<(), KernelError> {
         MihomoKernel::set_mode(self, mode).await
+    }
+
+    async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {
+        let raw: ConfigsResponse = self
+            .request_json(
+                Method::GET,
+                "/configs",
+                None::<&()>,
+                self.config.request_timeout,
+            )
+            .await?;
+        Ok(Some(raw.tun.is_some_and(|tun| tun.enable)))
     }
 
     async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
