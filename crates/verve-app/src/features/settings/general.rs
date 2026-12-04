@@ -344,9 +344,18 @@ impl SettingsView {
         self.general.seed_hex_error = None;
         self.general.dirty.seed_hex = false;
 
-        self.commands.set_theme_seed_color(seed_argb);
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        // Confirm only after the seed color was actually persisted.
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |_| {
+                match commands.request_set_theme_seed_color(seed_argb).await {
+                    Ok(()) => {
+                        commands.notify_info(rust_i18n::t!("settings.saved_toast").into_owned())
+                    }
+                    Err(err) => commands.notify_error(err.to_string()),
+                }
+            })
+            .detach();
         cx.notify();
     }
 

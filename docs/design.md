@@ -31,7 +31,7 @@ Priority tiers:
 | Global hotkeys (System Proxy / TUN / Mode / Toggle Window) | **P2** | Restricted to 4–5 core actions; drop obscure actions like reactivate profile. |
 | Exit confirmation dialog | **P2** | Optional on tray quit; window close defaults to minimize-to-tray. |
 | Sidebar icon modes (monochrome / colorful / hidden) | **Drop** | Breaks M3 visual hierarchy; use consistent M3 icon styling. |
-| 4-corner snackbar notification placement | **Drop** | Fixed bottom-right Snackbar. |
+| 4-corner snackbar notification placement | **Drop** | Fixed bottom-right Snackbar; errors raised while the window is closed (for example tray actions) are kept in a bounded ring buffer and the latest few are replayed, de-duplicated, when the window reopens. |
 | Lightweight mode toggle + idle timer + confirm modal | **Drop** | **Legacy WebView workaround**; native GPUI window teardown frees rendering resources automatically. |
 | Global settings full-text search modal (`SettingsSearch`) | **Drop** | Streamlined 4-category settings require no dedicated search index. |
 | Custom 3-state tray icon image uploader / inline tray proxy group mode | **Drop** | Ship crisp built-in 3-state tray icons (Idle / SysProxy / TUN). |
@@ -174,7 +174,7 @@ flowchart LR
 ### 3. Page specifications
 
 1. **Overview**: Balanced 2-column responsive dashboard (collapses to 1 column on narrow windows) keeping the Live Traffic chart above the fold at `1080×720`:
-   - *Network & Mode Control Card*: `Rule` / `Global` / `Direct` shrink-wrapped segmented control, `System Proxy` & `TUN` switches (with service readiness state), compact 1-row Terminal Proxy copy bar (`Zsh` default on macOS, `PowerShell` on Windows).
+   - *Network & Mode Control Card*: `Rule` / `Global` / `Direct` shrink-wrapped segmented control, `System Proxy` & `TUN` switches (with service readiness state; both reflect the live OS proxy / kernel TUN device read back by the core, never just the saved intent, and a TUN device that cannot be created stays OFF with an actionable error), compact 1-row Terminal Proxy copy bar (`Zsh` default on macOS, `PowerShell` on Windows).
    - *Active Profile & Quick Switch Card*: Active profile dropdown switcher, one-click refresh, quota bar & expiry, primary proxy group active node & delay.
    - *Live Traffic Card*: Instant throughput, session totals, smooth Canvas chart (`1m` / `5m`).
    - *Footer Status Strip*: Kernel version, mixed port, uptime, restart/start/stop controls, on-demand exit IP button.

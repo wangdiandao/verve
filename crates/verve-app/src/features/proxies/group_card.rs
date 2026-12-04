@@ -251,11 +251,21 @@ impl ProxiesView {
                 symbol_icon(Symbol::UNDO),
             )
             .size(ControlSize::ExtraSmall)
-            .on_activate(move |_, _| {
-                unfix_cmd.unfix_proxy(unfix_group.clone());
-                unfix_cmd.notify_info(
-                    rust_i18n::t!("proxies.unfix_toast", group = unfix_group.as_str()).into_owned(),
-                );
+            .on_activate(move |window, cx| {
+                // Only confirm once the kernel actually cleared the pin.
+                let commands = unfix_cmd.clone();
+                let group = unfix_group.clone();
+                window
+                    .spawn(cx, async move |_| {
+                        match commands.request_unfix_proxy(group.clone()).await {
+                            Ok(()) => commands.notify_info(
+                                rust_i18n::t!("proxies.unfix_toast", group = group.as_str())
+                                    .into_owned(),
+                            ),
+                            Err(err) => commands.notify_error(err.to_string()),
+                        }
+                    })
+                    .detach();
             })
         });
 

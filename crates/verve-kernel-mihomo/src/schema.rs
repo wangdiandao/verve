@@ -25,6 +25,21 @@ pub(crate) struct ErrorMessageResponse {
     pub(crate) message: Option<String>,
 }
 
+/// Subset of Mihomo `GET /configs` used to confirm live runtime state.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ConfigsResponse {
+    #[serde(default)]
+    pub(crate) tun: Option<TunConfigsResponse>,
+}
+
+/// Live TUN listener state from `GET /configs` (`tun.enable` is reset to `false` by Mihomo when
+/// creating the TUN device fails).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TunConfigsResponse {
+    #[serde(default)]
+    pub(crate) enable: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ReloadConfigRequest<'a> {
     pub(crate) path: &'a str,
@@ -631,6 +646,23 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configs_response_reports_live_tun_state() {
+        let up: ConfigsResponse = serde_json::from_str(
+            r#"{"port":0,"mixed-port":7897,"tun":{"enable":true,"device":"Mihomo","stack":"mixed"}}"#,
+        )
+        .unwrap();
+        assert!(up.tun.is_some_and(|tun| tun.enable));
+
+        // Mihomo resets `tun.enable` to false when creating the device fails.
+        let failed: ConfigsResponse =
+            serde_json::from_str(r#"{"mixed-port":7897,"tun":{"enable":false}}"#).unwrap();
+        assert!(!failed.tun.is_some_and(|tun| tun.enable));
+
+        let absent: ConfigsResponse = serde_json::from_str(r#"{"mixed-port":7897}"#).unwrap();
+        assert!(absent.tun.is_none());
+    }
 
     #[test]
     fn maps_proxies_groups_nodes_and_sorts_deterministically() {

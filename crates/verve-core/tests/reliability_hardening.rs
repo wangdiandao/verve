@@ -46,6 +46,8 @@ struct ReliabilityKernelState {
     delay_gate: Option<watch::Receiver<bool>>,
     delay_started: Option<watch::Sender<bool>>,
     delays: Mutex<BTreeMap<String, Result<u16, String>>>,
+    /// Live TUN state reported by `fetch_tun_active` (`None` = kernel cannot report it).
+    tun_active: Mutex<Option<bool>>,
 }
 
 #[derive(Clone)]
@@ -92,6 +94,7 @@ impl ReliabilityMockKernel {
                 delay_gate: None,
                 delay_started: None,
                 delays: Mutex::new(delays),
+                tun_active: Mutex::new(None),
             }),
         }
     }
@@ -109,6 +112,7 @@ impl ReliabilityMockKernel {
             delay_gate: Some(delay_gate),
             delay_started: Some(delay_started),
             delays: Mutex::new(base.state.delays.lock().unwrap().clone()),
+            tun_active: Mutex::new(None),
         };
         inner
             .delays
@@ -147,6 +151,10 @@ impl ProxyKernel for ReliabilityMockKernel {
 
     async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
         Ok(self.state.topology.lock().unwrap().clone())
+    }
+
+    async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {
+        Ok(*self.state.tun_active.lock().unwrap())
     }
 
     async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
@@ -823,6 +831,216 @@ async fn sysproxy_guard_default_bypass_wake_recovery_and_tun_coexistence() {
     assert!(handle.snapshot().runtime.tun_enabled);
     assert!(!handle.snapshot().runtime.system_proxy_enabled);
     assert!(!sysproxy_backend.snapshot().enable);
+
+    handle.shutdown().await.unwrap();
+}
+
+async fn spawn_truthfulness_coordinator(
+    dir: &Path,
+    session: &str,
+    kernel: Arc<ReliabilityMockKernel>,
+    sysproxy_backend: &InMemorySystemProxyBackend,
+) -> verve_core::CoordinatorHandle<ReliabilityMockKernel> {
+    let dummy_bin = create_dummy_file(dir, "dummy-mihomo.bin", b"fake-mihomo-binary");
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let cfg_mgr = ConfigManager::open(dir).expect("config manager");
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+
+    let handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            format!("pipe://{session}"),
+        )),
+        kernel,
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session(session),
+            kernel_binary_path: Some(dummy_bin),
+            kernel_watchdog_interval: Duration::from_millis(30),
+            sysproxy_guard_interval_override: Some(Duration::from_millis(40)),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    handle
+        .bus()
+        .import_local_profile(
+            "p1",
+            "P1",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cond() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+#[tokio::test]
+async fn system_proxy_switch_reads_back_os_state_when_guard_is_disabled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let mut handle =
+        spawn_truthfulness_coordinator(dir.path(), "sysproxy-readback", kernel, &sysproxy_backend)
+            .await;
+
+    handle.bus().start_kernel().await.unwrap();
+    handle.bus().set_sysproxy_guard(false, None).await.unwrap();
+    handle.bus().set_system_proxy(true).await.unwrap();
+    assert!(handle.snapshot().runtime.system_proxy_enabled);
+
+    // Another app (or the user) points the OS proxy elsewhere while the guard is off.
+    let foreign = SystemProxySnapshot {
+        enable: true,
+        host: "10.0.0.9".into(),
+        port: 9999,
+        bypass: String::new(),
+    };
+    sysproxy_backend.apply(&foreign).unwrap();
+
+    assert!(
+        wait_until(|| !handle.snapshot().runtime.system_proxy_enabled).await,
+        "switch must follow the OS read-back even with the guard disabled"
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        sysproxy_backend.snapshot(),
+        foreign,
+        "guard disabled: Verve must not re-apply its takeover"
+    );
+    assert!(
+        handle.snapshot().settings.syncable.system_proxy_enabled,
+        "the persisted intent is kept"
+    );
+
+    // Takeover was relinquished, so stopping the kernel must not clobber the newer OS proxy.
+    handle.bus().stop_kernel().await.unwrap();
+    assert_eq!(sysproxy_backend.snapshot(), foreign);
+    assert!(!handle.snapshot().runtime.system_proxy_enabled);
+
+    // The intent is re-applied on the next start.
+    handle.bus().start_kernel().await.unwrap();
+    let applied = sysproxy_backend.snapshot();
+    assert!(applied.enable && applied.port == 7897);
+    assert!(handle.snapshot().runtime.system_proxy_enabled);
+
+    // Turning the switch off really turns the OS proxy off and the read-back agrees.
+    handle.bus().set_system_proxy(false).await.unwrap();
+    assert!(!handle.snapshot().runtime.system_proxy_enabled);
+    let after = sysproxy_backend.snapshot();
+    assert!(!(after.enable && after.port == 7897));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tun_switch_reflects_live_kernel_tun_state_and_reverts_intent_on_device_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let mut handle = spawn_truthfulness_coordinator(
+        dir.path(),
+        "tun-truth",
+        Arc::clone(&kernel),
+        &sysproxy_backend,
+    )
+    .await;
+
+    handle.bus().start_kernel().await.unwrap();
+    handle.bus().set_system_proxy(true).await.unwrap();
+    handle
+        .bus()
+        .set_auto_disable_sysproxy_on_tun(true)
+        .await
+        .unwrap();
+
+    // Mihomo cannot create the TUN device: the switch must stay OFF with an actionable error.
+    *kernel.state.tun_active.lock().unwrap() = Some(false);
+    let err = handle
+        .bus()
+        .set_tun_enabled(true)
+        .await
+        .expect_err("TUN must not report success when the device is not up");
+    assert!(matches!(err, CoreError::TunUnavailable(_)), "{err:?}");
+    assert!(err.to_string().contains("could not create the TUN device"));
+    let snap = handle.snapshot();
+    assert!(!snap.runtime.tun_enabled);
+    assert!(!snap.settings.syncable.tun_enabled, "intent is reverted");
+    assert!(
+        snap.runtime
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("TUN device"))
+    );
+    assert!(
+        snap.runtime.system_proxy_enabled && sysproxy_backend.snapshot().enable,
+        "auto-disable of the system proxy must not run when TUN failed"
+    );
+
+    // Device comes up: switch ON, stale TUN error cleared.
+    *kernel.state.tun_active.lock().unwrap() = Some(true);
+    handle.bus().set_tun_enabled(true).await.unwrap();
+    let snap = handle.snapshot();
+    assert!(snap.runtime.tun_enabled);
+    assert!(snap.runtime.last_error.is_none());
+
+    // Device disappears later: the periodic read-back turns the switch OFF.
+    *kernel.state.tun_active.lock().unwrap() = Some(false);
+    assert!(
+        wait_until(|| !handle.snapshot().runtime.tun_enabled).await,
+        "periodic read-back must publish the lost TUN device"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_custom_bypass_entries_are_surfaced_not_silently_dropped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let mut handle =
+        spawn_truthfulness_coordinator(dir.path(), "bypass-dropped", kernel, &sysproxy_backend)
+            .await;
+    assert!(handle.snapshot().runtime.sysproxy_bypass_dropped.is_empty());
+
+    let custom = vec!["*.corp.example".to_owned(), "fc00::/7".to_owned()];
+    let expected = verve_sys::resolve_sysproxy_bypass(&custom, false).dropped;
+    if cfg!(windows) {
+        assert_eq!(expected, vec!["fc00::/7".to_owned()]);
+    }
+    handle
+        .bus()
+        .update_network_settings(7897, false, false, custom)
+        .await
+        .expect("saving settings with unsupported entries still succeeds");
+    assert_eq!(handle.snapshot().runtime.sysproxy_bypass_dropped, expected);
+
+    handle
+        .bus()
+        .update_network_settings(7897, false, false, vec!["*.corp.example".to_owned()])
+        .await
+        .unwrap();
+    assert!(handle.snapshot().runtime.sysproxy_bypass_dropped.is_empty());
 
     handle.shutdown().await.unwrap();
 }

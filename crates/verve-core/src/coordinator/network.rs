@@ -7,10 +7,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use verve_compiler::{CompileDiagnostic, CompilerPipeline};
-use verve_config::{DnsConfig, ExternalControllerConfig, TunConfig};
+use verve_config::{DnsConfig, ExternalControllerConfig, SyncableConfig, TunConfig};
 use verve_kernel::{KernelError, KernelSupervisor, ProxyKernel, ProxyMode, ServiceIpcClient};
 use verve_sync::sha256_hex;
-use verve_sys::{collect_network_interfaces, effective_sysproxy_bypass, is_process_elevated};
+use verve_sys::{
+    SystemProxyBackend, SystemProxyState, collect_network_interfaces, is_process_elevated,
+    resolve_sysproxy_bypass,
+};
 
 use crate::commands::{KernelCommand, ServiceControlAction};
 use crate::coordinator::lifecycle::{flush_dns_cache_best_effort, precheck_mixed_port_available};
@@ -23,6 +26,10 @@ use crate::snapshot::ServiceStatus;
 
 /// Timeout for probing Mihomo health after OS wake or network change.
 const WAKE_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Interval between OS system proxy / live TUN read-backs while the kernel runs (independent of
+/// the System Proxy Guard re-apply interval). Reading WinINET / `GET /configs` is cheap.
+const RUNTIME_STATE_READBACK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Maximum duration to poll `verve-service` IPC readiness after elevated installation.
 const SERVICE_INSTALL_READY_POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -166,31 +173,129 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) fn effective_bypass_list(&self) -> Vec<String> {
-        effective_sysproxy_bypass(
+        resolve_sysproxy_bypass(
             &self.syncable.system_proxy_bypass,
             self.syncable.use_default_bypass,
         )
+        .entries
     }
 
-    /// Periodic System Proxy Guard check run from the coordinator watchdog tick.
-    pub(super) async fn check_sysproxy_guard_if_due(&mut self) {
-        if !self.syncable.sysproxy_guard_enabled
-            || !self.sysproxy_applied
-            || !self.kernel_expected_running
-            || !self.supervisor.is_running()
-        {
+    /// Publishes the custom bypass entries the host OS proxy cannot express (and therefore
+    /// ignores) so the UI can warn instead of letting them disappear silently.
+    fn publish_bypass_diagnostics(&self) {
+        let dropped = dropped_custom_bypass(&self.syncable);
+        if !dropped.is_empty() {
+            tracing::warn!(
+                ?dropped,
+                "system proxy bypass entries are not supported by the OS proxy and are ignored"
+            );
+        }
+        if self.snapshots.snapshot().runtime.sysproxy_bypass_dropped != dropped {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.sysproxy_bypass_dropped = dropped;
+            });
+        }
+    }
+
+    /// Periodic runtime-state reconciliation run from the coordinator watchdog tick.
+    ///
+    /// While the kernel runs, the OS system proxy and Mihomo's live TUN state are read back every
+    /// [`RUNTIME_STATE_READBACK_INTERVAL`] and published to `RuntimeSlice` regardless of whether
+    /// the System Proxy Guard is enabled; the guard only controls whether drift is re-applied
+    /// (on its own configurable interval).
+    pub(super) async fn reconcile_runtime_state_if_due(&mut self) {
+        if !self.kernel_expected_running || !self.supervisor.is_running() {
             return;
         }
 
-        let interval = self
+        let guard_interval = self
             .config
             .sysproxy_guard_interval_override
             .unwrap_or_else(|| Duration::from_secs(self.syncable.sysproxy_guard_interval_secs));
-        if self.last_sysproxy_guard_check.elapsed() < interval {
+        let readback_interval = self
+            .config
+            .sysproxy_guard_interval_override
+            .unwrap_or(RUNTIME_STATE_READBACK_INTERVAL);
+        let guard_due = self.syncable.sysproxy_guard_enabled
+            && self.sysproxy_applied
+            && self.last_sysproxy_guard_check.elapsed() >= guard_interval;
+        let readback_due = self.last_runtime_readback.elapsed() >= readback_interval;
+        if !guard_due && !readback_due {
             return;
         }
 
-        self.verify_sysproxy_guard_now().await;
+        self.reconcile_sysproxy_state(guard_due).await;
+        if readback_due {
+            self.verify_live_tun_state(false).await;
+        }
+    }
+
+    /// Optionally re-applies Verve's takeover on drift (`reapply`, System Proxy Guard), then reads
+    /// back the live OS proxy and publishes whether it actually routes through Verve.
+    ///
+    /// If the OS proxy was changed externally while the guard is disabled, Verve relinquishes
+    /// ownership (drops its takeover marker) so stopping the kernel never overwrites the
+    /// user's or another application's newer proxy settings.
+    pub(super) async fn reconcile_sysproxy_state(&mut self, reapply: bool) {
+        self.last_runtime_readback = Instant::now();
+        if reapply {
+            self.verify_sysproxy_guard_now().await;
+        }
+
+        let Some(live) = self.read_os_sysproxy_routes_to_verve().await else {
+            return;
+        };
+
+        if self.sysproxy_applied && !live && !self.syncable.sysproxy_guard_enabled {
+            tracing::warn!(
+                "OS system proxy was changed externally while System Proxy Guard is disabled; relinquishing Verve takeover"
+            );
+            self.sysproxy_applied = false;
+            if let Err(err) = std::fs::remove_file(self.sysproxy_manager.marker_path())
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(error = %err, "failed to remove system proxy takeover marker");
+            }
+        }
+
+        self.publish_sysproxy_truth(live);
+    }
+
+    /// Reads the live OS proxy on a blocking thread and reports whether it currently routes
+    /// through Verve's local `mixed_port`. Returns `None` when the OS state cannot be read.
+    pub(super) async fn read_os_sysproxy_routes_to_verve(&mut self) -> Option<bool> {
+        let manager = self.sysproxy_manager.clone();
+        let port = self.syncable.mixed_port;
+        match tokio::task::spawn_blocking(move || manager.backend().get_detailed()).await {
+            Ok(Ok(state)) => Some(os_proxy_routes_to_local_port(&state, port)),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "failed to read back OS system proxy state");
+                None
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "OS system proxy read-back task failed");
+                None
+            }
+        }
+    }
+
+    /// Publishes `RuntimeSlice::system_proxy_enabled = live` only when it changed.
+    pub(super) fn publish_sysproxy_truth(&self, live: bool) {
+        if self.snapshots.snapshot().runtime.system_proxy_enabled != live {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.system_proxy_enabled = live;
+            });
+        }
+    }
+
+    /// Reads back and publishes the OS proxy state after a takeover/restore attempt (used on both
+    /// success and failure paths so the switch never shows stale intent).
+    pub(super) async fn publish_sysproxy_readback(&mut self) {
+        if let Some(live) = self.read_os_sysproxy_routes_to_verve().await {
+            self.publish_sysproxy_truth(live);
+        } else {
+            self.publish_sysproxy_truth(self.sysproxy_applied);
+        }
     }
 
     /// Immediately verifies that host OS system proxy (including bypass list, PAC, and AutoDetect)
@@ -258,9 +363,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             // Recycle leased telemetry WebSockets so half-open pipes reconnect immediately.
             self.telemetry.reconnect_all();
 
-            if self.sysproxy_applied && self.syncable.sysproxy_guard_enabled {
-                self.verify_sysproxy_guard_now().await;
-            }
+            // Read back (and, with the guard enabled, re-apply) the OS proxy and confirm TUN so
+            // the switches reflect reality after sleep or a network change.
+            self.reconcile_sysproxy_state(
+                self.sysproxy_applied && self.syncable.sysproxy_guard_enabled,
+            )
+            .await;
+            self.verify_live_tun_state(false).await;
 
             if let Err(err) = self.refresh_proxies_internal().await {
                 tracing::debug!(
@@ -305,15 +414,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_set_system_proxy(&mut self, enabled: bool) -> Result<(), CoreError> {
-        if enabled {
+        let apply_res = if enabled {
             let _ = self.supervisor.refresh_running().await;
             if !self.supervisor.is_running() {
                 return Err(CoreError::Kernel(KernelError::NotRunning));
             }
-            self.apply_os_sysproxy_enabled().await?;
+            self.apply_os_sysproxy_enabled().await
         } else {
-            self.disable_os_sysproxy().await?;
-        }
+            match self.disable_os_sysproxy().await {
+                Ok(()) => self.clear_foreign_os_proxy_to_verve().await,
+                Err(err) => Err(err),
+            }
+        };
+
+        // Always publish the OS read-back so a failed (or partially applied) change never leaves
+        // the switch showing the requested intent.
+        self.publish_sysproxy_readback().await;
+        apply_res?;
 
         self.syncable.system_proxy_enabled = enabled;
         self.config_manager.save_syncable(&self.syncable)?;
@@ -321,6 +438,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
 
+        Ok(())
+    }
+
+    /// When disabling, also turns off an OS proxy that still routes through Verve's port without a
+    /// Verve takeover marker (for example set manually), so "off" is really off.
+    async fn clear_foreign_os_proxy_to_verve(&mut self) -> Result<(), CoreError> {
+        let manager = self.sysproxy_manager.clone();
+        let port = self.syncable.mixed_port;
+        tokio::task::spawn_blocking(move || {
+            let backend = manager.backend();
+            let state = backend.get_detailed()?;
+            if os_proxy_routes_to_local_port(&state, port) {
+                tracing::info!("turning off OS system proxy that still routes through Verve");
+                backend.apply_detailed(&SystemProxyState {
+                    enable: false,
+                    ..state
+                })?;
+            }
+            Ok::<(), verve_sys::SysError>(())
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
         Ok(())
     }
 
@@ -353,6 +492,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
 
+        self.publish_bypass_diagnostics();
         if bypass_changed && self.sysproxy_applied {
             self.apply_os_sysproxy_enabled().await?;
         }
@@ -503,7 +643,40 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.sync_supervisor_kind(self.local.service_mode_enabled);
         }
 
-        // Optional CVR coexistence policy: turn off OS system proxy when enabling TUN.
+        // Confirm the TUN device with the live kernel (start/reload paths above already waited
+        // for it). If Mihomo could not create it, revert the intent so the switch, tray and next
+        // start stay consistent, and surface an actionable error instead of a fake ON state.
+        if enabled && let Some(message) = self.verify_live_tun_state(false).await {
+            self.syncable.tun_enabled = false;
+            if let Some(active_id) = self.syncable.active_profile_id.clone()
+                && let Err(err) = self
+                    .compile_reload_and_refresh_active(&active_id, None)
+                    .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    "failed to reload kernel without TUN after TUN device creation failed"
+                );
+            }
+            self.config_manager.save_syncable(&self.syncable)?;
+            if switched_service_mode {
+                self.config_manager.save_local(&self.local)?;
+            }
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.tun_enabled = false;
+                runtime.last_error = Some(message.clone());
+            });
+            self.snapshots.publish_settings(|settings| {
+                settings.syncable = self.syncable.clone();
+                if switched_service_mode {
+                    settings.local = self.local.clone();
+                }
+            });
+            return Err(CoreError::TunUnavailable(message));
+        }
+
+        // Optional CVR coexistence policy: turn off OS system proxy when enabling TUN (only once
+        // TUN is confirmed up, so traffic is never left without either capture path).
         if enabled && self.syncable.auto_disable_sysproxy_on_tun && self.sysproxy_applied {
             if let Err(err) = self.disable_os_sysproxy().await {
                 tracing::warn!(
@@ -520,12 +693,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.config_manager.save_local(&self.local)?;
         }
 
-        let live_tun_enabled = self.supervisor.is_running() && self.syncable.tun_enabled;
         self.snapshots.publish_runtime(|runtime| {
-            runtime.tun_enabled = live_tun_enabled;
-            runtime.system_proxy_enabled = self.sysproxy_applied;
             runtime.last_error = None;
         });
+        self.publish_sysproxy_readback().await;
+        if !enabled {
+            self.verify_live_tun_state(false).await;
+        }
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
             if switched_service_mode {
@@ -586,6 +760,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_runtime(|runtime| {
             runtime.mixed_port = self.syncable.mixed_port;
         });
+        self.publish_bypass_diagnostics();
 
         if self.sysproxy_applied {
             self.apply_os_sysproxy_enabled().await?;
@@ -1023,6 +1198,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 }
 
+/// Returns the user-supplied bypass entries of `syncable` that the host OS proxy cannot express
+/// (built-in default presets are excluded; they are always expressible).
+pub(super) fn dropped_custom_bypass(syncable: &SyncableConfig) -> Vec<String> {
+    resolve_sysproxy_bypass(&syncable.system_proxy_bypass, false).dropped
+}
+
+/// Returns `true` when the OS proxy `state` actually routes traffic through a local listener on
+/// `port` (manual proxy enabled on a loopback host, not overridden by an active PAC script).
+pub(super) fn os_proxy_routes_to_local_port(state: &SystemProxyState, port: u16) -> bool {
+    if !state.enable || state.has_active_pac() || state.port != port {
+        return false;
+    }
+    let host = state
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Returns `true` when `binary_path` resides inside a standard non-user-writable OS install
 /// directory where `--trusted-dir` alone is safe and `--allow-sha256` pinning is unnecessary.
 pub(super) fn is_non_user_writable_install_dir(binary_path: &Path) -> bool {
@@ -1144,6 +1342,40 @@ pub(super) async fn probe_service_status_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_proxy_routes_to_local_port_requires_enabled_loopback_port_without_pac() {
+        let ours = SystemProxyState {
+            enable: true,
+            host: "127.0.0.1".into(),
+            port: 7897,
+            ..Default::default()
+        };
+        assert!(os_proxy_routes_to_local_port(&ours, 7897));
+        assert!(!os_proxy_routes_to_local_port(&ours, 7890));
+        for host in ["localhost", "::1", "[::1]"] {
+            let state = SystemProxyState {
+                host: host.into(),
+                ..ours.clone()
+            };
+            assert!(os_proxy_routes_to_local_port(&state, 7897), "{host}");
+        }
+        let disabled = SystemProxyState {
+            enable: false,
+            ..ours.clone()
+        };
+        assert!(!os_proxy_routes_to_local_port(&disabled, 7897));
+        let foreign = SystemProxyState {
+            host: "10.0.0.9".into(),
+            ..ours.clone()
+        };
+        assert!(!os_proxy_routes_to_local_port(&foreign, 7897));
+        let pac = SystemProxyState {
+            auto_config_url: Some("http://corp/proxy.pac".into()),
+            ..ours
+        };
+        assert!(!os_proxy_routes_to_local_port(&pac, 7897));
+    }
 
     #[test]
     fn non_user_writable_install_dir_handles_verbatim_prefix_and_rejects_temp() {

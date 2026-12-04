@@ -24,10 +24,41 @@ pub struct ToastNotification {
     pub is_error: bool,
 }
 
+/// Number of most recent error messages / toasts retained while no window drains them (for
+/// example while the app lives only in the tray). Older entries are evicted first.
+pub const NOTIFICATION_BACKLOG_CAPACITY: usize = 32;
+
+/// Maximum number of backlog toasts replayed when a window (re)opens.
+pub const TOAST_REPLAY_LIMIT: usize = 3;
+
+/// Coalesces a toast backlog accumulated while no window was open: removes duplicate messages
+/// (keeping the most recent occurrence) and keeps only the latest [`TOAST_REPLAY_LIMIT`] entries
+/// in their original order.
+pub fn coalesce_toast_backlog(backlog: Vec<ToastNotification>) -> Vec<ToastNotification> {
+    let mut kept: Vec<ToastNotification> = Vec::new();
+    for toast in backlog.into_iter().rev() {
+        if kept
+            .iter()
+            .any(|seen| seen.message == toast.message && seen.is_error == toast.is_error)
+        {
+            continue;
+        }
+        kept.push(toast);
+        if kept.len() == TOAST_REPLAY_LIMIT {
+            break;
+        }
+    }
+    kept.reverse();
+    kept
+}
+
 /// Clonable command dispatcher used by GPUI views and the tray controller.
 ///
 /// Spawns async [`CommandBus`] invocations onto the Tokio runtime and forwards any
 /// returned [`CoreError`] message (or info notifications) to active shell snackbars.
+///
+/// Notification channels are bounded ring buffers: when full, the oldest entry is evicted so the
+/// latest failures (for example from tray actions while the window is hidden) are never lost.
 #[derive(Clone)]
 pub struct CommandDispatcher {
     bus: CommandBus,
@@ -41,8 +72,8 @@ pub struct CommandDispatcher {
 impl CommandDispatcher {
     /// Creates a new [`CommandDispatcher`] bound to `bus` and `tokio`.
     pub fn new(bus: CommandBus, tokio: tokio::runtime::Handle) -> Self {
-        let (error_tx, error_rx) = async_channel::bounded(32);
-        let (toast_tx, toast_rx) = async_channel::bounded(32);
+        let (error_tx, error_rx) = async_channel::bounded(NOTIFICATION_BACKLOG_CAPACITY);
+        let (toast_tx, toast_rx) = async_channel::bounded(NOTIFICATION_BACKLOG_CAPACITY);
         Self {
             bus,
             tokio,
@@ -65,7 +96,7 @@ impl CommandDispatcher {
 
     /// Emits a non-error informational/success toast notification to active shell snackbars.
     pub fn notify_info(&self, message: impl Into<String>) {
-        let _ = self.toast_tx.try_send(ToastNotification {
+        let _ = self.toast_tx.force_send(ToastNotification {
             message: message.into(),
             is_error: false,
         });
@@ -73,12 +104,7 @@ impl CommandDispatcher {
 
     /// Emits an error toast notification to active shell snackbars.
     pub fn notify_error(&self, message: impl Into<String>) {
-        let message = message.into();
-        let _ = self.error_tx.try_send(message.clone());
-        let _ = self.toast_tx.try_send(ToastNotification {
-            message,
-            is_error: true,
-        });
+        publish_error(&self.error_tx, &self.toast_tx, message.into());
     }
 
     /// Returns a reference to the underlying [`CommandBus`].
@@ -426,6 +452,16 @@ impl CommandDispatcher {
         self.spawn_unit("set_theme_seed_color", async move {
             bus.set_theme_seed_color(seed_argb).await
         });
+    }
+
+    /// Persists the optional dynamic-color seed ARGB on Tokio and awaits completion.
+    pub async fn request_set_theme_seed_color(
+        &self,
+        seed_argb: Option<u32>,
+    ) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.set_theme_seed_color(seed_argb).await })
+            .await
     }
 
     /// Persists `syncable.locale` (`"zh-CN"` or `"en-US"`).
@@ -1102,13 +1138,71 @@ impl CommandDispatcher {
         self.tokio.spawn(async move {
             if let Err(err) = fut.await {
                 tracing::warn!(command = label, error = %err, "coordinator command failed");
-                let message = err.to_string();
-                let _ = err_tx.try_send(message.clone());
-                let _ = toast_tx.try_send(ToastNotification {
-                    message,
-                    is_error: true,
-                });
+                publish_error(&err_tx, &toast_tx, err.to_string());
             }
         });
+    }
+}
+
+/// Pushes an error into both ring-buffered channels, evicting the oldest entry when full.
+fn publish_error(
+    error_tx: &async_channel::Sender<String>,
+    toast_tx: &async_channel::Sender<ToastNotification>,
+    message: String,
+) {
+    let _ = error_tx.force_send(message.clone());
+    let _ = toast_tx.force_send(ToastNotification {
+        message,
+        is_error: true,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toast(message: &str, is_error: bool) -> ToastNotification {
+        ToastNotification {
+            message: message.to_owned(),
+            is_error,
+        }
+    }
+
+    #[test]
+    fn coalesce_toast_backlog_keeps_latest_unique_entries() {
+        let backlog = vec![
+            toast("old error", true),
+            toast("tun failed", true),
+            toast("sysproxy failed", true),
+            toast("tun failed", true),
+            toast("kernel crashed", true),
+            toast("kernel crashed", true),
+        ];
+        assert_eq!(
+            coalesce_toast_backlog(backlog),
+            vec![
+                toast("sysproxy failed", true),
+                toast("tun failed", true),
+                toast("kernel crashed", true),
+            ]
+        );
+        assert_eq!(
+            coalesce_toast_backlog(vec![toast("imported", false)]),
+            vec![toast("imported", false)]
+        );
+        assert!(coalesce_toast_backlog(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn notification_channels_evict_oldest_instead_of_dropping_latest() {
+        let (tx, rx) = async_channel::bounded::<String>(2);
+        let (toast_tx, toast_rx) = async_channel::bounded::<ToastNotification>(2);
+        for msg in ["a", "b", "c"] {
+            publish_error(&tx, &toast_tx, msg.to_owned());
+        }
+        assert_eq!(rx.try_recv().unwrap(), "b");
+        assert_eq!(rx.try_recv().unwrap(), "c");
+        assert_eq!(toast_rx.try_recv().unwrap().message, "b");
+        assert_eq!(toast_rx.try_recv().unwrap().message, "c");
     }
 }

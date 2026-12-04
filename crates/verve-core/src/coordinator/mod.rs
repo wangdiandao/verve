@@ -146,6 +146,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) last_webdav_sync_unix_secs: Option<i64>,
     pub(super) last_log_cleanup_unix_secs: Option<i64>,
     pub(super) last_sysproxy_guard_check: Instant,
+    pub(super) last_runtime_readback: Instant,
     pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
     pub(super) shutdown_token: CancellationToken,
     pub(super) config: CoordinatorConfig,
@@ -271,6 +272,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 mixed_port: syncable.mixed_port,
                 system_proxy_enabled: false,
                 tun_enabled: initial_running && syncable.tun_enabled,
+                sysproxy_bypass_dropped: network::dropped_custom_bypass(&syncable),
                 control_endpoint: Some(config.control_endpoint.clone()),
                 service_status: ServiceStatus::Unknown,
                 service_version: None,
@@ -346,6 +348,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             last_webdav_sync_unix_secs: None,
             last_log_cleanup_unix_secs: None,
             last_sysproxy_guard_check: Instant::now(),
+            last_runtime_readback: Instant::now(),
             internal_tx,
             shutdown_token: CancellationToken::new(),
             config,
@@ -457,7 +460,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 _ = watchdog_tick.tick() => {
                     self.check_kernel_liveness().await;
-                    self.check_sysproxy_guard_if_due().await;
+                    self.reconcile_runtime_state_if_due().await;
                 }
                 _ = auto_update_tick.tick() => {
                     self.schedule_due_profile_updates();

@@ -207,7 +207,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.state_store
                 .set_proxy_selection(active_id, group, node)?;
         }
-        self.refresh_proxies_internal().await?;
+        // The kernel already switched; a failed topology refresh must not report the switch as
+        // failed. Patch the slice locally so the UI still reflects the new selection.
+        if let Err(err) = self.refresh_proxies_internal().await {
+            tracing::warn!(
+                group = %group,
+                node = %node,
+                error = %err,
+                "proxy topology refresh after selection failed; patching slice locally"
+            );
+            self.snapshots.publish_proxies(|proxies| {
+                if let Some(entry) = proxies.groups.iter_mut().find(|g| g.name == group) {
+                    entry.now = Some(node.to_owned());
+                }
+            });
+        }
         Ok(())
     }
 
@@ -216,7 +230,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if let Some(active_id) = self.syncable.active_profile_id.as_deref() {
             self.state_store.remove_proxy_selection(active_id, group)?;
         }
-        self.refresh_proxies_internal().await?;
+        // The kernel already cleared the pin; a failed topology refresh is only a warning.
+        if let Err(err) = self.refresh_proxies_internal().await {
+            tracing::warn!(
+                group = %group,
+                error = %err,
+                "proxy topology refresh after unfix failed; patching slice locally"
+            );
+            self.snapshots.publish_proxies(|proxies| {
+                if let Some(entry) = proxies.groups.iter_mut().find(|g| g.name == group) {
+                    entry.fixed = None;
+                }
+            });
+        }
         Ok(())
     }
 
@@ -423,9 +449,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             ProviderKind::Rule => {
                 let _ = self.handle_refresh_rules().await?;
             }
-            ProviderKind::Proxy => {
-                let _ = self.refresh_proxies_internal().await?;
-            }
+            ProviderKind::Proxy => self.refresh_proxies_after_mutation("update_provider").await,
         }
         Ok(())
     }
@@ -462,7 +486,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         first_error = Some(CoreError::Kernel(err));
                     }
                 }
-                let _ = self.refresh_proxies_internal().await?;
+                self.refresh_proxies_after_mutation("update_all_providers")
+                    .await;
             }
         }
         if let Some(err) = first_error {
@@ -480,8 +505,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.kernel
             .health_check_proxy_provider(name, url, timeout)
             .await?;
-        self.refresh_proxies_internal().await?;
+        self.refresh_proxies_after_mutation("health_check_proxy_provider")
+            .await;
         Ok(())
+    }
+
+    /// Refreshes the proxy topology after a kernel mutation that already succeeded; a refresh
+    /// failure is logged instead of turning the successful mutation into an error.
+    async fn refresh_proxies_after_mutation(&mut self, action: &'static str) {
+        if let Err(err) = self.refresh_proxies_internal().await {
+            tracing::warn!(
+                action,
+                error = %err,
+                "proxy topology refresh after a successful kernel mutation failed"
+            );
+        }
     }
 }
 
