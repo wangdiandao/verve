@@ -26,131 +26,215 @@ pub fn default_sysproxy_bypass() -> Vec<String> {
     crate::platform::default_sysproxy_bypass()
 }
 
-/// Normalizes a single proxy bypass entry for Windows WinINET compatibility.
+/// Upper bound on how many WinINET wildcard entries a single IPv4 CIDR may expand into.
 ///
-/// WinINET `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION)` treats `:` as a
-/// `host:port` delimiter and rejects unbracketed IPv6 literals or wildcards (such as `::1`,
-/// `fe80::1`, `fe80::*`, or `http://::1`) with `ERROR_INVALID_PARAMETER` (os error 87).
-/// Wrapping bare IPv6 host tokens in square brackets preserves bypass semantics while satisfying
-/// WinINET validation.
-pub(crate) fn normalize_windows_bypass_entry(entry: &str) -> String {
-    let trimmed = entry.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
+/// `/10` (64 entries) and `/12` (16 entries) are expanded; broader non-octet-aligned prefixes such
+/// as `/9` are dropped instead of flooding the bypass list.
+const MAX_CIDR_WILDCARDS: u32 = 64;
 
-    let (scheme_prefix, host_part) = match trimmed.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, trimmed),
-    };
-
-    let is_bare_ipv6 = !host_part.starts_with('[')
-        && !host_part.ends_with(']')
-        && !host_part.contains('/')
-        && host_part.matches(':').count() >= 2;
-
-    if is_bare_ipv6 {
-        match scheme_prefix {
-            Some(scheme) => format!("{scheme}://[{host_part}]"),
-            None => format!("[{host_part}]"),
-        }
-    } else {
-        trimmed.to_owned()
-    }
+/// Effective system proxy bypass list together with the tokens that the host OS proxy settings
+/// cannot express and were therefore dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedBypass {
+    /// Normalized, case-insensitively deduplicated entries in their original order.
+    pub entries: Vec<String>,
+    /// Raw tokens rejected by the platform syntax rules (for example IPv6 CIDR on Windows).
+    pub dropped: Vec<String>,
 }
 
-/// Splits, normalizes bare IPv6 entries for WinINET, deduplicates case-insensitively in order,
-/// and rejoins a raw Windows bypass list with `;`.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn sanitize_windows_bypass_list(raw: &str) -> String {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-
-    for entry in raw.split([';', ',', '\n', '\r']) {
-        let normalized = normalize_windows_bypass_entry(entry);
-        if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
-            out.push(normalized);
-        }
-    }
-
-    out.join(";")
-}
-
-fn normalize_platform_bypass_entry(entry: &str) -> String {
-    #[cfg(windows)]
-    {
-        normalize_windows_bypass_entry(entry)
-    }
-    #[cfg(not(windows))]
-    {
-        entry.trim().to_owned()
-    }
-}
-
-/// Builds the effective system proxy bypass list by optionally merging
-/// [`default_sysproxy_bypass`] with `custom` entries while trimming whitespace, applying
-/// platform-required syntax normalization (such as bracketing bare IPv6 entries for Windows
-/// WinINET), and deduplicating case-insensitively in order.
-pub fn effective_sysproxy_bypass(custom: &[String], use_default_bypass: bool) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-
-    if use_default_bypass {
-        for entry in default_sysproxy_bypass() {
-            let normalized = normalize_platform_bypass_entry(&entry);
-            if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
-                out.push(normalized);
+impl ResolvedBypass {
+    /// Splits every item on `;`, `,`, and whitespace, normalizes each token with `normalize`
+    /// (`None` drops the token), and deduplicates case-insensitively in order.
+    fn collect<'a>(
+        items: impl IntoIterator<Item = &'a str>,
+        normalize: fn(&str) -> Option<Vec<String>>,
+    ) -> Self {
+        let mut seen = HashSet::new();
+        let mut resolved = Self::default();
+        let tokens = items
+            .into_iter()
+            .flat_map(|item| item.split(|c: char| c == ';' || c == ',' || c.is_whitespace()))
+            .filter(|token| !token.is_empty());
+        for token in tokens {
+            match normalize(token) {
+                Some(entries) => {
+                    for entry in entries {
+                        if seen.insert(entry.to_ascii_lowercase()) {
+                            resolved.entries.push(entry);
+                        }
+                    }
+                }
+                None => resolved.dropped.push(token.to_owned()),
             }
         }
+        resolved
     }
 
-    for entry in custom {
-        let normalized = normalize_platform_bypass_entry(entry);
-        if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
-            out.push(normalized);
+    /// Lowercased, sorted entry set used for order- and case-insensitive drift comparison.
+    fn comparable(&self) -> Vec<String> {
+        let set: BTreeSet<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.to_ascii_lowercase())
+            .collect();
+        set.into_iter().collect()
+    }
+}
+
+/// Normalizes one bypass token into WinINET `ProxyOverride` syntax.
+///
+/// WinINET `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION)` rejects the *whole*
+/// bypass list with `ERROR_INVALID_PARAMETER` (os error 87) when any entry is an unbracketed IPv6
+/// literal (`::1`, `fe80::1`), contains a CIDR prefix (`192.168.0.0/16`, `fe80::/10`), or carries a
+/// non-numeric port (`*:*`). Accepted forms are host names and wildcards (`localhost`, `*.local`,
+/// `127.*`), `host:port`, bracketed IPv6 (`[::1]`, `[fe80::*]`, `[::1]:8080`), optional
+/// `scheme://` prefixes, and special tokens such as `<local>`.
+///
+/// Returns the WinINET-compatible entries (bare IPv6 bracketed; IPv4 CIDR expanded to the exact
+/// octet wildcards it covers, e.g. `10.0.0.0/8` → `10.*`, `172.16.0.0/12` → `172.16.*`…`172.31.*`),
+/// or `None` when the token cannot be expressed and must be dropped.
+pub(crate) fn normalize_windows_bypass_entry(token: &str) -> Option<Vec<String>> {
+    let token = token.trim();
+    let (scheme, host) = match token.split_once("://") {
+        Some((scheme, rest)) if is_bypass_scheme(scheme) => (Some(scheme), rest),
+        Some(_) => return None,
+        None => (None, token),
+    };
+
+    let hosts = match host.split_once('/') {
+        Some((addr, prefix)) => ipv4_cidr_to_wildcards(addr, prefix)?,
+        None => vec![normalize_windows_bypass_host(host)?],
+    };
+
+    Some(match scheme {
+        Some(scheme) => hosts
+            .into_iter()
+            .map(|host| format!("{scheme}://{host}"))
+            .collect(),
+        None => hosts,
+    })
+}
+
+fn is_bypass_scheme(scheme: &str) -> bool {
+    !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_ipv6_pattern(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '*'))
+}
+
+fn is_port(value: &str) -> bool {
+    value.parse::<u16>().is_ok()
+}
+
+fn normalize_windows_bypass_host(host: &str) -> Option<String> {
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let (inner, after) = rest.split_once(']')?;
+        let port_ok = after.is_empty() || after.strip_prefix(':').is_some_and(is_port);
+        return (is_ipv6_pattern(inner) && port_ok).then(|| host.to_owned());
+    }
+    match host.split_once(':') {
+        None => Some(host.to_owned()),
+        Some((name, port)) if !port.contains(':') => {
+            (!name.is_empty() && is_port(port)).then(|| host.to_owned())
         }
+        Some(_) => is_ipv6_pattern(host).then(|| format!("[{host}]")),
+    }
+}
+
+/// Expands an IPv4 CIDR into the exact set of WinINET octet wildcards it covers.
+fn ipv4_cidr_to_wildcards(addr: &str, prefix: &str) -> Option<Vec<String>> {
+    let ip: std::net::Ipv4Addr = addr.parse().ok()?;
+    let prefix: u32 = prefix.parse().ok().filter(|p| (1..=32).contains(p))?;
+    let fixed_octets = prefix.div_ceil(8);
+    let count = 1u32 << (fixed_octets * 8 - prefix);
+    if count > MAX_CIDR_WILDCARDS {
+        return None;
     }
 
-    out
+    let network = u32::from(ip) & (u32::MAX << (32 - prefix));
+    let step_shift = 32 - fixed_octets * 8;
+    let wildcards = (0..count)
+        .map(|index| {
+            let octets = std::net::Ipv4Addr::from(network + (index << step_shift)).octets();
+            let fixed = octets[..fixed_octets as usize]
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            if fixed_octets == 4 {
+                fixed
+            } else {
+                format!("{fixed}.*")
+            }
+        })
+        .collect();
+    Some(wildcards)
+}
+
+/// Resolves a raw Windows bypass string into WinINET-compatible entries plus dropped tokens.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn sanitize_windows_bypass_list(raw: &str) -> ResolvedBypass {
+    ResolvedBypass::collect([raw], normalize_windows_bypass_entry)
+}
+
+/// Platform bypass syntax: WinINET rules on Windows; macOS `networksetup` and Linux GNOME/KDE
+/// accept CIDR and bare IPv6, so tokens are kept verbatim there.
+fn normalize_platform_bypass_entry(token: &str) -> Option<Vec<String>> {
+    if cfg!(windows) {
+        normalize_windows_bypass_entry(token)
+    } else {
+        Some(vec![token.trim().to_owned()])
+    }
+}
+
+fn resolve_platform_bypass<'a>(items: impl IntoIterator<Item = &'a str>) -> ResolvedBypass {
+    ResolvedBypass::collect(items, normalize_platform_bypass_entry)
+}
+
+/// Resolves the effective system proxy bypass list by optionally merging
+/// [`default_sysproxy_bypass`] with `custom` entries, splitting on `;` / `,` / whitespace,
+/// applying platform syntax rules (on Windows: bracketing bare IPv6, expanding IPv4 CIDR to
+/// octet wildcards, dropping inexpressible tokens), and deduplicating case-insensitively in order.
+///
+/// Callers should surface [`ResolvedBypass::dropped`] to the user as a warning.
+pub fn resolve_sysproxy_bypass(custom: &[String], use_default_bypass: bool) -> ResolvedBypass {
+    let defaults = if use_default_bypass {
+        default_sysproxy_bypass()
+    } else {
+        Vec::new()
+    };
+    resolve_platform_bypass(defaults.iter().chain(custom).map(String::as_str))
+}
+
+/// Returns the entries of [`resolve_sysproxy_bypass`]; inexpressible tokens are dropped (use
+/// [`resolve_sysproxy_bypass`] to report them).
+pub fn effective_sysproxy_bypass(custom: &[String], use_default_bypass: bool) -> Vec<String> {
+    resolve_sysproxy_bypass(custom, use_default_bypass).entries
 }
 
 /// Joins `bypass` entries using the current platform's separator (`;` on Windows, `,` on Unix),
-/// applying platform-required entry normalization and deduplicating case-insensitively in order.
+/// applying platform syntax rules and deduplicating case-insensitively in order.
 pub fn join_bypass_list(bypass: &[String]) -> String {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-
-    for entry in bypass {
-        let normalized = normalize_platform_bypass_entry(entry);
-        if !normalized.is_empty() && seen.insert(normalized.to_ascii_lowercase()) {
-            out.push(normalized);
-        }
-    }
-
-    out.join(crate::platform::SYSPROXY_BYPASS_SEPARATOR)
+    resolve_platform_bypass(bypass.iter().map(String::as_str))
+        .entries
+        .join(crate::platform::SYSPROXY_BYPASS_SEPARATOR)
 }
 
 /// Splits and normalizes a raw OS bypass string into a sorted, deduplicated lowercase list
 /// suitable for drift comparison across separator/casing variations.
 pub fn normalize_bypass_entries(raw: &str) -> Vec<String> {
-    let set: BTreeSet<String> = raw
-        .split([';', ',', '\n', '\r'])
-        .map(normalize_platform_bypass_entry)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| entry.to_ascii_lowercase())
-        .collect();
-    set.into_iter().collect()
+    resolve_platform_bypass([raw]).comparable()
 }
 
 fn normalize_bypass_slice(entries: &[String]) -> Vec<String> {
-    let set: BTreeSet<String> = entries
-        .iter()
-        .flat_map(|item| item.split([';', ',', '\n', '\r']))
-        .map(normalize_platform_bypass_entry)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| entry.to_ascii_lowercase())
-        .collect();
-    set.into_iter().collect()
+    resolve_platform_bypass(entries.iter().map(String::as_str)).comparable()
 }
 
 fn normalize_host_for_compare(host: &str) -> String {
@@ -598,34 +682,41 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
 
     /// Enables system proxy takeover for `host:port` with `bypass` entries.
     ///
+    /// Bypass entries the platform cannot express (for example CIDR or bare IPv6 on Windows) are
+    /// dropped with a warning instead of failing the whole takeover.
+    ///
     /// Reads the current system proxy (including PAC / AutoDetect / raw server on Windows) and
     /// atomically writes the takeover marker file *before* applying the new proxy configuration.
-    /// If `backend.apply_detailed()` fails, any newly created marker is cleaned up (or the
-    /// previous marker is restored) so no stale marker remains on disk. Corrupted marker JSON is
-    /// recovered gracefully instead of permanently blocking future enable/disable operations.
+    /// The takeover is transactional: if `backend.apply_detailed()` fails, the OS proxy is rolled
+    /// back to the state read before the attempt (only when the failed write changed it), and the
+    /// marker is reverted to its previous content. A freshly created marker is kept only when the
+    /// rollback itself fails, so a later `disable()` or startup heal can still restore the original.
+    /// Corrupted marker JSON is recovered gracefully instead of permanently blocking future
+    /// enable/disable operations.
     pub fn enable(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), SysError> {
-        let bypass_joined = join_bypass_list(bypass);
-        let previous_marker = self.read_marker_lenient()?;
-        let marker = match previous_marker.as_ref() {
-            Some(existing) => TakeoverMarker {
-                original: existing.original.clone(),
-                takeover_host: host.to_owned(),
-                takeover_port: port,
-                original_detailed: existing.original_detailed.clone(),
-                takeover_bypass: Some(bypass_joined.clone()),
-            },
-            None => {
-                let current = self.backend.get_detailed()?;
-                TakeoverMarker {
-                    original: current.to_snapshot(),
-                    takeover_host: host.to_owned(),
-                    takeover_port: port,
-                    original_detailed: Some(current),
-                    takeover_bypass: Some(bypass_joined.clone()),
-                }
-            }
-        };
+        let resolved = resolve_platform_bypass(bypass.iter().map(String::as_str));
+        if !resolved.dropped.is_empty() {
+            tracing::warn!(
+                dropped = ?resolved.dropped,
+                "ignoring system proxy bypass entries the host OS proxy settings cannot express"
+            );
+        }
+        let bypass_joined = resolved
+            .entries
+            .join(crate::platform::SYSPROXY_BYPASS_SEPARATOR);
 
+        let before = self.backend.get_detailed()?;
+        let previous_marker = self.read_marker_lenient()?;
+        let original = previous_marker
+            .as_ref()
+            .map_or_else(|| before.clone(), TakeoverMarker::original_state);
+        let marker = TakeoverMarker {
+            original: original.to_snapshot(),
+            takeover_host: host.to_owned(),
+            takeover_port: port,
+            original_detailed: Some(original),
+            takeover_bypass: Some(bypass_joined.clone()),
+        };
         self.write_marker_atomic(&marker)?;
 
         let desired = SystemProxyState {
@@ -638,17 +729,50 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             auto_detect: false,
         };
         if let Err(err) = self.backend.apply_detailed(&desired) {
-            match previous_marker.as_ref() {
-                Some(prev) => {
-                    let _ = self.write_marker_atomic(prev);
-                }
-                None => {
-                    let _ = remove_file_if_exists(&self.marker_path);
-                }
-            }
+            self.roll_back_failed_enable(&before, previous_marker.as_ref());
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Restores the OS proxy to `before` and reverts the marker after a failed takeover apply.
+    fn roll_back_failed_enable(
+        &self,
+        before: &SystemProxyState,
+        previous_marker: Option<&TakeoverMarker>,
+    ) {
+        // A rejected write is normally atomic, so only rewrite the OS when it demonstrably changed;
+        // re-applying an unchanged state could still lose entries the backend cannot round-trip.
+        let os_restored = match self.backend.get_detailed() {
+            Ok(current) if current == *before => true,
+            _ => match self.backend.apply_detailed(before) {
+                Ok(()) => {
+                    tracing::warn!("rolled back partially applied system proxy takeover");
+                    true
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "failed to roll back partially applied system proxy takeover"
+                    );
+                    false
+                }
+            },
+        };
+
+        let marker_result = match previous_marker {
+            Some(previous) => self.write_marker_atomic(previous),
+            None if os_restored => remove_file_if_exists(&self.marker_path).map_err(SysError::Io),
+            // Keep the fresh marker: it holds the original state for a later disable or heal.
+            None => Ok(()),
+        };
+        if let Err(err) = marker_result {
+            tracing::error!(
+                path = %self.marker_path.display(),
+                error = %err,
+                "failed to revert system proxy takeover marker after a failed apply"
+            );
+        }
     }
 
     /// Checks whether the live OS system proxy has drifted from Verve's desired takeover target
@@ -773,18 +897,171 @@ mod tests {
 
     use super::*;
 
-    struct FailingApplyBackend {
-        current: SystemProxySnapshot,
+    #[derive(Debug, Clone, Copy)]
+    enum ApplyFailure {
+        /// The write is rejected and leaves the OS untouched (WinINET behaviour).
+        Atomic,
+        /// The write changes part of the OS state before failing.
+        Partial,
     }
 
-    impl SystemProxyBackend for FailingApplyBackend {
-        fn get_current(&self) -> Result<SystemProxySnapshot, SysError> {
-            Ok(self.current.clone())
+    /// In-memory backend whose next `apply_detailed` calls fail according to a script.
+    #[derive(Clone, Default)]
+    struct ScriptedBackend {
+        inner: InMemorySystemProxyBackend,
+        script: Arc<Mutex<std::collections::VecDeque<ApplyFailure>>>,
+        applies: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ScriptedBackend {
+        fn new(initial: SystemProxyState) -> Self {
+            Self {
+                inner: InMemorySystemProxyBackend::new_detailed(initial),
+                ..Default::default()
+            }
         }
 
-        fn apply(&self, _snapshot: &SystemProxySnapshot) -> Result<(), SysError> {
-            Err(SysError::Proxy("simulated OS apply failure".into()))
+        fn fail_next(&self, failures: &[ApplyFailure]) {
+            self.script.lock().unwrap().extend(failures.iter().copied());
         }
+
+        fn applies(&self) -> usize {
+            self.applies.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl SystemProxyBackend for ScriptedBackend {
+        fn get_current(&self) -> Result<SystemProxySnapshot, SysError> {
+            self.inner.get_current()
+        }
+
+        fn apply(&self, snapshot: &SystemProxySnapshot) -> Result<(), SysError> {
+            self.apply_detailed(&SystemProxyState::from_snapshot(snapshot.clone()))
+        }
+
+        fn get_detailed(&self) -> Result<SystemProxyState, SysError> {
+            self.inner.get_detailed()
+        }
+
+        fn apply_detailed(&self, state: &SystemProxyState) -> Result<(), SysError> {
+            self.applies
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.script.lock().unwrap().pop_front() {
+                None => self.inner.apply_detailed(state),
+                Some(ApplyFailure::Atomic) => {
+                    Err(SysError::Proxy("simulated rejected write".into()))
+                }
+                Some(ApplyFailure::Partial) => {
+                    let mut half = self.inner.detailed_snapshot();
+                    half.enable = state.enable;
+                    half.host = state.host.clone();
+                    half.port = state.port;
+                    half.auto_config_url = None;
+                    self.inner.apply_detailed(&half)?;
+                    Err(SysError::Proxy("simulated partial write".into()))
+                }
+            }
+        }
+    }
+
+    fn corp_original() -> SystemProxyState {
+        SystemProxyState {
+            enable: true,
+            host: "corp-proxy.internal".into(),
+            port: 3128,
+            bypass: "*.internal".into(),
+            raw_server: None,
+            auto_config_url: Some("http://corp.local/proxy.pac".into()),
+            auto_detect: true,
+        }
+    }
+
+    fn read_marker(manager: &SystemProxyManager<ScriptedBackend>) -> TakeoverMarker {
+        serde_json::from_slice(&std::fs::read(manager.marker_path()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn enable_rejected_atomically_leaves_os_untouched_and_removes_marker() {
+        let tmp = TempDir::new().unwrap();
+        let backend = ScriptedBackend::new(corp_original());
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        backend.fail_next(&[ApplyFailure::Atomic]);
+
+        let err = manager
+            .enable("127.0.0.1", 7897, &["localhost".into()])
+            .expect_err("failing apply must propagate error");
+        assert!(matches!(err, SysError::Proxy(_)));
+        assert_eq!(backend.inner.detailed_snapshot(), corp_original());
+        assert_eq!(
+            backend.applies(),
+            1,
+            "unchanged OS state must not be rewritten"
+        );
+        assert!(
+            !manager.marker_path().exists(),
+            "stale crash marker must be removed when apply() fails"
+        );
+    }
+
+    #[test]
+    fn enable_partial_failure_rolls_back_original_proxy_and_pac() {
+        let tmp = TempDir::new().unwrap();
+        let backend = ScriptedBackend::new(corp_original());
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        backend.fail_next(&[ApplyFailure::Partial]);
+
+        manager
+            .enable("127.0.0.1", 7897, &["localhost".into()])
+            .expect_err("failing apply must propagate error");
+        assert_eq!(backend.inner.detailed_snapshot(), corp_original());
+        assert!(!manager.marker_path().exists());
+    }
+
+    #[test]
+    fn enable_keeps_marker_when_rollback_fails_so_disable_can_restore_later() {
+        let tmp = TempDir::new().unwrap();
+        let backend = ScriptedBackend::new(corp_original());
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        backend.fail_next(&[ApplyFailure::Partial, ApplyFailure::Atomic]);
+
+        manager
+            .enable("127.0.0.1", 7897, &["localhost".into()])
+            .expect_err("failing apply must propagate error");
+        assert_ne!(backend.inner.detailed_snapshot(), corp_original());
+        assert_eq!(read_marker(&manager).original_state(), corp_original());
+
+        manager.disable().unwrap();
+        assert_eq!(backend.inner.detailed_snapshot(), corp_original());
+        assert!(!manager.marker_path().exists());
+    }
+
+    #[test]
+    fn failed_guard_reapply_restores_pre_attempt_state_and_keeps_original_marker() {
+        let tmp = TempDir::new().unwrap();
+        let backend = ScriptedBackend::new(corp_original());
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        let bypass = vec!["localhost".to_owned()];
+        manager.enable("127.0.0.1", 7897, &bypass).unwrap();
+        let marker_before = read_marker(&manager);
+
+        // Another app changes the proxy; the guard's re-apply then fails half-way.
+        let drifted = SystemProxyState {
+            enable: true,
+            host: "10.0.0.2".into(),
+            port: 9000,
+            ..Default::default()
+        };
+        backend.inner.apply_detailed(&drifted).unwrap();
+        backend.fail_next(&[ApplyFailure::Partial]);
+
+        manager
+            .ensure_takeover("127.0.0.1", 7897, &bypass)
+            .expect_err("failing re-apply must propagate error");
+        assert_eq!(backend.inner.detailed_snapshot(), drifted);
+        assert_eq!(read_marker(&manager), marker_before);
+
+        manager.disable().unwrap();
+        assert_eq!(backend.inner.detailed_snapshot(), corp_original());
     }
 
     #[test]
@@ -955,36 +1232,150 @@ mod tests {
         assert_eq!(custom_only, vec!["custom.lan"]);
     }
 
+    fn win(token: &str) -> Option<Vec<String>> {
+        normalize_windows_bypass_entry(token)
+    }
+
+    fn one(entry: &str) -> Option<Vec<String>> {
+        Some(vec![entry.to_owned()])
+    }
+
+    #[test]
+    fn windows_bypass_normalization_keeps_wininet_accepted_forms() {
+        for accepted in [
+            "localhost",
+            "127.*",
+            "*.local",
+            "<local>",
+            "<-loopback>",
+            "[::1]",
+            "[fe80::*]",
+            "[::1]:8080",
+            "127.0.0.1:8080",
+            "*.local:443",
+            "http://localhost:8080",
+            "https://*.example.com",
+            "http://[::1]:8080",
+            "foo_bar.lan",
+        ] {
+            assert_eq!(win(accepted), one(accepted), "{accepted}");
+        }
+        assert_eq!(win("  localhost  "), one("localhost"));
+    }
+
     #[test]
     fn windows_bypass_normalization_brackets_bare_ipv6_entries() {
-        assert_eq!(normalize_windows_bypass_entry("::1"), "[::1]");
-        assert_eq!(normalize_windows_bypass_entry("  fe80::1  "), "[fe80::1]");
-        assert_eq!(normalize_windows_bypass_entry("fe80::*"), "[fe80::*]");
-        assert_eq!(normalize_windows_bypass_entry("http://::1"), "http://[::1]");
-        assert_eq!(normalize_windows_bypass_entry("[::1]"), "[::1]");
-        assert_eq!(normalize_windows_bypass_entry("[::1]:8080"), "[::1]:8080");
-        assert_eq!(
-            normalize_windows_bypass_entry("http://[::1]:8080"),
-            "http://[::1]:8080"
-        );
-        assert_eq!(
-            normalize_windows_bypass_entry("127.0.0.1:8080"),
-            "127.0.0.1:8080"
-        );
-        assert_eq!(
-            normalize_windows_bypass_entry("http://localhost:8080"),
-            "http://localhost:8080"
-        );
-        assert_eq!(normalize_windows_bypass_entry("localhost"), "localhost");
-        assert_eq!(normalize_windows_bypass_entry("127.*"), "127.*");
-        assert_eq!(normalize_windows_bypass_entry("*.local"), "*.local");
-        assert_eq!(normalize_windows_bypass_entry("<local>"), "<local>");
-        assert_eq!(normalize_windows_bypass_entry("fc00::/7"), "fc00::/7");
+        assert_eq!(win("::1"), one("[::1]"));
+        assert_eq!(win("fe80::1"), one("[fe80::1]"));
+        assert_eq!(win("fe80::*"), one("[fe80::*]"));
+        assert_eq!(win("http://::1"), one("http://[::1]"));
+    }
 
-        assert_eq!(
-            sanitize_windows_bypass_list("localhost; ::1; [::1]; fe80::1, <local>"),
-            "localhost;[::1];[fe80::1];<local>"
+    #[test]
+    fn windows_bypass_normalization_expands_ipv4_cidr_to_exact_wildcards() {
+        assert_eq!(win("10.0.0.0/8"), one("10.*"));
+        assert_eq!(win("192.168.0.0/16"), one("192.168.*"));
+        assert_eq!(win("192.168.1.0/24"), one("192.168.1.*"));
+        assert_eq!(win("192.168.1.7/32"), one("192.168.1.7"));
+        // Host bits are masked off before expansion.
+        assert_eq!(win("10.1.2.3/8"), one("10.*"));
+
+        let private = win("172.16.0.0/12").unwrap();
+        assert_eq!(private.len(), 16);
+        assert_eq!(private.first().map(String::as_str), Some("172.16.*"));
+        assert_eq!(private.last().map(String::as_str), Some("172.31.*"));
+
+        let cgnat = win("100.64.0.0/10").unwrap();
+        assert_eq!(cgnat.len(), 64);
+        assert_eq!(cgnat.first().map(String::as_str), Some("100.64.*"));
+        assert_eq!(cgnat.last().map(String::as_str), Some("100.127.*"));
+
+        let hosts = win("192.168.1.192/26").unwrap();
+        assert_eq!(hosts.len(), 64);
+        assert_eq!(hosts.first().map(String::as_str), Some("192.168.1.192"));
+        assert_eq!(hosts.last().map(String::as_str), Some("192.168.1.255"));
+    }
+
+    #[test]
+    fn windows_bypass_normalization_drops_inexpressible_tokens() {
+        for rejected in [
+            "fe80::/10",
+            "fc00::/7",
+            "*:*",
+            "foo:*",
+            "localhost:99999",
+            "0.0.0.0/0",
+            "10.0.0.0/9",
+            "192.168.1.128/25",
+            "10.0.0.0/33",
+            "300.1.1.1/8",
+            "*.lan/16",
+            "[::1",
+            "[zz::1]",
+            "[::1]:http",
+            "://localhost",
+            "ht tp://x",
+            ":8080",
+        ] {
+            assert_eq!(win(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn windows_bypass_list_sanitization_reports_dropped_entries() {
+        let resolved = sanitize_windows_bypass_list(
+            "localhost; ::1; [::1]; fe80::1, <local>\n192.168.0.0/16 fe80::/10;*:*;;",
         );
+        assert_eq!(
+            resolved.entries,
+            ["localhost", "[::1]", "[fe80::1]", "<local>", "192.168.*"]
+        );
+        assert_eq!(resolved.dropped, ["fe80::/10", "*:*"]);
+    }
+
+    #[test]
+    fn default_bypass_presets_survive_platform_normalization_unchanged() {
+        let defaults = default_sysproxy_bypass();
+        let resolved = resolve_sysproxy_bypass(&[], true);
+        assert!(resolved.dropped.is_empty(), "{:?}", resolved.dropped);
+        assert_eq!(resolved.entries, defaults);
+    }
+
+    #[test]
+    fn resolve_bypass_splits_custom_lists_and_reports_dropped_entries() {
+        let custom = vec![
+            "corp.internal;LOCALHOST".to_owned(),
+            "10.0.0.0/8, fe80::/10".to_owned(),
+        ];
+        let resolved = resolve_sysproxy_bypass(&custom, false);
+        if cfg!(windows) {
+            assert_eq!(resolved.entries, ["corp.internal", "LOCALHOST", "10.*"]);
+            assert_eq!(resolved.dropped, ["fe80::/10"]);
+        } else {
+            assert_eq!(
+                resolved.entries,
+                ["corp.internal", "LOCALHOST", "10.0.0.0/8", "fe80::/10"]
+            );
+            assert!(resolved.dropped.is_empty());
+        }
+        assert_eq!(effective_sysproxy_bypass(&custom, false), resolved.entries);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_enable_with_cidr_bypass_applies_wildcards_without_drift() {
+        let tmp = TempDir::new().unwrap();
+        let backend = InMemorySystemProxyBackend::default();
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        let bypass = vec![
+            "localhost".into(),
+            "192.168.0.0/16".into(),
+            "fe80::/10".into(),
+        ];
+
+        manager.enable("127.0.0.1", 7897, &bypass).unwrap();
+        assert_eq!(backend.snapshot().bypass, "localhost;192.168.*");
+        assert!(!manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
     }
 
     #[cfg(windows)]
@@ -1064,24 +1455,6 @@ mod tests {
         );
         assert!(restored.auto_detect);
         assert_eq!(format_proxy_server(&restored), "");
-    }
-
-    #[test]
-    fn enable_cleans_up_marker_when_backend_apply_fails() {
-        let tmp = TempDir::new().unwrap();
-        let backend = FailingApplyBackend {
-            current: SystemProxySnapshot::default(),
-        };
-        let manager = SystemProxyManager::with_backend(tmp.path(), backend);
-
-        let err = manager
-            .enable("127.0.0.1", 7897, &["localhost".into()])
-            .expect_err("failing apply must propagate error");
-        assert!(matches!(err, SysError::Proxy(_)));
-        assert!(
-            !manager.marker_path().exists(),
-            "stale crash marker must be removed when apply() fails"
-        );
     }
 
     #[test]

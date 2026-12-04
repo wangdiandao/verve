@@ -455,37 +455,74 @@ fn set_wininet_options(
     Ok(())
 }
 
-fn map_set_option_err(err: &std::io::Error) -> SysError {
-    SysError::Proxy(format!(
-        "InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION) failed: {err}"
-    ))
+fn is_invalid_parameter(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
 }
 
-fn set_wininet_options_with_fallback(
+/// Writes one connection's options, trying each bypass candidate in order while WinINET rejects
+/// the request with `ERROR_INVALID_PARAMETER` (os error 87).
+///
+/// A rejected `InternetSetOptionW` call leaves the connection untouched, so retries never stack
+/// partial state on top of each other.
+fn set_connection_options(
     connection_wide: Option<&[u16]>,
     flags: u32,
     server: &str,
-    bypass: &str,
+    bypass_candidates: &[String],
     pac_url: &str,
-    allow_bypass_clear_on_invalid_param: bool,
 ) -> Result<(), SysError> {
-    match set_wininet_options(connection_wide, flags, server, bypass, pac_url) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if allow_bypass_clear_on_invalid_param
-                && !bypass.is_empty()
-                && err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) =>
-        {
-            tracing::warn!(
-                error = %err,
-                bypass = %bypass,
-                "WinINET rejected legacy bypass list while restoring disabled proxy; retrying with empty bypass"
-            );
-            set_wininet_options(connection_wide, flags, server, "", pac_url)
-                .map_err(|retry_err| map_set_option_err(&retry_err))
+    let mut rejected: Option<&str> = None;
+    for bypass in bypass_candidates {
+        if let Some(rejected) = rejected {
+            if bypass.is_empty() {
+                tracing::error!(
+                    rejected_bypass = %rejected,
+                    "WinINET rejected the original proxy bypass list; restoring with an empty bypass list, the original entries are lost"
+                );
+            } else {
+                tracing::warn!(
+                    rejected_bypass = %rejected,
+                    bypass = %bypass,
+                    "WinINET rejected the proxy bypass list; retrying without entries it cannot express"
+                );
+            }
         }
-        Err(err) => Err(map_set_option_err(&err)),
+        match set_wininet_options(connection_wide, flags, server, bypass, pac_url) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_invalid_parameter(&err) => rejected = Some(bypass),
+            Err(err) => {
+                return Err(SysError::Proxy(format!(
+                    "InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION) failed: {err}"
+                )));
+            }
+        }
     }
+    Err(SysError::Proxy(format!(
+        "WinINET rejected the proxy settings (os error 87): server `{server}`, bypass `{}`; \
+         remove unsupported entries (CIDR prefixes, bare IPv6, non-numeric ports) from the \
+         system proxy bypass list",
+        rejected.unwrap_or_default()
+    )))
+}
+
+/// Bypass lists to try, in order, when writing `state`.
+///
+/// The raw list goes first because a restored pre-takeover list may hold entries WinINET accepts
+/// but the sanitizer does not recognise; Verve's own takeover list is already sanitized, so both
+/// collapse into one candidate. The empty list is a last resort only while the manual proxy is
+/// disabled, where the bypass list is inert.
+fn bypass_candidates(state: &SystemProxyState) -> Vec<String> {
+    let mut candidates = vec![
+        state.bypass.trim().to_owned(),
+        sanitize_windows_bypass_list(&state.bypass)
+            .entries
+            .join(";"),
+    ];
+    if !state.enable {
+        candidates.push(String::new());
+    }
+    candidates.dedup();
+    candidates
 }
 
 fn broadcast_wininet_refresh() {
@@ -513,9 +550,13 @@ fn broadcast_wininet_refresh() {
 }
 
 /// Applies `state` to Windows WinINET across LAN (`NULL`) and all RAS/VPN dial-up connections,
-/// clearing conflicting PAC/AutoDetect first when enabling a manual proxy, never writing `":0"`,
-/// normalizing bare IPv6 bypass entries to WinINET bracketed syntax, and broadcasting
-/// `INTERNET_OPTION_PROXY_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`.
+/// never writing `":0"`, falling back to a WinINET-compatible bypass list when the requested one
+/// is rejected, and broadcasting `INTERNET_OPTION_PROXY_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`.
+///
+/// Each connection receives one complete write (flags, server, bypass, PAC URL), as in
+/// clash-verge-rev's `sysproxy-rs`: the flags replace any PAC/AutoDetect bits on their own and a
+/// rejected write leaves the connection untouched, so a failed apply never wipes the user's
+/// existing proxy settings. The LAN write is authoritative; RAS/VPN writes are best effort.
 pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
     let server = format_proxy_server(state);
     let pac_url = state
@@ -524,7 +565,7 @@ pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("");
-    let bypass = sanitize_windows_bypass_list(&state.bypass);
+    let bypass_candidates = bypass_candidates(state);
 
     let mut flags = PROXY_TYPE_DIRECT;
     if state.enable && !server.is_empty() {
@@ -537,40 +578,12 @@ pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
         flags |= PROXY_TYPE_AUTO_DETECT;
     }
 
-    let ras_connections = enumerate_ras_connections();
-    let is_manual_takeover =
-        state.enable && !server.is_empty() && pac_url.is_empty() && !state.auto_detect;
-    let allow_bypass_clear_on_restore = !state.enable;
+    set_connection_options(None, flags, &server, &bypass_candidates, pac_url)?;
 
-    // CVR step ordering: when enabling manual proxy takeover, clear any conflicting PAC /
-    // AutoDetect state first so WinINET does not retain stale auto-proxy flags alongside manual proxy.
-    if is_manual_takeover {
-        let _ = set_wininet_options(None, PROXY_TYPE_DIRECT, "", "", "");
-        for conn in &ras_connections {
-            let _ = set_wininet_options(Some(conn), PROXY_TYPE_DIRECT, "", "", "");
-        }
-    }
-
-    // Apply to LAN (default connection, pszConnection = NULL) — authoritative failure propagates.
-    set_wininet_options_with_fallback(
-        None,
-        flags,
-        &server,
-        &bypass,
-        pac_url,
-        allow_bypass_clear_on_restore,
-    )?;
-
-    // Apply best-effort to every RAS/VPN dial-up entry so VPN connections stay consistent with LAN.
-    for conn in &ras_connections {
-        if let Err(err) = set_wininet_options_with_fallback(
-            Some(conn),
-            flags,
-            &server,
-            &bypass,
-            pac_url,
-            allow_bypass_clear_on_restore,
-        ) {
+    for conn in enumerate_ras_connections() {
+        if let Err(err) =
+            set_connection_options(Some(&conn), flags, &server, &bypass_candidates, pac_url)
+        {
             let name = String::from_utf16_lossy(&conn[..conn.len().saturating_sub(1)]);
             tracing::warn!(
                 ras_connection = %name,
@@ -589,9 +602,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bypass_candidates_prefer_raw_then_sanitized_and_clear_only_when_disabled() {
+        let takeover = SystemProxyState {
+            enable: true,
+            host: "127.0.0.1".into(),
+            port: 7897,
+            bypass: "localhost;[::1];<local>".into(),
+            ..Default::default()
+        };
+        assert_eq!(bypass_candidates(&takeover), ["localhost;[::1];<local>"]);
+
+        let legacy_enabled = SystemProxyState {
+            bypass: "localhost;::1;192.168.0.0/16;fe80::/10".into(),
+            ..takeover.clone()
+        };
+        assert_eq!(
+            bypass_candidates(&legacy_enabled),
+            [
+                "localhost;::1;192.168.0.0/16;fe80::/10",
+                "localhost;[::1];192.168.*",
+            ]
+        );
+
+        let legacy_disabled = SystemProxyState {
+            enable: false,
+            ..legacy_enabled
+        };
+        assert_eq!(
+            bypass_candidates(&legacy_disabled),
+            [
+                "localhost;::1;192.168.0.0/16;fe80::/10",
+                "localhost;[::1];192.168.*",
+                "",
+            ]
+        );
+
+        assert_eq!(bypass_candidates(&SystemProxyState::default()), [""]);
+    }
+
+    #[test]
     fn windows_wininet_read_only_query_succeeds() {
         // Read-only query: must never error regardless of whether proxy is enabled, empty,
-        // hostname-based, scheme-prefixed, or per-protocol on this machine.
+        // hostname-based, scheme-prefixed, or per-protocol on this machine. Tests must never call
+        // `set_wininet_options`: WinINET silently applies unknown connection names to the LAN.
         let state = get_current_detailed().expect("WinINET proxy query must succeed");
         let _ = is_proxy_settings_per_user();
         let _ = enumerate_ras_connections();
