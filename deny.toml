@@ -1,0 +1,71 @@
+# cargo-deny policy for the Verve workspace (see docs/development.md#supply-chain-checks).
+# CI runs `cargo deny --locked check` with a pinned, checksum-verified cargo-deny binary.
+
+[graph]
+# Shipped Windows targets plus the platforms the headless crates are checked on.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Unmaintained notices are only reported for direct workspace dependencies; transitive ones
+# mostly come from the GPUI stack and are tracked upstream. Every ignored advisory must state why.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # Build-time only: `sysproxy`'s build script renders templates through `interfaces` ->
+    # `handlebars 0.29` -> `regex 0.2` / `thread_local 0.3`. Neither crate is linked into the
+    # shipped binaries and the build only compiles trusted, hard-coded patterns.
+    { id = "RUSTSEC-2022-0013", reason = "build-script only regex 0.2 via sysproxy; trusted patterns" },
+    { id = "RUSTSEC-2022-0006", reason = "build-script only thread_local 0.3 via sysproxy; not shipped" },
+]
+
+[licenses]
+# Licenses that can be combined with and distributed under GPL-3.0-or-later.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-or-later",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# Workspace crates are unpublished but still declare GPL-3.0-or-later.
+include-dev = false
+
+[licenses.private]
+ignore = false
+
+[bans]
+# The GPUI dependency tree carries several duplicate versions; report without failing.
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal path dependencies are pinned with `=x.y.z` and never published.
+allow-wildcard-paths = true
+deny = [
+    # TLS goes through rustls everywhere; never link the system OpenSSL / SChannel wrappers.
+    { crate = "openssl-sys", reason = "use rustls" },
+    { crate = "native-tls", reason = "use rustls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

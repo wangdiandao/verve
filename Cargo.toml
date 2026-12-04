@@ -98,6 +98,13 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 winresource = "0.1"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[profile.release]
+# Thin LTO with a few codegen units trades a little build time for smaller, faster binaries;
+# stripping debuginfo keeps symbol names so panic backtraces in crash records stay readable.
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
+
 [profile.dev]
 debug = 0
 
