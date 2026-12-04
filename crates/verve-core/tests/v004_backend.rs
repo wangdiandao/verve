@@ -812,7 +812,9 @@ async fn update_profile_meta_and_refresh_all_profiles_forward_options_and_record
             .iter()
             .find(|(u, _)| u == "https://sub.example.com/a-v2.yaml")
             .expect("a-v2 fetch recorded");
-        assert!(opts_a.use_proxy);
+        // The kernel is stopped, so the dead local proxy port is skipped and `use_proxy`
+        // profiles fall back to a direct fetch; the custom UA and timeout are still forwarded.
+        assert!(!opts_a.use_proxy);
         assert_eq!(opts_a.proxy_port, 7897);
         assert_eq!(opts_a.user_agent.as_deref(), Some("CustomAgent/2.0"));
         assert_eq!(opts_a.timeout, Duration::from_secs(45));

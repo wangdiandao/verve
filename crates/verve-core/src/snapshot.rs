@@ -217,6 +217,17 @@ pub struct ProxiesSlice {
     pub providers: Vec<ProxyProviderInfo>,
 }
 
+/// Last failed remote subscription refresh attempt for one profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileRefreshFailure {
+    /// Human-readable error from the failed fetch, validation, or reload.
+    pub message: String,
+    /// Unix timestamp (seconds) of the failed attempt.
+    pub failed_at_unix_secs: i64,
+    /// Number of consecutive failed attempts since the last success (`>= 1`).
+    pub consecutive_failures: u32,
+}
+
 /// Profile registry, subscription usage metadata, and compile diagnostic slice.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProfilesSlice {
@@ -231,6 +242,10 @@ pub struct ProfilesSlice {
     /// Profile IDs currently undergoing an in-flight remote subscription refresh.
     #[serde(default)]
     pub refreshing_profile_ids: BTreeSet<String>,
+    /// Most recent failed refresh per remote profile ID (cleared on the next successful refresh,
+    /// URL change, or deletion). Drives the scheduler's exponential retry backoff.
+    #[serde(default)]
+    pub refresh_failures: BTreeMap<String, ProfileRefreshFailure>,
     /// Whether global declarative Merge (`overrides/global.merge.yaml`) is enabled.
     pub global_merge_enabled: bool,
     /// Whether global JS script (`overrides/global.script.js`) is enabled.

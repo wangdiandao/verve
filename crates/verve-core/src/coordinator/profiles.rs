@@ -13,10 +13,105 @@ use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
 use crate::error::CoreError;
+use crate::snapshot::ProfileRefreshFailure;
 use crate::subscription::{
-    FetchOptions, FetchedSubscriptionDetails, generate_profile_id, infer_profile_name,
-    is_supported_http_url, parse_deep_link_import_url, validate_profile_yaml,
+    FetchOptions, FetchedSubscriptionDetails, SubscriptionFetcher, generate_profile_id,
+    infer_profile_name, is_supported_http_url, parse_deep_link_import_url, validate_profile_yaml,
 };
+
+/// First retry delay after a failed scheduled subscription refresh.
+const REFRESH_RETRY_BASE_SECS: i64 = 5 * 60;
+
+/// Retry delay after `consecutive_failures` failed scheduled refreshes: exponential from
+/// [`REFRESH_RETRY_BASE_SECS`] (5, 10, 20, 40 min, ...) capped at the profile's own interval so
+/// a failing subscription is never polled more often than every 5 minutes nor less often than
+/// its regular schedule.
+pub(super) fn refresh_retry_delay_secs(consecutive_failures: u32, interval_secs: i64) -> i64 {
+    let exponent = consecutive_failures.saturating_sub(1).min(16);
+    REFRESH_RETRY_BASE_SECS
+        .saturating_mul(1_i64 << exponent)
+        .min(interval_secs.max(REFRESH_RETRY_BASE_SECS))
+}
+
+/// Returns only the host of a subscription URL for logging; subscription URLs embed access
+/// tokens in their path/query and must not be written to log files.
+fn log_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+}
+
+/// Fetches `url` honouring `options.use_proxy`, falling back between the local Mihomo proxy and
+/// a direct connection (mirroring Clash Verge Rev's self-proxy/direct retry):
+///
+/// - `use_proxy` while the kernel is not running: fetch directly (the local port is dead).
+/// - `use_proxy` and the proxied fetch fails: retry directly.
+/// - direct fetch fails while the kernel is running: retry through the local proxy so
+///   GFW-blocked subscription URLs still update.
+pub(super) async fn fetch_with_route_fallback(
+    fetcher: &dyn SubscriptionFetcher,
+    url: &str,
+    options: &FetchOptions,
+    running_proxy_port: Option<u16>,
+) -> Result<FetchedSubscriptionDetails, CoreError> {
+    let retryable =
+        |err: &CoreError| !matches!(err, CoreError::InvalidInput(_) | CoreError::ChannelClosed);
+
+    if options.use_proxy {
+        let Some(proxy_port) = running_proxy_port else {
+            tracing::info!(
+                host = %log_host(url),
+                "subscription is set to use the local proxy but the kernel is not running; fetching directly"
+            );
+            let direct = FetchOptions {
+                use_proxy: false,
+                ..options.clone()
+            };
+            return fetcher.fetch_detailed_with_options(url, &direct).await;
+        };
+        let proxied = FetchOptions {
+            proxy_port,
+            ..options.clone()
+        };
+        return match fetcher.fetch_detailed_with_options(url, &proxied).await {
+            Err(err) if retryable(&err) => {
+                tracing::warn!(
+                    host = %log_host(url),
+                    proxy_port,
+                    error = %err,
+                    "subscription fetch via local proxy failed; retrying directly"
+                );
+                let direct = FetchOptions {
+                    use_proxy: false,
+                    ..options.clone()
+                };
+                fetcher.fetch_detailed_with_options(url, &direct).await
+            }
+            other => other,
+        };
+    }
+
+    match fetcher.fetch_detailed_with_options(url, options).await {
+        Err(err) if retryable(&err) && running_proxy_port.is_some() => {
+            let proxy_port = running_proxy_port.unwrap_or(options.proxy_port);
+            tracing::info!(
+                host = %log_host(url),
+                proxy_port,
+                direct_error = %err,
+                "direct subscription fetch failed while kernel is running; retrying via local proxy"
+            );
+            let proxied = FetchOptions {
+                use_proxy: true,
+                proxy_port,
+                ..options.clone()
+            };
+            fetcher.fetch_detailed_with_options(url, &proxied).await
+        }
+        other => other,
+    }
+}
 
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_profile_command(&mut self, command: ProfileCommand) {
@@ -134,6 +229,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .refreshing_profile_ids
             .clone();
 
+        let failures = self.snapshots.snapshot().profiles.refresh_failures.clone();
+
         let due_ids: Vec<String> = self
             .syncable
             .profiles
@@ -145,15 +242,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     ..
                 } if mins > 0 => {
                     let interval_secs = i64::from(mins).saturating_mul(60);
-                    let last_updated = self
-                        .state_store
-                        .get_profile_usage(&profile.id)
-                        .ok()
-                        .flatten()
-                        .map(|u| u.updated_at_unix_secs);
-                    let is_due = match last_updated {
-                        Some(ts) => now.saturating_sub(ts) >= interval_secs,
-                        None => true,
+                    // A recorded failure means the last attempt is newer than the last success:
+                    // wait out the exponential backoff instead of re-fetching every tick.
+                    let is_due = if let Some(failure) = failures.get(&profile.id) {
+                        now.saturating_sub(failure.failed_at_unix_secs)
+                            >= refresh_retry_delay_secs(failure.consecutive_failures, interval_secs)
+                    } else {
+                        let last_updated = self
+                            .state_store
+                            .get_profile_usage(&profile.id)
+                            .ok()
+                            .flatten()
+                            .map(|u| u.updated_at_unix_secs);
+                        match last_updated {
+                            Some(ts) => now.saturating_sub(ts) >= interval_secs,
+                            None => true,
+                        }
                     };
                     is_due.then(|| profile.id.clone())
                 }
@@ -252,45 +356,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .then_some(self.syncable.mixed_port);
 
         tokio::spawn(async move {
+            // Direct first; retried via `http://127.0.0.1:<mixed_port>` when the kernel is
+            // running so GFW-blocked subscription URLs still import cleanly.
             let direct_options = FetchOptions::default();
-            let direct_result = tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = fetcher.fetch_detailed_with_options(&trimmed_url, &direct_options) => res,
-            };
-
-            // If direct fetch failed due to a network/subscription error while the local proxy
-            // kernel is running, automatically retry via `http://127.0.0.1:<mixed_port>` so
-            // GFW-blocked subscription URLs still import cleanly.
-            let result = match direct_result {
-                Ok(details) => Ok(details),
-                Err(first_err)
-                    if !cancel.is_cancelled()
-                        && !matches!(
-                            first_err,
-                            CoreError::InvalidInput(_) | CoreError::ChannelClosed
-                        )
-                        && fallback_proxy_port.is_some() =>
-                {
-                    let proxy_port = fallback_proxy_port.unwrap_or(7897);
-                    tracing::info!(
-                        url = %trimmed_url,
-                        proxy_port,
-                        direct_error = %first_err,
-                        "direct subscription import failed while kernel is running; retrying via local proxy"
-                    );
-                    let proxy_options = FetchOptions {
-                        use_proxy: true,
-                        proxy_port,
-                        ..FetchOptions::default()
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                        res = fetcher.fetch_detailed_with_options(&trimmed_url, &proxy_options) => res,
-                    }
-                }
-                Err(err) => Err(err),
+                res = fetch_with_route_fallback(
+                    fetcher.as_ref(),
+                    &trimmed_url,
+                    &direct_options,
+                    fallback_proxy_port,
+                ) => res,
             };
 
             let _ = tx.send(InternalEvent::ImportRemote {
@@ -407,12 +484,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
+        let running_proxy_port = self.running_proxy_port();
 
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = fetcher.fetch_detailed_with_options(&url, &fetch_options) => res,
+                res = fetch_with_route_fallback(
+                    fetcher.as_ref(),
+                    &url,
+                    &fetch_options,
+                    running_proxy_port,
+                ) => res,
             };
             let _ = tx.send(InternalEvent::RefreshProfile {
                 profile_id,
@@ -420,6 +503,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 reply,
             });
         });
+    }
+
+    /// Local mixed proxy port when the kernel is running (usable for proxied fetches).
+    fn running_proxy_port(&self) -> Option<u16> {
+        self.supervisor
+            .is_running()
+            .then_some(self.syncable.mixed_port)
     }
 
     fn prepare_remote_fetch_options(
@@ -469,8 +559,40 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .commit_refreshed_profile_inner(profile_id, fetched)
             .await;
 
+        let now = now_unix_secs();
+        let profile_exists = self.syncable.profiles.iter().any(|p| p.id == profile_id);
         self.snapshots.publish_profiles(|profiles| {
             profiles.refreshing_profile_ids.remove(profile_id);
+            match &result {
+                Ok(_) => {
+                    profiles.refresh_failures.remove(profile_id);
+                }
+                // Shutdown cancellation is not a subscription failure.
+                Err(CoreError::ChannelClosed) => {}
+                Err(_) if !profile_exists => {
+                    profiles.refresh_failures.remove(profile_id);
+                }
+                Err(err) => {
+                    let consecutive_failures = profiles
+                        .refresh_failures
+                        .get(profile_id)
+                        .map_or(1, |prev| prev.consecutive_failures.saturating_add(1));
+                    tracing::warn!(
+                        profile_id,
+                        consecutive_failures,
+                        error = %err,
+                        "remote subscription refresh failed"
+                    );
+                    profiles.refresh_failures.insert(
+                        profile_id.to_owned(),
+                        ProfileRefreshFailure {
+                            message: err.to_string(),
+                            failed_at_unix_secs: now,
+                            consecutive_failures,
+                        },
+                    );
+                }
+            }
         });
 
         result
@@ -643,6 +765,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
+        let running_proxy_port = self.running_proxy_port();
 
         tokio::spawn(async move {
             let mut results = Vec::with_capacity(targets.len());
@@ -650,7 +773,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                    fetched = fetcher.fetch_detailed_with_options(&url, &opts) => fetched,
+                    fetched = fetch_with_route_fallback(
+                        fetcher.as_ref(),
+                        &url,
+                        &opts,
+                        running_proxy_port,
+                    ) => fetched,
                 };
                 results.push((id, res));
             }
@@ -727,8 +855,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.syncable = candidate;
         self.config_manager.save_syncable(&self.syncable)?;
 
+        // Editing the fetch settings (URL, proxy, UA, timeout) invalidates the failure backoff so
+        // the next scheduler tick retries with the new settings immediately.
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
+            profiles.refresh_failures.remove(profile_id);
         });
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
@@ -790,6 +921,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
             profiles.usages.remove(profile_id);
+            profiles.refresh_failures.remove(profile_id);
             profiles.active_profile_id = self.syncable.active_profile_id.clone();
             if was_active {
                 profiles.last_compile_diagnostic = None;
@@ -864,5 +996,154 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .iter()
             .find(|entry| entry.id == profile_id)
             .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::subscription::FetchedSubscription;
+
+    /// Records the `(use_proxy, proxy_port)` route of each call and fails the configured routes.
+    struct RouteRecordingFetcher {
+        calls: Mutex<Vec<(bool, u16)>>,
+        fail_proxy: bool,
+        fail_direct: bool,
+    }
+
+    impl RouteRecordingFetcher {
+        fn new(fail_proxy: bool, fail_direct: bool) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fail_proxy,
+                fail_direct,
+            }
+        }
+
+        fn calls(&self) -> Vec<(bool, u16)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl SubscriptionFetcher for RouteRecordingFetcher {
+        fn fetch<'a>(
+            &'a self,
+            url: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>>
+        {
+            Box::pin(async move { self.fetch_with_options(url, &FetchOptions::default()).await })
+        }
+
+        fn fetch_with_options<'a>(
+            &'a self,
+            _url: &'a str,
+            options: &'a FetchOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((options.use_proxy, options.proxy_port));
+                let fail = if options.use_proxy {
+                    self.fail_proxy
+                } else {
+                    self.fail_direct
+                };
+                if fail {
+                    return Err(CoreError::Subscription("connection refused".into()));
+                }
+                Ok(FetchedSubscription {
+                    raw_yaml: "proxies: []\n".into(),
+                    suggested_name: None,
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    fn proxied_options() -> FetchOptions {
+        FetchOptions {
+            use_proxy: true,
+            proxy_port: 7897,
+            ..FetchOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn use_proxy_without_running_kernel_fetches_directly() {
+        let fetcher = RouteRecordingFetcher::new(true, false);
+        fetch_with_route_fallback(&fetcher, "https://sub.example", &proxied_options(), None)
+            .await
+            .expect("direct fallback succeeds");
+        assert_eq!(fetcher.calls(), vec![(false, 7897)]);
+    }
+
+    #[tokio::test]
+    async fn failed_proxied_fetch_falls_back_to_direct() {
+        let fetcher = RouteRecordingFetcher::new(true, false);
+        fetch_with_route_fallback(
+            &fetcher,
+            "https://sub.example",
+            &proxied_options(),
+            Some(7899),
+        )
+        .await
+        .expect("direct fallback succeeds");
+        assert_eq!(fetcher.calls(), vec![(true, 7899), (false, 7897)]);
+    }
+
+    #[tokio::test]
+    async fn failed_direct_fetch_retries_via_running_proxy_only() {
+        let fetcher = RouteRecordingFetcher::new(false, true);
+        fetch_with_route_fallback(
+            &fetcher,
+            "https://sub.example",
+            &FetchOptions::default(),
+            Some(7899),
+        )
+        .await
+        .expect("proxy retry succeeds");
+        assert_eq!(fetcher.calls(), vec![(false, 7897), (true, 7899)]);
+
+        let stopped = RouteRecordingFetcher::new(false, true);
+        fetch_with_route_fallback(
+            &stopped,
+            "https://sub.example",
+            &FetchOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("no proxy retry while kernel is stopped");
+        assert_eq!(stopped.calls().len(), 1);
+    }
+
+    #[test]
+    fn log_host_strips_tokens_and_credentials() {
+        assert_eq!(
+            log_host("https://user:pw@sub.example.com:8443/api/v1/client/subscribe?token=secret"),
+            "sub.example.com:8443"
+        );
+        assert_eq!(
+            log_host("https://sub.example.com?token=x"),
+            "sub.example.com"
+        );
+    }
+
+    #[test]
+    fn refresh_retry_delay_backs_off_exponentially_and_caps_at_interval() {
+        let day = 24 * 60 * 60;
+        assert_eq!(refresh_retry_delay_secs(1, day), 300);
+        assert_eq!(refresh_retry_delay_secs(2, day), 600);
+        assert_eq!(refresh_retry_delay_secs(3, day), 1200);
+        assert_eq!(refresh_retry_delay_secs(40, day), day);
+        // Never faster than the 5-minute floor, even for very short intervals.
+        assert_eq!(refresh_retry_delay_secs(1, 60), 300);
+        assert_eq!(refresh_retry_delay_secs(3, 3600), 1200);
+        assert_eq!(refresh_retry_delay_secs(9, 3600), 3600);
     }
 }

@@ -10,7 +10,19 @@ use percent_encoding::percent_decode_str;
 use crate::error::CoreError;
 
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(20);
-const SUBSCRIPTION_USER_AGENT: &str = concat!("Verve/", env!("CARGO_PKG_VERSION"), " (clash.meta)");
+/// Default subscription `User-Agent`, overridable per profile.
+///
+/// Airport panels (V2Board/Xboard/SSPanel and friends) select the response format by matching
+/// UA substrings such as `clash-verge`, `clash.meta` or `mihomo`, and some parse the version
+/// following the first `/v` to gate newer protocols (VLESS Reality, Hysteria2, TUIC, ...).
+/// The Clash Verge Rev-compatible token (`clash-verge/v2.4.3`, CVR's own default format) comes
+/// first for maximum compatibility, followed by `mihomo` and the real client identity.
+pub const DEFAULT_SUBSCRIPTION_USER_AGENT: &str = concat!(
+    "clash-verge/v",
+    "2.4.3",
+    " mihomo Verve/",
+    env!("CARGO_PKG_VERSION")
+);
 const MAX_PROFILE_ID_LEN: usize = 32;
 
 /// Maximum permitted HTTP response body size when downloading a remote subscription (`16 MiB`).
@@ -154,7 +166,7 @@ impl ReqwestSubscriptionFetcher {
         self.client.get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(SUBSCRIPTION_TIMEOUT)
-                .user_agent(SUBSCRIPTION_USER_AGENT)
+                .user_agent(DEFAULT_SUBSCRIPTION_USER_AGENT)
                 .no_proxy()
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
@@ -174,7 +186,7 @@ impl ReqwestSubscriptionFetcher {
 
         let mut builder = reqwest::Client::builder()
             .timeout(options.timeout)
-            .user_agent(custom_ua.unwrap_or(SUBSCRIPTION_USER_AGENT));
+            .user_agent(custom_ua.unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT));
 
         if options.use_proxy {
             let proxy_url = format!("http://127.0.0.1:{}", options.proxy_port);
@@ -229,10 +241,9 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
             }
 
             let client = self.build_client(options)?;
-            let response =
-                client.get(trimmed).send().await.map_err(|err| {
-                    CoreError::Subscription(format!("HTTP request failed: {err}"))
-                })?;
+            let response = client.get(trimmed).send().await.map_err(|err| {
+                CoreError::Subscription(format!("HTTP request failed: {}", err.without_url()))
+            })?;
 
             let status = response.status();
             if !status.is_success() {
@@ -242,26 +253,37 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
             }
 
             let headers = response.headers();
-            let userinfo_header = header_to_str(headers, "subscription-userinfo")
-                .or_else(|| header_to_str(headers, "x-oss-meta-subscription-userinfo"));
-            let profile_title = header_to_str(headers, "profile-title");
-            let content_disposition = header_to_str(headers, "content-disposition");
-            let update_interval_mins = header_to_str(headers, "profile-update-interval")
+            let userinfo_header = header_to_string(headers, "subscription-userinfo")
+                .or_else(|| header_to_string(headers, "x-oss-meta-subscription-userinfo"));
+            let profile_title = header_to_string(headers, "profile-title");
+            let content_disposition = header_to_string(headers, "content-disposition");
+            let update_interval_mins = header_to_string(headers, "profile-update-interval")
+                .as_deref()
                 .and_then(parse_profile_update_interval_mins);
-            let web_page_url =
-                header_to_str(headers, "profile-web-page-url").and_then(parse_profile_web_page_url);
+            let web_page_url = header_to_string(headers, "profile-web-page-url")
+                .as_deref()
+                .and_then(parse_profile_web_page_url);
 
-            let usage = userinfo_header.and_then(parse_subscription_userinfo);
-            let suggested_name = infer_profile_name(trimmed, profile_title, content_disposition);
+            let usage = userinfo_header
+                .as_deref()
+                .and_then(parse_subscription_userinfo);
+            let suggested_name = infer_profile_name(
+                trimmed,
+                profile_title.as_deref(),
+                content_disposition.as_deref(),
+            );
 
             let bytes = read_response_bytes_capped(response, MAX_SUBSCRIPTION_BODY_BYTES)
                 .await
                 .map_err(CoreError::Subscription)?;
-            let raw_yaml = String::from_utf8(bytes).map_err(|err| {
+            let mut raw_yaml = String::from_utf8(bytes).map_err(|err| {
                 CoreError::Subscription(format!("subscription response is not valid UTF-8: {err}"))
             })?;
+            if raw_yaml.starts_with('\u{feff}') {
+                raw_yaml.drain(..'\u{feff}'.len_utf8());
+            }
 
-            validate_profile_yaml(&raw_yaml)?;
+            validate_remote_profile_yaml(&raw_yaml)?;
 
             Ok(FetchedSubscriptionDetails {
                 subscription: FetchedSubscription {
@@ -298,7 +320,7 @@ pub(crate) async fn read_response_bytes_capped(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|err| format!("failed to read response body: {err}"))?
+        .map_err(|err| format!("failed to read response body: {}", err.without_url()))?
     {
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > max_bytes {
@@ -312,12 +334,17 @@ pub(crate) async fn read_response_bytes_capped(
     Ok(buf)
 }
 
-fn header_to_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(name)
-        .and_then(|val| val.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+/// Reads a header as trimmed text. Falls back to lossy UTF-8 decoding because many panels send
+/// raw (non-RFC 8187) UTF-8 in `profile-title` / `content-disposition`, which
+/// [`reqwest::header::HeaderValue::to_str`] rejects as non-visible-ASCII.
+fn header_to_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    let value = headers.get(name)?;
+    let text = match value.to_str() {
+        Ok(ascii) => ascii.to_owned(),
+        Err(_) => String::from_utf8_lossy(value.as_bytes()).into_owned(),
+    };
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 pub(crate) fn is_supported_http_url(url: &str) -> bool {
@@ -419,39 +446,24 @@ pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionUserInfo>
     let mut expire_unix_secs: Option<i64> = None;
     let mut matched_any = false;
 
-    for part in header.split(';') {
+    for part in header.split([';', ',']) {
         let Some((raw_key, raw_val)) = part.split_once('=') else {
             continue;
         };
         let key = raw_key.trim().to_ascii_lowercase();
-        let val = raw_val.trim();
+        let Some(parsed) = parse_userinfo_number(raw_val) else {
+            continue;
+        };
         match key.as_str() {
-            "upload" => {
-                if let Ok(parsed) = val.parse::<u64>() {
-                    upload_bytes = parsed;
-                    matched_any = true;
-                }
-            }
-            "download" => {
-                if let Ok(parsed) = val.parse::<u64>() {
-                    download_bytes = parsed;
-                    matched_any = true;
-                }
-            }
-            "total" => {
-                if let Ok(parsed) = val.parse::<u64>() {
-                    total_bytes = (parsed > 0).then_some(parsed);
-                    matched_any = true;
-                }
-            }
+            "upload" => upload_bytes = parsed,
+            "download" => download_bytes = parsed,
+            "total" => total_bytes = (parsed > 0).then_some(parsed),
             "expire" => {
-                if let Ok(parsed) = val.parse::<i64>() {
-                    expire_unix_secs = (parsed > 0).then_some(parsed);
-                    matched_any = true;
-                }
+                expire_unix_secs = i64::try_from(parsed).ok().filter(|&secs| secs > 0);
             }
-            _ => {}
+            _ => continue,
         }
+        matched_any = true;
     }
 
     matched_any.then_some(SubscriptionUserInfo {
@@ -460,6 +472,18 @@ pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionUserInfo>
         total_bytes,
         expire_unix_secs,
     })
+}
+
+/// Parses a non-negative `subscription-userinfo` quantity, tolerating the float / exponent
+/// notation (`1.073741824E10`) some panels emit. Negative or non-finite values are rejected.
+fn parse_userinfo_number(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Ok(int) = trimmed.parse::<u64>() {
+        return Some(int);
+    }
+    let float = trimmed.parse::<f64>().ok()?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (float.is_finite() && float >= 0.0).then_some(float as u64)
 }
 
 /// Infers a human-readable profile name from `profile-title`, `content-disposition`, or `url`.
@@ -543,8 +567,9 @@ fn parse_content_disposition_filename(header: &str) -> Option<String> {
         let val = raw_val.trim();
 
         if key == "filename*" {
+            // RFC 5987 ext-value: `charset'[language]'pct-encoded`.
             let unquoted = val.trim_matches('"');
-            let encoded = unquoted.split_once("''").map_or(unquoted, |(_, rhs)| rhs);
+            let encoded = unquoted.splitn(3, '\'').nth(2).unwrap_or(unquoted);
             let decoded = percent_decode_str(encoded)
                 .decode_utf8_lossy()
                 .trim()
@@ -618,24 +643,145 @@ fn strip_yaml_extension(name: &str) -> &str {
 }
 
 /// Validates that `raw_yaml` is non-empty and parses as a YAML mapping document.
+///
+/// Bodies that are recognisably not a Clash/Mihomo profile (V2Ray-style share-link lists,
+/// base64-encoded share-link lists, HTML pages) yield an actionable error instead of a raw YAML
+/// parser message.
 pub fn validate_profile_yaml(raw_yaml: &str) -> Result<(), CoreError> {
+    parse_profile_mapping(raw_yaml).map(|_| ())
+}
+
+/// Validates a downloaded remote subscription like [`validate_profile_yaml`] and additionally
+/// requires a `proxies` or `proxy-providers` section, matching Clash Verge Rev's import check.
+pub fn validate_remote_profile_yaml(raw_yaml: &str) -> Result<(), CoreError> {
+    let mapping = parse_profile_mapping(raw_yaml)?;
+    let has_section = |key: &str| mapping.contains_key(serde_yaml_ng::Value::from(key));
+    if !has_section("proxies") && !has_section("proxy-providers") {
+        return Err(CoreError::Subscription(
+            "subscription profile contains neither `proxies` nor `proxy-providers`; the URL may \
+             not be a Clash/Mihomo subscription"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_profile_mapping(raw_yaml: &str) -> Result<serde_yaml_ng::Mapping, CoreError> {
     if raw_yaml.trim().is_empty() {
         return Err(CoreError::Subscription(
             "subscription response body is empty".into(),
         ));
     }
 
-    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw_yaml).map_err(|err| {
-        CoreError::Subscription(format!("invalid YAML subscription document: {err}"))
-    })?;
+    match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw_yaml) {
+        Ok(serde_yaml_ng::Value::Mapping(mapping)) => Ok(mapping),
+        other => {
+            if let Some(kind) = detect_non_profile_body(raw_yaml) {
+                return Err(CoreError::Subscription(kind.message().into()));
+            }
+            Err(CoreError::Subscription(match other {
+                Err(err) => format!("invalid YAML subscription document: {err}"),
+                Ok(_) => "subscription YAML root must be a mapping".into(),
+            }))
+        }
+    }
+}
 
-    if !parsed.is_mapping() {
-        return Err(CoreError::Subscription(
-            "subscription YAML root must be a mapping".into(),
-        ));
+/// Recognised response bodies that are not Clash/Mihomo YAML profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonProfileBody {
+    /// Plain-text list of V2Ray-style share links (`ss://`, `vmess://`, `trojan://`, ...).
+    ShareLinks,
+    /// Base64-encoded list of share links (the common V2RayN subscription format).
+    Base64ShareLinks,
+    /// HTML page (panel login page, CDN challenge, error page).
+    Html,
+}
+
+impl NonProfileBody {
+    fn message(self) -> &'static str {
+        match self {
+            Self::ShareLinks | Self::Base64ShareLinks => {
+                "subscription returned a V2Ray-style share-link list (ss://, vmess://, trojan://, \
+                 vless://, ...) instead of a Clash/Mihomo YAML profile; use your provider's \
+                 Clash/Mihomo subscription link (often a `clash` option or a `&flag=clash` \
+                 parameter) or convert it with a subscription converter"
+            }
+            Self::Html => {
+                "subscription returned an HTML page instead of a Clash/Mihomo YAML profile; the \
+                 link may be expired, require login, or be blocked by a CDN challenge"
+            }
+        }
+    }
+}
+
+const SHARE_LINK_SCHEMES: &[&str] = &[
+    "ss://",
+    "ssr://",
+    "vmess://",
+    "vless://",
+    "trojan://",
+    "hysteria://",
+    "hysteria2://",
+    "hy2://",
+    "tuic://",
+    "wireguard://",
+    "wg://",
+    "anytls://",
+    "socks://",
+    "socks5://",
+    "snell://",
+    "juicity://",
+    "mieru://",
+];
+
+/// Classifies a non-YAML subscription body so callers can return an actionable error.
+pub fn detect_non_profile_body(body: &str) -> Option<NonProfileBody> {
+    let trimmed = body.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
     }
 
-    Ok(())
+    let head: String = trimmed
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if head.starts_with("<!doctype html") || head.starts_with("<html") {
+        return Some(NonProfileBody::Html);
+    }
+
+    if contains_share_links(trimmed) {
+        return Some(NonProfileBody::ShareLinks);
+    }
+
+    let looks_base64 = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=')
+            || b.is_ascii_whitespace()
+    });
+    if looks_base64
+        && let Some(decoded) = decode_base64_utf8(trimmed)
+        && contains_share_links(&decoded)
+    {
+        return Some(NonProfileBody::Base64ShareLinks);
+    }
+
+    None
+}
+
+fn contains_share_links(text: &str) -> bool {
+    text.lines().any(|line| {
+        let prefix: String = line
+            .trim()
+            .chars()
+            .take(16)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        SHARE_LINK_SCHEMES
+            .iter()
+            .any(|scheme| prefix.starts_with(scheme))
+    })
 }
 
 /// Generates a filesystem-safe, unique lowercase profile identifier derived from `name_or_url`.
@@ -778,6 +924,179 @@ mod tests {
             infer_profile_name("https://sub.example.com/?token=123", None, None),
             Some("sub.example.com".into())
         );
+    }
+
+    #[test]
+    fn default_user_agent_is_cvr_and_mihomo_compatible() {
+        assert!(DEFAULT_SUBSCRIPTION_USER_AGENT.starts_with("clash-verge/v"));
+        assert!(DEFAULT_SUBSCRIPTION_USER_AGENT.contains("mihomo"));
+        assert!(
+            DEFAULT_SUBSCRIPTION_USER_AGENT.contains(concat!("Verve/", env!("CARGO_PKG_VERSION")))
+        );
+    }
+
+    #[test]
+    fn parses_userinfo_float_and_comma_separated_variants() {
+        let parsed = parse_subscription_userinfo(
+            "upload=1.5E3, download=2048; total=1.073741824E10; expire=",
+        )
+        .expect("float notation must parse");
+        assert_eq!(parsed.upload_bytes, 1500);
+        assert_eq!(parsed.download_bytes, 2048);
+        assert_eq!(parsed.total_bytes, Some(10_737_418_240));
+        assert_eq!(parsed.expire_unix_secs, None);
+        assert_eq!(parse_subscription_userinfo("upload=-1"), None);
+    }
+
+    #[test]
+    fn parses_rfc5987_content_disposition_with_language_tag() {
+        assert_eq!(
+            infer_profile_name(
+                "https://sub.example.com/get",
+                None,
+                Some(
+                    "attachment; filename=fallback.yaml; filename*=UTF-8'zh'%E6%9C%BA%E5%9C%BA.yaml"
+                )
+            ),
+            Some("机场".into())
+        );
+    }
+
+    #[test]
+    fn detects_share_link_base64_and_html_bodies_with_actionable_errors() {
+        let links = "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388#node\nvmess://eyJ2IjoiMiJ9\n";
+        assert_eq!(
+            detect_non_profile_body(links),
+            Some(NonProfileBody::ShareLinks)
+        );
+        let err = validate_profile_yaml(links).expect_err("share links are not a profile");
+        assert!(err.to_string().contains("share-link list"), "{err}");
+
+        // base64("trojan://pw@example.com:443#a\nhysteria2://pw@example.com:443#b")
+        let b64 =
+            "dHJvamFuOi8vcHdAZXhhbXBsZS5jb206NDQzI2EKaHlzdGVyaWEyOi8vcHdAZXhhbXBsZS5jb206NDQzI2I=";
+        assert_eq!(
+            detect_non_profile_body(b64),
+            Some(NonProfileBody::Base64ShareLinks)
+        );
+        let err = validate_profile_yaml(b64).expect_err("base64 share links are not a profile");
+        assert!(err.to_string().contains("share-link list"), "{err}");
+
+        let html = "<!DOCTYPE html><html><body>login</body></html>";
+        assert_eq!(detect_non_profile_body(html), Some(NonProfileBody::Html));
+        assert!(
+            validate_profile_yaml(html)
+                .expect_err("html is not a profile")
+                .to_string()
+                .contains("HTML page")
+        );
+
+        assert_eq!(detect_non_profile_body("- just\n- a\n- sequence\n"), None);
+    }
+
+    #[test]
+    fn remote_profile_requires_proxies_or_providers() {
+        assert!(validate_remote_profile_yaml("proxies: []\n").is_ok());
+        assert!(validate_remote_profile_yaml("proxy-providers:\n  p:\n    type: http\n").is_ok());
+        let err = validate_remote_profile_yaml("mixed-port: 7890\nrules: []\n")
+            .expect_err("profile without proxies must be rejected");
+        assert!(err.to_string().contains("proxy-providers"), "{err}");
+    }
+
+    /// Serves exactly one raw HTTP/1.1 response on an ephemeral loopback port.
+    async fn serve_once(
+        head: Vec<u8>,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.expect("read request");
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let mut resp = b"HTTP/1.1 200 OK\r\n".to_vec();
+            resp.extend_from_slice(&head);
+            resp.extend_from_slice(
+                format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            resp.extend_from_slice(body.as_bytes());
+            sock.write_all(&resp).await.expect("write response");
+            sock.shutdown().await.ok();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (
+            format!("http://{addr}/api/v1/client/subscribe?token=x"),
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_parses_raw_utf8_headers_bom_and_sends_default_ua() {
+        let mut head = Vec::new();
+        head.extend_from_slice("profile-title: 机场 Sub\r\n".as_bytes());
+        head.extend_from_slice(
+            b"subscription-userinfo: upload=1; download=2; total=3; expire=4\r\n",
+        );
+        head.extend_from_slice(b"profile-update-interval: 12\r\n");
+        head.extend_from_slice(b"profile-web-page-url: https://panel.example/user\r\n");
+        let (url, server) = serve_once(head, "\u{feff}proxies: []\nrules: []\n").await;
+
+        let details = ReqwestSubscriptionFetcher::new()
+            .fetch_detailed_with_options(&url, &FetchOptions::default())
+            .await
+            .expect("fetch succeeds");
+        let request = server.await.expect("server task");
+
+        assert!(
+            request.to_ascii_lowercase().contains(&format!(
+                "user-agent: {}",
+                DEFAULT_SUBSCRIPTION_USER_AGENT.to_ascii_lowercase()
+            )),
+            "default UA must be sent: {request}"
+        );
+        assert_eq!(
+            details.subscription.suggested_name.as_deref(),
+            Some("机场 Sub")
+        );
+        assert!(details.subscription.raw_yaml.starts_with("proxies:"));
+        assert_eq!(
+            details.subscription.usage.as_ref().map(|u| u.total_bytes),
+            Some(Some(3))
+        );
+        assert_eq!(details.update_interval_mins, Some(720));
+        assert_eq!(
+            details.web_page_url.as_deref(),
+            Some("https://panel.example/user")
+        );
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_rejects_share_link_bodies_with_actionable_error() {
+        let (url, server) = serve_once(
+            Vec::new(),
+            "vless://uuid@example.com:443?security=reality#n\n",
+        )
+        .await;
+        let err = ReqwestSubscriptionFetcher::new()
+            .fetch_detailed_with_options(&url, &FetchOptions::default())
+            .await
+            .expect_err("share links are not a Clash profile");
+        let _ = server.await;
+        assert!(err.to_string().contains("share-link list"), "{err}");
     }
 
     #[test]
