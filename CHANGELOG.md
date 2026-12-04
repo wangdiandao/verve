@@ -40,6 +40,7 @@ First public release of Verve, a native Windows desktop client for the Mihomo pr
 - The system proxy and TUN switches show the real state read back from Windows and Mihomo, not just what was requested; if TUN cannot start, the switch stays off and explains why.
 - Errors are shown in a banner with recovery actions, and errors raised from the tray while the window is closed are kept until it reopens.
 - Profile cards show traffic, expiry and the last refresh failure.
+- Proxy groups keep the order defined in the subscription. In Rule mode the Overview quick switch and tray **Primary Outbound** use the first visible group, in Global mode they use `GLOBAL`, and in Direct mode the tray quick switch is hidden, as in Clash Verge Rev.
 
 ### Sync & Backup
 
