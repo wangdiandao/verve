@@ -506,6 +506,7 @@ settings:
     bypass: "系统代理绕过列表"
     bypass_placeholder: "localhost, 127.0.0.1, ::1, *.local"
     reset_bypass: "重置绕过"
+    bypass_dropped: "系统代理不支持以下条目，已忽略：%{entries}"
   tun:
     title: "TUN 核心配置"
     stack_label: "网络协议栈"

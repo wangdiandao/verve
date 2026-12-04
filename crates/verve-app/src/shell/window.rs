@@ -26,7 +26,10 @@ use verve_ui_kit::{
     format_throughput_bps, theme_tokens,
 };
 
-use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
+use crate::bridge::{
+    CommandDispatcher, DomainChanged, ToastNotification, UiStore, UiTelemetryLease,
+    coalesce_toast_backlog,
+};
 use crate::features::activity::ActivityView;
 use crate::features::overview::OverviewView;
 use crate::features::profiles::ProfilesView;
@@ -181,9 +184,11 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Self {
         window.on_window_should_close(cx, |window, cx| {
-            let viewport = window.viewport_size();
-            let width = f32::from(viewport.width).round().max(MIN_WINDOW_WIDTH_PX) as u32;
-            let height = f32::from(viewport.height).round().max(MIN_WINDOW_HEIGHT_PX) as u32;
+            // Persist the restore (windowed) size, not the maximized/fullscreen viewport, so the
+            // next launch never opens as a giant "windowed" window.
+            let restore = window.window_bounds().get_bounds().size;
+            let width = f32::from(restore.width).round().max(MIN_WINDOW_WIDTH_PX) as u32;
+            let height = f32::from(restore.height).round().max(MIN_WINDOW_HEIGHT_PX) as u32;
             if width >= MIN_WINDOW_WIDTH_PX as u32 && height >= MIN_WINDOW_HEIGHT_PX as u32 {
                 cx.set_global(LastWindowSize(Some((width, height))));
                 if let Some(dir) = cx.try_global::<AppDataDir>().map(|g| g.0.clone()) {
@@ -282,7 +287,22 @@ impl AppShell {
         let toast_rx = commands.subscribe_toasts();
         let snackbar_weak = snackbar_host.downgrade();
         let error_task = window.spawn(cx, async move |cx| {
-            while let Ok(toast) = toast_rx.recv().await {
+            // Replay the latest (coalesced) notifications raised while no window was open, e.g.
+            // failures of tray actions while Verve lived only in the tray.
+            let mut backlog = Vec::new();
+            while let Ok(toast) = toast_rx.try_recv() {
+                backlog.push(toast);
+            }
+            let mut pending: std::collections::VecDeque<ToastNotification> =
+                coalesce_toast_backlog(backlog).into();
+            loop {
+                let toast = match pending.pop_front() {
+                    Some(toast) => toast,
+                    None => match toast_rx.recv().await {
+                        Ok(toast) => toast,
+                        Err(_) => break,
+                    },
+                };
                 let tone = if toast.is_error {
                     SemanticTone::Danger
                 } else {

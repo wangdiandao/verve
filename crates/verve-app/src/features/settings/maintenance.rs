@@ -965,9 +965,18 @@ impl SettingsView {
             return false;
         };
         self.maintenance.clear_dirty();
-        self.commands.update_webdav_settings(cfg);
-        self.commands
-            .notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
+        // Confirm only after the configuration was actually persisted.
+        let commands = self.commands.clone();
+        window
+            .spawn(cx, async move |_| {
+                match commands.request_update_webdav_settings(cfg).await {
+                    Ok(()) => {
+                        commands.notify_info(rust_i18n::t!("settings.saved_toast").into_owned())
+                    }
+                    Err(err) => commands.notify_error(err.to_string()),
+                }
+            })
+            .detach();
         cx.notify();
         true
     }

@@ -599,9 +599,16 @@ impl SettingsView {
                                 bypass_ent.update(cx, |state, cx| {
                                     state.set_value(formatted_bypass, window, cx)
                                 });
-                                this.commands.notify_info(
-                                    rust_i18n::t!("settings.saved_toast").into_owned(),
-                                );
+                                let dropped =
+                                    &this.store.read(cx).runtime().sysproxy_bypass_dropped;
+                                if dropped.is_empty() {
+                                    this.commands.notify_info(
+                                        rust_i18n::t!("settings.saved_toast").into_owned(),
+                                    );
+                                } else {
+                                    // Saved, but some entries cannot be applied by the OS proxy.
+                                    this.commands.notify_error(bypass_dropped_warning(dropped));
+                                }
                             }
                             Err(err) => {
                                 let msg = err.to_string();
@@ -1107,12 +1114,16 @@ impl SettingsView {
             guard_commands.set_sysproxy_guard(enabled, None);
         });
 
-        let bypass_field = TextField::multiline(
+        let mut bypass_field = TextField::multiline(
             "settings-system-proxy-bypass",
             rust_i18n::t!("settings.network.bypass").into_owned(),
             &inputs.bypass,
         )
         .variant(TextFieldVariant::Outlined);
+        let dropped_bypass = &self.store.read(cx).runtime().sysproxy_bypass_dropped;
+        if !dropped_bypass.is_empty() {
+            bypass_field = bypass_field.supporting_text(bypass_dropped_warning(dropped_bypass));
+        }
 
         let apply_view = cx.weak_entity();
         let apply_btn = Button::filled(
@@ -1592,6 +1603,15 @@ impl SettingsView {
                 .child(uninstall_btn),
         )
     }
+}
+
+/// Localized warning listing bypass entries the host OS proxy cannot express (and ignores).
+fn bypass_dropped_warning(dropped: &[String]) -> String {
+    rust_i18n::t!(
+        "settings.network.bypass_dropped",
+        entries = dropped.join(", ")
+    )
+    .into_owned()
 }
 
 #[cfg(test)]

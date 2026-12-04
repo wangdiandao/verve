@@ -506,6 +506,7 @@ settings:
     bypass: "System Proxy Bypass"
     bypass_placeholder: "localhost, 127.0.0.1, ::1, *.local"
     reset_bypass: "Reset Bypass"
+    bypass_dropped: "Not supported by the OS system proxy and ignored: %{entries}"
   tun:
     title: "TUN Core Configuration"
     stack_label: "Network Stack"
