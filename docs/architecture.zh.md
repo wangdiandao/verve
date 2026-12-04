@@ -163,7 +163,8 @@ flowchart BT
 ```text
 crates/verve-app/src/
 ├── main.rs                  # 入口：Windows GUI 子系统标记，委托 bootstrap 启动
-├── bootstrap.rs             # 单实例锁与深链转发、PowerNetMonitor、Tokio + GPUI 桥接装配
+├── bootstrap.rs             # 崩溃记录 panic hook、单实例锁与深链转发、PowerNetMonitor、Tokio + GPUI 桥接装配
+├── crash.rs                 # panic hook 写入 logs/crash-*.log，并在启动时一次性识别未提示的崩溃记录
 ├── bridge/
 │   ├── store.rs             # UiStore：按域持有 Arc<*Slice> 与 Revision 订阅
 │   ├── commands.rs          # CommandDispatcher 异步派发封装与环形缓冲 Toast / Error 回流
@@ -173,6 +174,7 @@ crates/verve-app/src/
 │   ├── window.rs            # 主窗口根视图（40px TitleBar + 196px NavRail + Outlet + 窗口几何持久化）
 │   ├── nav.rs               # 声明式 RouteDescriptor 注册表与图标字节缓存
 │   ├── sheet_host.rs        # 位于 TitleBar 下方的 SideSheetHost、ConfirmDialogHost 与 ModalDialogHost
+│   ├── crash_notice.rs      # 一次性“上次意外退出”横幅（打开日志 / 导出诊断信息）
 │   ├── update_dialog.rs     # 应用内更新弹窗（CHANGELOG 展示、跳过/稍后/下载进度与 NSIS 安装触发）
 │   ├── os_open.rs           # 委托 verve-sys 的安全 OS 文件/链接打开器
 │   └── tray.rs              # 常驻 TrayController（支持动态配置与主策略组出口子菜单）
@@ -230,7 +232,7 @@ crates/verve-app/src/
   - **可同步域 (`SyncableConfig`, `settings.toml`)**：代理策略（含默认绕过列表、系统代理守卫、TUN/系统代理互斥策略）、DNS 覆写策略、订阅与覆写源文件及官网链接、外观/语言/热键偏好。备份与 WebDAV 仅同步此域，杜绝跨操作系统本机配置污染。
   - **本机环境域 (`LocalMachineConfig`, `local.toml`)**：持久化窗口几何尺寸、本机内核路径、服务模式状态、TUN 网卡偏好、开机自启与静默启动开关。
   - **运行元数据 (`state.db`, SQLite WAL)**：订阅流量与到期记录、各配置的节点选择记忆、延迟缓存。
-  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`；统一的 `APP_ID` 与默认数据目录（`ConfigManager::default_data_dir()`）收敛在 `verve-config` 中。`verve-config` v1 向前迁移管线会对未知未来版本返回 `ConfigError::UnsupportedSchemaVersion`，在升级 `settings.toml` / `local.toml` 前原子生成 `.v<old>.bak` 预迁移备份，并通过 SQLite `PRAGMA user_version` 管理 `state.db` 架构迁移。
+  - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`；统一的 `APP_ID` 与默认数据目录（`ConfigManager::default_data_dir()`）收敛在 `verve-config` 中：可执行文件同目录存在 `.portable` 标记时使用 `<程序目录>/data`，否则使用平台数据目录；Debug 构建改用独立的 `Verve-dev` 目录与 `DEV_APP_ID` 单实例标识（`instance_app_id()`），开发客户端不会读写已安装正式版的数据，也不会激活其窗口。`--data-dir` / `VERVE_DATA_DIR` 优先于以上全部规则。`verve-config` v1 向前迁移管线会对未知未来版本返回 `ConfigError::UnsupportedSchemaVersion`，在升级 `settings.toml` / `local.toml` 前原子生成 `.v<old>.bak` 预迁移备份，并通过 SQLite `PRAGMA user_version` 管理 `state.db` 架构迁移。
   - **启动恢复**：每次保存 `settings.toml` / `local.toml` 前，先把仍可解析的旧文件复制为 `<file>.bak`。启动时（`ConfigManager::load_{syncable,local}_or_recover`）无法解析或校验失败的文件会被移到 `<file>.broken-<unix 秒>`，并用最新的可读备份（先 `<file>.bak`，再按 `N` 从大到小的 `<file>.v<N>.bak`）或默认值替代；`schema_version` 高于当前支持版本的文件保持原样，尽量按支持的版本解码，该域在本次运行中只读（跳过保存，修改只保留在内存）。两种情况都会在 `SettingsSlice::store_notices` 中发布 `StoreNotice`，在设置页以横幅提示，而不再导致启动失败。
 
 ### 5.2 可插拔不可变配置编译管线 (`verve-compiler`)

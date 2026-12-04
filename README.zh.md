@@ -38,6 +38,8 @@ Verve 基于 **Rust** 与 **GPUI** 构建，以简洁的 Material 3 界面管理
 
 之后的新版本会在应用内提示，并在校验通过后安装。
 
+不想安装？也可以解压 `Verve-<版本>-windows-x64-portable.zip` 使用便携版，全部数据保存在其自身的 `Verve\data` 文件夹中。校验、SmartScreen 提示、静默安装参数与卸载说明见[安装 Verve](docs/user/install.zh.md)。
+
 ## 快速开始
 
 1. 打开 **配置** 页，粘贴订阅链接并点击 **导入**。
@@ -54,7 +56,9 @@ TUN 需要管理员权限来创建虚拟网卡。请先在 **设置 → 网络�
 - **提示端口已被占用**：其他代理客户端（例如 Clash Verge Rev）正在使用相同的混合端口。请退出该客户端，或在 **设置 → 网络与接管** 中修改端口。
 - **订阅更新失败**：先在浏览器中确认链接可访问。如果服务商返回的是分享链接而非 Clash/Mihomo 配置，请向服务商获取 Clash 格式的订阅。
 - **异常退出后无法上网**：重新启动 Verve 会自动恢复原有系统代理，也可以在 Windows 设置中关闭代理。
-- 日志位于 `%LOCALAPPDATA%\Verve\Verve\data\logs`；反馈问题时可在 **设置 → 数据与维护** 中导出已脱敏的诊断包。
+- 日志位于 `%LOCALAPPDATA%\Verve\Verve\data\logs`（便携版为 `Verve\data\logs`）；反馈问题时可在 **设置 → 数据与维护** 中导出已脱敏的诊断包。
+
+更多内容见[使用指南](docs/user/guide.zh.md)与[常见问题](docs/user/faq.zh.md)。
 
 ## 从源码构建
 
@@ -69,6 +73,7 @@ cargo run -p verve-app
 
 ## 文档
 
+- [安装 Verve](docs/user/install.zh.md)、[使用指南](docs/user/guide.zh.md)与[常见问题](docs/user/faq.zh.md)
 - [文档索引](docs/index.zh.md)
 - [变更日志](CHANGELOG.md)
 - [贡献指南](CONTRIBUTING.zh.md)

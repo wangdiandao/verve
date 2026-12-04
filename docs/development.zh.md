@@ -67,7 +67,7 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 安装 [Rustup](https://rustup.rs/) 并与 `rust-toolchain.toml` 中锁定的工具链版本保持一致。
 
-> 当前仅以 **Windows** 作为受支持的开发与 CI 验证目标；macOS 与 Linux 支持在规划中。
+> 当前仅以 **Windows** 作为受支持的开发与桌面目标；macOS 与 Linux 支持在规划中。CI 另在 Ubuntu 与 macOS 上对无头 crate（`verve-{protocol,config,compiler,kernel,kernel-mihomo,sys,sync,core}` 与 `verve-service`）运行 Clippy，确保其非 Windows 代码路径持续可编译。
 
 | 平台 | 支持状态 | 构建依赖 |
 | --- | --- | --- |
@@ -83,6 +83,8 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 - 运行测试或调试客户端时设置 `VERVE_DRY_RUN_SYSPROXY=1`，系统代理与开机自启改用内存后端，避免改写本机真实设置。
 - 调试客户端时使用 `--data-dir <临时目录>`（或 `VERVE_DATA_DIR`），不要读写日常使用的数据目录。
+- Debug 构建（`debug_assertions`，如 `cargo run -p verve-app`）与已安装的正式版相互隔离：默认数据目录为 `%LOCALAPPDATA%\Verve\Verve-dev\data`，单实例锁与激活管道使用 `io.github.wangdiandao.verve.dev`，Mihomo 控制管道为 `\\.\pipe\verve-mihomo-dev`。`verve-service` Windows 服务及其 `\\.\pipe\verve-service` 管道、`Verve` 开机自启项每台机器（或每个用户）只有一份，因此在已安装 Verve 的机器上，不要从 Debug 构建安装或修复服务，也不要在未设置 `VERVE_DRY_RUN_SYSPROXY=1` 时切换开机自启。
+- 在 `verve-app.exe` 同目录放置空文件 `.portable` 可让任意构建进入便携模式（数据位于 `<程序目录>\data`）；`--data-dir` 与 `VERVE_DATA_DIR` 仍然优先。
 - 不要在开发机上直接改写 WinINET 设置做实验：向不存在的连接名调用 `InternetSetOptionW` 会写入 LAN 设置。系统代理行为通过 `InMemorySystemProxyBackend` 验证。
 
 <a id="mihomo-sidecar"></a>
@@ -113,12 +115,26 @@ Verve 在 [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json) 中统
 Windows 安装包锁定为 **NSIS 3.x** 方案（[`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi)），本地构建与打包校验命令如下：
 
 ```powershell
-# 完整编译 Release 二进制、拉取锁定 Mihomo 侧车并构建 NSIS 安装包及 SHA-256 校验文件
+# 完整编译 Release 二进制、拉取锁定 Mihomo 侧车，构建 NSIS 安装包与便携版 zip 及 SHA-256 校验文件
 ./scripts/build-nsis-installer.ps1
 
 # 仅执行负载暂存与侧车校验（未安装 makensis 时也可验证打包管线）
 ./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
 ```
+
+<a id="supply-chain-checks"></a>
+
+## 供应链与第三方许可证声明
+
+- CI 使用固定版本并经 SHA-256 校验的 cargo-deny 运行 `cargo deny --locked check`，执行 [`deny.toml`](../deny.toml) 策略：RustSec 安全公告与已撤回（yanked）的 crate 直接失败；禁止 `openssl-sys` / `native-tls`（TLS 统一使用 rustls）；只允许 crates.io 来源；所有许可证必须在与 GPL-3.0-or-later 兼容的白名单内。发现问题优先升级依赖；确实无法升级时，添加附带书面理由的 `ignore` / 例外条目。
+- [`assets/THIRD-PARTY-LICENSES.txt`](../assets/THIRD-PARTY-LICENSES.txt) 列出链接进发布的 Windows 二进制（`verve-app`、`verve-service`）的全部 crate 及其许可证正文，并说明随附的 Mihomo 可执行文件。安装包与便携版 zip 都会把它与 `LICENSE` 一起分发。`Cargo.lock` 变化时需要重新生成，文件过期时 CI 会失败：
+
+```powershell
+python scripts/third-party-licenses.py          # 重新生成
+python scripts/third-party-licenses.py --check  # 校验（CI）
+```
+
+  包内不含许可证正文的 crate 会附上 [`scripts/licenses/`](../scripts/licenses/) 中的 SPDX 标准文本；需要新增时脚本会提示缺少的文件。
 
 <a id="local-checks"></a>
 
@@ -132,6 +148,9 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --locked --workspace --no-deps --all-features
 cargo test --locked --workspace --all-features
+# 依赖有变化时
+cargo deny --locked check
+python scripts/third-party-licenses.py --check
 ```
 
 后端迭代期间的定向无头测试：

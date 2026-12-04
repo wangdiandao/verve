@@ -67,7 +67,7 @@ Testing guidelines:
 
 Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in `rust-toolchain.toml`.
 
-> **Windows** is currently the only supported development and CI target; macOS and Linux support is planned.
+> **Windows** is currently the only supported development and desktop target; macOS and Linux support is planned. CI additionally runs Clippy for the headless crates (`verve-{protocol,config,compiler,kernel,kernel-mihomo,sys,sync,core}` and `verve-service`) on Ubuntu and macOS so their non-Windows code paths keep compiling.
 
 | Platform | Status | Prerequisites |
 | --- | --- | --- |
@@ -83,6 +83,8 @@ When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main
 
 - Set `VERVE_DRY_RUN_SYSPROXY=1` when running tests or a debug client so the system proxy and autostart use in-memory backends instead of changing the machine's real settings.
 - Run debug clients with `--data-dir <temp dir>` (or `VERVE_DATA_DIR`) instead of your everyday data directory.
+- Debug builds (`debug_assertions`, e.g. `cargo run -p verve-app`) are kept apart from an installed release: their default data directory is `%LOCALAPPDATA%\Verve\Verve-dev\data`, the single-instance lock and activation pipe use `io.github.wangdiandao.verve.dev`, and Mihomo's control pipe is `\\.\pipe\verve-mihomo-dev`. The `verve-service` Windows service with its `\\.\pipe\verve-service` pipe and the `Verve` autostart entry exist once per machine (or user), so don't install or repair the service, or toggle autostart without `VERVE_DRY_RUN_SYSPROXY=1`, from a debug build on a machine that has Verve installed.
+- An empty `.portable` file next to `verve-app.exe` switches any build to portable mode (data in `<exe dir>\data`); `--data-dir` and `VERVE_DATA_DIR` still take precedence.
 - Don't experiment with WinINET writes on a development machine: calling `InternetSetOptionW` with an unknown connection name writes the LAN settings. Verify system proxy behaviour through `InMemorySystemProxyBackend`.
 
 <a id="mihomo-sidecar"></a>
@@ -113,12 +115,27 @@ Both scripts strictly verify the downloaded archive's SHA-256 digest against `sc
 Windows installer builds are locked to **NSIS 3.x** ([`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi)):
 
 ```powershell
-# Build release binaries, stage pinned Mihomo sidecar, compile NSIS installer, and emit SHA-256 manifests
+# Build release binaries, stage pinned Mihomo sidecar, compile the NSIS installer, pack the portable zip,
+# and emit SHA-256 manifests
 ./scripts/build-nsis-installer.ps1
 
 # Stage and verify payload inputs without requiring makensis locally
 ./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
 ```
+
+<a id="supply-chain-checks"></a>
+
+## Supply chain and license notices
+
+- [`deny.toml`](../deny.toml) is enforced by `cargo deny --locked check` in CI (a pinned cargo-deny release verified by SHA-256): RustSec advisories and yanked crates fail the build, `openssl-sys` / `native-tls` are banned (TLS goes through rustls), only crates.io is an allowed source, and every license must be on the GPL-3.0-or-later compatible allowlist. Fix findings by updating the dependency; when that is impossible, add an `ignore` / exception entry with a written reason.
+- [`assets/THIRD-PARTY-LICENSES.txt`](../assets/THIRD-PARTY-LICENSES.txt) lists every crate linked into the shipped Windows binaries (`verve-app`, `verve-service`) with its license texts, plus the bundled Mihomo executable. The installer and the portable zip ship it next to `LICENSE`. Regenerate it whenever `Cargo.lock` changes; CI fails when it is stale:
+
+```powershell
+python scripts/third-party-licenses.py          # regenerate
+python scripts/third-party-licenses.py --check  # verify (CI)
+```
+
+  Crates whose packages carry no license text get the SPDX standard text from [`scripts/licenses/`](../scripts/licenses/); the script names the missing file when a new one is needed.
 
 <a id="local-checks"></a>
 
@@ -132,6 +149,9 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --locked --workspace --no-deps --all-features
 cargo test --locked --workspace --all-features
+# When dependencies change
+cargo deny --locked check
+python scripts/third-party-licenses.py --check
 ```
 
 Targeted headless checks during backend iteration:
