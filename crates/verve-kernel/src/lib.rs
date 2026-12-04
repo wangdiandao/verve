@@ -47,6 +47,20 @@ pub trait ProxyKernel: Send + Sync + 'static {
         async { Ok(()) }
     }
 
+    /// Applies a partial runtime configuration in place (for example Mihomo's `PATCH /configs`)
+    /// without reloading rules, proxies, or providers and without dropping active connections.
+    ///
+    /// `patch` is a JSON object whose keys use the kernel's configuration file names (for example
+    /// `mixed-port`, `allow-lan`, `tun`). Kernels that do not override this method return
+    /// [`KernelError::Unsupported`] so callers fall back to a full [`Self::reload_config`].
+    fn patch_config(
+        &self,
+        patch: &serde_json::Value,
+    ) -> impl Future<Output = Result<(), KernelError>> + Send {
+        let _ = patch;
+        async { Err(KernelError::Unsupported("patch_config")) }
+    }
+
     /// Reports whether the running kernel actually has its TUN device up (for example Mihomo's
     /// `GET /configs` → `tun.enable`, which Mihomo resets to `false` when creating the device
     /// fails).

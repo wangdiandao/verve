@@ -51,10 +51,7 @@ impl DynamicMihomoKernel {
         }
         let mut next_cfg = guard.config().clone();
         next_cfg.binary_path = binary_path;
-        next_cfg.secret = guard.current_secret();
-        let log_level = guard.log_level();
-        *guard = MihomoKernel::new(next_cfg);
-        guard.set_log_level(log_level);
+        *guard = guard.reconfigured(next_cfg);
     }
 
     /// Dynamically updates the control-plane IPC endpoint while preserving binary path,
@@ -66,10 +63,7 @@ impl DynamicMihomoKernel {
         }
         let mut next_cfg = guard.config().clone();
         next_cfg.endpoint = endpoint;
-        next_cfg.secret = guard.current_secret();
-        let log_level = guard.log_level();
-        *guard = MihomoKernel::new(next_cfg);
-        guard.set_log_level(log_level);
+        *guard = guard.reconfigured(next_cfg);
     }
 }
 
@@ -108,6 +102,16 @@ impl ProxyKernel for DynamicMihomoKernel {
     async fn set_mode(&self, mode: ProxyMode) -> Result<(), KernelError> {
         let kernel = self.current();
         ProxyKernel::set_mode(&kernel, mode).await
+    }
+
+    async fn patch_config(&self, patch: &serde_json::Value) -> Result<(), KernelError> {
+        let kernel = self.current();
+        kernel.patch_config(patch).await
+    }
+
+    async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {
+        let kernel = self.current();
+        kernel.fetch_tun_active().await
     }
 
     async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
