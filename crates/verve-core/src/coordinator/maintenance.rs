@@ -30,6 +30,9 @@ use crate::exit_ip::ExitIpInfo;
 use crate::snapshot::ServiceStatus;
 use crate::updater::{UpdateCheckResult, UpdateProgress, UpdateStage};
 
+/// Interval between automatic release checks while Verve stays resident (12 hours).
+const AUTO_UPDATE_CHECK_INTERVAL_SECS: i64 = 12 * 60 * 60;
+
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_activity_command(&mut self, command: ActivityCommand) {
         match command {
@@ -618,6 +621,43 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         tokio::task::spawn_blocking(move || {
             if let Err(err) = manager.cleanup_expired_logs(days) {
                 tracing::warn!(error = %err, "scheduled log cleanup failed");
+            }
+        });
+    }
+
+    /// Starts an automatic release check at boot and then every
+    /// [`AUTO_UPDATE_CHECK_INTERVAL_SECS`] while Verve stays resident, unless automatic checks
+    /// are disabled or an update is already being downloaded or installed.
+    pub(super) fn schedule_due_update_check(&mut self) {
+        if !self.config.auto_check_updates_on_boot || !self.local.auto_check_updates {
+            return;
+        }
+        let now = now_unix_secs();
+        let due = self
+            .last_auto_update_check_unix_secs
+            .is_none_or(|last| now.saturating_sub(last) >= AUTO_UPDATE_CHECK_INTERVAL_SECS);
+        if !due {
+            return;
+        }
+        let snap = self.snapshots.snapshot();
+        if snap.runtime.update.stage.is_busy()
+            || matches!(snap.runtime.update.stage, UpdateStage::Checking)
+        {
+            return;
+        }
+        self.last_auto_update_check_unix_secs = Some(now);
+        self.spawn_check_for_updates(true, None);
+    }
+
+    /// Removes installers left in `runtime/updates` by earlier sessions (installed, abandoned
+    /// or partially downloaded). Nothing is in flight at boot, so the whole directory is stale.
+    pub(super) fn cleanup_stale_update_installers(&self) {
+        let dir = self.config_manager.runtime_dir().join("updates");
+        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
+            Ok(()) => tracing::debug!(path = %dir.display(), "removed stale update installers"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(path = %dir.display(), error = %err, "failed to remove stale update installers");
             }
         });
     }

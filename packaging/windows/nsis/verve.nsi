@@ -59,7 +59,10 @@ ShowUnInstDetails show
 !define MUI_ABORTWARNING
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+; The installer runs elevated; launch Verve through Explorer so it starts with the
+; signed-in user's normal (non-administrator) token.
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchVerveAsUser
 !define MUI_FINISHPAGE_RUN_TEXT "$(LAUNCH_VERVE)"
 !define MUI_LANGDLL_REGISTRY_ROOT "HKLM"
 !define MUI_LANGDLL_REGISTRY_KEY "${INSTALL_REG_KEY}"
@@ -142,6 +145,10 @@ Function un.onInit
     SetRegView 64
   ${EndIf}
   !insertmacro MUI_UNGETLANGUAGE
+FunctionEnd
+
+Function LaunchVerveAsUser
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${APP_EXE}"'
 FunctionEnd
 
 Function StopServiceWithWait
@@ -342,7 +349,7 @@ Section "$(SEC_CORE_NAME)" SecCore
   ; Auto-relaunch when triggered silently with /VERVE_LAUNCH=1 by the in-app updater
   ${If} ${Silent}
     ${If} $ShouldRelaunchSilent == "1"
-      Exec '"$INSTDIR\${APP_EXE}"'
+      Call LaunchVerveAsUser
     ${EndIf}
   ${EndIf}
 SectionEnd

@@ -118,6 +118,20 @@ pub enum UpdateStage {
     },
 }
 
+impl UpdateStage {
+    /// Returns `true` while an installer is being downloaded, verified, waiting to be launched,
+    /// or handed off to the installer, so background checks must not replace the stage.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. }
+                | Self::Verifying
+                | Self::ReadyToInstall { .. }
+                | Self::Installing
+        )
+    }
+}
+
 /// Aggregate updater state projected into [`crate::RuntimeSlice::update`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UpdateRuntimeState {
@@ -577,7 +591,8 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
 }
 
 /// Production [`UpdateInstaller`] invoking the downloaded Windows NSIS setup executable
-/// with `/VERVE_LAUNCH=1` via [`verve_sys::launch_installer`].
+/// silently (`/S`) with `/VERVE_LAUNCH=1` via [`verve_sys::launch_installer`], so the installer
+/// upgrades in place and relaunches Verve as the signed-in user, as Clash Verge Rev does.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsNsisInstaller;
 
@@ -602,7 +617,7 @@ impl UpdateInstaller for WindowsNsisInstaller {
                 )));
             }
         }
-        verve_sys::launch_installer(installer_path, &["/VERVE_LAUNCH=1"]).map_err(|err| {
+        verve_sys::launch_installer(installer_path, &["/S", "/VERVE_LAUNCH=1"]).map_err(|err| {
             CoreError::UpdateCheck(format!("failed to launch NSIS installer: {err}"))
         })
     }
@@ -860,22 +875,14 @@ pub fn parse_sha256_manifest(manifest_text: &str, asset_name: &str) -> Option<St
 }
 
 /// Returns `true` when semantic version `candidate` is strictly greater than `current`.
+///
+/// Follows SemVer 2.0.0 precedence (numeric pre-release identifiers compare numerically, so
+/// `1.0.0-rc.10` is newer than `1.0.0-rc.9`); build metadata is ignored. A missing patch
+/// component is treated as `0`. Unparsable versions never count as newer.
 pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
-    let Some(cur) = parse_semver(current) else {
-        return false;
-    };
-    let Some(cand) = parse_semver(candidate) else {
-        return false;
-    };
-    if cand.core != cur.core {
-        return cand.core > cur.core;
-    }
-    match (&cur.pre, &cand.pre) {
-        // Stable release beats pre-release of the same core tuple.
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => false,
-        (Some(cur_pre), Some(cand_pre)) => cand_pre > cur_pre,
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(cur), Some(cand)) => cand.cmp_precedence(&cur).is_gt(),
+        _ => false,
     }
 }
 
@@ -936,11 +943,6 @@ fn sanitize_asset_file_name(raw: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_owned())
 }
 
-struct ParsedSemver<'a> {
-    core: (u64, u64, u64),
-    pre: Option<&'a str>,
-}
-
 fn strip_v_prefix(raw: &str) -> &str {
     let trimmed = raw.trim();
     trimmed
@@ -949,21 +951,19 @@ fn strip_v_prefix(raw: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-fn parse_semver(raw: &str) -> Option<ParsedSemver<'_>> {
+fn parse_semver(raw: &str) -> Option<semver::Version> {
     let stripped = strip_v_prefix(raw);
-    let without_build = stripped.split('+').next().unwrap_or(stripped);
-    let (core_str, pre) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (without_build, None),
-    };
-    let mut parts = core_str.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some(ParsedSemver {
-        core: (major, minor, patch),
-        pre,
-    })
+    if let Ok(version) = semver::Version::parse(stripped) {
+        return Some(version);
+    }
+    // Accept `major.minor` tags (optionally with pre-release/build suffixes) as `major.minor.0`.
+    let split_at = stripped.find(['-', '+']).unwrap_or(stripped.len());
+    let (core, suffix) = stripped.split_at(split_at);
+    if core.matches('.').count() == 1 {
+        semver::Version::parse(&format!("{core}.0{suffix}")).ok()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -979,6 +979,26 @@ mod tests {
         assert!(!is_newer_semver("0.0.5", "0.0.5"));
         assert!(!is_newer_semver("0.0.5", "0.0.4"));
         assert!(!is_newer_semver("0.0.5", "not-a-version"));
+        assert!(is_newer_semver("1.0.0-rc.9", "1.0.0-rc.10"));
+        assert!(is_newer_semver("0.2", "0.2.1"));
+        assert!(!is_newer_semver("0.2.0", "v0.2"));
+        assert!(!is_newer_semver("0.2.0+build.1", "0.2.0+build.2"));
+    }
+
+    #[test]
+    fn busy_update_stages_block_background_checks() {
+        assert!(UpdateStage::Verifying.is_busy());
+        assert!(UpdateStage::Installing.is_busy());
+        assert!(
+            UpdateStage::Downloading {
+                downloaded_bytes: 1,
+                total_bytes: None
+            }
+            .is_busy()
+        );
+        assert!(!UpdateStage::Available.is_busy());
+        assert!(!UpdateStage::UpToDate.is_busy());
+        assert!(!UpdateStage::Idle.is_busy());
     }
 
     #[test]
