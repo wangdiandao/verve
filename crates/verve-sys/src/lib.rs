@@ -14,6 +14,7 @@ pub mod capabilities;
 pub mod elevation;
 pub mod events;
 pub mod hotkey;
+pub mod identity;
 pub mod instance;
 pub mod netinfo;
 mod platform;
@@ -39,6 +40,9 @@ pub use hotkey::{
     GlobalHotkeyManager, HotkeyAction, HotkeyKey, HotkeyModifiers, HotkeyParseError,
     HotkeyRegistrationError, HotkeyRegistrationFailureKind, HotkeySpec, HotkeySyncReport,
 };
+pub use identity::current_user_id;
+#[cfg(windows)]
+pub use identity::{current_session_id, verify_named_pipe_server};
 pub use instance::{
     ActivationListener, SingleInstanceGuard, default_activation_endpoint,
     extract_deep_link_from_args, notify_primary_instance, notify_primary_instance_with_url,

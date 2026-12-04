@@ -328,7 +328,9 @@ async fn run_windows_server(
     const FIRST_INSTANCE_RETRY_DELAY: Duration = Duration::from_millis(100);
 
     let server_sid = current_process_user_sid()?;
-    let sddl = build_pipe_sddl(Some(&server_sid));
+    let owner_sid = supervisor.lock().await.owner().map(str::to_owned);
+    let sddl = build_pipe_sddl(&server_sid, owner_sid.as_deref());
+    tracing::info!(endpoint, sddl = %sddl, "binding service Named Pipe");
     let security_desc = PipeSecurityDescriptor::from_sddl(&sddl)?;
     let mut shutdown_rx = shutdown.subscribe();
 
@@ -397,12 +399,14 @@ async fn run_windows_server(
 
                 let authorized = match inspect_pipe_peer_credentials(connected.as_raw_handle()) {
                     Ok(peer) => {
-                        let ok = is_windows_peer_authorized(&server_sid, &peer);
+                        let ok =
+                            is_windows_peer_authorized(&server_sid, owner_sid.as_deref(), &peer);
                         if !ok {
                             tracing::warn!(
                                 pid = peer.pid,
                                 user_sid = %peer.user_sid,
                                 app_container = peer.is_app_container,
+                                admin = peer.is_admin,
                                 "rejected unauthorized Windows Named Pipe client"
                             );
                         }
@@ -560,7 +564,12 @@ async fn run_unix_server(
     crate::platform::restore_umask(prev_umask);
     let listener = bind_res?;
 
-    crate::platform::apply_unix_socket_permissions(path)?;
+    let owner_uid = supervisor
+        .lock()
+        .await
+        .owner()
+        .and_then(|raw| raw.parse::<u32>().ok());
+    crate::platform::apply_unix_socket_permissions(path, owner_uid)?;
     let _cleanup = UnixSocketCleanup(path.to_path_buf());
 
     if let Some(tx) = ready_tx {
@@ -589,7 +598,9 @@ async fn run_unix_server(
                     Ok(cred) => {
                         // SAFETY: `geteuid()` is always safe to call and returns the process effective UID.
                         let euid = unsafe { libc::geteuid() };
-                        let ok = crate::platform::is_unix_peer_authorized(euid, cred.uid());
+                        let ok =
+                            crate::platform::is_unix_peer_authorized(euid, owner_uid, cred.uid());
+
                         if !ok {
                             tracing::warn!(
                                 peer_uid = cred.uid(),
@@ -717,8 +728,8 @@ mod tests {
 
     use tempfile::TempDir;
     use verve_protocol::{
-        MAX_FRAME_LEN, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2,
-        SERVICE_CAP_GRACEFUL_STOP, SERVICE_CAP_STAGE_RUNTIME,
+        MAX_FRAME_LEN, PROTOCOL_VERSION, SERVICE_CAP_GRACEFUL_STOP, SERVICE_CAP_KERNEL_SNAPSHOT,
+        SERVICE_CAP_OWNER_ONLY_IPC, SERVICE_CAP_STAGE_RUNTIME,
     };
 
     use super::*;
@@ -855,8 +866,8 @@ mod tests {
         });
         ready_rx.await.expect("server must signal readiness");
 
-        // 1. Incompatible protocol versions (0, v1, v2+1) -> UnsupportedVersion + connection closed.
-        for bad_ver in [0u16, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2 + 1] {
+        // 1. Incompatible protocol versions -> UnsupportedVersion + connection closed.
+        for bad_ver in [0u16, PROTOCOL_VERSION + 1, u16::MAX] {
             let mut bad_ver_client = connect_with_retry(&endpoint).await;
             let resp = bad_ver_client
                 .call(&IpcRequest::Handshake {
@@ -968,6 +979,8 @@ mod tests {
                 ..
             } if feature_flags.iter().any(|f| f == SERVICE_CAP_STAGE_RUNTIME)
                 && feature_flags.iter().any(|f| f == SERVICE_CAP_GRACEFUL_STOP)
+                && feature_flags.iter().any(|f| f == SERVICE_CAP_KERNEL_SNAPSHOT)
+                && feature_flags.iter().any(|f| f == SERVICE_CAP_OWNER_ONLY_IPC)
         ));
         let status = good_client.call(&IpcRequest::QueryStatus).await.unwrap();
         assert!(matches!(status, IpcResponse::Status(ref st) if !st.running));
@@ -981,10 +994,9 @@ mod tests {
     #[test]
     fn windows_pipe_sddl_and_peer_authorization_policy() {
         use crate::platform::{
-            ANONYMOUS_LOGON_SID, BUILTIN_ADMINS_SID, HARDENED_PIPE_CLIENT_ACCESS_HEX,
-            IIS_IUSRS_SID, LOCAL_SERVICE_SID, LOCAL_SYSTEM_SID, MIHOMO_PIPE_SDDL,
-            NETWORK_SERVICE_SID, PipeSecurityDescriptor, WindowsPeerCredentials, build_pipe_sddl,
-            current_process_user_sid, is_windows_peer_authorized,
+            HARDENED_PIPE_CLIENT_ACCESS_HEX, LOCAL_SYSTEM_SID, PipeSecurityDescriptor,
+            WindowsPeerCredentials, build_kernel_pipe_sddl, build_pipe_sddl,
+            current_process_user_sid, is_windows_peer_authorized, parse_owner_from_command_line,
         };
 
         let current_sid =
@@ -994,121 +1006,136 @@ mod tests {
             "unexpected SID format: {current_sid}"
         );
 
-        let sddl = build_pipe_sddl(Some(&current_sid));
-        assert!(sddl.starts_with("D:P"));
-        assert!(sddl.contains("(D;;GA;;;NU)"));
-        assert!(sddl.contains("(A;;GA;;;SY)"));
-        assert!(sddl.contains("(A;;GA;;;BA)"));
-        assert!(
-            sddl.contains(&format!("(A;;{HARDENED_PIPE_CLIENT_ACCESS_HEX};;;AU)")),
-            "pipe SDDL must grant hardened 0x0012019b mask to AU without FILE_CREATE_PIPE_INSTANCE: {sddl}"
-        );
-        assert!(
-            !sddl.contains("GRGW;;;IU"),
-            "legacy interactive-only GRGW;;;IU ACE must be removed: {sddl}"
-        );
-        if current_sid != LOCAL_SYSTEM_SID {
-            assert!(sddl.contains(&format!("(A;;GA;;;{current_sid})")));
-        }
-
-        // Real Win32 SDDL parser must accept both our pipe SDDL and MIHOMO_PIPE_SDDL.
-        let sd = PipeSecurityDescriptor::from_sddl(&sddl)
-            .expect("generated Named Pipe SDDL must parse cleanly on Windows");
-        let sa = sd.security_attributes();
-        assert!(!sa.lpSecurityDescriptor.is_null());
-        assert_eq!(sa.bInheritHandle, 0);
-        assert!(PipeSecurityDescriptor::from_sddl(MIHOMO_PIPE_SDDL).is_ok());
-        assert!(PipeSecurityDescriptor::from_sddl("NOT_A_VALID_SDDL").is_err());
-
-        let user_a = "S-1-5-21-1000-2000-3000-1001";
-        let user_b = "S-1-5-21-1000-2000-3000-1002";
+        let owner = "S-1-5-21-1000-2000-3000-1001";
+        let other_user = "S-1-5-21-1000-2000-3000-1002";
         let entra_user = "S-1-12-1-1000-2000-3000-4000";
-        let guest = "S-1-5-21-1000-2000-3000-501";
 
-        // Same user allowed.
-        assert!(is_windows_peer_authorized(
-            user_a,
-            &WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: user_a.into(),
-                is_app_container: false,
-            }
-        ));
-        // Different user rejected when server is not LocalSystem.
-        assert!(!is_windows_peer_authorized(
-            user_a,
-            &WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: user_b.into(),
-                is_app_container: false,
-            }
-        ));
-        // LocalSystem server allows local/domain desktop user, Entra ID user, and Administrators.
-        for allowed_sid in [user_a, entra_user, BUILTIN_ADMINS_SID, LOCAL_SYSTEM_SID] {
+        // SYSTEM service with an owner: SY + BA full control, owner gets the hardened mask, and
+        // nobody else (no Authenticated Users / Everyone / Interactive ACE).
+        let sddl = build_pipe_sddl(LOCAL_SYSTEM_SID, Some(owner));
+        assert_eq!(
+            sddl,
+            format!(
+                "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;{HARDENED_PIPE_CLIENT_ACCESS_HEX};;;{owner})"
+            )
+        );
+        for broad in [";;;AU)", ";;;WD)", ";;;IU)", ";;;BU)"] {
             assert!(
-                is_windows_peer_authorized(
-                    LOCAL_SYSTEM_SID,
-                    &WindowsPeerCredentials {
-                        pid: 1234,
-                        user_sid: allowed_sid.into(),
-                        is_app_container: false,
-                    }
-                ),
-                "LocalSystem server should allow peer SID {allowed_sid}"
+                !sddl.contains(broad),
+                "pipe SDDL must not grant {broad}: {sddl}"
             );
         }
-        // Anonymous, Guest, AppContainer, PID 0, and service accounts must always be rejected.
-        for bad_peer in [
+        // SYSTEM service without an owner fails closed to SYSTEM + Administrators only.
+        assert_eq!(
+            build_pipe_sddl(LOCAL_SYSTEM_SID, None),
+            "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)"
+        );
+        // Invalid owner strings are never spliced into the SDDL.
+        assert_eq!(
+            build_pipe_sddl(LOCAL_SYSTEM_SID, Some("AU)(A;;GA;;;WD")),
+            "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)"
+        );
+        // Unprivileged `--daemon`: the server account keeps GA to create pipe instances.
+        let daemon_sddl = build_pipe_sddl(&current_sid, None);
+        if current_sid != LOCAL_SYSTEM_SID {
+            assert!(daemon_sddl.contains(&format!("(A;;GA;;;{current_sid})")));
+        }
+
+        // Kernel controller pipe: owner only, never Authenticated Users.
+        let kernel_sddl = build_kernel_pipe_sddl(Some(owner));
+        assert_eq!(
+            kernel_sddl,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{HARDENED_PIPE_CLIENT_ACCESS_HEX};;;{owner})")
+        );
+
+        // Real Win32 SDDL parser must accept every generated descriptor.
+        for candidate in [&sddl, &daemon_sddl, &kernel_sddl] {
+            let sd = PipeSecurityDescriptor::from_sddl(candidate)
+                .expect("generated Named Pipe SDDL must parse cleanly on Windows");
+            let sa = sd.security_attributes();
+            assert!(!sa.lpSecurityDescriptor.is_null());
+            assert_eq!(sa.bInheritHandle, 0);
+        }
+        assert!(PipeSecurityDescriptor::from_sddl("NOT_A_VALID_SDDL").is_err());
+
+        let peer = |sid: &str, is_admin: bool| WindowsPeerCredentials {
+            pid: 1234,
+            user_sid: sid.into(),
+            is_app_container: false,
+            is_admin,
+        };
+
+        // SYSTEM service: owner, SYSTEM, and elevated admins allowed; other users rejected.
+        assert!(is_windows_peer_authorized(
+            LOCAL_SYSTEM_SID,
+            Some(owner),
+            &peer(owner, false)
+        ));
+        assert!(is_windows_peer_authorized(
+            LOCAL_SYSTEM_SID,
+            Some(owner),
+            &peer(LOCAL_SYSTEM_SID, false)
+        ));
+        assert!(is_windows_peer_authorized(
+            LOCAL_SYSTEM_SID,
+            Some(owner),
+            &peer(other_user, true)
+        ));
+        for rejected in [other_user, entra_user, "S-1-5-19", "S-1-5-7"] {
+            assert!(
+                !is_windows_peer_authorized(LOCAL_SYSTEM_SID, Some(owner), &peer(rejected, false)),
+                "non-owner non-admin peer {rejected} must be rejected"
+            );
+        }
+        // Without an owner only SYSTEM and elevated admins are admitted.
+        assert!(!is_windows_peer_authorized(
+            LOCAL_SYSTEM_SID,
+            None,
+            &peer(owner, false)
+        ));
+        // Unprivileged daemon admits its own account.
+        assert!(is_windows_peer_authorized(owner, None, &peer(owner, false)));
+        assert!(!is_windows_peer_authorized(
+            owner,
+            None,
+            &peer(other_user, false)
+        ));
+        // AppContainer and PID 0 are always rejected, even for the owner / admins.
+        for bad in [
             WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: ANONYMOUS_LOGON_SID.into(),
-                is_app_container: false,
-            },
-            WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: LOCAL_SERVICE_SID.into(),
-                is_app_container: false,
-            },
-            WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: NETWORK_SERVICE_SID.into(),
-                is_app_container: false,
-            },
-            WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: IIS_IUSRS_SID.into(),
-                is_app_container: false,
-            },
-            WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: "S-1-5-80-123456789".into(),
-                is_app_container: false,
-            },
-            WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: guest.into(),
-                is_app_container: false,
-            },
-            WindowsPeerCredentials {
-                pid: 1234,
-                user_sid: user_a.into(),
                 is_app_container: true,
+                ..peer(owner, true)
             },
             WindowsPeerCredentials {
                 pid: 0,
-                user_sid: user_a.into(),
-                is_app_container: false,
+                ..peer(owner, true)
             },
         ] {
-            assert!(
-                !is_windows_peer_authorized(LOCAL_SYSTEM_SID, &bad_peer),
-                "LocalSystem must reject peer {bad_peer:?}"
-            );
-            assert!(
-                !is_windows_peer_authorized(user_a, &bad_peer),
-                "user server must reject peer {bad_peer:?}"
-            );
+            assert!(!is_windows_peer_authorized(
+                LOCAL_SYSTEM_SID,
+                Some(owner),
+                &bad
+            ));
         }
+
+        // Owner is recovered from a registered SCM command line for installer-driven reinstalls.
+        assert_eq!(
+            parse_owner_from_command_line(&format!(
+                r#"C:\ProgramData\Verve\service\verve-service.exe --windows-service --owner {owner} --trusted-dir "C:\Program Files\Verve""#
+            ))
+            .as_deref(),
+            Some(owner)
+        );
+        assert_eq!(
+            parse_owner_from_command_line(
+                r"C:\ProgramData\Verve\service\verve-service.exe --windows-service --owner AU"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_owner_from_command_line(r"C:\verve-service.exe --windows-service"),
+            None
+        );
     }
 
     #[cfg(windows)]
@@ -1123,7 +1150,7 @@ mod tests {
 
         let (_dir, endpoint) = unique_test_endpoint("win-cred");
         let server_sid = current_process_user_sid().unwrap();
-        let sddl = build_pipe_sddl(Some(&server_sid));
+        let sddl = build_pipe_sddl(&server_sid, None);
         let sd = PipeSecurityDescriptor::from_sddl(&sddl).unwrap();
 
         let server = create_secured_pipe_server(&endpoint, true, &sd)
@@ -1143,7 +1170,7 @@ mod tests {
         assert_eq!(peer.pid, std::process::id());
         assert_eq!(peer.user_sid, server_sid);
         assert!(!peer.is_app_container);
-        assert!(is_windows_peer_authorized(&server_sid, &peer));
+        assert!(is_windows_peer_authorized(&server_sid, None, &peer));
     }
 
     #[cfg(windows)]
@@ -1206,8 +1233,14 @@ mod tests {
             &[PathBuf::from(r"C:\Program Files\Verve")],
             &[],
             None,
+            Some("S-1-5-21-1000-2000-3000-1001"),
         );
         assert!(launch_args.iter().any(|a| a == "--windows-service"));
+        assert!(
+            launch_args
+                .windows(2)
+                .any(|w| w[0] == "--owner" && w[1] == "S-1-5-21-1000-2000-3000-1001")
+        );
         assert!(
             !launch_args.iter().any(|a| a == "--log-file"),
             "registered service launch_arguments must never include installer --log-file"
@@ -1262,9 +1295,15 @@ fn main() {
         );
 
         let sha256 = crate::allowlist::compute_sha256_hex(&bin_path).unwrap();
+        #[cfg(windows)]
+        let owner = crate::platform::current_process_user_sid().ok();
+        #[cfg(unix)]
+        // SAFETY: `getuid()` is always safe to call.
+        let owner = Some(unsafe { libc::getuid() }.to_string());
         let policy = SecurityPolicy {
             trusted_dirs: vec![PathBuf::from(trusted_dir.path())],
             allowed_sha256_hex: vec![sha256],
+            owner: owner.clone(),
         };
 
         let supervisor = Arc::new(Mutex::new(ServiceSupervisor::new(policy)));
@@ -1399,13 +1438,56 @@ fn main() {
         }
         assert!(lines.iter().any(|l| l.contains("kernel-boot args=5")));
         assert!(lines.iter().any(|l| l.contains("kernel-ready")));
-        #[cfg(windows)]
+        // The spawned image is the protected snapshot, not the caller-supplied source binary,
+        // and its working directory is the protected kernel directory.
+        let kernel_dir = supervisor.lock().await.runtime_dir().join("kernel");
+        let snapshot = kernel_dir.join(crate::allowlist::KERNEL_SNAPSHOT_FILE_NAME);
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains(crate::platform::MIHOMO_PIPE_SDDL)),
-            "Windows child must inherit LISTEN_NAMEDPIPE_SDDL: {lines:?}"
+            snapshot.is_file(),
+            "kernel snapshot must exist: {}",
+            snapshot.display()
         );
+        let kernel_dir_name = kernel_dir.display().to_string().to_ascii_lowercase();
+        assert!(
+            lines.iter().any(|l| l
+                .to_ascii_lowercase()
+                .contains(&format!("cwd={kernel_dir_name}"))),
+            "kernel must run from the protected snapshot directory: {lines:?}"
+        );
+        #[cfg(windows)]
+        {
+            let expected_sddl = crate::platform::build_kernel_pipe_sddl(owner.as_deref());
+            assert!(!expected_sddl.contains(";;;AU)"));
+            assert!(
+                lines.iter().any(|l| l.contains(&expected_sddl)),
+                "Windows child must inherit owner-only LISTEN_NAMEDPIPE_SDDL: {lines:?}"
+            );
+        }
+
+        // 4b. Swapping the source binary after start must not affect the running snapshot, and a
+        // restart with the unapproved binary is refused while the current kernel stays online.
+        let original_source = std::fs::read(&bin_path).unwrap();
+        std::fs::write(&bin_path, b"swapped-after-verification").unwrap();
+        let refused = client
+            .call(&IpcRequest::RestartKernel { config_path: None })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                refused,
+                IpcResponse::Error {
+                    code: ProtocolErrorCode::UntrustedBinary,
+                    ref message,
+                } if message.contains("repair")
+            ),
+            "restart with swapped binary must be refused: {refused:?}"
+        );
+        let still_running = client.call(&IpcRequest::QueryStatus).await.unwrap();
+        assert!(matches!(
+            still_running,
+            IpcResponse::Status(ref st) if st.running && st.pid == Some(pid)
+        ));
+        std::fs::write(&bin_path, &original_source).unwrap();
 
         // 5. RestartKernel with invalid config preserves active process, then valid config restarts.
         let missing_cfg = work_dir.path().join("missing.yaml");
@@ -1513,6 +1595,7 @@ fn main() {
         let mut sup = ServiceSupervisor::new(SecurityPolicy {
             trusted_dirs: vec![trusted_dir.path().to_path_buf()],
             allowed_sha256_hex: vec![sha256],
+            owner: None,
         });
 
         let resp = sup

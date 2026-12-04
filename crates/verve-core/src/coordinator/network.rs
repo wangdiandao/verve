@@ -1042,10 +1042,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Dispatches `ServiceControlAction` without blocking `run_loop` on UAC elevation prompts.
     ///
-    /// - `CheckStatus`: probes v2 service metadata asynchronously and updates `RuntimeSlice`.
-    /// - `Install`: passes `--trusted-dir` (plus `--allow-sha256` ONLY when the Mihomo binary is
-    ///   outside a non-user-writable install directory), runs elevated install off `run_loop`,
-    ///   then polls service readiness up to 5 seconds.
+    /// - `CheckStatus`: probes service metadata asynchronously and updates `RuntimeSlice`.
+    /// - `Install`: passes `--trusted-dir` for the app install directory and the Mihomo binary's
+    ///   directory (plus `--allow-sha256` ONLY when the Mihomo binary is outside a non-user-writable
+    ///   install directory) and the current user as `--owner`, runs elevated install off
+    ///   `run_loop`, then polls service readiness up to 5 seconds. The service runs a verified copy
+    ///   of the binary from its protected kernel directory; when a pinned binary changes (for
+    ///   example after a kernel update) re-running `Install` re-pins it.
     /// - `Uninstall`: stops any service-supervised kernel first, disables `service_mode_enabled`,
     ///   switches back to Direct supervisor, runs elevated uninstall off `run_loop`, and refreshes
     ///   `service_status`.
@@ -1089,15 +1092,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                     // Only pin `--allow-sha256` when the Mihomo binary resides outside a
                     // non-user-writable install directory so normal app/Mihomo upgrades inside
-                    // `Program Files` never break the service allowlist.
+                    // `Program Files` never break the service allowlist. The config root is NOT
+                    // trusted wholesale: only the resolved binary's directory is.
                     if bin.is_file() && !is_non_user_writable_install_dir(&bin) {
                         bin_to_hash = Some(bin);
                     }
-                }
-
-                let root = self.config_manager.root_dir().to_path_buf();
-                if !trusted_dirs.contains(&root) {
-                    trusted_dirs.push(root);
                 }
 
                 tokio::spawn(async move {

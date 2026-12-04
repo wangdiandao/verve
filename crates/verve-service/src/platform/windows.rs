@@ -15,8 +15,7 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOpti
 use tokio::process::Command;
 use tokio::sync::{Mutex, oneshot};
 use verve_protocol::{
-    IpcRequest, IpcResponse, PROTOCOL_VERSION, WINDOWS_LEGACY_SERVICE_NAMES,
-    WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME,
+    IpcRequest, IpcResponse, PROTOCOL_VERSION, WINDOWS_SERVICE_DISPLAY_NAME, WINDOWS_SERVICE_NAME,
 };
 use windows_service::define_windows_service;
 use windows_service::service::{
@@ -39,9 +38,10 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, IsWellKnownSid,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIsAppContainer, TokenUser,
+    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenGroups,
+    TokenIsAppContainer, TokenUser, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING,
@@ -78,22 +78,16 @@ pub(crate) const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 pub(crate) const LOCAL_SYSTEM_SID: &str = "S-1-5-18";
 /// Well-known SID for `BUILTIN\Administrators`.
 pub(crate) const BUILTIN_ADMINS_SID: &str = "S-1-5-32-544";
-/// Well-known SID for `NT AUTHORITY\ANONYMOUS LOGON`.
-pub(crate) const ANONYMOUS_LOGON_SID: &str = "S-1-5-7";
-/// Well-known SID for `NT AUTHORITY\LOCAL SERVICE`.
-pub(crate) const LOCAL_SERVICE_SID: &str = "S-1-5-19";
-/// Well-known SID for `NT AUTHORITY\NETWORK SERVICE`.
-pub(crate) const NETWORK_SERVICE_SID: &str = "S-1-5-20";
-/// Well-known SID for `BUILTIN\IIS_IUSRS`.
-pub(crate) const IIS_IUSRS_SID: &str = "S-1-5-32-568";
+
+/// `SE_GROUP_ENABLED` token group attribute (`winnt.h`).
+const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+/// `SE_GROUP_USE_FOR_DENY_ONLY` token group attribute (`winnt.h`).
+const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
 
 /// Explicit Named Pipe client access mask granting read/write/attributes/sync WITHOUT
-/// `FILE_CREATE_PIPE_INSTANCE` (`0x0004`), preventing pipe squatting by unprivileged users.
+/// `FILE_CREATE_PIPE_INSTANCE` (`0x0004`), so the owner can talk to the pipe but never create
+/// (squat) additional instances of it.
 pub(crate) const HARDENED_PIPE_CLIENT_ACCESS_HEX: &str = "0x0012019b";
-
-/// SDDL injected via `LISTEN_NAMEDPIPE_SDDL` into spawned Mihomo child processes so unprivileged
-/// `verve-app` (including RDP sessions) can connect to Mihomo's Named Pipe safely.
-pub(crate) const MIHOMO_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;AU)";
 
 /// SDDL restricting service binary and isolated runtime directories strictly to SYSTEM + Admins.
 const PROTECTED_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -360,10 +354,48 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Configures platform-specific child spawn flags and Named Pipe SDDL for Mihomo on Windows.
-pub(crate) fn configure_kernel_command(cmd: &mut Command) {
+/// Configures platform-specific child spawn flags and the controller Named Pipe SDDL for Mihomo.
+///
+/// The controller pipe (`LISTEN_NAMEDPIPE_SDDL`) only admits `SYSTEM`, Administrators, and the
+/// owner account, so other local users cannot drive the privileged kernel.
+pub(crate) fn configure_kernel_command(cmd: &mut Command, owner: Option<&str>) {
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    cmd.env("LISTEN_NAMEDPIPE_SDDL", MIHOMO_PIPE_SDDL);
+    cmd.env("LISTEN_NAMEDPIPE_SDDL", build_kernel_pipe_sddl(owner));
+}
+
+/// Returns the account that should be granted client access besides `SYSTEM` / Administrators:
+/// the configured owner, or the current process user when running unprivileged (`--daemon`).
+fn effective_owner_sid(owner: Option<&str>) -> Option<String> {
+    if let Some(sid) = owner.filter(|sid| is_valid_sid_string(sid)) {
+        return Some(sid.to_owned());
+    }
+    current_process_user_sid()
+        .ok()
+        .filter(|sid| sid != LOCAL_SYSTEM_SID)
+}
+
+/// Builds the SDDL for Mihomo's controller Named Pipe: `SYSTEM` + Administrators full control and
+/// the owner the hardened client mask (no `FILE_CREATE_PIPE_INSTANCE`).
+pub(crate) fn build_kernel_pipe_sddl(owner: Option<&str>) -> String {
+    let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    if let Some(sid) = effective_owner_sid(owner)
+        && sid != BUILTIN_ADMINS_SID
+    {
+        sddl.push_str(&format!("(A;;{HARDENED_PIPE_CLIENT_ACCESS_HEX};;;{sid})"));
+    }
+    sddl
+}
+
+/// Returns `true` when `raw` looks like a string SID (`S-1-<digits>(-<digits>)*`).
+pub(crate) fn is_valid_sid_string(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("S-1-") else {
+        return false;
+    };
+    raw.len() <= 184
+        && !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 static CONSOLE_CTRL_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
@@ -692,6 +724,8 @@ pub(crate) struct WindowsPeerCredentials {
     pub(crate) user_sid: String,
     /// Whether the client token runs inside an AppContainer sandbox.
     pub(crate) is_app_container: bool,
+    /// Whether the client token has an enabled (elevated) `BUILTIN\Administrators` group.
+    pub(crate) is_admin: bool,
 }
 
 struct OwnedHandle(HANDLE);
@@ -777,65 +811,58 @@ impl Drop for PipeSecurityDescriptor {
     }
 }
 
-/// Builds the hardened protected Windows SDDL applied to the `verve-service` Named Pipe.
+/// Builds the protected Windows SDDL applied to the `verve-service` Named Pipe.
 ///
-/// Uses explicit access mask `0x0012019b` (`FILE_GENERIC_READ | FILE_WRITE_DATA |
-/// FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA` without `FILE_CREATE_PIPE_INSTANCE`) for
-/// Authenticated Users (`AU`) so unprivileged clients (including RDP/non-interactive sessions)
-/// can communicate without being able to squat/hijack the pipe.
-pub(crate) fn build_pipe_sddl(owner_sid: Option<&str>) -> String {
+/// Only `SYSTEM`, `BUILTIN\Administrators` (elevated tokens), the server account itself (when
+/// running unprivileged via `--daemon`), and the owner account recorded at install time are
+/// admitted. The owner receives the hardened mask `0x0012019b` (`FILE_GENERIC_READ |
+/// FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA`, no `FILE_CREATE_PIPE_INSTANCE`) so it
+/// can never squat pipe instances. Network logons are explicitly denied.
+pub(crate) fn build_pipe_sddl(server_sid: &str, owner_sid: Option<&str>) -> String {
     let mut sddl = String::from("D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)");
-    if let Some(sid) = owner_sid
-        && !sid.is_empty()
-        && sid != LOCAL_SYSTEM_SID
-        && sid != BUILTIN_ADMINS_SID
-    {
-        sddl.push_str("(A;;GA;;;");
-        sddl.push_str(sid);
-        sddl.push(')');
+    let is_well_known = |sid: &str| sid == LOCAL_SYSTEM_SID || sid == BUILTIN_ADMINS_SID;
+    if is_valid_sid_string(server_sid) && !is_well_known(server_sid) {
+        sddl.push_str(&format!("(A;;GA;;;{server_sid})"));
     }
-    sddl.push_str("(A;;");
-    sddl.push_str(HARDENED_PIPE_CLIENT_ACCESS_HEX);
-    sddl.push_str(";;;AU)");
+    if let Some(owner) = owner_sid
+        && is_valid_sid_string(owner)
+        && !is_well_known(owner)
+        && !owner.eq_ignore_ascii_case(server_sid)
+    {
+        sddl.push_str(&format!("(A;;{HARDENED_PIPE_CLIENT_ACCESS_HEX};;;{owner})"));
+    }
     sddl
 }
 
 /// Evaluates whether a connected Windows Named Pipe client is authorized to talk to the server.
-pub(crate) fn is_windows_peer_authorized(server_sid: &str, peer: &WindowsPeerCredentials) -> bool {
+///
+/// Defense in depth on top of the pipe DACL: admits `SYSTEM`, the server account, the configured
+/// owner, and tokens with an enabled Administrators group; rejects AppContainer tokens and
+/// unresolvable client PIDs.
+pub(crate) fn is_windows_peer_authorized(
+    server_sid: &str,
+    owner_sid: Option<&str>,
+    peer: &WindowsPeerCredentials,
+) -> bool {
     if peer.pid == 0 || peer.is_app_container {
         return false;
     }
     let sid = peer.user_sid.as_str();
-    if sid.is_empty()
-        || sid == ANONYMOUS_LOGON_SID
-        || sid == LOCAL_SERVICE_SID
-        || sid == NETWORK_SERVICE_SID
-        || sid == IIS_IUSRS_SID
-        || sid.ends_with("-501")
-        || sid.starts_with("S-1-5-80-")
-        || sid.starts_with("S-1-5-82-")
-        || sid.starts_with("S-1-5-90-")
-    {
+    if sid.is_empty() {
         return false;
     }
-    if sid == server_sid {
-        return true;
-    }
-    if server_sid == LOCAL_SYSTEM_SID {
-        return sid.starts_with("S-1-5-21-")
-            || sid.starts_with("S-1-12-1-")
-            || sid == BUILTIN_ADMINS_SID
-            || sid == LOCAL_SYSTEM_SID;
-    }
     sid == LOCAL_SYSTEM_SID
+        || sid.eq_ignore_ascii_case(server_sid)
+        || owner_sid.is_some_and(|owner| owner.eq_ignore_ascii_case(sid))
+        || peer.is_admin
 }
 
 /// Returns the string SID of the current process's user token.
 pub(crate) fn current_process_user_sid() -> io::Result<String> {
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that does not need closing.
     let current_proc = unsafe { GetCurrentProcess() };
-    let (sid, _is_app_container) = query_process_token_info(current_proc)?;
-    Ok(sid)
+    let info = query_process_token_info(current_proc)?;
+    Ok(info.user_sid)
 }
 
 /// Inspects the connected client PID and token credentials for a Windows Named Pipe server handle.
@@ -871,11 +898,12 @@ pub(crate) fn inspect_pipe_peer_credentials(
             unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut thread_token) };
         if tok_ok != 0 && !thread_token.is_null() {
             let token_guard = OwnedHandle(thread_token);
-            let (user_sid, is_app_container) = query_token_info(token_guard.0)?;
+            let info = query_token_info(token_guard.0)?;
             return Ok(WindowsPeerCredentials {
                 pid: client_pid,
-                user_sid,
-                is_app_container,
+                user_sid: info.user_sid,
+                is_app_container: info.is_app_container,
+                is_admin: info.is_admin,
             });
         }
     } else {
@@ -896,7 +924,7 @@ pub(crate) fn inspect_pipe_peer_credentials(
         return Err(io::Error::last_os_error());
     }
     let proc_guard = OwnedHandle(proc_handle);
-    let (user_sid, is_app_container) = query_process_token_info(proc_guard.0)?;
+    let info = query_process_token_info(proc_guard.0)?;
 
     // Re-check pipe client PID to ensure the handle still belongs to the same process.
     let mut verify_pid: u32 = 0;
@@ -911,12 +939,19 @@ pub(crate) fn inspect_pipe_peer_credentials(
 
     Ok(WindowsPeerCredentials {
         pid: client_pid,
-        user_sid,
-        is_app_container,
+        user_sid: info.user_sid,
+        is_app_container: info.is_app_container,
+        is_admin: info.is_admin,
     })
 }
 
-fn query_process_token_info(process: HANDLE) -> io::Result<(String, bool)> {
+struct TokenInfo {
+    user_sid: String,
+    is_app_container: bool,
+    is_admin: bool,
+}
+
+fn query_process_token_info(process: HANDLE) -> io::Result<TokenInfo> {
     let mut token_raw: HANDLE = std::ptr::null_mut();
     // SAFETY: `process` is a valid process handle and `TOKEN_QUERY` is read-only.
     let open_ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token_raw) };
@@ -927,31 +962,56 @@ fn query_process_token_info(process: HANDLE) -> io::Result<(String, bool)> {
     query_token_info(token.0)
 }
 
-fn query_token_info(token: HANDLE) -> io::Result<(String, bool)> {
+/// Reads a variable-length `GetTokenInformation` class into a `usize`-aligned buffer.
+fn read_token_information(token: HANDLE, class: i32) -> io::Result<Vec<usize>> {
     let mut needed: u32 = 0;
     // SAFETY: Initial size query with null buffer returns required byte count in `needed`.
     unsafe {
-        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &raw mut needed);
+        GetTokenInformation(token, class, std::ptr::null_mut(), 0, &raw mut needed);
     }
     if needed == 0 {
         return Err(io::Error::last_os_error());
     }
-
     let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
     let mut aligned_buf = vec![0usize; word_count];
     // SAFETY: `aligned_buf` has `align_of::<usize>()` alignment and at least `needed` bytes.
-    let info_ok = unsafe {
+    let ok = unsafe {
         GetTokenInformation(
             token,
-            TokenUser,
+            class,
             aligned_buf.as_mut_ptr().cast(),
             needed,
             &raw mut needed,
         )
     };
-    if info_ok == 0 {
+    if ok == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(aligned_buf)
+}
+
+/// Returns `true` when `token` carries an enabled (not deny-only) `BUILTIN\Administrators` group,
+/// i.e. it is an elevated administrator token.
+fn token_has_enabled_admin_group(token: HANDLE) -> bool {
+    let Ok(buf) = read_token_information(token, TokenGroups) else {
+        return false;
+    };
+    // SAFETY: `GetTokenInformation(TokenGroups)` populated a valid `TOKEN_GROUPS` at buffer start
+    // whose `Groups` array has `GroupCount` entries inside `buf`.
+    let groups = unsafe {
+        let header = &*(buf.as_ptr().cast::<TOKEN_GROUPS>());
+        std::slice::from_raw_parts(header.Groups.as_ptr(), header.GroupCount as usize)
+    };
+    groups.iter().any(|group| {
+        let enabled = (group.Attributes & SE_GROUP_ENABLED) != 0
+            && (group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0;
+        // SAFETY: `group.Sid` points into `buf`, which outlives this call.
+        enabled && unsafe { IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid) } != 0
+    })
+}
+
+fn query_token_info(token: HANDLE) -> io::Result<TokenInfo> {
+    let aligned_buf = read_token_information(token, TokenUser)?;
 
     // SAFETY: `GetTokenInformation(TokenUser)` populated a valid `TOKEN_USER` at buffer start.
     let token_user = unsafe { &*(aligned_buf.as_ptr().cast::<TOKEN_USER>()) };
@@ -986,7 +1046,11 @@ fn query_token_info(token: HANDLE) -> io::Result<(String, bool)> {
     };
     let is_app_container = ac_ok != 0 && app_container_flag != 0;
 
-    Ok((user_sid, is_app_container))
+    Ok(TokenInfo {
+        user_sid,
+        is_app_container,
+        is_admin: token_has_enabled_admin_group(token),
+    })
 }
 
 /// Creates a Named Pipe server instance protected by `security_desc` and rejecting remote clients.
@@ -1224,36 +1288,23 @@ fn stop_service_and_wait(service: &Service, name: &str, timeout: Duration) {
     );
 }
 
-fn cleanup_legacy_services(manager: &WinServiceManager) {
-    for legacy_name in WINDOWS_LEGACY_SERVICE_NAMES {
-        match manager.open_service(
-            legacy_name,
-            ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-        ) {
-            Ok(service) => {
-                tracing::info!(
-                    legacy_service = legacy_name,
-                    "stopping and deleting legacy Windows service"
-                );
-                stop_service_and_wait(&service, legacy_name, SERVICE_STOP_POLL_TIMEOUT);
-                if let Err(err) = service.delete() {
-                    tracing::warn!(
-                        legacy_service = legacy_name,
-                        error = %err,
-                        "failed to delete legacy Windows service"
-                    );
-                }
-            }
-            Err(err) if is_service_not_found(&err) => {}
-            Err(err) => {
-                tracing::warn!(
-                    legacy_service = legacy_name,
-                    error = %err,
-                    "failed to inspect legacy Windows service"
-                );
-            }
+/// Extracts the `--owner <SID>` value from a registered SCM command line, if present.
+///
+/// Used so an installer-driven reinstall (`verve-service --install` from NSIS, which cannot know
+/// the desktop user's SID) keeps the owner recorded by the original in-app install.
+pub(crate) fn parse_owner_from_command_line(command_line: &str) -> Option<String> {
+    let mut tokens = command_line
+        .split_whitespace()
+        .map(|token| token.trim_matches('"'));
+    while let Some(token) = tokens.next() {
+        if token == "--owner" {
+            return tokens
+                .next()
+                .filter(|sid| is_valid_sid_string(sid))
+                .map(str::to_owned);
         }
     }
+    None
 }
 
 fn configure_service_recovery(service: &Service) {
@@ -1350,11 +1401,16 @@ pub(crate) fn build_windows_service_launch_arguments(
     effective_trusted: &[PathBuf],
     allowed_sha256_hex: &[String],
     runtime_dir: Option<&Path>,
+    owner: Option<&str>,
 ) -> Vec<OsString> {
     let mut launch_arguments: Vec<OsString> = vec![OsString::from("--windows-service")];
     if let Some(endpoint) = ipc_endpoint {
         launch_arguments.push(OsString::from("--ipc-endpoint"));
         launch_arguments.push(OsString::from(endpoint));
+    }
+    if let Some(sid) = owner {
+        launch_arguments.push(OsString::from("--owner"));
+        launch_arguments.push(OsString::from(sid));
     }
     for dir in effective_trusted {
         launch_arguments.push(OsString::from("--trusted-dir"));
@@ -1374,14 +1430,15 @@ pub(crate) fn build_windows_service_launch_arguments(
     launch_arguments
 }
 
-/// Idempotently installs or upgrades `verve-service` in Windows SCM, migrates legacy services,
-/// stages the binary into `%ProgramData%\Verve\service`, configures failure recovery & firewall,
+/// Idempotently installs or upgrades `verve-service` in Windows SCM, stages the binary into
+/// `%ProgramData%\Verve\service`, records the owner SID, configures failure recovery & firewall,
 /// starts the service, and verifies IPC readiness.
 pub(crate) fn install_windows_service(
     ipc_endpoint: Option<String>,
     trusted_dirs: Vec<PathBuf>,
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
+    owner: Option<String>,
 ) -> Result<(), CliError> {
     let current_exe = std::env::current_exe()?;
     let manager = WinServiceManager::local_computer(
@@ -1389,10 +1446,7 @@ pub(crate) fn install_windows_service(
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )?;
 
-    // 1. Clean up legacy service names (`io.verve.verve-service`, `VerveService`).
-    cleanup_legacy_services(&manager);
-
-    // 2. If canonical `verve-service` already exists, stop it before staging new binary.
+    // 1. If `verve-service` already exists, stop it before staging the new binary.
     let existing = match manager.open_service(WINDOWS_SERVICE_NAME, ServiceAccess::ALL_ACCESS) {
         Ok(service) => {
             tracing::info!(
@@ -1405,6 +1459,19 @@ pub(crate) fn install_windows_service(
         Err(err) if is_service_not_found(&err) => None,
         Err(err) => return Err(CliError::WindowsService(err)),
     };
+
+    // 2. Resolve the owner: explicit `--owner`, otherwise keep the owner of the existing install.
+    let owner = owner.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|svc| svc.query_config().ok())
+            .and_then(|cfg| parse_owner_from_command_line(&cfg.executable_path.to_string_lossy()))
+    });
+    if owner.is_none() {
+        tracing::warn!(
+            "installing verve-service without an owner SID; only SYSTEM and elevated administrators will be able to use it"
+        );
+    }
 
     // 3. Stage service binary into protected `%ProgramData%\Verve\service\verve-service.exe`
     // and ensure protected logs & runtime directories have hardened SYSTEM+Admins DACLs.
@@ -1442,6 +1509,7 @@ pub(crate) fn install_windows_service(
         &effective_trusted,
         &allowed_sha256_hex,
         runtime_dir.as_deref(),
+        owner.as_deref(),
     );
 
     let service_info = ServiceInfo {
@@ -1468,16 +1536,8 @@ pub(crate) fn install_windows_service(
     let _ = service.set_description(WINDOWS_SERVICE_DESCRIPTION);
     configure_service_recovery(&service);
 
-    // Best-effort Windows Firewall inbound allow rule for any approved Mihomo binary found.
-    for dir in &effective_trusted {
-        for candidate in ["mihomo.exe", "verge-mihomo.exe"] {
-            let bin = dir.join(candidate);
-            if bin.is_file() {
-                ensure_mihomo_firewall_rule(&bin);
-                break;
-            }
-        }
-    }
+    // The Windows Firewall rule targets the protected kernel snapshot and is (re)applied by the
+    // supervisor on first spawn, so nothing needs to be done here.
 
     if let Err(err) = service.start(&[] as &[&OsStr])
         && !is_service_already_running(&err)
@@ -1494,11 +1554,10 @@ pub(crate) fn install_windows_service(
     Ok(())
 }
 
-/// Stops and uninstalls `verve-service` along with any legacy service names and firewall rule.
+/// Stops and uninstalls `verve-service` and removes its firewall rule.
 pub(crate) fn uninstall_windows_service() -> Result<(), CliError> {
     let manager = WinServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
 
-    cleanup_legacy_services(&manager);
     remove_mihomo_firewall_rule();
 
     match manager.open_service(

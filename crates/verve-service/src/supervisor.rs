@@ -13,9 +13,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use verve_protocol::{
-    IpcRequest, IpcResponse, KernelServiceStatus, MAX_STDERR_TAIL_PAYLOAD_BYTES,
-    MAX_SUPPORTED_PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolErrorCode,
-    ServiceCapabilities, default_v2_feature_flags, negotiate_version,
+    IpcRequest, IpcResponse, KernelServiceStatus, MAX_STDERR_TAIL_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    ProtocolErrorCode, ServiceCapabilities, check_protocol_version, default_feature_flags,
 };
 
 use crate::allowlist::{SecurityPolicy, ValidatedStartArgs};
@@ -59,6 +58,9 @@ const GRACEFUL_STOP_TIMEOUT_WINDOWS: Duration = Duration::from_millis(2500);
 
 /// Filename for the persisted orphan PID record inside the service-private runtime directory.
 const ORPHAN_PID_RECORD_FILE: &str = "runtime_pid.json";
+
+/// Protected subdirectory of the runtime directory holding the verified kernel snapshot.
+const KERNEL_SNAPSHOT_SUBDIR: &str = "kernel";
 
 /// Monotonic counter keeping fallback temporary runtime directories unique per supervisor instance.
 static RUNTIME_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -176,6 +178,7 @@ fn truncate_utf8_line(line: String, max_bytes: usize) -> String {
 #[derive(Debug)]
 struct SupervisedChild {
     kernel_id: String,
+    /// Caller-supplied source binary (re-snapshotted and re-verified on restart).
     bin_path: PathBuf,
     source_work_dir: PathBuf,
     source_config_path: PathBuf,
@@ -238,6 +241,11 @@ impl ServiceSupervisor {
     /// Returns the service-private runtime directory used for staged configs and kernel assets.
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+
+    /// Returns the owner account (Windows SID / Unix uid) recorded at install time, if any.
+    pub fn owner(&self) -> Option<&str> {
+        self.policy.owner.as_deref()
     }
 
     /// Checks for a persisted `runtime_pid.json` left by a crashed service instance, verifies
@@ -402,25 +410,22 @@ impl ServiceSupervisor {
     }
 
     async fn handle_handshake(&mut self, client_proto_ver: u16) -> IpcResponse {
-        let server_proto_ver = match negotiate_version(client_proto_ver) {
-            Ok(version) => version,
-            Err(err) => {
-                return IpcResponse::Error {
-                    code: ProtocolErrorCode::UnsupportedVersion,
-                    message: format!(
-                        "{err} (supported protocol versions: {MIN_SUPPORTED_PROTOCOL_VERSION}..={MAX_SUPPORTED_PROTOCOL_VERSION})"
-                    ),
-                };
-            }
-        };
+        if let Err(err) = check_protocol_version(client_proto_ver) {
+            return IpcResponse::Error {
+                code: ProtocolErrorCode::UnsupportedVersion,
+                message: format!(
+                    "{err}; reinstall or repair the Verve service so the app and service versions match"
+                ),
+            };
+        }
 
         let running_pid = self.running_pid().await;
         IpcResponse::HandshakeAck {
-            server_proto_ver,
-            capabilities: ServiceCapabilities::v2_all(),
+            server_proto_ver: PROTOCOL_VERSION,
+            capabilities: ServiceCapabilities::all(),
             running_pid,
             service_version: env!("CARGO_PKG_VERSION").to_owned(),
-            feature_flags: default_v2_feature_flags(),
+            feature_flags: default_feature_flags(),
             policy: self.policy.summary(Some(&self.runtime_dir)),
         }
     }
@@ -483,7 +488,12 @@ impl ServiceSupervisor {
             }
         };
 
-        match self.spawn_validated(validated).await {
+        let exec_path = match self.snapshot_kernel(&validated.bin_path) {
+            Ok(path) => path,
+            Err(resp) => return resp,
+        };
+
+        match self.spawn_validated(validated, exec_path).await {
             Ok((pid, endpoint)) => {
                 self.last_exit_reason = None;
                 IpcResponse::KernelStarted {
@@ -556,12 +566,19 @@ impl ServiceSupervisor {
             }
         };
 
+        // Snapshot (copy + verify) before stopping so an unapproved binary keeps the active kernel
+        // online. Replacing the running image is safe: the old file is displaced, not truncated.
+        let exec_path = match self.snapshot_kernel(&validated.bin_path) {
+            Ok(path) => path,
+            Err(resp) => return resp,
+        };
+
         if let Some(entry) = self.active.take() {
             stop_child(entry).await;
             self.remove_orphan_pid_record();
         }
 
-        match self.spawn_validated(validated).await {
+        match self.spawn_validated(validated, exec_path).await {
             Ok((pid, endpoint)) => {
                 self.restart_count = self.restart_count.saturating_add(1);
                 self.last_exit_reason = None;
@@ -617,7 +634,25 @@ impl ServiceSupervisor {
         IpcResponse::StderrTail { lines }
     }
 
-    async fn spawn_validated(&mut self, args: ValidatedStartArgs) -> Result<(u32, String), String> {
+    fn kernel_dir(&self) -> PathBuf {
+        self.runtime_dir.join(KERNEL_SNAPSHOT_SUBDIR)
+    }
+
+    /// Copies and verifies the source kernel into the protected kernel directory.
+    fn snapshot_kernel(&self, source: &Path) -> Result<PathBuf, IpcResponse> {
+        self.policy
+            .snapshot_kernel(source, &self.kernel_dir())
+            .map_err(|err| IpcResponse::Error {
+                code: err.code,
+                message: err.message,
+            })
+    }
+
+    async fn spawn_validated(
+        &mut self,
+        args: ValidatedStartArgs,
+        exec_path: PathBuf,
+    ) -> Result<(u32, String), String> {
         self.stderr_ring
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -630,15 +665,20 @@ impl ServiceSupervisor {
 
         #[cfg(windows)]
         {
-            if self.firewall_configured_bins.insert(args.bin_path.clone())
+            if self.firewall_configured_bins.insert(exec_path.clone())
                 && crate::platform::current_process_user_sid()
                     .is_ok_and(|sid| sid == crate::platform::LOCAL_SYSTEM_SID)
             {
-                crate::platform::ensure_mihomo_firewall_rule(&args.bin_path);
+                crate::platform::ensure_mihomo_firewall_rule(&exec_path);
             }
         }
 
-        let mut cmd = build_kernel_command(&args.bin_path, &staged_work_dir, &staged_config);
+        let mut cmd = build_kernel_command(
+            &exec_path,
+            &staged_work_dir,
+            &staged_config,
+            self.policy.owner.as_deref(),
+        );
         let mut child = cmd
             .spawn()
             .map_err(|err| format!("failed to spawn kernel process: {err}"))?;
@@ -735,7 +775,7 @@ impl ServiceSupervisor {
             }
         }
 
-        self.write_orphan_pid_record(pid, &args.bin_path);
+        self.write_orphan_pid_record(pid, &exec_path);
 
         let endpoint = args.ctrl_endpoint.clone();
         self.active = Some(SupervisedChild {
@@ -1250,12 +1290,17 @@ pub(crate) fn to_spawn_path(path: &Path) -> PathBuf {
     }
 }
 
-fn build_kernel_command(bin_path: &Path, runtime_dir: &Path, config_path: &Path) -> Command {
+fn build_kernel_command(
+    bin_path: &Path,
+    runtime_dir: &Path,
+    config_path: &Path,
+    owner: Option<&str>,
+) -> Command {
     let bin_path = to_spawn_path(bin_path);
     let runtime_dir = to_spawn_path(runtime_dir);
     let config_path = to_spawn_path(config_path);
-    // Set current_dir to the trusted binary's directory (NEVER user-writable %LOCALAPPDATA%)
-    // so Windows DLL search order cannot be hijacked via wintun.dll or side-loaded DLLs.
+    // `bin_path` is the protected kernel snapshot, so `current_dir` (and therefore the Windows
+    // DLL search path) is a SYSTEM-only directory that cannot host side-loaded DLLs.
     let spawn_cwd = bin_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1273,7 +1318,8 @@ fn build_kernel_command(bin_path: &Path, runtime_dir: &Path, config_path: &Path)
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    crate::platform::configure_kernel_command(&mut cmd);
+    crate::platform::configure_kernel_command(&mut cmd, owner);
+
     cmd
 }
 
@@ -1357,19 +1403,17 @@ async fn stop_child(mut entry: SupervisedChild) {
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use verve_protocol::{
-        MAX_FRAME_LEN, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, encode_frame,
-    };
+    use verve_protocol::{MAX_FRAME_LEN, PROTOCOL_VERSION, encode_frame};
 
     use super::*;
 
     #[tokio::test]
-    async fn handshake_negotiates_v2_and_rejects_incompatible_versions() {
+    async fn handshake_accepts_only_the_current_protocol_version() {
         let mut sup = ServiceSupervisor::new(SecurityPolicy::default());
 
         let ack = sup
             .handle_request(IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION_V2,
+                client_proto_ver: PROTOCOL_VERSION,
             })
             .await;
         match ack {
@@ -1382,16 +1426,16 @@ mod tests {
                 policy,
             } => {
                 assert_eq!(server_proto_ver, PROTOCOL_VERSION);
-                assert_eq!(capabilities, ServiceCapabilities::v2_all());
+                assert_eq!(capabilities, ServiceCapabilities::all());
                 assert!(running_pid.is_none());
                 assert_eq!(service_version, env!("CARGO_PKG_VERSION"));
-                assert_eq!(feature_flags, default_v2_feature_flags());
+                assert_eq!(feature_flags, default_feature_flags());
                 assert!(policy.runtime_dir.is_some());
             }
             other => panic!("expected HandshakeAck, got {other:?}"),
         }
 
-        for unsupported in [0u16, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2 + 1, u16::MAX] {
+        for unsupported in [0u16, PROTOCOL_VERSION + 1, u16::MAX] {
             let err = sup
                 .handle_request(IpcRequest::Handshake {
                     client_proto_ver: unsupported,
@@ -1403,7 +1447,8 @@ mod tests {
                     IpcResponse::Error {
                         code: ProtocolErrorCode::UnsupportedVersion,
                         ref message,
-                    } if message.contains(&unsupported.to_string()) && message.contains("2..=2")
+                    } if message.contains(&unsupported.to_string()) && message.contains("repair")
+
                 ),
                 "unexpected response for unsupported version {unsupported}: {err:?}"
             );

@@ -18,7 +18,22 @@ pub(crate) fn platform_lock_id(app_id: &str) -> String {
 
 pub(crate) fn default_activation_endpoint(app_id: &str) -> String {
     let slug = sanitize_slug(app_id);
-    format!(r"\\.\pipe\verve-activate-{slug}")
+    activation_endpoint_for(
+        &slug,
+        super::identity::current_user_sid().ok().as_deref(),
+        super::identity::current_session_id().ok(),
+    )
+}
+
+/// Builds the per-user, per-session activation pipe name.
+///
+/// The single-instance mutex lives in the session-local (`Local\`) namespace, so the activation
+/// pipe must be scoped the same way; otherwise a second Windows user (fast user switching / RDP)
+/// would collide with the first user's machine-wide pipe and its primary instance would fail.
+fn activation_endpoint_for(slug: &str, user_sid: Option<&str>, session_id: Option<u32>) -> String {
+    let user = user_sid.map_or_else(|| "unknown-user".to_owned(), sanitize_slug);
+    let session = session_id.map_or_else(|| "unknown".to_owned(), |id| id.to_string());
+    format!(r"\\.\pipe\verve-activate-{slug}-{user}-s{session}")
 }
 
 pub(crate) fn start_listener(
@@ -112,4 +127,28 @@ pub(crate) async fn notify_primary_instance(
     let _ = client.write_all(payload.as_bytes()).await;
     let _ = client.flush().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_endpoint_is_scoped_per_user_and_session() {
+        let first = activation_endpoint_for("verve", Some("S-1-5-21-1-2-3-1001"), Some(1));
+        let second = activation_endpoint_for("verve", Some("S-1-5-21-1-2-3-1002"), Some(2));
+        assert_eq!(
+            first,
+            r"\\.\pipe\verve-activate-verve-S-1-5-21-1-2-3-1001-s1"
+        );
+        assert_ne!(first, second);
+        assert_ne!(
+            activation_endpoint_for("verve", Some("S-1-5-21-1-2-3-1001"), Some(3)),
+            first
+        );
+
+        let own_sid = super::super::identity::current_user_sid().unwrap();
+        let live = default_activation_endpoint("verve");
+        assert!(live.contains(&own_sid), "{live}");
+    }
 }

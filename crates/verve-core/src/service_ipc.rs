@@ -1,4 +1,4 @@
-//! Length-prefixed `verve-protocol` v2 IPC client and elevated service control backend.
+//! Length-prefixed `verve-protocol` IPC client and elevated service control backend.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use verve_kernel::{
 use verve_protocol::{
     FRAME_HEADER_LEN, IpcRequest, IpcResponse, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
     ServiceCapabilities, ServicePolicySummary, decode_frame_header, decode_frame_payload,
-    encode_frame, is_supported_protocol_version,
+    encode_frame,
 };
 use verve_sys::{ElevatedRunOptions, OsPrivilegeElevator, PrivilegeElevator};
 
@@ -123,7 +123,7 @@ impl ServiceErrorKind {
 
     fn parse_protocol_message(msg: &str) -> Self {
         let trimmed = msg.trim();
-        for code in ProtocolErrorCode::ALL_V1 {
+        for code in ProtocolErrorCode::ALL {
             let debug_prefix = format!("{code:?}:");
             let tag_prefix = format!("[code={}]", code.as_str());
             if trimmed.starts_with(&debug_prefix)
@@ -213,35 +213,33 @@ impl OsServiceControlBackend {
         Self { elevator }
     }
 
-    /// Locates the `verve-service` executable next to the current binary or on `PATH`, validating
-    /// that the resolved file actually exists on disk.
+    /// Locates the `verve-service` executable shipped next to the current binary.
+    ///
+    /// Deliberately never searches `PATH`: the resolved binary is executed elevated, so a
+    /// user-writable `PATH` entry must not be able to substitute it.
     pub fn locate_service_binary() -> Result<PathBuf, CoreError> {
+        let current = std::env::current_exe().map_err(|err| {
+            CoreError::Kernel(KernelError::Protocol(format!(
+                "cannot resolve the application executable to locate verve-service: {err}"
+            )))
+        })?;
+        Self::locate_service_binary_in(current.parent().unwrap_or_else(|| Path::new(".")))
+    }
+
+    /// Resolves `verve-service` strictly as a regular file inside `app_dir`.
+    pub fn locate_service_binary_in(app_dir: &Path) -> Result<PathBuf, CoreError> {
         let bin_name = if cfg!(windows) {
             "verve-service.exe"
         } else {
             "verve-service"
         };
-
-        if let Ok(current) = std::env::current_exe()
-            && let Some(dir) = current.parent()
-        {
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
+        let sibling = app_dir.join(bin_name);
+        if sibling.is_file() {
+            return Ok(sibling);
         }
-
-        if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                let candidate = dir.join(bin_name);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-        }
-
         Err(CoreError::Kernel(KernelError::Protocol(format!(
-            "privileged service executable `{bin_name}` was not found next to the application binary or on PATH"
+            "privileged service executable `{bin_name}` was not found next to the application binary in '{}'; reinstall Verve",
+            app_dir.display()
         ))))
     }
 
@@ -299,6 +297,17 @@ impl ServiceControlBackend for OsServiceControlBackend {
     ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
         Box::pin(async move {
             let mut args = vec!["--install".to_owned()];
+            // Record the unelevated desktop user as the service owner: only this account (plus
+            // SYSTEM / root and elevated administrators) may use the service afterwards.
+            match verve_sys::current_user_id() {
+                Some(owner) => {
+                    args.push("--owner".to_owned());
+                    args.push(owner);
+                }
+                None => tracing::warn!(
+                    "could not resolve the current user identity; installing verve-service without an owner"
+                ),
+            }
             for dir in trusted_dirs {
                 args.push("--trusted-dir".to_owned());
                 args.push(dir.to_string_lossy().into_owned());
@@ -334,7 +343,7 @@ struct HandshakeSummary {
     policy: ServicePolicySummary,
 }
 
-/// Local IPC client speaking length-prefixed `verve-protocol` v2 frames to `verve-service`,
+/// Local IPC client speaking length-prefixed `verve-protocol` frames to `verve-service`,
 /// with strict connect/write/read timeouts so a hung pipe can never deadlock `AppCoordinator`.
 #[derive(Debug, Clone)]
 pub struct ProtocolServiceIpcClient {
@@ -403,7 +412,7 @@ impl ProtocolServiceIpcClient {
                 policy,
                 ..
             } => {
-                if !is_supported_protocol_version(server_proto_ver) {
+                if server_proto_ver != PROTOCOL_VERSION {
                     return Err(map_protocol_error(
                         ProtocolErrorCode::UnsupportedVersion,
                         format!(
@@ -601,7 +610,20 @@ async fn connect_endpoint_inner(endpoint: &str) -> Result<IpcStream, KernelError
         let mut attempts = 0u32;
         loop {
             match ClientOptions::new().open(endpoint) {
-                Ok(client) => return Ok(client),
+                Ok(client) => {
+                    use std::os::windows::io::AsRawHandle;
+                    // Reject pipe-squatting servers: the server must be the SCM-registered
+                    // `verve-service` process or run as the current user.
+                    verve_sys::verify_named_pipe_server(
+                        client.as_raw_handle(),
+                        verve_protocol::WINDOWS_SERVICE_NAME,
+                    )
+                    .map_err(|err| {
+                        map_protocol_error(ProtocolErrorCode::Unauthorized, err.to_string())
+                    })?;
+                    return Ok(client);
+                }
+
                 Err(err)
                     if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
                         && attempts < WINDOWS_PIPE_BUSY_MAX_ATTEMPTS =>
@@ -684,5 +706,57 @@ fn map_protocol_error(code: ProtocolErrorCode, message: String) -> KernelError {
     match code {
         ProtocolErrorCode::NotRunning => KernelError::NotRunning,
         other => KernelError::Protocol(format!("{other:?}: {message}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locate_service_binary_only_accepts_the_sibling_executable() {
+        let app_dir = tempfile::TempDir::new().unwrap();
+        let path_dir = tempfile::TempDir::new().unwrap();
+        let bin_name = if cfg!(windows) {
+            "verve-service.exe"
+        } else {
+            "verve-service"
+        };
+
+        // A binary that only exists on PATH must never be selected for elevated execution.
+        std::fs::write(path_dir.path().join(bin_name), b"planted").unwrap();
+        assert!(OsServiceControlBackend::locate_service_binary_in(app_dir.path()).is_err());
+
+        // A directory with the right name is not a valid service executable either.
+        std::fs::create_dir(app_dir.path().join(bin_name)).unwrap();
+        assert!(OsServiceControlBackend::locate_service_binary_in(app_dir.path()).is_err());
+        std::fs::remove_dir(app_dir.path().join(bin_name)).unwrap();
+
+        std::fs::write(app_dir.path().join(bin_name), b"sibling").unwrap();
+        assert_eq!(
+            OsServiceControlBackend::locate_service_binary_in(app_dir.path()).unwrap(),
+            app_dir.path().join(bin_name)
+        );
+    }
+
+    #[test]
+    fn protocol_error_messages_map_to_actionable_kinds() {
+        assert_eq!(
+            ServiceErrorKind::parse_protocol_message(
+                "UntrustedBinary: kernel binary has SHA-256 abc, which is not approved"
+            ),
+            ServiceErrorKind::UntrustedBinary
+        );
+        assert!(ServiceErrorKind::UntrustedBinary.needs_service_repair());
+        assert_eq!(
+            ServiceErrorKind::parse_protocol_message("Unauthorized: named pipe server is foreign"),
+            ServiceErrorKind::Unauthorized
+        );
+        for code in ProtocolErrorCode::ALL {
+            assert_eq!(
+                ServiceErrorKind::parse_protocol_message(&format!("{code:?}: x")),
+                ServiceErrorKind::from_protocol_code(code)
+            );
+        }
     }
 }

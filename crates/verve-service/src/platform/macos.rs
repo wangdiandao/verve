@@ -9,10 +9,6 @@ use tokio::process::Command;
 /// `nobody` UID on macOS (`(uid_t)-2`).
 const MACOS_NOBODY_UID: u32 = u32::MAX - 1;
 
-/// Minimum interactive desktop user UID on macOS (`dscl` allocates local accounts starting at 501;
-/// 500 is also reserved for early accounts).
-const MACOS_MIN_INTERACTIVE_UID: u32 = 500;
-
 /// Default service-private runtime directory on macOS.
 pub(crate) fn default_service_runtime_dir() -> PathBuf {
     // SAFETY: `geteuid()` is always safe to call.
@@ -57,7 +53,7 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
 
 /// Configures macOS process-group isolation (`setpgid(0, 0)`) so kernel descendants can be
 /// terminated together on stop or daemon shutdown.
-pub(crate) fn configure_kernel_command(cmd: &mut Command) {
+pub(crate) fn configure_kernel_command(cmd: &mut Command, _owner: Option<&str>) {
     // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child in its own process group.
     unsafe {
         cmd.pre_exec(|| {
@@ -186,16 +182,27 @@ pub(crate) fn terminate_verified_orphan(
     true
 }
 
-/// Applies socket permissions for `verve-service` on macOS.
+/// Applies owner-only socket permissions for `verve-service` on macOS.
 ///
-/// When running as root (`euid == 0`), sets `0o666` so unprivileged desktop GUI sessions
-/// (`uid >= 500`) can reach the `LOCAL_PEERCRED` gate instead of being locked out at `connect(2)`.
-/// When running unprivileged, keeps `0o660`.
-pub(crate) fn apply_unix_socket_permissions(path: &Path) -> io::Result<()> {
+/// The socket is `0o600`; when running as root with a recorded owner uid it is `chown`ed to that
+/// owner so exactly root and the owner can `connect(2)`.
+pub(crate) fn apply_unix_socket_permissions(path: &Path, owner_uid: Option<u32>) -> io::Result<()> {
     // SAFETY: `geteuid()` is always safe to call.
     let euid = unsafe { libc::geteuid() };
-    let mode = if euid == 0 { 0o666 } else { 0o660 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    if euid == 0
+        && let Some(uid) = owner_uid
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL"))?;
+        // SAFETY: `c_path` is a valid NUL-terminated path; gid `-1` keeps the current group.
+        if unsafe { libc::chown(c_path.as_ptr(), uid, libc::gid_t::MAX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 /// Sets a restrictive process umask (`0o077`) before binding a Unix socket, returning the old mask.
@@ -213,14 +220,17 @@ pub(crate) fn restore_umask(prev: libc::mode_t) {
 }
 
 /// Evaluates whether a connected macOS Unix socket peer (`LOCAL_PEERCRED`) is authorized.
-pub(crate) fn is_unix_peer_authorized(server_euid: u32, peer_uid: u32) -> bool {
+///
+/// Admits root, the server's own uid, or the owner uid recorded at install time.
+pub(crate) fn is_unix_peer_authorized(
+    server_euid: u32,
+    owner_uid: Option<u32>,
+    peer_uid: u32,
+) -> bool {
     if peer_uid == MACOS_NOBODY_UID || peer_uid == 65_534 {
         return false;
     }
-    if peer_uid == 0 || peer_uid == server_euid {
-        return true;
-    }
-    server_euid == 0 && peer_uid >= MACOS_MIN_INTERACTIVE_UID
+    peer_uid == 0 || peer_uid == server_euid || owner_uid == Some(peer_uid)
 }
 
 /// Returns `true` when `canon_path` lies inside a user-writable macOS location (`/tmp`,
