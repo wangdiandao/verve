@@ -5,116 +5,127 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version override (without leading v); defaults to Cargo.toml'
-        required: false
-        default: ''
 
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   build-windows-nsis:
-    name: Build Windows x64 NSIS Installer
+    name: Build Windows x64 NSIS installer
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Rust toolchain
+      - name: Resolve and validate release metadata
+        id: meta
         shell: pwsh
         run: |
+          $toml = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
+          if ($toml -notmatch '(?ms)\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw 'Could not read [workspace.package].version from Cargo.toml'
+          }
+          $version = $Matches[1].Trim()
+          $isTag = '${{ github.ref_type }}' -eq 'tag'
+
+          if ($isTag) {
+            $tagVersion = '${{ github.ref_name }}'.TrimStart('v')
+            if ($tagVersion -ne $version) {
+              throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $version"
+            }
+
+            # Release notes come from the matching CHANGELOG section; refuse to publish without them.
+            $changelog = Get-Content -LiteralPath 'CHANGELOG.md' -Raw -Encoding UTF8
+            $pattern = '(?ms)^## ' + [regex]::Escape($version) + '\b[^\r\n]*\r?\n(.*?)(?=^## |\z)'
+            if ($changelog -notmatch $pattern -or [string]::IsNullOrWhiteSpace($Matches[1])) {
+              throw "CHANGELOG.md has no non-empty '## $version' section"
+            }
+            $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+            Set-Content -LiteralPath $notes -Value $Matches[1].Trim() -Encoding UTF8
+            "notes=$notes" >> $env:GITHUB_OUTPUT
+          }
+
+          $prerelease = if ($version.Contains('-')) { 'true' } else { 'false' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version (tag build: $isTag, prerelease: $prerelease)"
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { rustup toolchain install }
           rustc --version
           cargo --version
 
-      - name: Cache Cargo registry and build artifacts
+      - name: Cache Cargo registry
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+          cache-targets: false
 
-      - name: Ensure NSIS (makensis) is installed
+      - name: Ensure NSIS is installed
         shell: pwsh
         run: |
-          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+          $nsisDir = 'C:\Program Files (x86)\NSIS'
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path $nsisDir)) {
             choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          if (Test-Path "C:\Program Files (x86)\NSIS") {
-            "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          if (Test-Path $nsisDir) {
+            $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$nsisDir;$env:PATH"
           }
           makensis.exe /VERSION
 
-      - name: Build Windows NSIS installer
+      - name: Build installer
         shell: pwsh
         run: |
-          $version = "${{ github.event.inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($version) -and "${{ github.ref_type }}" -eq "tag") {
-            $version = "${{ github.ref_name }}".TrimStart('v', 'V')
-          }
-          $buildParams = @{
-            Arch   = "x64"
-            OutDir = "target\nsis"
-          }
-          if (-not [string]::IsNullOrWhiteSpace($version)) {
-            $buildParams.Version = $version
-          }
-          ./scripts/build-nsis-installer.ps1 @buildParams
+          ./scripts/build-nsis-installer.ps1 -Arch x64 -OutDir target\nsis -Version '${{ steps.meta.outputs.version }}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload NSIS installer artifact
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: verve-windows-x64-nsis
+          name: verve-${{ steps.meta.outputs.version }}-windows-x64-nsis
+          if-no-files-found: error
           path: |
             target/nsis/Verve-*-windows-x64-setup.exe
             target/nsis/Verve-*-windows-x64-setup.exe.sha256
             target/nsis/SHA256SUMS.txt
 
-      - name: Attach assets to GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $ver = $tag.TrimStart('v', 'V')
-          $files = @(Get-ChildItem -Path "target\nsis" -File | Where-Object {
-            $_.Name -like "Verve-*-windows-x64-setup.exe" -or
-            $_.Name -like "Verve-*-windows-x64-setup.exe.sha256" -or
-            $_.Name -eq "SHA256SUMS.txt"
+          $tag = '${{ github.ref_name }}'
+          $files = @(Get-ChildItem -Path 'target\nsis' -File | Where-Object {
+            $_.Name -like 'Verve-*-windows-x64-setup.exe' -or
+            $_.Name -like 'Verve-*-windows-x64-setup.exe.sha256' -or
+            $_.Name -eq 'SHA256SUMS.txt'
           } | Select-Object -ExpandProperty FullName)
+          if ($files.Count -lt 3) { throw "Expected installer, checksum and SHA256SUMS.txt; found $($files.Count) file(s)" }
 
-          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          $changelog = Get-Content -LiteralPath "CHANGELOG.md" -Raw -Encoding UTF8
-          $pattern = "(?ms)^## " + [regex]::Escape($ver) + "\b[^\r\n]*\r?\n(.*?)(?=^## |\z)"
-          $hasNotes = $false
-          if ($changelog -match $pattern) {
-            $body = $Matches[1].Trim()
-            if (-not [string]::IsNullOrWhiteSpace($body)) {
-              Set-Content -LiteralPath $notesFile -Value $body -Encoding UTF8
-              $hasNotes = $true
-            }
-          }
+          $flags = @('--title', $tag, '--notes-file', '${{ steps.meta.outputs.notes }}')
+          if ('${{ steps.meta.outputs.prerelease }}' -eq 'true') { $flags += '--prerelease' } else { $flags += '--latest' }
 
-          $prevErrorAction = $ErrorActionPreference
-          $ErrorActionPreference = "Continue"
-          & gh release view $tag 2>&1 | Out-Null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevErrorAction
-
-          if ($releaseExists) {
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @files --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            if ($hasNotes) {
-              gh release edit $tag --title $tag --notes-file $notesFile
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
+            gh release edit $tag @flags
           } else {
-            if ($hasNotes) {
-              gh release create $tag @files --title $tag --notes-file $notesFile
-            } else {
-              gh release create $tag @files --title $tag --generate-notes
-            }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release create $tag @files --verify-tag @flags
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

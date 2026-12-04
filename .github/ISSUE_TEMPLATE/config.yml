@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Mihomo kernel issues
+    url: https://github.com/MetaCubeX/mihomo/issues
+    about: Problems with proxy protocols, rules or DNS inside the Mihomo kernel itself.
+  - name: Contributing guide / 贡献指南
+    url: https://github.com/wangdiandao/verve/blob/main/CONTRIBUTING.md
+    about: Read before opening an issue or pull request.

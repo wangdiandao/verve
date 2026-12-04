@@ -1,0 +1,55 @@
+name: Bug report / 缺陷报告
+description: Something in Verve does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Remove subscription URLs, passwords and node addresses from anything you paste.
+        提交前请先搜索已有 Issue，并删除订阅链接、密码与节点地址等敏感信息。
+  - type: input
+    id: version
+    attributes:
+      label: Verve version / 版本
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system / 操作系统
+      placeholder: "Windows 11 24H2 x64"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Proxy mode / 接管方式
+      options:
+        - System proxy / 系统代理
+        - TUN (service) / TUN（服务模式）
+        - Neither / 均未开启
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior / 预期与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / 日志
+      description: Relevant lines from `%LOCALAPPDATA%\Verve\Verve\data\logs`, or attach the diagnostic bundle from Settings → Data & Maintenance.
+      render: text
