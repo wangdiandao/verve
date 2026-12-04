@@ -1,5 +1,6 @@
 //! Asynchronous command dispatcher bridging GPUI actions to [`CommandBus`] on Tokio.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -11,8 +12,9 @@ use verve_core::kernel::{ProviderKind, ProxyMode};
 use verve_core::sync::BackupMeta;
 use verve_core::sys::HotkeySyncReport;
 use verve_core::{
-    AppDirectories, BatchRefreshResult, CommandBus, CoreError, DiagnosticPreview, ExitIpInfo,
-    OverrideCompileReport, OverrideTarget, ServiceControlAction, ServiceStatus, UpdateCheckResult,
+    AppDirectories, BatchRefreshResult, CommandBus, CoreError, CvrImportPart, CvrImportPlan,
+    CvrImportReport, DiagnosticPreview, ExitIpInfo, OverrideCompileReport, OverrideTarget,
+    ServiceControlAction, ServiceStatus, UpdateCheckResult,
 };
 
 /// Transient user-facing notification forwarded to shell snackbars.
@@ -887,6 +889,28 @@ impl CommandDispatcher {
     ) -> Result<BackupMeta, CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.webdav_backup_now(passphrase).await })
+            .await
+    }
+
+    /// Reads a Clash Verge Rev data directory (CVR's default location when `dir` is `None`)
+    /// into a read-only import plan.
+    pub async fn request_plan_cvr_import(
+        &self,
+        dir: Option<PathBuf>,
+    ) -> Result<CvrImportPlan, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.plan_cvr_import(dir).await })
+            .await
+    }
+
+    /// Backs up Verve's data and applies the selected parts of a Clash Verge Rev import plan.
+    pub async fn request_apply_cvr_import(
+        &self,
+        plan: CvrImportPlan,
+        parts: BTreeSet<CvrImportPart>,
+    ) -> Result<CvrImportReport, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.apply_cvr_import(plan, parts).await })
             .await
     }
 

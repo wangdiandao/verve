@@ -1,12 +1,14 @@
 //! Profile registry, non-blocking remote subscription import/refresh, and profile activation.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 use verve_compiler::CommittedConfig;
 use verve_config::{ProfileEntry, ProfileSource, ProfileUsage};
 use verve_kernel::ProxyKernel;
+use verve_sys::SystemProxyBackend;
 
 use crate::commands::{BatchRefreshResult, ProfileCommand};
 use crate::coordinator::{
@@ -15,8 +17,9 @@ use crate::coordinator::{
 use crate::error::CoreError;
 use crate::snapshot::ProfileRefreshFailure;
 use crate::subscription::{
-    FetchOptions, FetchedSubscriptionDetails, SubscriptionFetcher, generate_profile_id,
-    infer_profile_name, is_supported_http_url, parse_deep_link_import_url, validate_profile_yaml,
+    FetchOptions, FetchRoute, FetchedSubscriptionDetails, ProxyCredentials, SubscriptionFetcher,
+    generate_profile_id, infer_profile_name, is_supported_http_url, parse_deep_link_import_url,
+    validate_profile_yaml,
 };
 
 /// First retry delay after a failed scheduled subscription refresh.
@@ -43,73 +46,148 @@ fn log_host(url: &str) -> &str {
         .map_or(authority, |(_, host)| host)
 }
 
-/// Fetches `url` honouring `options.use_proxy`, falling back between the local Mihomo proxy and
-/// a direct connection (mirroring Clash Verge Rev's self-proxy/direct retry):
+/// Routes that can carry a subscription download right now.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FetchRoutes {
+    /// Running kernel's mixed port plus the first `authentication` credential, if any.
+    pub(super) kernel: Option<(u16, Option<ProxyCredentials>)>,
+    /// OS proxy URL (`http://host:port`) when the system proxy is enabled and is not Verve's own.
+    pub(super) system: Option<String>,
+}
+
+impl FetchRoutes {
+    fn options_for(&self, route: FetchRoute, base: &FetchOptions) -> Option<FetchOptions> {
+        let mut options = FetchOptions {
+            use_proxy: false,
+            proxy_auth: None,
+            system_proxy: None,
+            ..base.clone()
+        };
+        match route {
+            FetchRoute::Direct => {}
+            FetchRoute::KernelProxy => {
+                let (port, auth) = self.kernel.clone()?;
+                options.use_proxy = true;
+                options.proxy_port = port;
+                options.proxy_auth = auth;
+            }
+            FetchRoute::SystemProxy => options.system_proxy = Some(self.system.clone()?),
+        }
+        Some(options)
+    }
+}
+
+/// Last successful [`FetchRoute`] per subscription URL, kept in memory for the session.
+pub(super) type RouteMemory = Arc<Mutex<HashMap<String, FetchRoute>>>;
+
+/// Order in which routes are tried: the URL's last successful route, then the profile's
+/// preferred route (`use_proxy` selects the kernel proxy), then direct → kernel proxy → system
+/// proxy. Duplicates and unavailable routes are dropped.
+pub(super) fn route_order(
+    remembered: Option<FetchRoute>,
+    preferred: FetchRoute,
+    routes: &FetchRoutes,
+) -> Vec<FetchRoute> {
+    let mut order = Vec::with_capacity(FetchRoute::FALLBACK.len());
+    for route in remembered
+        .into_iter()
+        .chain([preferred])
+        .chain(FetchRoute::FALLBACK)
+    {
+        let available = match route {
+            FetchRoute::Direct => true,
+            FetchRoute::KernelProxy => routes.kernel.is_some(),
+            FetchRoute::SystemProxy => routes.system.is_some(),
+        };
+        if available && !order.contains(&route) {
+            order.push(route);
+        }
+    }
+    order
+}
+
+/// Fetches `url`, trying each available route in [`route_order`] until one succeeds (mirroring
+/// Clash Verge Rev's self-proxy / system-proxy / direct retry) and remembering the route that
+/// worked so the next update of the same URL tries it first.
 ///
-/// - `use_proxy` while the kernel is not running: fetch directly (the local port is dead).
-/// - `use_proxy` and the proxied fetch fails: retry directly.
-/// - direct fetch fails while the kernel is running: retry through the local proxy so
-///   GFW-blocked subscription URLs still update.
+/// Errors that a different route cannot fix (`InvalidInput`, shutdown) are returned at once;
+/// when several routes fail, their messages are combined into one error.
 pub(super) async fn fetch_with_route_fallback(
     fetcher: &dyn SubscriptionFetcher,
     url: &str,
     options: &FetchOptions,
-    running_proxy_port: Option<u16>,
+    routes: &FetchRoutes,
+    memory: &RouteMemory,
 ) -> Result<FetchedSubscriptionDetails, CoreError> {
     let retryable =
         |err: &CoreError| !matches!(err, CoreError::InvalidInput(_) | CoreError::ChannelClosed);
+    let remembered = memory.lock().ok().and_then(|map| map.get(url).copied());
+    let order = route_order(remembered, options.route(), routes);
 
-    if options.use_proxy {
-        let Some(proxy_port) = running_proxy_port else {
-            tracing::info!(
-                host = %log_host(url),
-                "subscription is set to use the local proxy but the kernel is not running; fetching directly"
-            );
-            let direct = FetchOptions {
-                use_proxy: false,
-                ..options.clone()
-            };
-            return fetcher.fetch_detailed_with_options(url, &direct).await;
+    let mut failures: Vec<(FetchRoute, CoreError)> = Vec::new();
+    for route in order {
+        let Some(route_options) = routes.options_for(route, options) else {
+            continue;
         };
-        let proxied = FetchOptions {
-            proxy_port,
-            ..options.clone()
-        };
-        return match fetcher.fetch_detailed_with_options(url, &proxied).await {
-            Err(err) if retryable(&err) => {
-                tracing::warn!(
-                    host = %log_host(url),
-                    proxy_port,
-                    error = %err,
-                    "subscription fetch via local proxy failed; retrying directly"
-                );
-                let direct = FetchOptions {
-                    use_proxy: false,
-                    ..options.clone()
-                };
-                fetcher.fetch_detailed_with_options(url, &direct).await
+        match fetcher
+            .fetch_detailed_with_options(url, &route_options)
+            .await
+        {
+            Ok(details) => {
+                if let Ok(mut map) = memory.lock() {
+                    map.insert(url.to_owned(), route);
+                }
+                if !failures.is_empty() {
+                    tracing::info!(host = %log_host(url), %route, "subscription fetched after route fallback");
+                }
+                return Ok(details);
             }
-            other => other,
-        };
+            Err(err) if retryable(&err) => {
+                tracing::warn!(host = %log_host(url), %route, error = %err, "subscription fetch failed; trying next route");
+                failures.push((route, err));
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    match fetcher.fetch_detailed_with_options(url, options).await {
-        Err(err) if retryable(&err) && running_proxy_port.is_some() => {
-            let proxy_port = running_proxy_port.unwrap_or(options.proxy_port);
-            tracing::info!(
-                host = %log_host(url),
-                proxy_port,
-                direct_error = %err,
-                "direct subscription fetch failed while kernel is running; retrying via local proxy"
-            );
-            let proxied = FetchOptions {
-                use_proxy: true,
-                proxy_port,
-                ..options.clone()
-            };
-            fetcher.fetch_detailed_with_options(url, &proxied).await
-        }
-        other => other,
+    match failures.len() {
+        0 => Err(CoreError::Subscription(
+            "no network route is available for the subscription".into(),
+        )),
+        1 => Err(failures.remove(0).1),
+        _ => Err(CoreError::Subscription(
+            failures
+                .iter()
+                .map(|(route, err)| format!("{route}: {err}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )),
+    }
+}
+
+/// OS proxy URL for subscription downloads, or `None` when the OS proxy is off, incomplete, or
+/// points at Verve's own loopback mixed port (already covered by [`FetchRoute::KernelProxy`]).
+pub(super) fn system_proxy_url(
+    enabled: bool,
+    host: &str,
+    port: u16,
+    mixed_port: u16,
+) -> Option<String> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if !enabled || port == 0 || host.is_empty() {
+        return None;
+    }
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback && port == mixed_port {
+        return None;
+    }
+    if host.contains(':') {
+        Some(format!("http://[{host}]:{port}"))
+    } else {
+        Some(format!("http://{host}:{port}"))
     }
 }
 
@@ -350,14 +428,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
-        let fallback_proxy_port = self
-            .supervisor
-            .is_running()
-            .then_some(self.syncable.mixed_port);
+        let routes = self.fetch_routes();
+        let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
-            // Direct first; retried via `http://127.0.0.1:<mixed_port>` when the kernel is
-            // running so GFW-blocked subscription URLs still import cleanly.
+            // Direct first; retried via the running kernel and then the OS proxy so
+            // GFW-blocked subscription URLs still import cleanly.
             let direct_options = FetchOptions::default();
             let result = tokio::select! {
                 biased;
@@ -366,7 +442,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     fetcher.as_ref(),
                     &trimmed_url,
                     &direct_options,
-                    fallback_proxy_port,
+                    &routes,
+                    &memory,
                 ) => res,
             };
 
@@ -484,7 +561,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
-        let running_proxy_port = self.running_proxy_port();
+        let routes = self.fetch_routes();
+        let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
             let result = tokio::select! {
@@ -494,7 +572,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     fetcher.as_ref(),
                     &url,
                     &fetch_options,
-                    running_proxy_port,
+                    &routes,
+                    &memory,
                 ) => res,
             };
             let _ = tx.send(InternalEvent::RefreshProfile {
@@ -505,11 +584,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Local mixed proxy port when the kernel is running (usable for proxied fetches).
-    fn running_proxy_port(&self) -> Option<u16> {
-        self.supervisor
-            .is_running()
-            .then_some(self.syncable.mixed_port)
+    /// Routes available for subscription downloads right now: the running kernel's mixed port
+    /// (with the first `authentication` credential of the active runtime config) and the OS
+    /// proxy when it is enabled and does not point back at Verve's own port.
+    pub(super) fn fetch_routes(&self) -> FetchRoutes {
+        let mixed_port = self.syncable.mixed_port;
+        let kernel = self.supervisor.is_running().then(|| {
+            let auth = self
+                .config_manager
+                .read_active_yaml()
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(ProxyCredentials::from_config_yaml);
+            (mixed_port, auth)
+        });
+        let system = self
+            .sysproxy_manager
+            .backend()
+            .get_current()
+            .ok()
+            .and_then(|os| system_proxy_url(os.enable, &os.host, os.port, mixed_port));
+        FetchRoutes { kernel, system }
     }
 
     fn prepare_remote_fetch_options(
@@ -765,7 +861,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
-        let running_proxy_port = self.running_proxy_port();
+        let routes = self.fetch_routes();
+        let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
             let mut results = Vec::with_capacity(targets.len());
@@ -777,7 +874,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         fetcher.as_ref(),
                         &url,
                         &opts,
-                        running_proxy_port,
+                        &routes,
+                        &memory,
                     ) => fetched,
                 };
                 results.push((id, res));
@@ -1008,23 +1106,30 @@ mod tests {
     use super::*;
     use crate::subscription::FetchedSubscription;
 
-    /// Records the `(use_proxy, proxy_port)` route of each call and fails the configured routes.
+    /// Records the route and proxy settings of each call and fails the configured routes.
     struct RouteRecordingFetcher {
-        calls: Mutex<Vec<(bool, u16)>>,
-        fail_proxy: bool,
-        fail_direct: bool,
+        calls: Mutex<Vec<FetchOptions>>,
+        failing: Vec<FetchRoute>,
     }
 
     impl RouteRecordingFetcher {
-        fn new(fail_proxy: bool, fail_direct: bool) -> Self {
+        fn new(failing: &[FetchRoute]) -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
-                fail_proxy,
-                fail_direct,
+                failing: failing.to_vec(),
             }
         }
 
-        fn calls(&self) -> Vec<(bool, u16)> {
+        fn routes(&self) -> Vec<FetchRoute> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(FetchOptions::route)
+                .collect()
+        }
+
+        fn calls(&self) -> Vec<FetchOptions> {
             self.calls.lock().unwrap().clone()
         }
     }
@@ -1045,16 +1150,8 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>>
         {
             Box::pin(async move {
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .push((options.use_proxy, options.proxy_port));
-                let fail = if options.use_proxy {
-                    self.fail_proxy
-                } else {
-                    self.fail_direct
-                };
-                if fail {
+                self.calls.lock().unwrap().push(options.clone());
+                if self.failing.contains(&options.route()) {
                     return Err(CoreError::Subscription("connection refused".into()));
                 }
                 Ok(FetchedSubscription {
@@ -1066,6 +1163,8 @@ mod tests {
         }
     }
 
+    const URL: &str = "https://sub.example";
+
     fn proxied_options() -> FetchOptions {
         FetchOptions {
             use_proxy: true,
@@ -1074,52 +1173,314 @@ mod tests {
         }
     }
 
+    fn kernel_only(port: u16) -> FetchRoutes {
+        FetchRoutes {
+            kernel: Some((port, None)),
+            system: None,
+        }
+    }
+
+    fn credentials() -> ProxyCredentials {
+        ProxyCredentials {
+            username: "verve".into(),
+            password: "s3cret".into(),
+        }
+    }
+
+    fn all_routes() -> FetchRoutes {
+        FetchRoutes {
+            kernel: Some((7899, Some(credentials()))),
+            system: Some("http://10.0.0.2:8080".into()),
+        }
+    }
+
+    async fn fetch(
+        fetcher: &RouteRecordingFetcher,
+        options: &FetchOptions,
+        routes: &FetchRoutes,
+        memory: &RouteMemory,
+    ) -> Result<FetchedSubscriptionDetails, CoreError> {
+        fetch_with_route_fallback(fetcher, URL, options, routes, memory).await
+    }
+
     #[tokio::test]
     async fn use_proxy_without_running_kernel_fetches_directly() {
-        let fetcher = RouteRecordingFetcher::new(true, false);
-        fetch_with_route_fallback(&fetcher, "https://sub.example", &proxied_options(), None)
-            .await
-            .expect("direct fallback succeeds");
-        assert_eq!(fetcher.calls(), vec![(false, 7897)]);
+        let fetcher = RouteRecordingFetcher::new(&[FetchRoute::KernelProxy]);
+        let memory = RouteMemory::default();
+        fetch(
+            &fetcher,
+            &proxied_options(),
+            &FetchRoutes::default(),
+            &memory,
+        )
+        .await
+        .expect("direct fallback succeeds");
+        assert_eq!(fetcher.routes(), vec![FetchRoute::Direct]);
     }
 
     #[tokio::test]
     async fn failed_proxied_fetch_falls_back_to_direct() {
-        let fetcher = RouteRecordingFetcher::new(true, false);
-        fetch_with_route_fallback(
-            &fetcher,
-            "https://sub.example",
-            &proxied_options(),
-            Some(7899),
-        )
-        .await
-        .expect("direct fallback succeeds");
-        assert_eq!(fetcher.calls(), vec![(true, 7899), (false, 7897)]);
+        let fetcher = RouteRecordingFetcher::new(&[FetchRoute::KernelProxy]);
+        let memory = RouteMemory::default();
+        fetch(&fetcher, &proxied_options(), &kernel_only(7899), &memory)
+            .await
+            .expect("direct fallback succeeds");
+        assert_eq!(
+            fetcher.routes(),
+            vec![FetchRoute::KernelProxy, FetchRoute::Direct]
+        );
+        assert_eq!(fetcher.calls()[0].proxy_port, 7899);
     }
 
     #[tokio::test]
     async fn failed_direct_fetch_retries_via_running_proxy_only() {
-        let fetcher = RouteRecordingFetcher::new(false, true);
-        fetch_with_route_fallback(
+        let fetcher = RouteRecordingFetcher::new(&[FetchRoute::Direct]);
+        let memory = RouteMemory::default();
+        fetch(
             &fetcher,
-            "https://sub.example",
             &FetchOptions::default(),
-            Some(7899),
+            &kernel_only(7899),
+            &memory,
         )
         .await
         .expect("proxy retry succeeds");
-        assert_eq!(fetcher.calls(), vec![(false, 7897), (true, 7899)]);
+        assert_eq!(
+            fetcher.routes(),
+            vec![FetchRoute::Direct, FetchRoute::KernelProxy]
+        );
 
-        let stopped = RouteRecordingFetcher::new(false, true);
-        fetch_with_route_fallback(
+        let stopped = RouteRecordingFetcher::new(&[FetchRoute::Direct]);
+        fetch(
             &stopped,
-            "https://sub.example",
             &FetchOptions::default(),
-            None,
+            &FetchRoutes::default(),
+            &RouteMemory::default(),
         )
         .await
         .expect_err("no proxy retry while kernel is stopped");
         assert_eq!(stopped.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn system_proxy_is_the_third_route_and_errors_are_combined() {
+        let fetcher = RouteRecordingFetcher::new(&[FetchRoute::Direct, FetchRoute::KernelProxy]);
+        let memory = RouteMemory::default();
+        fetch(&fetcher, &FetchOptions::default(), &all_routes(), &memory)
+            .await
+            .expect("system proxy succeeds");
+        assert_eq!(
+            fetcher.routes(),
+            vec![
+                FetchRoute::Direct,
+                FetchRoute::KernelProxy,
+                FetchRoute::SystemProxy
+            ]
+        );
+        let calls = fetcher.calls();
+        assert_eq!(
+            calls[1].proxy_auth.as_ref().map(|a| a.username.as_str()),
+            Some("verve"),
+            "kernel proxy requests carry the first authentication credential"
+        );
+        assert_eq!(
+            calls[2].system_proxy.as_deref(),
+            Some("http://10.0.0.2:8080")
+        );
+        assert!(
+            calls[2].proxy_auth.is_none(),
+            "credentials never leak to the OS proxy"
+        );
+
+        let failing = RouteRecordingFetcher::new(&FetchRoute::FALLBACK);
+        let err = fetch(
+            &failing,
+            &FetchOptions::default(),
+            &all_routes(),
+            &RouteMemory::default(),
+        )
+        .await
+        .expect_err("every route fails");
+        let message = err.to_string();
+        for label in ["direct:", "kernel proxy:", "system proxy:"] {
+            assert!(message.contains(label), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn last_successful_route_is_tried_first_next_time() {
+        let memory = RouteMemory::default();
+        let first = RouteRecordingFetcher::new(&[FetchRoute::Direct]);
+        fetch(&first, &FetchOptions::default(), &all_routes(), &memory)
+            .await
+            .expect("kernel proxy succeeds");
+        assert_eq!(
+            memory.lock().unwrap().get(URL).copied(),
+            Some(FetchRoute::KernelProxy)
+        );
+
+        let second = RouteRecordingFetcher::new(&[]);
+        fetch(&second, &FetchOptions::default(), &all_routes(), &memory)
+            .await
+            .expect("remembered route succeeds");
+        assert_eq!(second.routes(), vec![FetchRoute::KernelProxy]);
+
+        // A remembered route that is no longer available is skipped.
+        let third = RouteRecordingFetcher::new(&[]);
+        fetch(
+            &third,
+            &FetchOptions::default(),
+            &FetchRoutes::default(),
+            &memory,
+        )
+        .await
+        .expect("direct succeeds");
+        assert_eq!(third.routes(), vec![FetchRoute::Direct]);
+    }
+
+    #[test]
+    fn route_order_puts_remembered_then_preferred_first_without_duplicates() {
+        let routes = all_routes();
+        assert_eq!(
+            route_order(
+                Some(FetchRoute::SystemProxy),
+                FetchRoute::KernelProxy,
+                &routes
+            ),
+            vec![
+                FetchRoute::SystemProxy,
+                FetchRoute::KernelProxy,
+                FetchRoute::Direct
+            ]
+        );
+        assert_eq!(
+            route_order(None, FetchRoute::Direct, &FetchRoutes::default()),
+            vec![FetchRoute::Direct]
+        );
+    }
+
+    #[test]
+    fn system_proxy_url_skips_disabled_and_own_port() {
+        assert_eq!(system_proxy_url(false, "10.0.0.2", 8080, 7897), None);
+        assert_eq!(system_proxy_url(true, "", 8080, 7897), None);
+        assert_eq!(system_proxy_url(true, "127.0.0.1", 7897, 7897), None);
+        assert_eq!(system_proxy_url(true, "localhost", 7897, 7897), None);
+        assert_eq!(
+            system_proxy_url(true, "127.0.0.1", 7890, 7897).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            system_proxy_url(true, "::1", 7890, 7897).as_deref(),
+            Some("http://[::1]:7890")
+        );
+    }
+
+    /// Accepts one connection on a loopback port, records the request head, and answers with a
+    /// minimal Clash profile, acting as an HTTP forward proxy for absolute-URI requests.
+    async fn fake_proxy() -> (u16, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.expect("read request");
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let body = "proxies: []\nrules: []\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes())
+                .await
+                .expect("write response");
+            sock.shutdown().await.ok();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (port, task)
+    }
+
+    /// A loopback port with nothing listening, so direct connections are refused immediately.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetch_falls_back_to_system_proxy_and_remembers_it() {
+        let (proxy_port, proxy) = fake_proxy().await;
+        let url = format!("http://127.0.0.1:{}/sub?token=x", closed_port());
+        let routes = FetchRoutes {
+            kernel: None,
+            system: Some(format!("http://127.0.0.1:{proxy_port}")),
+        };
+        let memory = RouteMemory::default();
+        let fetcher = crate::subscription::ReqwestSubscriptionFetcher::new();
+        let details =
+            fetch_with_route_fallback(&fetcher, &url, &FetchOptions::default(), &routes, &memory)
+                .await
+                .expect("system proxy route succeeds");
+        let request = proxy.await.expect("proxy task");
+
+        assert!(details.subscription.raw_yaml.starts_with("proxies:"));
+        assert!(
+            request.starts_with(&format!("GET {url} ")),
+            "the OS proxy receives the absolute-URI request: {request}"
+        );
+        assert!(!request.to_ascii_lowercase().contains("proxy-authorization"));
+        assert_eq!(
+            memory.lock().unwrap().get(&url).copied(),
+            Some(FetchRoute::SystemProxy)
+        );
+    }
+
+    #[tokio::test]
+    async fn reqwest_kernel_proxy_route_sends_basic_proxy_auth() {
+        let (proxy_port, proxy) = fake_proxy().await;
+        let url = format!("http://127.0.0.1:{}/sub", closed_port());
+        let options = FetchOptions {
+            use_proxy: true,
+            ..FetchOptions::default()
+        };
+        let routes = FetchRoutes {
+            kernel: Some((proxy_port, Some(credentials()))),
+            system: None,
+        };
+        let fetcher = crate::subscription::ReqwestSubscriptionFetcher::new();
+        fetch_with_route_fallback(&fetcher, &url, &options, &routes, &RouteMemory::default())
+            .await
+            .expect("kernel proxy route succeeds");
+        let request = proxy.await.expect("proxy task").to_ascii_lowercase();
+        // base64("verve:s3cret") = "dmVydmU6czNjcmV0"
+        assert!(
+            request.contains("proxy-authorization: basic dmvydmu6cznjcmv0"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn proxy_credentials_come_from_the_first_authentication_entry() {
+        let yaml = "mixed-port: 7897\nauthentication:\n  - \"verve:s3cret\"\n  - other:pw\n";
+        assert_eq!(
+            ProxyCredentials::from_config_yaml(yaml),
+            Some(credentials())
+        );
+        assert_eq!(
+            ProxyCredentials::from_config_yaml("mixed-port: 7897\n"),
+            None
+        );
+        assert_eq!(
+            ProxyCredentials::from_config_yaml("authentication: [\"nocolon\"]\n"),
+            None
+        );
+        assert!(!format!("{:?}", credentials()).contains("s3cret"));
     }
 
     #[test]

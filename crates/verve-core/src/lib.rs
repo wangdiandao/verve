@@ -2,6 +2,7 @@
 
 mod commands;
 mod coordinator;
+mod cvr_import;
 mod diagnostics;
 mod dynamic_kernel;
 mod error;
@@ -21,6 +22,11 @@ pub use commands::{
 pub use coordinator::{
     AppCoordinator, CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder,
     resolve_default_mihomo_kernel,
+};
+pub use cvr_import::{
+    CVR_DATA_DIR_NAME, CvrImportNote, CvrImportPart, CvrImportPlan, CvrImportReport, CvrKernelPlan,
+    CvrNetworkPlan, CvrPreferencesPlan, CvrProfilePlan, MISSING_REMOTE_PLACEHOLDER_YAML,
+    default_cvr_data_dir, looks_like_cvr_dir, read_cvr_import_plan,
 };
 pub use diagnostics::{DiagnosticPreview, format_logs_text, sanitize_log_text};
 pub use dynamic_kernel::DynamicMihomoKernel;
@@ -45,10 +51,10 @@ pub use snapshot::{
     SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
-    DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, FetchOptions, FetchedSubscription,
-    FetchedSubscriptionDetails, MAX_SUBSCRIPTION_BODY_BYTES, NonProfileBody,
-    ReqwestSubscriptionFetcher, SubscriptionFetcher, SubscriptionUserInfo, detect_non_profile_body,
-    generate_profile_id, infer_profile_name, parse_deep_link_import_url,
+    DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, FetchOptions, FetchRoute,
+    FetchedSubscription, FetchedSubscriptionDetails, MAX_SUBSCRIPTION_BODY_BYTES, NonProfileBody,
+    ProxyCredentials, ReqwestSubscriptionFetcher, SubscriptionFetcher, SubscriptionUserInfo,
+    detect_non_profile_body, generate_profile_id, infer_profile_name, parse_deep_link_import_url,
     parse_profile_update_interval_mins, parse_profile_web_page_url, parse_subscription_userinfo,
     validate_profile_yaml, validate_remote_profile_yaml,
 };

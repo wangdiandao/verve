@@ -2,6 +2,7 @@
 
 mod apply;
 mod builder;
+mod cvr_import;
 mod geodata;
 mod hotkeys;
 mod lifecycle;
@@ -144,6 +145,8 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) kernel_expected_running: bool,
     pub(super) watchdog_consecutive_ipc_failures: u32,
     pub(super) subscription_fetcher: Arc<dyn SubscriptionFetcher>,
+    /// Last successful subscription download route per URL (session memory).
+    pub(super) fetch_route_memory: profiles::RouteMemory,
     pub(super) auto_launch_backend: Option<Arc<dyn AutoLaunchBackend>>,
     pub(super) has_custom_auto_launch_backend: bool,
     pub(super) service_control_backend: Arc<dyn ServiceControlBackend>,
@@ -381,6 +384,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             kernel_expected_running: initial_running,
             watchdog_consecutive_ipc_failures: 0,
             subscription_fetcher,
+            fetch_route_memory: profiles::RouteMemory::default(),
             auto_launch_backend,
             has_custom_auto_launch_backend,
             service_control_backend,
