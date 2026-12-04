@@ -426,7 +426,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
             CoordinatorConfig {
                 control_endpoint: ControlEndpoint::default_for_session("gpui-test-profiles-full"),
                 system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
-                subscription_fetcher: Some(fetcher),
+                subscription_fetcher: Some(fetcher.clone()),
                 ..Default::default()
             },
         )
@@ -463,6 +463,28 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         handle.bus().activate_profile(&primary.id).await.unwrap();
         (primary.id, expired.id)
     });
+
+    // A failing refresh records a per-profile failure that the card renders inline.
+    fetcher.responses.lock().unwrap().remove(expired_remote_url);
+    rt.block_on(async {
+        assert!(
+            handle
+                .bus()
+                .refresh_profile(expired_remote_id.clone())
+                .await
+                .is_err()
+        );
+    });
+    let failure = handle
+        .snapshots()
+        .snapshot()
+        .profiles
+        .refresh_failures
+        .get(&expired_remote_id)
+        .cloned()
+        .expect("failed refresh is recorded for the profile card");
+    assert_eq!(failure.consecutive_failures, 1);
+    assert!(failure.message.contains("mock subscription URL not found"));
 
     cx.update(|cx| {
         let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);

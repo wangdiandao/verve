@@ -38,6 +38,7 @@ impl ProfilesView {
         let is_active = profiles.active_profile_id.as_deref() == Some(entry.id.as_str());
         let is_remote = matches!(entry.source, ProfileSource::Remote { .. });
         let usage = profiles.usages.get(&entry.id);
+        let refresh_failure = profiles.refresh_failures.get(&entry.id);
         let total_profiles = profiles.profiles.len();
 
         let (source_pill, source_label) = match &entry.source {
@@ -436,6 +437,29 @@ impl ProfilesView {
                     .child(header)
                     .when_some(usage, |col, u| {
                         col.child(render_usage_section(idx, u, now_unix, tokens))
+                    })
+                    .when_some(refresh_failure, |col, failure| {
+                        col.child(
+                            div()
+                                .id(("profile-refresh-failure", idx))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(tokens.error_container)
+                                .text_xs()
+                                .text_color(tokens.on_error_container)
+                                .line_clamp(3)
+                                .child(
+                                    rust_i18n::t!(
+                                        "profiles.refresh_failed_label",
+                                        time = format_unix_datetime(failure.failed_at_unix_secs),
+                                        count = failure.consecutive_failures,
+                                        message = failure.message.as_str()
+                                    )
+                                    .into_owned(),
+                                ),
+                        )
                     }),
             );
 

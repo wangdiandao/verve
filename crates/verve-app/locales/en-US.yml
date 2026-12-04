@@ -250,6 +250,7 @@ profiles:
   expires_label: "Expires: %{date}"
   expired_label: "Expired (%{date})"
   updated_at_label: "Updated %{time}"
+  refresh_failed_label: "Update failed %{time} (%{count}×): %{message}"
   status:
     active: "Active"
     inactive: "Inactive"
