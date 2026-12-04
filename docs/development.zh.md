@@ -75,7 +75,15 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 | macOS（Apple Silicon / x64） | 规划中 | Xcode 命令行工具。 |
 | Linux（Ubuntu 24.04 x64） | 规划中 | 标准 Rust/C 编译工具链、GPUI 所需的 Wayland/X11 开发头文件，以及托盘/TUN 所需的 `dbus` / `libcap` 环境。 |
 
-在并行 Git worktree 中开发时，将 `CARGO_TARGET_DIR` 指向主检出的 `target` 目录以复用增量构建缓存。
+在并行 Git worktree 中开发时，将 `CARGO_TARGET_DIR` 指向主检出的 `target` 目录以复用增量构建缓存。多个 worktree 交替构建同一 crate 时，Cargo 可能复用另一分支的产物；若测试结果与改动不符，先 `cargo clean -p <crate>` 再重新验证。
+
+<a id="safe-local-testing"></a>
+
+### 本地测试与运行的隔离
+
+- 运行测试或调试客户端时设置 `VERVE_DRY_RUN_SYSPROXY=1`，系统代理与开机自启改用内存后端，避免改写本机真实设置。
+- 调试客户端时使用 `--data-dir <临时目录>`（或 `VERVE_DATA_DIR`），不要读写日常使用的数据目录。
+- 不要在开发机上直接改写 WinINET 设置做实验：向不存在的连接名调用 `InternetSetOptionW` 会写入 LAN 设置。系统代理行为通过 `InMemorySystemProxyBackend` 验证。
 
 <a id="mihomo-sidecar"></a>
 

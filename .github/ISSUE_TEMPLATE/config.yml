@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Security vulnerability / 安全漏洞
+    url: https://github.com/wangdiandao/verve/security/advisories/new
+    about: Report vulnerabilities privately instead of opening a public issue.
   - name: Mihomo kernel issues
     url: https://github.com/MetaCubeX/mihomo/issues
     about: Problems with proxy protocols, rules or DNS inside the Mihomo kernel itself.

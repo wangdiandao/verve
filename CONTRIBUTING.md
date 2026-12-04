@@ -4,6 +4,7 @@ English | [中文](CONTRIBUTING.zh.md)
 
 ## Issues and pull requests
 
+- Report security vulnerabilities privately as described in the [security policy](SECURITY.md), not in a public issue.
 - Search existing issues and PRs before opening a new one. Bug reports should include a minimal reproduction, operating system and version, kernel version, and expected vs. observed behavior. Feature proposals should describe the concrete daily use case and explain how it fits within Verve's streamlined scope in the [product design](docs/design.md).
 - Branch from the latest `main` using `<type>/<short-topic>` (for example `feat/mihomo-pipe`, `fix/sysproxy-restore`, `docs/release-policy`). Keep each PR focused on a single problem and link the corresponding issue. See [branch naming conventions](docs/development.md#contribution-workflow-and-branch-naming).
 
