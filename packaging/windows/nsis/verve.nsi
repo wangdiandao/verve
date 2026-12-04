@@ -2,10 +2,10 @@
 ; Locked Windows packaging format for Verve desktop releases.
 ;
 ; Expected defines passed via makensis:
-;   /DVERSION=0.2.0
+;   /DVERSION=0.1.0
 ;   /DARCH=x64
 ;   /DSTAGING_DIR=path\to\staging
-;   /DOUTFILE=path\to\Verve-0.2.0-windows-x64-setup.exe
+;   /DOUTFILE=path\to\Verve-0.1.0-windows-x64-setup.exe
 ;   /DICON_FILE=path\to\verve.ico
 ;   /DLICENSE_FILE=path\to\LICENSE
 
@@ -18,7 +18,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.2.0"
+  !define VERSION "0.1.0"
 !endif
 !ifndef ARCH
   !define ARCH "x64"

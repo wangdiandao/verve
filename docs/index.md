@@ -15,4 +15,4 @@ English | [中文](index.zh.md)
 
 - [Contributing](../CONTRIBUTING.md) describes issues, scope and architecture compliance, PR review, and upstream collaboration.
 - [Development](development.md) describes branch conventions, module coding rules, testing tiers, build environments, and local verification checks.
-- [Versioning and releases](release.md) defines version progression rules (`0.0.x` → `0.1.0` → `0.y.z` → `1.0.0`), the version-driven development roadmap, changelog rules, and the release workflow.
+- [Versioning and releases](release.md) defines the version policy, changelog rules, Windows installer packaging, and the release workflow.

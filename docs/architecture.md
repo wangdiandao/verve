@@ -2,7 +2,7 @@
 
 English | [中文](architecture.zh.md)
 
-Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture. Through `0.1.0`, delivery focuses on **Windows** and the **Mihomo** kernel (preserving cross-platform architectural abstractions for post-`0.1.0` macOS and Linux support), natively supporting both declarative **YAML Merge** and sandboxed **JavaScript** configuration overrides.
+Verve is a native desktop proxy client built with **Rust** and **GPUI (`gpui-material`)** on a cross-platform architecture. It currently targets **Windows** and the **Mihomo** kernel (preserving cross-platform architectural abstractions for future macOS and Linux support), natively supporting both declarative **YAML Merge** and sandboxed **JavaScript** configuration overrides.
 
 This architecture eliminates legacy client baggage to prioritize **strong modularity, low coupling, independent rewritability, safe incremental updates, and clean extensibility**. Any individual UI view, kernel adapter, compiler stage, or sync backend can be replaced or evolved without cascading changes across the rest of the system.
 
@@ -146,7 +146,7 @@ flowchart BT
 | `verve-kernel` | lib | Proxy domain types (nodes, groups, providers, rules, connections, telemetry) and `ProxyKernel` / `KernelSupervisor` abstractions. | Contains no kernel-specific (e.g., Mihomo) wire schemas or transport details. |
 | `verve-kernel-mihomo` | lib | Mihomo adapter: Pipe/UDS HTTP+WS client, preflight config check (`mihomo -t`), GeoData updates. | Sole module aware of Mihomo raw API schemas; exposes only `verve-kernel` types. |
 | `verve-compiler` | lib | Immutable layered config compilation: pluggable `CompilerStage`, YAML Merge engine, `ScriptEngine` trait, and QuickJS sandbox. | Pure transformation and validation; no global state or network I/O. |
-| `verve-sys` | lib | OS native adapters (Windows-first through `0.1.0`, preserving cross-platform abstractions for post-`0.1.0` macOS / Linux): system proxy (pre-takeover snapshot & self-heal), auto-launch, tray backend, global hotkeys, power/network observers, single instance. | Normalizes platform differences into unified `OsEvent` and command handles. |
+| `verve-sys` | lib | OS native adapters (Windows-first, preserving cross-platform abstractions for future macOS / Linux): system proxy (pre-takeover snapshot & self-heal), auto-launch, tray backend, global hotkeys, power/network observers, single instance. | Normalizes platform differences into unified `OsEvent` and command handles. |
 | `verve-sync` | lib | Backup and synchronization: `BackupBackend` trait, local encrypted archive (ZIP + Argon2 + AES-GCM), and WebDAV backend. | Operates solely on `verve-config` syncable domain; extensible to S3/Git/cloud backends. |
 | `verve-core` | lib | Core orchestration: `AppCoordinator`, `TelemetryHub`, subscription fetch & scheduling, domain-sliced `AppSnapshot` publisher. | **Strictly forbids** any GPUI crate dependency; 100% headless-testable. |
 | `verve-service` | bin | Minimal privileged daemon: peer credential auth, kernel path & SHA-256 allowlist verification, anti-zombie process supervision. | Depends only on `verve-protocol` and OS primitives; **forbids** config parsing, JS engines, or business logic. |

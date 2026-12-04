@@ -67,13 +67,13 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 安装 [Rustup](https://rustup.rs/) 并与 `rust-toolchain.toml` 中锁定的工具链版本保持一致。
 
-> 当前（截至 `0.1.0`）仅以 **Windows** 作为活跃开发与 CI 验证目标；macOS 与 Linux 平台支持顺延至 `0.1.0` 之后。
+> 当前仅以 **Windows** 作为受支持的开发与 CI 验证目标；macOS 与 Linux 支持在规划中。
 
 | 平台 | 支持状态 | 构建依赖 |
 | --- | --- | --- |
-| Windows 11 x64 | 当前目标（`0.0.x`–`0.1.0`） | Visual Studio Build Tools（「使用 C++ 的桌面开发」工作负载，含 MSVC x64 与 Windows SDK）。 |
-| macOS（Apple Silicon / x64） | 后续规划（`0.1.0` 之后） | Xcode 命令行工具。 |
-| Linux（Ubuntu 24.04 x64） | 后续规划（`0.1.0` 之后） | 标准 Rust/C 编译工具链、GPUI 所需的 Wayland/X11 开发头文件，以及托盘/TUN 所需的 `dbus` / `libcap` 环境。 |
+| Windows 11 x64 | 受支持 | Visual Studio Build Tools（「使用 C++ 的桌面开发」工作负载，含 MSVC x64 与 Windows SDK）。 |
+| macOS（Apple Silicon / x64） | 规划中 | Xcode 命令行工具。 |
+| Linux（Ubuntu 24.04 x64） | 规划中 | 标准 Rust/C 编译工具链、GPUI 所需的 Wayland/X11 开发头文件，以及托盘/TUN 所需的 `dbus` / `libcap` 环境。 |
 
 在并行 Git worktree 中开发时，将 `CARGO_TARGET_DIR` 指向主检出的 `target` 目录以复用增量构建缓存。
 
