@@ -15,7 +15,7 @@ use gpui::{
     Window, div,
 };
 use gpui_material::MaterialRoot;
-use verve_app::features::proxies::{ProxiesView, ProxySortMode};
+use verve_app::features::proxies::{ProxiesView, ProxySortMode, visible_groups_for_mode};
 use verve_app::{
     AppShell, CommandDispatcher, SideSheetHost, TelemetrySource, UiStore,
     default_main_window_options,
@@ -144,6 +144,20 @@ impl MultiGroupTestKernel {
                     fixed: None,
                     all: vec!["DIRECT".into()],
                     hidden: true,
+                },
+                ProxyGroup {
+                    name: "GLOBAL".into(),
+                    kind: ProxyGroupKind::Select,
+                    now: Some("Proxy".into()),
+                    fixed: None,
+                    all: vec![
+                        "Proxy".into(),
+                        "Auto".into(),
+                        "Streaming".into(),
+                        "hk-01".into(),
+                        "DIRECT".into(),
+                    ],
+                    hidden: false,
                 },
             ],
             nodes,
@@ -341,7 +355,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     })
     .expect("running empty state draw must succeed");
 
-    // 2. Populate multi-group topology (with overlapping node names across 3 visible groups + 1 hidden)
+    // 2. Populate multi-group topology (with overlapping node names across 3 visible groups + 1 hidden + GLOBAL)
     //    and verify zero GPUI element ID collisions!
     let topo = kernel.build_topology();
     snapshots.publish_proxies(|p| {
@@ -353,7 +367,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         cx,
         Duration::from_secs(2),
         "UiStore receives multi-group proxies",
-        |cx| cx.read(|cx| store.read(cx).proxies().groups.len() == 4),
+        |cx| cx.read(|cx| store.read(cx).proxies().groups.len() == 5),
     );
 
     // Draw in zh-CN Light mode.
@@ -496,7 +510,35 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     })
     .expect("post-command redraw must succeed");
 
-    // 9. Test Direct mode empty state.
+    // 9. Test Global mode (focuses GLOBAL) and Rule mode (hides GLOBAL, preserves profile order).
+    let snap = snapshots.snapshot();
+    let rule_visible: Vec<&str> = visible_groups_for_mode(&snap.proxies.groups, ProxyMode::Rule)
+        .into_iter()
+        .map(|g| g.name.as_str())
+        .collect();
+    assert_eq!(rule_visible, vec!["Proxy", "Auto", "Streaming"]);
+    let global_visible: Vec<&str> =
+        visible_groups_for_mode(&snap.proxies.groups, ProxyMode::Global)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+    assert_eq!(global_visible, vec!["GLOBAL"]);
+
+    snapshots.publish_runtime(|rt_slice| {
+        rt_slice.proxy_mode = ProxyMode::Global;
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore reflects Global mode",
+        |cx| cx.read(|cx| store.read(cx).runtime().proxy_mode == ProxyMode::Global),
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .expect("Global mode view must draw cleanly");
+
+    // 10. Test Direct mode empty state.
     snapshots.publish_runtime(|rt_slice| {
         rt_slice.proxy_mode = ProxyMode::Direct;
     });

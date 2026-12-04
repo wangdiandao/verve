@@ -7,8 +7,9 @@ pub mod model;
 pub mod providers_sheet;
 
 pub use model::{
-    ProxySortMode, compute_grid_columns, filter_group_members, is_group_fixed, is_group_selectable,
-    sort_group_members,
+    GLOBAL_PROXY_GROUP, ProxySortMode, compute_grid_columns, filter_group_members, is_group_fixed,
+    is_group_selectable, select_primary_selector_group, sort_group_members,
+    visible_groups_for_mode,
 };
 pub use providers_sheet::ProxyProvidersSheet;
 
@@ -24,7 +25,7 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
-use verve_core::kernel::{ProxyGroup, ProxyMode};
+use verve_core::kernel::ProxyMode;
 use verve_ui_kit::{EmptyState, segmented_group, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -313,8 +314,7 @@ impl Render for ProxiesView {
             }),
         );
 
-        let visible_groups: Vec<&ProxyGroup> =
-            proxies.groups.iter().filter(|g| !g.hidden).collect();
+        let visible_groups = visible_groups_for_mode(&proxies.groups, runtime.proxy_mode);
 
         let mut root = div()
             .id("proxies-page")

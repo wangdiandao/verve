@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::{App, AsyncApp, Context, Entity, Subscription, WeakEntity, WindowHandle};
 use gpui_base::Root;
 use tokio::sync::mpsc;
-use verve_core::kernel::{ProxyGroupKind, ProxyMode};
+use verve_core::kernel::ProxyMode;
 use verve_core::sys::{
     TrayAction, TrayBackend, TrayDynamicMenu, TrayMenuLabels, TrayMenuState, TrayOutboundGroup,
     TrayOutboundNodeItem, TrayProfileItem, TrayRichAction,
@@ -463,34 +463,34 @@ fn build_dynamic_menu(
         })
         .collect();
 
-    let primary_group = proxies
-        .groups
-        .iter()
-        .find(|group| !group.hidden && group.kind == ProxyGroupKind::Select)
-        .map(|group| {
-            let nodes = group
-                .all
-                .iter()
-                .map(|node_name| {
-                    let delay_ms = proxies
-                        .nodes
-                        .get(node_name)
-                        .and_then(|node| node.latest_delay_ms)
-                        .filter(|&ms| ms > 0)
-                        .map(u32::from);
-                    TrayOutboundNodeItem {
-                        name: node_name.clone(),
-                        delay_ms,
-                        active: group.now.as_deref() == Some(node_name.as_str()),
-                    }
-                })
-                .collect();
-            TrayOutboundGroup {
-                name: group.name.clone(),
-                selected: group.now.clone(),
-                nodes,
-            }
-        });
+    let primary_group = crate::bridge::proxy_groups::select_primary_selector_group(
+        &proxies.groups,
+        runtime.proxy_mode,
+    )
+    .map(|group| {
+        let nodes = group
+            .all
+            .iter()
+            .map(|node_name| {
+                let delay_ms = proxies
+                    .nodes
+                    .get(node_name)
+                    .and_then(|node| node.latest_delay_ms)
+                    .filter(|&ms| ms > 0)
+                    .map(u32::from);
+                TrayOutboundNodeItem {
+                    name: node_name.clone(),
+                    delay_ms,
+                    active: group.now.as_deref() == Some(node_name.as_str()),
+                }
+            })
+            .collect();
+        TrayOutboundGroup {
+            name: group.name.clone(),
+            selected: group.now.clone(),
+            nodes,
+        }
+    });
 
     TrayDynamicMenu {
         profiles: profile_items,

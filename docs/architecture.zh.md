@@ -167,6 +167,7 @@ crates/verve-app/src/
 ├── bridge/
 │   ├── store.rs             # UiStore：按域持有 Arc<*Slice> 与 Revision 订阅
 │   ├── commands.rs          # CommandDispatcher 异步派发封装与环形缓冲 Toast / Error 回流
+│   ├── proxy_groups.rs      # 按代理模式筛选策略组（代理页、概览与托盘共用）
 │   └── telemetry_lease.rs   # RAII TelemetryLease 封装（Entity Drop 自动退订）
 ├── shell/
 │   ├── window.rs            # 主窗口根视图（40px TitleBar + 196px NavRail + Outlet + 窗口几何持久化）

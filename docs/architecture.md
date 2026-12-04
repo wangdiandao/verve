@@ -167,6 +167,7 @@ crates/verve-app/src/
 ├── bridge/
 │   ├── store.rs             # UiStore: domain Arc<*Slice> + Revision subscriptions
 │   ├── commands.rs          # CommandDispatcher async wrappers & ring-buffered Toast/Error routing
+│   ├── proxy_groups.rs      # Mode-aware proxy group visibility shared by Proxies, Overview and tray
 │   └── telemetry_lease.rs   # RAII TelemetryLease guard (auto-unsubscribe on Entity Drop)
 ├── shell/
 │   ├── window.rs            # Root window view (40px TitleBar + 196px NavRail + Outlet + geometry persistence)

@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
 
+pub use crate::bridge::proxy_groups::{
+    GLOBAL_PROXY_GROUP, select_primary_selector_group, visible_groups_for_mode,
+};
+
 const DEFAULT_DELAY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 pub(crate) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -209,6 +213,7 @@ pub(super) fn localized_group_kind(kind: &ProxyGroupKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verve_core::kernel::ProxyMode;
 
     fn sample_nodes() -> BTreeMap<String, ProxyNode> {
         let mut map = BTreeMap::new();
@@ -375,5 +380,83 @@ mod tests {
             ProxySortMode::from_id_str("unknown"),
             ProxySortMode::Default
         );
+    }
+
+    #[test]
+    fn filters_visible_groups_and_primary_selector_by_proxy_mode() {
+        let groups = vec![
+            ProxyGroup {
+                name: "Hidden".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-01".into()),
+                fixed: None,
+                all: vec!["hk-01".into()],
+                hidden: true,
+            },
+            ProxyGroup {
+                name: "♻️ 自动选择".into(),
+                kind: ProxyGroupKind::UrlTest,
+                now: Some("hk-01".into()),
+                fixed: None,
+                all: vec!["hk-01".into()],
+                hidden: false,
+            },
+            ProxyGroup {
+                name: "🚀 节点选择".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("♻️ 自动选择".into()),
+                fixed: None,
+                all: vec!["♻️ 自动选择".into(), "hk-01".into()],
+                hidden: false,
+            },
+            ProxyGroup {
+                name: "GLOBAL".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("🚀 节点选择".into()),
+                fixed: None,
+                all: vec!["🚀 节点选择".into(), "DIRECT".into()],
+                hidden: false,
+            },
+        ];
+
+        let rule_names: Vec<&str> = visible_groups_for_mode(&groups, ProxyMode::Rule)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(rule_names, vec!["♻️ 自动选择", "🚀 节点选择"]);
+        assert_eq!(
+            select_primary_selector_group(&groups, ProxyMode::Rule).map(|g| g.name.as_str()),
+            Some("🚀 节点选择")
+        );
+
+        let global_names: Vec<&str> = visible_groups_for_mode(&groups, ProxyMode::Global)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(global_names, vec!["GLOBAL"]);
+        assert_eq!(
+            select_primary_selector_group(&groups, ProxyMode::Global).map(|g| g.name.as_str()),
+            Some("GLOBAL")
+        );
+
+        assert!(visible_groups_for_mode(&groups, ProxyMode::Direct).is_empty());
+        assert!(select_primary_selector_group(&groups, ProxyMode::Direct).is_none());
+
+        // Rule mode falls back to GLOBAL when no non-GLOBAL visible groups exist.
+        let global_only = vec![groups[3].clone()];
+        let fallback_rule: Vec<&str> = visible_groups_for_mode(&global_only, ProxyMode::Rule)
+            .into_iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert_eq!(fallback_rule, vec!["GLOBAL"]);
+
+        // Global mode falls back to visible groups when GLOBAL is absent.
+        let without_global = vec![groups[1].clone(), groups[2].clone()];
+        let fallback_global: Vec<&str> =
+            visible_groups_for_mode(&without_global, ProxyMode::Global)
+                .into_iter()
+                .map(|g| g.name.as_str())
+                .collect();
+        assert_eq!(fallback_global, vec!["♻️ 自动选择", "🚀 节点选择"]);
     }
 }

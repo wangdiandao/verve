@@ -1,6 +1,6 @@
 //! Private Mihomo REST / WebSocket wire schemas and conversions into `verve-kernel` domain types.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -135,19 +135,38 @@ impl ProxiesResponse {
             }
         }
 
-        groups.sort_by(|a, b| group_sort_key(&a.name).cmp(&group_sort_key(&b.name)));
+        // Mihomo's `GET /proxies` returns an unordered map, while `GLOBAL.all` preserves the
+        // profile's `proxy-groups` declaration order (matching Clash Verge Rev's group ordering).
+        let global_order: HashMap<String, usize> = groups
+            .iter()
+            .find(|g| g.name == "GLOBAL")
+            .map(|global| {
+                let mut order = HashMap::with_capacity(global.all.len());
+                for (idx, member) in global.all.iter().enumerate() {
+                    order.entry(member.clone()).or_insert(idx);
+                }
+                order
+            })
+            .unwrap_or_default();
+
+        groups.sort_by(|a, b| {
+            group_sort_key(&a.name, &global_order).cmp(&group_sort_key(&b.name, &global_order))
+        });
 
         ProxyTopology { groups, nodes }
     }
 }
 
-fn group_sort_key(name: &str) -> (u8, &str) {
-    if name == "Proxy" {
-        (0, name)
-    } else if name == "GLOBAL" {
-        (2, name)
+fn group_sort_key<'a>(
+    name: &'a str,
+    global_order: &HashMap<String, usize>,
+) -> (u8, usize, &'a str) {
+    if name == "GLOBAL" {
+        (2, usize::MAX, name)
+    } else if let Some(&idx) = global_order.get(name) {
+        (0, idx, name)
     } else {
-        (1, name)
+        (1, usize::MAX, name)
     }
 }
 
@@ -732,6 +751,115 @@ mod tests {
         let tokyo = &topology.nodes["tokyo-01"];
         assert!(!tokyo.alive);
         assert_eq!(tokyo.latest_delay_ms, Some(42));
+    }
+
+    #[test]
+    fn orders_groups_by_global_all_preserving_profile_declaration_order() {
+        let json = r#"{
+            "proxies": {
+                "GLOBAL": {
+                    "name": "GLOBAL",
+                    "type": "Selector",
+                    "now": "🚀 节点选择",
+                    "all": [
+                        "DIRECT",
+                        "REJECT",
+                        "hk-01",
+                        "🚀 节点选择",
+                        "♻️ 自动选择",
+                        "Streaming",
+                        "Proxy"
+                    ]
+                },
+                "Proxy": {
+                    "name": "Proxy",
+                    "type": "Selector",
+                    "now": "hk-01",
+                    "all": ["hk-01"]
+                },
+                "Streaming": {
+                    "name": "Streaming",
+                    "type": "Fallback",
+                    "now": "hk-01",
+                    "all": ["hk-01"]
+                },
+                "♻️ 自动选择": {
+                    "name": "♻️ 自动选择",
+                    "type": "URLTest",
+                    "now": "hk-01",
+                    "all": ["hk-01"]
+                },
+                "🚀 节点选择": {
+                    "name": "🚀 节点选择",
+                    "type": "Selector",
+                    "now": "♻️ 自动选择",
+                    "all": ["♻️ 自动选择", "hk-01"]
+                },
+                "AlphaUnlisted": {
+                    "name": "AlphaUnlisted",
+                    "type": "Selector",
+                    "now": "hk-01",
+                    "all": ["hk-01"]
+                },
+                "BetaUnlisted": {
+                    "name": "BetaUnlisted",
+                    "type": "Selector",
+                    "now": "hk-01",
+                    "all": ["hk-01"]
+                },
+                "hk-01": {
+                    "name": "hk-01",
+                    "type": "VLESS",
+                    "udp": true
+                }
+            }
+        }"#;
+
+        let resp: ProxiesResponse = serde_json::from_str(json).expect("valid proxies JSON");
+        let topology = resp.into_topology();
+
+        let group_names: Vec<&str> = topology.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            group_names,
+            vec![
+                "🚀 节点选择",
+                "♻️ 自动选择",
+                "Streaming",
+                "Proxy",
+                "AlphaUnlisted",
+                "BetaUnlisted",
+                "GLOBAL",
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_lexicographical_order_when_global_missing() {
+        let json = r#"{
+            "proxies": {
+                "Zeta": {
+                    "name": "Zeta",
+                    "type": "Selector",
+                    "all": ["DIRECT"]
+                },
+                "Proxy": {
+                    "name": "Proxy",
+                    "type": "Selector",
+                    "all": ["DIRECT"]
+                },
+                "Alpha": {
+                    "name": "Alpha",
+                    "type": "Selector",
+                    "all": ["DIRECT"]
+                }
+            }
+        }"#;
+
+        let resp: ProxiesResponse = serde_json::from_str(json).expect("valid proxies JSON");
+        let topology = resp.into_topology();
+
+        let group_names: Vec<&str> = topology.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(group_names, vec!["Alpha", "Proxy", "Zeta"]);
     }
 
     #[test]
