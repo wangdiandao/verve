@@ -16,70 +16,98 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
 
 jobs:
   windows-checks:
     name: Windows checks
     runs-on: windows-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Detect changed files
+        id: changes
+        shell: pwsh
+        run: |
+          $base = ''
+          if ('${{ github.event_name }}' -eq 'pull_request') {
+            $base = '${{ github.event.pull_request.base.sha }}'
+          } elseif ('${{ github.event_name }}' -eq 'push') {
+            $before = '${{ github.event.before }}'
+            git rev-parse --verify "$before^{commit}" *> $null
+            if ($LASTEXITCODE -eq 0) { $base = $before }
+          }
+          $global:LASTEXITCODE = 0
+
+          if ([string]::IsNullOrWhiteSpace($base)) {
+            "diff_base=HEAD" >> $env:GITHUB_OUTPUT
+            "rust=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          "diff_base=$base" >> $env:GITHUB_OUTPUT
+          $files = @(git diff --name-only "$base...HEAD")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Documentation, images and issue templates never affect the Rust build.
+          $docsOnly = '^(docs/|assets/|\.github/ISSUE_TEMPLATE/|\.github/pull_request_template\.md$|LICENSE$)|\.md$'
+          $rust = @($files | Where-Object { $_ -notmatch $docsOnly }).Count -gt 0
+          if ('${{ github.event_name }}' -eq 'push') { $rust = $true }
+          Write-Host "Changed files: $($files.Count); Rust checks required: $rust"
+          "rust=$($rust.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
       - name: Check whitespace and conflict markers
         shell: pwsh
         run: |
-          if ('${{ github.event_name }}' -eq 'pull_request' -and '${{ github.event.pull_request.base.sha }}') {
-            git diff --check '${{ github.event.pull_request.base.sha }}...HEAD'
-          } elseif ('${{ github.event_name }}' -eq 'push') {
-            git rev-parse --verify '${{ github.event.before }}^{commit}' *> $null
-            if ($LASTEXITCODE -eq 0) {
-              git diff --check '${{ github.event.before }}...HEAD'
-            } else {
-              git diff --check HEAD
-            }
-          } else {
-            git diff --check HEAD
-          }
+          $base = '${{ steps.changes.outputs.diff_base }}'
+          if ($base -eq 'HEAD') { git diff --check HEAD } else { git diff --check "$base...HEAD" }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install pinned Rust toolchain
+        if: steps.changes.outputs.rust == 'true'
         shell: pwsh
         run: |
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { rustup toolchain install }
           rustc --version
           cargo --version
 
       - name: Cache Cargo registry and build artifacts
+        if: steps.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
+        if: steps.changes.outputs.rust == 'true'
         run: cargo fmt --all --check
 
       - name: Run Clippy
+        if: steps.changes.outputs.rust == 'true'
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Build documentation
+        if: steps.changes.outputs.rust == 'true'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps --all-features
 
-      - name: Install Mihomo binary (Windows)
+      - name: Fetch pinned Mihomo sidecar
+        if: steps.changes.outputs.rust == 'true'
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $dlDir = Join-Path $env:RUNNER_TEMP 'mihomo-dl'
           $outDir = Join-Path $env:RUNNER_TEMP 'mihomo-bin'
-          New-Item -ItemType Directory -Force -Path $dlDir, $outDir | Out-Null
-          gh release download -R MetaCubeX/mihomo --pattern "mihomo-windows-amd64-compatible-v*.zip" -D $dlDir
-          $zip = Get-ChildItem -Path $dlDir -Filter '*.zip' | Select-Object -First 1
-          if (-not $zip) { throw 'Mihomo Windows archive not found' }
-          Expand-Archive -Path $zip.FullName -DestinationPath $outDir -Force
-          $exe = Get-ChildItem -Path $outDir -Filter '*.exe' -Recurse | Select-Object -First 1
-          if (-not $exe) { throw 'Mihomo Windows executable not found in archive' }
-          "VERVE_MIHOMO_BIN=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          & $exe.FullName -v
+          ./scripts/fetch-mihomo.ps1 -OutDir $outDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $outDir 'mihomo.exe'
+          "VERVE_MIHOMO_BIN=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $exe -v
 
       - name: Run workspace tests
+        if: steps.changes.outputs.rust == 'true'
         run: cargo test --locked --workspace --all-features

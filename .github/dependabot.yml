@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns: ['*']
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+    open-pull-requests-limit: 5
+    ignore:
+      # The GPUI stack is upgraded deliberately together with the toolchain.
+      - dependency-name: 'gpui*'
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]

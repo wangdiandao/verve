@@ -70,4 +70,9 @@ Windows installer distribution is locked to **NSIS 3.x (MUI2)**—no parallel Wi
 
 1. **Release PR**: Bump `[workspace.package].version` (and internal crate version pins), update `Cargo.lock`, finalize `CHANGELOG.md`, and verify version references in documentation.
 2. **Automated checks & smoke verification**: Ensure all Windows CI checks are green on `main` (headless `verve-core` tests, `verve-compiler` sandbox tests, `gpui_material::test` UI tests, Clippy, Rustdoc) and run Windows desktop smoke verification (tray residency, window close/reopen, profile compilation, node switch, system proxy/TUN recovery).
-3. **Tagging & Windows NSIS distribution**: Creating an annotated `vX.Y.Z` tag on `main` triggers [`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml) to build and attach `Verve-X.Y.Z-windows-x64-setup.exe` and `SHA256SUMS.txt` to the GitHub Release; code signing and macOS/Linux distribution remain post-`0.1.0`.
+3. **Tagging & Windows NSIS distribution**: Pushing an annotated `vX.Y.Z` tag on `main` runs [`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml), which:
+   - verifies that the tag matches `[workspace.package].version` and that `CHANGELOG.md` has a non-empty `## X.Y.Z` section (otherwise it refuses to publish);
+   - builds the installer with `scripts/build-nsis-installer.ps1` and uploads it as a workflow artifact;
+   - publishes `Verve-X.Y.Z-windows-x64-setup.exe`, its `.sha256` file and `SHA256SUMS.txt` to the GitHub Release, using that `CHANGELOG.md` section as release notes. Versions with a `-` suffix (for example `0.2.0-rc.1`) are published as pre-releases; others are marked Latest.
+
+   A manual run (`workflow_dispatch`) only builds and uploads the installer artifact without creating a release, which is useful for verifying packaging before a release. Code signing and macOS/Linux distribution are not available yet.

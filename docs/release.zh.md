@@ -70,4 +70,9 @@ Windows 平台安装包统一锁定为 **NSIS 3.x（MUI2）** 方案，不引入
 
 1. **发布 PR**：更新 `[workspace.package].version`（及内部 crate 依赖版本）、刷新 `Cargo.lock`、整理 `CHANGELOG.md` 并同步文档中的版本说明。
 2. **CI 与桌面冒烟检查**：确认 `main` 上全部 Windows CI 检查通过（`verve-core` 无头测试、`verve-compiler` 沙箱测试、`gpui_material::test` 界面测试、Clippy、Rustdoc），并执行 Windows 桌面冒烟检查（托盘常驻、关窗再打开、配置编译、节点切换、系统代理与 TUN 异常恢复）。
-3. **打标与 Windows NSIS 分发**：在 `main` 上创建带附注的 `vX.Y.Z` tag 时，由 [`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml) 调用 `scripts/build-nsis-installer.ps1` 构建并附加 `Verve-X.Y.Z-windows-x64-setup.exe` 与 `SHA256SUMS.txt` 至对应 GitHub Release；代码签名与 macOS / Linux 跨平台分发按需在后续版本扩展。
+3. **打标与 Windows NSIS 分发**：在 `main` 上创建带附注的 `vX.Y.Z` tag 后，[`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml) 会：
+   - 校验 tag 与 `[workspace.package].version` 一致，且 `CHANGELOG.md` 存在非空的 `## X.Y.Z` 节（否则拒绝发布）；
+   - 调用 `scripts/build-nsis-installer.ps1` 构建安装包，并上传为 Actions 产物；
+   - 以该 `CHANGELOG.md` 节作为正文，将 `Verve-X.Y.Z-windows-x64-setup.exe`、同名 `.sha256` 与 `SHA256SUMS.txt` 发布到 GitHub Release。版本号含 `-` 后缀（如 `0.2.0-rc.1`）时发布为预发布版本，否则标记为 Latest。
+
+   手动触发（`workflow_dispatch`）只构建并上传安装包产物，不创建 Release，可用于发版前验证打包。代码签名与 macOS / Linux 分发尚未提供。
