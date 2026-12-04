@@ -500,6 +500,15 @@ pub struct TakeoverMarker {
 }
 
 impl TakeoverMarker {
+    /// Returns `true` when the live OS proxy `current` still points at this marker's takeover
+    /// endpoint (manual proxy enabled on the recorded host and port).
+    pub fn is_live_takeover(&self, current: &SystemProxyState) -> bool {
+        current.enable
+            && normalize_host_for_compare(&current.host)
+                == normalize_host_for_compare(&self.takeover_host)
+            && current.port == self.takeover_port
+    }
+
     /// Returns the richest available pre-takeover OS proxy state for clean restoration.
     pub fn original_state(&self) -> SystemProxyState {
         self.original_detailed
@@ -804,6 +813,10 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
     /// Restores the pre-takeover system proxy state (including PAC / AutoDetect / raw server)
     /// and removes the marker file.
     ///
+    /// The original state is only written back while the live OS proxy still points at Verve's
+    /// takeover endpoint. If the user or another application has since configured a different
+    /// proxy, that newer setting is left untouched and only the marker is dropped.
+    ///
     /// If the crash marker JSON on disk is corrupted, removes the corrupted marker and
     /// succeeds cleanly instead of permanently bricking system proxy control.
     pub fn disable(&self) -> Result<(), SysError> {
@@ -811,8 +824,15 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             return Ok(());
         };
 
-        let original = marker.original_state();
-        self.backend.apply_detailed(&original)?;
+        let current = self.backend.get_detailed()?;
+        if marker.is_live_takeover(&current) {
+            let original = marker.original_state();
+            self.backend.apply_detailed(&original)?;
+        } else {
+            tracing::info!(
+                "OS system proxy no longer points at Verve's takeover; keeping it and dropping the marker"
+            );
+        }
         remove_file_if_exists(&self.marker_path)?;
         Ok(())
     }
@@ -830,11 +850,7 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
         };
 
         let current = self.backend.get_detailed()?;
-        if current.enable
-            && normalize_host_for_compare(&current.host)
-                == normalize_host_for_compare(&marker.takeover_host)
-            && current.port == marker.takeover_port
-        {
+        if marker.is_live_takeover(&current) {
             let original = marker.original_state();
             self.backend.apply_detailed(&original)?;
         }
@@ -1060,8 +1076,10 @@ mod tests {
         assert_eq!(backend.inner.detailed_snapshot(), drifted);
         assert_eq!(read_marker(&manager), marker_before);
 
+        // The OS no longer points at Verve, so disabling keeps the other app's proxy.
         manager.disable().unwrap();
-        assert_eq!(backend.inner.detailed_snapshot(), corp_original());
+        assert_eq!(backend.inner.detailed_snapshot(), drifted);
+        assert!(!manager.marker_path().exists());
     }
 
     #[test]
@@ -1539,6 +1557,30 @@ mod tests {
         assert!(restarted.heal_if_crashed().unwrap());
         assert!(!restarted.marker_path().exists());
         assert_eq!(backend.snapshot(), original);
+    }
+
+    #[test]
+    fn disable_preserves_newer_foreign_proxy_and_only_drops_marker() {
+        let tmp = TempDir::new().unwrap();
+        let backend = InMemorySystemProxyBackend::new_detailed(corp_original());
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+
+        manager.enable("127.0.0.1", 7897, &[]).unwrap();
+        let foreign = SystemProxyState {
+            enable: true,
+            host: "127.0.0.1".into(),
+            port: 10809,
+            ..Default::default()
+        };
+        backend.apply_detailed(&foreign).unwrap();
+
+        manager.disable().unwrap();
+        assert!(!manager.marker_path().exists());
+        assert_eq!(
+            backend.detailed_snapshot(),
+            foreign,
+            "another application's newer proxy must not be overwritten by the stale original"
+        );
     }
 
     #[test]
