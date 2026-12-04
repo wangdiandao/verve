@@ -9,9 +9,6 @@ use tokio::process::Command;
 /// Traditional Linux `nobody` UID.
 const LINUX_NOBODY_UID: u32 = 65_534;
 
-/// Minimum interactive desktop user UID on standard Linux distributions (`UID_MIN`).
-const LINUX_MIN_INTERACTIVE_UID: u32 = 1_000;
-
 /// Default service-private runtime directory on Linux.
 pub(crate) fn default_service_runtime_dir() -> PathBuf {
     // SAFETY: `geteuid()` is always safe to call.
@@ -55,7 +52,7 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Configures Linux anti-orphan child process safeguards (`setpgid(0, 0)` + `PR_SET_PDEATHSIG`).
-pub(crate) fn configure_kernel_command(cmd: &mut Command) {
+pub(crate) fn configure_kernel_command(cmd: &mut Command, _owner: Option<&str>) {
     // SAFETY: `setpgid` and `prctl(PR_SET_PDEATHSIG, SIGTERM)` are async-signal-safe and ensure
     // the kernel child receives SIGTERM immediately if `verve-service` terminates unexpectedly.
     unsafe {
@@ -135,16 +132,19 @@ pub(crate) fn terminate_verified_orphan(
     true
 }
 
-/// Applies socket permissions for `verve-service` on Linux/Unix.
-pub(crate) fn apply_unix_socket_permissions(path: &Path) -> io::Result<()> {
+/// Applies owner-only socket permissions for `verve-service` on Linux/Unix.
+///
+/// The socket is `0o600`; when running as root with a recorded owner uid it is `chown`ed to that
+/// owner so exactly root and the owner can `connect(2)`.
+pub(crate) fn apply_unix_socket_permissions(path: &Path, owner_uid: Option<u32>) -> io::Result<()> {
     // SAFETY: `geteuid()` is always safe to call.
     let euid = unsafe { libc::geteuid() };
-    let mode = if euid == 0 {
-        if try_chgrp_verve(path) { 0o660 } else { 0o666 }
-    } else {
-        0o660
-    };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    if euid == 0
+        && let Some(uid) = owner_uid
+    {
+        chown_to_owner(path, uid)?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 /// Sets a restrictive process umask (`0o077`) before binding a Unix socket, returning the old mask.
@@ -161,35 +161,30 @@ pub(crate) fn restore_umask(prev: libc::mode_t) {
     }
 }
 
-fn try_chgrp_verve(path: &Path) -> bool {
+fn chown_to_owner(path: &Path, uid: u32) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let Ok(group_name) = CString::new("verve") else {
-        return false;
-    };
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `getgrnam` is called with a valid NUL-terminated static group name.
-    let gr = unsafe { libc::getgrnam(group_name.as_ptr()) };
-    if gr.is_null() {
-        return false;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path contains NUL"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; gid `-1` keeps the current group.
+    if unsafe { libc::chown(c_path.as_ptr(), uid, libc::gid_t::MAX) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    // SAFETY: `gr` was checked non-null; `chown` with uid = -1 preserves owner and updates gid.
-    let gid = unsafe { (*gr).gr_gid };
-    unsafe { libc::chown(c_path.as_ptr(), libc::uid_t::MAX, gid) == 0 }
+    Ok(())
 }
 
-/// Evaluates whether a connected Linux/Unix socket peer (`SO_PEERCRED`) is authorized.
-pub(crate) fn is_unix_peer_authorized(server_euid: u32, peer_uid: u32) -> bool {
+/// Evaluates whether a connected Linux/Unix socket peer (`SO_PEERCRED`) is authorized: root, the
+/// server's own uid, or the owner uid recorded at install time.
+pub(crate) fn is_unix_peer_authorized(
+    server_euid: u32,
+    owner_uid: Option<u32>,
+    peer_uid: u32,
+) -> bool {
     if peer_uid == LINUX_NOBODY_UID || peer_uid == u32::MAX - 1 {
         return false;
     }
-    if peer_uid == 0 || peer_uid == server_euid {
-        return true;
-    }
-    server_euid == 0 && peer_uid >= LINUX_MIN_INTERACTIVE_UID
+    peer_uid == 0 || peer_uid == server_euid || owner_uid == Some(peer_uid)
 }
 
 /// Returns `true` when `canon_path` lies inside a user-writable Unix location (`/tmp`, `/var/tmp`,

@@ -20,19 +20,20 @@
 //!   [`ProtocolError::TruncatedFrame`], and extra bytes either after the frame or unconsumed
 //!   inside the declared payload yield [`ProtocolError::TrailingBytes`].
 //!
-//! # Protocol Version Compatibility (`v1` -> `v2`)
+//! # Protocol Versioning
+//!
+//! There is exactly one supported wire protocol version, [`PROTOCOL_VERSION`] (`1`). Peers
+//! negotiate by strict equality: any other client version is rejected with
+//! [`ProtocolErrorCode::UnsupportedVersion`] and the connection is closed.
 //!
 //! `postcard` serializes enums by zero-based variant declaration order (varint) and structs in
-//! field declaration order.
+//! field declaration order, so variant and field order are part of the contract. Future protocol
+//! versions MUST keep [`IpcRequest::Handshake`] (discriminant `0`, `{ client_proto_ver: u16 }`)
+//! and [`IpcResponse::Error`] (discriminant `5`, `{ code, message }`) wire-identical so that a
+//! mismatched `verve-app` / `verve-service` pair always yields a clean `UnsupportedVersion`
+//! error instead of codec corruption. Everything else may change together with the version.
 //!
-//! - [`IpcRequest::Handshake`] (discriminant `0`, `{ client_proto_ver: u16 }`) and
-//!   [`IpcResponse::Error`] (discriminant `5`, `{ code, message }`) are kept wire-identical
-//!   between `v1` and `v2` so version negotiation across mismatched `verve-app` / `verve-service`
-//!   builds cleanly yields [`ProtocolErrorCode::UnsupportedVersion`] rather than codec corruption.
-//! - Protocol `v2` ([`PROTOCOL_VERSION_V2`]) adds [`IpcRequest::StageRuntime`] /
-//!   [`IpcResponse::RuntimeStaged`] (discriminant `6`), service version / feature-flag / policy
-//!   introspection on [`IpcResponse::HandshakeAck`], and exit diagnostics / restart counters /
-//!   staged config path on [`KernelServiceStatus`].
+//! The full contract is documented in `crates/verve-protocol/CONTRACT_V1.md`.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -41,20 +42,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Legacy frozen v1 wire protocol version number.
-pub const PROTOCOL_VERSION_V1: u16 = 1;
-
-/// Current v2 wire protocol version number supporting runtime staging and rich service introspection.
-pub const PROTOCOL_VERSION_V2: u16 = 2;
-
-/// Lowest wire protocol version accepted by this crate during [`negotiate_version`].
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V2;
-
-/// Highest wire protocol version accepted by this crate during [`negotiate_version`].
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V2;
-
-/// Current wire protocol version spoken by `verve-app` and `verve-service`.
-pub const PROTOCOL_VERSION: u16 = PROTOCOL_VERSION_V2;
+/// The single wire protocol version spoken by `verve-app` and `verve-service`.
+pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Maximum permitted payload length (in bytes) for a single IPC frame (`64 KiB`).
 pub const MAX_FRAME_LEN: usize = 64 * 1024;
@@ -80,9 +69,6 @@ pub const WINDOWS_SERVICE_NAME: &str = "verve-service";
 /// Human-readable Windows SCM display name for `verve-service`.
 pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "Verve Privileged Service";
 
-/// Legacy Windows SCM service names migrated and cleaned up during install/upgrade/uninstall.
-pub const WINDOWS_LEGACY_SERVICE_NAMES: &[&str] = &["io.verve.verve-service", "VerveService"];
-
 /// Default `verve-service` Named Pipe endpoint on Windows.
 pub const WINDOWS_DEFAULT_SERVICE_ENDPOINT: &str = r"\\.\pipe\verve-service";
 
@@ -104,13 +90,23 @@ pub const SERVICE_CAP_RUNTIME_ISOLATION: &str = "runtime-isolation";
 /// Feature flag advertising startup orphan process verification and cleanup.
 pub const SERVICE_CAP_ORPHAN_CLEANUP: &str = "orphan-cleanup";
 
-/// Returns the default v2 feature flags advertised by `verve-service`.
-pub fn default_v2_feature_flags() -> Vec<String> {
+/// Feature flag advertising that the kernel binary is copied into a service-private protected
+/// directory, hashed while copying, and executed only from that copy (no check-then-use race).
+pub const SERVICE_CAP_KERNEL_SNAPSHOT: &str = "kernel-snapshot";
+
+/// Feature flag advertising that the IPC endpoint and the kernel controller endpoint only admit
+/// `SYSTEM` / root, elevated administrators, and the owner account recorded at install time.
+pub const SERVICE_CAP_OWNER_ONLY_IPC: &str = "owner-only-ipc";
+
+/// Returns the feature flags advertised by `verve-service`.
+pub fn default_feature_flags() -> Vec<String> {
     vec![
         SERVICE_CAP_STAGE_RUNTIME.to_owned(),
         SERVICE_CAP_GRACEFUL_STOP.to_owned(),
         SERVICE_CAP_RUNTIME_ISOLATION.to_owned(),
         SERVICE_CAP_ORPHAN_CLEANUP.to_owned(),
+        SERVICE_CAP_KERNEL_SNAPSHOT.to_owned(),
+        SERVICE_CAP_OWNER_ONLY_IPC.to_owned(),
     ]
 }
 
@@ -148,7 +144,8 @@ pub enum IpcRequest {
     StartKernel {
         /// Logical kernel identifier (for example `"mihomo"`).
         kernel_id: String,
-        /// Absolute path to the kernel binary inside a trusted directory.
+        /// Absolute path to the source kernel binary inside a trusted directory. The service
+        /// copies it into its protected kernel directory, verifies the copy, and runs the copy.
         bin_path: String,
         /// Absolute path to the compiled runtime configuration file.
         config_path: String,
@@ -185,13 +182,10 @@ pub enum IpcRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ServicePolicySummary {
     /// Configured trusted binary directories.
-    #[serde(default)]
     pub trusted_dirs: Vec<String>,
     /// Number of explicitly pinned SHA-256 digests (`0` means non-user-writable trusted dirs are allowed without pinning).
-    #[serde(default)]
     pub pinned_sha256_count: u32,
     /// Isolated service-private runtime directory used when spawning Mihomo.
-    #[serde(default)]
     pub runtime_dir: Option<String>,
 }
 
@@ -210,13 +204,10 @@ pub enum IpcResponse {
         /// PID of an already-running supervised kernel process, if present.
         running_pid: Option<u32>,
         /// Semantic version string of the running `verve-service` binary (`CARGO_PKG_VERSION`).
-        #[serde(default)]
         service_version: String,
         /// Extensible string capability tokens (for example `["stage-runtime", "graceful-stop"]`).
-        #[serde(default)]
         feature_flags: Vec<String>,
         /// Active trusted-directory / SHA-256 pinning policy summary for drift detection.
-        #[serde(default)]
         policy: ServicePolicySummary,
     },
     /// Discriminant `1`: Confirms that the supervised kernel process was started.
@@ -262,27 +253,14 @@ pub struct ServiceCapabilities {
     /// Whether the service retains a bounded kernel stderr ring buffer.
     pub supports_stderr_tail: bool,
     /// Whether the service supports [`IpcRequest::StageRuntime`] for isolated hot reloads.
-    #[serde(default)]
     pub supports_stage_runtime: bool,
     /// Whether the service attempts graceful shutdown before forced termination.
-    #[serde(default)]
     pub supports_graceful_stop: bool,
 }
 
 impl ServiceCapabilities {
-    /// Returns the legacy v1 capability set.
-    pub const fn v1_all() -> Self {
-        Self {
-            supports_tun: true,
-            supports_restart: true,
-            supports_stderr_tail: true,
-            supports_stage_runtime: false,
-            supports_graceful_stop: false,
-        }
-    }
-
-    /// Returns the full set of capabilities supported by the v2 `verve-service` contract.
-    pub const fn v2_all() -> Self {
+    /// Returns the full set of capabilities supported by the current `verve-service` contract.
+    pub const fn all() -> Self {
         Self {
             supports_tun: true,
             supports_restart: true,
@@ -305,13 +283,10 @@ pub struct KernelServiceStatus {
     /// Active control endpoint when running.
     pub ctrl_endpoint: Option<String>,
     /// Diagnostic reason captured from the most recent unexpected exit or stop, if any.
-    #[serde(default)]
     pub last_exit_reason: Option<String>,
     /// Number of restarts performed since daemon startup.
-    #[serde(default)]
     pub restart_count: u32,
     /// Path to the currently staged configuration file inside the service-private runtime dir.
-    #[serde(default)]
     pub staged_config_path: Option<String>,
 }
 
@@ -320,7 +295,7 @@ pub type KernelStatus = KernelServiceStatus;
 
 /// Stable error codes returned in [`IpcResponse::Error`].
 ///
-/// Variant declaration order is frozen across v1 and v2 (`0..=7`).
+/// Variant declaration order is part of the wire contract (`0..=7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProtocolErrorCode {
     /// Discriminant `0`: Client and server protocol versions are incompatible.
@@ -343,7 +318,7 @@ pub enum ProtocolErrorCode {
 
 impl ProtocolErrorCode {
     /// All [`ProtocolErrorCode`] variants ordered by their wire discriminant (`0..=7`).
-    pub const ALL_V1: [Self; 8] = [
+    pub const ALL: [Self; 8] = [
         Self::UnsupportedVersion,
         Self::Unauthorized,
         Self::InvalidArgument,
@@ -392,12 +367,12 @@ impl fmt::Display for ProtocolErrorCode {
 /// Errors produced while validating versions or framing IPC messages.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
-    /// Client protocol version is outside `[MIN_SUPPORTED_PROTOCOL_VERSION, MAX_SUPPORTED_PROTOCOL_VERSION]`.
+    /// Client protocol version differs from [`PROTOCOL_VERSION`].
     #[error("unsupported protocol version {client} (expected {server})")]
     VersionMismatch {
         /// Protocol version presented by the client.
         client: u16,
-        /// Preferred protocol version required by the server.
+        /// Protocol version required by the server ([`PROTOCOL_VERSION`]).
         server: u16,
     },
     /// Encoded or declared payload length exceeds [`MAX_FRAME_LEN`].
@@ -440,33 +415,19 @@ impl ProtocolError {
     }
 }
 
-/// Returns `true` if `version` is within the supported range
-/// `[MIN_SUPPORTED_PROTOCOL_VERSION, MAX_SUPPORTED_PROTOCOL_VERSION]`.
-pub const fn is_supported_protocol_version(version: u16) -> bool {
-    version >= MIN_SUPPORTED_PROTOCOL_VERSION && version <= MAX_SUPPORTED_PROTOCOL_VERSION
-}
-
-/// Negotiates a mutually supported wire protocol version for a client presenting `client_proto_ver`.
+/// Validates that `client_proto_ver` equals [`PROTOCOL_VERSION`].
 ///
-/// Returns the negotiated protocol version when `client_proto_ver` lies within
-/// `[MIN_SUPPORTED_PROTOCOL_VERSION, MAX_SUPPORTED_PROTOCOL_VERSION]`, or
-/// [`ProtocolError::VersionMismatch`] otherwise.
-pub fn negotiate_version(client_proto_ver: u16) -> Result<u16, ProtocolError> {
-    if is_supported_protocol_version(client_proto_ver) {
-        Ok(client_proto_ver)
+/// Returns [`ProtocolError::VersionMismatch`] (mapped to
+/// [`ProtocolErrorCode::UnsupportedVersion`]) for any other version.
+pub fn check_protocol_version(client_proto_ver: u16) -> Result<(), ProtocolError> {
+    if client_proto_ver == PROTOCOL_VERSION {
+        Ok(())
     } else {
         Err(ProtocolError::VersionMismatch {
             client: client_proto_ver,
-            server: MAX_SUPPORTED_PROTOCOL_VERSION,
+            server: PROTOCOL_VERSION,
         })
     }
-}
-
-/// Validates that `client_proto_ver` is compatible with the supported protocol versions.
-///
-/// Equivalent to `negotiate_version(client_proto_ver).map(|_| ())`.
-pub fn check_protocol_version(client_proto_ver: u16) -> Result<(), ProtocolError> {
-    negotiate_version(client_proto_ver).map(|_| ())
 }
 
 /// Encodes a 4-byte little-endian IPC frame length header after enforcing [`MAX_FRAME_SIZE`].
@@ -593,64 +554,46 @@ mod tests {
     }
 
     #[test]
-    fn v2_constants_and_version_negotiation_contract() {
-        assert_eq!(PROTOCOL_VERSION_V1, 1);
-        assert_eq!(PROTOCOL_VERSION_V2, 2);
-        assert_eq!(PROTOCOL_VERSION, 2);
-        assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 2);
-        assert_eq!(MAX_SUPPORTED_PROTOCOL_VERSION, 2);
+    fn constants_and_strict_version_check_contract() {
+        assert_eq!(PROTOCOL_VERSION, 1);
         assert_eq!(MAX_FRAME_LEN, 65_536);
         assert_eq!(MAX_FRAME_SIZE, MAX_FRAME_LEN);
         assert_eq!(FRAME_HEADER_LEN, 4);
         assert_eq!(MAX_WIRE_FRAME_SIZE, 65_540);
         assert_eq!(WINDOWS_SERVICE_NAME, "verve-service");
-        assert!(WINDOWS_LEGACY_SERVICE_NAMES.contains(&"io.verve.verve-service"));
-        assert!(WINDOWS_LEGACY_SERVICE_NAMES.contains(&"VerveService"));
 
-        assert!(!is_supported_protocol_version(0));
-        assert!(!is_supported_protocol_version(PROTOCOL_VERSION_V1));
-        assert!(is_supported_protocol_version(PROTOCOL_VERSION_V2));
-        assert!(!is_supported_protocol_version(3));
-        assert!(!is_supported_protocol_version(u16::MAX));
+        assert!(check_protocol_version(PROTOCOL_VERSION).is_ok());
 
-        assert_eq!(negotiate_version(PROTOCOL_VERSION_V2).unwrap(), 2);
-        assert!(check_protocol_version(PROTOCOL_VERSION_V2).is_ok());
-
-        for bad_ver in [0u16, PROTOCOL_VERSION_V1, 3, u16::MAX] {
-            let err = negotiate_version(bad_ver)
+        for bad_ver in [0u16, 2, 3, u16::MAX] {
+            let err = check_protocol_version(bad_ver)
                 .expect_err("unsupported protocol version must be rejected");
             assert_eq!(err.error_code(), ProtocolErrorCode::UnsupportedVersion);
             assert!(matches!(
                 err,
                 ProtocolError::VersionMismatch {
                     client,
-                    server: PROTOCOL_VERSION_V2
+                    server: PROTOCOL_VERSION
                 } if client == bad_ver
             ));
-            assert!(check_protocol_version(bad_ver).is_err());
         }
     }
 
     #[test]
-    fn handshake_and_error_remain_wire_interoperable_with_v1() {
-        // v1 Handshake frame (client_proto_ver = 1) must still decode cleanly in v2 so the server
-        // can reply with UnsupportedVersion rather than a codec error.
+    fn handshake_and_error_frames_are_golden() {
+        // Handshake (discriminant 0) and Error (discriminant 5) are the version-negotiation
+        // anchor: any future protocol version must keep these bytes identical.
         assert_golden_frame(
             &IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION_V1,
+                client_proto_ver: PROTOCOL_VERSION,
             },
             &[0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
         );
-
-        // v2 Handshake frame (client_proto_ver = 2).
         assert_golden_frame(
             &IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION_V2,
+                client_proto_ver: 2,
             },
             &[0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
         );
-
-        // Error frame keeps discriminant 5 and identical wire layout to v1.
         assert_golden_frame(
             &IpcResponse::Error {
                 code: ProtocolErrorCode::UnsupportedVersion,
@@ -661,10 +604,10 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_all_v2_requests_and_responses() {
+    fn round_trip_all_requests_and_responses() {
         let requests = [
             IpcRequest::Handshake {
-                client_proto_ver: PROTOCOL_VERSION_V2,
+                client_proto_ver: PROTOCOL_VERSION,
             },
             IpcRequest::StartKernel {
                 kernel_id: "mihomo".into(),
@@ -694,11 +637,11 @@ mod tests {
 
         let responses = [
             IpcResponse::HandshakeAck {
-                server_proto_ver: PROTOCOL_VERSION_V2,
-                capabilities: ServiceCapabilities::v2_all(),
+                server_proto_ver: PROTOCOL_VERSION,
+                capabilities: ServiceCapabilities::all(),
                 running_pid: Some(4242),
                 service_version: "0.1.0".into(),
-                feature_flags: default_v2_feature_flags(),
+                feature_flags: default_feature_flags(),
                 policy: ServicePolicySummary {
                     trusted_dirs: vec![r"C:\Program Files\Verve".into()],
                     pinned_sha256_count: 0,
@@ -758,10 +701,10 @@ mod tests {
             (ProtocolErrorCode::Internal, 0x07, "internal"),
         ];
 
-        assert_eq!(ProtocolErrorCode::ALL_V1.len(), expected.len());
+        assert_eq!(ProtocolErrorCode::ALL.len(), expected.len());
 
         for (idx, (code, disc, name)) in expected.into_iter().enumerate() {
-            assert_eq!(ProtocolErrorCode::ALL_V1[idx], code);
+            assert_eq!(ProtocolErrorCode::ALL[idx], code);
             assert_eq!(code.wire_discriminant(), disc);
             assert_eq!(code.as_str(), name);
             assert_eq!(code.to_string(), name);

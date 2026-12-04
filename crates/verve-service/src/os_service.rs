@@ -57,6 +57,8 @@ pub enum ServiceCommand {
         allowed_sha256_hex: Vec<String>,
         /// Optional override for the service-private runtime staging directory.
         runtime_dir: Option<PathBuf>,
+        /// Owner account (Windows SID / Unix uid) allowed to use the service besides admins.
+        owner: Option<String>,
         /// Optional persistent diagnostic log file path.
         log_file: Option<PathBuf>,
     },
@@ -70,10 +72,12 @@ pub enum ServiceCommand {
         allowed_sha256_hex: Vec<String>,
         /// Optional override for the service-private runtime staging directory.
         runtime_dir: Option<PathBuf>,
+        /// Owner account (Windows SID / Unix uid) allowed to use the service besides admins.
+        owner: Option<String>,
         /// Optional persistent diagnostic log file path.
         log_file: Option<PathBuf>,
     },
-    /// Uninstall `verve-service` (and any legacy service names) from the native OS service manager.
+    /// Uninstall `verve-service` from the native OS service manager.
     Uninstall {
         /// Optional persistent diagnostic log file path.
         log_file: Option<PathBuf>,
@@ -89,6 +93,8 @@ pub enum ServiceCommand {
         allowed_sha256_hex: Vec<String>,
         /// Optional override for the service-private runtime staging directory.
         runtime_dir: Option<PathBuf>,
+        /// Owner account (Windows SID / Unix uid) allowed to use the service besides admins.
+        owner: Option<String>,
         /// Optional persistent diagnostic log file path.
         log_file: Option<PathBuf>,
     },
@@ -119,6 +125,7 @@ where
     let mut trusted_dirs: Vec<PathBuf> = Vec::new();
     let mut allowed_sha256_hex: Vec<String> = Vec::new();
     let mut runtime_dir: Option<PathBuf> = None;
+    let mut owner: Option<String> = None;
     let mut log_file: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
@@ -153,6 +160,12 @@ where
                 })?;
                 runtime_dir = Some(PathBuf::from(val));
             }
+            "--owner" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::InvalidArgs("--owner requires a value".into()))?;
+                owner = Some(validate_owner(&val.to_string_lossy())?);
+            }
             "--log-file" => {
                 let val = iter
                     .next()
@@ -175,6 +188,7 @@ where
                 trusted_dirs,
                 allowed_sha256_hex,
                 runtime_dir,
+                owner,
                 log_file,
             })
         }
@@ -183,6 +197,7 @@ where
             trusted_dirs,
             allowed_sha256_hex,
             runtime_dir,
+            owner,
             log_file,
         }),
         Some("uninstall") => Ok(ServiceCommand::Uninstall { log_file }),
@@ -192,6 +207,7 @@ where
             trusted_dirs,
             allowed_sha256_hex,
             runtime_dir,
+            owner,
             log_file,
         }),
         #[cfg(not(windows))]
@@ -202,6 +218,22 @@ where
         None => Err(CliError::InvalidArgs(
             "expected one of --daemon, --install, --uninstall, or --windows-service".into(),
         )),
+    }
+}
+
+/// Validates an `--owner` value: a string SID on Windows, a numeric uid on Unix.
+fn validate_owner(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    #[cfg(windows)]
+    let valid = crate::platform::is_valid_sid_string(trimmed);
+    #[cfg(not(windows))]
+    let valid = trimmed.parse::<u32>().is_ok();
+    if valid {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(CliError::InvalidArgs(format!(
+            "invalid --owner value '{trimmed}' (expected a Windows SID or Unix uid)"
+        )))
     }
 }
 
@@ -225,10 +257,10 @@ pub fn print_usage() {
     println!(
         "verve-service - minimal privileged kernel supervisor\n\n\
          USAGE:\n  \
-           verve-service --daemon [--ipc-endpoint <PIPE_OR_SOCK>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--log-file <PATH>]\n  \
-           verve-service --install [--ipc-endpoint <PIPE_OR_SOCK>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--log-file <PATH>]\n  \
+           verve-service --daemon [--ipc-endpoint <PIPE_OR_SOCK>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--owner <SID_OR_UID>] [--log-file <PATH>]\n  \
+           verve-service --install [--ipc-endpoint <PIPE_OR_SOCK>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--owner <SID_OR_UID>] [--log-file <PATH>]\n  \
            verve-service --uninstall [--log-file <PATH>]\n  \
-           verve-service --windows-service [--ipc-endpoint <PIPE>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--log-file <PATH>]"
+           verve-service --windows-service [--ipc-endpoint <PIPE>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--owner <SID>] [--log-file <PATH>]"
     );
 }
 
@@ -244,12 +276,14 @@ pub fn execute_command(cmd: ServiceCommand) -> Result<(), CliError> {
             trusted_dirs,
             allowed_sha256_hex,
             runtime_dir,
+            owner,
             log_file: _,
         } => run_foreground_daemon(
             &ipc_endpoint,
             SecurityPolicy {
                 trusted_dirs,
                 allowed_sha256_hex,
+                owner,
             },
             runtime_dir,
         ),
@@ -258,8 +292,15 @@ pub fn execute_command(cmd: ServiceCommand) -> Result<(), CliError> {
             trusted_dirs,
             allowed_sha256_hex,
             runtime_dir,
+            owner,
             log_file: _,
-        } => install_service(ipc_endpoint, trusted_dirs, allowed_sha256_hex, runtime_dir),
+        } => install_service(
+            ipc_endpoint,
+            trusted_dirs,
+            allowed_sha256_hex,
+            runtime_dir,
+            owner,
+        ),
         ServiceCommand::Uninstall { log_file: _ } => uninstall_service(),
         #[cfg(windows)]
         ServiceCommand::WindowsService {
@@ -267,12 +308,14 @@ pub fn execute_command(cmd: ServiceCommand) -> Result<(), CliError> {
             trusted_dirs,
             allowed_sha256_hex,
             runtime_dir,
+            owner,
             log_file: _,
         } => crate::platform::run_windows_service(
             ipc_endpoint,
             SecurityPolicy {
                 trusted_dirs,
                 allowed_sha256_hex,
+                owner,
             },
             runtime_dir,
         ),
@@ -321,12 +364,14 @@ fn install_service(
     trusted_dirs: Vec<PathBuf>,
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
+    owner: Option<String>,
 ) -> Result<(), CliError> {
     crate::platform::install_windows_service(
         ipc_endpoint,
         trusted_dirs,
         allowed_sha256_hex,
         runtime_dir,
+        owner,
     )
 }
 
@@ -336,6 +381,7 @@ fn install_service(
     trusted_dirs: Vec<PathBuf>,
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
+    owner: Option<String>,
 ) -> Result<(), CliError> {
     let manager = <dyn ServiceManager>::native()?;
     let label = ServiceLabel::from_str(SERVICE_LABEL)?;
@@ -364,6 +410,10 @@ fn install_service(
     if let Some(dir) = runtime_dir {
         args.push(OsString::from("--runtime-dir"));
         args.push(dir.into_os_string());
+    }
+    if let Some(uid) = owner {
+        args.push(OsString::from("--owner"));
+        args.push(OsString::from(uid));
     }
 
     manager.install(ServiceInstallCtx {
@@ -406,6 +456,11 @@ mod tests {
 
     #[test]
     fn parses_daemon_install_uninstall_flags_and_rejects_conflicting_modes() {
+        #[cfg(windows)]
+        const OWNER: &str = "S-1-5-21-1000-2000-3000-1001";
+        #[cfg(not(windows))]
+        const OWNER: &str = "1000";
+
         let args = [
             "verve-service",
             "--daemon",
@@ -419,6 +474,8 @@ mod tests {
             "abcd1234",
             "--runtime-dir",
             "/var/lib/verve/runtime",
+            "--owner",
+            OWNER,
             "--log-file",
             "/var/log/verve-service.log",
         ]
@@ -433,6 +490,7 @@ mod tests {
                 trusted_dirs: vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/opt/verve")],
                 allowed_sha256_hex: vec!["abcd1234".into()],
                 runtime_dir: Some(PathBuf::from("/var/lib/verve/runtime")),
+                owner: Some(OWNER.into()),
                 log_file: Some(PathBuf::from("/var/log/verve-service.log")),
             }
         );
@@ -463,5 +521,15 @@ mod tests {
             .into_iter()
             .map(OsString::from);
         assert!(parse_args(conflict).is_err());
+
+        for bad_owner in ["", "Everyone", "S-1-", "S-1-5-21-abc", "1000; rm -rf /"] {
+            let args = ["verve-service", "--install", "--owner", bad_owner]
+                .into_iter()
+                .map(OsString::from);
+            assert!(
+                parse_args(args).is_err(),
+                "owner '{bad_owner}' must be rejected"
+            );
+        }
     }
 }

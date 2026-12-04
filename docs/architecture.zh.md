@@ -141,7 +141,7 @@ flowchart BT
 
 | Crate | 类型 | 核心职责 | 依赖约束与解耦红线 |
 | :--- | :--- | :--- | :--- |
-| `verve-protocol` | lib | `verve-app` 与 `verve-service` 间版本化 IPC 帧定义与错误码 | 零重依赖（仅 `serde` / `postcard`）；长期保持向后兼容 |
+| `verve-protocol` | lib | `verve-app` 与 `verve-service` 间版本化 IPC 帧定义与错误码 | 零重依赖（仅 `serde` / `postcard`）；单一契约 `PROTOCOL_VERSION = 1`，严格相等协商（见 `crates/verve-protocol/CONTRACT_V1.md`） |
 | `verve-config` | lib | 双域配置模型（`SyncableConfig` / `LocalMachineConfig`）、Schema 版本迁移、SQLite 元数据（`state.db`）、原子落盘 | 不依赖内核协议、网络或 UI；负责配置兼容性演进 |
 | `verve-kernel` | lib | 代理领域模型（节点、分组、提供者、规则、连接、遥测）与 `ProxyKernel` / `KernelSupervisor` 抽象 | 不含任何具体内核（如 Mihomo）原始字段或传输细节 |
 | `verve-kernel-mihomo` | lib | Mihomo 适配器：Pipe/UDS HTTP+WS 客户端、配置预检（`mihomo -t`）、GeoData 更新 | 唯一知晓 Mihomo API Schema 的模块，对外仅输出 `verve-kernel` 领域类型 |
@@ -149,7 +149,7 @@ flowchart BT
 | `verve-sys` | lib | OS 原生能力封装（优先交付 Windows 实现，保留 macOS / Linux 跨平台抽象）：系统代理（含接管前快照与自愈）、开机自启、托盘底层、全局热键、电源/网卡监听、单实例 | 屏蔽平台差异，向上输出统一 `OsEvent` 与命令句柄 |
 | `verve-sync` | lib | 备份与同步子系统：`BackupBackend` 抽象、本地加密归档（ZIP + Argon2 + AES-GCM）与 WebDAV 实现 | 仅操作 `verve-config` 同步域，可独立替换或扩展 S3/Git/云盘后端 |
 | `verve-core` | lib | 业务核心编排：`AppCoordinator`、`TelemetryHub`、订阅拉取/定时更新、按域拆分的 `AppSnapshot` 发布 | **严禁依赖任何 GPUI Crate**；支持 100% headless 集成测试 |
-| `verve-service` | bin | 极简特权守护进程：对端凭据鉴权、内核二进制路径与哈希白名单校验、进程托管与防僵尸 | 仅依赖 `verve-protocol` 与 OS 原语；**严禁引入**配置解析、JS 引擎或业务逻辑 |
+| `verve-service` | bin | 极简特权守护进程：仅限所有者的对端凭据鉴权、在受保护内核快照上执行路径与哈希白名单校验、进程托管与防僵尸 | 仅依赖 `verve-protocol` 与 OS 原语；**严禁引入**配置解析、JS 引擎或业务逻辑 |
 | `verve-ui-kit` | lib | 基于 `gpui-material` 的设计系统薄层：M3 主题 Token 导出、语义组件、虚拟列表、Canvas 流量图表 | 隔离上游 `gpui-material` API 演进；**不含任何业务状态或领域逻辑** |
 | `verve-editor` | lib | 独立抽取的原生代码编辑器（Rope + Tree-sitter YAML/JS 高亮 + 查找替换 + 诊断/静态补全）与 M3 配色桥接 | 不引入完整 `gpui-component`；通过门面 API 对接 `verve-compiler` 诊断 |
 | `verve-app` | bin | 桌面组合根与垂直切片 UI：Tokio <-> GPUI 桥接、窗口/托盘生命周期、`AppShell` 与独立 `features/*` 模块 | 各 `feature` 模块**禁止互相直接 import 内部实现**，统一经由 `AppCommand` / `UiStore` / `ShellHandle` 通信 |
@@ -215,7 +215,7 @@ crates/verve-app/src/
 ### 5.1 状态管理、并发与双域持久化 (`verve-core` & `verve-config`)
 
 - **单写者 CQRS (`AppCoordinator`)**：按领域拆分为 `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` 与 `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`。所有来自 UI、托盘、全局热键、定时任务与 OS 事件的写请求均封装为 `AppCommand` 投递至有界 `mpsc` 通道；配置编译、事务式内核重载（服务模式下先经 `StageRuntime` 暂存，失败自动回滚 `last_known_good.yaml`）与网络接管严格串行执行；耗时 I/O 任务（带本地代理重试的订阅下载、节点批量测速、WebDAV 传输、特权服务安装/卸载、更新检测）在 `CancellationToken` 约束下脱离主循环并发派生，结果通过内部完成事件回流合并。
-- **启动重编译、服务接管与崩溃看门狗**：`MihomoCoordinatorBuilder::spawn_or_idle()` 使用支持动态路径更新的 `DynamicMihomoKernel`，通过带严格超时保护的 Protocol v2 IPC 异步探测 `verve-service`，每次启动/重启内核前始终新鲜编译 `active.yaml`，重启应用时自动接管并核对已运行的服务托管内核，修改 `external-controller` / `secret` 时执行完整重启以保证监听与密钥同步。主动停止内核或周期看门狗确认失活（连续 3 次 IPC 失败并经兜底健康探测确认）时，立即关闭 OS 系统代理、清空 `ProxiesSlice`、将实时 `RuntimeSlice::tun_enabled` 复位、在 TUN 活跃时刷新系统 DNS 缓存，并将可操作诊断写入 `RuntimeSlice::last_error` / `service_needs_repair`，同时保留用户期望的 `syncable.system_proxy_enabled` 配置意图。
+- **启动重编译、服务接管与崩溃看门狗**：`MihomoCoordinatorBuilder::spawn_or_idle()` 使用支持动态路径更新的 `DynamicMihomoKernel`，通过带严格超时保护的 协议 IPC 异步探测 `verve-service`，每次启动/重启内核前始终新鲜编译 `active.yaml`，重启应用时自动接管并核对已运行的服务托管内核，修改 `external-controller` / `secret` 时执行完整重启以保证监听与密钥同步。主动停止内核或周期看门狗确认失活（连续 3 次 IPC 失败并经兜底健康探测确认）时，立即关闭 OS 系统代理、清空 `ProxiesSlice`、将实时 `RuntimeSlice::tun_enabled` 复位、在 TUN 活跃时刷新系统 DNS 缓存，并将可操作诊断写入 `RuntimeSlice::last_error` / `service_needs_repair`，同时保留用户期望的 `syncable.system_proxy_enabled` 配置意图。
 - **运行态开关反映真实状态而非意图**：`RuntimeSlice::system_proxy_enabled` 与 `RuntimeSlice::tun_enabled` 均从操作系统与内核回读，`SyncableConfig` 仅保存用户意图。内核运行期间，协调器每 5 秒、在唤醒/网络变化事件以及每次开启/关闭/应用系统代理（无论成功或失败）后回读 OS 代理，与系统代理守护是否开启无关；守护仅决定是否按其自身间隔重新应用漂移。守护关闭时若 OS 代理被外部修改，Verve 放弃接管标记，停止内核时不会覆盖更新的设置。TUN 通过 Mihomo `GET /configs`（`tun.enable`，设备创建失败时 Mihomo 会将其复位）确认：内核启动后（最多轮询 5 秒）、每次重载后以及按同一回读节奏确认；设备未就绪时开关保持关闭，`last_error` 给出可操作提示（需要特权服务/管理员权限，或网卡冲突），显式开启 TUN 的请求返回 `CoreError::TunUnavailable`、回滚 TUN 意图，且不会执行“开启 TUN 时自动关闭系统代理”。OS 代理无法表达的自定义绕过条目通过 `RuntimeSlice::sysproxy_bypass_dropped` 发布并以警告呈现，而不是静默消失。变更成功后（重载、选择节点、取消固定、更新 Provider）的代理拓扑刷新失败仅记录警告，绝不回滚内核已应用的设置。
 - **事务式网络、TUN 与服务控制**：内核未运行时拒绝 `SetSystemProxy(true)`（`KernelError::NotRunning`）；Windows 启用 TUN 严格校验 `(service_mode_enabled && service_ready)` 或进程提权（服务就绪时自动从直连升级为服务模式），切换后刷新系统 DNS 缓存并在出错时原子回滚；切换服务模式前先探测服务连通性与版本兼容性，失败时自动回滚回直连模式；全局覆写与快捷规则先编译预检并重载成功后再写入 `settings.toml`；`OsEvent::SessionEnding` 触发带 `2s` 硬超时的注销/关机清理。
 - **双域配置隔离与版本迁移 (`verve-config`)**：
@@ -264,29 +264,32 @@ sequenceDiagram
     participant Core as mihomo 内核进程
 
     App->>Svc: 连接 Named Pipe / UDS
-    Note over Svc: 校验对端凭据 (ImpersonateNamedPipeClient / SO_PEERCRED)
-    App->>Svc: Handshake { client_proto_ver: 2 }
+    Note over App: 校验管道服务端即 SCM 登记的服务进程
+    Note over Svc: 管道 DACL 仅含 SYSTEM、Administrators 与所有者 SID<br/>校验对端令牌 (ImpersonateNamedPipeClient / SO_PEERCRED)
+    App->>Svc: Handshake { client_proto_ver: 1 }
     Svc-->>App: HandshakeAck { server_proto_ver, service_version, capabilities, policy, running_pid }
     App->>Svc: StageRuntime { config_path, work_dir } (热重载暂存)
     Svc-->>App: RuntimeStaged { config_path, work_dir }
     App->>Svc: StartKernel { kernel_id, config_path, work_dir, ctrl_pipe }
-    Note over Svc: 1. 校验受信任目录/SHA-256 白名单并拒绝符号链接<br/>2. 暂存配置与白名单非可执行资产至服务私有运行目录<br/>3. 绑定 OS 防僵尸生命周期并清理遗留孤儿 PID
-    Svc->>Core: spawn(mihomo, -d runtime_dir, -f staged_config)
+    Note over Svc: 1. 校验受信任目录并拒绝符号链接<br/>2. 复制二进制至受保护内核目录，对副本计算哈希并核对 SHA-256 钉选<br/>3. 暂存配置与白名单非可执行资产至服务私有运行目录<br/>4. 绑定 OS 防僵尸生命周期并清理遗留孤儿 PID
+    Svc->>Core: spawn(runtime_dir/kernel/mihomo, -d runtime_dir, -f staged_config)
     Svc-->>App: KernelStarted { pid, ctrl_pipe }
     App-->>Core: 后续业务控制与遥测直连 Mihomo Control Pipe
 ```
 
-- **统一 Windows SCM 服务名与历史迁移**：在 `verve-protocol`、`verve-service` 与 Windows NSIS 安装脚本（`verve.nsi`）中统一采用规范服务名 `verve-service`（显示名 `"Verve Privileged Service"`）。原生 `windows-service` `--install` / `--uninstall` 自动迁移并删除旧服务名（`io.verve.verve-service`、`VerveService`），将服务二进制部署至受保护目录 `%ProgramData%\Verve\service\verve-service.exe`，配置 `AutoStart` 与 SCM 故障恢复（`5s/10s/30s`），管理 Windows 防火墙入站规则，严格在 Named Pipe 绑定成功后再向 SCM 上报 `ServiceState::Running`，并写入持久化轮转日志（`%ProgramData%\Verve\logs\verve-service.log` / `--log-file`）。
-- **Protocol v2 与服务私有运行时隔离（`StageRuntime`）**：`verve-protocol` v2 新增 `IpcRequest::StageRuntime` → `IpcResponse::RuntimeStaged`，扩展 `HandshakeAck`（`service_version`、`feature_flags`、`ServicePolicySummary`）与 `KernelServiceStatus`（`last_exit_reason`、`restart_count`、`staged_config_path`），并保持 `Handshake` / `Error` 判别值与 v1 线缆兼容以便安全协商版本。`verve-service` 仅将 `active.yaml` 及白名单非可执行资产（`.mmdb`、`.metadb`、`.dat`、`.yaml`、`.yml`、`.txt`、`.mrs`、`.list`、`.json`、`.crt`、`.pem` 及 `providers/`、`ruleset/`）暂存至受保护的 `%ProgramData%\Verve\service-runtime`（Unix 为 `/var/lib/verve/runtime`），拦截符号链接/重解析点与 `.dll`/`.exe`/`.sys` 投递，并将 Mihomo `current_dir` 锁定至受信任二进制目录，根除 `wintun.dll` 提权风险。
-- **加固 Named Pipe SDDL、对端鉴权与韧性 IPC 循环**：Windows Named Pipe 使用 `(A;;0x0012019b;;;AU)`（移除 `FILE_CREATE_PIPE_INSTANCE` 防止管道抢注并兼容 RDP/非交互会话），配合 `ImpersonateNamedPipeClient` + `OpenThreadToken` 拒绝 `LOCAL SERVICE`、`NETWORK SERVICE`、`IIS_IUSRS`、AppContainer、Anonymous 与 Guest 令牌；Unix Domain Socket 通过受限权限与 `SO_PEERCRED`/`LOCAL_PEERCRED` 校验本地交互用户。Accept 循环对瞬态错误执行有界退避重建而不退出，强制变更类指令先完成 `Handshake`，执行连接级超时与 `ReadStderrTail` 负载上限（`<= 48 KiB`）。
+- **Windows SCM 服务注册**：`verve-protocol`、`verve-service` 与 NSIS 安装脚本（`verve.nsi`）统一使用服务名 `verve-service`（显示名 `"Verve Privileged Service"`）。原生 `windows-service` `--install` / `--uninstall` 将服务二进制部署至受保护目录 `%ProgramData%\Verve\service\verve-service.exe`，记录所有者 SID（`--owner`；安装包触发的重装未传 `--owner` 时沿用已注册服务的所有者），配置 `AutoStart` 与 SCM 故障恢复（`5s/10s/30s`），为受保护内核快照管理 Windows 防火墙入站规则，Named Pipe 绑定成功后才向 SCM 上报 `ServiceState::Running`，并写入持久化轮转日志（`%ProgramData%\Verve\logs\verve-service.log` / `--log-file`）。提权安装只执行与 `verve-app` 同目录的 `verve-service` 可执行文件，不搜索 `PATH`。
+- **单一协议版本与服务私有运行时隔离**：`verve-protocol` 只有一个契约 `PROTOCOL_VERSION = 1`，按严格相等协商（见 `crates/verve-protocol/CONTRACT_V1.md`）。`Handshake` / `Error` 的判别值保持冻结，今后任何版本不匹配都会干净地返回 `UnsupportedVersion`。`StageRuntime` → `RuntimeStaged` 支持热重载。`HandshakeAck` 携带 `service_version`、`feature_flags` 与 `ServicePolicySummary`，`KernelServiceStatus` 携带 `last_exit_reason`、`restart_count` 与 `staged_config_path`。`verve-service` 只把 `active.yaml` 及白名单非可执行资产（`.mmdb`、`.metadb`、`.dat`、`.yaml`、`.yml`、`.txt`、`.mrs`、`.list`、`.json`、`.crt`、`.pem` 及 `providers/`、`ruleset/`）暂存到受保护的 `%ProgramData%\Verve\service-runtime`（Unix 为 `/var/lib/verve/runtime`），并拦截符号链接/重解析点以及 `.dll`/`.exe`/`.sys` 投递。
+- **受保护内核快照（消除先检查后使用竞争）**：服务从不直接执行调用方提供的 `bin_path`。路径校验（位于受信任目录、不是符号链接或重解析点、用户可写位置必须钉选 SHA-256）通过后，服务把二进制复制到只有 SYSTEM/root 与 Administrators 可写的 `<runtime_dir>/kernel/mihomo[.exe]`，对实际写入的字节计算哈希并与钉选值比对。只有这份已验证的副本会被启动，`current_dir` 也位于受保护内核目录，因此替换源文件或投放 `wintun.dll` 都无法以 SYSTEM 身份运行。重启时先完成快照与校验再停止旧进程，二进制被拒时当前内核保持在线。
+- **仅限所有者的 Named Pipe SDDL、对端鉴权与韧性 IPC 循环**：服务管道 DACL 为 `D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;<owner>)`。其中没有 Authenticated Users ACE，所有者的掩码也不含 `FILE_CREATE_PIPE_INSTANCE`，所有者无法抢注管道。随后 `ImpersonateNamedPipeClient` + `OpenThreadToken` 只放行 SYSTEM、所有者、服务自身账户或启用了 Administrators 组的令牌，并拒绝 AppContainer。未记录所有者时，服务只放行 SYSTEM 与管理员。Mihomo 控制管道使用同样仅限所有者的 `LISTEN_NAMEDPIPE_SDDL`。客户端会校验管道服务端是 SCM 登记的 `verve-service` 进程（或以客户端自身用户运行），从而避免连上被抢注的管道。Unix Socket 权限为 `0600`，属主改为所有者 uid，并通过 `SO_PEERCRED` / `LOCAL_PEERCRED` 校验。Accept 循环遇到瞬态错误时有界退避重建而不退出，变更类指令必须先完成 `Handshake`，并执行连接级超时与 `ReadStderrTail` 负载上限（`<= 48 KiB`）。
 - **优雅停止、防僵尸与孤儿清理**：直连与服务托管均先尝试优雅退出再强制终止（Windows `CTRL_BREAK_EVENT` `2.5s` → `TerminateProcess` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`；Unix `SIGTERM` `3s` → `SIGKILL` + `PR_SET_PDEATHSIG`/`setpgid`），确保 Mihomo 完整清理 Wintun 网卡与 DNS 状态；启动时通过 `runtime_pid.json` 身份校验清理异常崩溃遗留的孤儿 `mihomo` 进程。
-- **升级友好的二进制信任与 Linux 免常驻路径**：位于非用户可写系统安装目录（如 `Program Files\Verve`）的内核通过 `--trusted-dir` 放行而无需 `--allow-sha256` 钉选，常规应用升级不会破坏服务模式；用户可写目录仍强制要求 `--allow-sha256` 钉选。Linux 下 `verve_sys::check_tun_capability` 通过 `getcap` 检测 `cap_net_admin,cap_net_bind_service+ep`，支持免常驻守护进程启用 TUN。
+- **升级友好的二进制信任与 Linux 免常驻路径**：位于非用户可写系统安装目录（如 `Program Files\Verve`）的内核通过 `--trusted-dir` 放行，无需 `--allow-sha256` 钉选。每次启动都会重新复制，应用与 Mihomo 升级无需改动服务即可生效。用户可写目录中的二进制必须用 `--allow-sha256` 钉选；应用只信任解析出的 Mihomo 二进制所在目录，从不整体信任配置根目录。钉选的二进制发生变化（例如内核更新后）时，服务返回带可操作提示的 `UntrustedBinary` 并置位 `service_needs_repair`，重新执行提权服务安装即可钉选新摘要。Linux 下 `verve_sys::check_tun_capability` 通过 `getcap` 检测 `cap_net_admin,cap_net_bind_service+ep`，支持免常驻守护进程启用 TUN。
 
 ### 5.5 网络接管、自愈与系统集成 (`verve-sys`)
 
 - **三平台模块目录（`verve-sys/src/platform/{windows,macos,linux}/`）**：将 `tray`、`hotkey`、`instance`、`netinfo`、`power_net`、`shell_open` 与 `elevation` 的平台实现完全收敛在 `platform/` 子树中，对外暴露统一 Trait 与 `PlatformCapabilities::current()`。
 - **原生 WinINET `PerConnectionOption` + RAS 代理与 DNS 缓存刷新**：Windows 系统代理接管采用原生 WinINET `InternetQueryOptionW` / `InternetSetOptionW`（`INTERNET_PER_CONN_OPTION_LISTW`），同时覆盖默认 LAN 与活跃 RAS/拨号/VPN 连接并广播 `INTERNET_OPTION_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`；完整保留接管前 PAC/AutoDetect/代理快照与崩溃恢复标记，自动合并 OS 默认绕过列表（`use_default_bypass`）并按平台语法规范化绕过条目（Windows 下为裸 IPv6 加方括号、将 IPv4 CIDR 精确展开为八位组通配符如 `192.168.*`，丢弃 WinINET 无法表达的条目并告警，避免整表因 os error 87 被拒），接管写入按连接一次性完成且失败时回滚到接管前状态、不残留接管标记，周期性检测代理、绕过与 PAC/AutoDetect 漂移（`sysproxy_guard_enabled`），并在 TUN/停止切换时调用 `flush_dns_cache()`（`DnsFlushResolverCache`）。
-- **电源、网络、`SessionEnding` 与提权诊断**：`PowerNetMonitor` 通过隐藏顶层 Windows 消息窗口（`HWND`）监听 `WM_POWERBROADCAST`、`NotifyIpInterfaceChange` 与 `WM_QUERYENDSESSION`/`WM_ENDSESSION`，发射 `OsEvent::{WakeUp, NetworkChanged, SessionEnding}` 确保系统注销/关机前恢复 WinINET 代理；`SingleInstanceGuard` + `ActivationListener` 转发 `clash://` 与 `clash-verge://` 深链至主实例；UAC 提权通过 `--log-file` 捕获安装/卸载诊断日志并回传 UI。
+- **电源、网络、`SessionEnding` 与提权诊断**：`PowerNetMonitor` 通过隐藏顶层 Windows 消息窗口（`HWND`）监听 `WM_POWERBROADCAST`、`NotifyIpInterfaceChange` 与 `WM_QUERYENDSESSION`/`WM_ENDSESSION`，发射 `OsEvent::{WakeUp, NetworkChanged, SessionEnding}` 确保系统注销/关机前恢复 WinINET 代理；`SingleInstanceGuard` + `ActivationListener`（按用户与会话隔离的激活管道 `verve-activate-<slug>-<SID>-s<session>`，与会话级互斥体一致）转发
+ `clash://` 与 `clash-verge://` 深链至主实例；UAC 提权通过 `--log-file` 捕获安装/卸载诊断日志并回传 UI。
 - **富交互常驻托盘与窗口解耦**：Windows/macOS 使用 `tray-icon`（Windows 采用隐藏消息窗口防止关停死锁，macOS 严格在主线程操作），Linux 使用纯 D-Bus `ksni`（零 GTK 依赖）；支持动态「配置」与「出口节点」子菜单及「重启内核」快捷操作，关闭主窗口立即释放渲染资源。
 
 <a id="core-extension-contracts"></a>

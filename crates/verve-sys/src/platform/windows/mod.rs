@@ -2,6 +2,7 @@
 
 pub(crate) mod elevation;
 pub(crate) mod hotkey;
+pub(crate) mod identity;
 pub(crate) mod instance;
 pub(crate) mod netinfo;
 pub(crate) mod power_net;

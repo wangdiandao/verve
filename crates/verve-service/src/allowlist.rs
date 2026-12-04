@@ -1,14 +1,29 @@
-//! Kernel binary allowlist, path canonicalization, SHA-256 verification, and argument hardening.
+//! Kernel binary allowlist, path canonicalization, protected kernel snapshots with SHA-256
+//! verification, and argument hardening.
 
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use verve_protocol::{ProtocolErrorCode, ServicePolicySummary};
 
 /// Allowed kernel identifier accepted by `verve-service`.
 const ALLOWED_KERNEL_ID: &str = "mihomo";
+
+/// Maximum accepted kernel binary size when snapshotting into the protected kernel directory.
+const MAX_KERNEL_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+
+/// File name of the protected kernel snapshot inside the service kernel directory.
+#[cfg(windows)]
+pub(crate) const KERNEL_SNAPSHOT_FILE_NAME: &str = "mihomo.exe";
+/// File name of the protected kernel snapshot inside the service kernel directory.
+#[cfg(not(windows))]
+pub(crate) const KERNEL_SNAPSHOT_FILE_NAME: &str = "mihomo";
+
+/// Monotonic counter keeping temporary snapshot file names unique.
+static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Security policy governing which kernel binaries and directories `verve-service` may supervise.
 #[derive(Debug, Clone, Default)]
@@ -19,8 +34,14 @@ pub struct SecurityPolicy {
     ///
     /// When empty, directory membership inside non-user-writable [`Self::trusted_dirs`] is
     /// enforced without a fixed digest check (allowing smooth Mihomo upgrades inside protected
-    /// install directories); when non-empty, the binary digest must match one entry.
+    /// install directories); when non-empty, the digest of the protected kernel snapshot must
+    /// match one entry.
     pub allowed_sha256_hex: Vec<String>,
+    /// Owner account recorded at install time (Windows SID string / Unix numeric uid).
+    ///
+    /// Besides `SYSTEM` / root and elevated administrators, only this account may connect to the
+    /// service IPC endpoint and to the kernel controller endpoint.
+    pub owner: Option<String>,
 }
 
 /// Validated, canonicalized arguments ready for fixed-template kernel spawning.
@@ -28,7 +49,10 @@ pub struct SecurityPolicy {
 pub struct ValidatedStartArgs {
     /// Logical kernel identifier (`"mihomo"`).
     pub kernel_id: String,
-    /// Canonicalized regular-file path to the kernel executable.
+    /// Canonicalized regular-file path to the caller-supplied source kernel executable.
+    ///
+    /// Never executed directly: [`SecurityPolicy::snapshot_kernel`] copies it into the protected
+    /// kernel directory and only that verified copy is spawned.
     pub bin_path: PathBuf,
     /// Canonicalized source working directory containing config/geo/provider assets.
     pub work_dir: PathBuf,
@@ -58,6 +82,13 @@ impl ValidationError {
     fn untrusted_binary(message: impl Into<String>) -> Self {
         Self {
             code: ProtocolErrorCode::UntrustedBinary,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: ProtocolErrorCode::Internal,
             message: message.into(),
         }
     }
@@ -187,30 +218,206 @@ impl SecurityPolicy {
             )));
         }
 
-        if !self.allowed_sha256_hex.is_empty() {
-            let digest = compute_sha256_hex(&canon_bin).map_err(|err| {
-                ValidationError::untrusted_binary(format!(
-                    "failed to compute SHA-256 digest of kernel binary: {err}"
-                ))
-            })?;
-            let matches_digest = self
-                .allowed_sha256_hex
-                .iter()
-                .any(|allowed| allowed.trim().eq_ignore_ascii_case(&digest));
-            if !matches_digest {
-                return Err(ValidationError::untrusted_binary(format!(
-                    "binary SHA-256 digest {digest} is not in allowlist"
-                )));
-            }
-        } else if crate::platform::is_unprivileged_user_writable_path(&canon_bin) {
+        // Path-based policy only: content is verified on the protected snapshot (see
+        // `snapshot_kernel`) so a swap after this check can never reach the spawned process.
+        if self.allowed_sha256_hex.is_empty()
+            && crate::platform::is_unprivileged_user_writable_path(&canon_bin)
+        {
             return Err(ValidationError::untrusted_binary(format!(
-                "binary '{}' resides in an unprivileged user-writable directory and requires explicit --allow-sha256 pinning",
+                "binary '{}' resides in an unprivileged user-writable directory and requires explicit --allow-sha256 pinning; re-run the service install / repair from Verve to pin it",
                 canon_bin.display()
             )));
         }
 
         Ok(canon_bin)
     }
+
+    /// Copies the validated source kernel binary into the protected `kernel_dir`, hashing the
+    /// exact bytes written, and returns the path of the verified snapshot.
+    ///
+    /// The snapshot directory is writable only by `SYSTEM` / root (and administrators on
+    /// Windows), so the returned file cannot be swapped between verification and spawn. When
+    /// [`Self::allowed_sha256_hex`] is non-empty the snapshot digest must match a pinned entry.
+    pub fn snapshot_kernel(
+        &self,
+        source: &Path,
+        kernel_dir: &Path,
+    ) -> Result<PathBuf, ValidationError> {
+        crate::platform::ensure_protected_dir(kernel_dir).map_err(|err| {
+            ValidationError::internal(format!(
+                "failed to prepare protected kernel directory '{}': {err}",
+                kernel_dir.display()
+            ))
+        })?;
+        #[cfg(windows)]
+        crate::platform::sweep_displaced_binaries(kernel_dir);
+
+        let dest = kernel_dir.join(KERNEL_SNAPSHOT_FILE_NAME);
+
+        // Fast path: when the protected snapshot already holds exactly the source bytes, keep it
+        // instead of rewriting the executable (and having antivirus re-scan it) on every start.
+        // Safety does not depend on the source: the digest checked below is the digest of the
+        // protected file that is actually executed.
+        if let Ok(existing) = compute_sha256_hex(&dest)
+            && compute_sha256_hex(source).is_ok_and(|current| current == existing)
+        {
+            self.check_pinned_digest(source, &existing)?;
+            return Ok(dest);
+        }
+
+        let seq = SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = kernel_dir.join(format!(
+            ".{KERNEL_SNAPSHOT_FILE_NAME}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        let digest = match copy_and_hash(source, &tmp_path) {
+            Ok(digest) => digest,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.check_pinned_digest(source, &digest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = install_snapshot(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ValidationError::internal(format!(
+                "failed to install kernel snapshot '{}': {err}",
+                dest.display()
+            )));
+        }
+        tracing::info!(
+            source = %source.display(),
+            snapshot = %dest.display(),
+            sha256 = %digest,
+            "staged verified kernel snapshot"
+        );
+        Ok(dest)
+    }
+
+    /// Rejects `digest` (of the protected snapshot) when pins are configured and none matches.
+    fn check_pinned_digest(&self, source: &Path, digest: &str) -> Result<(), ValidationError> {
+        if self.allowed_sha256_hex.is_empty()
+            || self
+                .allowed_sha256_hex
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(digest))
+        {
+            return Ok(());
+        }
+        Err(ValidationError::untrusted_binary(format!(
+            "kernel binary '{}' has SHA-256 {digest}, which is not approved by this service installation ({} pinned digest(s)). The Mihomo binary changed after the service was installed (for example after a kernel update); re-run the service install / repair from Verve to approve the new binary (requires administrator approval)",
+            source.display(),
+            self.allowed_sha256_hex.len()
+        )))
+    }
+}
+
+/// Copies `source` into a freshly created `dest` while hashing exactly the bytes written.
+fn copy_and_hash(source: &Path, dest: &Path) -> Result<String, ValidationError> {
+    let mut src_opts = OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        src_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut src = src_opts.open(source).map_err(|err| {
+        ValidationError::untrusted_binary(format!(
+            "failed to open kernel binary '{}': {err}",
+            source.display()
+        ))
+    })?;
+    let meta = src.metadata().map_err(|err| {
+        ValidationError::untrusted_binary(format!("failed to stat opened kernel binary: {err}"))
+    })?;
+    if !meta.is_file() {
+        return Err(ValidationError::untrusted_binary(
+            "kernel binary path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_KERNEL_BINARY_BYTES {
+        return Err(ValidationError::untrusted_binary(format!(
+            "kernel binary exceeds maximum size of {MAX_KERNEL_BINARY_BYTES} bytes"
+        )));
+    }
+
+    let mut dst_opts = OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut dst = dst_opts.open(dest).map_err(|err| {
+        ValidationError::internal(format!(
+            "failed to create kernel snapshot '{}': {err}",
+            dest.display()
+        ))
+    })?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = src.read(&mut buf).map_err(|err| {
+            ValidationError::untrusted_binary(format!("failed to read kernel binary: {err}"))
+        })?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        if total > MAX_KERNEL_BINARY_BYTES {
+            return Err(ValidationError::untrusted_binary(format!(
+                "kernel binary exceeds maximum size of {MAX_KERNEL_BINARY_BYTES} bytes"
+            )));
+        }
+        hasher.update(&buf[..read]);
+        dst.write_all(&buf[..read]).map_err(|err| {
+            ValidationError::internal(format!("failed to write kernel snapshot: {err}"))
+        })?;
+    }
+    dst.sync_all().map_err(|err| {
+        ValidationError::internal(format!("failed to flush kernel snapshot: {err}"))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dst.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .map_err(|err| {
+                ValidationError::internal(format!(
+                    "failed to set kernel snapshot permissions: {err}"
+                ))
+            })?;
+    }
+    Ok(hex_digest(hasher))
+}
+
+/// Atomically moves a verified temporary snapshot over `dest`, displacing a still-mapped old
+/// kernel image on Windows.
+fn install_snapshot(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::replace_file_with_displace(tmp, dest)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dest)
+    }
+}
+
+fn hex_digest(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn validate_ctrl_endpoint(ctrl_endpoint: &str) -> Result<(), ValidationError> {
@@ -287,13 +494,7 @@ pub(crate) fn compute_sha256_hex(path: &Path) -> std::io::Result<String> {
         }
         hasher.update(&buf[..read]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok(hex_digest(hasher))
 }
 
 #[cfg(test)]
@@ -319,6 +520,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dirs: vec![trusted.path().to_path_buf()],
             allowed_sha256_hex: Vec::new(),
+            owner: None,
         };
 
         // Direct outside path rejected.
@@ -352,26 +554,30 @@ mod tests {
     }
 
     #[test]
-    fn enforces_sha256_allowlist_and_invalid_arguments() {
+    fn snapshot_enforces_sha256_allowlist_on_the_copied_bytes() {
         let trusted = TempDir::new().unwrap();
         let work_dir = TempDir::new().unwrap();
+        let runtime = TempDir::new().unwrap();
+        let kernel_dir = runtime.path().join("kernel");
 
         let bin_path = trusted.path().join("mihomo");
         let mut f = File::create(&bin_path).unwrap();
         f.write_all(b"trusted-mihomo-payload").unwrap();
         f.flush().unwrap();
+        drop(f);
 
         let cfg_path = work_dir.path().join("active.yaml");
         std::fs::write(&cfg_path, b"mixed-port: 7890\n").unwrap();
 
         let expected_hex = compute_sha256_hex(&bin_path).unwrap();
 
-        // Wrong SHA-256 rejected.
+        // Wrong SHA-256: path validation passes but the snapshot is rejected and removed.
         let bad_policy = SecurityPolicy {
             trusted_dirs: vec![trusted.path().to_path_buf()],
             allowed_sha256_hex: vec!["00".repeat(32)],
+            owner: None,
         };
-        let err = bad_policy
+        let validated = bad_policy
             .validate_start(
                 "mihomo",
                 bin_path.to_str().unwrap(),
@@ -379,24 +585,48 @@ mod tests {
                 cfg_path.to_str().unwrap(),
                 r"\\.\pipe\test",
             )
+            .expect("path validation is content-agnostic");
+        let err = bad_policy
+            .snapshot_kernel(&validated.bin_path, &kernel_dir)
             .expect_err("mismatched sha256 must be rejected");
         assert_eq!(err.code, ProtocolErrorCode::UntrustedBinary);
+        assert!(err.message.contains(&expected_hex));
+        assert!(err.message.contains("repair"));
+        assert!(!kernel_dir.join(KERNEL_SNAPSHOT_FILE_NAME).exists());
+        assert_eq!(std::fs::read_dir(&kernel_dir).unwrap().count(), 0);
 
-        // Matching uppercase SHA-256 accepted.
+        // Matching uppercase SHA-256 accepted; the snapshot is a byte-identical copy.
         let good_policy = SecurityPolicy {
             trusted_dirs: vec![trusted.path().to_path_buf()],
             allowed_sha256_hex: vec![expected_hex.to_ascii_uppercase()],
+            owner: None,
         };
-        let validated = good_policy
-            .validate_start(
-                "mihomo",
-                bin_path.to_str().unwrap(),
-                work_dir.path().to_str().unwrap(),
-                cfg_path.to_str().unwrap(),
-                r"\\.\pipe\test",
-            )
-            .expect("matching trusted binary must pass");
-        assert_eq!(validated.kernel_id, "mihomo");
+        let snapshot = good_policy
+            .snapshot_kernel(&validated.bin_path, &kernel_dir)
+            .expect("matching trusted binary must be snapshotted");
+        assert_eq!(snapshot, kernel_dir.join(KERNEL_SNAPSHOT_FILE_NAME));
+        assert_eq!(compute_sha256_hex(&snapshot).unwrap(), expected_hex);
+
+        // An unchanged source reuses the existing snapshot instead of rewriting the executable.
+        let first_mtime = std::fs::metadata(&snapshot).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let again = good_policy
+            .snapshot_kernel(&validated.bin_path, &kernel_dir)
+            .expect("unchanged binary must be reused");
+        assert_eq!(again, snapshot);
+        assert_eq!(
+            std::fs::metadata(&snapshot).unwrap().modified().unwrap(),
+            first_mtime
+        );
+
+        // Swapping the source after the snapshot never changes what would be executed.
+        std::fs::write(&bin_path, b"malicious-swap").unwrap();
+        assert_eq!(compute_sha256_hex(&snapshot).unwrap(), expected_hex);
+        let err = good_policy
+            .snapshot_kernel(&validated.bin_path, &kernel_dir)
+            .expect_err("swapped source must fail verification on re-snapshot");
+        assert_eq!(err.code, ProtocolErrorCode::UntrustedBinary);
+        assert_eq!(compute_sha256_hex(&snapshot).unwrap(), expected_hex);
 
         // Unsupported kernel_id rejected with InvalidArgument.
         let bad_kernel = good_policy
@@ -426,6 +656,7 @@ mod tests {
         let unpinned = SecurityPolicy {
             trusted_dirs: vec![trusted.path().to_path_buf()],
             allowed_sha256_hex: Vec::new(),
+            owner: None,
         };
         let err = unpinned
             .validate_start(
@@ -444,6 +675,7 @@ mod tests {
         let pinned = SecurityPolicy {
             trusted_dirs: vec![trusted.path().to_path_buf()],
             allowed_sha256_hex: vec![digest],
+            owner: None,
         };
         assert!(
             pinned
@@ -463,6 +695,7 @@ mod tests {
         let policy = SecurityPolicy {
             trusted_dirs: vec![PathBuf::from(r"C:\Program Files\Verve")],
             allowed_sha256_hex: vec!["ab".repeat(32)],
+            owner: Some("S-1-5-21-1-2-3-1001".into()),
         };
         let summary = policy.summary(Some(Path::new(r"C:\ProgramData\Verve\service-runtime")));
         assert_eq!(summary.trusted_dirs.len(), 1);

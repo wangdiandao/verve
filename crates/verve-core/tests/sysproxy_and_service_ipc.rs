@@ -19,7 +19,7 @@ use verve_kernel::{
 use verve_protocol::{
     IpcRequest, IpcResponse, KernelServiceStatus, MAX_FRAME_LEN, PROTOCOL_VERSION,
     ProtocolErrorCode, ServiceCapabilities, ServicePolicySummary, decode_frame,
-    default_v2_feature_flags, encode_frame,
+    default_feature_flags, encode_frame,
 };
 use verve_sys::{InMemorySystemProxyBackend, SystemProxySnapshot};
 
@@ -412,10 +412,10 @@ async fn handle_mock_ipc_conn<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) 
         let resp = match req {
             IpcRequest::Handshake { client_proto_ver } => IpcResponse::HandshakeAck {
                 server_proto_ver: client_proto_ver.min(PROTOCOL_VERSION),
-                capabilities: ServiceCapabilities::v2_all(),
+                capabilities: ServiceCapabilities::all(),
                 running_pid: None,
                 service_version: env!("CARGO_PKG_VERSION").to_owned(),
-                feature_flags: default_v2_feature_flags(),
+                feature_flags: default_feature_flags(),
                 policy: ServicePolicySummary::default(),
             },
             IpcRequest::StartKernel {

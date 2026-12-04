@@ -35,7 +35,7 @@ use verve_kernel::{
 use verve_protocol::{
     IpcRequest, IpcResponse, KernelServiceStatus, MAX_FRAME_LEN, PROTOCOL_VERSION,
     ProtocolErrorCode, ServiceCapabilities, ServicePolicySummary, decode_frame,
-    default_v2_feature_flags, encode_frame,
+    default_feature_flags, encode_frame,
 };
 use verve_sys::{InMemorySystemProxyBackend, OsEvent, OsEventBus, SystemProxySnapshot};
 
@@ -293,7 +293,7 @@ impl ServiceIpcClient for ConfigurableServiceIpc {
                 service_version: self.service_version.lock().unwrap().clone(),
                 supports_stage_runtime: self.stage_dir.lock().unwrap().is_some(),
                 supports_graceful_stop: true,
-                feature_flags: default_v2_feature_flags(),
+                feature_flags: default_feature_flags(),
                 last_exit_reason: None,
                 restart_count: 0,
                 staged_config_path: None,
@@ -847,10 +847,10 @@ async fn protocol_service_ipc_client_timeout_and_stage_runtime_and_v2_introspect
                         &mut stream,
                         &IpcResponse::HandshakeAck {
                             server_proto_ver: PROTOCOL_VERSION,
-                            capabilities: ServiceCapabilities::v2_all(),
+                            capabilities: ServiceCapabilities::all(),
                             running_pid: None,
                             service_version: "0.1.0".into(),
-                            feature_flags: default_v2_feature_flags(),
+                            feature_flags: default_feature_flags(),
                             policy: ServicePolicySummary::default(),
                         },
                     )
@@ -864,10 +864,10 @@ async fn protocol_service_ipc_client_timeout_and_stage_runtime_and_v2_introspect
                 let resp = match req {
                     IpcRequest::Handshake { .. } => IpcResponse::HandshakeAck {
                         server_proto_ver: PROTOCOL_VERSION,
-                        capabilities: ServiceCapabilities::v2_all(),
+                        capabilities: ServiceCapabilities::all(),
                         running_pid: Some(8888),
                         service_version: "0.1.0".into(),
-                        feature_flags: default_v2_feature_flags(),
+                        feature_flags: default_feature_flags(),
                         policy: ServicePolicySummary::default(),
                     },
                     IpcRequest::StageRuntime {

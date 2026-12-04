@@ -41,8 +41,6 @@ SetCompressor /SOLID lzma
 !define SERVICE_EXE "verve-service.exe"
 !define KERNEL_EXE "mihomo.exe"
 !define SERVICE_NAME "verve-service"
-!define LEGACY_SERVICE_NAME_1 "io.verve.verve-service"
-!define LEGACY_SERVICE_NAME_2 "VerveService"
 !define FIREWALL_RULE_NAME "Verve Privileged Mihomo Inbound"
 !define PUBLISHER "Verve Contributors"
 !define REPO_URL "https://github.com/wangdiandao/verve"
@@ -187,7 +185,7 @@ Function StopRunningInstances
   Pop $0
   Pop $1
 
-  ; Check whether canonical privileged verve-service exists so we can stop it cleanly
+  ; Check whether the privileged verve-service exists so we can stop it cleanly
   ; before overwriting binaries and upgrade/re-register it after install.
   nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
   Pop $0
@@ -198,30 +196,6 @@ Function StopRunningInstances
     Call StopServiceWithWait
   ${EndIf}
 
-  ; Detect and clean up legacy SCM service names (`io.verve.verve-service`, `VerveService`).
-  nsExec::ExecToStack 'sc query "${LEGACY_SERVICE_NAME_1}"'
-  Pop $0
-  Pop $1
-  ${If} $0 == 0
-    StrCpy $ServiceWasRunning "1"
-    Push "${LEGACY_SERVICE_NAME_1}"
-    Call StopServiceWithWait
-    nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_1}"'
-    Pop $0
-    Pop $1
-  ${EndIf}
-
-  nsExec::ExecToStack 'sc query "${LEGACY_SERVICE_NAME_2}"'
-  Pop $0
-  Pop $1
-  ${If} $0 == 0
-    StrCpy $ServiceWasRunning "1"
-    Push "${LEGACY_SERVICE_NAME_2}"
-    Call StopServiceWithWait
-    nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_2}"'
-    Pop $0
-    Pop $1
-  ${EndIf}
 
   nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
   Pop $0
@@ -276,7 +250,7 @@ Function un.StopRunningInstances
   Pop $0
   Pop $1
 
-  ; Prefer native verve-service --uninstall (cleans canonical + legacy services & firewall rule).
+  ; Prefer native verve-service --uninstall (removes the service and its firewall rule).
   ${If} ${FileExists} "$INSTDIR\${SERVICE_EXE}"
     nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --uninstall'
     Pop $0
@@ -292,19 +266,6 @@ Function un.StopRunningInstances
   Pop $0
   Pop $1
 
-  nsExec::ExecToStack 'sc stop "${LEGACY_SERVICE_NAME_1}"'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_1}"'
-  Pop $0
-  Pop $1
-
-  nsExec::ExecToStack 'sc stop "${LEGACY_SERVICE_NAME_2}"'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack 'sc delete "${LEGACY_SERVICE_NAME_2}"'
-  Pop $0
-  Pop $1
 
   nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="${FIREWALL_RULE_NAME}"'
   Pop $0
@@ -369,7 +330,9 @@ Section "$(SEC_CORE_NAME)" SecCore
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
 
-  ; Idempotently upgrade/reconfigure and restart the privileged service if it was installed before upgrade
+  ; Idempotently upgrade/reconfigure and restart the privileged service if it was installed before
+  ; upgrade. `--install` keeps the owner SID recorded by the original in-app install.
+
   ${If} $ServiceWasRunning == "1"
     nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --install --trusted-dir "$INSTDIR"'
     Pop $0
