@@ -250,6 +250,7 @@ profiles:
   expires_label: "到期：%{date}"
   expired_label: "已过期（%{date}）"
   updated_at_label: "更新于 %{time}"
+  refresh_failed_label: "更新失败于 %{time}（连续 %{count} 次）：%{message}"
   status:
     active: "已激活"
     inactive: "未激活"
