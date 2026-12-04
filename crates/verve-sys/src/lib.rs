@@ -49,10 +49,10 @@ pub use shell_open::{
     OsShellOpener, ShellOpener, launch_installer, open_path, open_url, reveal_in_file_manager,
 };
 pub use sysproxy::{
-    InMemorySystemProxyBackend, OsSystemProxyBackend, ParsedProxyServer, SystemProxyBackend,
-    SystemProxyManager, SystemProxySnapshot, SystemProxyState, TakeoverMarker,
+    InMemorySystemProxyBackend, OsSystemProxyBackend, ParsedProxyServer, ResolvedBypass,
+    SystemProxyBackend, SystemProxyManager, SystemProxySnapshot, SystemProxyState, TakeoverMarker,
     default_sysproxy_bypass, effective_sysproxy_bypass, format_proxy_server, join_bypass_list,
-    normalize_bypass_entries, parse_proxy_server,
+    normalize_bypass_entries, parse_proxy_server, resolve_sysproxy_bypass,
 };
 #[cfg(target_os = "linux")]
 pub use tray::LinuxKsniTray;
