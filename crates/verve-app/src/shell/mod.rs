@@ -1,6 +1,7 @@
 //! Desktop window shell, declarative navigation, scoped sheet/dialog hosts, OS launcher,
 //! and tray controller.
 
+pub mod crash_notice;
 pub mod nav;
 pub(crate) mod os_open;
 pub mod sheet_host;
@@ -8,6 +9,7 @@ pub mod tray;
 pub mod update_dialog;
 pub mod window;
 
+pub use crash_notice::{PendingCrashNotice, dismiss_crash_notice, pending_crash_notice};
 pub use nav::{RouteDescriptor, RouteId, route_registry};
 pub use sheet_host::{
     ConfirmCallback, ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ModalDialogSpec,

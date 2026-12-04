@@ -1061,6 +1061,11 @@ impl Render for AppShell {
             .bg(tokens.surface)
             .flex()
             .flex_col();
+        if let Some(crash_banner) =
+            crate::shell::crash_notice::render_crash_notice_banner(&self.commands, cx)
+        {
+            content_outlet = content_outlet.child(crash_banner);
+        }
         if let Some(alert_banner) = self.render_runtime_alert_banner(&runtime, cx) {
             content_outlet = content_outlet.child(alert_banner);
         }
