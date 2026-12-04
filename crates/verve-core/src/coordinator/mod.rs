@@ -147,6 +147,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) hotkey_manager: Option<GlobalHotkeyManager>,
     pub(super) last_webdav_sync_unix_secs: Option<i64>,
     pub(super) last_log_cleanup_unix_secs: Option<i64>,
+    pub(super) last_auto_update_check_unix_secs: Option<i64>,
     pub(super) last_sysproxy_guard_check: Instant,
     pub(super) last_runtime_readback: Instant,
     /// Minimum severity currently requested by the kernel `/logs` telemetry stream.
@@ -354,6 +355,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             hotkey_manager: None,
             last_webdav_sync_unix_secs: None,
             last_log_cleanup_unix_secs: None,
+            last_auto_update_check_unix_secs: None,
             last_sysproxy_guard_check: Instant::now(),
             last_runtime_readback: Instant::now(),
             log_stream_level,
@@ -408,9 +410,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
         }
 
-        if self.config.auto_check_updates_on_boot && self.local.auto_check_updates {
-            self.spawn_check_for_updates(true, None);
-        }
+        self.cleanup_stale_update_installers();
+        self.schedule_due_update_check();
 
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
         let mut auto_update_tick =
@@ -476,6 +477,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     self.schedule_due_profile_updates();
                     self.check_due_log_cleanup();
                     self.schedule_due_webdav_sync();
+                    self.schedule_due_update_check();
                 }
             }
         }
@@ -571,7 +573,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         };
                         let checked_clone = checked.clone();
                         self.snapshots.publish_runtime(|runtime| {
-                            runtime.update.stage = next_stage;
+                            // A background re-check must never interrupt a download or a
+                            // verified installer waiting for the user.
+                            if !runtime.update.stage.is_busy() {
+                                runtime.update.stage = next_stage;
+                            }
                             runtime.update.latest = Some(checked_clone);
                             runtime.update.last_checked_unix_secs = Some(checked_at);
                             runtime.update.triggered_automatically = automatic;
@@ -580,7 +586,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     Err(err) => {
                         let msg = err.to_string();
                         self.snapshots.publish_runtime(|runtime| {
-                            if !automatic {
+                            if !automatic && !runtime.update.stage.is_busy() {
                                 runtime.update.stage = UpdateStage::Failed { message: msg };
                             } else if matches!(runtime.update.stage, UpdateStage::Checking) {
                                 runtime.update.stage = UpdateStage::Idle;

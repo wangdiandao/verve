@@ -39,7 +39,8 @@ Windows 平台安装包统一锁定为 **NSIS 3.x（MUI2）** 方案，不引入
 
 - **安装脚本与图标**：[`packaging/windows/nsis/verve.nsi`](../packaging/windows/nsis/verve.nsi) 与多分辨率图标 [`packaging/windows/verve.ico`](../packaging/windows/verve.ico)。
 - **打包内容**：`verve-app.exe`、`verve-service.exe`、由 [`scripts/fetch-mihomo.ps1`](../scripts/fetch-mihomo.ps1) 拉取并完成 SHA-256 校验的锁定版本 `mihomo.exe`、`verve.ico` 与 `LICENSE`，默认安装至受信任的只读目录 `$PROGRAMFILES64\Verve`（满足 `verve-service` 二进制安全白名单要求）。
-- **安装器能力**：支持简体中文 / English 双语向导、注册 `clash://` 与 `clash-verge://` 协议、开始菜单/桌面快捷方式、添加/删除程序注册、覆盖升级前优雅关闭运行中的进程与特权服务、`/S` 静默升级与 `/VERVE_LAUNCH=1` 升级后自动拉起客户端。
+- **安装器能力**：支持简体中文 / English 双语向导、注册 `clash://` 与 `clash-verge://` 协议、开始菜单/桌面快捷方式、添加/删除程序注册、覆盖升级前优雅关闭运行中的进程与特权服务、`/S` 静默升级。应用内更新以 `/S /VERVE_LAUNCH=1` 运行校验通过的安装包，原地升级后经资源管理器重新启动 Verve，使客户端以当前登录用户的普通权限而非安装器的管理员权限运行（完成页的“启动 Verve”选项同理）。
+- **应用内更新**：Verve 在启动时及常驻期间每 12 小时检查一次 GitHub Releases（关闭自动检查、或已有更新正在下载/等待安装时跳过），按 SemVer 优先级比较版本，拒绝没有 SHA-256 校验值的安装包，并在启动时清理 `runtime/updates` 中残留的安装包。
 - **构建脚本与产物命名**：[`scripts/build-nsis-installer.ps1`](../scripts/build-nsis-installer.ps1) 统一产出 `Verve-<version>-windows-<arch>-setup.exe`（默认 `x64`）、同名 `.sha256` 文件及 `SHA256SUMS.txt`，并与应用内更新器的 Windows NSIS 产物匹配及 SHA-256 校验契约保持一致；自动化发布流水线定义于 [`.github/workflows/release-windows.yml`](../.github/workflows/release-windows.yml)。
 
 <a id="prepare-and-publish"></a>
