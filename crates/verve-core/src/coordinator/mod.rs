@@ -18,7 +18,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use verve_compiler::CompilerPipeline;
 use verve_config::{ConfigManager, LocalMachineConfig, ProfileEntry, StateStore, SyncableConfig};
-use verve_kernel::{KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, ProxyTopology};
+use verve_kernel::{
+    KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, ProxyTopology, TelemetryKind,
+};
 use verve_sync::{BackupMeta, DynBackupBackend};
 use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, SystemProxyManager};
 
@@ -147,6 +149,8 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) last_log_cleanup_unix_secs: Option<i64>,
     pub(super) last_sysproxy_guard_check: Instant,
     pub(super) last_runtime_readback: Instant,
+    /// Minimum severity currently requested by the kernel `/logs` telemetry stream.
+    pub(super) log_stream_level: LogLevel,
     pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
     pub(super) shutdown_token: CancellationToken,
     pub(super) config: CoordinatorConfig,
@@ -225,6 +229,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if syncable.external_controller.enabled && !syncable.external_controller.secret.is_empty() {
             kernel.set_secret(Some(syncable.external_controller.secret.clone()));
         }
+        let log_stream_level = parse_log_level(&syncable.log_level);
+        kernel.set_log_level(log_stream_level);
 
         // Heal stale crash marker left by a previous unclean exit without erasing the user's
         // persisted desired `syncable.system_proxy_enabled` intent.
@@ -291,6 +297,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 usages,
                 active_profile_id: syncable.active_profile_id.clone(),
                 refreshing_profile_ids: std::collections::BTreeSet::new(),
+                refresh_failures: std::collections::BTreeMap::new(),
                 global_merge_enabled: syncable.global_merge_enabled,
                 global_script_enabled: syncable.global_script_enabled,
                 quick_rules: syncable.quick_rules.clone(),
@@ -349,6 +356,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             last_log_cleanup_unix_secs: None,
             last_sysproxy_guard_check: Instant::now(),
             last_runtime_readback: Instant::now(),
+            log_stream_level,
             internal_tx,
             shutdown_token: CancellationToken::new(),
             config,
@@ -427,10 +435,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     if self.dispatch_command(command).await {
                         return;
                     }
+                    self.sync_log_stream_level();
                 }
                 maybe_event = internal_rx.recv() => {
                     if let Some(event) = maybe_event {
                         self.handle_internal_event(event).await;
+                        self.sync_log_stream_level();
                     }
                 }
                 os_event = recv_optional_os_event(&mut os_rx), if os_rx.is_some() => {
@@ -471,6 +481,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         let _ = self.handle_shutdown().await;
+    }
+
+    /// Reconciles the kernel `/logs` stream severity with `syncable.log_level`, reopening a leased
+    /// log stream when it changes (settings edit, WebDAV restore, ...) so the live log view
+    /// follows the configured level instead of subscribing at `debug` verbosity.
+    fn sync_log_stream_level(&mut self) {
+        let level = parse_log_level(&self.syncable.log_level);
+        if level == self.log_stream_level {
+            return;
+        }
+        self.log_stream_level = level;
+        self.kernel.set_log_level(level);
+        self.telemetry.reconnect(TelemetryKind::Logs);
     }
 
     async fn handle_internal_event(&mut self, event: InternalEvent) {
