@@ -181,9 +181,40 @@ impl QuickJsScriptEngine {
                 extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
             })?;
 
-            let result_val: Value<'_> = main_fn.call((js_config, profile_name)).map_err(|err| {
-                extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
-            })?;
+            let mut result_val: Value<'_> =
+                main_fn.call((js_config, profile_name)).map_err(|err| {
+                    extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
+                })?;
+
+            // `async function main` (or a `main` returning a thenable chain) yields a Promise,
+            // which is an object and would otherwise serialize to `{}` and wipe the config.
+            // Drive the QuickJS microtask queue to settle it and unwrap the resolved value.
+            if let Some(promise) = result_val.as_promise().cloned() {
+                result_val = match promise.finish::<Value<'_>>() {
+                    Ok(resolved) => resolved,
+                    Err(rquickjs::Error::WouldBlock) => {
+                        return Err(CompileDiagnostic {
+                            stage: String::new(),
+                            line: None,
+                            column: None,
+                            message: "`main(config, profileName)` returned a Promise that never \
+                                      settled; timers and network APIs are unavailable in the \
+                                      script sandbox"
+                                .into(),
+                        });
+                    }
+                    Err(err) => {
+                        let mut diag = extract_js_error(
+                            &ctx,
+                            err,
+                            timed_out.load(Ordering::Relaxed),
+                            limits.timeout,
+                        );
+                        diag.message = format!("async `main` rejected: {}", diag.message);
+                        return Err(diag);
+                    }
+                };
+            }
 
             if !result_val.is_object() || result_val.is_array() || result_val.is_function() {
                 return Err(CompileDiagnostic {
