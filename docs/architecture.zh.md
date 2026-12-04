@@ -166,7 +166,7 @@ crates/verve-app/src/
 ├── bootstrap.rs             # 单实例锁与深链转发、PowerNetMonitor、Tokio + GPUI 桥接装配
 ├── bridge/
 │   ├── store.rs             # UiStore：按域持有 Arc<*Slice> 与 Revision 订阅
-│   ├── commands.rs          # CommandDispatcher 异步派发封装与 Toast / Error 回流
+│   ├── commands.rs          # CommandDispatcher 异步派发封装与环形缓冲 Toast / Error 回流
 │   └── telemetry_lease.rs   # RAII TelemetryLease 封装（Entity Drop 自动退订）
 ├── shell/
 │   ├── window.rs            # 主窗口根视图（40px TitleBar + 196px NavRail + Outlet + 窗口几何持久化）
@@ -216,6 +216,7 @@ crates/verve-app/src/
 
 - **单写者 CQRS (`AppCoordinator`)**：按领域拆分为 `verve-core/src/coordinator/{mod,builder,lifecycle,profiles,overrides,proxies,network,maintenance,hotkeys}.rs` 与 `verve-core/src/commands/{mod,profiles,kernel,proxies,activity,settings,maintenance}.rs`。所有来自 UI、托盘、全局热键、定时任务与 OS 事件的写请求均封装为 `AppCommand` 投递至有界 `mpsc` 通道；配置编译、事务式内核重载（服务模式下先经 `StageRuntime` 暂存，失败自动回滚 `last_known_good.yaml`）与网络接管严格串行执行；耗时 I/O 任务（带本地代理重试的订阅下载、节点批量测速、WebDAV 传输、特权服务安装/卸载、更新检测）在 `CancellationToken` 约束下脱离主循环并发派生，结果通过内部完成事件回流合并。
 - **启动重编译、服务接管与崩溃看门狗**：`MihomoCoordinatorBuilder::spawn_or_idle()` 使用支持动态路径更新的 `DynamicMihomoKernel`，通过带严格超时保护的 Protocol v2 IPC 异步探测 `verve-service`，每次启动/重启内核前始终新鲜编译 `active.yaml`，重启应用时自动接管并核对已运行的服务托管内核，修改 `external-controller` / `secret` 时执行完整重启以保证监听与密钥同步。主动停止内核或周期看门狗确认失活（连续 3 次 IPC 失败并经兜底健康探测确认）时，立即关闭 OS 系统代理、清空 `ProxiesSlice`、将实时 `RuntimeSlice::tun_enabled` 复位、在 TUN 活跃时刷新系统 DNS 缓存，并将可操作诊断写入 `RuntimeSlice::last_error` / `service_needs_repair`，同时保留用户期望的 `syncable.system_proxy_enabled` 配置意图。
+- **运行态开关反映真实状态而非意图**：`RuntimeSlice::system_proxy_enabled` 与 `RuntimeSlice::tun_enabled` 均从操作系统与内核回读，`SyncableConfig` 仅保存用户意图。内核运行期间，协调器每 5 秒、在唤醒/网络变化事件以及每次开启/关闭/应用系统代理（无论成功或失败）后回读 OS 代理，与系统代理守护是否开启无关；守护仅决定是否按其自身间隔重新应用漂移。守护关闭时若 OS 代理被外部修改，Verve 放弃接管标记，停止内核时不会覆盖更新的设置。TUN 通过 Mihomo `GET /configs`（`tun.enable`，设备创建失败时 Mihomo 会将其复位）确认：内核启动后（最多轮询 5 秒）、每次重载后以及按同一回读节奏确认；设备未就绪时开关保持关闭，`last_error` 给出可操作提示（需要特权服务/管理员权限，或网卡冲突），显式开启 TUN 的请求返回 `CoreError::TunUnavailable`、回滚 TUN 意图，且不会执行“开启 TUN 时自动关闭系统代理”。OS 代理无法表达的自定义绕过条目通过 `RuntimeSlice::sysproxy_bypass_dropped` 发布并以警告呈现，而不是静默消失。变更成功后（重载、选择节点、取消固定、更新 Provider）的代理拓扑刷新失败仅记录警告，绝不回滚内核已应用的设置。
 - **事务式网络、TUN 与服务控制**：内核未运行时拒绝 `SetSystemProxy(true)`（`KernelError::NotRunning`）；Windows 启用 TUN 严格校验 `(service_mode_enabled && service_ready)` 或进程提权（服务就绪时自动从直连升级为服务模式），切换后刷新系统 DNS 缓存并在出错时原子回滚；切换服务模式前先探测服务连通性与版本兼容性，失败时自动回滚回直连模式；全局覆写与快捷规则先编译预检并重载成功后再写入 `settings.toml`；`OsEvent::SessionEnding` 触发带 `2s` 硬超时的注销/关机清理。
 - **双域配置隔离与版本迁移 (`verve-config`)**：
   - **可同步域 (`SyncableConfig`, `settings.toml`)**：代理策略（含默认绕过列表、系统代理守卫、TUN/系统代理互斥策略）、DNS 覆写策略、订阅与覆写源文件及官网链接、外观/语言/热键偏好。备份与 WebDAV 仅同步此域，杜绝跨操作系统本机配置污染。
