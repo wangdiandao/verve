@@ -1,0 +1,781 @@
+//! Headless integration tests for kernel runtime resilience:
+//! - automatic crash restart with bounded backoff (sysproxy restored while down, re-applied after)
+//! - settings changes applied through `PATCH /configs` with reload fallback
+//! - System Proxy Guard contention backoff and user resume
+//! - privileged service maintenance guard (install/repair without a crash storm)
+//! - first-start geo database download from a local mirror
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use verve_compiler::CompilerPipeline;
+use verve_config::ConfigManager;
+use verve_core::{
+    AppCoordinator, AppSnapshot, CoordinatorConfig, CoordinatorHandle, CoreError, GeoDataState,
+    KernelRecoveryState, ServiceControlAction, ServiceControlBackend,
+};
+use verve_kernel::{
+    ConfigDiagnostic, DaemonIpcSupervisor, KernelCapabilities, KernelError, KernelSupervisor,
+    ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel, ProxyNode, ProxyTopology,
+    RemoteKernelStatus, RemoteServiceInfo, RuleSnapshot, ServiceIpcClient, StagedRuntimePaths,
+    TelemetryKind, TelemetryStream,
+};
+use verve_protocol::{PROTOCOL_VERSION, default_feature_flags};
+use verve_sys::{InMemorySystemProxyBackend, SystemProxySnapshot};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct KernelState {
+    reloads: AtomicUsize,
+    patches: Mutex<Vec<serde_json::Value>>,
+    fail_patch: AtomicBool,
+    /// The fake service whose "kernel" answers the control plane only while it runs.
+    service: Mutex<Option<Arc<FakeService>>>,
+}
+
+#[derive(Clone, Default)]
+struct TestKernel {
+    state: Arc<KernelState>,
+}
+
+impl ProxyKernel for TestKernel {
+    fn capabilities(&self) -> KernelCapabilities {
+        KernelCapabilities::default()
+    }
+
+    async fn fetch_version(&self) -> Result<Option<String>, KernelError> {
+        let service = self.state.service.lock().unwrap().clone();
+        if service.is_some_and(|s| !s.running.load(Ordering::SeqCst)) {
+            return Err(KernelError::Timeout);
+        }
+        Ok(Some("Mihomo Meta v1.19.2".into()))
+    }
+
+    async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+        Ok(())
+    }
+
+    async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+        self.state.reloads.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn patch_config(&self, patch: &serde_json::Value) -> Result<(), KernelError> {
+        if self.state.fail_patch.load(Ordering::SeqCst) {
+            return Err(KernelError::Protocol("simulated PATCH failure".into()));
+        }
+        self.state.patches.lock().unwrap().push(patch.clone());
+        Ok(())
+    }
+
+    async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "node-a".into(),
+            ProxyNode {
+                name: "node-a".into(),
+                protocol: "ss".into(),
+                udp: true,
+                latest_delay_ms: None,
+                alive: true,
+            },
+        );
+        Ok(ProxyTopology {
+            groups: vec![ProxyGroup {
+                name: "Proxy".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("node-a".into()),
+                fixed: None,
+                all: vec!["node-a".into()],
+                hidden: false,
+            }],
+            nodes,
+        })
+    }
+
+    async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn test_delay(
+        &self,
+        _name: &str,
+        _url: &str,
+        _timeout: Duration,
+    ) -> Result<u16, KernelError> {
+        Ok(10)
+    }
+
+    async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+        Ok(RuleSnapshot::default())
+    }
+
+    async fn update_provider(&self, _kind: ProviderKind, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn open_telemetry(&self, _kind: TelemetryKind) -> Result<TelemetryStream, KernelError> {
+        Ok(Box::pin(futures_util::stream::pending()))
+    }
+}
+
+/// Fake privileged service: the "kernel" is just a running flag plus a PID counter.
+struct FakeService {
+    running: AtomicBool,
+    available: AtomicBool,
+    fail_start: AtomicBool,
+    pid: AtomicU32,
+    starts: AtomicUsize,
+}
+
+impl Default for FakeService {
+    fn default() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            available: AtomicBool::new(true),
+            fail_start: AtomicBool::new(false),
+            pid: AtomicU32::new(9000),
+            starts: AtomicUsize::new(0),
+        }
+    }
+}
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T, KernelError>> + Send + 'a>>;
+
+impl ServiceIpcClient for FakeService {
+    fn start_remote<'a>(
+        &'a self,
+        _kernel_id: &'a str,
+        _bin_path: &'a Path,
+        _work_dir: &'a Path,
+        _config_path: &'a Path,
+        _ctrl_endpoint: &'a str,
+    ) -> BoxFut<'a, u32> {
+        Box::pin(async move {
+            if !self.available.load(Ordering::SeqCst) {
+                return Err(KernelError::ServiceUnavailable);
+            }
+            if self.fail_start.load(Ordering::SeqCst) {
+                return Err(KernelError::Protocol("SpawnFailed: simulated".into()));
+            }
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.running.store(true, Ordering::SeqCst);
+            Ok(self.pid.fetch_add(1, Ordering::SeqCst) + 1)
+        })
+    }
+
+    fn stop_remote<'a>(&'a self) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn query_remote_status<'a>(&'a self) -> BoxFut<'a, RemoteKernelStatus> {
+        Box::pin(async move {
+            if !self.available.load(Ordering::SeqCst) {
+                return Err(KernelError::ServiceUnavailable);
+            }
+            let running = self.running.load(Ordering::SeqCst);
+            Ok(RemoteKernelStatus {
+                running,
+                pid: running.then(|| self.pid.load(Ordering::SeqCst)),
+                ctrl_endpoint: None,
+            })
+        })
+    }
+
+    fn read_remote_stderr_tail<'a>(&'a self, _max_lines: usize) -> BoxFut<'a, Vec<String>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn stage_runtime<'a>(
+        &'a self,
+        _config_path: &'a Path,
+        _work_dir: &'a Path,
+    ) -> BoxFut<'a, Option<StagedRuntimePaths>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn restart_remote<'a>(&'a self, _config_path: Option<&'a Path>) -> BoxFut<'a, u32> {
+        Box::pin(async move {
+            self.running.store(true, Ordering::SeqCst);
+            Ok(self.pid.fetch_add(1, Ordering::SeqCst) + 1)
+        })
+    }
+
+    fn query_remote_service_info<'a>(&'a self) -> BoxFut<'a, RemoteServiceInfo> {
+        Box::pin(async move {
+            let status = self.query_remote_status().await?;
+            Ok(RemoteServiceInfo {
+                status,
+                protocol_version: Some(PROTOCOL_VERSION),
+                service_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                supports_stage_runtime: false,
+                supports_graceful_stop: true,
+                feature_flags: default_feature_flags(),
+                last_exit_reason: None,
+                restart_count: 0,
+                staged_config_path: None,
+            })
+        })
+    }
+}
+
+/// Service installer that stops the service (and its kernel) for a while, like a repair does.
+struct RepairingInstaller {
+    service: Arc<FakeService>,
+    sysproxy: InMemorySystemProxyBackend,
+    downtime: Duration,
+    sysproxy_kept_during_install: Arc<AtomicBool>,
+}
+
+impl ServiceControlBackend for RepairingInstaller {
+    fn install_service<'a>(
+        &'a self,
+        _trusted_dirs: &'a [PathBuf],
+    ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.service.running.store(false, Ordering::SeqCst);
+            self.service.available.store(false, Ordering::SeqCst);
+            tokio::time::sleep(self.downtime).await;
+            self.sysproxy_kept_during_install
+                .store(self.sysproxy.snapshot().enable, Ordering::SeqCst);
+            self.service.available.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn uninstall_service<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    runtime_dir: PathBuf,
+    handle: CoordinatorHandle<TestKernel>,
+    kernel: TestKernel,
+    service: Arc<FakeService>,
+    sysproxy: InMemorySystemProxyBackend,
+}
+
+fn spawn_service_mode(
+    profile_yaml: &str,
+    customize: impl FnOnce(&mut CoordinatorConfig, &Arc<FakeService>, &InMemorySystemProxyBackend),
+) -> (Harness, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("dummy-mihomo.bin");
+    std::fs::write(&bin, b"dummy").expect("write dummy bin");
+    let service = Arc::new(FakeService::default());
+    let kernel = TestKernel::default();
+    *kernel.state.service.lock().unwrap() = Some(Arc::clone(&service));
+    let sysproxy = InMemorySystemProxyBackend::new(SystemProxySnapshot::default());
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut local = cfg_mgr.load_local().expect("load local");
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).expect("save local");
+    let runtime_dir = cfg_mgr.runtime_dir();
+
+    let mut config = CoordinatorConfig {
+        kernel_binary_path: Some(bin),
+        kernel_watchdog_interval: Duration::from_millis(20),
+        crash_restart_base_delay: Duration::from_millis(40),
+        service_ipc_client: Some(Arc::clone(&service) as Arc<dyn ServiceIpcClient>),
+        system_proxy_backend: Some(Arc::new(sysproxy.clone())),
+        ..Default::default()
+    };
+    customize(&mut config, &service, &sysproxy);
+
+    let handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&service) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://runtime-resilience",
+        )),
+        Arc::new(kernel.clone()),
+        config,
+    )
+    .expect("spawn coordinator");
+
+    (
+        Harness {
+            _dir: dir,
+            runtime_dir,
+            handle,
+            kernel,
+            service,
+            sysproxy,
+        },
+        profile_yaml.to_owned(),
+    )
+}
+
+impl Harness {
+    async fn activate(&self, yaml: &str) {
+        self.handle
+            .bus()
+            .import_local_profile("p1", "P1", yaml, None)
+            .await
+            .expect("import profile");
+        self.handle
+            .bus()
+            .activate_profile("p1")
+            .await
+            .expect("activate profile");
+    }
+
+    async fn wait_for(&self, what: &str, cond: impl Fn(&AppSnapshot) -> bool) -> Arc<AppSnapshot> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snap = self.handle.snapshot();
+            if cond(&snap) {
+                return snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: runtime = {:?}",
+                snap.runtime
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+const SIMPLE_PROFILE: &str = "rules:\n  - MATCH,DIRECT\n";
+
+#[tokio::test]
+async fn crashed_kernel_restarts_with_backoff_and_gives_up_after_repeated_crashes() {
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |_, _, _| {});
+    h.activate(&yaml).await;
+    let first_pid = h.handle.bus().start_kernel().await.expect("start kernel");
+    h.handle
+        .bus()
+        .set_system_proxy(true)
+        .await
+        .expect("sysproxy");
+    assert!(h.sysproxy.snapshot().enable);
+
+    // Crash #1: the OS proxy is restored while the kernel is down, a restart is scheduled.
+    h.service.running.store(false, Ordering::SeqCst);
+    let down = h
+        .wait_for("kernel loss", |s| !s.runtime.kernel_running)
+        .await;
+    assert!(
+        matches!(
+            down.runtime.kernel_recovery,
+            KernelRecoveryState::Restarting { attempt: 1, .. }
+        ),
+        "{:?}",
+        down.runtime.kernel_recovery
+    );
+    assert!(
+        !h.sysproxy.snapshot().enable,
+        "OS proxy restored while down"
+    );
+    assert!(down.settings.syncable.system_proxy_enabled, "intent kept");
+
+    // The automatic restart brings the kernel and the system proxy back.
+    let back = h
+        .wait_for("automatic restart", |s| s.runtime.kernel_running)
+        .await;
+    assert_ne!(back.runtime.kernel_pid, Some(first_pid));
+    assert_eq!(back.runtime.kernel_recovery, KernelRecoveryState::Idle);
+    assert!(h.sysproxy.snapshot().enable, "system proxy re-applied");
+
+    // Crash again while restarts keep failing: give up after more than three crashes.
+    h.service.fail_start.store(true, Ordering::SeqCst);
+    h.service.running.store(false, Ordering::SeqCst);
+    let gave_up = h
+        .wait_for("give up", |s| {
+            matches!(
+                s.runtime.kernel_recovery,
+                KernelRecoveryState::GaveUp { .. }
+            )
+        })
+        .await;
+    assert!(!gave_up.runtime.kernel_running);
+    assert!(
+        gave_up
+            .runtime
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("automatic restart stopped")),
+        "{:?}",
+        gave_up.runtime.last_error
+    );
+    assert!(!h.sysproxy.snapshot().enable);
+    let starts_after_give_up = h.service.starts.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !h.handle.snapshot().runtime.kernel_running,
+        "no more retries"
+    );
+
+    // A manual start resets the crash budget.
+    h.service.fail_start.store(false, Ordering::SeqCst);
+    h.handle.bus().start_kernel().await.expect("manual start");
+    let snap = h.handle.snapshot();
+    assert!(snap.runtime.kernel_running);
+    assert_eq!(snap.runtime.kernel_recovery, KernelRecoveryState::Idle);
+    assert_eq!(
+        h.service.starts.load(Ordering::SeqCst),
+        starts_after_give_up + 1
+    );
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn manual_stop_cancels_a_pending_crash_restart() {
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |config, _, _| {
+        config.crash_restart_base_delay = Duration::from_millis(500);
+    });
+    h.activate(&yaml).await;
+    h.handle.bus().start_kernel().await.expect("start kernel");
+    h.service.running.store(false, Ordering::SeqCst);
+    h.wait_for("restart scheduled", |s| {
+        matches!(
+            s.runtime.kernel_recovery,
+            KernelRecoveryState::Restarting { .. }
+        )
+    })
+    .await;
+
+    h.handle.bus().stop_kernel().await.expect("stop");
+    let starts = h.service.starts.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let snap = h.handle.snapshot();
+    assert!(!snap.runtime.kernel_running);
+    assert_eq!(snap.runtime.kernel_recovery, KernelRecoveryState::Idle);
+    assert_eq!(h.service.starts.load(Ordering::SeqCst), starts);
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn settings_changes_patch_in_place_and_fall_back_to_reload() {
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |_, _, _| {});
+    h.activate(&yaml).await;
+    h.handle.bus().start_kernel().await.expect("start kernel");
+    let reloads = || h.kernel.state.reloads.load(Ordering::SeqCst);
+    let base_reloads = reloads();
+
+    // Port + LAN change: PATCH only, no reload.
+    h.handle
+        .bus()
+        .update_network_settings(17_999, true, false, Vec::new())
+        .await
+        .expect("network settings");
+    {
+        let patches = h.kernel.state.patches.lock().unwrap();
+        let last = patches.last().expect("a PATCH was sent");
+        assert_eq!(last["mixed-port"], 17_999);
+        assert_eq!(last["allow-lan"], true);
+    }
+    assert_eq!(reloads(), base_reloads, "patchable change must not reload");
+    let active = std::fs::read_to_string(h.runtime_dir.join("active.yaml")).unwrap();
+    assert!(active.contains("17999"), "active.yaml stays committed");
+
+    // Log level change: PATCH.
+    let settings = h.handle.snapshot().settings.syncable.clone();
+    h.handle
+        .bus()
+        .update_kernel_settings(
+            "debug",
+            settings.unified_delay,
+            settings.auto_close_connections,
+            settings.default_delay_test_url.clone(),
+            settings.default_delay_test_timeout_ms,
+        )
+        .await
+        .expect("kernel settings");
+    assert_eq!(
+        h.kernel.state.patches.lock().unwrap().last().unwrap()["log-level"],
+        "debug"
+    );
+    assert_eq!(reloads(), base_reloads);
+
+    // A failing PATCH falls back to the transactional reload.
+    h.kernel.state.fail_patch.store(true, Ordering::SeqCst);
+    h.handle
+        .bus()
+        .update_network_settings(17_998, true, false, Vec::new())
+        .await
+        .expect("network settings with fallback");
+    assert_eq!(reloads(), base_reloads + 1);
+    h.kernel.state.fail_patch.store(false, Ordering::SeqCst);
+
+    // DNS is not patchable: full reload.
+    let mut dns = h.handle.snapshot().settings.syncable.dns.clone();
+    dns.enabled = !dns.enabled;
+    h.handle.bus().update_dns_settings(dns).await.expect("dns");
+    assert_eq!(reloads(), base_reloads + 2);
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn sysproxy_guard_pauses_under_contention_and_resumes_on_toggle() {
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |config, _, _| {
+        config.sysproxy_guard_interval_override = Some(Duration::from_millis(20));
+    });
+    h.activate(&yaml).await;
+    h.handle.bus().start_kernel().await.expect("start kernel");
+    h.handle
+        .bus()
+        .set_system_proxy(true)
+        .await
+        .expect("sysproxy");
+
+    let foreign = SystemProxySnapshot {
+        enable: true,
+        host: "127.0.0.1".into(),
+        port: 10_809,
+        bypass: String::new(),
+    };
+    use verve_sys::SystemProxyBackend as _;
+    let mut changes = 0;
+    while changes < 10 {
+        h.sysproxy.apply(&foreign).unwrap();
+        changes += 1;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if h.handle.snapshot().runtime.sysproxy_guard_paused {
+                break;
+            }
+            if h.sysproxy.snapshot().port != foreign.port {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guard neither re-applied nor paused"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if h.handle.snapshot().runtime.sysproxy_guard_paused {
+            break;
+        }
+    }
+    assert_eq!(
+        changes, 6,
+        "guard pauses on the sixth change within a minute"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        h.sysproxy.snapshot(),
+        foreign,
+        "a paused guard leaves the other application's proxy alone"
+    );
+    assert!(h.handle.snapshot().settings.syncable.system_proxy_enabled);
+
+    // Toggling System Proxy is the explicit decision that resumes the guard.
+    h.handle
+        .bus()
+        .set_system_proxy(true)
+        .await
+        .expect("re-take");
+    let snap = h.handle.snapshot();
+    assert!(!snap.runtime.sysproxy_guard_paused);
+    assert!(snap.runtime.system_proxy_enabled);
+    assert_ne!(h.sysproxy.snapshot().port, foreign.port);
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn service_repair_is_not_a_crash_and_restarts_the_kernel() {
+    let kept = Arc::new(AtomicBool::new(false));
+    let kept_for_backend = Arc::clone(&kept);
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, move |config, service, sysproxy| {
+        config.service_control_backend = Some(Arc::new(RepairingInstaller {
+            service: Arc::clone(service),
+            sysproxy: sysproxy.clone(),
+            downtime: Duration::from_millis(300),
+            sysproxy_kept_during_install: kept_for_backend,
+        }));
+    });
+    h.activate(&yaml).await;
+    let first_pid = h.handle.bus().start_kernel().await.expect("start kernel");
+    h.handle
+        .bus()
+        .set_system_proxy(true)
+        .await
+        .expect("sysproxy");
+
+    tokio::time::timeout(
+        WAIT,
+        h.handle.bus().service_action(ServiceControlAction::Install),
+    )
+    .await
+    .expect("install finishes")
+    .expect("install succeeds");
+
+    assert!(
+        kept.load(Ordering::SeqCst),
+        "the OS proxy must not be torn down while the service is being repaired"
+    );
+    let snap = h.handle.snapshot();
+    assert!(snap.runtime.kernel_running, "kernel restarted after repair");
+    assert_ne!(snap.runtime.kernel_pid, Some(first_pid));
+    assert_eq!(snap.runtime.kernel_recovery, KernelRecoveryState::Idle);
+    assert!(
+        snap.runtime.last_error.is_none(),
+        "{:?}",
+        snap.runtime.last_error
+    );
+    assert!(h.sysproxy.snapshot().enable);
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+async fn serve_routes(routes: HashMap<String, Vec<u8>>) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let routes = Arc::new(routes);
+    let task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let routes = Arc::clone(&routes);
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&req);
+                let path = text.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let (status, body) = match routes.get(&path) {
+                    Some(body) => ("200 OK", body.clone()),
+                    None => ("404 Not Found", Vec::new()),
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(&body);
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/geo"), task)
+}
+
+#[tokio::test]
+async fn missing_geo_databases_are_downloaded_before_the_first_start() {
+    let geosite = b"\x0a\x04\x0a\x02cn".to_vec();
+    let mut mmdb = vec![7_u8; 32];
+    mmdb.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/geo/geosite.dat.sha256sum".to_owned(),
+        format!("{}  geosite.dat\n", sha256_hex(&geosite)).into_bytes(),
+    );
+    routes.insert("/geo/geosite.dat".to_owned(), geosite.clone());
+    routes.insert(
+        "/geo/geoip.metadb.sha256sum".to_owned(),
+        format!("{}  geoip.metadb\n", sha256_hex(&mmdb)).into_bytes(),
+    );
+    routes.insert("/geo/geoip.metadb".to_owned(), mmdb.clone());
+    let (source, server) = serve_routes(routes).await;
+
+    let profile = "rules:\n  - GEOSITE,cn,DIRECT\n  - GEOIP,cn,DIRECT\n  - MATCH,DIRECT\n";
+    let (mut h, yaml) = spawn_service_mode(profile, move |config, _, _| {
+        config.geo_data_sources = vec![source];
+    });
+    h.activate(&yaml).await;
+
+    tokio::time::timeout(WAIT, h.handle.bus().start_kernel())
+        .await
+        .expect("start finishes")
+        .expect("start succeeds after geo download");
+
+    assert_eq!(
+        std::fs::read(h.runtime_dir.join("GeoSite.dat")).unwrap(),
+        geosite
+    );
+    assert_eq!(
+        std::fs::read(h.runtime_dir.join("Country.mmdb")).unwrap(),
+        mmdb
+    );
+    let snap = h.handle.snapshot();
+    assert!(snap.runtime.kernel_running);
+    assert_eq!(snap.runtime.geo_data, GeoDataState::Idle);
+
+    h.handle.shutdown().await.expect("shutdown");
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_geo_download_is_surfaced_but_does_not_block_the_start() {
+    let (source, server) = serve_routes(HashMap::new()).await;
+    let profile = "rules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n";
+    let (mut h, yaml) = spawn_service_mode(profile, move |config, _, _| {
+        config.geo_data_sources = vec![source];
+    });
+    h.activate(&yaml).await;
+
+    let mut dirty = h.handle.snapshots().subscribe();
+    let watcher = tokio::spawn({
+        let snapshots = Arc::clone(h.handle.snapshots());
+        async move {
+            let mut saw_failure = false;
+            while let Ok(_event) = dirty.recv().await {
+                if matches!(
+                    snapshots.snapshot().runtime.geo_data,
+                    GeoDataState::Failed { .. }
+                ) {
+                    saw_failure = true;
+                    break;
+                }
+            }
+            saw_failure
+        }
+    });
+
+    tokio::time::timeout(WAIT, h.handle.bus().start_kernel())
+        .await
+        .expect("start finishes")
+        .expect("the kernel still starts (it can fetch geo data itself)");
+    assert!(
+        tokio::time::timeout(WAIT, watcher)
+            .await
+            .expect("watcher")
+            .expect("join"),
+        "the geo download failure must be published"
+    );
+    assert!(!h.runtime_dir.join("GeoSite.dat").exists());
+
+    h.handle.shutdown().await.expect("shutdown");
+    server.abort();
+}

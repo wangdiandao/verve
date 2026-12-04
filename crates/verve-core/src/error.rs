@@ -58,6 +58,10 @@ pub enum CoreError {
     #[error("subscription error: {0}")]
     Subscription(String),
 
+    /// Geo database (GeoIP / GeoSite / ASN) download or verification failed.
+    #[error("geo data error: {0}")]
+    GeoData(String),
+
     /// Caller-supplied command parameter failed validation.
     #[error("invalid input: {0}")]
     InvalidInput(String),

@@ -14,6 +14,7 @@ use verve_kernel::{
 };
 use verve_kernel_mihomo::MihomoBinaryResolution;
 
+use crate::geo::GeoDataState;
 use crate::service_ipc::ServiceErrorKind;
 use crate::updater::UpdateRuntimeState;
 
@@ -90,6 +91,34 @@ pub enum ServiceStatus {
     },
 }
 
+/// Automatic crash-recovery state of the supervised kernel after an unexpected exit.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KernelRecoveryState {
+    /// No crash recovery is pending.
+    #[default]
+    Idle,
+    /// The kernel exited unexpectedly and an automatic restart is scheduled.
+    Restarting {
+        /// One-based restart attempt within the current crash window.
+        attempt: u32,
+        /// Maximum automatic restarts within the crash window before giving up.
+        max_attempts: u32,
+        /// Unix timestamp (seconds) when the restart is attempted.
+        retry_at_unix_secs: i64,
+        /// Why the kernel was lost.
+        reason: String,
+    },
+    /// The kernel crashed too often within the crash window; automatic restarts stopped until
+    /// the user starts the kernel again or changes the configuration.
+    GaveUp {
+        /// Crashes counted within the crash window.
+        crashes: u32,
+        /// Why the kernel was lost the last time.
+        reason: String,
+    },
+}
+
 /// Runtime kernel status, routing mode, and active endpoint summary slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSlice {
@@ -150,6 +179,16 @@ pub struct RuntimeSlice {
     /// In-app release update check, download progress, and installer readiness state.
     #[serde(default)]
     pub update: UpdateRuntimeState,
+    /// Automatic restart state after an unexpected kernel exit.
+    #[serde(default)]
+    pub kernel_recovery: KernelRecoveryState,
+    /// `true` when the System Proxy Guard stopped re-applying Verve's takeover because another
+    /// application kept changing the OS proxy; toggling System Proxy resumes it.
+    #[serde(default)]
+    pub sysproxy_guard_paused: bool,
+    /// First-start geo database download progress or failure.
+    #[serde(default)]
+    pub geo_data: GeoDataState,
     /// Most recent runtime/lifecycle error message, if any.
     pub last_error: Option<String>,
 }
@@ -180,6 +219,9 @@ impl Default for RuntimeSlice {
             service_restart_count: 0,
             kernel_binary: MihomoBinaryResolution::NotFound,
             update: UpdateRuntimeState::default(),
+            kernel_recovery: KernelRecoveryState::Idle,
+            sysproxy_guard_paused: false,
+            geo_data: GeoDataState::Idle,
             last_error: None,
         }
     }

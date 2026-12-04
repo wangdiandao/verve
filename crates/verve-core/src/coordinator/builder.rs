@@ -41,6 +41,7 @@ const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_COMMAND_BUFFER_CAPACITY: usize = 64;
 const DEFAULT_KERNEL_WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_CRASH_RESTART_BASE_DELAY: Duration = Duration::from_secs(1);
 
 /// Callback invoked when `local.mihomo_binary_path` or discovered kernel binary path updates.
 pub type BinaryPathUpdater = Arc<dyn Fn(PathBuf) + Send + Sync>;
@@ -85,6 +86,14 @@ pub struct CoordinatorConfig {
     pub kernel_watchdog_interval: Duration,
     /// Optional override for System Proxy Guard check interval (primarily for fast tests).
     pub sysproxy_guard_interval_override: Option<Duration>,
+    /// First automatic restart delay after an unexpected kernel exit; later attempts double it
+    /// (1 s, 2 s, 4 s by default) until more than three crashes within 60 s stop the retries.
+    pub crash_restart_base_delay: Duration,
+    /// Release base URLs tried in order when downloading geo databases missing before the first
+    /// kernel start. Empty (the [`CoordinatorConfig::default`]) disables the download so headless
+    /// tests never touch the network; [`MihomoCoordinatorBuilder`] uses
+    /// [`crate::DEFAULT_GEO_DATA_SOURCES`].
+    pub geo_data_sources: Vec<String>,
     /// Optional callback notified whenever the resolved Mihomo executable path changes.
     pub binary_path_updater: Option<BinaryPathUpdater>,
     /// Optional override backend for OS system proxy takeover (defaults to [`OsSystemProxyBackend`]
@@ -157,6 +166,8 @@ impl fmt::Debug for CoordinatorConfig {
                 "sysproxy_guard_interval_override",
                 &self.sysproxy_guard_interval_override,
             )
+            .field("crash_restart_base_delay", &self.crash_restart_base_delay)
+            .field("geo_data_sources", &self.geo_data_sources)
             .field(
                 "has_binary_path_updater",
                 &self.binary_path_updater.is_some(),
@@ -209,6 +220,8 @@ impl Default for CoordinatorConfig {
             precheck_mixed_port: false,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
             sysproxy_guard_interval_override: None,
+            crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
+            geo_data_sources: Vec::new(),
             binary_path_updater: None,
             system_proxy_backend: None,
             service_ipc_client: None,
@@ -333,6 +346,7 @@ pub struct MihomoCoordinatorBuilder {
     auto_check_updates_on_boot: bool,
     precheck_mixed_port: bool,
     kernel_watchdog_interval: Duration,
+    geo_data_sources: Vec<String>,
     system_proxy_backend: Option<Arc<dyn SystemProxyBackend>>,
     service_ipc_client: Option<Arc<dyn ServiceIpcClient>>,
     subscription_fetcher: Option<Arc<dyn SubscriptionFetcher>>,
@@ -366,6 +380,10 @@ impl MihomoCoordinatorBuilder {
             auto_check_updates_on_boot: false,
             precheck_mixed_port: true,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
+            geo_data_sources: crate::geo::DEFAULT_GEO_DATA_SOURCES
+                .iter()
+                .map(|source| (*source).to_owned())
+                .collect(),
             system_proxy_backend: None,
             service_ipc_client: None,
             subscription_fetcher: None,
@@ -461,6 +479,13 @@ impl MihomoCoordinatorBuilder {
     /// Sets the live kernel crash watchdog polling interval.
     pub fn kernel_watchdog_interval(mut self, interval: Duration) -> Self {
         self.kernel_watchdog_interval = interval;
+        self
+    }
+
+    /// Overrides the geo database release mirrors used before the first kernel start (an empty
+    /// list disables the download and lets Mihomo fetch missing databases itself).
+    pub fn geo_data_sources(mut self, sources: Vec<String>) -> Self {
+        self.geo_data_sources = sources;
         self
     }
 
@@ -590,6 +615,8 @@ impl MihomoCoordinatorBuilder {
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
+            crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
+            geo_data_sources: self.geo_data_sources,
             binary_path_updater: None,
             system_proxy_backend: self.system_proxy_backend,
             service_ipc_client: self.service_ipc_client,
@@ -676,6 +703,8 @@ impl MihomoCoordinatorBuilder {
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
+            crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
+            geo_data_sources: self.geo_data_sources,
             binary_path_updater: Some(binary_path_updater),
             system_proxy_backend: self.system_proxy_backend,
             service_ipc_client: self.service_ipc_client,

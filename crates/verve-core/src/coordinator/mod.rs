@@ -1,6 +1,8 @@
 //! Single-writer CQRS [`AppCoordinator`], [`MihomoCoordinatorBuilder`], and domain handlers.
 
+mod apply;
 mod builder;
+mod geodata;
 mod hotkeys;
 mod lifecycle;
 mod maintenance;
@@ -8,8 +10,9 @@ mod network;
 mod overrides;
 mod profiles;
 mod proxies;
+mod recovery;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,9 +30,11 @@ use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, Sys
 use crate::commands::{AppCommand, BatchDelayResults, BatchRefreshResult, CommandBus};
 use crate::error::CoreError;
 use crate::exit_ip::{ExitIpLookup, ReqwestExitIpLookup};
+use crate::geo::{GeoDataDownloader, GeoDataState};
 use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend, ServiceErrorKind};
 use crate::snapshot::{
-    AppSnapshot, ProfilesSlice, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore,
+    AppSnapshot, KernelRecoveryState, ProfilesSlice, RuntimeSlice, ServiceStatus, SettingsSlice,
+    SnapshotStore,
 };
 use crate::subscription::{
     FetchedSubscriptionDetails, ReqwestSubscriptionFetcher, SubscriptionFetcher,
@@ -100,7 +105,12 @@ pub(super) enum InternalEvent {
     ServiceActionCompleted {
         result: Result<ServiceStatus, CoreError>,
         probe: Option<ServiceProbeResult>,
+        /// `true` for install/repair/uninstall completions that end service maintenance.
+        ends_maintenance: bool,
         reply: Option<oneshot::Sender<Result<ServiceStatus, CoreError>>>,
+    },
+    GeoDataPrepared {
+        result: Result<usize, CoreError>,
     },
     WebDavBackup {
         result: Result<BackupMeta, CoreError>,
@@ -150,6 +160,21 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) last_auto_update_check_unix_secs: Option<i64>,
     pub(super) last_sysproxy_guard_check: Instant,
     pub(super) last_runtime_readback: Instant,
+    /// Recent times the System Proxy Guard found the OS proxy changed away from Verve.
+    pub(super) sysproxy_guard_tampers: VecDeque<Instant>,
+    /// Whether the guard stopped re-applying because of repeated external changes.
+    pub(super) sysproxy_guard_paused: bool,
+    /// Unexpected kernel exits inside the crash window.
+    pub(super) crash_tracker: recovery::CrashTracker,
+    /// When the next automatic crash restart is due, if one is scheduled.
+    pub(super) crash_restart_due: Option<tokio::time::Instant>,
+    /// In-flight privileged service install/repair/uninstall.
+    pub(super) service_maintenance: Option<recovery::ServiceMaintenance>,
+    /// First-start geo database downloader (`None` disables the gate).
+    pub(super) geo_downloader: Option<Arc<GeoDataDownloader>>,
+    pub(super) geo_download_in_flight: bool,
+    /// User-initiated starts waiting for the geo database download.
+    pub(super) deferred_starts: Vec<recovery::DeferredStart>,
     /// Minimum severity currently requested by the kernel `/logs` telemetry stream.
     pub(super) log_stream_level: LogLevel,
     pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
@@ -226,6 +251,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .clone()
             .unwrap_or_else(|| Arc::new(ReqwestExitIpLookup::default()));
         let os_events = config.os_events.clone();
+        let geo_downloader = if config.geo_data_sources.is_empty() {
+            None
+        } else {
+            match GeoDataDownloader::new(config.geo_data_sources.clone()) {
+                Ok(downloader) => Some(Arc::new(downloader)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "geo data downloader unavailable");
+                    None
+                }
+            }
+        };
 
         if syncable.external_controller.enabled && !syncable.external_controller.secret.is_empty() {
             kernel.set_secret(Some(syncable.external_controller.secret.clone()));
@@ -290,6 +326,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 service_restart_count: 0,
                 kernel_binary: initial_kernel_binary,
                 update: UpdateRuntimeState::default(),
+                kernel_recovery: KernelRecoveryState::Idle,
+                sysproxy_guard_paused: false,
+                geo_data: GeoDataState::Idle,
                 last_error: None,
             }),
             profiles: Arc::new(ProfilesSlice {
@@ -358,6 +397,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             last_auto_update_check_unix_secs: None,
             last_sysproxy_guard_check: Instant::now(),
             last_runtime_readback: Instant::now(),
+            sysproxy_guard_tampers: VecDeque::new(),
+            sysproxy_guard_paused: false,
+            crash_tracker: recovery::CrashTracker::default(),
+            crash_restart_due: None,
+            service_maintenance: None,
+            geo_downloader,
+            geo_download_in_flight: false,
+            deferred_starts: Vec::new(),
             log_stream_level,
             internal_tx,
             shutdown_token: CancellationToken::new(),
@@ -402,12 +449,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             });
         }
 
-        if self.config.auto_start_on_boot
-            && let Err(err) = self.handle_bootstrap_runtime().await
-        {
-            tracing::warn!(error = %err, "automatic startup runtime bootstrap failed");
-            let msg = err.to_string();
-            self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+        if self.config.auto_start_on_boot {
+            self.start_with_geo_gate(recovery::DeferredStart::Bootstrap(None))
+                .await;
         }
 
         self.cleanup_stale_update_installers();
@@ -468,6 +512,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             os_rx = None;
                         }
                     }
+                }
+                () = sleep_until_optional(self.crash_restart_due), if self.crash_restart_due.is_some() => {
+                    self.run_scheduled_crash_restart().await;
+                    self.sync_log_stream_level();
                 }
                 _ = watchdog_tick.tick() => {
                     self.check_kernel_liveness().await;
@@ -537,6 +585,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             InternalEvent::ServiceActionCompleted {
                 result,
                 probe,
+                ends_maintenance,
                 reply,
             } => {
                 if let Some(probe) = probe {
@@ -550,7 +599,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         runtime.last_error = Some(msg);
                     });
                 }
+                if ends_maintenance {
+                    self.finish_service_maintenance().await;
+                }
                 send_reply("service_action", reply, result);
+            }
+            InternalEvent::GeoDataPrepared { result } => {
+                self.finish_geo_download(result).await;
             }
             InternalEvent::WebDavBackup { result, reply } => {
                 if result.is_ok() {
@@ -693,6 +748,13 @@ pub(super) fn send_reply<T>(
                 tracing::warn!(action, error = %err, "fire-and-forget coordinator command failed");
             }
         }
+    }
+}
+
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

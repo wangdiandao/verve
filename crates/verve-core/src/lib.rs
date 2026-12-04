@@ -6,6 +6,7 @@ mod diagnostics;
 mod dynamic_kernel;
 mod error;
 mod exit_ip;
+mod geo;
 mod service_ipc;
 mod snapshot;
 mod subscription;
@@ -28,15 +29,20 @@ pub use exit_ip::{
     DEFAULT_EXIT_IP_ENDPOINTS, ExitIpInfo, ExitIpLookup, ReqwestExitIpLookup, StaticExitIpLookup,
     parse_exit_ip_json,
 };
+pub use geo::{
+    DEFAULT_GEO_DATA_SOURCES, GEO_ASN_MMDB, GEO_COUNTRY_MMDB, GEO_GEOIP_DAT, GEO_GEOSITE_DAT,
+    GeoDataDownloader, GeoDataState, GeoFile, MAX_GEO_FILE_BYTES, all_geo_files_present,
+    geo_file_present, missing_geo_files, parse_sha256sum, required_geo_files,
+};
 pub use service_ipc::{
     DEFAULT_IPC_CONNECT_TIMEOUT, DEFAULT_IPC_FAST_READ_TIMEOUT, DEFAULT_IPC_MUTATION_READ_TIMEOUT,
     DEFAULT_IPC_WRITE_TIMEOUT, OsServiceControlBackend, ProtocolServiceIpcClient,
     ServiceControlBackend, ServiceErrorKind, default_service_ipc_endpoint,
 };
 pub use snapshot::{
-    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ProfileRefreshFailure, ProfilesSlice,
-    ProxiesSlice, Revision, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore,
-    TelemetrySlice,
+    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, KernelRecoveryState,
+    ProfileRefreshFailure, ProfilesSlice, ProxiesSlice, Revision, RuntimeSlice, ServiceStatus,
+    SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, FetchOptions, FetchedSubscription,
