@@ -72,6 +72,7 @@ cargo run -p verve-app
 - [文档索引](docs/index.zh.md)
 - [变更日志](CHANGELOG.md)
 - [贡献指南](CONTRIBUTING.zh.md)
+- [安全策略](SECURITY.md)
 
 ## 许可协议
 

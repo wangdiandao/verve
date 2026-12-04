@@ -72,6 +72,7 @@ See the [development guide](docs/development.md) for checks, tests and packaging
 - [Documentation index](docs/index.md)
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
 
 ## License
 

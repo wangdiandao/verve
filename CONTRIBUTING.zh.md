@@ -4,7 +4,8 @@
 
 ## Issue 与 PR
 
-- 提交前先搜索现有 Issue 和 PR。缺陷报告须包含最小复现步骤、操作系统与版本、内核版本以及预期与实际行为。功能提议须说明具体的日常使用场景，并对照[产品设计](docs/design.zh.md)说明其与精简定位的契合度。
+- 安全漏洞请按[安全策略](SECURITY.md)私下报告，不要提交公开 Issue。
+- 提交前先搜索现有 Issue 和 PR，并使用 Issue 模板。缺陷报告须包含最小复现步骤、操作系统与版本、内核版本以及预期与实际行为。功能提议须说明具体的日常使用场景，并对照[产品设计](docs/design.zh.md)说明其与精简定位的契合度。
 - 从最新 `main` 创建分支，使用 `<类型>/<简短主题>` 命名（如 `feat/mihomo-pipe`、`fix/sysproxy-restore`、`docs/release-policy`）。每个 PR 只聚焦一个问题并关联对应 Issue。详见[分支命名约定](docs/development.zh.md#contribution-workflow-and-branch-naming)。
 
 ## 范围与架构合规

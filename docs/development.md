@@ -75,7 +75,15 @@ Install [Rustup](https://rustup.rs/) matching the workspace toolchain pinned in 
 | macOS (Apple Silicon / x64) | Planned | Xcode Command Line Tools. |
 | Linux (Ubuntu 24.04 x64) | Planned | Standard Rust/C build essentials, Wayland/X11 development headers required by GPUI, and `dbus` / `libcap` tooling for tray/TUN checks. |
 
-When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main checkout's `target` directory to reuse incremental build artifacts.
+When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main checkout's `target` directory to reuse incremental build artifacts. When several worktrees build the same crate in turn, Cargo may reuse another branch's artifacts; if test results don't match your change, run `cargo clean -p <crate>` and verify again.
+
+<a id="safe-local-testing"></a>
+
+### Isolating local tests and runs
+
+- Set `VERVE_DRY_RUN_SYSPROXY=1` when running tests or a debug client so the system proxy and autostart use in-memory backends instead of changing the machine's real settings.
+- Run debug clients with `--data-dir <temp dir>` (or `VERVE_DATA_DIR`) instead of your everyday data directory.
+- Don't experiment with WinINET writes on a development machine: calling `InternetSetOptionW` with an unknown connection name writes the LAN settings. Verify system proxy behaviour through `InMemorySystemProxyBackend`.
 
 <a id="mihomo-sidecar"></a>
 
