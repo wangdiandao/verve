@@ -20,6 +20,9 @@ updates:
     ignore:
       # The GPUI stack is upgraded deliberately together with the toolchain.
       - dependency-name: 'gpui*'
+      # Major upgrades are breaking; they are done by hand in focused PRs.
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
