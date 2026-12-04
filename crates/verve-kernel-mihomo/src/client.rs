@@ -907,9 +907,6 @@ mod tests {
                 .send(Message::Text(r#"{"type":"info","payload":"hello"}"#.into()))
                 .await
                 .unwrap();
-            server_ws.send(Message::Close(None)).await.unwrap();
-            // Drain until the client acknowledges the close.
-            while let Some(Ok(_)) = server_ws.next().await {}
         });
 
         let mut stream = telemetry_stream_from_ws_with_timeouts(
@@ -930,6 +927,10 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
-        let _ = server_task.await;
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task must finish")
+            .expect("server task must not panic");
     }
 }
