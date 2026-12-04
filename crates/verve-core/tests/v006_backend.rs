@@ -376,7 +376,7 @@ async fn exit_ip_lookup_routes_by_kernel_and_mode_and_does_not_block_command_loo
     let config_manager = ConfigManager::open(dir.path()).expect("open config");
     let (fake_bin, ipc, supervisor) = enable_mock_service_mode(&config_manager, dir.path());
     let kernel = Arc::new(Mock006Kernel::new());
-    let exit_ip = Arc::new(RecordingExitIpLookup::new(Duration::from_millis(200)));
+    let exit_ip = Arc::new(RecordingExitIpLookup::new(Duration::from_millis(2_000)));
 
     let mut handle = AppCoordinator::spawn(
         config_manager,
@@ -403,7 +403,8 @@ async fn exit_ip_lookup_routes_by_kernel_and_mode_and_does_not_block_command_loo
     assert_eq!(direct_info.ip, "198.51.100.11");
 
     // 2. Non-blocking check: issue a slow LookupExitIp and immediately run SetConfirmOnExit
-    //    on the same CommandBus; SetConfirmOnExit must finish long before the 200ms lookup.
+    //    on the same CommandBus; SetConfirmOnExit must complete while the 2s lookup is still
+    //    in flight (asserted on ordering rather than wall-clock time so slow CI disks don't flake).
     let bus_for_lookup = handle.bus().clone();
     let slow_task = tokio::spawn(async move { bus_for_lookup.lookup_exit_ip().await });
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -414,8 +415,8 @@ async fn exit_ip_lookup_routes_by_kernel_and_mode_and_does_not_block_command_loo
         .await
         .expect("set_confirm_on_exit must not wait for slow exit ip lookup");
     assert!(
-        fast_start.elapsed() < Duration::from_millis(120),
-        "command loop was blocked by LookupExitIp: {:?}",
+        !slow_task.is_finished(),
+        "command loop was blocked by LookupExitIp: SetConfirmOnExit took {:?}",
         fast_start.elapsed()
     );
     assert!(handle.snapshot().settings.syncable.confirm_on_exit);
