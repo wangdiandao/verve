@@ -41,8 +41,12 @@ shell:
     stopped: "Stopped"
     fault: "Fault"
     repair_needed: "Service Needs Repair"
+    restarting: "Restarting (%{attempt}/%{max})"
+    geo_downloading: "Downloading geo data %{percent}%"
+    geo_failed: "Geo data download failed"
   runtime_alert:
     kernel_error_title: "Kernel / Runtime Error"
+    kernel_restarting_title: "Kernel exited unexpectedly, restarting automatically"
     service_repair_title: "Privileged Service Needs Repair"
     service_repair_fallback: "The privileged service is out of date or rejected the current kernel binary. Repair or reinstall the service to restore Service/TUN mode."
     restart_kernel: "Restart Kernel"
@@ -98,6 +102,7 @@ overview:
   system_proxy:
     title: "System Proxy"
     requires_kernel: "Start the kernel to enable System Proxy"
+    guard_paused: "Another app keeps changing the system proxy, so the guard is paused. Toggle System Proxy to take it back."
   tun:
     title: "TUN Mode"
   terminal_proxy:

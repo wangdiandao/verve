@@ -1,0 +1,76 @@
+//! Title-bar health indicator states for automatic crash recovery and the first-start geo
+//! database download.
+
+use verve_app::i18n::apply_locale;
+use verve_app::shell::window::resolve_health_indicator;
+use verve_core::{GeoDataState, KernelRecoveryState, RuntimeSlice};
+use verve_ui_kit::KernelHealthState;
+
+#[test]
+fn health_indicator_reflects_recovery_and_geo_download() {
+    apply_locale("en-US");
+
+    let restarting = RuntimeSlice {
+        kernel_recovery: KernelRecoveryState::Restarting {
+            attempt: 2,
+            max_attempts: 3,
+            retry_at_unix_secs: 0,
+            reason: "proxy kernel exited unexpectedly".into(),
+        },
+        last_error: Some("proxy kernel exited unexpectedly".into()),
+        ..RuntimeSlice::default()
+    };
+    let (state, label) = resolve_health_indicator(&restarting);
+    assert_eq!(state, KernelHealthState::Starting);
+    assert_eq!(label, "Restarting (2/3)");
+
+    let gave_up = RuntimeSlice {
+        kernel_recovery: KernelRecoveryState::GaveUp {
+            crashes: 4,
+            reason: "crash".into(),
+        },
+        last_error: Some("crash (automatic restart stopped)".into()),
+        ..RuntimeSlice::default()
+    };
+    assert_eq!(
+        resolve_health_indicator(&gave_up).0,
+        KernelHealthState::Fault
+    );
+
+    let downloading = RuntimeSlice {
+        geo_data: GeoDataState::Downloading {
+            file: "GeoSite.dat".into(),
+            index: 0,
+            count: 2,
+            received_bytes: 50,
+            total_bytes: Some(100),
+        },
+        ..RuntimeSlice::default()
+    };
+    let (state, label) = resolve_health_indicator(&downloading);
+    assert_eq!(state, KernelHealthState::Starting);
+    assert_eq!(label, "Downloading geo data 25%");
+
+    let geo_failed = RuntimeSlice {
+        geo_data: GeoDataState::Failed {
+            message: "GeoSite.dat: HTTP 404".into(),
+        },
+        ..RuntimeSlice::default()
+    };
+    let (state, label) = resolve_health_indicator(&geo_failed);
+    assert_eq!(state, KernelHealthState::Fault);
+    assert_eq!(label, "Geo data download failed");
+
+    let running = RuntimeSlice {
+        kernel_running: true,
+        ..RuntimeSlice::default()
+    };
+    assert_eq!(
+        resolve_health_indicator(&running).0,
+        KernelHealthState::Running
+    );
+    assert_eq!(
+        resolve_health_indicator(&RuntimeSlice::default()).0,
+        KernelHealthState::Stopped
+    );
+}

@@ -41,8 +41,12 @@ shell:
     stopped: "内核未运行"
     fault: "内核异常"
     repair_needed: "服务需修复"
+    restarting: "自动重启中 (%{attempt}/%{max})"
+    geo_downloading: "正在下载地理数据 %{percent}%"
+    geo_failed: "地理数据下载失败"
   runtime_alert:
     kernel_error_title: "内核 / 运行时错误"
+    kernel_restarting_title: "内核意外退出，正在自动重启"
     service_repair_title: "特权服务需要修复"
     service_repair_fallback: "特权服务版本不匹配或当前内核未通过校验，请修复或重新安装服务以恢复服务/TUN 模式。"
     restart_kernel: "重启内核"
@@ -98,6 +102,7 @@ overview:
   system_proxy:
     title: "系统代理"
     requires_kernel: "启动内核后方可开启系统代理"
+    guard_paused: "其他应用反复修改系统代理，守护已暂停。切换一次系统代理开关即可重新接管。"
   tun:
     title: "TUN 模式"
   terminal_proxy:
