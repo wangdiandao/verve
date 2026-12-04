@@ -375,7 +375,10 @@ async fn crashed_kernel_restarts_with_backoff_and_gives_up_after_repeated_crashe
     // Crash #1: the OS proxy is restored while the kernel is down, a restart is scheduled.
     h.service.running.store(false, Ordering::SeqCst);
     let down = h
-        .wait_for("kernel loss", |s| !s.runtime.kernel_running)
+        .wait_for("kernel loss with a scheduled restart", |s| {
+            !s.runtime.kernel_running
+                && !matches!(s.runtime.kernel_recovery, KernelRecoveryState::Idle)
+        })
         .await;
     assert!(
         matches!(
@@ -393,7 +396,9 @@ async fn crashed_kernel_restarts_with_backoff_and_gives_up_after_repeated_crashe
 
     // The automatic restart brings the kernel and the system proxy back.
     let back = h
-        .wait_for("automatic restart", |s| s.runtime.kernel_running)
+        .wait_for("automatic restart with system proxy re-applied", |s| {
+            s.runtime.kernel_running && s.runtime.system_proxy_enabled
+        })
         .await;
     assert_ne!(back.runtime.kernel_pid, Some(first_pid));
     assert_eq!(back.runtime.kernel_recovery, KernelRecoveryState::Idle);

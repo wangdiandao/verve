@@ -19,7 +19,7 @@ use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
 use crate::error::CoreError;
 use crate::service_ipc::ServiceErrorKind;
-use crate::snapshot::ServiceStatus;
+use crate::snapshot::{KernelRecoveryState, ServiceStatus};
 
 /// Number of consecutive watchdog supervisor IPC failures (with unresponsive Mihomo control plane)
 /// before confirming kernel/service loss and disabling OS System Proxy.
@@ -189,6 +189,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.kernel_version = kernel_version;
             runtime.kernel_started_at_unix_secs =
                 runtime.kernel_started_at_unix_secs.or(Some(started_at));
+            // A running kernel ends any pending crash recovery.
+            runtime.kernel_recovery = KernelRecoveryState::Idle;
             runtime.control_endpoint = Some(self.config.control_endpoint.clone());
             if is_service {
                 runtime.service_status = ServiceStatus::Available {
