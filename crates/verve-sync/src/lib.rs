@@ -22,6 +22,29 @@ pub use archive::{
     export_encrypted_archive_to_file, restore_encrypted_archive,
     restore_encrypted_archive_from_file, sha256_hex, validate_snapshot_id,
 };
+/// Fuzzing entry points (enabled only by the `fuzzing` feature used by `fuzz/`).
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    /// Entry names accepted from a decrypted backup ZIP payload.
+    #[derive(Debug)]
+    pub struct ParsedArchiveNames {
+        /// Accepted `profiles/<name>` file names.
+        pub profiles: Vec<String>,
+        /// Accepted `overrides/<name>` file names.
+        pub overrides: Vec<String>,
+    }
+
+    /// Runs the filesystem-free backup payload parser used by restore after decryption.
+    pub fn parse_archive_payload(zip_bytes: &[u8]) -> Result<ParsedArchiveNames, crate::SyncError> {
+        let payload = crate::archive::parse_archive_payload(zip_bytes.to_vec())?;
+        Ok(ParsedArchiveNames {
+            profiles: payload.profiles.into_keys().collect(),
+            overrides: payload.overrides.into_keys().collect(),
+        })
+    }
+}
+
 pub use local::LocalDirectoryBackend;
 pub use memory::InMemoryBackupBackend;
 pub use webdav::{WebDavBackend, WebDavEndpoint};

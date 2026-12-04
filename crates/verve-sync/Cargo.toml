@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exposes `verve_sync::fuzzing` for the cargo-fuzz targets in `fuzz/`; not used by the app.
+fuzzing = []
+
 [dependencies]
 aes-gcm.workspace = true
 argon2.workspace = true

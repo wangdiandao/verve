@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, Payload};
@@ -341,6 +341,73 @@ pub fn restore_encrypted_archive(
             )
         })?;
 
+    let ArchivePayload {
+        settings_toml,
+        profiles,
+        overrides,
+    } = parse_archive_payload(zip_bytes)?;
+    // Also validate every entry name through ConfigManager's path sanitizer before touching disk.
+    for file_name in profiles.keys() {
+        let _ = manager.profile_path(file_name)?;
+    }
+    for file_name in overrides.keys() {
+        let _ = manager.override_path(file_name)?;
+    }
+    let restored = SyncableConfig::from_toml_str(&settings_toml)?;
+
+    // Validate all referenced profile YAMLs exist before touching disk.
+    for entry in &restored.profiles {
+        if !profiles.contains_key(&entry.file_name) {
+            return Err(SyncError::InvalidArchive(format!(
+                "backup archive is missing profile YAML `profiles/{}` referenced by `{}`",
+                entry.file_name, entry.id
+            )));
+        }
+    }
+
+    // Write restored profile files atomically, then prune unreferenced profile files.
+    let mut restored_profile_names = BTreeSet::new();
+    for (file_name, bytes) in &profiles {
+        let dest = manager.profile_path(file_name)?;
+        atomic_write_bytes(&dest, bytes)?;
+        restored_profile_names.insert(file_name.clone());
+    }
+    prune_unlisted_files(&manager.profiles_dir(), &restored_profile_names)?;
+
+    // Write restored override files atomically, then prune unreferenced override files.
+    let mut restored_override_names = BTreeSet::new();
+    for (file_name, bytes) in &overrides {
+        let dest = manager.override_path(file_name)?;
+        atomic_write_bytes(&dest, bytes)?;
+        restored_override_names.insert(file_name.clone());
+    }
+    prune_unlisted_files(&manager.overrides_dir(), &restored_override_names)?;
+
+    // Finally commit settings.toml atomically.
+    manager.save_syncable(&restored)?;
+
+    Ok(restored)
+}
+
+/// Entries of a decrypted backup ZIP payload, validated but not yet written to disk.
+#[derive(Debug)]
+pub(crate) struct ArchivePayload {
+    /// Raw `settings.toml` text.
+    pub(crate) settings_toml: String,
+    /// Profile YAML bytes keyed by single-segment file name inside `profiles/`.
+    pub(crate) profiles: BTreeMap<String, Vec<u8>>,
+    /// Override bytes keyed by single-segment file name inside `overrides/`.
+    pub(crate) overrides: BTreeMap<String, Vec<u8>>,
+}
+
+/// Parses and validates a decrypted backup ZIP payload without touching the filesystem.
+///
+/// Enforces the entry-count and total-uncompressed-size limits, rejects absolute or traversing
+/// entry paths and anything outside `manifest.json`, `settings.toml`, `profiles/<name>`, and
+/// `overrides/<name>` (each `<name>` a single normal path segment), and requires
+/// `settings.toml`. This is the attacker-reachable part of restore once the archive is
+/// authenticated, and is exercised directly by the `backup_archive` fuzz target.
+pub(crate) fn parse_archive_payload(zip_bytes: Vec<u8>) -> Result<ArchivePayload, SyncError> {
     let mut zip = ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|err| SyncError::InvalidArchive(format!("invalid ZIP payload: {err}")))?;
 
@@ -398,12 +465,9 @@ pub fn restore_encrypted_archive(
             settings_raw = Some(text);
         } else if let Some(file_name) = name.strip_prefix("profiles/") {
             validate_single_segment("profiles", file_name)?;
-            // Also validate through ConfigManager's path sanitizer.
-            let _ = manager.profile_path(file_name)?;
             profiles.insert(file_name.to_owned(), buf);
         } else if let Some(file_name) = name.strip_prefix("overrides/") {
             validate_single_segment("overrides", file_name)?;
-            let _ = manager.override_path(file_name)?;
             overrides.insert(file_name.to_owned(), buf);
         } else {
             return Err(SyncError::InvalidArchive(format!(
@@ -415,40 +479,11 @@ pub fn restore_encrypted_archive(
     let settings_toml = settings_raw.ok_or_else(|| {
         SyncError::InvalidArchive("backup archive is missing required `settings.toml`".into())
     })?;
-    let restored = SyncableConfig::from_toml_str(&settings_toml)?;
-
-    // Validate all referenced profile YAMLs exist before touching disk.
-    for entry in &restored.profiles {
-        if !profiles.contains_key(&entry.file_name) {
-            return Err(SyncError::InvalidArchive(format!(
-                "backup archive is missing profile YAML `profiles/{}` referenced by `{}`",
-                entry.file_name, entry.id
-            )));
-        }
-    }
-
-    // Write restored profile files atomically, then prune unreferenced profile files.
-    let mut restored_profile_names = BTreeSet::new();
-    for (file_name, bytes) in &profiles {
-        let dest = manager.profile_path(file_name)?;
-        atomic_write_bytes(&dest, bytes)?;
-        restored_profile_names.insert(file_name.clone());
-    }
-    prune_unlisted_files(&manager.profiles_dir(), &restored_profile_names)?;
-
-    // Write restored override files atomically, then prune unreferenced override files.
-    let mut restored_override_names = BTreeSet::new();
-    for (file_name, bytes) in &overrides {
-        let dest = manager.override_path(file_name)?;
-        atomic_write_bytes(&dest, bytes)?;
-        restored_override_names.insert(file_name.clone());
-    }
-    prune_unlisted_files(&manager.overrides_dir(), &restored_override_names)?;
-
-    // Finally commit settings.toml atomically.
-    manager.save_syncable(&restored)?;
-
-    Ok(restored)
+    Ok(ArchivePayload {
+        settings_toml,
+        profiles,
+        overrides,
+    })
 }
 
 /// Creates an encrypted backup archive and atomically writes it to `dest_path`.
@@ -487,7 +522,14 @@ fn derive_key(
 }
 
 fn validate_single_segment(dir: &str, file_name: &str) -> Result<(), SyncError> {
-    if file_name.is_empty()
+    // Same rule as `verve-config`'s file-name sanitizer: exactly one normal component, so no
+    // drive prefix (`C:x`), root, `.` or `..` can make `dir.join(file_name)` leave `dir`.
+    let mut components = Path::new(file_name).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    if !single_normal
         || file_name.contains('/')
         || file_name.contains('\\')
         || file_name == "."
@@ -524,4 +566,56 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, body) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn payload_parser_accepts_syncable_entries_and_rejects_escapes() {
+        let ok = parse_archive_payload(zip_with(&[
+            ("settings.toml", b"schema_version = 1\n"),
+            ("profiles/a.yaml", b"proxies: []\n"),
+            ("overrides/b.js", b"main\n"),
+        ]))
+        .unwrap();
+        assert_eq!(ok.profiles.keys().collect::<Vec<_>>(), ["a.yaml"]);
+        assert_eq!(ok.overrides.keys().collect::<Vec<_>>(), ["b.js"]);
+
+        let mut unsafe_names = vec![
+            "profiles/../settings.toml",
+            "/settings.toml",
+            "profiles/sub/a.yaml",
+            "overrides/.",
+            "elsewhere.txt",
+        ];
+        if cfg!(windows) {
+            unsafe_names.push("profiles/C:evil.yaml");
+        }
+        for name in unsafe_names {
+            let err = parse_archive_payload(zip_with(&[
+                ("settings.toml", b"schema_version = 1\n"),
+                (name, b"x"),
+            ]))
+            .expect_err(name);
+            assert!(matches!(err, SyncError::InvalidArchive(_)), "{name}: {err}");
+        }
+
+        assert!(matches!(
+            parse_archive_payload(zip_with(&[("profiles/a.yaml", b"x")])),
+            Err(SyncError::InvalidArchive(_))
+        ));
+        assert!(parse_archive_payload(b"not a zip".to_vec()).is_err());
+    }
 }
