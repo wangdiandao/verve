@@ -297,6 +297,7 @@ Section "$(SEC_CORE_NAME)" SecCore
   File "${STAGING_DIR}\${KERNEL_EXE}"
   File "${STAGING_DIR}\verve.ico"
   File "${STAGING_DIR}\LICENSE"
+  File "${STAGING_DIR}\THIRD-PARTY-LICENSES.txt"
 
   ; Write uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -371,6 +372,7 @@ Section "Uninstall"
   Delete "$INSTDIR\${KERNEL_EXE}"
   Delete "$INSTDIR\verve.ico"
   Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 
