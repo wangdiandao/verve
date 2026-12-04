@@ -463,7 +463,7 @@ fn build_dynamic_menu(
         })
         .collect();
 
-    let primary_group = crate::features::proxies::select_primary_selector_group(
+    let primary_group = crate::bridge::proxy_groups::select_primary_selector_group(
         &proxies.groups,
         runtime.proxy_mode,
     )

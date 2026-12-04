@@ -1,6 +1,7 @@
 //! In-process zero-serialization bridge between `verve-core` (Tokio) and GPUI views.
 
 pub mod commands;
+pub mod proxy_groups;
 pub mod store;
 pub mod telemetry_lease;
 

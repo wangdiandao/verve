@@ -49,7 +49,7 @@ pub(super) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
 ///   (and finally a visible `GLOBAL` group if no other groups exist).
 #[must_use]
 pub fn select_primary_proxy_group(groups: &[ProxyGroup], mode: ProxyMode) -> Option<&ProxyGroup> {
-    let visible = crate::features::proxies::visible_groups_for_mode(groups, mode);
+    let visible = crate::bridge::proxy_groups::visible_groups_for_mode(groups, mode);
     visible
         .iter()
         .copied()

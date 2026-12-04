@@ -4,10 +4,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode};
+use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
 
-/// Reserved Mihomo built-in global routing group name.
-pub const GLOBAL_PROXY_GROUP: &str = "GLOBAL";
+pub use crate::bridge::proxy_groups::{
+    GLOBAL_PROXY_GROUP, select_primary_selector_group, visible_groups_for_mode,
+};
 
 const DEFAULT_DELAY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 pub(crate) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -88,55 +89,6 @@ pub fn is_group_fixed(group: &ProxyGroup) -> bool {
             .fixed
             .as_deref()
             .is_some_and(|node| !node.trim().is_empty())
-}
-
-/// Filters and orders visible proxy groups for the active routing mode (matching Clash Verge Rev).
-///
-/// - [`ProxyMode::Direct`]: returns an empty list (all traffic bypasses proxy groups).
-/// - [`ProxyMode::Global`]: focuses the reserved `GLOBAL` group (falling back to all non-hidden
-///   groups when `GLOBAL` is absent from the snapshot).
-/// - [`ProxyMode::Rule`]: returns non-hidden profile-ordered groups excluding `GLOBAL` (falling
-///   back to a non-hidden `GLOBAL` group only if no other visible groups exist).
-#[must_use]
-pub fn visible_groups_for_mode(groups: &[ProxyGroup], mode: ProxyMode) -> Vec<&ProxyGroup> {
-    match mode {
-        ProxyMode::Direct => Vec::new(),
-        ProxyMode::Global => {
-            if let Some(global) = groups.iter().find(|g| g.name == GLOBAL_PROXY_GROUP) {
-                vec![global]
-            } else {
-                groups.iter().filter(|g| !g.hidden).collect()
-            }
-        }
-        ProxyMode::Rule => {
-            let rule_groups: Vec<&ProxyGroup> = groups
-                .iter()
-                .filter(|g| !g.hidden && g.name != GLOBAL_PROXY_GROUP)
-                .collect();
-            if rule_groups.is_empty() {
-                groups
-                    .iter()
-                    .filter(|g| !g.hidden && g.name == GLOBAL_PROXY_GROUP)
-                    .collect()
-            } else {
-                rule_groups
-            }
-        }
-    }
-}
-
-/// Selects the primary manual [`ProxyGroupKind::Select`] group for the active routing mode.
-///
-/// Used by the system tray outbound quick-switch submenu so it tracks the first visible
-/// profile-ordered selector under Rule mode, `GLOBAL` under Global mode, and hides under Direct.
-#[must_use]
-pub fn select_primary_selector_group(
-    groups: &[ProxyGroup],
-    mode: ProxyMode,
-) -> Option<&ProxyGroup> {
-    visible_groups_for_mode(groups, mode)
-        .into_iter()
-        .find(|g| g.kind == ProxyGroupKind::Select)
 }
 
 /// Filters `members` using case-insensitive substring/fuzzy matching against
@@ -261,6 +213,7 @@ pub(super) fn localized_group_kind(kind: &ProxyGroupKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verve_core::kernel::ProxyMode;
 
     fn sample_nodes() -> BTreeMap<String, ProxyNode> {
         let mut map = BTreeMap::new();
