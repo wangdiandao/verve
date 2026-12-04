@@ -381,18 +381,23 @@ impl ReqwestUpdateDownloader {
         }
     }
 
-    async fn resolve_expected_sha256(
-        &self,
-        asset: &UpdateAsset,
-    ) -> Result<Option<String>, CoreError> {
+    /// Resolves the mandatory expected SHA-256 digest for `asset`.
+    ///
+    /// Prefers the GitHub asset `digest` metadata and falls back to a sibling `.sha256` /
+    /// `SHA256SUMS.txt` manifest. Returns an error when neither source is available so an
+    /// unverifiable installer is never downloaded or launched.
+    async fn resolve_expected_sha256(&self, asset: &UpdateAsset) -> Result<String, CoreError> {
         if let Some(ref digest) = asset.sha256
             && let Some(clean) = normalize_sha256_hex(digest)
         {
-            return Ok(Some(clean));
+            return Ok(clean);
         }
 
         let Some(ref checksum_url) = asset.checksum_url else {
-            return Ok(None);
+            return Err(CoreError::UpdateCheck(format!(
+                "release asset `{}` has no SHA-256 digest or checksum file; refusing to download an unverifiable installer",
+                asset.name
+            )));
         };
         validate_download_url(checksum_url)?;
 
@@ -414,14 +419,12 @@ impl ReqwestUpdateDownloader {
                 CoreError::UpdateCheck(format!("failed to read checksum manifest: {err}"))
             })?;
         let text = String::from_utf8_lossy(&bytes);
-        parse_sha256_manifest(&text, &asset.name)
-            .map(Some)
-            .ok_or_else(|| {
-                CoreError::UpdateCheck(format!(
-                    "checksum manifest did not contain a valid SHA-256 entry for `{}`",
-                    asset.name
-                ))
-            })
+        parse_sha256_manifest(&text, &asset.name).ok_or_else(|| {
+            CoreError::UpdateCheck(format!(
+                "checksum manifest did not contain a valid SHA-256 entry for `{}`",
+                asset.name
+            ))
+        })
     }
 }
 
@@ -548,14 +551,12 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                 total_bytes: total_bytes.or(Some(downloaded)),
             });
 
-            if let Some(expected) = expected_sha256 {
-                let actual = format_sha256_hex(&hasher.finalize());
-                if !actual.eq_ignore_ascii_case(&expected) {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    return Err(CoreError::UpdateCheck(format!(
-                        "installer SHA-256 mismatch: expected {expected}, got {actual}"
-                    )));
-                }
+            let actual = format_sha256_hex(&hasher.finalize());
+            if !actual.eq_ignore_ascii_case(&expected_sha256) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(CoreError::UpdateCheck(format!(
+                    "installer SHA-256 mismatch: expected {expected_sha256}, got {actual}"
+                )));
             }
 
             if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
@@ -1050,5 +1051,38 @@ mod tests {
             Some(hex_a.as_str())
         );
         assert_eq!(parse_sha256_manifest(&sums, "missing.exe"), None);
+    }
+
+    #[tokio::test]
+    async fn reqwest_downloader_refuses_assets_without_checksum() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asset = UpdateAsset {
+            name: "Verve-9.9.9-windows-x64-setup.exe".into(),
+            download_url: "https://example.invalid/Verve-9.9.9-windows-x64-setup.exe".into(),
+            size_bytes: None,
+            sha256: None,
+            checksum_url: None,
+        };
+        let err = ReqwestUpdateDownloader
+            .download_installer(
+                &asset,
+                dir.path(),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect_err("unverifiable installer must be refused");
+        assert!(
+            err.to_string()
+                .contains("no SHA-256 digest or checksum file"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::read_dir(dir.path())
+                .expect("read dest dir")
+                .next()
+                .is_none(),
+            "no installer bytes may be written"
+        );
     }
 }

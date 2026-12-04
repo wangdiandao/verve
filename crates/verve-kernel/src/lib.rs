@@ -96,6 +96,13 @@ pub trait ProxyKernel: Send + Sync + 'static {
         let _ = secret;
     }
 
+    /// Updates the minimum severity requested by subsequently opened
+    /// [`TelemetryKind::Logs`] streams so the live log view follows the configured kernel
+    /// `log-level` instead of always subscribing at `debug` verbosity.
+    fn set_log_level(&self, level: LogLevel) {
+        let _ = level;
+    }
+
     /// Updates the control-plane IPC endpoint used on subsequent controller requests and streams
     /// (for example when adopting an already-running kernel supervised by `verve-service`).
     fn set_endpoint(&self, endpoint: ControlEndpoint) {

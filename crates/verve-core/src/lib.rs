@@ -34,15 +34,17 @@ pub use service_ipc::{
     ServiceControlBackend, ServiceErrorKind, default_service_ipc_endpoint,
 };
 pub use snapshot::{
-    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ProfilesSlice, ProxiesSlice,
-    Revision, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
+    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ProfileRefreshFailure, ProfilesSlice,
+    ProxiesSlice, Revision, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore,
+    TelemetrySlice,
 };
 pub use subscription::{
-    DeepLinkImportRequest, FetchOptions, FetchedSubscription, FetchedSubscriptionDetails,
-    MAX_SUBSCRIPTION_BODY_BYTES, ReqwestSubscriptionFetcher, SubscriptionFetcher,
-    SubscriptionUserInfo, generate_profile_id, infer_profile_name, parse_deep_link_import_url,
+    DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, FetchOptions, FetchedSubscription,
+    FetchedSubscriptionDetails, MAX_SUBSCRIPTION_BODY_BYTES, NonProfileBody,
+    ReqwestSubscriptionFetcher, SubscriptionFetcher, SubscriptionUserInfo, detect_non_profile_body,
+    generate_profile_id, infer_profile_name, parse_deep_link_import_url,
     parse_profile_update_interval_mins, parse_profile_web_page_url, parse_subscription_userinfo,
-    validate_profile_yaml,
+    validate_profile_yaml, validate_remote_profile_yaml,
 };
 pub use telemetry::{
     DEFAULT_CLOSED_CONNECTIONS_CAPACITY, DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY,

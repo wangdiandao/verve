@@ -13,8 +13,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use verve_kernel::{
-    ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, ProviderKind, ProxyKernel,
-    ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
+    ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, LogLevel, ProviderKind,
+    ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryEvent,
+    TelemetryKind, TelemetryStream,
 };
 
 use crate::preflight;
@@ -86,6 +87,7 @@ impl Default for MihomoKernelConfig {
 pub struct MihomoKernel {
     config: MihomoKernelConfig,
     secret: Arc<RwLock<Option<String>>>,
+    log_level: Arc<RwLock<LogLevel>>,
 }
 
 fn normalize_secret(secret: Option<String>) -> Option<String> {
@@ -99,6 +101,7 @@ impl MihomoKernel {
         Self {
             config,
             secret: Arc::new(RwLock::new(initial_secret)),
+            log_level: Arc::new(RwLock::new(LogLevel::Info)),
         }
     }
 
@@ -124,6 +127,22 @@ impl MihomoKernel {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = normalize_secret(secret);
+    }
+
+    /// Returns the minimum severity requested by newly opened `/logs` telemetry streams.
+    pub fn log_level(&self) -> LogLevel {
+        *self
+            .log_level
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Updates the minimum severity requested by subsequently opened `/logs` telemetry streams.
+    pub fn set_log_level(&self, level: LogLevel) {
+        *self
+            .log_level
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = level;
     }
 
     /// Queries `GET /version` and returns Mihomo's reported version string.
@@ -451,6 +470,10 @@ impl ProxyKernel for MihomoKernel {
         MihomoKernel::set_secret(self, secret);
     }
 
+    fn set_log_level(&self, level: LogLevel) {
+        MihomoKernel::set_log_level(self, level);
+    }
+
     async fn test_delay(
         &self,
         name: &str,
@@ -558,12 +581,7 @@ impl ProxyKernel for MihomoKernel {
     }
 
     async fn open_telemetry(&self, kind: TelemetryKind) -> Result<TelemetryStream, KernelError> {
-        let path = match kind {
-            TelemetryKind::Traffic => "/traffic",
-            TelemetryKind::Memory => "/memory",
-            TelemetryKind::Connections => "/connections",
-            TelemetryKind::Logs => "/logs?level=debug",
-        };
+        let path = telemetry_path(kind, self.log_level());
 
         let secret = self.current_secret();
         let ws = open_websocket(
@@ -575,6 +593,35 @@ impl ProxyKernel for MihomoKernel {
         .await?;
 
         Ok(telemetry_stream_from_ws(kind, ws))
+    }
+}
+
+/// Parses a telemetry text frame, skipping (and logging) frames that fail to decode so a
+/// single malformed or unexpected payload never tears down an otherwise healthy stream.
+fn parse_frame_or_skip(kind: TelemetryKind, text: &str) -> Option<TelemetryEvent> {
+    match parse_telemetry_frame(kind, text) {
+        Ok(event) => Some(event),
+        Err(err) => {
+            tracing::debug!(?kind, error = %err, "skipping unparsable telemetry frame");
+            None
+        }
+    }
+}
+
+/// Maps a [`TelemetryKind`] to its Mihomo WebSocket path. `/logs` carries the configured
+/// minimum severity: Mihomo broadcasts every log event to subscribers regardless of the
+/// config `log-level` and filters only by this query parameter (defaulting to `info`).
+fn telemetry_path(kind: TelemetryKind, log_level: LogLevel) -> &'static str {
+    match kind {
+        TelemetryKind::Traffic => "/traffic",
+        TelemetryKind::Memory => "/memory",
+        TelemetryKind::Connections => "/connections",
+        TelemetryKind::Logs => match log_level {
+            LogLevel::Debug => "/logs?level=debug",
+            LogLevel::Info => "/logs?level=info",
+            LogLevel::Warning => "/logs?level=warning",
+            LogLevel::Error => "/logs?level=error",
+        },
     }
 }
 
@@ -635,13 +682,9 @@ where
                             let seen = tokio::time::Instant::now();
                             open.last_activity = seen;
                             open.next_ping = seen + ping_interval;
-                            let parsed = parse_telemetry_frame(kind, text.as_str());
-                            let next_state = if parsed.is_ok() {
-                                WsState::Open(open)
-                            } else {
-                                WsState::Closed
-                            };
-                            return Some((parsed, next_state));
+                            if let Some(event) = parse_frame_or_skip(kind, text.as_str()) {
+                                return Some((Ok(event), WsState::Open(open)));
+                            }
                         }
                         Some(Ok(Message::Binary(bytes))) => {
                             let seen = tokio::time::Instant::now();
@@ -649,14 +692,9 @@ where
                             open.next_ping = seen + ping_interval;
                             if let Ok(text) = std::str::from_utf8(&bytes)
                                 && !text.trim().is_empty()
+                                && let Some(event) = parse_frame_or_skip(kind, text)
                             {
-                                let parsed = parse_telemetry_frame(kind, text);
-                                let next_state = if parsed.is_ok() {
-                                    WsState::Open(open)
-                                } else {
-                                    WsState::Closed
-                                };
-                                return Some((parsed, next_state));
+                                return Some((Ok(event), WsState::Open(open)));
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
@@ -828,5 +866,71 @@ mod tests {
             frozen_stream.next().await.is_none(),
             "stream must terminate cleanly after idle timeout"
         );
+    }
+
+    #[test]
+    fn logs_telemetry_path_follows_configured_level() {
+        let kernel = MihomoKernel::new(MihomoKernelConfig::default());
+        assert_eq!(kernel.log_level(), LogLevel::Info);
+        assert_eq!(
+            telemetry_path(TelemetryKind::Logs, kernel.log_level()),
+            "/logs?level=info"
+        );
+
+        let cloned = kernel.clone();
+        ProxyKernel::set_log_level(&kernel, LogLevel::Warning);
+        assert_eq!(cloned.log_level(), LogLevel::Warning);
+        assert_eq!(
+            telemetry_path(TelemetryKind::Logs, cloned.log_level()),
+            "/logs?level=warning"
+        );
+        assert_eq!(
+            telemetry_path(TelemetryKind::Traffic, LogLevel::Debug),
+            "/traffic"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_stream_skips_unparsable_frames_without_terminating() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+
+        let server_task = tokio::spawn(async move {
+            server_ws
+                .send(Message::Text("not json".into()))
+                .await
+                .unwrap();
+            server_ws
+                .send(Message::Text(r#"{"type":"info","payload":"hello"}"#.into()))
+                .await
+                .unwrap();
+        });
+
+        let mut stream = telemetry_stream_from_ws_with_timeouts(
+            TelemetryKind::Logs,
+            client_ws,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("must receive log entry")
+            .expect("stream must yield item")
+            .expect("malformed frame must be skipped, not surfaced as an error");
+        match first {
+            TelemetryEvent::Log(entry) => {
+                assert_eq!(entry.level, LogLevel::Info);
+                assert_eq!(entry.payload, "hello");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("server task must finish")
+            .expect("server task must not panic");
     }
 }

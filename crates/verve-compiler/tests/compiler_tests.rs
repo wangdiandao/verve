@@ -508,6 +508,66 @@ fn quickjs_engine_mutates_config_and_captures_console_logs() {
 }
 
 #[test]
+fn quickjs_engine_unwraps_async_main_and_rejects_unsettled_or_rejected_promises() {
+    let engine = QuickJsScriptEngine;
+
+    let out = engine
+        .eval_override(
+            r#"
+            async function helper(v) { return v; }
+            async function main(config, profileName) {
+                config["profile-tag"] = await helper(profileName);
+                return config;
+            }
+            "#,
+            json!({ "rules": ["MATCH,DIRECT"] }),
+            "work",
+            SandboxLimits::default(),
+        )
+        .expect("async main must resolve to the returned config");
+    assert_eq!(out.config["profile-tag"], json!("work"));
+    assert_eq!(out.config["rules"], json!(["MATCH,DIRECT"]));
+
+    let rejected = engine
+        .eval_override(
+            "async function main(c) { throw new Error('boom'); }",
+            json!({}),
+            "p",
+            SandboxLimits::default(),
+        )
+        .expect_err("rejected async main must fail");
+    assert!(
+        rejected.message.contains("boom"),
+        "unexpected rejection message: {}",
+        rejected.message
+    );
+
+    let pending = engine
+        .eval_override(
+            "function main(c) { return new Promise(() => {}); }",
+            json!({}),
+            "p",
+            SandboxLimits::default(),
+        )
+        .expect_err("never-settling promise must fail instead of yielding `{}`");
+    assert!(
+        pending.message.contains("never settled"),
+        "unexpected pending message: {}",
+        pending.message
+    );
+
+    let resolved_non_object = engine
+        .eval_override(
+            "async function main(c) { return 42; }",
+            json!({}),
+            "p",
+            SandboxLimits::default(),
+        )
+        .expect_err("async main resolving to a non-object must fail");
+    assert!(resolved_non_object.message.contains("plain object"));
+}
+
+#[test]
 fn quickjs_engine_enforces_timeout_memory_and_error_reporting() {
     let engine = QuickJsScriptEngine;
 

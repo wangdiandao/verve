@@ -6,8 +6,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use verve_kernel::{
-    ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, ProviderKind, ProxyKernel,
-    ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind, TelemetryStream,
+    ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, LogLevel, ProviderKind,
+    ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind,
+    TelemetryStream,
 };
 use verve_kernel_mihomo::{MihomoKernel, MihomoKernelConfig};
 
@@ -51,7 +52,9 @@ impl DynamicMihomoKernel {
         let mut next_cfg = guard.config().clone();
         next_cfg.binary_path = binary_path;
         next_cfg.secret = guard.current_secret();
+        let log_level = guard.log_level();
         *guard = MihomoKernel::new(next_cfg);
+        guard.set_log_level(log_level);
     }
 
     /// Dynamically updates the control-plane IPC endpoint while preserving binary path,
@@ -64,7 +67,9 @@ impl DynamicMihomoKernel {
         let mut next_cfg = guard.config().clone();
         next_cfg.endpoint = endpoint;
         next_cfg.secret = guard.current_secret();
+        let log_level = guard.log_level();
         *guard = MihomoKernel::new(next_cfg);
+        guard.set_log_level(log_level);
     }
 }
 
@@ -75,6 +80,10 @@ impl ProxyKernel for DynamicMihomoKernel {
 
     fn set_secret(&self, secret: Option<String>) {
         self.current().set_secret(secret);
+    }
+
+    fn set_log_level(&self, level: LogLevel) {
+        self.current().set_log_level(level);
     }
 
     fn set_endpoint(&self, endpoint: ControlEndpoint) {

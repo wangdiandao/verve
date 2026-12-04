@@ -329,8 +329,10 @@ async fn remote_profile_import_refresh_rollback_and_delete_lifecycle() {
                 expire_unix_secs: Some(1_900_000_000),
             }),
         }),
-        // 2. Refresh fails with network error -> existing YAML must remain intact
+        // 2. Refresh fails with network error -> existing YAML must remain intact. The kernel is
+        //    running, so the failed direct fetch is retried once via the local proxy (CVR parity).
         Err("connection reset".into()),
+        Err("connection reset via local proxy".into()),
         // 3. Refresh returns invalid YAML -> existing YAML must remain intact
         Ok(FetchedSubscription {
             raw_yaml: "- not a mapping".into(),
@@ -871,6 +873,46 @@ async fn refresh_profile_tracks_in_flight_state_across_success_and_error() {
         "ProfilesSlice::refreshing_profile_ids must clear after failed refresh"
     );
     assert_eq!(fetcher.calls(), 3);
+
+    // 3. The failed attempt is surfaced on the profile and counted for scheduler backoff.
+    let failure = handle.snapshot().profiles.refresh_failures[&entry.id].clone();
+    assert!(failure.message.contains("simulated timeout"), "{failure:?}");
+    assert_eq!(failure.consecutive_failures, 1);
+    assert!(failure.failed_at_unix_secs > 0);
+
+    fetcher.set_next(Err(CoreError::Subscription("still down".into())));
+    let bus = handle.bus().clone();
+    let refresh_id = entry.id.clone();
+    let fail_task = tokio::spawn(async move { bus.refresh_profile(refresh_id).await });
+    fetcher.started.notified().await;
+    fetcher.release.notify_one();
+    fail_task.await.unwrap().expect_err("second failure");
+    let failure = handle.snapshot().profiles.refresh_failures[&entry.id].clone();
+    assert_eq!(failure.consecutive_failures, 2);
+    assert!(failure.message.contains("still down"));
+
+    // 4. A successful refresh clears the recorded failure.
+    fetcher.set_next(Ok(FetchedSubscription {
+        raw_yaml:
+            "mixed-port: 7890\nproxies:\n  - { name: c, type: ss, server: v3.example, port: 443 }\n"
+                .into(),
+        usage: None,
+        suggested_name: None,
+    }));
+    let bus = handle.bus().clone();
+    let refresh_id = entry.id.clone();
+    let ok_task = tokio::spawn(async move { bus.refresh_profile(refresh_id).await });
+    fetcher.started.notified().await;
+    fetcher.release.notify_one();
+    ok_task.await.unwrap().expect("recovered refresh succeeds");
+    assert!(
+        !handle
+            .snapshot()
+            .profiles
+            .refresh_failures
+            .contains_key(&entry.id),
+        "successful refresh must clear the recorded failure"
+    );
 
     handle.shutdown().await.unwrap();
 }
