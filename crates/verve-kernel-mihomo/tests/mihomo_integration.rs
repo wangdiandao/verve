@@ -440,7 +440,7 @@ where
                 ))
                 .await;
         }
-        "/logs?level=debug" => {
+        "/logs?level=warning" => {
             let _ = ws
                 .send(Message::text(
                     r#"{"type":"warning","payload":"[DNS] fallback triggered"}"#,
@@ -774,7 +774,8 @@ async fn mock_ipc_telemetry_websocket_streams_events() {
         }
     );
 
-    // Logs WebSocket frame
+    // Logs WebSocket frame: the stream subscribes at the configured minimum level.
+    kernel.set_log_level(LogLevel::Warning);
     let mut logs = kernel
         .open_telemetry(TelemetryKind::Logs)
         .await
