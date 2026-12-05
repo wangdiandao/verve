@@ -1,0 +1,16 @@
+mixed-port: 7897
+mode: rule
+rules:
+- MATCH,DIRECT
+profile:
+  store-selected: true
+  store-fake-ip: true
+unified-delay: false
+tun:
+  enable: false
+  stack: system
+log-level: info
+custom: kept
+allow-lan: false
+ipv6: false
+external-controller-pipe: \\.\pipe\verve-golden

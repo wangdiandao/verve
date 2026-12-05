@@ -169,12 +169,14 @@ append-rules:
     assert_eq!(
         rules,
         vec![
-            "DOMAIN,glob-pre.example,BaseGroup",
+            // Global overrides run first (Clash Verge Rev order), so the profile
+            // merge prepends ahead of and appends after the global merge.
             "DOMAIN,prof-pre.example,BaseGroup",
+            "DOMAIN,glob-pre.example,BaseGroup",
             "DOMAIN,base.example,BaseGroup",
             "MATCH,DIRECT",
-            "DOMAIN,prof-app.example,DIRECT",
             "DOMAIN,glob-app.example,DIRECT",
+            "DOMAIN,prof-app.example,DIRECT",
         ]
     );
 
@@ -206,6 +208,10 @@ fn quick_rules_prepend_and_runtime_injection_configures_pipe_or_uds_and_tun() {
     let raw_profile = r#"
 external-controller: 0.0.0.0:9090
 external-controller-unix: /tmp/stale.sock
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [DIRECT]
 rules:
   - MATCH,DIRECT
 "#;
@@ -668,10 +674,15 @@ fn compile_report_preserves_console_logs_on_script_failure() {
     );
 
     let report = pipeline.compile_report("rules:\n  - MATCH,DIRECT\n", &ctx);
-    assert!(report.yaml.is_none());
-    assert_eq!(report.diagnostics.len(), 1);
-    assert_eq!(report.diagnostics[0].stage, "profile-script");
-    assert!(report.diagnostics[0].message.contains("boom-from-script"));
+    // The failing script is skipped; the rest of the pipeline still produces a config.
+    assert!(report.yaml.is_some());
+    assert!(report.diagnostics.is_empty());
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped[0].stage, "profile-script");
+    assert!(report.skipped[0].message.contains("boom-from-script"));
+    assert!(report.logs.iter().any(|l| l.stage == "profile-script"
+        && l.level == verve_compiler::StageLogLevel::Error
+        && l.message.contains("override skipped")));
     assert!(
         report
             .logs

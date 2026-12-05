@@ -1,0 +1,49 @@
+{
+  "diagnostics": [],
+  "skipped": [
+    {
+      "stage": "global-merge",
+      "line": null,
+      "column": null,
+      "message": "directive `prepend-rules` must be a YAML sequence, found string"
+    },
+    {
+      "stage": "global-script",
+      "line": 4,
+      "column": 13,
+      "message": "Error: global script is broken"
+    }
+  ],
+  "logs": [
+    {
+      "stage": "global-merge",
+      "message": "override skipped: directive `prepend-rules` must be a YAML sequence, found string",
+      "level": "error"
+    },
+    {
+      "stage": "global-script",
+      "message": "global script starts",
+      "level": "info"
+    },
+    {
+      "stage": "global-script",
+      "message": "override skipped: Error: global script is broken",
+      "level": "error"
+    },
+    {
+      "stage": "profile-merge",
+      "message": "applied profile merge overlay",
+      "level": "info"
+    },
+    {
+      "stage": "profile-script",
+      "message": "profile script for Demo",
+      "level": "info"
+    },
+    {
+      "stage": "runtime-injection",
+      "message": "injected runtime config (mode=rule, mixed-port=7897, tun=false, dns_override=false, external_controller=false)",
+      "level": "info"
+    }
+  ]
+}

@@ -36,6 +36,20 @@ impl fmt::Display for CompileDiagnostic {
 
 impl std::error::Error for CompileDiagnostic {}
 
+/// Severity attached to a [`StageLog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StageLogLevel {
+    /// Informational stage progress or script `console.*` output.
+    #[default]
+    Info,
+    /// The compiler repaired or ignored something the user should know about
+    /// (normalization fixes, ignored changes to app-controlled fields, unmatched deletes).
+    Warning,
+    /// An override failed and was skipped; the rest of the pipeline still ran.
+    Error,
+}
+
 /// Structured informational log emitted by a [`crate::CompilerStage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageLog {
@@ -43,15 +57,52 @@ pub struct StageLog {
     pub stage: String,
     /// Log message content.
     pub message: String,
+    /// Severity of this entry (defaults to [`StageLogLevel::Info`] for older payloads).
+    #[serde(default)]
+    pub level: StageLogLevel,
+}
+
+impl StageLog {
+    /// Creates an [`StageLogLevel::Info`] entry for `stage`.
+    pub fn info(stage: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            stage: stage.into(),
+            message: message.into(),
+            level: StageLogLevel::Info,
+        }
+    }
+
+    /// Creates a [`StageLogLevel::Warning`] entry for `stage`.
+    pub fn warning(stage: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            stage: stage.into(),
+            message: message.into(),
+            level: StageLogLevel::Warning,
+        }
+    }
+
+    /// Creates a [`StageLogLevel::Error`] entry for `stage`.
+    pub fn error(stage: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            stage: stage.into(),
+            message: message.into(),
+            level: StageLogLevel::Error,
+        }
+    }
 }
 
 /// Complete report from an in-memory dry-run [`crate::CompilerPipeline::compile_report`] execution.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CompileReport {
-    /// Final rendered YAML if all stages succeeded without diagnostics.
+    /// Final rendered YAML if no fatal diagnostics were emitted.
     pub yaml: Option<String>,
-    /// All diagnostics emitted across stages (empty when compilation succeeded).
+    /// Fatal diagnostics (profile parse, runtime injection, serialization); `yaml` is `None`
+    /// whenever this is non-empty.
     pub diagnostics: Vec<CompileDiagnostic>,
+    /// Diagnostics of override stages (Merge / Script) that failed and were skipped. The
+    /// rest of the pipeline still ran, so `yaml` is still produced.
+    #[serde(default)]
+    pub skipped: Vec<CompileDiagnostic>,
     /// Stage and JS console logs captured before and during compilation (preserved even on failure).
     pub logs: Vec<StageLog>,
 }

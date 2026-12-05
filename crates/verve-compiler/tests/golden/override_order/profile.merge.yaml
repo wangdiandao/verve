@@ -1,0 +1,2 @@
+append-rules:
+  - DOMAIN-SUFFIX,profile-merge.example,DIRECT

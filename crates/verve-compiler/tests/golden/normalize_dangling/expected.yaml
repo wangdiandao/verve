@@ -1,0 +1,49 @@
+allow-lan: true
+bind-address: '*'
+proxies:
+- name: jp
+  type: socks5
+  server: 127.0.0.1
+  port: 1081
+proxy-providers:
+  airport:
+    type: file
+    path: ./airport.yaml
+proxy-groups:
+- name: Proxy
+  type: select
+  proxies:
+  - Auto
+  - jp
+  - DIRECT
+- name: Auto
+  type: url-test
+  proxies:
+  - jp
+  url: https://www.gstatic.com/generate_204
+  interval: 300
+- name: HK only
+  type: select
+  proxies:
+  - DIRECT
+- name: Provider
+  type: select
+  use:
+  - airport
+- name: Everything
+  type: select
+  include-all: true
+  proxies: []
+rules:
+- DOMAIN-SUFFIX,jp.example,jp
+- DOMAIN-SUFFIX,group.example,HK only
+- MATCH,Proxy
+mixed-port: 7897
+ipv6: false
+unified-delay: false
+mode: rule
+log-level: info
+profile:
+  store-selected: true
+  store-fake-ip: true
+external-controller-pipe: \\.\pipe\verve-golden

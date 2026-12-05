@@ -1,0 +1,20 @@
+order:
+- global-merge
+- global-script
+- profile-script
+rules:
+- DOMAIN-SUFFIX,quick.example,DIRECT
+- MATCH,DIRECT
+- DOMAIN-SUFFIX,global-merge.example,DIRECT
+- DOMAIN-SUFFIX,profile-merge.example,DIRECT
+- DOMAIN-SUFFIX,profile-script.example,DIRECT
+mixed-port: 7897
+allow-lan: false
+ipv6: false
+unified-delay: false
+mode: rule
+log-level: info
+profile:
+  store-selected: true
+  store-fake-ip: true
+external-controller-pipe: \\.\pipe\verve-golden

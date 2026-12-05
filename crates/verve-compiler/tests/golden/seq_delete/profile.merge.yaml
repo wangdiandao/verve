@@ -1,0 +1,16 @@
+# Flat (legacy-compatible) keys and the nested form can be combined.
+delete-proxies:
+  - a
+  - name: missing-node
+proxy-groups:
+  delete: [Legacy]
+  append:
+    - { name: Fallback, type: fallback, proxies: [b, c], url: 'https://www.gstatic.com/generate_204', interval: 300 }
+rules:
+  delete:
+    - ' GEOIP , CN,DIRECT'
+    - 42
+  prepend:
+    - DOMAIN-SUFFIX,cn.example,DIRECT
+append-rules:
+  - DOMAIN-SUFFIX,tail.example,Fallback

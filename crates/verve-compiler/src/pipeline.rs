@@ -7,17 +7,24 @@ use serde_json::Value;
 use verve_config::atomic_write_bytes;
 use verve_kernel::ConfigDiagnostic;
 
+use crate::authority::ProtectedFields;
 use crate::merge::parse_yaml_object;
+use crate::normalize::NormalizeStage;
 use crate::stages::{
     GlobalMergeStage, GlobalScriptStage, ProfileMergeStage, ProfileScriptStage, QuickRulesStage,
     RuntimeInjectionStage,
 };
+use crate::trial::top_level_changes;
 use crate::{
     CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompiledConfig,
-    CompilerStage, NoopScriptEngine, SandboxLimits, ScriptEngine, StageLog,
+    CompilerStage, NoopScriptEngine, SandboxLimits, ScriptEngine, StageLog, StageTrial,
 };
 
-/// Ordered, immutable 6-stage configuration compilation pipeline.
+/// Ordered, immutable configuration compilation pipeline.
+///
+/// The standard pipeline runs, in order: global Merge, global Script, profile Merge, profile
+/// Script (the same order as Clash Verge Rev), quick rules, runtime injection, and
+/// normalization.
 pub struct CompilerPipeline {
     stages: Vec<Box<dyn CompilerStage>>,
 }
@@ -28,22 +35,40 @@ impl Default for CompilerPipeline {
     }
 }
 
+/// How [`CompilerPipeline::run`] treats a failing override stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverrideFailure {
+    /// Abort the compilation with the override's diagnostic.
+    Abort,
+    /// Restore the document to its state before the override and continue.
+    Skip,
+}
+
+/// Internal outcome of running a range of stages.
+struct RunState {
+    doc: Value,
+    logs: Vec<StageLog>,
+    diagnostics: Vec<CompileDiagnostic>,
+    skipped: Vec<CompileDiagnostic>,
+}
+
 impl CompilerPipeline {
-    /// Builds the standard 6-stage pipeline using `script_engine` and default [`SandboxLimits`].
+    /// Builds the standard pipeline using `script_engine` and default [`SandboxLimits`].
     pub fn new(script_engine: Arc<dyn ScriptEngine>) -> Self {
         Self::with_limits(script_engine, SandboxLimits::default())
     }
 
-    /// Builds the standard 6-stage pipeline using `script_engine` and custom [`SandboxLimits`].
+    /// Builds the standard pipeline using `script_engine` and custom [`SandboxLimits`].
     pub fn with_limits(script_engine: Arc<dyn ScriptEngine>, limits: SandboxLimits) -> Self {
         Self {
             stages: vec![
-                Box::new(ProfileMergeStage),
-                Box::new(ProfileScriptStage::new(Arc::clone(&script_engine), limits)),
                 Box::new(GlobalMergeStage),
-                Box::new(GlobalScriptStage::new(script_engine, limits)),
+                Box::new(GlobalScriptStage::new(Arc::clone(&script_engine), limits)),
+                Box::new(ProfileMergeStage),
+                Box::new(ProfileScriptStage::new(script_engine, limits)),
                 Box::new(QuickRulesStage),
                 Box::new(RuntimeInjectionStage),
+                Box::new(NormalizeStage),
             ],
         }
     }
@@ -53,12 +78,147 @@ impl CompilerPipeline {
         Self { stages }
     }
 
+    /// Names of the configured stages, in execution order.
+    pub fn stage_names(&self) -> Vec<&'static str> {
+        self.stages.iter().map(|stage| stage.name()).collect()
+    }
+
     /// Compiles `raw_profile_yaml` with `ctx` purely in memory into final YAML.
+    ///
+    /// This is the strict variant: the first failing stage, including an override, aborts
+    /// the compilation. Use [`Self::compile_report`] to skip failing overrides instead.
     pub fn compile_to_yaml(
         &self,
         raw_profile_yaml: &str,
         ctx: &CompileContext,
     ) -> Result<CompiledConfig, CompileDiagnostic> {
+        let state = self.run(raw_profile_yaml, ctx, OverrideFailure::Abort, None)?;
+        if let Some(diag) = state.diagnostics.into_iter().next() {
+            return Err(diag);
+        }
+        let yaml = render_yaml(&state.doc)?;
+        Ok(CompiledConfig {
+            yaml,
+            document: state.doc,
+            logs: state.logs,
+        })
+    }
+
+    /// Runs all pipeline stages in memory, returning rendered YAML plus all collected
+    /// diagnostics and stage/script console logs.
+    ///
+    /// An override stage (Merge / Script) that fails is skipped: the document is restored to
+    /// its state before that override, the diagnostic is recorded in
+    /// [`CompileReport::skipped`] and as an error log, and the remaining stages still run.
+    /// Any other failing stage is fatal and leaves [`CompileReport::yaml`] empty.
+    pub fn compile_report(&self, raw_profile_yaml: &str, ctx: &CompileContext) -> CompileReport {
+        let state = match self.run(raw_profile_yaml, ctx, OverrideFailure::Skip, None) {
+            Ok(state) => state,
+            Err(diag) => {
+                return CompileReport {
+                    diagnostics: vec![diag],
+                    ..CompileReport::default()
+                };
+            }
+        };
+        let RunState {
+            doc,
+            logs,
+            mut diagnostics,
+            skipped,
+        } = state;
+
+        let yaml = if diagnostics.is_empty() {
+            match render_yaml(&doc) {
+                Ok(yaml) => Some(yaml),
+                Err(diag) => {
+                    diagnostics.push(diag);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        CompileReport {
+            yaml,
+            diagnostics,
+            skipped,
+            logs,
+        }
+    }
+
+    /// Trial-runs the stage named `stage_name` (for example `profile-script`) against the
+    /// configuration as it stands just before that stage, and summarizes its changes per
+    /// top-level key. Earlier failing overrides are skipped as in [`Self::compile_report`].
+    ///
+    /// Returns an error if the profile cannot be parsed, an earlier non-override stage fails,
+    /// or no stage named `stage_name` exists.
+    pub fn trial_stage(
+        &self,
+        raw_profile_yaml: &str,
+        ctx: &CompileContext,
+        stage_name: &str,
+    ) -> Result<StageTrial, CompileDiagnostic> {
+        let Some(index) = self.stages.iter().position(|s| s.name() == stage_name) else {
+            return Err(CompileDiagnostic {
+                stage: "trial".into(),
+                line: None,
+                column: None,
+                message: format!("unknown compiler stage `{stage_name}`"),
+            });
+        };
+        let state = self.run(raw_profile_yaml, ctx, OverrideFailure::Skip, Some(index))?;
+        if let Some(diag) = state.diagnostics.into_iter().next() {
+            return Err(diag);
+        }
+
+        let stage = &self.stages[index];
+        let protected = ProtectedFields::for_runtime(&ctx.runtime);
+        let before_protected = protected.read(&state.doc);
+        let mut doc = state.doc.clone();
+        let mut logs = Vec::new();
+        let mut trial = StageTrial {
+            stage: stage.name().to_owned(),
+            skipped_before: state.skipped,
+            ..StageTrial::default()
+        };
+
+        match stage.apply_with_logs(ctx, &mut doc, &mut logs) {
+            Ok(()) => {
+                if stage.is_override() {
+                    logs.extend(ignored_change_logs(
+                        stage.name(),
+                        &protected.changed(&before_protected, &doc),
+                    ));
+                }
+                if let (Some(before), Some(after)) = (state.doc.as_object(), doc.as_object()) {
+                    trial.changes = top_level_changes(before, after);
+                }
+            }
+            Err(mut diag) => {
+                if diag.stage.is_empty() {
+                    diag.stage = stage.name().to_owned();
+                }
+                trial.error = Some(diag);
+            }
+        }
+        trial.logs = logs;
+        Ok(trial)
+    }
+
+    /// Parses `raw_profile_yaml` and runs stages `[0, stop_before)` (all stages when `None`).
+    ///
+    /// Returns `Err` only when the profile cannot be parsed; stage failures are collected in
+    /// [`RunState::diagnostics`] / [`RunState::skipped`]. In [`OverrideFailure::Abort`] mode the
+    /// run stops at the first failing stage.
+    fn run(
+        &self,
+        raw_profile_yaml: &str,
+        ctx: &CompileContext,
+        on_override_failure: OverrideFailure,
+        stop_before: Option<usize>,
+    ) -> Result<RunState, CompileDiagnostic> {
         let root_map = parse_yaml_object(raw_profile_yaml, "parse", false)?.ok_or_else(|| {
             CompileDiagnostic {
                 stage: "parse".into(),
@@ -68,92 +228,54 @@ impl CompilerPipeline {
             }
         })?;
 
-        let mut doc = Value::Object(root_map);
-        let mut logs = Vec::new();
-
-        for stage in &self.stages {
-            let stage_logs = stage.apply(ctx, &mut doc)?;
-            logs.extend(stage_logs);
-        }
-
-        let yaml = serde_yaml_ng::to_string(&doc).map_err(|err| CompileDiagnostic {
-            stage: "serialize".into(),
-            line: None,
-            column: None,
-            message: format!("failed to render compiled YAML: {err}"),
-        })?;
-
-        Ok(CompiledConfig {
-            yaml,
-            document: doc,
-            logs,
-        })
-    }
-
-    /// Runs all pipeline stages in memory, returning rendered YAML on success plus all
-    /// collected diagnostics and stage/script console logs even when a stage fails.
-    pub fn compile_report(&self, raw_profile_yaml: &str, ctx: &CompileContext) -> CompileReport {
-        let root_map = match parse_yaml_object(raw_profile_yaml, "parse", false) {
-            Ok(Some(map)) => map,
-            Ok(None) => {
-                return CompileReport {
-                    yaml: None,
-                    diagnostics: vec![CompileDiagnostic {
-                        stage: "parse".into(),
-                        line: None,
-                        column: None,
-                        message: "profile YAML must not be empty".into(),
-                    }],
-                    logs: Vec::new(),
-                };
-            }
-            Err(diag) => {
-                return CompileReport {
-                    yaml: None,
-                    diagnostics: vec![diag],
-                    logs: Vec::new(),
-                };
-            }
+        let protected = ProtectedFields::for_runtime(&ctx.runtime);
+        let mut state = RunState {
+            doc: Value::Object(root_map),
+            logs: Vec::new(),
+            diagnostics: Vec::new(),
+            skipped: Vec::new(),
         };
 
-        let mut doc = Value::Object(root_map);
-        let mut logs = Vec::new();
-        let mut diagnostics = Vec::new();
-
-        for stage in &self.stages {
-            if let Err(diag) = stage.apply_with_logs(ctx, &mut doc, &mut logs) {
-                diagnostics.push(diag);
+        let end = stop_before.unwrap_or(self.stages.len());
+        for stage in &self.stages[..end] {
+            if !stage.is_override() {
+                if let Err(diag) = stage.apply_with_logs(ctx, &mut state.doc, &mut state.logs) {
+                    state.diagnostics.push(diag);
+                    if on_override_failure == OverrideFailure::Abort {
+                        break;
+                    }
+                }
+                continue;
             }
-        }
 
-        if !diagnostics.is_empty() {
-            return CompileReport {
-                yaml: None,
-                diagnostics,
-                logs,
-            };
-        }
-
-        match serde_yaml_ng::to_string(&doc) {
-            Ok(yaml) => CompileReport {
-                yaml: Some(yaml),
-                diagnostics,
-                logs,
-            },
-            Err(err) => {
-                diagnostics.push(CompileDiagnostic {
-                    stage: "serialize".into(),
-                    line: None,
-                    column: None,
-                    message: format!("failed to render compiled YAML: {err}"),
-                });
-                CompileReport {
-                    yaml: None,
-                    diagnostics,
-                    logs,
+            let snapshot = state.doc.clone();
+            let before = protected.read(&state.doc);
+            match stage.apply_with_logs(ctx, &mut state.doc, &mut state.logs) {
+                Ok(()) => {
+                    let changed = protected.changed(&before, &state.doc);
+                    state
+                        .logs
+                        .extend(ignored_change_logs(stage.name(), &changed));
+                }
+                Err(mut diag) => {
+                    if diag.stage.is_empty() {
+                        diag.stage = stage.name().to_owned();
+                    }
+                    if on_override_failure == OverrideFailure::Abort {
+                        state.diagnostics.push(diag);
+                        break;
+                    }
+                    state.doc = snapshot;
+                    state.logs.push(StageLog::error(
+                        stage.name(),
+                        format!("override skipped: {}", diag.message),
+                    ));
+                    state.skipped.push(diag);
                 }
             }
         }
+
+        Ok(state)
     }
 
     /// Writes `yaml` to a synced candidate file inside `runtime_dir`, executes `preflight`,
@@ -353,4 +475,25 @@ fn preflight_diagnostics_to_compile_diag(diags: Vec<ConfigDiagnostic>) -> Compil
         column: first_column,
         message,
     }
+}
+
+fn render_yaml(doc: &Value) -> Result<String, CompileDiagnostic> {
+    serde_yaml_ng::to_string(doc).map_err(|err| CompileDiagnostic {
+        stage: "serialize".into(),
+        line: None,
+        column: None,
+        message: format!("failed to render compiled YAML: {err}"),
+    })
+}
+
+fn ignored_change_logs(stage: &str, paths: &[String]) -> Vec<StageLog> {
+    paths
+        .iter()
+        .map(|path| {
+            StageLog::warning(
+                stage,
+                format!("ignored change to `{path}`: controlled by app settings"),
+            )
+        })
+        .collect()
 }

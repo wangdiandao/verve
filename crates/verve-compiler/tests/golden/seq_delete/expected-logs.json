@@ -1,0 +1,31 @@
+{
+  "diagnostics": [],
+  "skipped": [],
+  "logs": [
+    {
+      "stage": "profile-merge",
+      "message": "applied profile merge overlay",
+      "level": "info"
+    },
+    {
+      "stage": "profile-merge",
+      "message": "`delete` for `rules` ignored a number entry, expected a rule string",
+      "level": "warning"
+    },
+    {
+      "stage": "profile-merge",
+      "message": "`delete` for `proxies`: no entry named `missing-node`",
+      "level": "warning"
+    },
+    {
+      "stage": "runtime-injection",
+      "message": "injected runtime config (mode=rule, mixed-port=7897, tun=false, dns_override=false, external_controller=false)",
+      "level": "info"
+    },
+    {
+      "stage": "normalize",
+      "message": "removed 1 rule(s) targeting unknown proxies or groups: `DOMAIN-SUFFIX,a.example,a`",
+      "level": "warning"
+    }
+  ]
+}

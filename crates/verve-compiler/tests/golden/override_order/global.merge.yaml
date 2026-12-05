@@ -1,0 +1,3 @@
+order: [global-merge]
+append-rules:
+  - DOMAIN-SUFFIX,global-merge.example,DIRECT

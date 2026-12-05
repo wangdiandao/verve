@@ -1,0 +1,51 @@
+{
+  "diagnostics": [],
+  "skipped": [],
+  "logs": [
+    {
+      "stage": "runtime-injection",
+      "message": "injected runtime config (mode=rule, mixed-port=7897, tun=false, dns_override=false, external_controller=false)",
+      "level": "info"
+    },
+    {
+      "stage": "normalize",
+      "message": "`bind-address` `127.0.0.1` is a loopback address while `allow-lan` is on; changed to `*`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "proxy group `Proxy`: removed unknown members `hk`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "proxy group `Auto`: removed unknown members `hk`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "proxy group `HK only`: removed unknown members `hk`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "proxy group `HK only` has no members; added `DIRECT`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "proxy group `Provider`: removed unknown members `gone-provider`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "proxy group `Everything`: removed unknown members `hk`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "removed 1 rule(s) targeting unknown proxies or groups: `DOMAIN-SUFFIX,hk.example,hk`",
+      "level": "warning"
+    }
+  ]
+}
