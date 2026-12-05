@@ -683,6 +683,8 @@ async fn hotkeys_sync_conflict_reporting_and_os_event_dispatch() {
         assert!(report.registered.contains_key(&HotkeyAction::ToggleWindow));
     }
 
+    // Only the Windows rival guard owns an OS registration; elsewhere it is a plain value.
+    #[cfg_attr(not(windows), allow(clippy::drop_non_drop))]
     drop(rival);
 
     // Import, activate, and start the kernel first so System Proxy & TUN hotkeys operate on a

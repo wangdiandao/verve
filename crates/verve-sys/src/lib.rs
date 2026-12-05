@@ -113,11 +113,10 @@ pub fn trim_process_working_set() -> bool {
     platform::trim_process_working_set()
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn windows_trim_process_working_set_succeeds() {
         assert!(trim_process_working_set());
