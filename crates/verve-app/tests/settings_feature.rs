@@ -281,8 +281,7 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
     // A corrupt settings.toml and a newer-schema local.toml must not block startup; both are
     // surfaced as store-notice banners above every category.
     std::fs::write(dir.path().join("settings.toml"), "mixed_port = = broken").unwrap();
-    std::fs::write(dir.path().join("local.toml"), "schema_version = 999
-").unwrap();
+    std::fs::write(dir.path().join("local.toml"), "schema_version = 999\n").unwrap();
 
     let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
     let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
