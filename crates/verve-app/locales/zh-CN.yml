@@ -56,6 +56,13 @@ shell:
     dismiss: "忽略提示"
     restarted_toast: "内核已重启"
     repaired_toast: "特权服务已修复"
+  crash_notice:
+    title: "Verve 上次意外退出"
+    body: "崩溃记录已保存为日志目录中的 %{file}。可导出诊断包用于反馈问题。"
+    body_many: "已保存 %{count} 份崩溃记录，最新一份为日志目录中的 %{file}。可导出诊断包用于反馈问题。"
+    open_logs: "打开日志目录"
+    export_diagnostics: "导出诊断信息"
+    dismiss: "关闭提示"
   telemetry:
     ram: "内存 %{value}"
   close_sheet: "关闭侧边栏"

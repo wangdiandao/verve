@@ -111,3 +111,74 @@ jobs:
       - name: Run workspace tests
         if: steps.changes.outputs.rust == 'true'
         run: cargo test --locked --workspace --all-features
+
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Pinned cargo-deny release and the SHA-256 of its x86_64-unknown-linux-musl archive.
+      CARGO_DENY_VERSION: 0.22.3
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo --version
+
+      - name: Install pinned cargo-deny
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          archive="$RUNNER_TEMP/$name.tar.gz"
+          curl -fsSL --retry 3 -o "$archive"             "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${name}.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $archive" | sha256sum --check --strict -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Check advisories, bans, licenses and sources
+        run: |
+          cargo deny --version
+          cargo deny --locked check
+
+      # fuzz/ is a standalone workspace with its own Cargo.lock. It is never distributed, so only
+      # advisories, bans and sources apply (libfuzzer-sys carries the NCSA license).
+      - name: Check the fuzz workspace dependencies
+        run: cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories bans sources
+
+      - name: Check third-party license notices are up to date
+        run: python3 scripts/third-party-licenses.py --check
+
+  headless-cross-platform:
+    name: Headless checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: headless-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Keeps the non-Windows code paths of the headless crates compiling and lint-clean.
+      - name: Run Clippy on headless crates
+        run: >-
+          cargo clippy --locked --keep-going --all-targets --all-features
+          -p verve-protocol -p verve-config -p verve-compiler -p verve-kernel
+          -p verve-kernel-mihomo -p verve-sys -p verve-sync -p verve-core -p verve-service
+          -- -D warnings

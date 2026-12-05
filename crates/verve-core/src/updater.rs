@@ -334,8 +334,13 @@ impl UpdateChecker for GitHubUpdateChecker {
                     Some(trimmed.to_owned())
                 }
             });
-            let installer_asset =
-                select_windows_nsis_asset(&payload.assets, std::env::consts::ARCH);
+            // Portable copies are upgraded by downloading a new archive: never hand them the
+            // NSIS installer, so the update dialog falls back to opening the release page.
+            let installer_asset = if verve_config::is_portable_install() {
+                None
+            } else {
+                select_windows_nsis_asset(&payload.assets, std::env::consts::ARCH)
+            };
 
             Ok(UpdateCheckResult {
                 current_version: current,
@@ -598,6 +603,12 @@ pub struct WindowsNsisInstaller;
 
 impl UpdateInstaller for WindowsNsisInstaller {
     fn launch_installer(&self, installer_path: &Path) -> Result<(), CoreError> {
+        if verve_config::is_portable_install() {
+            return Err(CoreError::UpdateCheck(
+                "portable copies are updated by downloading the new portable archive; refusing to run the installer"
+                    .into(),
+            ));
+        }
         if !installer_path.is_file() {
             return Err(CoreError::UpdateCheck(format!(
                 "downloaded installer not found at `{}`",
@@ -761,6 +772,9 @@ impl UpdateInstaller for RecordingUpdateInstaller {
 
 /// Selects the best matching Windows NSIS setup `.exe` asset for `target_arch` (`x86_64` or `aarch64`)
 /// and attaches any sibling `.sha256` / `SHA256SUMS.txt` checksum URL.
+///
+/// Only `.exe` assets qualify, so the portable `Verve-<version>-windows-<arch>-portable.zip`
+/// published next to the installer is never selected.
 pub fn select_windows_nsis_asset(
     assets: &[GitHubReleaseAsset],
     target_arch: &str,
@@ -999,6 +1013,26 @@ mod tests {
         assert!(!UpdateStage::Available.is_busy());
         assert!(!UpdateStage::UpToDate.is_busy());
         assert!(!UpdateStage::Idle.is_busy());
+    }
+
+    #[test]
+    fn never_selects_the_portable_zip() {
+        let zip = |name: &str| GitHubReleaseAsset {
+            name: name.into(),
+            browser_download_url: format!("https://example.com/{name}"),
+            size: Some(10_000_000),
+            digest: None,
+        };
+        let only_zip = vec![zip("Verve-0.1.0-windows-x64-portable.zip")];
+        assert!(select_windows_nsis_asset(&only_zip, "x86_64").is_none());
+
+        let mixed = vec![
+            zip("Verve-0.1.0-windows-x64-portable.zip"),
+            zip("Verve-0.1.0-windows-x64-portable.zip.sha256"),
+            zip("Verve-0.1.0-windows-x64-setup.exe"),
+        ];
+        let chosen = select_windows_nsis_asset(&mixed, "x86_64").expect("installer asset");
+        assert_eq!(chosen.name, "Verve-0.1.0-windows-x64-setup.exe");
     }
 
     #[test]

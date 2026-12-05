@@ -1,14 +1,19 @@
 <#
 .SYNOPSIS
-    Builds the locked Windows NSIS installer (`Verve-<version>-windows-<arch>-setup.exe`) and SHA-256 checksums.
+    Builds the locked Windows NSIS installer (`Verve-<version>-windows-<arch>-setup.exe`), the portable
+    zip (`Verve-<version>-windows-<arch>-portable.zip`) and their SHA-256 checksums.
 
 .DESCRIPTION
     1. Resolves workspace version from Cargo.toml (unless -Version is explicitly passed).
     2. Builds `verve-app` and `verve-service` in release mode (unless -SkipBuild is set).
     3. Fetches and SHA-256 verifies the pinned Mihomo sidecar via `scripts/fetch-mihomo.ps1`.
-    4. Stages `verve-app.exe`, `verve-service.exe`, `mihomo.exe`, `verve.ico`, and `LICENSE`.
+    4. Stages `verve-app.exe`, `verve-service.exe`, `mihomo.exe`, `verve.ico`, `LICENSE`, and
+       `THIRD-PARTY-LICENSES.txt`.
     5. Compiles `packaging/windows/nsis/verve.nsi` with `makensis.exe` (unless -StageOnly is set).
-    6. Writes `<setup>.sha256` and `SHA256SUMS.txt` into `-OutDir`.
+    6. Packs the portable zip: a top-level `Verve\` folder with the same binaries and notices plus an
+       empty `.portable` marker, so Verve keeps its data in `Verve\data` next to the executable.
+       Entry timestamps come from `SOURCE_DATE_EPOCH` when set.
+    7. Writes `<artifact>.sha256` files and `SHA256SUMS.txt` (installer and zip) into `-OutDir`.
 
 .PARAMETER Version
     Override semantic version (without leading `v`). Defaults to `[workspace.package].version` in Cargo.toml.
@@ -48,6 +53,7 @@ $cargoToml = Join-Path $repoRoot "Cargo.toml"
 $nsisScript = Join-Path $repoRoot "packaging\windows\nsis\verve.nsi"
 $iconFile = Join-Path $repoRoot "packaging\windows\verve.ico"
 $licenseFile = Join-Path $repoRoot "LICENSE"
+$thirdPartyFile = Join-Path $repoRoot "assets\THIRD-PARTY-LICENSES.txt"
 $fetchMihomo = Join-Path $scriptDir "fetch-mihomo.ps1"
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -77,6 +83,8 @@ $ReleaseDir = [System.IO.Path]::GetFullPath($ReleaseDir)
 $stagingDir = Join-Path $OutDir ("staging-" + $Arch)
 $installerName = "Verve-$Version-windows-$Arch-setup.exe"
 $installerPath = Join-Path $OutDir $installerName
+$portableName = "Verve-$Version-windows-$Arch-portable.zip"
+$portablePath = Join-Path $OutDir $portableName
 
 if (-not $SkipBuild) {
     Write-Host "Building verve-app and verve-service (release)..."
@@ -94,7 +102,7 @@ if (-not $SkipBuild) {
 $appExe = Join-Path $ReleaseDir "verve-app.exe"
 $serviceExe = Join-Path $ReleaseDir "verve-service.exe"
 
-foreach ($required in @($appExe, $serviceExe, $nsisScript, $iconFile, $licenseFile, $fetchMihomo)) {
+foreach ($required in @($appExe, $serviceExe, $nsisScript, $iconFile, $licenseFile, $thirdPartyFile, $fetchMihomo)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required packaging input not found: $required"
     }
@@ -111,6 +119,7 @@ Copy-Item -LiteralPath $appExe -Destination (Join-Path $stagingDir "verve-app.ex
 Copy-Item -LiteralPath $serviceExe -Destination (Join-Path $stagingDir "verve-service.exe") -Force
 Copy-Item -LiteralPath $iconFile -Destination (Join-Path $stagingDir "verve.ico") -Force
 Copy-Item -LiteralPath $licenseFile -Destination (Join-Path $stagingDir "LICENSE") -Force
+Copy-Item -LiteralPath $thirdPartyFile -Destination (Join-Path $stagingDir "THIRD-PARTY-LICENSES.txt") -Force
 
 $mihomoArch = if ($Arch -eq "arm64") { "arm64" } else { "amd64" }
 & $fetchMihomo -OutDir $stagingDir -Arch $mihomoArch
@@ -162,10 +171,60 @@ if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
     throw "Expected NSIS installer was not produced at $installerPath"
 }
 
-$sha256 = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$checksumLine = "$sha256  $installerName"
-Set-Content -LiteralPath "$installerPath.sha256" -Value $checksumLine -Encoding ASCII
-Set-Content -LiteralPath (Join-Path $OutDir "SHA256SUMS.txt") -Value $checksumLine -Encoding ASCII
+function New-PortableZip {
+    param(
+        [string]$SourceDir,
+        [string]$Destination
+    )
+    # Fixed entry order and timestamps keep the archive reproducible for a given SOURCE_DATE_EPOCH.
+    Add-Type -AssemblyName System.IO.Compression
+    $timestamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+    if (-not [string]::IsNullOrWhiteSpace($env:SOURCE_DATE_EPOCH)) {
+        $timestamp = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH)
+    }
+    $files = @("verve-app.exe", "verve-service.exe", "mihomo.exe", "LICENSE", "THIRD-PARTY-LICENSES.txt")
 
-Write-Host "Built Windows NSIS installer: $installerPath"
-Write-Host "SHA-256: $sha256"
+    if (Test-Path -LiteralPath $Destination) {
+        Remove-Item -LiteralPath $Destination -Force
+    }
+    $stream = [System.IO.File]::Open($Destination, [System.IO.FileMode]::CreateNew)
+    try {
+        $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            # The empty marker switches Verve into portable mode (data in `Verve\data`).
+            $marker = $zip.CreateEntry("Verve/.portable", [System.IO.Compression.CompressionLevel]::Optimal)
+            $marker.LastWriteTime = $timestamp
+            $marker.Open().Dispose()
+            foreach ($name in $files) {
+                $entry = $zip.CreateEntry("Verve/$name", [System.IO.Compression.CompressionLevel]::Optimal)
+                $entry.LastWriteTime = $timestamp
+                $out = $entry.Open()
+                $in = [System.IO.File]::OpenRead((Join-Path $SourceDir $name))
+                try {
+                    $in.CopyTo($out)
+                } finally {
+                    $in.Dispose()
+                    $out.Dispose()
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+Write-Host "Packing portable zip -> $portablePath ..."
+New-PortableZip -SourceDir $stagingDir -Destination $portablePath
+
+$checksumLines = @()
+foreach ($artifact in @($installerPath, $portablePath)) {
+    $name = Split-Path -Leaf $artifact
+    $sha256 = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+    $line = "$sha256  $name"
+    Set-Content -LiteralPath "$artifact.sha256" -Value $line -Encoding ASCII
+    $checksumLines += $line
+    Write-Host "Built $name (SHA-256: $sha256)"
+}
+Set-Content -LiteralPath (Join-Path $OutDir "SHA256SUMS.txt") -Value $checksumLines -Encoding ASCII

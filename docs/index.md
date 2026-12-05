@@ -2,6 +2,14 @@
 
 English | [中文](index.zh.md)
 
+<a id="user-documentation"></a>
+
+## User documentation
+
+- [Installing Verve](user/install.md) compares the installer and the portable zip, and covers checksum verification, SmartScreen, silent install flags and uninstalling.
+- [User guide](user/guide.md) walks through profiles and subscription formats, system proxy and TUN, overrides, settings, and where Verve keeps its files and logs.
+- [FAQ and troubleshooting](user/faq.md) answers port conflicts, connectivity after a crash, subscription and TUN problems.
+
 <a id="product-and-architecture"></a>
 
 ## Product and architecture

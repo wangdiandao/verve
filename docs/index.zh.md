@@ -2,6 +2,14 @@
 
 [English](index.md) | 中文
 
+<a id="user-documentation"></a>
+
+## 用户文档
+
+- [安装 Verve](user/install.zh.md)对比安装程序与便携版 zip，并说明哈希校验、SmartScreen 提示、静默安装参数与卸载。
+- [使用指南](user/guide.zh.md)介绍配置与订阅格式、系统代理与 TUN、覆写、设置，以及 Verve 的文件与日志位置。
+- [常见问题与排障](user/faq.zh.md)解答端口冲突、崩溃后无法上网、订阅与 TUN 问题。
+
 <a id="product-and-architecture"></a>
 
 ## 产品与架构

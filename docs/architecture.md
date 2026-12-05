@@ -163,7 +163,8 @@ To prevent monolithic pages, god-state structs, and global modal enums, `verve-a
 ```text
 crates/verve-app/src/
 ├── main.rs                  # Entrypoint: Windows GUI subsystem, delegates to bootstrap
-├── bootstrap.rs             # Single-instance + deep-link forwarding, PowerNetMonitor, Tokio + GPUI wiring
+├── bootstrap.rs             # Crash-record panic hook, single-instance + deep-link forwarding, PowerNetMonitor, Tokio + GPUI wiring
+├── crash.rs                 # Panic hook writing logs/crash-*.log and one-time detection of unreported crash records
 ├── bridge/
 │   ├── store.rs             # UiStore: domain Arc<*Slice> + Revision subscriptions
 │   ├── commands.rs          # CommandDispatcher async wrappers & ring-buffered Toast/Error routing
@@ -173,6 +174,7 @@ crates/verve-app/src/
 │   ├── window.rs            # Root window view (40px TitleBar + 196px NavRail + Outlet + geometry persistence)
 │   ├── nav.rs               # Declarative RouteDescriptor registry & cached symbol icons
 │   ├── sheet_host.rs        # SideSheetHost (layered below TitleBar), ConfirmDialogHost & ModalDialogHost
+│   ├── crash_notice.rs      # One-time "closed unexpectedly" banner (open logs / export diagnostics)
 │   ├── update_dialog.rs     # In-app Update Dialog (CHANGELOG viewer, skip/remind/download progress & NSIS handoff)
 │   ├── os_open.rs           # Safe OS file/URL opener delegating to verve-sys
 │   └── tray.rs              # Resident TrayController with dynamic Profiles/Outbound submenus
@@ -230,7 +232,7 @@ crates/verve-app/src/
   - **Syncable domain (`SyncableConfig`, `settings.toml`)**: Proxy policy (including default bypass presets, System Proxy Guard, and TUN/sysproxy coexistence), DNS override settings, subscription/override sources and homepages, appearance/language/hotkeys. Backups and WebDAV sync operate exclusively on this domain.
   - **Local machine domain (`LocalMachineConfig`, `local.toml`)**: Persisted window geometry, local kernel path, service mode preference, TUN interface binding, auto-launch & silent-start state.
   - **Runtime metadata (`state.db`, SQLite WAL)**: Subscription quota/expiry history, per-profile node selections, cached latency metadata.
-  - All config files carry `schema_version` for deterministic forward migrations and write via same-directory `tempfile -> sync_all -> atomic rename`. Canonical App ID (`APP_ID`) and default data directory (`ConfigManager::default_data_dir()`) are owned in `verve-config`. The `verve-config` v1 forward-migration pipeline rejects unknown future versions with `ConfigError::UnsupportedSchemaVersion`, writes atomic pre-migration `.v<old>.bak` backups before upgrading `settings.toml` / `local.toml`, and tracks `state.db` schema evolution via SQLite `PRAGMA user_version` migrations.
+  - All config files carry `schema_version` for deterministic forward migrations and write via same-directory `tempfile -> sync_all -> atomic rename`. Canonical App ID (`APP_ID`) and default data directory (`ConfigManager::default_data_dir()`) are owned in `verve-config`: a `.portable` marker next to the executable selects `<exe dir>/data`, otherwise the platform data directory is used, with a separate `Verve-dev` directory and `DEV_APP_ID` single-instance identity for debug builds (`instance_app_id()`), so development clients never touch an installed release's data or activate its window. `--data-dir` / `VERVE_DATA_DIR` override all of them. The `verve-config` v1 forward-migration pipeline rejects unknown future versions with `ConfigError::UnsupportedSchemaVersion`, writes atomic pre-migration `.v<old>.bak` backups before upgrading `settings.toml` / `local.toml`, and tracks `state.db` schema evolution via SQLite `PRAGMA user_version` migrations.
   - **Startup recovery**: Every save of `settings.toml` / `local.toml` first copies the previous file to `<file>.bak` (only while it still parses). At startup (`ConfigManager::load_{syncable,local}_or_recover`) a file that fails to parse or validate is moved to `<file>.broken-<unix-seconds>` and replaced by the newest readable backup (`<file>.bak`, then `<file>.v<N>.bak` by descending `N`) or defaults; a file whose `schema_version` is newer than supported is left untouched, decoded as the supported version where possible, and its domain becomes read-only for the session (saves are skipped, changes stay in memory). Both cases publish a `StoreNotice` in `SettingsSlice::store_notices`, shown as a banner on the Settings page, instead of failing startup.
 
 ### 5.2 Pluggable immutable compiler pipeline (`verve-compiler`)

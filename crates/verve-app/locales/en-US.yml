@@ -56,6 +56,13 @@ shell:
     dismiss: "Dismiss alert"
     restarted_toast: "Kernel restarted"
     repaired_toast: "Privileged service repaired"
+  crash_notice:
+    title: "Verve closed unexpectedly last time"
+    body: "A crash record was saved as %{file} in the logs folder. Export a diagnostic bundle to report the problem."
+    body_many: "%{count} crash records were saved; the latest is %{file} in the logs folder. Export a diagnostic bundle to report the problem."
+    open_logs: "Open Logs Folder"
+    export_diagnostics: "Export Diagnostics"
+    dismiss: "Dismiss notice"
   telemetry:
     ram: "RAM %{value}"
   close_sheet: "Close panel"

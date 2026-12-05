@@ -1,6 +1,9 @@
-//! Application bootstrap: CLI/env resolution, single-instance lock, Tokio + coordinator
-//! startup, OS power/network monitoring, deep-link forwarding, GPUI `QuitMode::Explicit`
-//! lifecycle, and tray registration.
+//! Application bootstrap: CLI/env resolution, crash-record panic hook, single-instance lock,
+//! Tokio + coordinator startup, OS power/network monitoring, deep-link forwarding, GPUI
+//! `QuitMode::Explicit` lifecycle, and tray registration.
+//!
+//! Debug builds use their own data directory, single-instance identity, and Mihomo control pipe
+//! (see [`verve_core::config::is_dev_build`]) so they can run next to an installed release.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,8 +14,8 @@ use gpui_material::MaterialRoot;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use verve_core::config::{APP_ID, ConfigManager};
-use verve_core::kernel::ServiceIpcClient;
+use verve_core::config::{ConfigManager, instance_app_id, is_dev_build};
+use verve_core::kernel::{ControlEndpoint, ServiceIpcClient};
 use verve_core::sys::{
     ActivationListener, HotkeyAction, OsEvent, OsEventBus, PowerNetMonitor, SingleInstanceGuard,
     create_platform_tray_with_rich_actions, default_activation_endpoint,
@@ -26,8 +29,8 @@ use verve_ui_kit::{AppearanceMode, DEFAULT_SEED_ARGB, build_material_theme, init
 
 use crate::bridge::{CommandDispatcher, TelemetrySource, UiStore};
 use crate::shell::{
-    AppDataDir, AppShell, TrayController, default_main_window_options_with_size,
-    resolve_saved_window_size,
+    AppDataDir, AppShell, PendingCrashNotice, TrayController,
+    default_main_window_options_with_size, resolve_saved_window_size,
 };
 
 /// Application-lifetime GPUI global retaining the strong [`Entity<TrayController>`] handle so
@@ -37,7 +40,8 @@ struct AppTray(#[allow(dead_code)] Entity<TrayController>);
 
 impl Global for AppTray {}
 
-/// Resolves the application data directory from `--data-dir`, `VERVE_DATA_DIR`, or platform defaults.
+/// Resolves the application data directory from `--data-dir`, `VERVE_DATA_DIR`, the portable
+/// `<exe dir>\data` (when a `.portable` marker sits next to the executable), or platform defaults.
 pub fn resolve_data_dir_from_args<I, S>(args: I) -> PathBuf
 where
     I: IntoIterator<Item = S>,
@@ -112,12 +116,16 @@ struct BootBackend {
 fn spawn_backend(data_dir: &Path, os_events: OsEventBus) -> Result<BootBackend, CoreError> {
     let service_ipc_client: Arc<dyn ServiceIpcClient> =
         Arc::new(ProtocolServiceIpcClient::new(default_service_ipc_endpoint()));
-    let mut handle = MihomoCoordinatorBuilder::new(data_dir)
+    let mut builder = MihomoCoordinatorBuilder::new(data_dir)
         .service_ipc_client(service_ipc_client)
         .os_events(os_events)
         .auto_start_on_boot(true)
-        .auto_check_updates_on_boot(true)
-        .spawn_or_idle()?;
+        .auto_check_updates_on_boot(true);
+    if is_dev_build() {
+        // `verve-mihomo-default` belongs to an installed release that may run alongside.
+        builder = builder.control_endpoint(ControlEndpoint::default_for_session("dev"));
+    }
+    let mut handle = builder.spawn_or_idle()?;
 
     let bus = handle.bus().clone();
     let snapshots = Arc::clone(handle.snapshots());
@@ -142,9 +150,11 @@ pub fn run_desktop_app() {
     let cli_silent = resolve_silent_start_from_args(&args);
     let initial_deep_link = extract_deep_link_from_args(&args);
     let _log_guard = init_logging(&data_dir);
+    crate::crash::install_panic_hook(data_dir.join("logs"));
 
-    let activation_endpoint = default_activation_endpoint(APP_ID);
-    let _instance_guard = match SingleInstanceGuard::try_acquire(APP_ID) {
+    let app_id = instance_app_id();
+    let activation_endpoint = default_activation_endpoint(app_id);
+    let _instance_guard = match SingleInstanceGuard::try_acquire(app_id) {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
             // Secondary instance: use a single-threaded Tokio runtime solely to notify the
@@ -169,6 +179,9 @@ pub fn run_desktop_app() {
             None
         }
     };
+
+    // Only the primary instance offers (and acknowledges) crash records from previous runs.
+    let crash_notice = crate::crash::take_unreported_crash(&data_dir);
 
     let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -231,6 +244,7 @@ pub fn run_desktop_app() {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             cx.set_global(AppDataDir(app_data_dir));
+            cx.set_global(PendingCrashNotice(crash_notice));
             let initial_settings = snapshots.snapshot().settings.clone();
             let syncable = initial_settings.syncable.clone();
             let start_silently =

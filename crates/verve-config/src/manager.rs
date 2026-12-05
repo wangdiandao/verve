@@ -25,6 +25,60 @@ pub const APP_NAME: &str = "Verve";
 /// Canonical application identifier shared across desktop shell, single-instance lock, and services.
 pub const APP_ID: &str = "io.github.wangdiandao.verve";
 
+/// Application name used for the default data directory of debug (development) builds, so a
+/// `cargo run` client never reads or writes the data of an installed release.
+pub const DEV_APP_NAME: &str = "Verve-dev";
+
+/// Single-instance / activation identifier used by debug (development) builds, so a development
+/// client can run next to an installed release instead of activating it.
+pub const DEV_APP_ID: &str = "io.github.wangdiandao.verve.dev";
+
+/// Marker file that switches Verve into portable mode when it sits next to the executable.
+pub const PORTABLE_MARKER_FILE: &str = ".portable";
+
+/// Data directory name (next to the executable) used in portable mode.
+pub const PORTABLE_DATA_DIR: &str = "data";
+
+/// Returns `true` for debug builds (`debug_assertions`), which keep their own data directory and
+/// single-instance identity apart from installed releases.
+#[must_use]
+pub const fn is_dev_build() -> bool {
+    cfg!(debug_assertions)
+}
+
+/// Returns the single-instance / activation identifier for this build flavor: [`DEV_APP_ID`] for
+/// debug builds and [`APP_ID`] for release builds.
+#[must_use]
+pub const fn instance_app_id() -> &'static str {
+    if is_dev_build() { DEV_APP_ID } else { APP_ID }
+}
+
+/// Returns `<exe dir>\data` when a [`PORTABLE_MARKER_FILE`] sits next to `exe_path`.
+#[must_use]
+pub fn portable_data_dir_for_exe(exe_path: &Path) -> Option<PathBuf> {
+    let exe_dir = exe_path.parent()?;
+    exe_dir
+        .join(PORTABLE_MARKER_FILE)
+        .is_file()
+        .then(|| exe_dir.join(PORTABLE_DATA_DIR))
+}
+
+/// Returns the portable data directory when the running executable has a [`PORTABLE_MARKER_FILE`]
+/// next to it, or `None` for regular (installed or development) runs.
+#[must_use]
+pub fn portable_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    portable_data_dir_for_exe(&exe)
+}
+
+/// Returns `true` when the running executable is a portable copy (see [`portable_data_dir`]).
+///
+/// Portable copies are updated by downloading a new archive, never by running the NSIS installer.
+#[must_use]
+pub fn is_portable_install() -> bool {
+    portable_data_dir().is_some()
+}
+
 /// Coordinates the on-disk layout of Verve's dual-domain configuration,
 /// profile/override files, compiled runtime artifacts, and SQLite metadata.
 #[derive(Debug, Clone)]
@@ -53,9 +107,23 @@ impl ConfigManager {
         Ok(manager)
     }
 
-    /// Resolves the platform-native default application data directory via `directories`.
+    /// Resolves the default application data directory.
+    ///
+    /// Portable copies (see [`portable_data_dir`]) use `<exe dir>\data`. Otherwise the
+    /// platform-native local data directory comes from `directories`, using [`DEV_APP_NAME`] for
+    /// debug builds and [`APP_NAME`] for release builds (on Windows
+    /// `%LOCALAPPDATA%\Verve\Verve-dev\data` and `%LOCALAPPDATA%\Verve\Verve\data`).
     pub fn default_data_dir() -> Option<PathBuf> {
-        directories::ProjectDirs::from(APP_QUALIFIER, APP_ORG, APP_NAME)
+        portable_data_dir().or_else(Self::platform_data_dir)
+    }
+
+    fn platform_data_dir() -> Option<PathBuf> {
+        let app_name = if is_dev_build() {
+            DEV_APP_NAME
+        } else {
+            APP_NAME
+        };
+        directories::ProjectDirs::from(APP_QUALIFIER, APP_ORG, app_name)
             .map(|dirs| dirs.data_local_dir().to_path_buf())
     }
 
@@ -422,5 +490,47 @@ fn remove_file_if_exists(path: &Path) -> Result<(), ConfigError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(ConfigError::Io(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_marker_next_to_exe_selects_data_subdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("verve-app.exe");
+        assert_eq!(portable_data_dir_for_exe(&exe), None);
+
+        std::fs::write(dir.path().join(PORTABLE_MARKER_FILE), b"").expect("write marker");
+        assert_eq!(
+            portable_data_dir_for_exe(&exe),
+            Some(dir.path().join(PORTABLE_DATA_DIR))
+        );
+    }
+
+    #[test]
+    fn portable_marker_directory_is_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(PORTABLE_MARKER_FILE)).expect("create dir");
+        assert_eq!(
+            portable_data_dir_for_exe(&dir.path().join("verve-app.exe")),
+            None
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dev_builds_use_separate_identity_and_data_dir() {
+        assert!(is_dev_build());
+        assert_eq!(instance_app_id(), DEV_APP_ID);
+        assert_ne!(DEV_APP_ID, APP_ID);
+        let dir = ConfigManager::default_data_dir().expect("default data dir");
+        assert!(
+            dir.to_string_lossy().contains(DEV_APP_NAME),
+            "expected a {DEV_APP_NAME} data dir, got {}",
+            dir.display()
+        );
     }
 }

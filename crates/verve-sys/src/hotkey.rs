@@ -575,6 +575,9 @@ impl HotkeySyncReport {
 
 /// Partitions `bindings` into unique shortcuts (first action in deterministic enum order wins)
 /// and structured duplicate-shortcut errors for any conflicting actions.
+///
+/// Only the Windows global-hotkey backend registers shortcuts today.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn deduplicate_bindings(
     bindings: &BTreeMap<HotkeyAction, HotkeySpec>,
 ) -> (
