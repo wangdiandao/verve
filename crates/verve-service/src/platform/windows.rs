@@ -30,8 +30,8 @@ use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager as WinServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANNOT_IMPERSONATE, ERROR_SERVICE_ALREADY_RUNNING,
-    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL,
-    LocalFree,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SHARING_VIOLATION,
+    ERROR_SUCCESS, FILETIME, HANDLE, HLOCAL, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -101,6 +101,18 @@ const WINDOWS_SERVICE_DESCRIPTION: &str =
 
 /// Maximum wait time when stopping an existing Windows service during upgrade/uninstall.
 const SERVICE_STOP_POLL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Time the SCM grants the service at OS shutdown (`SERVICE_CONTROL_PRESHUTDOWN`) to stop the
+/// kernel so Mihomo can tear down Wintun routes and restore DNS before the machine powers off.
+const SERVICE_PRESHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Wait hint reported with `StopPending` while the kernel is being stopped.
+const SERVICE_STOP_WAIT_HINT: Duration = Duration::from_secs(15);
+
+/// Attempts and delay when recreating a service that is still `ERROR_SERVICE_MARKED_FOR_DELETE`
+/// (an uninstall immediately followed by install while other handles are still open).
+const SERVICE_CREATE_RETRY_ATTEMPTS: u32 = 20;
+const SERVICE_CREATE_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Maximum wait time polling `\\.\pipe\verve-service` readiness after starting the service.
 const SERVICE_READY_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -361,6 +373,51 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+/// System variables forwarded from the service environment to the kernel when present.
+///
+/// `SystemRoot` / `windir` are required by Winsock, DNS and certificate APIs; the rest are
+/// standard machine-wide paths that system libraries and child tools may consult.
+const FORWARDED_KERNEL_ENV_VARS: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ProgramData",
+    "ALLUSERSPROFILE",
+    "ComSpec",
+    "PATHEXT",
+];
+
+/// Returns the minimal environment passed to the privileged kernel on Windows.
+///
+/// Starts from nothing (the caller uses `env_clear`), forwards [`FORWARDED_KERNEL_ENV_VARS`],
+/// pins `PATH` to `System32`, the Windows directory and `System32\Wbem`, and points
+/// `TEMP` / `TMP` at the service-private `tmp_dir`. Variables Mihomo reads as overrides
+/// (`SAFE_PATHS`, `CLASH_*`, `HTTP(S)_PROXY`, ...) are therefore never inherited.
+pub(crate) fn kernel_environment(tmp_dir: &Path) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = FORWARDED_KERNEL_ENV_VARS
+        .iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value)))
+        .collect();
+    let system_root = std::env::var_os("SystemRoot")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    if !env.iter().any(|(name, _)| name == "SystemRoot") {
+        env.push(("SystemRoot".into(), system_root.clone().into_os_string()));
+    }
+    let path = [
+        system_root.join("System32"),
+        system_root.clone(),
+        system_root.join(r"System32\Wbem"),
+    ];
+    if let Ok(joined) = std::env::join_paths(path) {
+        env.push(("PATH".into(), joined));
+    }
+    env.push(("TEMP".into(), tmp_dir.as_os_str().to_owned()));
+    env.push(("TMP".into(), tmp_dir.as_os_str().to_owned()));
+    env
 }
 
 /// Configures platform-specific child spawn flags and the controller Named Pipe SDDL for Mihomo.
@@ -1262,6 +1319,38 @@ fn is_service_not_found(err: &windows_service::Error) -> bool {
     )
 }
 
+fn is_service_marked_for_delete(err: &windows_service::Error) -> bool {
+    matches!(
+        err,
+        windows_service::Error::Winapi(io_err)
+            if io_err.raw_os_error() == Some(ERROR_SERVICE_MARKED_FOR_DELETE as i32)
+    )
+}
+
+/// Runs `op` until it stops failing with `ERROR_SERVICE_MARKED_FOR_DELETE`, sleeping `delay`
+/// between at most `attempts` tries. A just-deleted service stays registered until every open
+/// handle (services.msc, a previous installer, ...) is closed.
+fn retry_while_marked_for_delete<T>(
+    attempts: u32,
+    delay: Duration,
+    mut op: impl FnMut() -> Result<T, windows_service::Error>,
+) -> Result<T, windows_service::Error> {
+    let mut remaining = attempts.max(1);
+    loop {
+        match op() {
+            Err(err) if remaining > 1 && is_service_marked_for_delete(&err) => {
+                remaining -= 1;
+                tracing::info!(
+                    service = WINDOWS_SERVICE_NAME,
+                    "previous service is still marked for deletion; retrying"
+                );
+                std::thread::sleep(delay);
+            }
+            result => return result,
+        }
+    }
+}
+
 fn is_service_already_running(err: &windows_service::Error) -> bool {
     matches!(
         err,
@@ -1534,16 +1623,31 @@ pub(crate) fn install_windows_service(
         account_password: None,
     };
 
+    let create = || {
+        retry_while_marked_for_delete(
+            SERVICE_CREATE_RETRY_ATTEMPTS,
+            SERVICE_CREATE_RETRY_DELAY,
+            || manager.create_service(&service_info, ServiceAccess::ALL_ACCESS),
+        )
+    };
     let service = match existing {
-        Some(svc) => {
-            svc.change_config(&service_info)?;
-            svc
-        }
-        None => manager.create_service(&service_info, ServiceAccess::ALL_ACCESS)?,
+        Some(svc) => match svc.change_config(&service_info) {
+            Ok(()) => svc,
+            // The old registration was deleted but not yet released: wait and recreate it.
+            Err(err) if is_service_marked_for_delete(&err) => {
+                drop(svc);
+                create()?
+            }
+            Err(err) => return Err(CliError::WindowsService(err)),
+        },
+        None => create()?,
     };
 
     let _ = service.set_description(WINDOWS_SERVICE_DESCRIPTION);
     configure_service_recovery(&service);
+    if let Err(err) = service.set_preshutdown_timeout(SERVICE_PRESHUTDOWN_TIMEOUT) {
+        tracing::warn!(error = %err, "failed to set Windows service preshutdown timeout");
+    }
 
     // The Windows Firewall rule targets the protected kernel snapshot and is (re)applied by the
     // supervisor on first spawn, so nothing needs to be done here.
@@ -1662,14 +1766,17 @@ fn run_service_inner() -> Result<(), CliError> {
     let status_handle =
         service_control_handler::register(WINDOWS_SERVICE_NAME, move |control_event| {
             match control_event {
-                ServiceControl::Stop | ServiceControl::Shutdown => {
+                // `Preshutdown` arrives at OS shutdown before network/session teardown (the SCM
+                // waits up to the configured preshutdown timeout), giving Mihomo time to remove
+                // Wintun routes and restore DNS. `Shutdown` is kept for older registrations.
+                ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
                     if let Some(handle) = *handler_slot.lock().unwrap_or_else(|p| p.into_inner()) {
                         let _ = set_status_best_effort(
                             handle,
                             ServiceState::StopPending,
                             ServiceControlAccept::empty(),
                             ServiceExitCode::Win32(0),
-                            Duration::from_secs(10),
+                            SERVICE_STOP_WAIT_HINT,
                         );
                     }
                     handler_shutdown.trigger();
@@ -1711,7 +1818,7 @@ fn run_service_inner() -> Result<(), CliError> {
                 && let Err(err) = set_status_best_effort(
                     ready_handle,
                     ServiceState::Running,
-                    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                    ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
                     ServiceExitCode::Win32(0),
                     Duration::default(),
                 )
@@ -1734,7 +1841,7 @@ fn run_service_inner() -> Result<(), CliError> {
             ServiceState::StopPending,
             ServiceControlAccept::empty(),
             ServiceExitCode::Win32(0),
-            Duration::from_secs(10),
+            SERVICE_STOP_WAIT_HINT,
         );
         supervisor.lock().await.shutdown().await;
         res
@@ -1761,6 +1868,39 @@ fn run_service_inner() -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_creation_retries_only_while_marked_for_delete() {
+        let marked = || {
+            windows_service::Error::Winapi(io::Error::from_raw_os_error(
+                ERROR_SERVICE_MARKED_FOR_DELETE as i32,
+            ))
+        };
+        let mut calls = 0;
+        let result = retry_while_marked_for_delete(5, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 { Err(marked()) } else { Ok(calls) }
+        });
+        assert_eq!(result.unwrap(), 3);
+
+        let mut calls = 0;
+        let result: Result<(), _> = retry_while_marked_for_delete(4, Duration::ZERO, || {
+            calls += 1;
+            Err(marked())
+        });
+        assert!(result.is_err_and(|err| is_service_marked_for_delete(&err)));
+        assert_eq!(calls, 4, "gives up after the configured attempts");
+
+        let mut calls = 0;
+        let result: Result<(), _> = retry_while_marked_for_delete(4, Duration::ZERO, || {
+            calls += 1;
+            Err(windows_service::Error::Winapi(
+                io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1, "other errors are not retried");
+    }
 
     #[test]
     fn checked_segments_for_temp_paths_stop_below_the_temp_directory() {

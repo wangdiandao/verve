@@ -139,3 +139,27 @@ Targeted headless checks during backend iteration:
 ```powershell
 cargo test --locked -p verve-config -p verve-compiler -p verve-core
 ```
+
+<a id="fuzzing"></a>
+
+## Fuzzing
+
+`fuzz/` is a standalone [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) workspace (it is not a member of the main workspace and has its own `Cargo.lock`) covering the privileged-service trust boundary:
+
+| Target | What it fuzzes | Invariants |
+| --- | --- | --- |
+| `ipc_frame` | `verve-protocol` frame header/payload decoding of `IpcRequest` and `IpcResponse` | Never panics or over-allocates; every decoded message survives encode → decode unchanged. |
+| `runtime_staging` | `verve-service` staging name and controller endpoint guards (`crates/verve-service/src/path_guard.rs`, compiled into the target via `#[path]`) | Accepted names are a single segment directly inside the runtime directory; the staged config name is always a safe `.yaml`/`.yml`; accepted endpoints stay in the `verve-mihomo-*` namespace. |
+| `backup_archive` | `verve-sync` decrypted backup ZIP parsing (`verve_sync::fuzzing`, behind the `fuzzing` feature) | Never panics and respects the size limits; accepted `profiles/` / `overrides/` names cannot leave their directory. |
+
+`path_guard.rs` must stay `std`-only so the fuzz target can include it. Run a target locally with a nightly toolchain and cargo-fuzz `0.13.2`:
+
+```sh
+cargo install cargo-fuzz --version 0.13.2 --locked
+cd fuzz
+cargo +nightly fuzz run ipc_frame -- -max_total_time=60
+cargo +nightly fuzz run runtime_staging -- -max_total_time=60
+cargo +nightly fuzz run backup_archive -- -max_total_time=60 -dict=backup_archive.dict
+```
+
+On Windows, AddressSanitizer needs `clang_rt.asan_dynamic-x86_64.dll` from the MSVC toolset (`VC\Tools\MSVC\<version>\bin\Hostx64\x64`) on `PATH`. The `Fuzz` workflow (`.github/workflows/fuzz.yml`) runs every target for 20 minutes each week on Linux with a cached corpus, runs a 60-second smoke on pull requests that touch the fuzzed code, and uploads crash inputs as artifacts. Reproduce a crash with `cargo +nightly fuzz run <target> <artifact>`. Remove `fuzz/target`, `fuzz/corpus` and `fuzz/artifacts` (all ignored) when you are done.

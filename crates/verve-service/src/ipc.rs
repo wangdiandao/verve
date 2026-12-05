@@ -1268,6 +1268,9 @@ fn main() {
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
     let sddl = std::env::var("LISTEN_NAMEDPIPE_SDDL").unwrap_or_default();
     eprintln!("kernel-boot args={} cfg={} cwd={} sddl={}", args.len(), args.get(4).map(String::as_str).unwrap_or(""), cwd, sddl);
+    let tmp = std::env::var("TEMP").or_else(|_| std::env::var("TMPDIR")).unwrap_or_default();
+    let leaked = std::env::var_os("CARGO_MANIFEST_DIR").is_some();
+    eprintln!("kernel-env tmp={} leaked={} ctl={}", tmp, leaked, args[5..].join(" "));
     eprintln!("kernel-ready");
     std::thread::sleep(std::time::Duration::from_secs(30));
 }
@@ -1366,13 +1369,13 @@ fn main() {
                 bin_path: bin_path.to_string_lossy().into_owned(),
                 config_path: cfg_path.to_string_lossy().into_owned(),
                 work_dir: work_dir.path().to_string_lossy().into_owned(),
-                ctrl_endpoint: "pipe://mihomo-ctrl".into(),
+                ctrl_endpoint: crate::allowlist::TEST_CTRL_ENDPOINT.into(),
             })
             .await
             .unwrap();
         let pid = match started {
             IpcResponse::KernelStarted { pid, ctrl_endpoint } => {
-                assert_eq!(ctrl_endpoint, "pipe://mihomo-ctrl");
+                assert_eq!(ctrl_endpoint, crate::allowlist::TEST_CTRL_ENDPOINT);
                 pid
             }
             other => panic!("expected KernelStarted, got {other:?}"),
@@ -1410,7 +1413,7 @@ fn main() {
                 bin_path: bin_path.to_string_lossy().into_owned(),
                 config_path: cfg_path.to_string_lossy().into_owned(),
                 work_dir: work_dir.path().to_string_lossy().into_owned(),
-                ctrl_endpoint: "pipe://mihomo-ctrl".into(),
+                ctrl_endpoint: crate::allowlist::TEST_CTRL_ENDPOINT.into(),
             })
             .await
             .unwrap();
@@ -1429,14 +1432,58 @@ fn main() {
                 .call(&IpcRequest::ReadStderrTail { max_lines: 10 })
                 .await
                 .unwrap()
-                && tail.len() >= 2
+                && tail.len() >= 3
             {
                 lines = tail;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(lines.iter().any(|l| l.contains("kernel-boot args=5")));
+        #[cfg(windows)]
+        let expected_boot = "kernel-boot args=9";
+        #[cfg(not(windows))]
+        let expected_boot = "kernel-boot args=7";
+        assert!(
+            lines.iter().any(|l| l.contains(expected_boot)),
+            "kernel must receive the fixed argument template: {lines:?}"
+        );
+        // The kernel starts from a scrubbed environment (no inherited test-runner variables),
+        // with its temp dir inside the runtime dir and the controller pinned via flags.
+        let runtime_tmp = supervisor
+            .lock()
+            .await
+            .runtime_dir()
+            .join("tmp")
+            .display()
+            .to_string()
+            .to_ascii_lowercase();
+        let env_line = lines
+            .iter()
+            .find(|l| l.contains("kernel-env"))
+            .unwrap_or_else(|| panic!("kernel-env line missing: {lines:?}"));
+        assert!(env_line.contains("leaked=false"), "{env_line}");
+        assert!(
+            env_line
+                .to_ascii_lowercase()
+                .contains(&format!("tmp={runtime_tmp}")),
+            "{env_line} vs {runtime_tmp}"
+        );
+        #[cfg(windows)]
+        assert!(
+            env_line.contains(&format!(
+                "ctl=-ext-ctl-pipe {} -ext-ctl-unix ",
+                crate::allowlist::TEST_CTRL_ENDPOINT
+            )),
+            "{env_line}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            env_line.contains(&format!(
+                "ctl=-ext-ctl-unix {}",
+                crate::allowlist::TEST_CTRL_ENDPOINT
+            )),
+            "{env_line}"
+        );
         assert!(lines.iter().any(|l| l.contains("kernel-ready")));
         // The spawned image is the protected snapshot, not the caller-supplied source binary,
         // and its working directory is the protected kernel directory.
@@ -1604,7 +1651,7 @@ fn main() {
                 bin_path: bin_path.to_string_lossy().into_owned(),
                 config_path: cfg_path.to_string_lossy().into_owned(),
                 work_dir: work_dir.path().to_string_lossy().into_owned(),
-                ctrl_endpoint: "pipe://mihomo-ctrl".into(),
+                ctrl_endpoint: crate::allowlist::TEST_CTRL_ENDPOINT.into(),
             })
             .await;
         assert!(

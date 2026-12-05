@@ -139,3 +139,27 @@ cargo test --locked --workspace --all-features
 ```powershell
 cargo test --locked -p verve-config -p verve-compiler -p verve-core
 ```
+
+<a id="fuzzing"></a>
+
+## 模糊测试
+
+`fuzz/` 是独立的 [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) 工作区（不属于主工作区，有自己的 `Cargo.lock`），覆盖特权服务的信任边界：
+
+| 目标 | 模糊测试对象 | 不变量 |
+| --- | --- | --- |
+| `ipc_frame` | `verve-protocol` 对 `IpcRequest` 与 `IpcResponse` 的帧头/负载解码 | 不会 panic 或过量分配；解码出的消息经编码再解码后不变。 |
+| `runtime_staging` | `verve-service` 的暂存名称与控制器地址校验（`crates/verve-service/src/path_guard.rs`，通过 `#[path]` 编译进目标） | 通过校验的名称是运行时目录下的单个直接子路径段；暂存配置名始终是安全的 `.yaml`/`.yml`；通过校验的地址限定在 `verve-mihomo-*` 命名空间内。 |
+| `backup_archive` | `verve-sync` 解密后的备份 ZIP 解析（`verve_sync::fuzzing`，由 `fuzzing` feature 开启） | 不会 panic 且遵守大小上限；通过校验的 `profiles/` / `overrides/` 名称不会越出所在目录。 |
+
+`path_guard.rs` 必须只依赖 `std`，以便模糊测试目标直接引入。使用 nightly 工具链与 cargo-fuzz `0.13.2` 在本地运行：
+
+```sh
+cargo install cargo-fuzz --version 0.13.2 --locked
+cd fuzz
+cargo +nightly fuzz run ipc_frame -- -max_total_time=60
+cargo +nightly fuzz run runtime_staging -- -max_total_time=60
+cargo +nightly fuzz run backup_archive -- -max_total_time=60 -dict=backup_archive.dict
+```
+
+在 Windows 上，AddressSanitizer 需要把 MSVC 工具集中的 `clang_rt.asan_dynamic-x86_64.dll`（位于 `VC\Tools\MSVC\<version>\bin\Hostx64\x64`）加入 `PATH`。`Fuzz` 工作流（`.github/workflows/fuzz.yml`）每周在 Linux 上对每个目标运行 20 分钟并缓存语料，在改动了被测代码的 PR 上运行 60 秒冒烟测试，并把导致崩溃的输入上传为构件。使用 `cargo +nightly fuzz run <target> <artifact>` 复现崩溃。结束后删除 `fuzz/target`、`fuzz/corpus` 与 `fuzz/artifacts`（均已忽略）。

@@ -54,9 +54,11 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
 /// Configures macOS process-group isolation (`setpgid(0, 0)`) so kernel descendants can be
 /// terminated together on stop or daemon shutdown.
 pub(crate) fn configure_kernel_command(cmd: &mut Command, _owner: Option<&str>) {
-    // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child in its own process group.
+    // SAFETY: `umask` and `setpgid(0, 0)` are async-signal-safe; the child gets a private umask
+    // (files and sockets the root kernel creates are `0600`) and its own process group.
     unsafe {
         cmd.pre_exec(|| {
+            libc::umask(0o077);
             if libc::setpgid(0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }

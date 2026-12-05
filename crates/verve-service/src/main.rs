@@ -3,6 +3,7 @@
 mod allowlist;
 mod ipc;
 mod os_service;
+mod path_guard;
 mod platform;
 mod supervisor;
 

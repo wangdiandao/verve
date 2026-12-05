@@ -1,0 +1,11 @@
+# Tokens of the decrypted backup ZIP layout (libFuzzer -dict format).
+local_header="PK\x03\x04"
+central_header="PK\x01\x02"
+end_of_central_dir="PK\x05\x06"
+settings="settings.toml"
+manifest="manifest.json"
+profiles="profiles/"
+overrides="overrides/"
+dotdot=".."
+backslash="\\"
+drive="C:"

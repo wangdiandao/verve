@@ -1,0 +1,44 @@
+# cargo-fuzz targets for the privileged-service trust boundary (see docs/development.md#fuzzing).
+# Run with `cargo +nightly fuzz run <target>`. This is a standalone workspace so the fuzzing
+# dependencies never enter the main workspace's dependency graph or `Cargo.lock`.
+[package]
+name = "verve-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde = "1"
+verve-protocol = { path = "../crates/verve-protocol" }
+verve-sync = { path = "../crates/verve-sync", features = ["fuzzing"] }
+
+# Length-prefixed postcard IPC frames received by `verve-service` and `verve-app`.
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false
+
+# Runtime staging file-name and kernel controller endpoint guards of `verve-service`.
+[[bin]]
+name = "runtime_staging"
+path = "fuzz_targets/runtime_staging.rs"
+test = false
+doc = false
+bench = false
+
+# Decrypted backup ZIP payload parsing and entry path validation of `verve-sync` restore.
+[[bin]]
+name = "backup_archive"
+path = "fuzz_targets/backup_archive.rs"
+test = false
+doc = false
+bench = false

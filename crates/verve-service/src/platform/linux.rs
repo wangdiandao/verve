@@ -51,17 +51,29 @@ pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Configures Linux anti-orphan child process safeguards (`setpgid(0, 0)` + `PR_SET_PDEATHSIG`).
+/// Configures Linux anti-orphan child process safeguards: `umask(077)` so files and sockets the
+/// root kernel creates are private, `setpgid(0, 0)`, and `PR_SET_PDEATHSIG(SIGTERM)` with a
+/// re-check that the service did not exit before the death signal was armed.
+///
+/// `PR_SET_PDEATHSIG` is tied to the forking *thread*; the kernel is spawned from a Tokio worker
+/// thread that lives as long as the runtime, never from a transient `spawn_blocking` thread.
 pub(crate) fn configure_kernel_command(cmd: &mut Command, _owner: Option<&str>) {
-    // SAFETY: `setpgid` and `prctl(PR_SET_PDEATHSIG, SIGTERM)` are async-signal-safe and ensure
-    // the kernel child receives SIGTERM immediately if `verve-service` terminates unexpectedly.
+    #[cfg(target_os = "linux")]
+    let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: the closure runs between fork and exec and only calls async-signal-safe libc
+    // functions (`umask`, `setpgid`, `prctl`, `getppid`) without allocating.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            libc::umask(0o077);
             let _ = libc::setpgid(0, 0);
             #[cfg(target_os = "linux")]
             {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
                     return Err(io::Error::last_os_error());
+                }
+                // The service exited before the death signal was armed: do not run orphaned.
+                if libc::getppid() != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
                 }
             }
             Ok(())

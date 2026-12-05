@@ -1,7 +1,9 @@
 //! Anti-zombie kernel process supervisor, isolated runtime staging, orphan cleanup,
 //! and IPC request dispatcher.
 
-use std::collections::{HashSet, VecDeque};
+#[cfg(windows)]
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +20,7 @@ use verve_protocol::{
 };
 
 use crate::allowlist::{SecurityPolicy, ValidatedStartArgs};
+use crate::path_guard::{sanitize_staged_config_filename, staged_child_path};
 
 /// Default bounded capacity of retained stderr lines.
 const STDERR_RING_CAPACITY: usize = 256;
@@ -677,6 +680,7 @@ impl ServiceSupervisor {
             &exec_path,
             &staged_work_dir,
             &staged_config,
+            &args.ctrl_endpoint,
             self.policy.owner.as_deref(),
         );
         let mut child = cmd
@@ -937,24 +941,6 @@ pub(crate) fn stage_runtime_assets(
     Ok((to_spawn_path(&staged_config), to_spawn_path(runtime_dir)))
 }
 
-fn sanitize_staged_config_filename(source_config: &Path) -> String {
-    let Some(raw) = source_config.file_name().and_then(|n| n.to_str()) else {
-        return "active.yaml".to_owned();
-    };
-    let lower = raw.to_ascii_lowercase();
-    let valid_ext = lower.ends_with(".yaml") || lower.ends_with(".yml");
-    let safe_chars = !raw.is_empty()
-        && !raw.contains('/')
-        && !raw.contains('\\')
-        && !raw.contains("..")
-        && !raw.starts_with('.');
-    if valid_ext && safe_chars {
-        raw.to_owned()
-    } else {
-        "active.yaml".to_owned()
-    }
-}
-
 fn is_allowed_asset_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -1001,11 +987,18 @@ fn stage_top_level_assets(
             continue;
         };
 
+        let Some(dst_path) = staged_child_path(runtime_dir, name) else {
+            tracing::warn!(
+                path = %src_path.display(),
+                "skipping unsafe file name during runtime asset staging"
+            );
+            continue;
+        };
+
         if file_type.is_dir() {
             let lower = name.to_ascii_lowercase();
             if ALLOWED_ASSET_SUBDIRS.contains(&lower.as_str()) {
-                let dst_sub = runtime_dir.join(name);
-                stage_subdir_recursive(&src_path, &dst_sub, 1, copied_files)?;
+                stage_subdir_recursive(&src_path, &dst_path, 1, copied_files)?;
             }
             continue;
         }
@@ -1026,7 +1019,6 @@ fn stage_top_level_assets(
             continue;
         }
 
-        let dst_path = runtime_dir.join(name);
         stage_single_asset_file(&src_path, &dst_path, copied_files)?;
     }
 
@@ -1078,11 +1070,18 @@ fn stage_subdir_recursive(
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        let Some(dst_path) = staged_child_path(dst_dir, name) else {
+            tracing::warn!(
+                path = %src_path.display(),
+                "skipping unsafe file name inside provider/ruleset directory"
+            );
+            continue;
+        };
 
         if file_type.is_dir() {
-            stage_subdir_recursive(&src_path, &dst_dir.join(name), depth + 1, copied_files)?;
+            stage_subdir_recursive(&src_path, &dst_path, depth + 1, copied_files)?;
         } else if file_type.is_file() && is_allowed_asset_file(&src_path) {
-            stage_single_asset_file(&src_path, &dst_dir.join(name), copied_files)?;
+            stage_single_asset_file(&src_path, &dst_path, copied_files)?;
         }
     }
 
@@ -1090,22 +1089,20 @@ fn stage_subdir_recursive(
 }
 
 fn is_locked_file_io_error(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
     #[cfg(windows)]
     {
         const ERROR_ACCESS_DENIED: i32 = 5;
         const ERROR_SHARING_VIOLATION: i32 = 32;
         const ERROR_LOCK_VIOLATION: i32 = 33;
-        matches!(
-            err.raw_os_error(),
-            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-        )
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(
+                err.raw_os_error(),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            )
     }
     #[cfg(not(windows))]
     {
-        false
+        err.kind() == std::io::ErrorKind::PermissionDenied
     }
 }
 
@@ -1290,12 +1287,50 @@ pub(crate) fn to_spawn_path(path: &Path) -> PathBuf {
     }
 }
 
+/// File name of the unused Unix controller socket Mihomo is pinned to on Windows.
+///
+/// Windows supports `AF_UNIX`, and Mihomo honours `external-controller-unix` there too: it
+/// unlinks and re-binds that path as the service user without any `SAFE_PATHS` check. Passing an
+/// explicit `-ext-ctl-unix` inside the service-private runtime directory overrides any YAML value.
+#[cfg(windows)]
+const UNUSED_UNIX_CONTROLLER_NAME: &str = "ctl.sock";
+
+/// Service-private subdirectory of the runtime directory used as the kernel's `TEMP` / `TMPDIR`.
+const KERNEL_TMP_SUBDIR: &str = "tmp";
+
+/// Returns the kernel's private temporary directory inside `runtime_dir`, creating it with the
+/// same protection as the runtime directory. Falls back to `runtime_dir` itself on failure.
+fn prepare_kernel_tmp_dir(runtime_dir: &Path) -> PathBuf {
+    let tmp = runtime_dir.join(KERNEL_TMP_SUBDIR);
+    match crate::platform::ensure_protected_dir(&tmp) {
+        Ok(()) => tmp,
+        Err(err) => {
+            tracing::warn!(
+                path = %tmp.display(),
+                error = %err,
+                "cannot prepare kernel temp directory; using the runtime directory instead"
+            );
+            runtime_dir.to_path_buf()
+        }
+    }
+}
+
+/// Builds the fixed kernel command line:
+/// `<bin> -d <runtime_dir> -f <staged_config> <controller overrides>`.
+///
+/// The child starts from an empty environment plus a minimal platform allowlist
+/// ([`crate::platform::kernel_environment`]), so service-level variables such as `SAFE_PATHS`,
+/// `CLASH_*` overrides, proxies, or user `PATH` entries never reach the privileged kernel.
+/// Controller endpoints are pinned with command-line flags, which take precedence over the
+/// staged YAML for the whole process lifetime (`PUT /configs` does not rebuild controllers).
 fn build_kernel_command(
     bin_path: &Path,
     runtime_dir: &Path,
     config_path: &Path,
+    ctrl_endpoint: &str,
     owner: Option<&str>,
 ) -> Command {
+    let tmp_dir = to_spawn_path(&prepare_kernel_tmp_dir(runtime_dir));
     let bin_path = to_spawn_path(bin_path);
     let runtime_dir = to_spawn_path(runtime_dir);
     let config_path = to_spawn_path(config_path);
@@ -1307,12 +1342,25 @@ fn build_kernel_command(
         .unwrap_or(runtime_dir.as_path());
 
     let mut cmd = Command::new(&bin_path);
-    // Fixed argument template: `<bin_path> -d <runtime_dir> -f <staged_config_path>`
-    cmd.arg("-d")
-        .arg(&runtime_dir)
-        .arg("-f")
-        .arg(&config_path)
-        .current_dir(spawn_cwd)
+    cmd.arg("-d").arg(&runtime_dir).arg("-f").arg(&config_path);
+
+    #[cfg(windows)]
+    {
+        // The pipe name was validated by `SecurityPolicy::validate_start`; its DACL comes from
+        // `LISTEN_NAMEDPIPE_SDDL` set by `configure_kernel_command`.
+        cmd.arg("-ext-ctl-pipe")
+            .arg(ctrl_endpoint)
+            .arg("-ext-ctl-unix")
+            .arg(runtime_dir.join(UNUSED_UNIX_CONTROLLER_NAME));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg("-ext-ctl-unix").arg(ctrl_endpoint);
+    }
+
+    cmd.current_dir(spawn_cwd)
+        .env_clear()
+        .envs(crate::platform::kernel_environment(&tmp_dir))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1690,6 +1738,84 @@ mod tests {
             exited.is_some(),
             "dropping KillOnCloseJob must cause Windows to terminate child PID {pid}"
         );
+    }
+
+    #[test]
+    fn kernel_command_uses_scrubbed_environment_and_pinned_controller_flags() {
+        let runtime = TempDir::new().unwrap();
+        let bin = runtime.path().join("kernel").join("mihomo");
+        let cfg = runtime.path().join("active.yaml");
+        let endpoint = crate::allowlist::TEST_CTRL_ENDPOINT;
+        let cmd = build_kernel_command(&bin, runtime.path(), &cfg, endpoint, None);
+        let std_cmd = cmd.as_std();
+
+        let args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], "-d");
+        assert_eq!(args[2], "-f");
+        #[cfg(windows)]
+        {
+            assert_eq!(args[4..6], ["-ext-ctl-pipe", endpoint]);
+            assert_eq!(args[6], "-ext-ctl-unix");
+            assert_eq!(
+                PathBuf::from(&args[7]),
+                to_spawn_path(runtime.path()).join(UNUSED_UNIX_CONTROLLER_NAME)
+            );
+            assert_eq!(args.len(), 8);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(args[4..], ["-ext-ctl-unix", endpoint]);
+
+        let envs: std::collections::HashMap<String, String> = std_cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        let tmp = to_spawn_path(&runtime.path().join(KERNEL_TMP_SUBDIR))
+            .display()
+            .to_string();
+        assert!(runtime.path().join(KERNEL_TMP_SUBDIR).is_dir());
+        for leaked in [
+            "SAFE_PATHS",
+            "CLASH_CONFIG_STRING",
+            "HTTP_PROXY",
+            "USERPROFILE",
+            "HOME",
+        ] {
+            assert!(!envs.contains_key(leaked), "{leaked} must not be forwarded");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(envs.get("TEMP"), Some(&tmp));
+            assert_eq!(envs.get("TMP"), Some(&tmp));
+            assert!(envs.contains_key("SystemRoot"));
+            assert!(envs.contains_key("LISTEN_NAMEDPIPE_SDDL"));
+            let path = envs
+                .get("PATH")
+                .expect("PATH must be pinned")
+                .to_ascii_lowercase();
+            assert!(path.contains("system32"), "{path}");
+            let root = envs["SystemRoot"].to_ascii_lowercase();
+            assert!(
+                path.split(';').all(|entry| entry.starts_with(&root)),
+                "PATH must only contain system directories: {path}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(envs.get("TMPDIR"), Some(&tmp));
+            assert_eq!(
+                envs.get("PATH").map(String::as_str),
+                Some(crate::platform::UNIX_KERNEL_PATH)
+            );
+            assert_eq!(envs.len(), 2);
+        }
     }
 
     #[cfg(windows)]

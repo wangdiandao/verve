@@ -420,16 +420,58 @@ fn hex_digest(hasher: Sha256) -> String {
     hex
 }
 
+/// Valid platform kernel controller endpoint used by unit tests.
+#[cfg(all(test, windows))]
+pub(crate) const TEST_CTRL_ENDPOINT: &str = r"\\.\pipe\verve-mihomo-test";
+/// Valid platform kernel controller endpoint used by unit tests.
+#[cfg(all(test, not(windows)))]
+pub(crate) const TEST_CTRL_ENDPOINT: &str = "/tmp/verve-mihomo-test.sock";
+
+/// Validates the kernel controller endpoint the service pins with `-ext-ctl-pipe` /
+/// `-ext-ctl-unix`, confining it to the Verve kernel namespace so the privileged kernel cannot be
+/// made to squat on foreign pipe names or unlink/bind arbitrary filesystem paths.
 fn validate_ctrl_endpoint(ctrl_endpoint: &str) -> Result<(), ValidationError> {
-    if ctrl_endpoint.trim().is_empty() {
-        return Err(ValidationError::invalid_arg(
-            "ctrl_endpoint must not be empty",
-        ));
+    #[cfg(windows)]
+    {
+        if !crate::path_guard::is_valid_kernel_pipe_name(ctrl_endpoint) {
+            return Err(ValidationError::invalid_arg(format!(
+                "ctrl_endpoint '{}' must be a Named Pipe of the form {}<[A-Za-z0-9_-]>",
+                ctrl_endpoint.escape_debug(),
+                crate::path_guard::KERNEL_PIPE_PREFIX
+            )));
+        }
     }
-    if ctrl_endpoint.chars().any(char::is_control) {
-        return Err(ValidationError::invalid_arg(
-            "ctrl_endpoint must not contain control characters",
-        ));
+    #[cfg(not(windows))]
+    {
+        if !crate::path_guard::is_valid_kernel_socket_path(ctrl_endpoint) {
+            return Err(ValidationError::invalid_arg(format!(
+                "ctrl_endpoint '{}' must be an absolute socket path named {}<[A-Za-z0-9_-]>{}",
+                ctrl_endpoint.escape_debug(),
+                crate::path_guard::KERNEL_SOCKET_NAME_PREFIX,
+                crate::path_guard::KERNEL_SOCKET_NAME_SUFFIX
+            )));
+        }
+        let path = Path::new(ctrl_endpoint);
+        // Mihomo unlinks an existing entry before binding: only replace stale sockets.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return Err(ValidationError::invalid_arg(format!(
+                    "ctrl_endpoint '{}' already exists and is not a socket",
+                    path.display()
+                )));
+            }
+        }
+        let parent_ok = path
+            .parent()
+            .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+            .is_some_and(|meta| meta.is_dir());
+        if !parent_ok {
+            return Err(ValidationError::invalid_arg(format!(
+                "ctrl_endpoint parent directory of '{}' must be an existing non-symlink directory",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -530,7 +572,7 @@ mod tests {
                 outside_bin.to_str().unwrap(),
                 work_dir.path().to_str().unwrap(),
                 cfg.to_str().unwrap(),
-                "pipe://test",
+                TEST_CTRL_ENDPOINT,
             )
             .expect_err("outside binary must be rejected");
         assert_eq!(err.code, ProtocolErrorCode::UntrustedBinary);
@@ -547,10 +589,39 @@ mod tests {
                 traversal.to_str().unwrap(),
                 work_dir.path().to_str().unwrap(),
                 cfg.to_str().unwrap(),
-                "pipe://test",
+                TEST_CTRL_ENDPOINT,
             )
             .expect_err("traversal binary must be rejected");
         assert_eq!(err_traversal.code, ProtocolErrorCode::UntrustedBinary);
+    }
+
+    #[test]
+    fn rejects_controller_endpoints_outside_the_kernel_namespace() {
+        let work_dir = TempDir::new().unwrap();
+        let cfg = work_dir.path().join("config.yaml");
+        std::fs::write(&cfg, b"port: 7890\n").unwrap();
+        let policy = SecurityPolicy::default();
+        #[cfg(windows)]
+        let bad_endpoints = ["pipe://test", r"\\.\pipe\verve-service", r"\\.\pipe\other"];
+        #[cfg(not(windows))]
+        let bad_endpoints = [
+            "/etc/passwd",
+            "relative/verve-mihomo-x.sock",
+            "/tmp/../etc/verve-mihomo-x.sock",
+        ];
+        for endpoint in bad_endpoints {
+            let err = policy
+                .validate_start(
+                    "mihomo",
+                    cfg.to_str().unwrap(),
+                    work_dir.path().to_str().unwrap(),
+                    cfg.to_str().unwrap(),
+                    endpoint,
+                )
+                .expect_err("foreign controller endpoint must be rejected");
+            assert_eq!(err.code, ProtocolErrorCode::InvalidArgument, "{endpoint}");
+            assert!(err.message.contains("ctrl_endpoint"), "{}", err.message);
+        }
     }
 
     #[test]
@@ -583,7 +654,7 @@ mod tests {
                 bin_path.to_str().unwrap(),
                 work_dir.path().to_str().unwrap(),
                 cfg_path.to_str().unwrap(),
-                r"\\.\pipe\test",
+                TEST_CTRL_ENDPOINT,
             )
             .expect("path validation is content-agnostic");
         let err = bad_policy
@@ -635,7 +706,7 @@ mod tests {
                 bin_path.to_str().unwrap(),
                 work_dir.path().to_str().unwrap(),
                 cfg_path.to_str().unwrap(),
-                r"\\.\pipe\test",
+                TEST_CTRL_ENDPOINT,
             )
             .expect_err("unknown kernel_id must be rejected");
         assert_eq!(bad_kernel.code, ProtocolErrorCode::InvalidArgument);
@@ -664,7 +735,7 @@ mod tests {
                 bin_path.to_str().unwrap(),
                 work_dir.path().to_str().unwrap(),
                 cfg_path.to_str().unwrap(),
-                r"\\.\pipe\test",
+                TEST_CTRL_ENDPOINT,
             )
             .expect_err("unpinned binary in user-writable temp directory must be rejected");
         assert_eq!(err.code, ProtocolErrorCode::UntrustedBinary);
@@ -684,7 +755,7 @@ mod tests {
                     bin_path.to_str().unwrap(),
                     work_dir.path().to_str().unwrap(),
                     cfg_path.to_str().unwrap(),
-                    r"\\.\pipe\test",
+                    TEST_CTRL_ENDPOINT,
                 )
                 .is_ok()
         );
