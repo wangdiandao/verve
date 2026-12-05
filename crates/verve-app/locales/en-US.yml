@@ -752,7 +752,6 @@ settings:
         needs_refresh: "Profile \"%{name}\" has no local copy; it is updated from its URL after import"
         already_present: "Profile \"%{name}\" already exists in Verve and is skipped"
         sequences_converted: "Rules / Proxies / Groups of \"%{name}\" were converted into its Merge"
-        sequence_delete_skipped: "Delete lists of \"%{name}\" cannot be expressed in Merge and are skipped"
         port_kept: "Port %{port} is in use; Verve keeps port %{kept}"
         switches_skipped: "System Proxy, TUN, and auto-launch switches are not imported; turn them on in Verve"
         unknown_language: "Language \"%{language}\" is not available in Verve"

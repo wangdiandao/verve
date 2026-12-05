@@ -752,7 +752,6 @@ settings:
         needs_refresh: "订阅“%{name}”没有本地副本，导入后会从链接更新"
         already_present: "订阅“%{name}”已存在于 Verve 中，已跳过"
         sequences_converted: "“%{name}”的规则 / 节点 / 代理组增强已转换到它的 Merge"
-        sequence_delete_skipped: "“%{name}”的删除列表无法用 Merge 表达，已跳过"
         port_kept: "端口 %{port} 已被占用，保留 Verve 的端口 %{kept}"
         switches_skipped: "系统代理、TUN 和开机自启开关不导入，请在 Verve 中开启"
         unknown_language: "Verve 不支持语言“%{language}”"
