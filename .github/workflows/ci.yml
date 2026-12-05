@@ -144,6 +144,11 @@ jobs:
           cargo deny --version
           cargo deny --locked check
 
+      # fuzz/ is a standalone workspace with its own Cargo.lock. It is never distributed, so only
+      # advisories, bans and sources apply (libfuzzer-sys carries the NCSA license).
+      - name: Check the fuzz workspace dependencies
+        run: cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories bans sources
+
       - name: Check third-party license notices are up to date
         run: python3 scripts/third-party-licenses.py --check
 

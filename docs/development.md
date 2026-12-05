@@ -127,7 +127,7 @@ Windows installer builds are locked to **NSIS 3.x** ([`packaging/windows/nsis/ve
 
 ## Supply chain and license notices
 
-- [`deny.toml`](../deny.toml) is enforced by `cargo deny --locked check` in CI (a pinned cargo-deny release verified by SHA-256): RustSec advisories and yanked crates fail the build, `openssl-sys` / `native-tls` are banned (TLS goes through rustls), only crates.io is an allowed source, and every license must be on the GPL-3.0-or-later compatible allowlist. Fix findings by updating the dependency; when that is impossible, add an `ignore` / exception entry with a written reason.
+- [`deny.toml`](../deny.toml) is enforced by `cargo deny --locked check` in CI (a pinned cargo-deny release verified by SHA-256): RustSec advisories and yanked crates fail the build, `openssl-sys` / `native-tls` are banned (TLS goes through rustls), only crates.io is an allowed source, and every license must be on the GPL-3.0-or-later compatible allowlist. Fix findings by updating the dependency; when that is impossible, add an `ignore` / exception entry with a written reason. The standalone `fuzz/` workspace has its own `Cargo.lock` and is checked with `cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories bans sources`; it is never distributed, so the license allowlist and the notices below do not cover it.
 - [`assets/THIRD-PARTY-LICENSES.txt`](../assets/THIRD-PARTY-LICENSES.txt) lists every crate linked into the shipped Windows binaries (`verve-app`, `verve-service`) with its license texts, plus the bundled Mihomo executable. The installer and the portable zip ship it next to `LICENSE`. Regenerate it whenever `Cargo.lock` changes; CI fails when it is stale:
 
 ```powershell

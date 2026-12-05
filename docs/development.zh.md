@@ -126,7 +126,7 @@ Windows 安装包锁定为 **NSIS 3.x** 方案（[`packaging/windows/nsis/verve.
 
 ## 供应链与第三方许可证声明
 
-- CI 使用固定版本并经 SHA-256 校验的 cargo-deny 运行 `cargo deny --locked check`，执行 [`deny.toml`](../deny.toml) 策略：RustSec 安全公告与已撤回（yanked）的 crate 直接失败；禁止 `openssl-sys` / `native-tls`（TLS 统一使用 rustls）；只允许 crates.io 来源；所有许可证必须在与 GPL-3.0-or-later 兼容的白名单内。发现问题优先升级依赖；确实无法升级时，添加附带书面理由的 `ignore` / 例外条目。
+- CI 使用固定版本并经 SHA-256 校验的 cargo-deny 运行 `cargo deny --locked check`，执行 [`deny.toml`](../deny.toml) 策略：RustSec 安全公告与已撤回（yanked）的 crate 直接失败；禁止 `openssl-sys` / `native-tls`（TLS 统一使用 rustls）；只允许 crates.io 来源；所有许可证必须在与 GPL-3.0-or-later 兼容的白名单内。发现问题优先升级依赖；确实无法升级时，添加附带书面理由的 `ignore` / 例外条目。独立的 `fuzz/` 工作区有自己的 `Cargo.lock`，通过 `cargo deny --locked --manifest-path fuzz/Cargo.toml check advisories bans sources` 检查；它不会随产品分发，因此不受许可证白名单与下文第三方声明约束。
 - [`assets/THIRD-PARTY-LICENSES.txt`](../assets/THIRD-PARTY-LICENSES.txt) 列出链接进发布的 Windows 二进制（`verve-app`、`verve-service`）的全部 crate 及其许可证正文，并说明随附的 Mihomo 可执行文件。安装包与便携版 zip 都会把它与 `LICENSE` 一起分发。`Cargo.lock` 变化时需要重新生成，文件过期时 CI 会失败：
 
 ```powershell
