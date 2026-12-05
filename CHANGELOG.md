@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-05
+
 ### Core & Kernel
 
 - The kernel restarts automatically after an unexpected exit (after 1 s, 2 s and 4 s; it gives up after more than 3 crashes within 60 s). The title bar shows `Restarting (n/3)`, and the system proxy is re-applied once the kernel is back.
@@ -14,7 +16,6 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Compiler & Overrides
 
-- **Override order now matches Clash Verge Rev**: global Merge and Script run before the profile's own Merge and Script. Overrides that relied on the previous order (profile first) may need adjusting.
 - Merge patches support `delete` for rules, proxies and proxy groups (`delete-*` keys or Clash Verge Rev's nested `{prepend, append, delete}` form); deleting a node or group also removes it from group member lists.
 - A final normalize step removes group members and rules that point to missing nodes, groups or providers, adds `DIRECT` to groups left empty, and fixes a loopback `bind-address` when LAN access is on, with a warning for each fix.
 - A failing Merge or Script is skipped with an error tied to that override instead of stopping the whole profile; overrides that try to change settings controlled by Verve get an "ignored change" warning.
@@ -35,6 +36,16 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - The privileged service starts Mihomo with a minimal environment and pins its control endpoints, so a staged config cannot make the SYSTEM kernel bind or remove arbitrary paths.
 - The service stops the kernel cleanly at Windows shutdown (pre-shutdown notification) and retries installation while Windows still has the old service marked for deletion.
 - A corrupt `settings.toml` / `local.toml` is moved aside and the newest backup is used; a settings file from a newer Verve opens read-only instead of preventing startup.
+
+### Breaking & Migration
+
+- **Override order now matches Clash Verge Rev**: global Merge and Script run before the profile's own Merge and Script (0.1.0 ran the profile first). If a profile override relied on running before the global one, move that change into the global override or adjust the profile override.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.1.0...v0.2.0
 
 ## 0.1.0 - 2026-12-04
 
