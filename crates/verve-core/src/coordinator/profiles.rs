@@ -261,6 +261,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_preview_compile(profile_id, draft).await;
                 send_reply("preview_compile", reply, res);
             }
+            ProfileCommand::TrialOverride {
+                target,
+                content,
+                reply,
+            } => {
+                let res = self.handle_trial_override(target, content).await;
+                send_reply("trial_override", reply, res);
+            }
             ProfileCommand::SetGlobalOverridesEnabled {
                 merge_enabled,
                 script_enabled,
@@ -1024,6 +1032,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             if was_active {
                 profiles.last_compile_diagnostic = None;
                 profiles.last_compile_diagnostics.clear();
+                profiles.last_compile_skipped.clear();
                 profiles.last_compile_logs.clear();
             }
         });

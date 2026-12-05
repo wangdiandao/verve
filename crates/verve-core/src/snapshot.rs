@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use verve_compiler::{CompileDiagnostic, StageLog};
-use verve_config::{LocalMachineConfig, ProfileEntry, ProfileUsage, SyncableConfig};
+use verve_config::{LocalMachineConfig, ProfileEntry, ProfileUsage, StoreNotice, SyncableConfig};
 use verve_kernel::{
     ClosedConnectionInfo, ConnectionInfo, ControlEndpoint, LogEntry, ProxyGroup, ProxyMode,
     ProxyNode, ProxyProviderInfo, RuleEntry, RuleProviderInfo, TrafficSample,
@@ -300,6 +300,10 @@ pub struct ProfilesSlice {
     /// All structured compile or preflight diagnostics from the most recent compile run.
     #[serde(default)]
     pub last_compile_diagnostics: Vec<CompileDiagnostic>,
+    /// Overrides that failed and were skipped during the most recent compile run (the
+    /// configuration was still produced and applied without them).
+    #[serde(default)]
+    pub last_compile_skipped: Vec<CompileDiagnostic>,
     /// Stage and JS console logs captured during the most recent compile run.
     #[serde(default)]
     pub last_compile_logs: Vec<StageLog>,
@@ -353,6 +357,10 @@ pub struct SettingsSlice {
     pub syncable: SyncableConfig,
     /// Machine-local configuration (`local.toml`).
     pub local: LocalMachineConfig,
+    /// Startup notices about `settings.toml` / `local.toml` that were recovered from a backup
+    /// or opened read-only because a newer Verve wrote them.
+    #[serde(default)]
+    pub store_notices: Vec<StoreNotice>,
 }
 
 /// Immutable root snapshot composed of six independently versioned `Arc` domain slices.

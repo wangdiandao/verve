@@ -889,6 +889,26 @@ impl Render for ProfilesView {
             );
         }
 
+        if !profiles.last_compile_skipped.is_empty() {
+            let details = profiles
+                .last_compile_skipped
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            root = root.child(
+                Banner::new("profiles-overrides-skipped", details)
+                    .title(
+                        rust_i18n::t!(
+                            "profiles.overrides_skipped",
+                            count = profiles.last_compile_skipped.len()
+                        )
+                        .into_owned(),
+                    )
+                    .tone(SemanticTone::Warning),
+            );
+        }
+
         if profiles.profiles.is_empty() {
             let weak_empty = cx.weak_entity();
             return root.child(

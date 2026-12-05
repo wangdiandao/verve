@@ -1,28 +1,69 @@
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 
 use crate::CompileDiagnostic;
 
-const LIST_DIRECTIVES: [(&str, &str, DirectivePosition); 6] = [
-    ("prepend-rules", "rules", DirectivePosition::Prepend),
-    ("append-rules", "rules", DirectivePosition::Append),
-    ("prepend-proxies", "proxies", DirectivePosition::Prepend),
-    ("append-proxies", "proxies", DirectivePosition::Append),
-    (
-        "prepend-proxy-groups",
-        "proxy-groups",
-        DirectivePosition::Prepend,
-    ),
-    (
-        "append-proxy-groups",
-        "proxy-groups",
-        DirectivePosition::Append,
-    ),
+/// Built-in outbounds that may be referenced without being declared in `proxies`.
+pub(crate) const BUILTIN_OUTBOUNDS: [&str; 6] = [
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "PASS",
+    "PASS-RULE",
+    "COMPATIBLE",
 ];
 
+/// Top-level sequences that accept `prepend` / `append` / `delete` sequence patches.
+const SEQ_TARGETS: [SeqTarget; 3] = [SeqTarget::Rules, SeqTarget::Proxies, SeqTarget::Groups];
+
+/// Sequence patch operations in the order their lists are stored in [`SeqPatch`].
+const SEQ_OPS: [&str; 3] = ["prepend", "append", "delete"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectivePosition {
-    Prepend,
-    Append,
+enum SeqTarget {
+    Rules,
+    Proxies,
+    Groups,
+}
+
+impl SeqTarget {
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::Proxies => "proxies",
+            Self::Groups => "proxy-groups",
+        }
+    }
+}
+
+/// `prepend` / `append` / `delete` lists collected for one [`SeqTarget`].
+#[derive(Debug, Default)]
+struct SeqPatch {
+    prepend: Vec<Value>,
+    append: Vec<Value>,
+    delete: Vec<Value>,
+}
+
+impl SeqPatch {
+    fn is_empty(&self) -> bool {
+        self.prepend.is_empty() && self.append.is_empty() && self.delete.is_empty()
+    }
+
+    fn list_mut(&mut self, op: &str) -> &mut Vec<Value> {
+        match op {
+            "prepend" => &mut self.prepend,
+            "append" => &mut self.append,
+            _ => &mut self.delete,
+        }
+    }
+}
+
+/// Result of applying one non-empty Merge YAML overlay.
+#[derive(Debug, Default)]
+pub(crate) struct MergeOutcome {
+    /// Non-fatal notes (unmatched or malformed `delete` entries).
+    pub warnings: Vec<String>,
 }
 
 /// Parses a YAML string into a JSON object (`serde_json::Map`).
@@ -77,36 +118,31 @@ pub(crate) fn parse_yaml_object(
     }
 }
 
-/// Applies declarative Merge YAML (deep object merge + 6 `prepend-*` / `append-*` list directives)
-/// onto `doc`.
+/// Applies declarative Merge YAML onto `doc`.
+///
+/// Plain keys are deep-merged (mappings recurse, everything else replaces). The three
+/// top-level sequences `rules`, `proxies`, and `proxy-groups` additionally accept sequence
+/// patches, either as flat keys (`prepend-rules`, `append-rules`, `delete-rules`, and the
+/// same for `-proxies` / `-proxy-groups`) or as a nested mapping
+/// (`rules: { prepend: [...], append: [...], delete: [...] }`). Patches run after the deep
+/// merge in the order `delete`, `prepend`, `append`; deleting a proxy or group also removes
+/// it from every `proxy-groups[].proxies` list.
+///
+/// Returns `Ok(None)` when the overlay is empty.
 pub(crate) fn apply_merge_yaml(
     doc: &mut Value,
     merge_yaml: &str,
     stage: &str,
-) -> Result<bool, CompileDiagnostic> {
+) -> Result<Option<MergeOutcome>, CompileDiagnostic> {
     let Some(mut overlay_map) = parse_yaml_object(merge_yaml, stage, true)? else {
-        return Ok(false);
+        return Ok(None);
     };
 
-    let mut pending_directives = Vec::new();
-    for (directive_key, target_key, position) in LIST_DIRECTIVES {
-        if let Some(val) = overlay_map.remove(directive_key) {
-            let items = match val {
-                Value::Array(items) => items,
-                Value::Null => Vec::new(),
-                other => {
-                    return Err(CompileDiagnostic {
-                        stage: stage.to_owned(),
-                        line: None,
-                        column: None,
-                        message: format!(
-                            "directive `{directive_key}` must be a YAML sequence, found {}",
-                            json_kind_name(&other)
-                        ),
-                    });
-                }
-            };
-            pending_directives.push((target_key, position, items));
+    let mut patches = Vec::new();
+    for target in SEQ_TARGETS {
+        let patch = take_seq_patch(&mut overlay_map, target, stage)?;
+        if !patch.is_empty() {
+            patches.push((target, patch));
         }
     }
 
@@ -119,17 +155,198 @@ pub(crate) fn apply_merge_yaml(
         message: "compiled document root must remain a mapping".into(),
     })?;
 
-    for (target_key, position, items) in pending_directives {
-        if items.is_empty() {
-            continue;
-        }
-        match position {
-            DirectivePosition::Prepend => prepend_list_items(root_map, target_key, items, stage)?,
-            DirectivePosition::Append => append_list_items(root_map, target_key, items, stage)?,
+    let mut outcome = MergeOutcome::default();
+    for (target, patch) in patches {
+        apply_seq_patch(root_map, target, patch, stage, &mut outcome.warnings)?;
+    }
+
+    Ok(Some(outcome))
+}
+
+/// Removes the flat (`prepend-rules`, ...) and nested (`rules: {prepend: ...}`) directive
+/// keys for `target` from `overlay` and returns the combined patch (flat entries first).
+fn take_seq_patch(
+    overlay: &mut Map<String, Value>,
+    target: SeqTarget,
+    stage: &str,
+) -> Result<SeqPatch, CompileDiagnostic> {
+    let key = target.key();
+    let mut patch = SeqPatch::default();
+    for op in SEQ_OPS {
+        let directive = format!("{op}-{key}");
+        if let Some(value) = overlay.remove(&directive) {
+            let items = directive_items(&directive, value, stage)?;
+            patch.list_mut(op).extend(items);
         }
     }
 
-    Ok(true)
+    let nested = overlay
+        .get(key)
+        .and_then(Value::as_object)
+        .is_some_and(|map| !map.is_empty() && map.keys().all(|k| SEQ_OPS.contains(&k.as_str())));
+    if nested && let Some(Value::Object(mut map)) = overlay.remove(key) {
+        for op in SEQ_OPS {
+            if let Some(value) = map.remove(op) {
+                let items = directive_items(&format!("{key}.{op}"), value, stage)?;
+                patch.list_mut(op).extend(items);
+            }
+        }
+    }
+
+    Ok(patch)
+}
+
+fn directive_items(
+    directive: &str,
+    value: Value,
+    stage: &str,
+) -> Result<Vec<Value>, CompileDiagnostic> {
+    match value {
+        Value::Array(items) => Ok(items),
+        Value::Null => Ok(Vec::new()),
+        other => Err(CompileDiagnostic {
+            stage: stage.to_owned(),
+            line: None,
+            column: None,
+            message: format!(
+                "directive `{directive}` must be a YAML sequence, found {}",
+                json_kind_name(&other)
+            ),
+        }),
+    }
+}
+
+fn apply_seq_patch(
+    root_map: &mut Map<String, Value>,
+    target: SeqTarget,
+    patch: SeqPatch,
+    stage: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(), CompileDiagnostic> {
+    let key = target.key();
+    if !patch.delete.is_empty() {
+        let mut existing = extract_existing_array(root_map, key, stage)?;
+        if target == SeqTarget::Rules {
+            delete_rules(&mut existing, &patch.delete, key, warnings);
+            root_map.insert(key.to_owned(), Value::Array(existing));
+        } else {
+            let removed = delete_named(&mut existing, &patch.delete, key, warnings);
+            root_map.insert(key.to_owned(), Value::Array(existing));
+            remove_group_references(root_map, &removed);
+        }
+    }
+    if !patch.prepend.is_empty() {
+        prepend_list_items(root_map, key, patch.prepend, stage)?;
+    }
+    if !patch.append.is_empty() {
+        append_list_items(root_map, key, patch.append, stage)?;
+    }
+    Ok(())
+}
+
+/// Canonical rule text used to match `delete` entries (comma-separated segments trimmed).
+fn rule_key(rule: &str) -> String {
+    rule.split(',').map(str::trim).collect::<Vec<_>>().join(",")
+}
+
+/// Returns a proxy / group name, accepting numeric and boolean YAML scalars.
+pub(crate) fn scalar_name(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Name of a `proxies` / `proxy-groups` entry.
+pub(crate) fn entry_name(entry: &Value) -> Option<String> {
+    entry.get("name").and_then(scalar_name)
+}
+
+fn delete_rules(
+    existing: &mut Vec<Value>,
+    delete: &[Value],
+    key: &str,
+    warnings: &mut Vec<String>,
+) {
+    let mut wanted = Vec::new();
+    for item in delete {
+        match item.as_str() {
+            Some(rule) => wanted.push(rule_key(rule)),
+            None => warnings.push(format!(
+                "`delete` for `{key}` ignored a {} entry, expected a rule string",
+                json_kind_name(item)
+            )),
+        }
+    }
+    let wanted_set: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut matched = HashSet::new();
+    existing.retain(|rule| {
+        let Some(text) = rule.as_str() else {
+            return true;
+        };
+        let canonical = rule_key(text);
+        if wanted_set.contains(canonical.as_str()) {
+            matched.insert(canonical);
+            false
+        } else {
+            true
+        }
+    });
+    for rule in &wanted {
+        if !matched.contains(rule) {
+            warnings.push(format!("`delete` for `{key}`: no rule `{rule}` to remove"));
+        }
+    }
+}
+
+fn delete_named(
+    existing: &mut Vec<Value>,
+    delete: &[Value],
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> HashSet<String> {
+    let mut wanted = Vec::new();
+    for item in delete {
+        match scalar_name(item).or_else(|| entry_name(item)) {
+            Some(name) => wanted.push(name),
+            None => warnings.push(format!(
+                "`delete` for `{key}` ignored a {} entry, expected a name",
+                json_kind_name(item)
+            )),
+        }
+    }
+    let wanted_set: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut removed = HashSet::new();
+    existing.retain(|entry| match entry_name(entry) {
+        Some(name) if wanted_set.contains(name.as_str()) => {
+            removed.insert(name);
+            false
+        }
+        _ => true,
+    });
+    for name in &wanted {
+        if !removed.contains(name) {
+            warnings.push(format!("`delete` for `{key}`: no entry named `{name}`"));
+        }
+    }
+    removed
+}
+
+/// Removes `removed` names from every `proxy-groups[].proxies` list.
+fn remove_group_references(root_map: &mut Map<String, Value>, removed: &HashSet<String>) {
+    if removed.is_empty() {
+        return;
+    }
+    let Some(Value::Array(groups)) = root_map.get_mut("proxy-groups") else {
+        return;
+    };
+    for group in groups.iter_mut().filter_map(Value::as_object_mut) {
+        if let Some(Value::Array(members)) = group.get_mut("proxies") {
+            members.retain(|member| scalar_name(member).is_none_or(|n| !removed.contains(&n)));
+        }
+    }
 }
 
 /// Prepends `items` to `root_map[target_key]`, preserving order.
@@ -259,7 +476,7 @@ fn yaml_key_to_string(key: serde_yaml_ng::Value, stage: &str) -> Result<String, 
     }
 }
 
-fn json_kind_name(val: &Value) -> &'static str {
+pub(crate) fn json_kind_name(val: &Value) -> &'static str {
     match val {
         Value::Null => "null",
         Value::Bool(_) => "boolean",

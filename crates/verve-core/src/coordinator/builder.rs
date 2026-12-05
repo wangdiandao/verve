@@ -36,6 +36,7 @@ use crate::telemetry::{
     TelemetryHub,
 };
 use crate::updater::{UpdateChecker, UpdateDownloader, UpdateInstaller};
+use verve_config::{LocalMachineConfig, StoreNotice, SyncableConfig};
 
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -568,8 +569,8 @@ impl MihomoCoordinatorBuilder {
     /// [`Self::spawn_or_idle`].
     pub fn spawn(self) -> Result<CoordinatorHandle<MihomoKernel>, CoreError> {
         let config_manager = ConfigManager::open(&self.root_dir)?;
-        let syncable = config_manager.load_syncable()?;
-        let local = config_manager.load_local()?;
+        let loaded = load_settings_for_startup(&config_manager)?;
+        let (syncable, local) = (&loaded.syncable, &loaded.local);
         let binary_path = self
             .binary_path
             .or_else(|| local.mihomo_binary_path.clone())
@@ -633,8 +634,7 @@ impl MihomoCoordinatorBuilder {
 
         AppCoordinator::spawn_with_loaded(
             config_manager,
-            syncable,
-            local,
+            loaded,
             compiler,
             supervisor,
             kernel,
@@ -647,8 +647,8 @@ impl MihomoCoordinatorBuilder {
     /// live binary-path updates whenever `local.mihomo_binary_path` changes.
     pub fn spawn_or_idle(self) -> Result<CoordinatorHandle<DynamicMihomoKernel>, CoreError> {
         let config_manager = ConfigManager::open(&self.root_dir)?;
-        let syncable = config_manager.load_syncable()?;
-        let local = config_manager.load_local()?;
+        let loaded = load_settings_for_startup(&config_manager)?;
+        let (syncable, local) = (&loaded.syncable, &loaded.local);
 
         let control_endpoint = self
             .control_endpoint
@@ -721,8 +721,7 @@ impl MihomoCoordinatorBuilder {
 
         AppCoordinator::spawn_with_loaded(
             config_manager,
-            syncable,
-            local,
+            loaded,
             compiler,
             supervisor,
             kernel,
@@ -791,4 +790,30 @@ pub(super) fn default_auto_launch_backend(
     let args: &[&str] = if silent_start { &["--silent"] } else { &[] };
     let backend = OsAutoLaunchBackend::new("Verve", &exe, args)?;
     Ok(Arc::new(backend))
+}
+
+/// Loads `settings.toml` and `local.toml` for startup, recovering from corrupt files and
+/// opening newer-schema files read-only instead of failing; each fallback yields a
+/// [`StoreNotice`] published in [`crate::SettingsSlice::store_notices`].
+pub(super) fn load_settings_for_startup(
+    config_manager: &ConfigManager,
+) -> Result<LoadedSettings, CoreError> {
+    let (syncable, syncable_notice) = config_manager.load_syncable_or_recover()?;
+    let (local, local_notice) = config_manager.load_local_or_recover()?;
+    let notices: Vec<StoreNotice> = syncable_notice.into_iter().chain(local_notice).collect();
+    for notice in &notices {
+        tracing::warn!(file = %notice.file, kind = ?notice.kind, "configuration store fallback at startup");
+    }
+    Ok(LoadedSettings {
+        syncable,
+        local,
+        store_notices: notices,
+    })
+}
+
+/// Configuration domains loaded at startup by [`load_settings_for_startup`].
+pub(crate) struct LoadedSettings {
+    pub(crate) syncable: SyncableConfig,
+    pub(crate) local: LocalMachineConfig,
+    pub(crate) store_notices: Vec<StoreNotice>,
 }

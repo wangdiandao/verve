@@ -388,9 +388,6 @@ async fn plan_maps_cvr_data_read_only_and_keeps_a_busy_port() {
         CvrImportNote::SequencesConverted {
             name: "Airport A".into(),
         },
-        CvrImportNote::SequenceDeleteSkipped {
-            name: "Airport A".into(),
-        },
         CvrImportNote::UnmappedHotkey("clash_mode_rule,Alt+R".into()),
         CvrImportNote::SettingsIgnored(vec!["webdav_url".into()]),
     ] {

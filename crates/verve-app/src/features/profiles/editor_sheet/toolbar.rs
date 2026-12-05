@@ -184,6 +184,25 @@ impl OverrideWorkbenchSheet {
                 }),
             );
 
+            if self.active_tab.supports_trial() {
+                let weak_trial = cx.weak_entity();
+                left = left.child(
+                    Button::new(
+                        "workbench-test-run-btn",
+                        rust_i18n::t!("profiles.workbench.test_run_btn").into_owned(),
+                    )
+                    .size(ControlSize::Small)
+                    .variant(ButtonVariant::Outlined)
+                    .leading_icon(symbol_icon(Symbol::SCIENCE))
+                    .disabled(controls_disabled)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_trial.update(cx, |this, cx| {
+                            this.run_trial(window, cx);
+                        });
+                    }),
+                );
+            }
+
             if self.active_tab.starter_template().is_some() {
                 let weak_tpl = cx.weak_entity();
                 left = left.child(

@@ -993,3 +993,223 @@ async fn telemetry_hub_reconnects_after_clean_eof_and_computes_connection_rates(
     drop(lease);
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn failing_overrides_are_skipped_and_scripts_can_be_trial_run() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_manager = ConfigManager::open(dir.path()).expect("open config manager");
+    let runtime_dir = config_manager.runtime_dir();
+    let kernel = Arc::new(V004MockKernel::default());
+
+    let mut handle = AppCoordinator::spawn(
+        config_manager,
+        CompilerPipeline::new(Arc::new(QuickJsScriptEngine)),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v004-resilience"),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let profile = "proxies:\n  - { name: hk-01, type: ss, server: 198.51.100.1, port: 8388, cipher: aes-128-gcm, password: pass }\n  - { name: jp-01, type: ss, server: 198.51.100.2, port: 8388, cipher: aes-128-gcm, password: pass }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [hk-01, jp-01] }\n  - { name: HK, type: select, proxies: [hk-01] }\nrules:\n  - DOMAIN,hk.example,hk-01\n  - MATCH,Proxy\n";
+    handle
+        .bus()
+        .import_local_profile("p1", "Work", profile, None)
+        .await
+        .expect("import p1");
+    handle.bus().activate_profile("p1").await.expect("activate");
+
+    // A script that deletes a node still referenced by groups and rules compiles: the
+    // dangling references are repaired and reported.
+    let report = handle
+        .bus()
+        .save_override_content(
+            OverrideTarget::ProfileScript("p1".into()),
+            "function main(c) { c.proxies = c.proxies.filter(p => p.name !== 'hk-01'); c.mode = 'global'; return c; }",
+        )
+        .await
+        .expect("save script");
+    assert!(report.valid, "{:?}", report.diagnostics);
+    let active = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
+    assert!(!active.contains("hk-01"));
+    assert!(report.logs.iter().any(|l| l.stage == "normalize"
+        && l.level == verve_compiler::StageLogLevel::Warning
+        && l.message.contains("proxy group `HK` has no members")));
+    assert!(report.logs.iter().any(|l| l.stage == "profile-script"
+        && l.message == "ignored change to `mode`: controlled by app settings"));
+
+    // A broken global script is skipped when another override is saved: the profile still
+    // compiles and the failure is reported as a warning.
+    handle
+        .bus()
+        .save_override_content(
+            OverrideTarget::GlobalScript,
+            "function main(c) { throw new Error('global-broken'); }",
+        )
+        .await
+        .expect("save global script");
+    let err = handle
+        .bus()
+        .set_global_overrides_enabled(None, Some(true))
+        .await
+        .expect_err("enabling a failing global script is rejected");
+    assert!(matches!(err, CoreError::Compile(_)));
+
+    let config_manager = ConfigManager::open(dir.path()).unwrap();
+    let mut syncable = config_manager.load_syncable().unwrap();
+    syncable.global_script_enabled = true;
+    config_manager.save_syncable(&syncable).unwrap();
+    handle.shutdown().await.unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        ConfigManager::open(dir.path()).unwrap(),
+        CompilerPipeline::new(Arc::new(QuickJsScriptEngine)),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v004-resilience-2"),
+            ..Default::default()
+        },
+    )
+    .expect("respawn coordinator");
+    handle
+        .bus()
+        .activate_profile("p1")
+        .await
+        .expect("activation survives a broken global script");
+    let skipped = handle.snapshot().profiles.last_compile_skipped.clone();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].stage, "global-script");
+
+    let merge_report = handle
+        .bus()
+        .save_override_content(
+            OverrideTarget::ProfileMerge("p1".into()),
+            "prepend-rules:\n  - DOMAIN,merged.example,DIRECT\n",
+        )
+        .await
+        .expect("save merge");
+    assert!(merge_report.valid);
+    assert_eq!(merge_report.warnings.len(), 1);
+    assert_eq!(merge_report.warnings[0].stage, "global-script");
+
+    // Trial run of a script draft against the config just before the profile script.
+    let trial = handle
+        .bus()
+        .trial_override(
+            OverrideTarget::ProfileScript("p1".into()),
+            "function main(c) { console.log('trial'); c.rules.unshift('DOMAIN,t.example,DIRECT'); delete c['proxy-groups']; c.extra = 1; return c; }",
+        )
+        .await
+        .expect("trial");
+    assert_eq!(trial.stage, "profile-script");
+    assert!(trial.error.is_none());
+    assert_eq!(trial.skipped_before.len(), 1);
+    assert!(trial.logs.iter().any(|l| l.message == "trial"));
+    let keys: Vec<(&str, verve_compiler::KeyChangeKind)> = trial
+        .changes
+        .iter()
+        .map(|c| (c.key.as_str(), c.kind))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            ("rules", verve_compiler::KeyChangeKind::Changed),
+            ("extra", verve_compiler::KeyChangeKind::Added),
+            ("proxy-groups", verve_compiler::KeyChangeKind::Removed),
+        ]
+    );
+    assert_eq!(
+        trial.changes[0].delta,
+        Some(verve_compiler::ItemDelta {
+            added: 1,
+            removed: 0,
+            changed: 0
+        })
+    );
+
+    let failing = handle
+        .bus()
+        .trial_override(
+            OverrideTarget::ProfileScript("p1".into()),
+            "function main(c) { throw new Error('trial-boom'); }",
+        )
+        .await
+        .expect("trial returns a report");
+    assert!(failing.error.unwrap().message.contains("trial-boom"));
+    assert!(failing.changes.is_empty());
+
+    assert!(matches!(
+        handle
+            .bus()
+            .trial_override(OverrideTarget::ProfileRaw("p1".into()), "x: 1")
+            .await,
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_recovers_corrupt_settings_and_opens_newer_schema_read_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manager = ConfigManager::open(dir.path()).unwrap();
+    let mut good = manager.load_syncable().unwrap();
+    good.mixed_port = 7101;
+    manager.save_syncable(&good).unwrap();
+    good.mixed_port = 7102;
+    manager.save_syncable(&good).unwrap();
+    std::fs::write(manager.settings_path(), "mixed_port = = broken").unwrap();
+    std::fs::write(
+        manager.local_path(),
+        format!(
+            "schema_version = {}\n",
+            verve_config::CURRENT_LOCAL_SCHEMA_VERSION + 1
+        ),
+    )
+    .unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        ConfigManager::open(dir.path()).unwrap(),
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(V004MockKernel::default()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v004-store-recovery"),
+            ..Default::default()
+        },
+    )
+    .expect("startup must not fail on bad settings files");
+
+    let settings = handle.snapshot().settings.clone();
+    assert_eq!(settings.syncable.mixed_port, 7101);
+    let files: Vec<&str> = settings
+        .store_notices
+        .iter()
+        .map(|n| n.file.as_str())
+        .collect();
+    assert_eq!(files, ["settings.toml", "local.toml"]);
+    assert!(matches!(
+        settings.store_notices[0].kind,
+        verve_config::StoreNoticeKind::Recovered {
+            backup: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        settings.store_notices[1].kind,
+        verve_config::StoreNoticeKind::NewerSchema { .. }
+    ));
+
+    handle.shutdown().await.unwrap();
+    // The newer local.toml was never overwritten.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("local.toml")).unwrap(),
+        format!(
+            "schema_version = {}\n",
+            verve_config::CURRENT_LOCAL_SCHEMA_VERSION + 1
+        )
+    );
+}

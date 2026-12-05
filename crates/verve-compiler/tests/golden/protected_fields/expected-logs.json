@@ -1,0 +1,46 @@
+{
+  "diagnostics": [],
+  "skipped": [],
+  "logs": [
+    {
+      "stage": "global-merge",
+      "message": "applied global merge overlay",
+      "level": "info"
+    },
+    {
+      "stage": "global-merge",
+      "message": "ignored change to `mode`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "global-merge",
+      "message": "ignored change to `external-controller`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "global-merge",
+      "message": "ignored change to `secret`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "profile-script",
+      "message": "ignored change to `mixed-port`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "profile-script",
+      "message": "ignored change to `log-level`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "profile-script",
+      "message": "ignored change to `tun.enable`: controlled by app settings",
+      "level": "warning"
+    },
+    {
+      "stage": "runtime-injection",
+      "message": "injected runtime config (mode=rule, mixed-port=7897, tun=false, dns_override=false, external_controller=false)",
+      "level": "info"
+    }
+  ]
+}

@@ -65,8 +65,13 @@ pub enum OverrideTarget {
 pub struct OverrideCompileReport {
     /// Whether compilation and preflight succeeded without diagnostics.
     pub valid: bool,
-    /// All diagnostics emitted during compilation or kernel preflight.
+    /// All diagnostics emitted during compilation or kernel preflight, including a failure of
+    /// the override being saved or previewed.
     pub diagnostics: Vec<CompileDiagnostic>,
+    /// Other overrides that failed and were skipped; the compiled configuration was still
+    /// produced without them.
+    #[serde(default)]
+    pub warnings: Vec<CompileDiagnostic>,
     /// Stage and JS console logs captured during compilation (preserved on failure).
     pub logs: Vec<StageLog>,
     /// Final rendered YAML when `valid` is `true`.

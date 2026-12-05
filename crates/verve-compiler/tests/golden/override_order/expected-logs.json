@@ -1,0 +1,26 @@
+{
+  "diagnostics": [],
+  "skipped": [],
+  "logs": [
+    {
+      "stage": "global-merge",
+      "message": "applied global merge overlay",
+      "level": "info"
+    },
+    {
+      "stage": "profile-merge",
+      "message": "applied profile merge overlay",
+      "level": "info"
+    },
+    {
+      "stage": "quick-rules",
+      "message": "prepended 1 quick rule(s)",
+      "level": "info"
+    },
+    {
+      "stage": "runtime-injection",
+      "message": "injected runtime config (mode=rule, mixed-port=7897, tun=false, dns_override=false, external_controller=false)",
+      "level": "info"
+    }
+  ]
+}

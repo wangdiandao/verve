@@ -152,13 +152,8 @@ pub enum CvrImportNote {
         name: String,
     },
     /// The profile's Rules / Proxies / Groups enhancements were converted into its Merge
-    /// `prepend-*` / `append-*` keys.
+    /// `prepend-*` / `append-*` / `delete-*` keys.
     SequencesConverted {
-        /// Profile name.
-        name: String,
-    },
-    /// `delete` lists of sequence enhancements cannot be expressed in Merge and are skipped.
-    SequenceDeleteSkipped {
         /// Profile name.
         name: String,
     },
@@ -746,17 +741,17 @@ fn meaningful_script(text: &str) -> Option<String> {
 
 /// Combines a profile's Merge with its Rules / Proxies / Groups sequence enhancements.
 ///
-/// CVR applies sequences after Merge; Verve's Merge `prepend-*` / `append-*` keys run after the
-/// deep merge too, so sequence items are prepended before (and appended after) any such keys
-/// already present. The Merge text is kept verbatim when there is nothing to convert.
+/// CVR applies sequences after Merge; Verve's Merge `prepend-*` / `append-*` / `delete-*` keys
+/// run after the deep merge too (delete first, as in CVR), so sequence items are prepended
+/// before (and appended after) any such keys already present and `delete` lists become
+/// `delete-*` keys. The Merge text is kept verbatim when there is nothing to convert.
 fn build_profile_merge(
     name: &str,
     merge_text: Option<&str>,
     sequences: &[(String, &str, &str)],
     notes: &mut Vec<CvrImportNote>,
 ) -> Option<String> {
-    let mut additions: Vec<(&str, Vec<Value>, bool)> = Vec::new();
-    let mut delete_skipped = false;
+    let mut additions: Vec<(String, Vec<Value>, bool)> = Vec::new();
     for (text, prepend_key, append_key) in sequences {
         let Ok(seq) = parse_mapping(text) else {
             notes.push(CvrImportNote::Unparsable {
@@ -771,21 +766,17 @@ fn build_profile_merge(
                 .cloned()
                 .unwrap_or_default()
         };
-        let (prepend, append) = (list("prepend"), list("append"));
-        if !list("delete").is_empty() {
-            delete_skipped = true;
+        let (prepend, append, delete) = (list("prepend"), list("append"), list("delete"));
+        if !delete.is_empty() {
+            let delete_key = prepend_key.replacen("prepend-", "delete-", 1);
+            additions.push((delete_key, delete, false));
         }
         if !prepend.is_empty() {
-            additions.push((prepend_key, prepend, true));
+            additions.push(((*prepend_key).to_owned(), prepend, true));
         }
         if !append.is_empty() {
-            additions.push((append_key, append, false));
+            additions.push(((*append_key).to_owned(), append, false));
         }
-    }
-    if delete_skipped {
-        notes.push(CvrImportNote::SequenceDeleteSkipped {
-            name: name.to_owned(),
-        });
     }
     if additions.is_empty() {
         return merge_text.and_then(meaningful_merge);
@@ -805,7 +796,7 @@ fn build_profile_merge(
     };
     for (key, items, prepend) in additions {
         let slot = merge
-            .entry(Value::from(key))
+            .entry(Value::from(key.as_str()))
             .or_insert_with(|| Value::Sequence(Vec::new()));
         if !slot.is_sequence() {
             *slot = Value::Sequence(Vec::new());
@@ -1189,7 +1180,10 @@ mod tests {
         );
         assert_eq!(get_str(&map, "mode"), Some("rule"));
         assert!(notes.contains(&CvrImportNote::SequencesConverted { name: "Sub".into() }));
-        assert!(notes.contains(&CvrImportNote::SequenceDeleteSkipped { name: "Sub".into() }));
+        assert_eq!(
+            string_list(map.get("delete-rules").unwrap()).unwrap(),
+            ["x"]
+        );
     }
 
     #[test]

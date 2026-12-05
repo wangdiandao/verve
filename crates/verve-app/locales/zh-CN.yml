@@ -215,6 +215,7 @@ proxies:
 profiles:
   title: "配置"
   compile_failed: "上次配置编译失败"
+  overrides_skipped: "%{count} 个覆写执行失败并被跳过，配置在不含它们的情况下运行"
   new_local_btn: "新建 / 导入本地"
   update_all_btn: "全部更新"
   global_overrides_btn: "全局覆写"
@@ -332,6 +333,23 @@ profiles:
     no_console_logs: "暂无控制台输出"
     line_col: "第 %{line} 行第 %{col} 列"
     line_only: "第 %{line} 行"
+    test_run_btn: "试运行"
+    test_run_tab: "试运行 (%{count})"
+    no_test_run: "试运行会用执行到此覆写之前的配置运行它，并显示它修改了哪些内容，不会保存任何文件。"
+    test_run_ok_toast: "试运行完成：%{count} 个顶层键有变化"
+    test_run_error_toast: "试运行失败：%{error}"
+    test_run_no_changes: "没有顶层键发生变化"
+    test_run_skipped_before: "本次运行前有 %{count} 个覆写执行失败并被跳过"
+    change_added: "新增"
+    change_removed: "删除"
+    change_changed: "修改"
+    shape_list: "%{count} 项列表"
+    shape_map: "%{count} 个键的映射"
+    delta: "+%{added} −%{removed}"
+    delta_with_changed: "+%{added} −%{removed} ~%{changed}"
+    skipped_badge: "%{stage} 已跳过"
+    saved_with_skipped_toast: "已保存；另有 %{count} 个覆写执行失败并被跳过"
+    validate_with_skipped_toast: "校验通过；另有 %{count} 个覆写执行失败并被跳过"
   meta_sheet:
     title: "编辑配置：%{name}"
     name_label: "配置名称"
@@ -465,6 +483,13 @@ activity:
 
 settings:
   title: "设置"
+  store_notice:
+    recovered_title: "无法读取 %{file}"
+    recovered_backup: "已从 %{backup} 恢复。无法读取的文件已移至 %{moved}。"
+    recovered_default: "已恢复为默认设置。无法读取的文件已移至 %{moved}。"
+    moved_unknown: "（移动失败）"
+    newer_title: "%{file} 由更新版本的 Verve 写入"
+    newer_body: "其架构版本 %{found} 高于当前版本支持的 %{supported}。本次运行中设置为只读：修改会立即生效，但不会保存。"
   saved_toast: "设置已保存"
   category_nav_label: "设置分类"
   category:
@@ -727,7 +752,6 @@ settings:
         needs_refresh: "订阅“%{name}”没有本地副本，导入后会从链接更新"
         already_present: "订阅“%{name}”已存在于 Verve 中，已跳过"
         sequences_converted: "“%{name}”的规则 / 节点 / 代理组增强已转换到它的 Merge"
-        sequence_delete_skipped: "“%{name}”的删除列表无法用 Merge 表达，已跳过"
         port_kept: "端口 %{port} 已被占用，保留 Verve 的端口 %{kept}"
         switches_skipped: "系统代理、TUN 和开机自启开关不导入，请在 Verve 中开启"
         unknown_language: "Verve 不支持语言“%{language}”"

@@ -50,7 +50,10 @@ pub use builder::{
     CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
 };
 
-use builder::{SharedSystemProxyBackend, default_system_proxy_backend};
+use builder::{
+    LoadedSettings, SharedSystemProxyBackend, default_system_proxy_backend,
+    load_settings_for_startup,
+};
 
 const AUTO_UPDATE_TICK_SECS: u64 = 60;
 
@@ -194,28 +197,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         kernel: Arc<K>,
         config: CoordinatorConfig,
     ) -> Result<CoordinatorHandle<K>, CoreError> {
-        let syncable = config_manager.load_syncable()?;
-        let local = config_manager.load_local()?;
-        Self::spawn_with_loaded(
-            config_manager,
-            syncable,
-            local,
-            compiler,
-            supervisor,
-            kernel,
-            config,
-        )
+        let loaded = load_settings_for_startup(&config_manager)?;
+        Self::spawn_with_loaded(config_manager, loaded, compiler, supervisor, kernel, config)
     }
 
     pub(super) fn spawn_with_loaded(
         config_manager: ConfigManager,
-        syncable: SyncableConfig,
-        local: LocalMachineConfig,
+        loaded: LoadedSettings,
         compiler: CompilerPipeline,
         supervisor: KernelSupervisor,
         kernel: Arc<K>,
         config: CoordinatorConfig,
     ) -> Result<CoordinatorHandle<K>, CoreError> {
+        let LoadedSettings {
+            syncable,
+            local,
+            store_notices,
+        } = loaded;
         let state_store = config_manager.open_state_store()?;
         let sysproxy_backend = config
             .system_proxy_backend
@@ -346,12 +344,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 quick_rules: syncable.quick_rules.clone(),
                 last_compile_diagnostic: None,
                 last_compile_diagnostics: Vec::new(),
+                last_compile_skipped: Vec::new(),
                 last_compile_logs: Vec::new(),
             }),
             settings: Arc::new(SettingsSlice {
                 revision: 0,
                 syncable: syncable.clone(),
                 local: local.clone(),
+                store_notices,
             }),
             ..Default::default()
         };

@@ -80,6 +80,7 @@ Priority tiers:
 | Native code editing (Raw YAML / Profile Merge & Script / Global Merge & Script) | **P1** | Powered by `verve-editor` (YAML/JS highlighting, Mihomo completions, inline preflight diagnostics). |
 | Read-only runtime config (`active.yaml`) preview & open in external editor | **P1** | Essential for inspecting merged output. |
 | Script console log viewer | **P1** | Embedded bottom panel inside the script editor sheet—no separate global modal. |
+| Merge / Script **Test run** with per-key change summary | **P1** | Runs an unsaved draft against the configuration just before that override (`ProfileCommand::TrialOverride`); nothing is saved. |
 | Copy subscription URL & reorder profiles | **P2** | Lightweight card overflow actions. |
 | Visual Rules / Proxies / Proxy Groups form editors (3 massive AST builders) | **Drop** | **Major legacy bloat**; replaced cleanly by `verve-editor`, Merge/Script, and Connections' one-click Add Rule. |
 | Batch multi-select & batch delete modal | **Drop** | Personal setups typically hold 1–5 profiles; single-card delete suffices. |
@@ -185,7 +186,8 @@ flowchart LR
 3. **Profiles**:
    - Sleek 1-row import bar: URL field + clipboard paste import + `Import` (plus `clash://` / `clash-verge://` deep-link support), with `Update All`, `Global Overrides`, and `New / Import Local` in the 1-row header.
    - Responsive 2-column profile cards (`>= 960px`) with hostname-only URL redaction, click-to-activate, quota bar, expiry, relative update time, refresh button, and `⋯` overflow menu (including **Open Homepage** when `profile-web-page-url` is present).
-   - Native localized `verve-editor` side sheet with embedded collapsible compiler diagnostics & QuickJS console panel (collapsed by default unless diagnostics/logs are present).
+   - Native localized `verve-editor` side sheet with embedded collapsible compiler diagnostics & QuickJS console panel (collapsed by default unless diagnostics/logs are present). Merge and Script tabs add a **Test run** button; its panel lists each changed top-level key (added / removed / changed, list and map item counts), ignored changes to app-controlled fields, and earlier overrides that were skipped. Diagnostics also list other overrides that failed and were skipped (warning chips, not jump targets); console lines are tinted by `StageLog` level.
+   - When a background compile skipped failing overrides, a warning banner on the Profiles page lists them (`ProfilesSlice::last_compile_skipped`); the profile keeps running without them.
 4. **Activity**:
    - Compact 1-row page header with `SegmentedControl` switching between `Connections`, `Rules`, and `Logs`—only the active tab holds its RAII `TelemetryLease`.
    - *Connections*: 1-row toolbar with inline counts/rates, unified active/closed virtualized table with responsive column hiding (`< 900px`), detail side sheet, quick-rule sheet, borderless empty state.
@@ -193,3 +195,4 @@ flowchart LR
    - *Logs*: 1-row filter toolbar with inline count pill, level filter, search, pause, clear, export, monospace stream, click-to-copy.
 5. **Settings**:
    - Top horizontal category tabs (`SegmentedControl`: `Network`, `Kernel`, `General`, `Maintenance`) above full-width grouped inline forms with progressive disclosure (System Proxy Guard interval, DNS override form, and Global Hotkeys form stay collapsed when disabled). Complex sub-views (DNS raw YAML, Local Backup, WebDAV config & snapshot history, diagnostic preview, Clash Verge Rev import) open in scoped `SideSheet` drawers.
+   - Warning banners above every category when `settings.toml` / `local.toml` was restored from a backup (naming the backup and where the unreadable file was moved) or opened read-only because a newer Verve wrote it (`SettingsSlice::store_notices`).

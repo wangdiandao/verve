@@ -278,6 +278,11 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
         .build()
         .expect("tokio runtime");
 
+    // A corrupt settings.toml and a newer-schema local.toml must not block startup; both are
+    // surfaced as store-notice banners above every category.
+    std::fs::write(dir.path().join("settings.toml"), "mixed_port = = broken").unwrap();
+    std::fs::write(dir.path().join("local.toml"), "schema_version = 999\n").unwrap();
+
     let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
     let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
     let auto_launch_backend = Arc::new(InMemoryAutoLaunchBackend::default());
@@ -307,6 +312,8 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
         init_ui_kit(light, cx);
         cx.set_reduce_motion(true);
     });
+
+    assert_eq!(handle.snapshot().settings.store_notices.len(), 2);
 
     let snapshots = Arc::clone(handle.snapshots());
     let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());

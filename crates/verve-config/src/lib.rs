@@ -4,6 +4,7 @@ mod atomic;
 mod error;
 mod local;
 mod manager;
+mod recovery;
 mod sanitize;
 mod schema;
 mod state;
@@ -13,6 +14,7 @@ pub use atomic::{atomic_write_bytes, atomic_write_str};
 pub use error::ConfigError;
 pub use local::{DEFAULT_WEBDAV_REMOTE_DIR, LocalMachineConfig, WebDavConfig};
 pub use manager::{APP_ID, APP_NAME, APP_ORG, APP_QUALIFIER, ConfigManager};
+pub use recovery::{StoreNotice, StoreNoticeKind, rolling_backup_path};
 pub use sanitize::{
     REDACTED_PLACEHOLDER, sanitize_url_credentials_and_query, sanitize_yaml_secrets,
 };

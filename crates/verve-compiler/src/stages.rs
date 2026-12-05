@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -15,6 +14,13 @@ use crate::{CompileContext, CompileDiagnostic, SandboxLimits, ScriptEngine, Stag
 pub trait CompilerStage: Send + Sync {
     /// Static identifier for this stage used in logs and diagnostics.
     fn name(&self) -> &'static str;
+
+    /// Returns `true` for user override stages (Merge / Script). A failing override stage is
+    /// skipped by [`crate::CompilerPipeline::compile_report`] instead of aborting the whole
+    /// compilation, and its edits to app-controlled fields are reported as ignored.
+    fn is_override(&self) -> bool {
+        false
+    }
 
     /// Applies this stage's transformation to `doc` using `ctx`.
     fn apply(
@@ -37,7 +43,7 @@ pub trait CompilerStage: Send + Sync {
     }
 }
 
-/// Stage 1: applies per-profile declarative Merge YAML (`ctx.profile_merge_yaml`).
+/// Stage 3: applies per-profile declarative Merge YAML (`ctx.profile_merge_yaml`).
 #[derive(Debug, Default)]
 pub struct ProfileMergeStage;
 
@@ -46,26 +52,25 @@ impl CompilerStage for ProfileMergeStage {
         "profile-merge"
     }
 
+    fn is_override(&self) -> bool {
+        true
+    }
+
     fn apply(
         &self,
         ctx: &CompileContext,
         doc: &mut Value,
     ) -> Result<Vec<StageLog>, CompileDiagnostic> {
-        let Some(merge_yaml) = ctx.profile_merge_yaml.as_deref() else {
-            return Ok(Vec::new());
-        };
-        if apply_merge_yaml(doc, merge_yaml, self.name())? {
-            Ok(vec![StageLog {
-                stage: self.name().to_owned(),
-                message: "applied profile merge overlay".into(),
-            }])
-        } else {
-            Ok(Vec::new())
-        }
+        run_merge_stage(
+            self.name(),
+            ctx.profile_merge_yaml.as_deref(),
+            "applied profile merge overlay",
+            doc,
+        )
     }
 }
 
-/// Stage 2: executes per-profile override script (`ctx.profile_script`) via [`ScriptEngine`].
+/// Stage 4: executes per-profile override script (`ctx.profile_script`) via [`ScriptEngine`].
 pub struct ProfileScriptStage {
     engine: Arc<dyn ScriptEngine>,
     limits: SandboxLimits,
@@ -81,6 +86,10 @@ impl ProfileScriptStage {
 impl CompilerStage for ProfileScriptStage {
     fn name(&self) -> &'static str {
         "profile-script"
+    }
+
+    fn is_override(&self) -> bool {
+        true
     }
 
     fn apply(
@@ -111,7 +120,7 @@ impl CompilerStage for ProfileScriptStage {
     }
 }
 
-/// Stage 3: applies global declarative Merge YAML (`ctx.global_merge_yaml`).
+/// Stage 1: applies global declarative Merge YAML (`ctx.global_merge_yaml`).
 #[derive(Debug, Default)]
 pub struct GlobalMergeStage;
 
@@ -120,26 +129,25 @@ impl CompilerStage for GlobalMergeStage {
         "global-merge"
     }
 
+    fn is_override(&self) -> bool {
+        true
+    }
+
     fn apply(
         &self,
         ctx: &CompileContext,
         doc: &mut Value,
     ) -> Result<Vec<StageLog>, CompileDiagnostic> {
-        let Some(merge_yaml) = ctx.global_merge_yaml.as_deref() else {
-            return Ok(Vec::new());
-        };
-        if apply_merge_yaml(doc, merge_yaml, self.name())? {
-            Ok(vec![StageLog {
-                stage: self.name().to_owned(),
-                message: "applied global merge overlay".into(),
-            }])
-        } else {
-            Ok(Vec::new())
-        }
+        run_merge_stage(
+            self.name(),
+            ctx.global_merge_yaml.as_deref(),
+            "applied global merge overlay",
+            doc,
+        )
     }
 }
 
-/// Stage 4: executes global override script (`ctx.global_script`) via [`ScriptEngine`].
+/// Stage 2: executes global override script (`ctx.global_script`) via [`ScriptEngine`].
 pub struct GlobalScriptStage {
     engine: Arc<dyn ScriptEngine>,
     limits: SandboxLimits,
@@ -155,6 +163,10 @@ impl GlobalScriptStage {
 impl CompilerStage for GlobalScriptStage {
     fn name(&self) -> &'static str {
         "global-script"
+    }
+
+    fn is_override(&self) -> bool {
+        true
     }
 
     fn apply(
@@ -264,18 +276,15 @@ impl CompilerStage for QuickRulesStage {
         let count = items.len();
         prepend_list_items(root_map, "rules", items, self.name())?;
 
-        Ok(vec![StageLog {
-            stage: self.name().to_owned(),
-            message: format!("prepended {count} quick rule(s)"),
-        }])
+        Ok(vec![StageLog::info(
+            self.name(),
+            format!("prepended {count} quick rule(s)"),
+        )])
     }
 }
 
 /// Legacy Clash/Mihomo listener port keys that conflict with `mixed-port`.
 const CONFLICTING_LISTENER_KEYS: [&str; 4] = ["port", "socks-port", "redir-port", "tproxy-port"];
-
-/// Built-in Mihomo outbound targets that are always valid inside `proxy-groups[].proxies`.
-const BUILTIN_OUTBOUNDS: [&str; 5] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
 
 /// Fallback `default-nameserver` list used when TUN requires DNS and the profile omitted it.
 const FALLBACK_DEFAULT_NAMESERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
@@ -290,8 +299,8 @@ const FALLBACK_NAMESERVERS: [&str; 2] = [
 const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
 
 /// Stage 6: injects authoritative runtime listeners, routing mode, log level,
-/// local Named Pipe / UDS control endpoint, profile persistence, proxy-group sanitization,
-/// curated DNS overrides, and bulletproof TUN + DNS invariants.
+/// local Named Pipe / UDS control endpoint, profile persistence, curated DNS overrides,
+/// and bulletproof TUN + DNS invariants.
 ///
 /// Running last in the standard pipeline guarantees user merge overlays and JS override
 /// scripts cannot silently hijack authoritative control-plane or listener fields.
@@ -327,13 +336,13 @@ impl CompilerStage for RuntimeInjectionStage {
             }
         }
         if !stripped_listeners.is_empty() {
-            logs.push(StageLog {
-                stage: self.name().to_owned(),
-                message: format!(
+            logs.push(StageLog::info(
+                self.name(),
+                format!(
                     "stripped conflicting legacy listener key(s): {}",
                     stripped_listeners.join(", ")
                 ),
-            });
+            ));
         }
 
         sanitize_bind_address(root_map, runtime.allow_lan);
@@ -362,15 +371,8 @@ impl CompilerStage for RuntimeInjectionStage {
         // 4. Authoritative control-plane endpoints (`external-controller*`, `secret`).
         apply_authoritative_control_plane(root_map, runtime, self.name())?;
 
-        // 5. Prune dangling proxy-group references / empty groups so minor subscription
-        //    defects do not crash Mihomo on boot.
-        let cleaned_groups = cleanup_proxy_groups(root_map);
-        if cleaned_groups > 0 {
-            logs.push(StageLog {
-                stage: self.name().to_owned(),
-                message: format!("sanitized {cleaned_groups} proxy-group reference(s)"),
-            });
-        }
+        // Dangling proxy-group references and rule policies are repaired afterwards by
+        // [`crate::NormalizeStage`], which also reports every fix.
 
         // 6. Optional curated / raw YAML DNS override.
         if runtime.dns.enabled {
@@ -387,17 +389,14 @@ impl CompilerStage for RuntimeInjectionStage {
             tun_map.insert("enable".into(), Value::Bool(false));
         }
 
-        logs.push(StageLog {
-            stage: self.name().to_owned(),
-            message: format!(
+        logs.push(StageLog::info(self.name(), format!(
                 "injected runtime config (mode={}, mixed-port={}, tun={}, dns_override={}, external_controller={})",
                 proxy_mode_str(runtime.mode),
                 runtime.mixed_port,
                 runtime.tun_enabled,
                 runtime.dns.enabled,
                 runtime.external_controller.enabled
-            ),
-        });
+            )));
 
         Ok(logs)
     }
@@ -416,11 +415,9 @@ fn sanitize_bind_address(root_map: &mut Map<String, Value>, allow_lan: bool) {
         return;
     };
 
-    if allow_lan {
-        if is_loopback_bind(existing) {
-            root_map.insert("bind-address".into(), Value::String("*".into()));
-        }
-    } else if !is_loopback_bind(existing) {
+    // With LAN access on, a loopback `bind-address` is repaired (and reported) by
+    // [`crate::NormalizeStage`].
+    if !allow_lan && !is_loopback_bind(existing) {
         root_map.insert("bind-address".into(), Value::String("127.0.0.1".into()));
     }
 }
@@ -494,119 +491,6 @@ fn apply_authoritative_control_plane(
     }
 
     Ok(())
-}
-
-fn is_builtin_outbound(name: &str) -> bool {
-    BUILTIN_OUTBOUNDS
-        .iter()
-        .any(|builtin| builtin.eq_ignore_ascii_case(name))
-}
-
-fn cleanup_proxy_groups(root_map: &mut Map<String, Value>) -> usize {
-    let valid_providers: HashSet<String> = root_map
-        .get("proxy-providers")
-        .and_then(Value::as_object)
-        .map(|providers| providers.keys().cloned().collect())
-        .unwrap_or_default();
-
-    let mut valid_outbounds: HashSet<String> = HashSet::new();
-    if let Some(proxies) = root_map.get("proxies").and_then(Value::as_array) {
-        for proxy in proxies {
-            if let Some(name) = proxy.get("name").and_then(Value::as_str) {
-                valid_outbounds.insert(name.to_owned());
-            }
-        }
-    }
-    if let Some(groups) = root_map.get("proxy-groups").and_then(Value::as_array) {
-        for group in groups {
-            if let Some(name) = group.get("name").and_then(Value::as_str) {
-                valid_outbounds.insert(name.to_owned());
-            }
-        }
-    }
-
-    let Some(groups) = root_map
-        .get_mut("proxy-groups")
-        .and_then(Value::as_array_mut)
-    else {
-        return 0;
-    };
-
-    let mut fixes = 0usize;
-    for group in groups.iter_mut() {
-        let Some(group_map) = group.as_object_mut() else {
-            continue;
-        };
-
-        let own_name = group_map
-            .get("name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-
-        let include_all = group_map
-            .get("include-all")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || group_map
-                .get("include-all-proxies")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            || group_map
-                .get("include-all-providers")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-
-        if let Some(Value::Array(use_list)) = group_map.get_mut("use") {
-            let before = use_list.len();
-            use_list.retain(|entry| {
-                entry
-                    .as_str()
-                    .is_some_and(|provider| valid_providers.contains(provider))
-            });
-            fixes += before - use_list.len();
-            if use_list.is_empty() {
-                group_map.remove("use");
-            }
-        }
-
-        let has_use = group_map
-            .get("use")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty());
-
-        match group_map.get_mut("proxies") {
-            Some(Value::Array(proxies)) => {
-                let before = proxies.len();
-                proxies.retain(|entry| {
-                    let Some(target) = entry.as_str() else {
-                        return false;
-                    };
-                    if own_name.as_deref() == Some(target) {
-                        return false;
-                    }
-                    is_builtin_outbound(target) || valid_outbounds.contains(target)
-                });
-                fixes += before - proxies.len();
-
-                if proxies.is_empty() && !has_use && !include_all {
-                    proxies.push(Value::String("DIRECT".into()));
-                    fixes += 1;
-                }
-            }
-            None | Some(Value::Null) => {
-                if !has_use && !include_all {
-                    group_map.insert(
-                        "proxies".into(),
-                        Value::Array(vec![Value::String("DIRECT".into())]),
-                    );
-                    fixes += 1;
-                }
-            }
-            Some(_) => {}
-        }
-    }
-
-    fixes
 }
 
 fn apply_tun_injection(
@@ -1020,10 +904,12 @@ fn run_script_stage(
     let input = doc.clone();
     match engine.eval_override_with_logs(script, input, profile_name, limits) {
         Ok(output) => {
-            logs.extend(output.console_logs.into_iter().map(|message| StageLog {
-                stage: stage_name.to_owned(),
-                message,
-            }));
+            logs.extend(
+                output
+                    .console_logs
+                    .into_iter()
+                    .map(|message| StageLog::info(stage_name, message)),
+            );
             if !output.config.is_object() {
                 return Err(CompileDiagnostic {
                     stage: stage_name.to_owned(),
@@ -1036,16 +922,39 @@ fn run_script_stage(
             Ok(())
         }
         Err((mut diag, partial_logs)) => {
-            logs.extend(partial_logs.into_iter().map(|message| StageLog {
-                stage: stage_name.to_owned(),
-                message,
-            }));
+            logs.extend(
+                partial_logs
+                    .into_iter()
+                    .map(|message| StageLog::info(stage_name, message)),
+            );
             if diag.stage.is_empty() {
                 diag.stage = stage_name.to_owned();
             }
             Err(diag)
         }
     }
+}
+
+fn run_merge_stage(
+    stage_name: &'static str,
+    merge_yaml: Option<&str>,
+    applied_message: &str,
+    doc: &mut Value,
+) -> Result<Vec<StageLog>, CompileDiagnostic> {
+    let Some(merge_yaml) = merge_yaml else {
+        return Ok(Vec::new());
+    };
+    let Some(outcome) = apply_merge_yaml(doc, merge_yaml, stage_name)? else {
+        return Ok(Vec::new());
+    };
+    let mut logs = vec![StageLog::info(stage_name, applied_message)];
+    logs.extend(
+        outcome
+            .warnings
+            .into_iter()
+            .map(|message| StageLog::warning(stage_name, message)),
+    );
+    Ok(logs)
 }
 
 fn proxy_mode_str(mode: ProxyMode) -> &'static str {

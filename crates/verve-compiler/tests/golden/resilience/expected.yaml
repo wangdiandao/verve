@@ -1,0 +1,24 @@
+proxies:
+- name: a
+  type: socks5
+  server: 127.0.0.1
+  port: 1080
+proxy-groups:
+- name: Proxy
+  type: select
+  proxies:
+  - a
+rules:
+- DOMAIN-SUFFIX,script.example,Proxy
+- DOMAIN-SUFFIX,merge.example,DIRECT
+- MATCH,Proxy
+mixed-port: 7897
+allow-lan: false
+ipv6: false
+unified-delay: false
+mode: rule
+log-level: info
+profile:
+  store-selected: true
+  store-fake-ip: true
+external-controller-pipe: \\.\pipe\verve-golden

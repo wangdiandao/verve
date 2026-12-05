@@ -600,9 +600,6 @@ pub fn note_text(note: &CvrImportNote) -> String {
         CvrImportNote::SequencesConverted { name } => {
             rust_i18n::t!(key("sequences_converted"), name = name.as_str())
         }
-        CvrImportNote::SequenceDeleteSkipped { name } => {
-            rust_i18n::t!(key("sequence_delete_skipped"), name = name.as_str())
-        }
         CvrImportNote::PortKept { port, kept } => {
             rust_i18n::t!(key("port_kept"), port = port, kept = kept)
         }

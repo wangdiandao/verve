@@ -453,6 +453,46 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         },
     );
 
+    // Test run of an unsaved draft: per-key change summary in the Test run panel, nothing saved.
+    let trial_js = r#"function main(config) {
+  console.log("trial-run");
+  config.rules = ["DOMAIN,trial.example,DIRECT"].concat(config.rules || []);
+  config["trial-key"] = true;
+  return config;
+}
+"#;
+    cx.update_window(window.into(), |_, window, cx| {
+        sheet.update(cx, |s, cx| {
+            s.set_editor_text(trial_js, window, cx);
+            s.run_trial(window, cx);
+        });
+    })
+    .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "trial run reports key changes",
+        |cx| {
+            cx.read(|cx| {
+                let sheet = sheet.read(cx);
+                !sheet.is_busy()
+                    && sheet.trial().is_some_and(|trial| {
+                        trial.error.is_none()
+                            && trial.changes.iter().any(|c| c.key == "trial-key")
+                            && trial.changes.iter().any(|c| c.key == "rules")
+                    })
+            })
+        },
+    );
+    assert_eq!(
+        cx.read(|cx| sheet.read(cx).panel_tab()),
+        WorkbenchPanelTab::TestRun
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
     // Save broken JS script -> verify inline diagnostic & Diagnostics panel opens.
     let broken_js = "function main(config) {\n  let broken = ;\n  return config;\n}\n";
     cx.update_window(window.into(), |_, window, cx| {

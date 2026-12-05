@@ -1,7 +1,9 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::recovery::{ReadOnlyFlags, StoreNotice, backup_before_save, load_or_recover};
 use crate::schema::{
     CURRENT_LOCAL_SCHEMA_VERSION, CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain,
     backup_path_for_version, validate_safe_file_name,
@@ -28,6 +30,8 @@ pub const APP_ID: &str = "io.github.wangdiandao.verve";
 #[derive(Debug, Clone)]
 pub struct ConfigManager {
     root: PathBuf,
+    /// Domains loaded from a newer schema: saves are skipped (shared across clones).
+    read_only: Arc<ReadOnlyFlags>,
 }
 
 impl ConfigManager {
@@ -41,7 +45,10 @@ impl ConfigManager {
     /// subdirectories (`profiles/`, `overrides/`, `runtime/`, `logs/`) exist.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         let root = root.into();
-        let manager = Self { root };
+        let manager = Self {
+            root,
+            read_only: Arc::default(),
+        };
         manager.ensure_layout()?;
         Ok(manager)
     }
@@ -228,10 +235,50 @@ impl ConfigManager {
         }
     }
 
-    /// Atomically persists `config` to `settings.toml`.
+    /// Atomically persists `config` to `settings.toml`, first copying the previous readable
+    /// file to `settings.toml.bak`.
+    ///
+    /// Does nothing (returns `Ok`) while `settings.toml` is read-only because it was written by
+    /// a newer Verve (see [`Self::load_syncable_or_recover`]).
     pub fn save_syncable(&self, config: &SyncableConfig) -> Result<(), ConfigError> {
+        if self.is_read_only(SchemaDomain::Syncable) {
+            return Ok(());
+        }
         let toml = config.to_toml_string()?;
-        atomic_write_str(&self.settings_path(), &toml)
+        let path = self.settings_path();
+        backup_before_save(&path, &toml, SyncableConfig::from_toml_str_with_report)?;
+        atomic_write_str(&path, &toml)
+    }
+
+    /// Loads `settings.toml` for startup without failing on bad content.
+    ///
+    /// A corrupt file is moved aside and replaced by the newest readable backup
+    /// (`settings.toml.bak`, then `settings.toml.v<N>.bak`) or defaults; a file with a newer
+    /// `schema_version` is left untouched and `settings.toml` becomes read-only for this
+    /// manager (and its clones). Either case returns a [`StoreNotice`].
+    pub fn load_syncable_or_recover(
+        &self,
+    ) -> Result<(SyncableConfig, Option<StoreNotice>), ConfigError> {
+        let path = self.settings_path();
+        let recovered = load_or_recover(
+            SchemaDomain::Syncable,
+            &path,
+            SyncableConfig::from_toml_str_with_report,
+            || self.load_syncable_with_report(),
+        )?;
+        if recovered.read_only {
+            self.read_only.set(SchemaDomain::Syncable);
+        }
+        if recovered.needs_save {
+            atomic_write_str(&path, &recovered.value.to_toml_string()?)?;
+        }
+        Ok((recovered.value, recovered.notice))
+    }
+
+    /// Returns `true` when saves to `domain` are skipped because its file was written by a
+    /// newer Verve.
+    pub fn is_read_only(&self, domain: SchemaDomain) -> bool {
+        self.read_only.get(domain)
     }
 
     /// Loads `settings.toml`, reorders its profiles to match `ordered_ids`, atomically persists
@@ -280,10 +327,37 @@ impl ConfigManager {
         }
     }
 
-    /// Atomically persists `config` to `local.toml`.
+    /// Atomically persists `config` to `local.toml`, first copying the previous readable file
+    /// to `local.toml.bak`. Does nothing while `local.toml` is read-only.
     pub fn save_local(&self, config: &LocalMachineConfig) -> Result<(), ConfigError> {
+        if self.is_read_only(SchemaDomain::Local) {
+            return Ok(());
+        }
         let toml = config.to_toml_string()?;
-        atomic_write_str(&self.local_path(), &toml)
+        let path = self.local_path();
+        backup_before_save(&path, &toml, LocalMachineConfig::from_toml_str_with_report)?;
+        atomic_write_str(&path, &toml)
+    }
+
+    /// Loads `local.toml` for startup without failing on bad content; see
+    /// [`Self::load_syncable_or_recover`].
+    pub fn load_local_or_recover(
+        &self,
+    ) -> Result<(LocalMachineConfig, Option<StoreNotice>), ConfigError> {
+        let path = self.local_path();
+        let recovered = load_or_recover(
+            SchemaDomain::Local,
+            &path,
+            LocalMachineConfig::from_toml_str_with_report,
+            || self.load_local_with_report(),
+        )?;
+        if recovered.read_only {
+            self.read_only.set(SchemaDomain::Local);
+        }
+        if recovered.needs_save {
+            atomic_write_str(&path, &recovered.value.to_toml_string()?)?;
+        }
+        Ok((recovered.value, recovered.notice))
     }
 
     /// Reads raw YAML content for a profile stored in `profiles/{file_name}`.
