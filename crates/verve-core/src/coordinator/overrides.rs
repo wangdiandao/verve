@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use verve_compiler::{
     CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompilerPipeline,
-    RuntimeInjectionConfig, TunInjectionConfig, insert_quick_rule_dedup, normalize_quick_rule,
+    RuntimeInjectionConfig, StageTrial, TunInjectionConfig, insert_quick_rule_dedup,
+    normalize_quick_rule,
 };
 use verve_config::{ConfigManager, ProfileEntry};
 use verve_kernel::{ConfigDiagnostic, ProxyKernel};
@@ -143,38 +144,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         };
 
         let Some(compile_profile_id) = affected_profile_id else {
-            let mut ctx = CompileContext {
-                profile_name: "global-preview".into(),
-                profile_merge_yaml: None,
-                profile_script: None,
-                global_merge_yaml: matches!(target, OverrideTarget::GlobalMerge)
-                    .then_some(content.clone()),
-                global_script: matches!(target, OverrideTarget::GlobalScript).then_some(content),
-                quick_rules: self.syncable.quick_rules.clone(),
-                runtime: self.build_runtime_injection_config(),
-            };
-            if matches!(target, OverrideTarget::GlobalMerge) && self.syncable.global_script_enabled
-            {
-                ctx.global_script = read_optional_override(
-                    &self.config_manager,
-                    ConfigManager::GLOBAL_SCRIPT_FILE,
-                )?;
-            }
-            if matches!(target, OverrideTarget::GlobalScript) && self.syncable.global_merge_enabled
-            {
-                ctx.global_merge_yaml =
-                    read_optional_override(&self.config_manager, ConfigManager::GLOBAL_MERGE_FILE)?;
-            }
-            let report = self
-                .run_compile_report_blocking("rules:\n  - MATCH,DIRECT\n".to_owned(), ctx)
-                .await?;
-            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
-            return Ok(OverrideCompileReport {
-                valid: report.diagnostics.is_empty(),
-                diagnostics: report.diagnostics,
-                logs: report.logs,
-                compiled_yaml: report.yaml,
-            });
+            let (raw_yaml, ctx) = self.resolve_preview_inputs(None, Some((&target, content)))?;
+            let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
+            let outcome = split_report(&target, report);
+            self.publish_compile_report_to_profiles(
+                &outcome.diagnostics,
+                &outcome.warnings,
+                &outcome.logs,
+            );
+            return Ok(outcome.into_report());
         };
 
         let (_profile, raw_yaml, mut ctx) = self.build_compile_inputs(&compile_profile_id)?;
@@ -194,23 +172,24 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
-        if !report.diagnostics.is_empty() {
-            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
-            return Ok(OverrideCompileReport {
-                valid: false,
-                diagnostics: report.diagnostics,
-                logs: report.logs,
-                compiled_yaml: None,
-            });
+        let mut outcome = split_report(&target, report);
+        if !outcome.diagnostics.is_empty() {
+            // The edited override itself (or the profile) failed: keep the running config.
+            self.publish_compile_report_to_profiles(
+                &outcome.diagnostics,
+                &outcome.warnings,
+                &outcome.logs,
+            );
+            return Ok(outcome.into_report());
         }
 
-        let compiled_yaml = report.yaml.unwrap_or_default();
+        let compiled_yaml = outcome.yaml.take().unwrap_or_default();
         if affects_active_runtime {
             let runtime_dir = self.config_manager.runtime_dir();
             let kernel = Arc::clone(&self.kernel);
             match CompilerPipeline::commit_yaml(
                 compiled_yaml,
-                report.logs.clone(),
+                outcome.logs.clone(),
                 &runtime_dir,
                 |candidate| {
                     let candidate_path = candidate.to_path_buf();
@@ -220,7 +199,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .await
             {
                 Ok(committed) => {
-                    self.publish_compile_report_to_profiles(&[], &committed.logs);
+                    self.publish_compile_report_to_profiles(
+                        &[],
+                        &outcome.warnings,
+                        &committed.logs,
+                    );
                     if self.supervisor.is_running() {
                         self.reload_or_rollback_active(&committed).await?;
                         self.apply_saved_selections(&compile_profile_id).await;
@@ -232,59 +215,41 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             );
                         }
                     }
-                    Ok(OverrideCompileReport {
-                        valid: true,
-                        diagnostics: Vec::new(),
-                        logs: committed.logs,
-                        compiled_yaml: Some(committed.yaml),
-                    })
+                    outcome.yaml = Some(committed.yaml);
+                    Ok(outcome.into_report())
                 }
                 Err(diag) => {
-                    let diags = vec![diag];
-                    self.publish_compile_report_to_profiles(&diags, &report.logs);
-                    Ok(OverrideCompileReport {
-                        valid: false,
-                        diagnostics: diags,
-                        logs: report.logs,
-                        compiled_yaml: None,
-                    })
+                    outcome.diagnostics = vec![diag];
+                    self.publish_compile_report_to_profiles(
+                        &outcome.diagnostics,
+                        &outcome.warnings,
+                        &outcome.logs,
+                    );
+                    Ok(outcome.into_report())
                 }
             }
         } else {
-            match self.run_preflight_dry_run(&compiled_yaml).await {
-                Ok(()) => {
-                    self.publish_compile_report_to_profiles(&[], &report.logs);
-                    Ok(OverrideCompileReport {
-                        valid: true,
-                        diagnostics: Vec::new(),
-                        logs: report.logs,
-                        compiled_yaml: Some(compiled_yaml),
-                    })
-                }
-                Err(diags) => {
-                    self.publish_compile_report_to_profiles(&diags, &report.logs);
-                    Ok(OverrideCompileReport {
-                        valid: false,
-                        diagnostics: diags,
-                        logs: report.logs,
-                        compiled_yaml: None,
-                    })
-                }
+            if let Err(diags) = self.run_preflight_dry_run(&compiled_yaml).await {
+                outcome.diagnostics = diags;
+            } else {
+                outcome.yaml = Some(compiled_yaml);
             }
+            self.publish_compile_report_to_profiles(
+                &outcome.diagnostics,
+                &outcome.warnings,
+                &outcome.logs,
+            );
+            Ok(outcome.into_report())
         }
     }
 
-    pub(super) async fn handle_preview_compile(
-        &mut self,
+    /// Resolves the raw profile YAML and [`CompileContext`] used by previews and trial runs,
+    /// substituting `draft` for the matching override.
+    fn resolve_preview_inputs(
+        &self,
         profile_id: Option<String>,
-        draft: Option<(OverrideTarget, String)>,
-    ) -> Result<OverrideCompileReport, CoreError> {
-        if let Some((OverrideTarget::ActiveRuntimeYaml, _)) = &draft {
-            return Err(CoreError::InvalidInput(
-                "active runtime YAML cannot be supplied as a preview draft".into(),
-            ));
-        }
-
+        draft: Option<(&OverrideTarget, String)>,
+    ) -> Result<(String, CompileContext), CoreError> {
         let resolved_profile_id = profile_id
             .or_else(|| match &draft {
                 Some((
@@ -337,35 +302,71 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 OverrideTarget::ProfileScript(_) => ctx.profile_script = Some(content),
                 OverrideTarget::GlobalMerge => ctx.global_merge_yaml = Some(content),
                 OverrideTarget::GlobalScript => ctx.global_script = Some(content),
-                OverrideTarget::ActiveRuntimeYaml => unreachable!("checked above"),
+                OverrideTarget::ActiveRuntimeYaml => {
+                    return Err(CoreError::InvalidInput(
+                        "active runtime YAML cannot be supplied as a draft".into(),
+                    ));
+                }
             }
         }
 
+        Ok((raw_yaml, ctx))
+    }
+
+    pub(super) async fn handle_preview_compile(
+        &mut self,
+        profile_id: Option<String>,
+        draft: Option<(OverrideTarget, String)>,
+    ) -> Result<OverrideCompileReport, CoreError> {
+        let target = draft.as_ref().map(|(target, _)| target.clone());
+        let (raw_yaml, ctx) = self.resolve_preview_inputs(
+            profile_id,
+            draft
+                .as_ref()
+                .map(|(target, content)| (target, content.clone())),
+        )?;
+
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
-        if !report.diagnostics.is_empty() {
-            return Ok(OverrideCompileReport {
-                valid: false,
-                diagnostics: report.diagnostics,
-                logs: report.logs,
-                compiled_yaml: None,
-            });
+        let mut outcome = match &target {
+            Some(target) => split_report(target, report),
+            None => split_report(&OverrideTarget::ActiveRuntimeYaml, report),
+        };
+        if !outcome.diagnostics.is_empty() {
+            outcome.yaml = None;
+            return Ok(outcome.into_report());
         }
 
-        let compiled_yaml = report.yaml.unwrap_or_default();
+        let compiled_yaml = outcome.yaml.take().unwrap_or_default();
         match self.run_preflight_dry_run(&compiled_yaml).await {
-            Ok(()) => Ok(OverrideCompileReport {
-                valid: true,
-                diagnostics: Vec::new(),
-                logs: report.logs,
-                compiled_yaml: Some(compiled_yaml),
-            }),
-            Err(diags) => Ok(OverrideCompileReport {
-                valid: false,
-                diagnostics: diags,
-                logs: report.logs,
-                compiled_yaml: None,
-            }),
+            Ok(()) => outcome.yaml = Some(compiled_yaml),
+            Err(diags) => outcome.diagnostics = diags,
         }
+        Ok(outcome.into_report())
+    }
+
+    pub(super) async fn handle_trial_override(
+        &mut self,
+        target: OverrideTarget,
+        content: String,
+    ) -> Result<StageTrial, CoreError> {
+        let Some(stage) = override_stage_name(&target) else {
+            return Err(CoreError::InvalidInput(
+                "only Merge and Script overrides can be trial-run".into(),
+            ));
+        };
+        let (raw_yaml, ctx) = self.resolve_preview_inputs(None, Some((&target, content)))?;
+        let compiler = Arc::clone(&self.compiler);
+        tokio::task::spawn_blocking(move || compiler.trial_stage(&raw_yaml, &ctx, stage))
+            .await
+            .map_err(|err| {
+                CoreError::Compile(CompileDiagnostic {
+                    stage: "trial".into(),
+                    line: None,
+                    column: None,
+                    message: format!("trial worker task failed: {err}"),
+                })
+            })?
+            .map_err(CoreError::Compile)
     }
 
     pub(super) async fn handle_set_global_overrides_enabled(
@@ -379,6 +380,44 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
         if let Some(enabled) = script_enabled {
             self.syncable.global_script_enabled = enabled;
+        }
+
+        // A failing override is normally skipped so the profile keeps running, but turning an
+        // override on is an explicit request for it: reject the toggle if that override fails.
+        let mut newly_enabled = Vec::new();
+        if merge_enabled == Some(true) && !prev_syncable.global_merge_enabled {
+            newly_enabled.push(OverrideTarget::GlobalMerge);
+        }
+        if script_enabled == Some(true) && !prev_syncable.global_script_enabled {
+            newly_enabled.push(OverrideTarget::GlobalScript);
+        }
+        if !newly_enabled.is_empty() {
+            let (raw_yaml, ctx) = match self.resolve_preview_inputs(None, None) {
+                Ok(inputs) => inputs,
+                Err(err) => {
+                    self.syncable = prev_syncable;
+                    return Err(err);
+                }
+            };
+            let report = match self.run_compile_report_blocking(raw_yaml, ctx).await {
+                Ok(report) => report,
+                Err(err) => {
+                    self.syncable = prev_syncable;
+                    return Err(err);
+                }
+            };
+            let enabled_stages: Vec<&str> = newly_enabled
+                .iter()
+                .filter_map(override_stage_name)
+                .collect();
+            if let Some(diag) = report
+                .skipped
+                .into_iter()
+                .find(|diag| enabled_stages.contains(&diag.stage.as_str()))
+            {
+                self.syncable = prev_syncable;
+                return Err(CoreError::Compile(diag));
+            }
         }
 
         // Transactional: compile, preflight-validate, and reload BEFORE persisting `settings.toml`
@@ -516,11 +555,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) fn publish_compile_report_to_profiles(
         &self,
         diagnostics: &[CompileDiagnostic],
+        skipped: &[CompileDiagnostic],
         logs: &[verve_compiler::StageLog],
     ) {
         self.snapshots.publish_profiles(|profiles| {
             profiles.last_compile_diagnostic = diagnostics.first().cloned();
             profiles.last_compile_diagnostics = diagnostics.to_vec();
+            profiles.last_compile_skipped = skipped.to_vec();
             profiles.last_compile_logs = logs.to_vec();
         });
     }
@@ -664,7 +705,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
 
         if !report.diagnostics.is_empty() {
-            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
+            self.publish_compile_report_to_profiles(
+                &report.diagnostics,
+                &report.skipped,
+                &report.logs,
+            );
             let first = report
                 .diagnostics
                 .into_iter()
@@ -681,11 +726,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let yaml = report.yaml.unwrap_or_default();
         match self.run_preflight_dry_run(&yaml).await {
             Ok(()) => {
-                self.publish_compile_report_to_profiles(&[], &report.logs);
+                self.publish_compile_report_to_profiles(&[], &report.skipped, &report.logs);
                 Ok(())
             }
             Err(diags) => {
-                self.publish_compile_report_to_profiles(&diags, &report.logs);
+                self.publish_compile_report_to_profiles(&diags, &report.skipped, &report.logs);
                 let first = diags.into_iter().next().unwrap_or(CompileDiagnostic {
                     stage: "preflight".into(),
                     line: None,
@@ -705,7 +750,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
 
         if !report.diagnostics.is_empty() {
-            self.publish_compile_report_to_profiles(&report.diagnostics, &report.logs);
+            self.publish_compile_report_to_profiles(
+                &report.diagnostics,
+                &report.skipped,
+                &report.logs,
+            );
             let first = report
                 .diagnostics
                 .into_iter()
@@ -729,11 +778,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         .await
         {
             Ok(committed) => {
-                self.publish_compile_report_to_profiles(&[], &committed.logs);
+                self.publish_compile_report_to_profiles(&[], &report.skipped, &committed.logs);
                 Ok((profile, committed))
             }
             Err(diag) => {
-                self.publish_compile_report_to_profiles(std::slice::from_ref(&diag), &report.logs);
+                self.publish_compile_report_to_profiles(
+                    std::slice::from_ref(&diag),
+                    &report.skipped,
+                    &report.logs,
+                );
                 Err(CoreError::Compile(diag))
             }
         }
@@ -761,6 +814,55 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             dns: self.syncable.dns.clone(),
             external_controller: self.syncable.external_controller.clone(),
         }
+    }
+}
+
+/// Compiler stage that runs the override stored in `target`, if any.
+fn override_stage_name(target: &OverrideTarget) -> Option<&'static str> {
+    match target {
+        OverrideTarget::GlobalMerge => Some("global-merge"),
+        OverrideTarget::GlobalScript => Some("global-script"),
+        OverrideTarget::ProfileMerge(_) => Some("profile-merge"),
+        OverrideTarget::ProfileScript(_) => Some("profile-script"),
+        OverrideTarget::ProfileRaw(_) | OverrideTarget::ActiveRuntimeYaml => None,
+    }
+}
+
+/// A [`CompileReport`] split for the override editor: a failure of the override being
+/// edited is an error, other skipped overrides are warnings.
+struct EditorOutcome {
+    yaml: Option<String>,
+    diagnostics: Vec<CompileDiagnostic>,
+    warnings: Vec<CompileDiagnostic>,
+    logs: Vec<verve_compiler::StageLog>,
+}
+
+impl EditorOutcome {
+    fn into_report(self) -> OverrideCompileReport {
+        let valid = self.diagnostics.is_empty();
+        OverrideCompileReport {
+            valid,
+            diagnostics: self.diagnostics,
+            warnings: self.warnings,
+            logs: self.logs,
+            compiled_yaml: if valid { self.yaml } else { None },
+        }
+    }
+}
+
+fn split_report(target: &OverrideTarget, report: CompileReport) -> EditorOutcome {
+    let own_stage = override_stage_name(target);
+    let (own, warnings): (Vec<_>, Vec<_>) = report
+        .skipped
+        .into_iter()
+        .partition(|diag| Some(diag.stage.as_str()) == own_stage);
+    let mut diagnostics = report.diagnostics;
+    diagnostics.extend(own);
+    EditorOutcome {
+        yaml: report.yaml,
+        diagnostics,
+        warnings,
+        logs: report.logs,
     }
 }
 

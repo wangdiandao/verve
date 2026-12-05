@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use tokio::sync::oneshot;
-use verve_compiler::CommittedConfig;
+use verve_compiler::{CommittedConfig, StageTrial};
 use verve_config::ProfileEntry;
 
 use crate::commands::{
@@ -98,6 +98,17 @@ pub enum ProfileCommand {
         draft: Option<(OverrideTarget, String)>,
         /// Optional reply channel receiving [`OverrideCompileReport`].
         reply: Option<oneshot::Sender<Result<OverrideCompileReport, CoreError>>>,
+    },
+    /// Trial-runs one override (usually an unsaved script draft) against the configuration as
+    /// it stands just before that override, and reports per-key changes without writing
+    /// anything to disk.
+    TrialOverride {
+        /// Override being tried (`ProfileMerge`, `ProfileScript`, `GlobalMerge`, or `GlobalScript`).
+        target: OverrideTarget,
+        /// Draft content substituted for the target override.
+        content: String,
+        /// Optional reply channel receiving the [`StageTrial`].
+        reply: Option<oneshot::Sender<Result<StageTrial, CoreError>>>,
     },
     /// Enables or disables global declarative Merge and/or global JS script overrides.
     SetGlobalOverridesEnabled {
@@ -289,6 +300,23 @@ impl CommandBus {
             AppCommand::Profile(ProfileCommand::PreviewCompile {
                 profile_id,
                 draft,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Trial-runs `content` as `target` against the configuration as it stands just before
+    /// that override and returns the per-key change summary.
+    pub async fn trial_override(
+        &self,
+        target: OverrideTarget,
+        content: impl Into<String>,
+    ) -> Result<StageTrial, CoreError> {
+        self.call(|reply| {
+            AppCommand::Profile(ProfileCommand::TrialOverride {
+                target,
+                content: content.into(),
                 reply: Some(reply),
             })
         })
