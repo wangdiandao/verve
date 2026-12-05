@@ -68,4 +68,14 @@ impl TrayBackend for NativeTray {
         }
         self.objects.apply_dynamic_menu(menu)
     }
+
+    fn update_tooltip_detail(&mut self, detail: &str) -> Result<(), SysError> {
+        if std::thread::current().id() != self.owner_thread {
+            return Err(SysError::Tray(
+                "macOS NativeTray must be updated from its main owner thread".into(),
+            ));
+        }
+        self.objects.apply_tooltip_detail(detail);
+        Ok(())
+    }
 }

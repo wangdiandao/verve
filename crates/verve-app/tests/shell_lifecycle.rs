@@ -36,6 +36,10 @@ impl verve_core::sys::TrayBackend for SharedHeadlessTray {
     ) -> Result<(), verve_core::sys::SysError> {
         self.0.lock().unwrap().update_dynamic_menu(menu)
     }
+
+    fn update_tooltip_detail(&mut self, detail: &str) -> Result<(), verve_core::sys::SysError> {
+        self.0.lock().unwrap().update_tooltip_detail(detail)
+    }
 }
 use verve_core::compiler::CompilerPipeline;
 use verve_core::config::ConfigManager;
@@ -891,7 +895,32 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         .latest_dynamic_menu()
         .cloned()
         .expect("initial dynamic menu should be pushed");
-    assert!(initial_dynamic.show_restart_kernel);
+    assert!(
+        !initial_dynamic.show_restart_kernel,
+        "Restart Kernel lives in the More submenu"
+    );
+    assert_eq!(initial_dynamic.more_label, "More");
+    let more_actions: Vec<TrayRichAction> = initial_dynamic
+        .more
+        .iter()
+        .map(|item| item.action.clone())
+        .collect();
+    assert_eq!(
+        more_actions,
+        vec![
+            TrayRichAction::CloseAllConnections,
+            TrayRichAction::CopyTerminalProxyCommand,
+            TrayRichAction::RestartKernel,
+            TrayRichAction::UpdateActiveProfile,
+            TrayRichAction::UpdateAllProfiles,
+            TrayRichAction::OpenDataDir,
+            TrayRichAction::OpenLogsDir,
+        ]
+    );
+    assert!(
+        !initial_dynamic.more[0].enabled,
+        "closing connections needs a running kernel"
+    );
     assert_eq!(initial_dynamic.profiles_label, "Profiles");
     assert_eq!(initial_dynamic.outbound_label, "Outbound");
     assert_eq!(initial_dynamic.restart_kernel_label, "Restart Kernel");
@@ -987,6 +1016,61 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         Duration::from_secs(2),
         "rich tray RestartKernel dispatches to coordinator",
         |_| !err_rx.is_empty(),
+    );
+
+    // 3b. More > Copy Terminal Proxy Command writes the platform shell command to the clipboard.
+    backend_handle
+        .lock()
+        .unwrap()
+        .emit_rich_action(TrayRichAction::CopyTerminalProxyCommand)
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "terminal proxy command copied",
+        |cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| text.contains("127.0.0.1:"))
+        },
+    );
+
+    // 3c. While the kernel runs the tray holds its own traffic lease and shows a throttled
+    //     speed line in the tooltip; both go away when the kernel stops.
+    handle
+        .snapshots()
+        .publish_runtime(|r| r.kernel_running = true);
+    handle.snapshots().publish_telemetry(|t| {
+        t.upload_bps = 2048;
+        t.download_bps = 4096;
+    });
+    wait_until(cx, Duration::from_secs(2), "tray speed tooltip", |cx| {
+        cx.read(|cx| {
+            let tray = tray.read(cx);
+            tray.holds_traffic_lease() && tray.tooltip_detail().contains('↓')
+        })
+    });
+    assert!(
+        backend_handle
+            .lock()
+            .unwrap()
+            .tooltip_details()
+            .last()
+            .is_some_and(|line| line.contains('↑'))
+    );
+    handle
+        .snapshots()
+        .publish_runtime(|r| r.kernel_running = false);
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "tray speed tooltip cleared",
+        |cx| {
+            cx.read(|cx| {
+                let tray = tray.read(cx);
+                !tray.holds_traffic_lease() && tray.tooltip_detail().is_empty()
+            })
+        },
     );
 
     // 4. Verify basic action emitted via emit_action is handled exactly once (not doubled by rich_rx).

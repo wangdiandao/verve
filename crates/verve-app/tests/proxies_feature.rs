@@ -510,6 +510,44 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     })
     .expect("post-command redraw must succeed");
 
+    // 8b. The list is virtualized over cached rows: a latency-only update patches badges without
+    //     rebuilding the layout, while a structural input (sort) rebuilds it.
+    let (rows_before, builds_before) = cx.read(|cx| {
+        let v = view.read(cx);
+        (v.list_layout().rows.clone(), v.layout_build_count())
+    });
+    assert!(
+        rows_before.iter().any(|row| matches!(
+            row,
+            verve_app::features::proxies::ProxyListRow::Nodes { .. }
+        )),
+        "groups are flattened into node rows"
+    );
+    let revision_before = cx.read(|cx| store.read(cx).proxies().revision);
+    snapshots.publish_proxies(|p| {
+        if let Some(node) = p.nodes.get_mut("us-01") {
+            node.latest_delay_ms = Some(7);
+        }
+    });
+    wait_until(cx, Duration::from_secs(2), "delay-only update", |cx| {
+        cx.read(|cx| store.read(cx).proxies().revision != revision_before)
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(view.read(cx).layout_build_count(), builds_before);
+        assert_eq!(view.read(cx).list_layout().rows, rows_before);
+        view.update(cx, |v, cx| {
+            v.set_group_sort_mode("Proxy", ProxySortMode::Latency, cx)
+        });
+        let _ = window.draw(cx);
+        assert_eq!(view.read(cx).layout_build_count(), builds_before + 1);
+        view.update(cx, |v, cx| {
+            v.set_group_sort_mode("Proxy", ProxySortMode::Default, cx)
+        });
+        let _ = window.draw(cx);
+    })
+    .expect("virtualized list redraw must succeed");
+
     // 9. Test Global mode (focuses GLOBAL) and Rule mode (hides GLOBAL, preserves profile order).
     let snap = snapshots.snapshot();
     let rule_visible: Vec<&str> = visible_groups_for_mode(&snap.proxies.groups, ProxyMode::Rule)

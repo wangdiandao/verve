@@ -159,7 +159,8 @@ impl ksni::Tray for KsniState {
 
         let has_dynamic = !self.dynamic.profiles.is_empty()
             || self.dynamic.primary_group.is_some()
-            || self.dynamic.show_restart_kernel;
+            || self.dynamic.show_restart_kernel
+            || !self.dynamic.more.is_empty();
         if has_dynamic {
             items.push(ksni::MenuItem::Separator);
         }
@@ -241,6 +242,34 @@ impl ksni::Tray for KsniState {
                     activate: Box::new(|this: &mut Self| {
                         this.send_rich(TrayRichAction::RestartKernel);
                     }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        if !self.dynamic.more.is_empty() {
+            let submenu = self
+                .dynamic
+                .more
+                .iter()
+                .map(|item| {
+                    let action = item.action.clone();
+                    StandardItem {
+                        label: item.label.clone(),
+                        enabled: item.enabled,
+                        activate: Box::new(move |this: &mut Self| {
+                            this.send_rich(action.clone());
+                        }),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect();
+            items.push(
+                SubMenu {
+                    label: self.dynamic.more_label.clone(),
+                    submenu,
                     ..Default::default()
                 }
                 .into(),

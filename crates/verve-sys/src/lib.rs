@@ -64,8 +64,9 @@ pub use tray::LinuxKsniTray;
 pub use tray::NativeTray;
 pub use tray::{
     HeadlessTrayBackend, TrayAction, TrayBackend, TrayDynamicMenu, TrayIconState, TrayMenuLabels,
-    TrayMenuState, TrayOutboundGroup, TrayOutboundNodeItem, TrayProfileItem, TrayRichAction,
-    create_platform_tray, create_platform_tray_with_rich_actions, render_tray_icon_rgba,
+    TrayMenuState, TrayMoreItem, TrayOutboundGroup, TrayOutboundNodeItem, TrayProfileItem,
+    TrayRichAction, create_platform_tray, create_platform_tray_with_rich_actions,
+    render_tray_icon_rgba,
 };
 
 /// Errors returned by OS integration adapters.

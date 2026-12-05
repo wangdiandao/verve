@@ -1,23 +1,30 @@
 //! Application-level system tray controller living independently of GPUI windows.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui::{App, AsyncApp, Context, Entity, Subscription, WeakEntity, WindowHandle};
+use gpui::{App, AsyncApp, ClipboardItem, Context, Entity, Subscription, WeakEntity, WindowHandle};
 use gpui_base::Root;
 use tokio::sync::mpsc;
-use verve_core::kernel::ProxyMode;
+use verve_core::config::ProfileSource;
+use verve_core::kernel::{ProxyMode, TelemetryKind};
 use verve_core::sys::{
-    TrayAction, TrayBackend, TrayDynamicMenu, TrayMenuLabels, TrayMenuState, TrayOutboundGroup,
-    TrayOutboundNodeItem, TrayProfileItem, TrayRichAction,
+    TrayAction, TrayBackend, TrayDynamicMenu, TrayMenuLabels, TrayMenuState, TrayMoreItem,
+    TrayOutboundGroup, TrayOutboundNodeItem, TrayProfileItem, TrayRichAction,
 };
-use verve_core::{DomainKind, ProfilesSlice, ProxiesSlice, RuntimeSlice};
+use verve_core::{DomainKind, ProfilesSlice, ProxiesSlice, RuntimeSlice, TelemetrySlice};
+use verve_ui_kit::format_throughput_bps;
 
-use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
+use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
+use crate::features::overview::{TerminalShell, format_terminal_proxy_command};
+use crate::shell::os_open::open_path;
 use crate::shell::sheet_host::ConfirmDialogSpec;
 use crate::shell::window::ActiveAppShell;
 
 const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_millis(300);
+/// Minimum interval between two tray tooltip speed updates.
+pub const TRAY_SPEED_TOOLTIP_INTERVAL: Duration = Duration::from_secs(2);
+const LOOPBACK_PROXY_HOST: &str = "127.0.0.1";
 
 /// Factory opening a fresh main [`crate::shell::AppShell`] window.
 pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Result<WindowHandle<Root>>>;
@@ -41,6 +48,9 @@ pub struct TrayController {
     on_quit: QuitCallback,
     quitting: bool,
     pending_trim_task: Option<gpui::Task<()>>,
+    tooltip_detail: String,
+    last_tooltip_update: Option<Instant>,
+    traffic_lease: Option<UiTelemetryLease>,
     _store_sub: Subscription,
     _action_task: gpui::Task<()>,
     _rich_action_task: Option<gpui::Task<()>>,
@@ -98,6 +108,7 @@ impl TrayController {
             proxy_mode: proxy_mode_str(initial_runtime.proxy_mode).to_owned(),
             system_proxy_enabled: initial_runtime.system_proxy_enabled,
             tun_enabled: initial_runtime.tun_enabled,
+            kernel_error: kernel_error(&initial_runtime),
             labels: tray_labels_for_locale(&initial_locale),
         };
         let initial_dynamic = build_dynamic_menu(
@@ -108,6 +119,10 @@ impl TrayController {
         );
 
         let store_sub = cx.subscribe(&store, |this, _store, ev: &DomainChanged, cx| {
+            if ev.0 == DomainKind::Telemetry {
+                this.sync_speed_tooltip(cx);
+                return;
+            }
             if matches!(
                 ev.0,
                 DomainKind::Runtime
@@ -171,13 +186,72 @@ impl TrayController {
             on_quit: on_quit.unwrap_or_else(|| Rc::new(|cx| cx.quit())),
             quitting: false,
             pending_trim_task: None,
+            tooltip_detail: String::new(),
+            last_tooltip_update: None,
+            traffic_lease: None,
             _store_sub: store_sub,
             _action_task: action_task,
             _rich_action_task: rich_action_task,
         };
         controller.push_tray_state();
         controller.push_dynamic_menu();
+        controller.sync_traffic_lease(&initial_runtime, cx);
         controller
+    }
+
+    /// Returns the speed line currently shown under the tray tooltip (empty when stopped).
+    pub fn tooltip_detail(&self) -> &str {
+        &self.tooltip_detail
+    }
+
+    /// Whether the tray holds its own traffic telemetry lease (only while the kernel runs).
+    pub fn holds_traffic_lease(&self) -> bool {
+        self.traffic_lease.is_some()
+    }
+
+    /// Keeps a traffic stream open while the kernel runs so the tooltip speed stays live even
+    /// when no window is open; released as soon as the kernel stops.
+    fn sync_traffic_lease(&mut self, runtime: &RuntimeSlice, cx: &mut Context<Self>) {
+        if runtime.kernel_running {
+            if self.traffic_lease.is_none() {
+                self.traffic_lease = Some(
+                    self.store
+                        .read(cx)
+                        .acquire_telemetry(TelemetryKind::Traffic),
+                );
+            }
+        } else {
+            self.traffic_lease = None;
+            self.set_tooltip_detail(String::new());
+        }
+    }
+
+    /// Updates the tooltip speed line at most every [`TRAY_SPEED_TOOLTIP_INTERVAL`].
+    fn sync_speed_tooltip(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        if !store.runtime().kernel_running {
+            return;
+        }
+        if self
+            .last_tooltip_update
+            .is_some_and(|at| at.elapsed() < TRAY_SPEED_TOOLTIP_INTERVAL)
+        {
+            return;
+        }
+        let locale = store.settings().syncable.locale.clone();
+        let detail = speed_tooltip_line(store.telemetry(), &locale);
+        self.last_tooltip_update = Some(Instant::now());
+        self.set_tooltip_detail(detail);
+    }
+
+    fn set_tooltip_detail(&mut self, detail: String) {
+        if detail == self.tooltip_detail {
+            return;
+        }
+        if let Err(err) = self.backend.update_tooltip_detail(&detail) {
+            tracing::warn!(error = %err, "failed to update tray tooltip");
+        }
+        self.tooltip_detail = detail;
     }
 
     /// Returns the most recently synced [`TrayMenuState`].
@@ -331,6 +405,47 @@ impl TrayController {
             TrayRichAction::RestartKernel => {
                 self.commands.restart_kernel();
             }
+            TrayRichAction::CloseAllConnections => {
+                self.commands.close_connection(None);
+            }
+            TrayRichAction::CopyTerminalProxyCommand => {
+                let port = self.store.read(cx).runtime().mixed_port;
+                let command = format_terminal_proxy_command(
+                    TerminalShell::default_for_platform(),
+                    LOOPBACK_PROXY_HOST,
+                    port,
+                );
+                cx.write_to_clipboard(ClipboardItem::new_string(command));
+                self.commands
+                    .notify_info(rust_i18n::t!("tray.terminal_proxy_copied").into_owned());
+            }
+            TrayRichAction::OpenDataDir | TrayRichAction::OpenLogsDir => {
+                let logs = action == TrayRichAction::OpenLogsDir;
+                let commands = self.commands.clone();
+                cx.spawn(
+                    async move |_, _| match commands.request_get_app_directories().await {
+                        Ok(dirs) => {
+                            let target = if logs { dirs.logs_dir } else { dirs.data_dir };
+                            if let Err(err) = open_path(&target) {
+                                commands.notify_error(err);
+                            }
+                        }
+                        Err(err) => commands.notify_error(err.to_string()),
+                    },
+                )
+                .detach();
+            }
+            TrayRichAction::UpdateActiveProfile => {
+                if let Some(id) = active_remote_profile_id(
+                    self.store.read(cx).runtime(),
+                    self.store.read(cx).profiles(),
+                ) {
+                    self.commands.refresh_profile(id);
+                }
+            }
+            TrayRichAction::UpdateAllProfiles => {
+                self.commands.refresh_all_profiles();
+            }
         }
     }
 
@@ -405,8 +520,10 @@ impl TrayController {
             proxy_mode: proxy_mode_str(runtime.proxy_mode).to_owned(),
             system_proxy_enabled: runtime.system_proxy_enabled,
             tun_enabled: runtime.tun_enabled,
+            kernel_error: kernel_error(&runtime),
             labels: tray_labels_for_locale(&locale),
         };
+        self.sync_traffic_lease(&runtime, cx);
         let next_dynamic = build_dynamic_menu(&runtime, &profiles, &proxies, &locale);
 
         let state_changed = next_state != self.state;
@@ -492,14 +609,85 @@ fn build_dynamic_menu(
         }
     });
 
+    let label = |key: &str| rust_i18n::t!(key, locale = resolved).into_owned();
+    let has_remote_active = active_remote_profile_id(runtime, profiles).is_some();
+    let has_remote = profiles
+        .profiles
+        .iter()
+        .any(|p| matches!(p.source, ProfileSource::Remote { .. }));
+    let more_item = |action, key: &str, enabled| TrayMoreItem {
+        action,
+        label: label(key),
+        enabled,
+    };
+    let more = vec![
+        more_item(
+            TrayRichAction::CloseAllConnections,
+            "tray.close_connections",
+            runtime.kernel_running,
+        ),
+        more_item(
+            TrayRichAction::CopyTerminalProxyCommand,
+            "tray.copy_terminal_proxy",
+            true,
+        ),
+        more_item(TrayRichAction::RestartKernel, "tray.restart_kernel", true),
+        more_item(
+            TrayRichAction::UpdateActiveProfile,
+            "tray.update_profile",
+            has_remote_active,
+        ),
+        more_item(
+            TrayRichAction::UpdateAllProfiles,
+            "tray.update_all_profiles",
+            has_remote,
+        ),
+        more_item(TrayRichAction::OpenDataDir, "tray.open_data_dir", true),
+        more_item(TrayRichAction::OpenLogsDir, "tray.open_logs_dir", true),
+    ];
+
     TrayDynamicMenu {
         profiles: profile_items,
         primary_group,
-        profiles_label: rust_i18n::t!("tray.profiles", locale = resolved).into_owned(),
-        outbound_label: rust_i18n::t!("tray.outbound", locale = resolved).into_owned(),
-        restart_kernel_label: rust_i18n::t!("tray.restart_kernel", locale = resolved).into_owned(),
-        show_restart_kernel: true,
+        profiles_label: label("tray.profiles"),
+        outbound_label: label("tray.outbound"),
+        restart_kernel_label: label("tray.restart_kernel"),
+        show_restart_kernel: false,
+        more_label: label("tray.more"),
+        more,
     }
+}
+
+/// The kernel is down and the runtime reports an error (shown with the error tray icon).
+fn kernel_error(runtime: &RuntimeSlice) -> bool {
+    !runtime.kernel_running && runtime.last_error.is_some()
+}
+
+/// Active profile ID when it is a remote subscription (the only kind that can be updated).
+fn active_remote_profile_id(runtime: &RuntimeSlice, profiles: &ProfilesSlice) -> Option<String> {
+    let active = runtime
+        .active_profile_id
+        .as_deref()
+        .or(profiles.active_profile_id.as_deref())?;
+    profiles
+        .profiles
+        .iter()
+        .find(|p| p.id == active && matches!(p.source, ProfileSource::Remote { .. }))
+        .map(|p| p.id.clone())
+}
+
+/// Localized `up / down` speed line for the tray tooltip.
+pub fn speed_tooltip_line(telemetry: &TelemetrySlice, locale: &str) -> String {
+    let resolved = crate::i18n::AppLocale::from_config_str(locale)
+        .unwrap_or_default()
+        .as_config_str();
+    rust_i18n::t!(
+        "tray.speed",
+        locale = resolved,
+        up = format_throughput_bps(telemetry.upload_bps),
+        down = format_throughput_bps(telemetry.download_bps)
+    )
+    .into_owned()
 }
 
 fn tray_labels_for_locale(locale: &str) -> TrayMenuLabels {

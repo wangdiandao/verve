@@ -1,66 +1,143 @@
-//! Collapsible proxy group card renderer with compact single-row header, sort menu,
-//! unfix/locate/probe actions, and adaptive multi-column node grid.
+//! Row renderers for the virtualized proxies list: a group card is drawn as one header row
+//! followed by node rows of N columns, so only rows inside the viewport are built.
+//!
+//! Rows read live values (selected node, pinned node, latencies) from the store on every
+//! frame, while the arranged members come from the cached [`ProxyListLayout`].
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem};
 use gpui_material_symbols::Symbol;
-use verve_core::kernel::{ProxyGroup, ProxyNode};
+use verve_core::ProxiesSlice;
+use verve_core::kernel::ProxyGroup;
 use verve_ui_kit::{LatencyBadge, ThemeTokens};
 
 use crate::shell::nav::symbol_icon;
 
 use super::ProxiesView;
-use super::model::{ProxySortMode, is_group_fixed, is_group_selectable, localized_group_kind};
+use super::model::{
+    ArrangedGroup, PROXY_CARD_BOTTOM_PADDING, PROXY_NODE_CARD_HEIGHT, ProxyListLayout,
+    ProxyListRow, ProxySortMode, is_group_fixed, is_group_selectable, localized_group_kind,
+};
+
+/// Horizontal page padding around group cards.
+const PAGE_PADDING_X: f32 = 16.0;
+/// Inner horizontal padding of a group card.
+const CARD_PADDING_X: f32 = 14.0;
+const CARD_RADIUS: f32 = 16.0;
+
+/// Delay probe settings shared by every row of one frame.
+#[derive(Clone)]
+pub(super) struct ProbeSettings {
+    pub(super) url: String,
+    pub(super) timeout: Duration,
+}
 
 impl ProxiesView {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_group_card(
+    /// Renders row `ix` of `layout`.
+    pub(super) fn render_list_row(
         &self,
-        group_idx: usize,
-        group: &ProxyGroup,
-        nodes: &BTreeMap<String, ProxyNode>,
-        sorted_members: &[&String],
-        cols: usize,
-        search_active: bool,
-        delay_url: &str,
-        delay_timeout: Duration,
+        layout: &ProxyListLayout,
+        ix: usize,
+        proxies: &ProxiesSlice,
+        probe: &ProbeSettings,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(row) = layout.rows.get(ix).copied() else {
+            return div().into_any_element();
+        };
+        let outer = div().w_full().h(px(row.height())).px(px(PAGE_PADDING_X));
+        let (arranged_ix, is_header, last) = match row {
+            ProxyListRow::Gap => return outer.into_any_element(),
+            ProxyListRow::Header { group, last } => (group, true, last),
+            ProxyListRow::Nodes { group, last, .. } => (group, false, last),
+        };
+        let arranged = &layout.groups[arranged_ix];
+        let Some(group) = proxies
+            .groups
+            .get(arranged.source_index)
+            .filter(|g| g.name == arranged.name)
+        else {
+            return outer.into_any_element();
+        };
+
+        let frame = div()
+            .size_full()
+            .px(px(CARD_PADDING_X))
+            .bg(tokens.surface_container_low)
+            .border_color(tokens.outline_variant)
+            .border_x_1()
+            .when(is_header, |f| {
+                f.border_t_1()
+                    .rounded_t(px(CARD_RADIUS))
+                    .pt(px(12.0))
+                    .pb(px(if last { 12.0 } else { 6.0 }))
+            })
+            .when(last, |f| {
+                f.border_b_1()
+                    .rounded_b(px(CARD_RADIUS))
+                    .when(!is_header, |f| f.pb(px(PROXY_CARD_BOTTOM_PADDING)))
+            });
+
+        let content = match row {
+            ProxyListRow::Nodes { start, end, .. } => self.render_node_row(
+                arranged,
+                group,
+                start..end,
+                layout.key.columns,
+                proxies,
+                probe,
+                tokens,
+                frame,
+                cx,
+            ),
+            _ => self.render_group_header(arranged, group, proxies, probe, tokens, frame, cx),
+        };
+        outer.child(content).into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_group_header(
+        &self,
+        arranged: &ArrangedGroup,
+        group: &ProxyGroup,
+        proxies: &ProxiesSlice,
+        probe: &ProbeSettings,
+        tokens: &ThemeTokens,
+        frame: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group_idx = arranged.display_index;
         let group_name = group.name.clone();
         let active_now = group.now.clone();
         let is_collapsed = self.is_group_collapsed(&group_name);
         let sort_mode = self.group_sort_mode(&group_name);
-        let is_selectable = is_group_selectable(&group.kind);
         let fixed_node = if is_group_fixed(group) {
             group.fixed.clone()
         } else {
             None
         };
-
         let selected_delay = active_now
             .as_deref()
-            .and_then(|name| nodes.get(name))
+            .and_then(|name| proxies.nodes.get(name))
             .and_then(|node| node.latest_delay_ms);
 
         let kind_label = localized_group_kind(&group.kind);
-        let count_label = if search_active {
+        let count_label = if self.search_query.trim().is_empty() {
+            arranged.total.to_string()
+        } else {
             rust_i18n::t!(
                 "proxies.group_count_filtered",
-                visible = sorted_members.len(),
-                total = group.all.len()
+                visible = arranged.members.len(),
+                total = arranged.total
             )
             .into_owned()
-        } else {
-            group.all.len().to_string()
         };
-
         let chevron_symbol = if is_collapsed {
             Symbol::CHEVRON_RIGHT
         } else {
@@ -220,7 +297,8 @@ impl ProxiesView {
 
         let group_test_cmd = self.commands.clone();
         let group_test_name = group_name.clone();
-        let group_test_url = delay_url.to_owned();
+        let group_test_url = probe.url.clone();
+        let delay_timeout = probe.timeout;
         let group_test_btn = IconButton::new(
             SharedString::from(format!("proxy-group-test-{group_idx}")),
             rust_i18n::t!("proxies.test_group_tooltip", group = group_name.as_str()).into_owned(),
@@ -269,8 +347,8 @@ impl ProxiesView {
             })
         });
 
-        let header = div()
-            .w_full()
+        frame
+            .id(SharedString::from(format!("proxy-group-{group_idx}")))
             .flex()
             .flex_row()
             .items_center()
@@ -288,168 +366,165 @@ impl ProxiesView {
                     .when_some(unfix_btn, |row, btn| row.child(btn))
                     .child(locate_btn)
                     .child(group_test_btn),
-            );
+            )
+            .into_any_element()
+    }
 
-        let mut card = div()
-            .id(SharedString::from(format!("proxy-group-{group_idx}")))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(14.0))
-            .rounded(px(16.0))
-            .bg(tokens.surface_container_low)
-            .border_1()
-            .border_color(tokens.outline_variant)
-            .child(header);
+    #[allow(clippy::too_many_arguments)]
+    fn render_node_row(
+        &self,
+        arranged: &ArrangedGroup,
+        group: &ProxyGroup,
+        range: std::ops::Range<usize>,
+        cols: usize,
+        proxies: &ProxiesSlice,
+        probe: &ProbeSettings,
+        tokens: &ThemeTokens,
+        frame: Div,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group_idx = arranged.display_index;
+        let group_name = &group.name;
+        let active_now = group.now.as_deref();
+        let is_selectable = is_group_selectable(&group.kind);
+        let highlighted = self.highlighted_target();
+        let delay_timeout = probe.timeout;
 
-        if !is_collapsed {
-            let mut grid = div().flex().flex_col().gap(px(8.0)).w_full();
-            for (row_idx, row_members) in sorted_members.chunks(cols).enumerate() {
-                let mut row = div().w_full().flex().flex_row().gap(px(8.0));
-                for (col_idx, member) in row_members.iter().enumerate() {
-                    let member_idx = row_idx * cols + col_idx;
-                    let is_selected = active_now.as_deref() == Some(member.as_str());
-                    let is_highlighted =
-                        self.highlighted_target() == Some((group_name.as_str(), member.as_str()));
+        let mut row = div().w_full().flex().flex_row().gap(px(8.0));
+        let shown = range.len();
+        for member_idx in range {
+            let member = &arranged.members[member_idx];
+            let is_selected = active_now == Some(member.as_str());
+            let is_highlighted = highlighted == Some((group_name.as_str(), member.as_str()));
 
-                    let node_meta = nodes.get(member.as_str());
-                    let protocol = node_meta
-                        .map(|n| n.protocol.clone())
-                        .unwrap_or_else(|| rust_i18n::t!("proxies.protocol_group").into_owned());
-                    let delay = node_meta.and_then(|n| n.latest_delay_ms);
-                    let udp = node_meta.is_some_and(|n| n.udp);
+            let node_meta = proxies.nodes.get(member.as_str());
+            let protocol = node_meta
+                .map(|n| n.protocol.clone())
+                .unwrap_or_else(|| rust_i18n::t!("proxies.protocol_group").into_owned());
+            let delay = node_meta.and_then(|n| n.latest_delay_ms);
+            let udp = node_meta.is_some_and(|n| n.udp);
 
-                    let bg = if is_selected {
-                        tokens.primary_container
-                    } else {
-                        tokens.surface_container
-                    };
-                    let title_color = if is_selected {
-                        tokens.on_primary_container
-                    } else {
-                        tokens.on_surface
-                    };
-                    let subtitle_color = if is_selected {
-                        tokens.on_primary_container
-                    } else {
-                        tokens.on_surface_variant
-                    };
+            let bg = if is_selected {
+                tokens.primary_container
+            } else {
+                tokens.surface_container
+            };
+            let title_color = if is_selected {
+                tokens.on_primary_container
+            } else {
+                tokens.on_surface
+            };
+            let subtitle_color = if is_selected {
+                tokens.on_primary_container
+            } else {
+                tokens.on_surface_variant
+            };
 
-                    let select_cmd = self.commands.clone();
-                    let select_view = cx.weak_entity();
-                    let select_group = group_name.clone();
-                    let select_node = (*member).clone();
+            let select_cmd = self.commands.clone();
+            let select_view = cx.weak_entity();
+            let select_group = group_name.clone();
+            let select_node = member.clone();
 
-                    let probe_cmd = self.commands.clone();
-                    let probe_node = (*member).clone();
-                    let probe_url = delay_url.to_owned();
+            let probe_cmd = self.commands.clone();
+            let probe_node = member.clone();
+            let probe_url = probe.url.clone();
 
-                    let protocol_text = if udp {
-                        rust_i18n::t!("proxies.protocol_udp", protocol = protocol).into_owned()
-                    } else {
-                        protocol
-                    };
+            let protocol_text = if udp {
+                rust_i18n::t!("proxies.protocol_udp", protocol = protocol).into_owned()
+            } else {
+                protocol
+            };
 
-                    let node_card = div()
-                        .id(SharedString::from(format!(
-                            "proxy-node-{group_idx}-{member_idx}"
-                        )))
-                        .flex_1()
-                        .min_w_0()
-                        .p(px(12.0))
-                        .rounded(px(12.0))
-                        .bg(bg)
-                        .when_else(
-                            is_highlighted,
-                            |c| c.border_2().border_color(tokens.tertiary),
-                            |c| {
-                                c.border_1().border_color(if is_selected {
-                                    tokens.primary
-                                } else {
-                                    tokens.outline_variant
-                                })
-                            },
-                        )
-                        .when(is_selectable, |c| {
-                            c.cursor_pointer().on_click(move |_, _, cx| {
-                                let _ = select_view.update(cx, |this, cx| {
-                                    this.clear_highlight(cx);
-                                });
-                                select_cmd.select_proxy(select_group.clone(), select_node.clone());
-                            })
+            let node_card = div()
+                .id(SharedString::from(format!(
+                    "proxy-node-{group_idx}-{member_idx}"
+                )))
+                .flex_1()
+                .min_w_0()
+                .h(px(PROXY_NODE_CARD_HEIGHT))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
+                .bg(bg)
+                .when_else(
+                    is_highlighted,
+                    |c| c.border_2().border_color(tokens.tertiary),
+                    |c| {
+                        c.border_1().border_color(if is_selected {
+                            tokens.primary
+                        } else {
+                            tokens.outline_variant
                         })
+                    },
+                )
+                .when(is_selectable, |c| {
+                    c.cursor_pointer().on_click(move |_, _, cx| {
+                        let _ = select_view.update(cx, |this, cx| {
+                            this.clear_highlight(cx);
+                        });
+                        select_cmd.select_proxy(select_group.clone(), select_node.clone());
+                    })
+                })
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
                         .flex()
-                        .flex_col()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
                         .gap(px(6.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(title_color)
-                                        .child((*member).clone()),
-                                )
-                                .child(LatencyBadge::new(delay)),
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(title_color)
+                                .child(member.clone()),
                         )
+                        .child(LatencyBadge::new(delay)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(subtitle_color)
-                                        .child(protocol_text),
-                                )
-                                .child(
-                                    IconButton::new(
-                                        SharedString::from(format!(
-                                            "proxy-probe-{group_idx}-{member_idx}"
-                                        )),
-                                        rust_i18n::t!("proxies.probe_tooltip", node = *member)
-                                            .into_owned(),
-                                        symbol_icon(Symbol::SPEED),
-                                    )
-                                    .size(ControlSize::ExtraSmall)
-                                    .on_activate(
-                                        move |_, _| {
-                                            probe_cmd.test_delay(
-                                                probe_node.clone(),
-                                                probe_url.clone(),
-                                                delay_timeout,
-                                            );
-                                        },
-                                    ),
-                                ),
-                        );
-
-                    row = row.child(node_card);
-                }
-
-                for _ in row_members.len()..cols {
-                    row = row.child(div().flex_1().min_w_0());
-                }
-
-                grid = grid.child(row);
-            }
-            card = card.child(grid);
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(subtitle_color)
+                                .child(protocol_text),
+                        )
+                        .child(
+                            IconButton::new(
+                                SharedString::from(format!("proxy-probe-{group_idx}-{member_idx}")),
+                                rust_i18n::t!("proxies.probe_tooltip", node = member.as_str())
+                                    .into_owned(),
+                                symbol_icon(Symbol::SPEED),
+                            )
+                            .size(ControlSize::ExtraSmall)
+                            .on_activate(move |_, _| {
+                                probe_cmd.test_delay(
+                                    probe_node.clone(),
+                                    probe_url.clone(),
+                                    delay_timeout,
+                                );
+                            }),
+                        ),
+                );
+            row = row.child(node_card);
         }
-
-        card.into_any_element()
+        for _ in shown..cols {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        frame.child(row).into_any_element()
     }
 }

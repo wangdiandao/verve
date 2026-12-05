@@ -7,31 +7,36 @@ pub mod model;
 pub mod providers_sheet;
 
 pub use model::{
-    GLOBAL_PROXY_GROUP, ProxySortMode, compute_grid_columns, filter_group_members, is_group_fixed,
-    is_group_selectable, select_primary_selector_group, sort_group_members,
-    visible_groups_for_mode,
+    ArrangedGroup, GLOBAL_PROXY_GROUP, ProxyLayoutKey, ProxyListLayout, ProxyListRow,
+    ProxySortMode, build_proxy_list_layout, compute_grid_columns, filter_group_members,
+    is_group_fixed, is_group_selectable, proxy_layout_key, proxy_topology_fingerprint,
+    select_primary_selector_group, sort_group_members, visible_groups_for_mode,
 };
 pub use providers_sheet::ProxyProvidersSheet;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    Pixels, Render, ScrollStrategy, Size, Styled, Subscription, Window, div, px, size,
 };
+use gpui_base::{VirtualListScrollHandle, v_virtual_list};
 use gpui_material::{
     Badge, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
     TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::DomainKind;
-use verve_core::kernel::ProxyMode;
+use verve_core::kernel::{ProxyGroup, ProxyMode};
+use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{EmptyState, segmented_group, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
+use group_card::ProbeSettings;
 use model::{resolve_delay_test_timeout, resolve_delay_test_url};
 
 const PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
@@ -42,7 +47,12 @@ pub struct ProxiesView {
     store: Entity<UiStore>,
     pub(super) commands: CommandDispatcher,
     shell: ShellHandle,
-    scroll: ScrollHandle,
+    list_scroll: VirtualListScrollHandle,
+    layout: Rc<ProxyListLayout>,
+    row_sizes: Rc<Vec<Size<Pixels>>>,
+    layout_builds: usize,
+    topology_cache: Option<(Revision, ProxyMode, u64)>,
+    pending_reveal: Option<(String, Option<String>)>,
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
@@ -72,7 +82,12 @@ impl ProxiesView {
             store,
             commands,
             shell,
-            scroll: ScrollHandle::new(),
+            list_scroll: VirtualListScrollHandle::new(),
+            layout: Rc::default(),
+            row_sizes: Rc::default(),
+            layout_builds: 0,
+            topology_cache: None,
+            pending_reveal: None,
             search_state: None,
             _search_sub: None,
             search_query: String::new(),
@@ -218,6 +233,7 @@ impl ProxiesView {
         }
 
         self.highlighted_target = Some((group_name.to_owned(), selected.clone()));
+        self.pending_reveal = Some((group_name.to_owned(), Some(selected.clone())));
         self.commands.notify_info(
             rust_i18n::t!(
                 "proxies.located_toast",
@@ -228,6 +244,72 @@ impl ProxiesView {
         );
         cx.notify();
         Some(selected)
+    }
+
+    /// Cached flattened rows of the list as of the last render.
+    pub fn list_layout(&self) -> &ProxyListLayout {
+        &self.layout
+    }
+
+    /// Number of times the row layout was rebuilt (latency-only updates do not rebuild it).
+    pub fn layout_build_count(&self) -> usize {
+        self.layout_builds
+    }
+
+    /// Rebuilds the cached rows when their inputs changed and applies any pending scroll.
+    fn sync_layout(
+        &mut self,
+        proxies: &verve_core::ProxiesSlice,
+        mode: ProxyMode,
+        visible: &[(usize, &ProxyGroup)],
+        columns: usize,
+    ) {
+        let topology = match self.topology_cache {
+            Some((revision, cached_mode, fingerprint))
+                if revision == proxies.revision && cached_mode == mode =>
+            {
+                fingerprint
+            }
+            _ => {
+                let fingerprint = proxy_topology_fingerprint(visible, &proxies.nodes);
+                self.topology_cache = Some((proxies.revision, mode, fingerprint));
+                fingerprint
+            }
+        };
+        let sorts = &self.group_sort_modes;
+        let sort_of = |name: &str| sorts.get(name).copied().unwrap_or_default();
+        let key = proxy_layout_key(
+            visible,
+            &proxies.nodes,
+            topology,
+            &self.search_query,
+            &sort_of,
+            &self.collapsed_groups,
+            columns,
+        );
+        if key != self.layout.key || self.row_sizes.len() != self.layout.rows.len() {
+            let layout = build_proxy_list_layout(
+                key,
+                visible,
+                &proxies.nodes,
+                &sort_of,
+                &self.collapsed_groups,
+            );
+            self.row_sizes = Rc::new(
+                layout
+                    .row_heights()
+                    .into_iter()
+                    .map(|h| size(px(0.0), px(h)))
+                    .collect(),
+            );
+            self.layout = Rc::new(layout);
+            self.layout_builds += 1;
+        }
+        if let Some((group, member)) = self.pending_reveal.take()
+            && let Some(ix) = self.layout.row_of(&group, member.as_deref())
+        {
+            self.list_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
     }
 
     fn ensure_search_state(
@@ -319,15 +401,14 @@ impl Render for ProxiesView {
         let mut root = div()
             .id("proxies-page")
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
+            .pt(px(16.0))
             .flex()
             .flex_col()
             .gap(px(14.0))
             .child(
                 div()
                     .w_full()
+                    .px(px(16.0))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -448,6 +529,7 @@ impl Render for ProxiesView {
         root = root.child(
             div()
                 .w_full()
+                .px(px(16.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -468,33 +550,20 @@ impl Render for ProxiesView {
                 ),
         );
 
-        let trimmed_query = self.search_query.trim();
-        let search_active = !trimmed_query.is_empty();
+        let search_active = !self.search_query.trim().is_empty();
         let cols = compute_grid_columns(f32::from(window.viewport_size().width));
-        let mut rendered_any_group = false;
-
-        for (group_idx, group) in visible_groups.iter().enumerate() {
-            let filtered = filter_group_members(&group.all, &proxies.nodes, &self.search_query);
-            if search_active && filtered.is_empty() {
-                continue;
-            }
-            rendered_any_group = true;
-            let sort_mode = self.group_sort_mode(&group.name);
-            let sorted = sort_group_members(filtered, &proxies.nodes, sort_mode);
-
-            root = root.child(self.render_group_card(
-                group_idx,
-                group,
-                &proxies.nodes,
-                &sorted,
-                cols,
-                search_active,
-                &delay_url,
-                delay_timeout,
-                &tokens,
-                cx,
-            ));
-        }
+        let indexed: Vec<(usize, &ProxyGroup)> = visible_groups
+            .iter()
+            .filter_map(|group| {
+                proxies
+                    .groups
+                    .iter()
+                    .position(|g| std::ptr::eq(g, *group))
+                    .map(|ix| (ix, *group))
+            })
+            .collect();
+        self.sync_layout(&proxies, runtime.proxy_mode, &indexed, cols);
+        let rendered_any_group = !self.layout.groups.is_empty();
 
         if search_active && !rendered_any_group {
             let clear_view = cx.weak_entity();
@@ -517,6 +586,26 @@ impl Render for ProxiesView {
             );
         }
 
-        root
+        let probe = ProbeSettings {
+            url: delay_url,
+            timeout: delay_timeout,
+        };
+        let list = v_virtual_list(
+            cx.entity(),
+            "proxies-list",
+            Rc::clone(&self.row_sizes),
+            move |this, range, _window, cx| {
+                let layout = Rc::clone(&this.layout);
+                let proxies = Arc::clone(this.store.read(cx).proxies());
+                let tokens = theme_tokens(cx);
+                range
+                    .map(|ix| this.render_list_row(&layout, ix, &proxies, &probe, &tokens, cx))
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&self.list_scroll)
+        .pb(px(16.0));
+
+        root.child(div().flex_1().min_h_0().w_full().child(list))
     }
 }
