@@ -79,6 +79,7 @@ impl Mock006Kernel {
                         "DIRECT".into(),
                     ],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "Auto".into(),
@@ -87,6 +88,7 @@ impl Mock006Kernel {
                     fixed: Some("jp-01".into()),
                     all: vec!["hk-01".into(), "jp-01".into()],
                     hidden: false,
+                    test_url: None,
                 },
             ],
             nodes,

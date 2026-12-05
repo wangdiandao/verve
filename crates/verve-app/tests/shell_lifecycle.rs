@@ -125,6 +125,7 @@ impl ProxyKernel for TestKernel {
                     fixed: None,
                     all: vec!["hk-01".into(), "jp-02".into(), "DIRECT".into()],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "GLOBAL".into(),
@@ -133,6 +134,7 @@ impl ProxyKernel for TestKernel {
                     fixed: None,
                     all: vec!["Proxy".into(), "hk-01".into(), "DIRECT".into()],
                     hidden: false,
+                    test_url: None,
                 },
             ],
             nodes,

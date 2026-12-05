@@ -113,6 +113,21 @@ pub struct ProxyGroup {
     pub all: Vec<String>,
     /// Whether the group should be hidden from primary UI selectors.
     pub hidden: bool,
+    /// Latency test URL configured on the group, or `None` when the group uses the default.
+    #[serde(default)]
+    pub test_url: Option<String>,
+}
+
+impl ProxyGroup {
+    /// Returns the URL latency tests of this group should use: its own [`Self::test_url`], or
+    /// `default_url` when the group has none.
+    pub fn effective_test_url<'a>(&'a self, default_url: &'a str) -> &'a str {
+        self.test_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(default_url)
+    }
 }
 
 /// Strategy kind of a [`ProxyGroup`].

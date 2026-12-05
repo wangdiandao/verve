@@ -120,6 +120,7 @@ impl MultiGroupTestKernel {
                         "DIRECT".into(),
                     ],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "Auto".into(),
@@ -128,6 +129,7 @@ impl MultiGroupTestKernel {
                     fixed: None,
                     all: vec!["hk-01".into(), "jp-01".into(), "us-01".into()],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "Streaming".into(),
@@ -136,6 +138,7 @@ impl MultiGroupTestKernel {
                     fixed: None,
                     all: vec!["us-01".into(), "hk-01".into()],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "HiddenInternal".into(),
@@ -144,6 +147,7 @@ impl MultiGroupTestKernel {
                     fixed: None,
                     all: vec!["DIRECT".into()],
                     hidden: true,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "GLOBAL".into(),
@@ -158,6 +162,7 @@ impl MultiGroupTestKernel {
                         "DIRECT".into(),
                     ],
                     hidden: false,
+                    test_url: None,
                 },
             ],
             nodes,

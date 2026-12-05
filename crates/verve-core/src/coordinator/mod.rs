@@ -22,13 +22,11 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use verve_compiler::CompilerPipeline;
 use verve_config::{ConfigManager, LocalMachineConfig, ProfileEntry, StateStore, SyncableConfig};
-use verve_kernel::{
-    KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, ProxyTopology, TelemetryKind,
-};
+use verve_kernel::{KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, TelemetryKind};
 use verve_sync::{BackupMeta, DynBackupBackend};
 use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, SystemProxyManager};
 
-use crate::commands::{AppCommand, BatchDelayResults, BatchRefreshResult, CommandBus};
+use crate::commands::{AppCommand, BatchRefreshResult, CommandBus};
 use crate::error::CoreError;
 use crate::exit_ip::{ExitIpLookup, ReqwestExitIpLookup};
 use crate::geo::{GeoDataDownloader, GeoDataState};
@@ -98,11 +96,17 @@ pub(super) enum InternalEvent {
         results: Vec<(String, Result<FetchedSubscriptionDetails, CoreError>)>,
         reply: Option<oneshot::Sender<Result<BatchRefreshResult, CoreError>>>,
     },
-    DelayBatch {
-        topology: ProxyTopology,
-        measured: Vec<(String, Option<u16>)>,
-        reply: Option<oneshot::Sender<Result<BatchDelayResults, CoreError>>>,
+    /// A latency test batch resolved its targets; they are now in flight.
+    DelayStarted {
+        batch: proxies::DelayBatchId,
+        nodes: Vec<String>,
     },
+    /// Latency results that arrived since the previous progress event of the batch.
+    DelayProgress {
+        batch: proxies::DelayBatchId,
+        measured: Vec<(String, Option<u16>)>,
+    },
+    DelayFinished(Box<proxies::DelayFinished>),
     ServiceProbe {
         probe: ServiceProbeResult,
     },
@@ -183,6 +187,8 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) deferred_starts: Vec<recovery::DeferredStart>,
     /// Minimum severity currently requested by the kernel `/logs` telemetry stream.
     pub(super) log_stream_level: LogLevel,
+    /// Latency test batches still in flight.
+    pub(super) delay_tests: proxies::DelayTests,
     pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
     pub(super) shutdown_token: CancellationToken,
     pub(super) config: CoordinatorConfig,
@@ -410,6 +416,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             geo_download_in_flight: false,
             deferred_starts: Vec::new(),
             log_stream_level,
+            delay_tests: proxies::DelayTests::default(),
             internal_tx,
             shutdown_token: CancellationToken::new(),
             config,
@@ -573,13 +580,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.commit_batch_refreshed_profiles(results).await;
                 send_reply("refresh_all_profiles", reply, Ok(res));
             }
-            InternalEvent::DelayBatch {
-                topology,
-                measured,
-                reply,
-            } => {
-                let res = self.commit_delay_batch_results(topology, measured);
-                send_reply("test_group_delay", reply, res);
+            InternalEvent::DelayStarted { batch, nodes } => {
+                self.start_delay_batch(batch, nodes);
+            }
+            InternalEvent::DelayProgress { batch, measured } => {
+                self.apply_delay_results(batch, measured);
+            }
+            InternalEvent::DelayFinished(finished) => {
+                self.finish_delay_batch(*finished);
             }
             InternalEvent::ServiceProbe { probe } => {
                 self.snapshots.publish_runtime(|runtime| {

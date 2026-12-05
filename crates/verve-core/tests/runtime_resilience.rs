@@ -95,6 +95,7 @@ impl ProxyKernel for TestKernel {
                 fixed: None,
                 all: vec!["node-a".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         })

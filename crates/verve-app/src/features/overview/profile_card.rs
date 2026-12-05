@@ -312,11 +312,18 @@ impl OverviewView {
                 .and_then(|node| proxies.nodes.get(node))
                 .and_then(|meta| meta.latest_delay_ms);
 
-            let delay_url = if settings.syncable.default_delay_test_url.trim().is_empty() {
-                DEFAULT_DELAY_TEST_URL.to_owned()
-            } else {
-                settings.syncable.default_delay_test_url.clone()
-            };
+            let current_testing = current_now
+                .as_ref()
+                .is_some_and(|node| proxies.delay_testing.contains(node));
+
+            let default_delay_url = settings.syncable.default_delay_test_url.trim();
+            let delay_url = group
+                .effective_test_url(if default_delay_url.is_empty() {
+                    DEFAULT_DELAY_TEST_URL
+                } else {
+                    default_delay_url
+                })
+                .to_owned();
             let delay_timeout = if settings.syncable.default_delay_test_timeout_ms > 0 {
                 Duration::from_millis(settings.syncable.default_delay_test_timeout_ms)
             } else {
@@ -336,7 +343,7 @@ impl OverviewView {
                 symbol_icon(Symbol::SPEED),
             )
             .size(ControlSize::Small)
-            .disabled(probe_target.is_none() || !runtime.kernel_running)
+            .disabled(probe_target.is_none() || !runtime.kernel_running || current_testing)
             .on_activate(move |_, _| {
                 if let Some(node) = probe_target.as_ref() {
                     probe_commands.test_delay(node.clone(), delay_url.clone(), delay_timeout);
@@ -405,7 +412,7 @@ impl OverviewView {
                 .items_center()
                 .gap(px(8.0))
                 .child(div().flex_1().min_w_0().child(outbound_dropdown))
-                .child(LatencyBadge::new(current_delay))
+                .child(LatencyBadge::new(current_delay).testing(current_testing))
                 .child(probe_btn)
         } else if runtime.kernel_running {
             div()

@@ -1,7 +1,7 @@
 //! Pure domain helpers for proxy group filtering, sorting, grid column calculation,
 //! and delay-probe configuration resolution.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
@@ -349,9 +349,15 @@ pub fn proxy_topology_fingerprint(
 }
 
 /// Builds the layout key for the current inputs.
+///
+/// A group sorted by latency keeps its order while any of its members is in `testing`: its
+/// latencies stay out of the key until the test finishes, so streamed results do not reshuffle
+/// the cards mid-test.
+#[allow(clippy::too_many_arguments)]
 pub fn proxy_layout_key(
     groups: &[(usize, &ProxyGroup)],
     nodes: &BTreeMap<String, ProxyNode>,
+    testing: &BTreeSet<String>,
     topology: u64,
     query: &str,
     sort_of: &dyn Fn(&str) -> ProxySortMode,
@@ -362,20 +368,28 @@ pub fn proxy_layout_key(
         .iter()
         .map(|(_, g)| (g.name.as_str(), sort_of(&g.name).id_str()))
         .collect();
-    let latency_members: Vec<(&str, Option<u16>)> = groups
+    let latency_groups: Vec<(&str, Option<Vec<Option<u16>>>)> = groups
         .iter()
         .filter(|(_, g)| sort_of(&g.name) == ProxySortMode::Latency)
-        .flat_map(|(_, g)| g.all.iter())
-        .map(|m| (m.as_str(), nodes.get(m).and_then(|n| n.latest_delay_ms)))
+        .map(|(_, g)| {
+            let under_test = g.all.iter().any(|m| testing.contains(m));
+            let delays = (!under_test).then(|| {
+                g.all
+                    .iter()
+                    .map(|m| nodes.get(m).and_then(|n| n.latest_delay_ms))
+                    .collect()
+            });
+            (g.name.as_str(), delays)
+        })
         .collect();
     let mut collapsed_names: Vec<&String> = collapsed.iter().collect();
     collapsed_names.sort();
     ProxyLayoutKey {
         topology,
-        latency: if latency_members.is_empty() {
+        latency: if latency_groups.is_empty() {
             0
         } else {
-            hash_of(&latency_members)
+            hash_of(&latency_groups)
         },
         query: query.trim().to_owned(),
         sorts: hash_of(&sorts),
@@ -626,6 +640,7 @@ mod tests {
                     "DIRECT".into(),
                 ],
                 hidden: false,
+                test_url: None,
             },
             ProxyGroup {
                 name: "Auto".into(),
@@ -634,6 +649,7 @@ mod tests {
                 fixed: None,
                 all: vec!["JP-Tokyo-01".into(), "HK-01".into()],
                 hidden: false,
+                test_url: None,
             },
         ]
     }
@@ -650,7 +666,14 @@ mod tests {
         let sort_of = |name: &str| sorts.get(name).copied().unwrap_or_default();
         let topology = proxy_topology_fingerprint(&indexed, nodes);
         let key = proxy_layout_key(
-            &indexed, nodes, topology, query, &sort_of, collapsed, columns,
+            &indexed,
+            nodes,
+            &BTreeSet::new(),
+            topology,
+            query,
+            &sort_of,
+            collapsed,
+            columns,
         );
         build_proxy_list_layout(key, &indexed, nodes, &sort_of, collapsed)
     }
@@ -738,6 +761,44 @@ mod tests {
     }
 
     #[test]
+    fn latency_sorted_group_keeps_its_order_while_members_are_tested() {
+        let mut nodes = sample_nodes();
+        let groups = layout_groups();
+        let indexed: Vec<(usize, &ProxyGroup)> = groups.iter().enumerate().collect();
+        let sorts: HashMap<String, ProxySortMode> = [("Proxy".to_owned(), ProxySortMode::Latency)]
+            .into_iter()
+            .collect();
+        let sort_of = |name: &str| sorts.get(name).copied().unwrap_or_default();
+        let topology = proxy_topology_fingerprint(&indexed, &nodes);
+        let key_with = |nodes: &BTreeMap<String, ProxyNode>, testing: &BTreeSet<String>| {
+            proxy_layout_key(
+                &indexed,
+                nodes,
+                testing,
+                topology,
+                "",
+                &sort_of,
+                &HashSet::new(),
+                3,
+            )
+        };
+
+        let testing: BTreeSet<String> = ["HK-01".to_owned()].into_iter().collect();
+        let started = key_with(&nodes, &testing);
+        nodes.get_mut("JP-Tokyo-01").unwrap().latest_delay_ms = Some(1);
+        assert_eq!(
+            key_with(&nodes, &testing),
+            started,
+            "results streamed in mid-test do not re-sort the group"
+        );
+        assert_ne!(
+            key_with(&nodes, &BTreeSet::new()),
+            started,
+            "the group re-sorts once its test finishes"
+        );
+    }
+
+    #[test]
     fn sort_mode_round_trips_and_cycles() {
         assert_eq!(ProxySortMode::Default.next(), ProxySortMode::Latency);
         assert_eq!(ProxySortMode::Latency.next(), ProxySortMode::Name);
@@ -766,6 +827,7 @@ mod tests {
                 fixed: None,
                 all: vec!["hk-01".into()],
                 hidden: true,
+                test_url: None,
             },
             ProxyGroup {
                 name: "♻️ 自动选择".into(),
@@ -774,6 +836,7 @@ mod tests {
                 fixed: None,
                 all: vec!["hk-01".into()],
                 hidden: false,
+                test_url: None,
             },
             ProxyGroup {
                 name: "🚀 节点选择".into(),
@@ -782,6 +845,7 @@ mod tests {
                 fixed: None,
                 all: vec!["♻️ 自动选择".into(), "hk-01".into()],
                 hidden: false,
+                test_url: None,
             },
             ProxyGroup {
                 name: "GLOBAL".into(),
@@ -790,6 +854,7 @@ mod tests {
                 fixed: None,
                 all: vec!["🚀 节点选择".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             },
         ];
 

@@ -95,6 +95,7 @@ impl ProxyKernel for OverviewTestKernel {
                 fixed: None,
                 all: vec!["hk-01".into(), "jp-02".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         })
@@ -262,6 +263,7 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                 fixed: None,
                 all: vec!["hk-01".into()],
                 hidden: true,
+                test_url: None,
             },
             ProxyGroup {
                 name: "AutoBest".into(),
@@ -270,6 +272,7 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                 fixed: None,
                 all: vec!["hk-01".into(), "jp-02".into()],
                 hidden: false,
+                test_url: None,
             },
             ProxyGroup {
                 name: "Proxy".into(),
@@ -278,6 +281,7 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                 fixed: None,
                 all: vec!["hk-01".into(), "jp-02".into(), "us-03".into()],
                 hidden: false,
+                test_url: None,
             },
         ];
         proxies.nodes = nodes;

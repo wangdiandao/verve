@@ -60,7 +60,7 @@ Priority tiers:
 | --- | :---: | --- |
 | Mode switch bar (`Rule` / `Global` / `Direct`) | **P0** | Synced with Overview; clear empty view in `Direct` mode. |
 | Collapsible proxy groups (`Selector` / `URLTest` / `Fallback`) & node selection | **P0** | Responsive auto-column node card grid (no manual 1–5 column setting). |
-| Single-node & group delay testing with color-coded badges | **P0** | Supports unified delay and custom test URL. |
+| Single-node & group delay testing with color-coded badges | **P0** | Supports unified delay, a group's own test URL (`url`) with the settings default as fallback, and results that appear node by node as tests finish. |
 | Inline group tools: filter, sort (Default / Delay / Name), locate active node | **P1** | Clean single toolbar; default case-insensitive fuzzy search (drop `Aa`/`ab`/`.*` pills). |
 | Node protocol & UDP badges | **P1** | Show core protocol + UDP badge; drop XUDP/TFO/MPTCP/SMUX visual noise. |
 | Proxy Providers inspection, health check & refresh | **P1** | Hosted in a slide-over drawer rather than stacked modals. |
@@ -182,7 +182,7 @@ flowchart LR
    - *Footer Status Strip*: Kernel version, mixed port, uptime, restart/start/stop controls, on-demand exit IP button.
 2. **Proxies**:
    - Compact 1-row header: Mode switch + global filter + test all + Proxy Providers sheet button.
-   - Collapsible group sections: Preserves subscription `proxy-groups` declaration order (via `GLOBAL.all`) and filters by proxy mode (hides `GLOBAL` in Rule mode, focuses `GLOBAL` in Global mode, shows direct empty state in Direct mode), with strategy badge, current node & delay, compact per-group sort menu/locate/test actions, and responsive auto-column node card grid (name, protocol + UDP tag, color-coded latency). Groups are flattened into header and node rows rendered by a virtual list, so only visible rows are built; the row layout is cached by topology, search, sort, column count, and collapsed groups, and latency updates only repaint badges.
+   - Collapsible group sections: Preserves subscription `proxy-groups` declaration order (via `GLOBAL.all`) and filters by proxy mode (hides `GLOBAL` in Rule mode, focuses `GLOBAL` in Global mode, shows direct empty state in Direct mode), with strategy badge, current node & delay, compact per-group sort menu/locate/test actions, and responsive auto-column node card grid (name, protocol + UDP tag, color-coded latency). Groups are flattened into header and node rows rendered by a virtual list, so only visible rows are built; the row layout is cached by topology, search, sort, column count, and collapsed groups, and latency updates only repaint badges. Nodes with a test in flight show a pending badge and disable their test buttons, and a group sorted by latency keeps its order until its test finishes.
 3. **Profiles**:
    - Sleek 1-row import bar: URL field + clipboard paste import + `Import` (plus `clash://` / `clash-verge://` deep-link support), with `Update All`, `Global Overrides`, and `New / Import Local` in the 1-row header.
    - Responsive 2-column profile cards (`>= 960px`) with hostname-only URL redaction, click-to-activate, quota bar, expiry, relative update time, refresh button, and `⋯` overflow menu (including **Open Homepage** when `profile-web-page-url` is present).

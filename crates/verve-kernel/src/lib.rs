@@ -187,6 +187,7 @@ mod tests {
                 fixed: None,
                 all: vec!["tokyo-01".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         };
@@ -250,5 +251,32 @@ mod tests {
 
         #[cfg(not(windows))]
         assert!(matches!(endpoint, ControlEndpoint::UnixSocket(_)));
+    }
+
+    #[test]
+    fn group_test_url_falls_back_to_the_default() {
+        let mut group = ProxyGroup {
+            name: "Auto".into(),
+            kind: ProxyGroupKind::UrlTest,
+            now: None,
+            fixed: None,
+            all: Vec::new(),
+            hidden: false,
+            test_url: None,
+        };
+        assert_eq!(group.effective_test_url("http://default"), "http://default");
+        group.test_url = Some("  ".into());
+        assert_eq!(group.effective_test_url("http://default"), "http://default");
+        group.test_url = Some(" https://cp.cloudflare.com/ ".into());
+        assert_eq!(
+            group.effective_test_url("http://default"),
+            "https://cp.cloudflare.com/"
+        );
+
+        let legacy: ProxyGroup = serde_json::from_str(
+            r#"{"name":"P","kind":"Select","now":null,"all":[],"hidden":false}"#,
+        )
+        .expect("snapshots without test_url still deserialize");
+        assert_eq!(legacy.test_url, None);
     }
 }

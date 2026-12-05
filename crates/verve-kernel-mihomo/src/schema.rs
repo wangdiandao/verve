@@ -84,6 +84,8 @@ struct RawProxyEntry {
     all: Option<Vec<String>>,
     #[serde(default)]
     hidden: bool,
+    #[serde(rename = "testUrl", default)]
+    test_url: Option<String>,
     #[serde(default)]
     history: Vec<RawDelayHistory>,
 }
@@ -113,6 +115,7 @@ impl ProxiesResponse {
                     fixed: raw.fixed.filter(|s| !s.is_empty()),
                     all,
                     hidden: raw.hidden,
+                    test_url: normalize_group_test_url(raw.test_url),
                 });
             } else {
                 let latest_delay_ms = raw
@@ -155,6 +158,17 @@ impl ProxiesResponse {
 
         ProxyTopology { groups, nodes }
     }
+}
+
+/// Test URL Mihomo assigns to groups without a `url` option (`C.DefaultTestURL`).
+const MIHOMO_DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// Keeps a group's `testUrl` only when the profile set one. Mihomo reports its built-in default
+/// for automatic groups without a `url` (and omits it for selectors), so the default counts as
+/// unset and the group falls back to Verve's configured test URL.
+fn normalize_group_test_url(raw: Option<String>) -> Option<String> {
+    raw.map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty() && url != MIHOMO_DEFAULT_TEST_URL)
 }
 
 fn group_sort_key<'a>(
@@ -751,6 +765,38 @@ mod tests {
         let tokyo = &topology.nodes["tokyo-01"];
         assert!(!tokyo.alive);
         assert_eq!(tokyo.latest_delay_ms, Some(42));
+    }
+
+    #[test]
+    fn keeps_group_test_url_only_when_profile_sets_one() {
+        let json = r#"{
+            "proxies": {
+                "Custom": {"type": "URLTest", "all": ["a"], "testUrl": " https://cp.cloudflare.com/ "},
+                "Defaulted": {"type": "Fallback", "all": ["a"], "testUrl": "https://www.gstatic.com/generate_204"},
+                "Selector": {"type": "Selector", "all": ["a"], "testUrl": ""},
+                "Legacy": {"type": "Selector", "all": ["a"]},
+                "a": {"type": "Trojan"}
+            }
+        }"#;
+
+        let topology = serde_json::from_str::<ProxiesResponse>(json)
+            .expect("valid proxies JSON")
+            .into_topology();
+        let url_of = |name: &str| {
+            topology
+                .groups
+                .iter()
+                .find(|g| g.name == name)
+                .and_then(|g| g.test_url.clone())
+        };
+
+        assert_eq!(
+            url_of("Custom").as_deref(),
+            Some("https://cp.cloudflare.com/")
+        );
+        assert_eq!(url_of("Defaulted"), None);
+        assert_eq!(url_of("Selector"), None);
+        assert_eq!(url_of("Legacy"), None);
     }
 
     #[test]

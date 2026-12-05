@@ -352,16 +352,28 @@ impl RenderOnce for HealthIndicator {
     }
 }
 
-/// Compact latency pill displaying `"42 ms"` or `"--"` tinted by [`LatencyBand`].
+/// Compact latency pill displaying `"42 ms"` or `"--"` tinted by [`LatencyBand`], or `"…"`
+/// while a test is in flight.
 #[derive(IntoElement)]
 pub struct LatencyBadge {
     delay_ms: Option<u16>,
+    testing: bool,
 }
 
 impl LatencyBadge {
     /// Creates a latency badge for an optional delay measurement in milliseconds.
     pub const fn new(delay_ms: Option<u16>) -> Self {
-        Self { delay_ms }
+        Self {
+            delay_ms,
+            testing: false,
+        }
+    }
+
+    /// Shows the pending state instead of the delay while a latency test is in flight.
+    #[must_use]
+    pub const fn testing(mut self, testing: bool) -> Self {
+        self.testing = testing;
+        self
     }
 
     /// Returns the measured delay in milliseconds, if available.
@@ -369,13 +381,21 @@ impl LatencyBadge {
         self.delay_ms
     }
 
-    /// Returns the resolved [`LatencyBand`] for this badge.
+    /// Returns the resolved [`LatencyBand`] for this badge ([`LatencyBand::Unavailable`] while
+    /// testing).
     pub const fn band(&self) -> LatencyBand {
-        LatencyBand::from_delay_ms(self.delay_ms)
+        if self.testing {
+            LatencyBand::Unavailable
+        } else {
+            LatencyBand::from_delay_ms(self.delay_ms)
+        }
     }
 
-    /// Formats the badge display string (`"<ms> ms"` or `"--"`).
+    /// Formats the badge display string (`"<ms> ms"`, `"--"`, or `"…"` while testing).
     pub fn formatted_text(&self) -> String {
+        if self.testing {
+            return TESTING_TEXT.to_owned();
+        }
         match self.delay_ms {
             Some(ms) => {
                 let mut out = String::with_capacity(8);
@@ -389,12 +409,18 @@ impl LatencyBadge {
 
     /// Formats the badge display text as a [`SharedString`], avoiding heap allocation for `None`.
     pub fn formatted_shared_text(&self) -> SharedString {
+        if self.testing {
+            return SharedString::new_static(TESTING_TEXT);
+        }
         match self.delay_ms {
             Some(_) => self.formatted_text().into(),
             None => SharedString::new_static("--"),
         }
     }
 }
+
+/// Badge text while a latency test is in flight.
+const TESTING_TEXT: &str = "…";
 
 impl RenderOnce for LatencyBadge {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
