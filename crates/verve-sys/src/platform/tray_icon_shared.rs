@@ -21,6 +21,8 @@ const ID_MODE_DIRECT: &str = "verve.tray.mode.direct";
 const ID_SYSTEM_PROXY: &str = "verve.tray.system_proxy";
 const ID_TUN: &str = "verve.tray.tun";
 const ID_RESTART_KERNEL: &str = "verve.tray.restart_kernel";
+/// Tooltip text is truncated to this many characters (Windows `szTip` holds 128 UTF-16 units).
+const TOOLTIP_MAX_CHARS: usize = 120;
 const ID_QUIT: &str = "verve.tray.quit";
 
 struct ActionSink {
@@ -119,6 +121,7 @@ pub(crate) struct TrayObjects {
     last_dynamic: TrayDynamicMenu,
     last_icon_state: TrayIconState,
     last_tooltip: String,
+    tooltip_detail: String,
 }
 
 pub(crate) fn build_tray_objects() -> Result<TrayObjects, SysError> {
@@ -127,6 +130,7 @@ pub(crate) fn build_tray_objects() -> Result<TrayObjects, SysError> {
         proxy_mode: "rule".into(),
         system_proxy_enabled: false,
         tun_enabled: false,
+        kernel_error: false,
         labels: TrayMenuLabels::default(),
     };
     let dynamic = TrayDynamicMenu::default();
@@ -153,6 +157,7 @@ pub(crate) fn build_tray_objects() -> Result<TrayObjects, SysError> {
         last_dynamic: dynamic,
         last_icon_state: TrayIconState::Idle,
         last_tooltip: "Verve".to_owned(),
+        tooltip_detail: String::new(),
     })
 }
 
@@ -216,7 +221,8 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
     let mut next_dynamic_map: HashMap<String, TrayRichAction> = HashMap::new();
     let has_dynamic_sections = !dynamic.profiles.is_empty()
         || dynamic.primary_group.is_some()
-        || dynamic.show_restart_kernel;
+        || dynamic.show_restart_kernel
+        || !dynamic.more.is_empty();
 
     if has_dynamic_sections {
         menu.append(&PredefinedMenuItem::separator())
@@ -277,6 +283,20 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
             .map_err(|err| SysError::Tray(err.to_string()))?;
     }
 
+    if !dynamic.more.is_empty() {
+        let more_submenu = Submenu::new(&dynamic.more_label, true);
+        for (idx, item) in dynamic.more.iter().enumerate() {
+            let item_id = format!("verve.tray.more.{idx}");
+            next_dynamic_map.insert(item_id.clone(), item.action.clone());
+            let entry = MenuItem::with_id(item_id, &item.label, item.enabled, None);
+            more_submenu
+                .append(&entry)
+                .map_err(|err| SysError::Tray(err.to_string()))?;
+        }
+        menu.append(&more_submenu)
+            .map_err(|err| SysError::Tray(err.to_string()))?;
+    }
+
     menu.append_items(&[&PredefinedMenuItem::separator(), &quit])
         .map_err(|err| SysError::Tray(err.to_string()))?;
 
@@ -310,7 +330,23 @@ impl TrayObjects {
             self.last_icon_state = next_icon_state;
         }
 
-        let tooltip = format!(
+        self.last_state = Some(state.clone());
+        self.refresh_tooltip();
+        Ok(())
+    }
+
+    pub(crate) fn apply_tooltip_detail(&mut self, detail: &str) {
+        if self.tooltip_detail != detail {
+            detail.clone_into(&mut self.tooltip_detail);
+            self.refresh_tooltip();
+        }
+    }
+
+    fn refresh_tooltip(&mut self) {
+        let Some(state) = self.last_state.as_ref() else {
+            return;
+        };
+        let mut tooltip = format!(
             "Verve ({}{}{})",
             state.active_mode_label(),
             if state.system_proxy_enabled {
@@ -324,13 +360,15 @@ impl TrayObjects {
                 String::new()
             }
         );
+        if !self.tooltip_detail.is_empty() {
+            tooltip.push('\n');
+            tooltip.push_str(&self.tooltip_detail);
+        }
+        let tooltip: String = tooltip.chars().take(TOOLTIP_MAX_CHARS).collect();
         if tooltip != self.last_tooltip {
             let _ = self.tray_icon.set_tooltip(Some(&tooltip));
             self.last_tooltip = tooltip;
         }
-
-        self.last_state = Some(state.clone());
-        Ok(())
     }
 
     pub(crate) fn apply_dynamic_menu(&mut self, dynamic: &TrayDynamicMenu) -> Result<(), SysError> {

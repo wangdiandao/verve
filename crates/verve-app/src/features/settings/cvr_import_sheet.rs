@@ -32,6 +32,8 @@ pub struct CvrImportSheet {
     plan: Option<CvrImportPlan>,
     selected: BTreeSet<CvrImportPart>,
     scanning: bool,
+    /// Incremented per scan so a slower, older scan never overwrites a newer result.
+    scan_generation: u64,
     applying: bool,
     error: Option<String>,
     report: Option<CvrImportReport>,
@@ -39,7 +41,9 @@ pub struct CvrImportSheet {
 }
 
 impl CvrImportSheet {
-    /// Creates the sheet pre-filled with CVR's default data directory and scans it if present.
+    /// Creates the sheet pre-filled with CVR's default data directory.
+    ///
+    /// Nothing is read until the user presses Scan (or picks a folder).
     pub fn new(commands: CommandDispatcher, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let default_dir = default_cvr_data_dir();
         let initial = default_dir
@@ -53,7 +57,7 @@ impl CvrImportSheet {
                     rust_i18n::t!("settings.maintenance.cvr_import.dir_placeholder").into_owned(),
                 )
         });
-        let mut sheet = Self {
+        Self {
             commands,
             dir_input,
             plan: None,
@@ -62,12 +66,9 @@ impl CvrImportSheet {
             applying: false,
             error: None,
             report: None,
+            scan_generation: 0,
             scroll: ScrollHandle::new(),
-        };
-        if default_dir.is_some_and(|dir| verve_core::looks_like_cvr_dir(&dir)) {
-            sheet.scan(window, cx);
         }
-        sheet
     }
 
     /// Plan read by the last scan, if any.
@@ -123,6 +124,8 @@ impl CvrImportSheet {
         self.scanning = true;
         self.error = None;
         self.report = None;
+        self.scan_generation += 1;
+        let generation = self.scan_generation;
         cx.notify();
         let dir = self.dir(cx);
         let commands = self.commands.clone();
@@ -132,6 +135,9 @@ impl CvrImportSheet {
                 let res = commands.request_plan_cvr_import(dir).await;
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
+                        if generation != this.scan_generation {
+                            return;
+                        }
                         this.scanning = false;
                         match res {
                             Ok(plan) => {

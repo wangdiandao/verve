@@ -31,6 +31,7 @@ static REGISTER_TRAY_CLASS: Once = Once::new();
 enum PendingUpdate {
     State(TrayMenuState),
     Dynamic(TrayDynamicMenu),
+    TooltipDetail(String),
 }
 
 fn wide_null(s: &str) -> Vec<u16> {
@@ -181,10 +182,12 @@ impl NativeTray {
                         };
                         let mut latest_state: Option<TrayMenuState> = None;
                         let mut latest_dynamic: Option<TrayDynamicMenu> = None;
+                        let mut latest_detail: Option<String> = None;
                         for update in drained {
                             match update {
                                 PendingUpdate::State(s) => latest_state = Some(s),
                                 PendingUpdate::Dynamic(d) => latest_dynamic = Some(d),
+                                PendingUpdate::TooltipDetail(t) => latest_detail = Some(t),
                             }
                         }
                         if let Some(state) = latest_state
@@ -196,6 +199,9 @@ impl NativeTray {
                             && let Err(err) = objects.apply_dynamic_menu(&dynamic)
                         {
                             tracing::warn!(error = %err, "failed to update Windows tray dynamic menu");
+                        }
+                        if let Some(detail) = latest_detail {
+                            objects.apply_tooltip_detail(&detail);
                         }
                         continue;
                     }
@@ -239,6 +245,10 @@ impl TrayBackend for NativeTray {
 
     fn update_dynamic_menu(&mut self, menu: &TrayDynamicMenu) -> Result<(), SysError> {
         self.enqueue(PendingUpdate::Dynamic(menu.clone()))
+    }
+
+    fn update_tooltip_detail(&mut self, detail: &str) -> Result<(), SysError> {
+        self.enqueue(PendingUpdate::TooltipDetail(detail.to_owned()))
     }
 }
 

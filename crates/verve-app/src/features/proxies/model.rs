@@ -1,7 +1,7 @@
 //! Pure domain helpers for proxy group filtering, sorting, grid column calculation,
 //! and delay-probe configuration resolution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
@@ -197,6 +197,253 @@ pub(crate) fn resolve_delay_test_timeout(timeout_ms: u64) -> Duration {
     }
 }
 
+/// One row of the virtualized proxies list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyListRow {
+    /// Spacing between two group cards.
+    Gap,
+    /// Group card header; `last` when the card has no node rows below it.
+    Header {
+        /// Index into [`ProxyListLayout::groups`].
+        group: usize,
+        /// Whether this header closes the card (collapsed or no matching members).
+        last: bool,
+    },
+    /// Up to `columns` node cards of one group: `members[start..end]`.
+    Nodes {
+        /// Index into [`ProxyListLayout::groups`].
+        group: usize,
+        /// First member index (inclusive) within the group's arranged members.
+        start: usize,
+        /// Last member index (exclusive).
+        end: usize,
+        /// Whether this row closes the card.
+        last: bool,
+    },
+}
+
+/// Height in pixels of a [`ProxyListRow::Gap`] row.
+pub const PROXY_GAP_ROW_HEIGHT: f32 = 12.0;
+/// Height in pixels of a [`ProxyListRow::Header`] row.
+pub const PROXY_HEADER_ROW_HEIGHT: f32 = 52.0;
+/// Height in pixels of a node card.
+pub const PROXY_NODE_CARD_HEIGHT: f32 = 66.0;
+/// Height in pixels of a [`ProxyListRow::Nodes`] row (card plus spacing below it).
+pub const PROXY_NODE_ROW_HEIGHT: f32 = PROXY_NODE_CARD_HEIGHT + 8.0;
+/// Extra bottom padding of the row that closes a group card.
+pub const PROXY_CARD_BOTTOM_PADDING: f32 = 6.0;
+
+impl ProxyListRow {
+    /// Fixed pixel height of this row, required by the virtual list.
+    pub fn height(self) -> f32 {
+        match self {
+            Self::Gap => PROXY_GAP_ROW_HEIGHT,
+            Self::Header { .. } => PROXY_HEADER_ROW_HEIGHT,
+            Self::Nodes { last, .. } => {
+                PROXY_NODE_ROW_HEIGHT + if last { PROXY_CARD_BOTTOM_PADDING } else { 0.0 }
+            }
+        }
+    }
+}
+
+/// A visible group with its filtered and sorted members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrangedGroup {
+    /// Index of the group in `ProxiesSlice::groups` (stable while the topology is unchanged).
+    pub source_index: usize,
+    /// Display position among the visible groups, used for stable element IDs.
+    pub display_index: usize,
+    /// Group name.
+    pub name: String,
+    /// Members after search filtering and sorting.
+    pub members: Vec<String>,
+    /// Number of members before filtering.
+    pub total: usize,
+}
+
+/// Inputs that decide the list layout; when unchanged the cached rows are reused and only
+/// live values (selected node, pinned node, latency badges) are re-read at render time.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProxyLayoutKey {
+    /// Fingerprint of the visible groups' names, members, and member protocol / UDP flags.
+    pub topology: u64,
+    /// Fingerprint of member latencies, only for groups sorted by latency (`0` otherwise).
+    pub latency: u64,
+    /// Trimmed search query.
+    pub query: String,
+    /// Fingerprint of per-group sort modes.
+    pub sorts: u64,
+    /// Fingerprint of collapsed group names.
+    pub collapsed: u64,
+    /// Node columns per row.
+    pub columns: usize,
+}
+
+/// Flattened rows of the proxies list, cached by [`ProxyLayoutKey`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProxyListLayout {
+    /// Key the layout was built for.
+    pub key: ProxyLayoutKey,
+    /// Groups with arranged members, in display order (groups hidden by search are omitted).
+    pub groups: Vec<ArrangedGroup>,
+    /// Flattened rows.
+    pub rows: Vec<ProxyListRow>,
+}
+
+impl ProxyListLayout {
+    /// Pixel heights of every row, in order.
+    pub fn row_heights(&self) -> Vec<f32> {
+        self.rows.iter().map(|row| row.height()).collect()
+    }
+
+    /// Row index showing `member` of the group named `group`, or the group header when the
+    /// member is not shown (collapsed or filtered out).
+    pub fn row_of(&self, group: &str, member: Option<&str>) -> Option<usize> {
+        let group_ix = self.groups.iter().position(|g| g.name == group)?;
+        let member_ix =
+            member.and_then(|m| self.groups[group_ix].members.iter().position(|n| n == m));
+        self.rows
+            .iter()
+            .position(|row| match (*row, member_ix) {
+                (
+                    ProxyListRow::Nodes {
+                        group, start, end, ..
+                    },
+                    Some(ix),
+                ) => group == group_ix && (start..end).contains(&ix),
+                _ => false,
+            })
+            .or_else(|| {
+                self.rows.iter().position(
+                    |row| matches!(*row, ProxyListRow::Header { group, .. } if group == group_ix),
+                )
+            })
+    }
+}
+
+fn hash_of(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+}
+
+/// Fingerprint of everything in `groups` / `nodes` that affects row layout, excluding live
+/// values (selected node, pinned node, latency) so delay updates never rebuild the rows.
+pub fn proxy_topology_fingerprint(
+    groups: &[(usize, &ProxyGroup)],
+    nodes: &BTreeMap<String, ProxyNode>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    for (index, group) in groups {
+        index.hash(&mut hasher);
+        group.name.hash(&mut hasher);
+        group.all.hash(&mut hasher);
+        for member in &group.all {
+            if let Some(node) = nodes.get(member) {
+                node.protocol.hash(&mut hasher);
+                node.udp.hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// Builds the layout key for the current inputs.
+pub fn proxy_layout_key(
+    groups: &[(usize, &ProxyGroup)],
+    nodes: &BTreeMap<String, ProxyNode>,
+    topology: u64,
+    query: &str,
+    sort_of: &dyn Fn(&str) -> ProxySortMode,
+    collapsed: &HashSet<String>,
+    columns: usize,
+) -> ProxyLayoutKey {
+    let sorts: Vec<(&str, &str)> = groups
+        .iter()
+        .map(|(_, g)| (g.name.as_str(), sort_of(&g.name).id_str()))
+        .collect();
+    let latency_members: Vec<(&str, Option<u16>)> = groups
+        .iter()
+        .filter(|(_, g)| sort_of(&g.name) == ProxySortMode::Latency)
+        .flat_map(|(_, g)| g.all.iter())
+        .map(|m| (m.as_str(), nodes.get(m).and_then(|n| n.latest_delay_ms)))
+        .collect();
+    let mut collapsed_names: Vec<&String> = collapsed.iter().collect();
+    collapsed_names.sort();
+    ProxyLayoutKey {
+        topology,
+        latency: if latency_members.is_empty() {
+            0
+        } else {
+            hash_of(&latency_members)
+        },
+        query: query.trim().to_owned(),
+        sorts: hash_of(&sorts),
+        collapsed: hash_of(&collapsed_names),
+        columns: columns.max(1),
+    }
+}
+
+/// Flattens visible groups into gap / header / node rows of `key.columns` cards.
+///
+/// While a search is active, groups without matching members are left out.
+pub fn build_proxy_list_layout(
+    key: ProxyLayoutKey,
+    groups: &[(usize, &ProxyGroup)],
+    nodes: &BTreeMap<String, ProxyNode>,
+    sort_of: &dyn Fn(&str) -> ProxySortMode,
+    collapsed: &HashSet<String>,
+) -> ProxyListLayout {
+    let columns = key.columns.max(1);
+    let searching = !key.query.is_empty();
+    let mut arranged = Vec::with_capacity(groups.len());
+    let mut rows = Vec::new();
+    for (display_index, (source_index, group)) in groups.iter().enumerate() {
+        let filtered = filter_group_members(&group.all, nodes, &key.query);
+        if searching && filtered.is_empty() {
+            continue;
+        }
+        let members: Vec<String> = sort_group_members(filtered, nodes, sort_of(&group.name))
+            .into_iter()
+            .cloned()
+            .collect();
+        let group_ix = arranged.len();
+        if group_ix > 0 {
+            rows.push(ProxyListRow::Gap);
+        }
+        let expanded = !collapsed.contains(&group.name) && !members.is_empty();
+        rows.push(ProxyListRow::Header {
+            group: group_ix,
+            last: !expanded,
+        });
+        if expanded {
+            let mut start = 0;
+            while start < members.len() {
+                let end = (start + columns).min(members.len());
+                rows.push(ProxyListRow::Nodes {
+                    group: group_ix,
+                    start,
+                    end,
+                    last: end == members.len(),
+                });
+                start = end;
+            }
+        }
+        arranged.push(ArrangedGroup {
+            source_index: *source_index,
+            display_index,
+            name: group.name.clone(),
+            total: group.all.len(),
+            members,
+        });
+    }
+    ProxyListLayout {
+        key,
+        groups: arranged,
+        rows,
+    }
+}
+
 pub(super) fn localized_group_kind(kind: &ProxyGroupKind) -> String {
     match kind {
         ProxyGroupKind::Select => rust_i18n::t!("proxies.kind.select").into_owned(),
@@ -213,6 +460,7 @@ pub(super) fn localized_group_kind(kind: &ProxyGroupKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use verve_core::kernel::ProxyMode;
 
     fn sample_nodes() -> BTreeMap<String, ProxyNode> {
@@ -361,6 +609,132 @@ mod tests {
             resolve_delay_test_timeout(2500),
             Duration::from_millis(2500)
         );
+    }
+
+    fn layout_groups() -> Vec<ProxyGroup> {
+        vec![
+            ProxyGroup {
+                name: "Proxy".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("HK-01".into()),
+                fixed: None,
+                all: vec![
+                    "HK-01".into(),
+                    "us-west-02".into(),
+                    "JP-Tokyo-01".into(),
+                    "SG-Untested".into(),
+                    "DIRECT".into(),
+                ],
+                hidden: false,
+            },
+            ProxyGroup {
+                name: "Auto".into(),
+                kind: ProxyGroupKind::UrlTest,
+                now: Some("JP-Tokyo-01".into()),
+                fixed: None,
+                all: vec!["JP-Tokyo-01".into(), "HK-01".into()],
+                hidden: false,
+            },
+        ]
+    }
+
+    fn build(
+        groups: &[ProxyGroup],
+        nodes: &BTreeMap<String, ProxyNode>,
+        query: &str,
+        sorts: &HashMap<String, ProxySortMode>,
+        collapsed: &HashSet<String>,
+        columns: usize,
+    ) -> ProxyListLayout {
+        let indexed: Vec<(usize, &ProxyGroup)> = groups.iter().enumerate().collect();
+        let sort_of = |name: &str| sorts.get(name).copied().unwrap_or_default();
+        let topology = proxy_topology_fingerprint(&indexed, nodes);
+        let key = proxy_layout_key(
+            &indexed, nodes, topology, query, &sort_of, collapsed, columns,
+        );
+        build_proxy_list_layout(key, &indexed, nodes, &sort_of, collapsed)
+    }
+
+    #[test]
+    fn layout_flattens_groups_into_header_and_node_rows() {
+        let nodes = sample_nodes();
+        let groups = layout_groups();
+        let layout = build(&groups, &nodes, "", &HashMap::new(), &HashSet::new(), 2);
+        let header = |group, last| ProxyListRow::Header { group, last };
+        let row = |group, start, end, last| ProxyListRow::Nodes {
+            group,
+            start,
+            end,
+            last,
+        };
+        assert_eq!(
+            layout.rows,
+            vec![
+                header(0, false),
+                row(0, 0, 2, false),
+                row(0, 2, 4, false),
+                row(0, 4, 5, true),
+                ProxyListRow::Gap,
+                header(1, false),
+                row(1, 0, 2, true),
+            ]
+        );
+        assert_eq!(layout.row_of("Proxy", Some("DIRECT")), Some(3));
+        assert_eq!(layout.row_of("Auto", None), Some(5));
+        let heights = layout.row_heights();
+        assert_eq!(heights[0], PROXY_HEADER_ROW_HEIGHT);
+        assert_eq!(
+            heights[3],
+            PROXY_NODE_ROW_HEIGHT + PROXY_CARD_BOTTOM_PADDING
+        );
+
+        // Collapsing closes the card at its header; searching hides groups without matches.
+        let collapsed: HashSet<String> = ["Proxy".to_owned()].into_iter().collect();
+        let layout = build(&groups, &nodes, "", &HashMap::new(), &collapsed, 3);
+        assert_eq!(layout.rows[0], header(0, true));
+        assert_eq!(layout.row_of("Proxy", Some("HK-01")), Some(0));
+        let layout = build(
+            &groups,
+            &nodes,
+            "trojan",
+            &HashMap::new(),
+            &HashSet::new(),
+            3,
+        );
+        assert_eq!(layout.groups.len(), 1);
+        assert_eq!(layout.groups[0].members, ["us-west-02"]);
+        assert_eq!(layout.groups[0].total, 5);
+    }
+
+    #[test]
+    fn delay_updates_keep_the_layout_key_unless_sorted_by_latency() {
+        let mut nodes = sample_nodes();
+        let groups = layout_groups();
+        let before = build(&groups, &nodes, "", &HashMap::new(), &HashSet::new(), 3);
+        nodes.get_mut("HK-01").unwrap().latest_delay_ms = Some(999);
+        let after = build(&groups, &nodes, "", &HashMap::new(), &HashSet::new(), 3);
+        assert_eq!(before.key, after.key, "latency changes only patch badges");
+
+        let sorts: HashMap<String, ProxySortMode> = [("Proxy".to_owned(), ProxySortMode::Latency)]
+            .into_iter()
+            .collect();
+        let sorted = build(&groups, &nodes, "", &sorts, &HashSet::new(), 3);
+        nodes.get_mut("HK-01").unwrap().latest_delay_ms = Some(1);
+        let resorted = build(&groups, &nodes, "", &sorts, &HashSet::new(), 3);
+        assert_ne!(
+            sorted.key, resorted.key,
+            "latency sort re-arranges on delay change"
+        );
+        assert_eq!(resorted.groups[0].members[0], "HK-01");
+
+        let mut grown = groups.clone();
+        grown[1].all.push("SG-Untested".into());
+        let changed = build(&grown, &nodes, "", &HashMap::new(), &HashSet::new(), 3);
+        assert_ne!(changed.key.topology, after.key.topology);
+        let mut selected = groups.clone();
+        selected[0].now = Some("DIRECT".into());
+        let reselected = build(&selected, &nodes, "", &HashMap::new(), &HashSet::new(), 3);
+        assert_eq!(reselected.key, after.key, "selection is read live");
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub enum TrayIconState {
     SystemProxy,
     /// TUN virtual interface active.
     Tun,
+    /// The kernel stopped with an error.
+    Error,
 }
 
 /// Localized text labels for OS system tray menu items.
@@ -66,6 +68,9 @@ pub struct TrayMenuState {
     pub system_proxy_enabled: bool,
     /// Whether TUN mode is enabled.
     pub tun_enabled: bool,
+    /// Whether the kernel is down because of an error (shown with the error icon).
+    #[serde(default)]
+    pub kernel_error: bool,
     /// Localized labels rendered into the OS tray context menu.
     #[serde(default)]
     pub labels: TrayMenuLabels,
@@ -74,7 +79,9 @@ pub struct TrayMenuState {
 impl TrayMenuState {
     /// Derives the corresponding [`TrayIconState`] from the active proxy/TUN flags.
     pub fn icon_state(&self) -> TrayIconState {
-        if self.tun_enabled {
+        if self.kernel_error {
+            TrayIconState::Error
+        } else if self.tun_enabled {
             TrayIconState::Tun
         } else if self.system_proxy_enabled {
             TrayIconState::SystemProxy
@@ -128,6 +135,17 @@ pub struct TrayOutboundGroup {
     pub nodes: Vec<TrayOutboundNodeItem>,
 }
 
+/// One entry of the tray's `More` submenu, mapped to a [`TrayRichAction`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayMoreItem {
+    /// Action emitted when the entry is clicked.
+    pub action: TrayRichAction,
+    /// Localized label.
+    pub label: String,
+    /// Whether the entry can be clicked (for example `false` without a remote active profile).
+    pub enabled: bool,
+}
+
 /// Optional dynamic tray menu sections (Profiles submenu, Primary Outbound submenu, Restart Kernel).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -144,6 +162,10 @@ pub struct TrayDynamicMenu {
     pub restart_kernel_label: String,
     /// Whether to display the `Restart Kernel` item in the tray menu.
     pub show_restart_kernel: bool,
+    /// Localized label of the `More` submenu.
+    pub more_label: String,
+    /// Entries of the `More` submenu (hidden when empty).
+    pub more: Vec<TrayMoreItem>,
 }
 
 impl Default for TrayDynamicMenu {
@@ -155,6 +177,8 @@ impl Default for TrayDynamicMenu {
             outbound_label: "Outbound".into(),
             restart_kernel_label: "Restart Kernel".into(),
             show_restart_kernel: false,
+            more_label: "More".into(),
+            more: Vec::new(),
         }
     }
 }
@@ -192,54 +216,96 @@ pub enum TrayRichAction {
     },
     /// Restart the managed proxy kernel from the tray.
     RestartKernel,
+    /// Close every active connection.
+    CloseAllConnections,
+    /// Copy the terminal proxy environment command for the platform's default shell.
+    CopyTerminalProxyCommand,
+    /// Open Verve's data directory in the file manager.
+    OpenDataDir,
+    /// Open Verve's logs directory in the file manager.
+    OpenLogsDir,
+    /// Update the active remote profile from its subscription URL.
+    UpdateActiveProfile,
+    /// Update every remote profile.
+    UpdateAllProfiles,
 }
 
 /// Pure-Rust procedural anti-aliased RGBA badge renderer for the system tray icon.
 ///
 /// Produces `size * size * 4` RGBA bytes with distinct foreground and accent colors per [`TrayIconState`].
+///
+/// The glyph follows the app icon (`assets/verve-icon.svg`): a rounded square with a white
+/// `V`. The square is grey when idle, teal (the brand color) with system proxy, blue with TUN,
+/// and red when the kernel stopped with an error.
 pub fn render_tray_icon_rgba(state: TrayIconState, size: u32) -> Vec<u8> {
     if size == 0 {
         return Vec::new();
     }
 
-    let (outer_rgb, inner_rgb) = match state {
-        TrayIconState::Idle => ([115u8, 125, 140], [215u8, 222, 232]),
-        TrayIconState::SystemProxy => ([16u8, 163, 127], [224u8, 252, 244]),
-        TrayIconState::Tun => ([59u8, 130, 246], [224u8, 240, 255]),
+    let background: [u8; 3] = match state {
+        TrayIconState::Idle => [112, 122, 136],
+        TrayIconState::SystemProxy => [0, 137, 123],
+        TrayIconState::Tun => [37, 99, 235],
+        TrayIconState::Error => [220, 38, 38],
     };
+    let glyph: [u8; 3] = [255, 255, 255];
 
+    let s = size as f32;
     let dim = size as usize;
     let mut rgba = vec![0u8; dim * dim * 4];
-    let center = (size as f32 - 1.0) * 0.5;
-    let outer_radius = (size as f32) * 0.43;
-    let inner_radius = (size as f32) * 0.17;
+    let inset = s * 0.04;
+    let radius = s * 0.24;
+    let half = s * 0.5 - inset;
+    // `V` stroke: two segments meeting at the bottom center.
+    let stroke = s * 0.075;
+    let (left, right, bottom) = (
+        (s * 0.28, s * 0.29),
+        (s * 0.72, s * 0.29),
+        (s * 0.5, s * 0.73),
+    );
 
     for y in 0..size {
         for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            let outer_cov = (outer_radius + 0.5 - dist).clamp(0.0, 1.0);
-            if outer_cov <= 0.0 {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            // Signed distance to the rounded square.
+            let qx = (px - s * 0.5).abs() - (half - radius);
+            let qy = (py - s * 0.5).abs() - (half - radius);
+            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+            let dist = outside + qx.max(qy).min(0.0) - radius;
+            let cover = (0.5 - dist).clamp(0.0, 1.0);
+            if cover <= 0.0 {
                 continue;
             }
-
-            let inner_cov = (inner_radius + 0.5 - dist).clamp(0.0, 1.0);
-            let r = lerp_channel(outer_rgb[0], inner_rgb[0], inner_cov);
-            let g = lerp_channel(outer_rgb[1], inner_rgb[1], inner_cov);
-            let b = lerp_channel(outer_rgb[2], inner_rgb[2], inner_cov);
-            let a = (outer_cov * 255.0).round() as u8;
+            let stroke_dist = segment_distance((px, py), left, bottom).min(segment_distance(
+                (px, py),
+                right,
+                bottom,
+            ));
+            let glyph_cover = (stroke + 0.5 - stroke_dist).clamp(0.0, 1.0);
 
             let idx = ((y as usize) * dim + (x as usize)) * 4;
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
+            rgba[idx] = lerp_channel(background[0], glyph[0], glyph_cover);
+            rgba[idx + 1] = lerp_channel(background[1], glyph[1], glyph_cover);
+            rgba[idx + 2] = lerp_channel(background[2], glyph[2], glyph_cover);
+            rgba[idx + 3] = (cover * 255.0).round() as u8;
         }
     }
 
     rgba
+}
+
+fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (abx, aby) = (b.0 - a.0, b.1 - a.1);
+    let (apx, apy) = (p.0 - a.0, p.1 - a.1);
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 0.0 {
+        ((apx * abx + apy * aby) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (dx, dy) = (apx - abx * t, apy - aby * t);
+    (dx * dx + dy * dy).sqrt()
 }
 
 fn lerp_channel(a: u8, b: u8, t: f32) -> u8 {
@@ -252,8 +318,14 @@ pub trait TrayBackend: Send {
     /// Updates the tray icon and core context menu to reflect `state`.
     fn update_state(&mut self, state: &TrayMenuState) -> Result<(), SysError>;
 
-    /// Updates optional dynamic tray submenus (Profiles, Primary Outbound, Restart Kernel).
+    /// Updates optional dynamic tray submenus (Profiles, Primary Outbound, More).
     fn update_dynamic_menu(&mut self, _menu: &TrayDynamicMenu) -> Result<(), SysError> {
+        Ok(())
+    }
+
+    /// Updates the extra tooltip line (for example the current up/down speed) shown below the
+    /// mode summary. Cheap: it never rebuilds the context menu.
+    fn update_tooltip_detail(&mut self, _detail: &str) -> Result<(), SysError> {
         Ok(())
     }
 }
@@ -263,6 +335,7 @@ pub trait TrayBackend: Send {
 pub struct HeadlessTrayBackend {
     history: Vec<TrayMenuState>,
     dynamic_history: Vec<TrayDynamicMenu>,
+    tooltip_details: Vec<String>,
     action_tx: mpsc::UnboundedSender<TrayAction>,
     rich_tx: Option<mpsc::UnboundedSender<TrayRichAction>>,
 }
@@ -279,6 +352,7 @@ impl HeadlessTrayBackend {
         Self {
             history: Vec::new(),
             dynamic_history: Vec::new(),
+            tooltip_details: Vec::new(),
             action_tx,
             rich_tx: None,
         }
@@ -292,6 +366,7 @@ impl HeadlessTrayBackend {
         Self {
             history: Vec::new(),
             dynamic_history: Vec::new(),
+            tooltip_details: Vec::new(),
             action_tx,
             rich_tx: Some(rich_tx),
         }
@@ -338,6 +413,11 @@ impl HeadlessTrayBackend {
     pub fn latest_dynamic_menu(&self) -> Option<&TrayDynamicMenu> {
         self.dynamic_history.last()
     }
+
+    /// Returns every tooltip detail line passed to [`TrayBackend::update_tooltip_detail`].
+    pub fn tooltip_details(&self) -> &[String] {
+        &self.tooltip_details
+    }
 }
 
 impl TrayBackend for HeadlessTrayBackend {
@@ -348,6 +428,11 @@ impl TrayBackend for HeadlessTrayBackend {
 
     fn update_dynamic_menu(&mut self, menu: &TrayDynamicMenu) -> Result<(), SysError> {
         self.dynamic_history.push(menu.clone());
+        Ok(())
+    }
+
+    fn update_tooltip_detail(&mut self, detail: &str) -> Result<(), SysError> {
+        self.tooltip_details.push(detail.to_owned());
         Ok(())
     }
 }
@@ -428,6 +513,9 @@ mod tests {
         let idle = render_tray_icon_rgba(TrayIconState::Idle, 32);
         let sys_proxy = render_tray_icon_rgba(TrayIconState::SystemProxy, 32);
         let tun = render_tray_icon_rgba(TrayIconState::Tun, 32);
+        let error = render_tray_icon_rgba(TrayIconState::Error, 32);
+        assert_ne!(error, idle);
+        assert_ne!(error, tun);
 
         assert_eq!(idle.len(), 32 * 32 * 4);
         assert_eq!(sys_proxy.len(), 32 * 32 * 4);
@@ -517,6 +605,17 @@ mod tests {
     }
 
     #[test]
+    fn kernel_error_takes_priority_over_takeover_icons() {
+        let state = TrayMenuState {
+            tun_enabled: true,
+            system_proxy_enabled: true,
+            kernel_error: true,
+            ..Default::default()
+        };
+        assert_eq!(state.icon_state(), TrayIconState::Error);
+    }
+
+    #[test]
     fn tray_menu_state_derives_idle_when_no_takeover_enabled() {
         let state = TrayMenuState {
             window_visible: true,
@@ -546,6 +645,7 @@ mod tests {
             proxy_mode: "global".into(),
             system_proxy_enabled: false,
             tun_enabled: true,
+            kernel_error: false,
             labels,
         };
         assert_eq!(state.active_mode_label(), "模式：全局");
