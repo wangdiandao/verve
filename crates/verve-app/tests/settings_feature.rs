@@ -1446,3 +1446,184 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
         handle.shutdown().await.unwrap();
     });
 }
+
+/// Writes a minimal hand-made Clash Verge Rev data directory.
+fn write_cvr_fixture(dir: &Path) {
+    let profiles = dir.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        dir.join("profiles.yaml"),
+        "current: Llocal000001\nitems:\n  - { uid: Llocal000001, type: local, name: CVR Local, file: Llocal000001.yaml }\n  - { uid: Merge, type: merge, name: Global Merge, file: Merge.yaml }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("Llocal000001.yaml"),
+        "proxies: []\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("Merge.yaml"),
+        "profile:\n  store-selected: true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("verge.yaml"),
+        "theme_mode: dark\nenable_tun_mode: true\n",
+    )
+    .unwrap();
+}
+
+#[gpui::test]
+fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
+    use verve_app::features::settings::CvrImportSheet;
+    use verve_core::CvrImportPart;
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cvr = tempfile::tempdir().expect("cvr tempdir");
+    write_cvr_fixture(cvr.path());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            ConfigManager::open(dir.path()).expect("config manager"),
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-cvr-import"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        verve_editor::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
+    let sheet_slot: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let sheet_slot_init = Rc::clone(&sheet_slot);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let window = cx
+        .update(|cx| {
+            let opts = window_options_with_size(1100.0, 900.0, cx);
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+                let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
+                let sheet_host = shell.read(cx).sheet_host().clone();
+                let confirm_host = shell.read(cx).confirm_host().clone();
+                let modal_host = shell.read(cx).modal_host().clone();
+                let settings = cx.new(|cx| {
+                    SettingsView::with_category(
+                        store_c.clone(),
+                        cmds_c.clone(),
+                        shell_handle,
+                        SettingsCategory::Maintenance,
+                        cx,
+                    )
+                });
+                *view_slot_init.borrow_mut() = Some(settings.clone());
+                *sheet_slot_init.borrow_mut() = Some(sheet_host.clone());
+                cx.new(|_| SettingsTestHost {
+                    settings,
+                    sheet_host,
+                    confirm_host,
+                    modal_host,
+                })
+            })
+        })
+        .expect("open settings test window");
+    let sheet_host = sheet_slot.borrow().clone().expect("sheet host");
+
+    // The Data & Maintenance card opens the scoped import sheet.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, "settings-cvr-import-open", cx);
+        let _ = window.draw(cx);
+        assert!(sheet_host.read(cx).is_open(cx));
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .unwrap();
+
+    let sheet_slot: Rc<RefCell<Option<Entity<CvrImportSheet>>>> = Rc::new(RefCell::new(None));
+    cx.update_window(window.into(), |_, window, cx| {
+        let sheet = cx.new(|cx| CvrImportSheet::new(commands.clone(), window, cx));
+        sheet.update(cx, |sheet, cx| {
+            sheet.set_dir(&cvr.path().to_string_lossy(), window, cx);
+            sheet.scan(window, cx);
+        });
+        *sheet_slot.borrow_mut() = Some(sheet);
+    })
+    .unwrap();
+    let sheet = sheet_slot.borrow().clone().expect("sheet");
+
+    wait_until(cx, Duration::from_secs(5), "CVR plan scanned", |cx| {
+        cx.read(|cx| sheet.read(cx).plan().is_some())
+    });
+    cx.read(|cx| {
+        let sheet = sheet.read(cx);
+        let plan = sheet.plan().unwrap();
+        assert_eq!(plan.profiles.len(), 1);
+        assert!(sheet.selected_parts().contains(&CvrImportPart::Profiles));
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| verve_app::features::settings::cvr_import_note_text(n).contains("TUN")),
+            "switch note is localized: {:?}",
+            plan.notes
+        );
+    });
+
+    // Import only the profiles.
+    cx.update_window(window.into(), |_, window, cx| {
+        sheet.update(cx, |sheet, cx| {
+            for part in CvrImportPart::ALL {
+                sheet.set_part_selected(part, part == CvrImportPart::Profiles, cx);
+            }
+            sheet.apply(window, cx);
+        });
+    })
+    .unwrap();
+    wait_until(cx, Duration::from_secs(5), "CVR import applied", |cx| {
+        cx.read(|cx| sheet.read(cx).report().is_some())
+    });
+    cx.read(|cx| {
+        let report = sheet.read(cx).report().unwrap().clone();
+        assert_eq!(report.applied, [CvrImportPart::Profiles]);
+        assert!(report.backup_dir.is_dir());
+        let settings = store.read(cx).settings().syncable.clone();
+        assert_eq!(settings.profiles.len(), 1);
+        assert_eq!(settings.profiles[0].name, "CVR Local");
+        assert_eq!(settings.theme_mode, "system", "unselected parts untouched");
+        assert!(!settings.global_merge_enabled);
+    });
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

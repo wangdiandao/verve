@@ -1,6 +1,7 @@
 //! Settings feature slice: sleek top horizontal 4-category tab bar and modular per-category
 //! sections for Network & Takeover, Kernel & Overrides, General & Appearance, and Data & Maintenance.
 
+mod cvr_import_sheet;
 mod diagnostics_sheet;
 mod dns_sheet;
 mod general;
@@ -21,6 +22,7 @@ use verve_ui_kit::{
     build_material_theme, theme_tokens,
 };
 
+pub use cvr_import_sheet::{CvrImportSheet, note_text as cvr_import_note_text};
 pub use diagnostics_sheet::{DiagnosticPreviewSheet, DiagnosticSection};
 pub use dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};
 pub use maintenance::{LocalBackupSheet, WebDavConfigSheet};

@@ -1413,6 +1413,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(12.0))
             .child(self.render_backup_and_sync_row(&settings, cx))
+            .child(self.render_cvr_import_card(cx))
             .child(self.render_logs_and_directories_card(&settings, cx))
             .child(self.render_diagnostics_card(cx))
             .child(self.render_about_card(&settings, cx))

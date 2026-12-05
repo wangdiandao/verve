@@ -82,6 +82,78 @@ pub struct DeepLinkImportRequest {
     pub name: Option<String>,
 }
 
+/// Network route used to download a remote subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FetchRoute {
+    /// Direct connection that ignores every proxy (including environment variables).
+    Direct,
+    /// Through the running Mihomo kernel's local mixed port.
+    KernelProxy,
+    /// Through the proxy currently configured in the operating system.
+    SystemProxy,
+}
+
+impl FetchRoute {
+    /// Fallback order tried after the remembered and preferred routes.
+    pub const FALLBACK: [Self; 3] = [Self::Direct, Self::KernelProxy, Self::SystemProxy];
+
+    /// Stable lowercase label used in logs and aggregated error messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::KernelProxy => "kernel proxy",
+            Self::SystemProxy => "system proxy",
+        }
+    }
+}
+
+impl std::fmt::Display for FetchRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Proxy `Basic` credentials taken from the first `authentication` entry of the running config.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxyCredentials {
+    /// Proxy user name.
+    pub username: String,
+    /// Proxy password.
+    pub password: String,
+}
+
+impl std::fmt::Debug for ProxyCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyCredentials")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProxyCredentials {
+    /// Parses the first `user:password` entry of a Mihomo `authentication` list from `yaml`.
+    ///
+    /// Returns `None` when the document has no usable `authentication` entry. The document is only
+    /// parsed when it mentions `authentication`, so large runtime configs stay cheap to inspect.
+    pub fn from_config_yaml(yaml: &str) -> Option<Self> {
+        if !yaml.contains("authentication") {
+            return None;
+        }
+        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).ok()?;
+        doc.get("authentication")?
+            .as_sequence()?
+            .iter()
+            .filter_map(serde_yaml_ng::Value::as_str)
+            .find_map(|entry| {
+                let (user, pass) = entry.split_once(':')?;
+                (!user.is_empty()).then(|| Self {
+                    username: user.to_owned(),
+                    password: pass.to_owned(),
+                })
+            })
+    }
+}
+
 /// HTTP request options applied when downloading a remote subscription profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchOptions {
@@ -89,6 +161,10 @@ pub struct FetchOptions {
     pub use_proxy: bool,
     /// Local HTTP/mixed proxy port used when `use_proxy` is `true`.
     pub proxy_port: u16,
+    /// Proxy credentials sent to the local Verve proxy when `use_proxy` is `true`.
+    pub proxy_auth: Option<ProxyCredentials>,
+    /// OS proxy URL (`http://host:port`) used when `use_proxy` is `false`; `None` connects directly.
+    pub system_proxy: Option<String>,
     /// Optional custom `User-Agent` header overriding the default Verve agent string.
     pub user_agent: Option<String>,
     /// Maximum HTTP request duration before timing out.
@@ -100,8 +176,23 @@ impl Default for FetchOptions {
         Self {
             use_proxy: false,
             proxy_port: 7897,
+            proxy_auth: None,
+            system_proxy: None,
             user_agent: None,
             timeout: SUBSCRIPTION_TIMEOUT,
+        }
+    }
+}
+
+impl FetchOptions {
+    /// Route these options select: kernel proxy, OS proxy, or a direct connection.
+    pub fn route(&self) -> FetchRoute {
+        if self.use_proxy {
+            FetchRoute::KernelProxy
+        } else if self.system_proxy.is_some() {
+            FetchRoute::SystemProxy
+        } else {
+            FetchRoute::Direct
         }
     }
 }
@@ -180,22 +271,31 @@ impl ReqwestSubscriptionFetcher {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        if !options.use_proxy && custom_ua.is_none() && options.timeout == SUBSCRIPTION_TIMEOUT {
+        if options.route() == FetchRoute::Direct
+            && custom_ua.is_none()
+            && options.timeout == SUBSCRIPTION_TIMEOUT
+        {
             return Ok(self.default_client().clone());
         }
 
         let mut builder = reqwest::Client::builder()
             .timeout(options.timeout)
-            .user_agent(custom_ua.unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT));
+            .user_agent(custom_ua.unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT))
+            .no_proxy();
 
         if options.use_proxy {
             let proxy_url = format!("http://127.0.0.1:{}", options.proxy_port);
-            let proxy = reqwest::Proxy::all(&proxy_url).map_err(|err| {
+            let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(|err| {
                 CoreError::Subscription(format!("invalid local proxy `{proxy_url}`: {err}"))
             })?;
+            if let Some(auth) = &options.proxy_auth {
+                proxy = proxy.basic_auth(&auth.username, &auth.password);
+            }
             builder = builder.proxy(proxy);
-        } else {
-            builder = builder.no_proxy();
+        } else if let Some(proxy_url) = options.system_proxy.as_deref() {
+            let proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|err| CoreError::Subscription(format!("invalid system proxy: {err}")))?;
+            builder = builder.proxy(proxy);
         }
 
         builder

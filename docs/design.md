@@ -130,6 +130,7 @@ Priority tiers:
 | **Kernel**: DNS override (Fake-IP/Redir-Host, core nameservers, Fallback, Hosts + raw YAML mode) | **P1** | Compact curated form + raw YAML toggle; **drop** 20+ fragmented inputs. |
 | **Kernel**: External TCP controller (address / secret / CORS) | **P2** | Off by default (Pipe/UDS used natively); placed inside collapsed Advanced section. |
 | **Maintenance**: Local encrypted backup/restore + WebDAV sync & history | **P1** | Powered by `verve-sync` (syncable domain only). |
+| **Maintenance**: Import from Clash Verge Rev (profiles, Merge/Script, DNS, network, appearance/hotkeys) | **P1** | Read-only scan of CVR's data folder into selectable parts with notes; Verve's data is backed up before applying, and each part succeeds or fails on its own. |
 | **Maintenance**: Open config/log dirs, sanitized diagnostics export, About section (app name, icon, GitHub repo, version, auto-check toggle, in-app update download/install, reset defaults) | **P1** | Grouped cleanly under Maintenance with a bottom About card; startup auto-check and manual check open a CHANGELOG Update Dialog with auto-check checkbox, Skip This Version, Remind Me Later, and Download/Install Update. |
 | **Misc**: Auto-close connections on switch, auto log retention, default latency URL/timeout | **P1** | Folded into Kernel/Maintenance; eliminates catch-all "Misc" bucket. |
 | Multi-core switcher (Mihomo / Alpha binary manager) | **Drop** | Bundle one vetted Mihomo build; power users may override path in `local.toml`. |
@@ -191,4 +192,4 @@ flowchart LR
    - *Rules*: 1-row toolbar, virtualized list, search, copy, Rule Providers drawer.
    - *Logs*: 1-row filter toolbar with inline count pill, level filter, search, pause, clear, export, monospace stream, click-to-copy.
 5. **Settings**:
-   - Top horizontal category tabs (`SegmentedControl`: `Network`, `Kernel`, `General`, `Maintenance`) above full-width grouped inline forms with progressive disclosure (System Proxy Guard interval, DNS override form, and Global Hotkeys form stay collapsed when disabled). Complex sub-views (DNS raw YAML, Local Backup, WebDAV config & snapshot history, diagnostic preview) open in scoped `SideSheet` drawers.
+   - Top horizontal category tabs (`SegmentedControl`: `Network`, `Kernel`, `General`, `Maintenance`) above full-width grouped inline forms with progressive disclosure (System Proxy Guard interval, DNS override form, and Global Hotkeys form stay collapsed when disabled). Complex sub-views (DNS raw YAML, Local Backup, WebDAV config & snapshot history, diagnostic preview, Clash Verge Rev import) open in scoped `SideSheet` drawers.

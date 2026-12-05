@@ -1,5 +1,6 @@
 //! Local backup, WebDAV sync, log cleanup, updates, diagnostics, memory trim, and shutdown commands.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use tokio::sync::oneshot;
@@ -7,6 +8,7 @@ use verve_config::WebDavConfig;
 use verve_sync::BackupMeta;
 
 use crate::commands::{AppCommand, AppDirectories, CommandBus};
+use crate::cvr_import::{CvrImportPart, CvrImportPlan, CvrImportReport};
 use crate::diagnostics::DiagnosticPreview;
 use crate::error::CoreError;
 use crate::updater::UpdateCheckResult;
@@ -79,6 +81,24 @@ pub enum MaintenanceCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Reads a Clash Verge Rev data directory into a read-only [`CvrImportPlan`] without writing
+    /// anything.
+    PlanCvrImport {
+        /// CVR data directory; `None` uses CVR's default location for the current user.
+        dir: Option<PathBuf>,
+        /// Optional reply channel receiving the plan.
+        reply: Option<oneshot::Sender<Result<CvrImportPlan, CoreError>>>,
+    },
+    /// Backs up Verve's data, then applies the selected parts of a [`CvrImportPlan`]
+    /// independently through the regular profile, override, DNS, network, and settings handlers.
+    ApplyCvrImport {
+        /// Plan returned by [`MaintenanceCommand::PlanCvrImport`].
+        plan: Box<CvrImportPlan>,
+        /// Parts to apply.
+        parts: BTreeSet<CvrImportPart>,
+        /// Optional reply channel receiving the [`CvrImportReport`].
+        reply: Option<oneshot::Sender<Result<CvrImportReport, CoreError>>>,
+    },
     /// Returns managed application directory paths (`data`, `logs`, `runtime`, `profiles`, etc.).
     GetAppDirectories {
         /// Optional reply channel receiving [`AppDirectories`].
@@ -140,6 +160,34 @@ impl CommandBus {
     pub async fn cleanup_logs_now(&self) -> Result<usize, CoreError> {
         self.call(|reply| {
             AppCommand::Maintenance(MaintenanceCommand::CleanupLogsNow { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Reads a Clash Verge Rev data directory (default location when `dir` is `None`) into a
+    /// read-only import plan.
+    pub async fn plan_cvr_import(&self, dir: Option<PathBuf>) -> Result<CvrImportPlan, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::PlanCvrImport {
+                dir,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Backs up Verve's data and applies the selected `parts` of a Clash Verge Rev import plan.
+    pub async fn apply_cvr_import(
+        &self,
+        plan: CvrImportPlan,
+        parts: BTreeSet<CvrImportPart>,
+    ) -> Result<CvrImportReport, CoreError> {
+        self.call(|reply| {
+            AppCommand::Maintenance(MaintenanceCommand::ApplyCvrImport {
+                plan: Box::new(plan),
+                parts,
+                reply: Some(reply),
+            })
         })
         .await
     }
