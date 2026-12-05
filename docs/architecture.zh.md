@@ -231,6 +231,7 @@ crates/verve-app/src/
   - **本机环境域 (`LocalMachineConfig`, `local.toml`)**：持久化窗口几何尺寸、本机内核路径、服务模式状态、TUN 网卡偏好、开机自启与静默启动开关。
   - **运行元数据 (`state.db`, SQLite WAL)**：订阅流量与到期记录、各配置的节点选择记忆、延迟缓存。
   - 所有配置文件均含 `schema_version` 支持向前确定性迁移，落盘统一采用同目录 `tempfile -> sync_all -> atomic rename`；统一的 `APP_ID` 与默认数据目录（`ConfigManager::default_data_dir()`）收敛在 `verve-config` 中。`verve-config` v1 向前迁移管线会对未知未来版本返回 `ConfigError::UnsupportedSchemaVersion`，在升级 `settings.toml` / `local.toml` 前原子生成 `.v<old>.bak` 预迁移备份，并通过 SQLite `PRAGMA user_version` 管理 `state.db` 架构迁移。
+  - **启动恢复**：每次保存 `settings.toml` / `local.toml` 前，先把仍可解析的旧文件复制为 `<file>.bak`。启动时（`ConfigManager::load_{syncable,local}_or_recover`）无法解析或校验失败的文件会被移到 `<file>.broken-<unix 秒>`，并用最新的可读备份（先 `<file>.bak`，再按 `N` 从大到小的 `<file>.v<N>.bak`）或默认值替代；`schema_version` 高于当前支持版本的文件保持原样，尽量按支持的版本解码，该域在本次运行中只读（跳过保存，修改只保留在内存）。两种情况都会在 `SettingsSlice::store_notices` 中发布 `StoreNotice`，在设置页以横幅提示，而不再导致启动失败。
 
 ### 5.2 可插拔不可变配置编译管线 (`verve-compiler`)
 
@@ -238,23 +239,31 @@ crates/verve-app/src/
 
 ```mermaid
 flowchart LR
-    Raw["Raw Profile (只读订阅，展开 << *anchor)"] --> S1["Stage 1: Profile Merge (YAML + prepend/append)"]
-    S1 --> S2["Stage 2: Profile Script (QuickJS 沙箱)"]
-    S2 --> S3["Stage 3: Global Merge"]
-    S3 --> S4["Stage 4: Global Script"]
+    Raw["Raw Profile (只读订阅，展开 << *anchor)"] --> S1["Stage 1: Global Merge (YAML + prepend/append/delete)"]
+    S1 --> S2["Stage 2: Global Script (QuickJS 沙箱)"]
+    S2 --> S3["Stage 3: Profile Merge"]
+    S3 --> S4["Stage 4: Profile Script"]
     S4 --> S5["Stage 5: Quick Rules Layer (连接页一键加规则)"]
     S5 --> S6["Stage 6: 权威运行时注入 (Pipe / Port / Profile / TUN / DNS)"]
-    S6 --> S7["Preflight: 内核预检 (mihomo -t -f tmp)"]
-    S7 -- "通过" --> Commit["原子切换 active.yaml + 保留 last_known_good.yaml"]
-    S7 -- "失败" --> Keep["旧配置保持在线 + 返回结构化 CompileDiagnostic"]
+    S6 --> S7["Stage 7: 规范化 (失效引用、空代理组、LAN 监听地址)"]
+    S7 --> PF["Preflight: 内核预检 (mihomo -t -f tmp)"]
+    PF -- "通过" --> Commit["原子切换 active.yaml + 保留 last_known_good.yaml"]
+    PF -- "失败" --> Keep["旧配置保持在线 + 返回结构化 CompileDiagnostic"]
 ```
 
+- **覆写顺序（对齐 Clash Verge Rev）**：全局 Merge → 全局 Script → 订阅 Merge → 订阅 Script，与 Clash Verge Rev `clash-verge-config-render` 的顺序一致（`render()` 先处理 `(global_merge, global_script)`，再处理 `(merge_item, script_item)`）。Verve `0.1.0` 及更早版本先执行订阅覆写；现在订阅覆写能看到（并调整）全局覆写的结果，两者都 prepend 规则时订阅的规则排在最前。升级后请检查修改相同键的覆写。
+- **失败的覆写被跳过而不是中止编译**：覆写阶段（`CompilerStage::is_override`）出错时，`CompilerPipeline::compile_report` 把文档恢复到该覆写执行前的状态，将诊断记入 `CompileReport::skipped` 并输出一条 error 级 `StageLog`，然后继续执行，订阅仍以其余覆写启动。订阅本身解析失败与运行时注入错误仍是致命错误；`compile_to_yaml` 保持严格模式。在覆写编辑器中，正在保存、校验或启用的那个覆写失败时仍按错误处理（保留正在运行的配置），其他被跳过的覆写作为 `OverrideCompileReport::warnings` 返回。后台编译会把被跳过的覆写发布到 `ProfilesSlice::last_compile_skipped`（订阅页显示警告横幅）。
+- **对应用控制字段的修改会被忽略并提示**：每个覆写阶段前后，管线读取 `RuntimeInjectionStage` 负责的字段（`mixed-port` 及旧监听端口、`allow-lan`、`ipv6`、`unified-delay`、`mode`、`log-level`、`external-controller*`、`secret`、`profile.store-*`、`tun.enable`；TUN 开启时的 `tun.*`；DNS 覆写开启时除 `proxy-server-nameserver` / `nameserver-policy` 外的 `dns.*`，或 TUN 开启时的 `dns.enable` / `dns.ipv6`）。覆写改动的每个字段都会产生与该覆写关联的警告 `ignored change to `<path>`: controlled by app settings`，随后运行时注入写入权威值。
+- **规范化（`NormalizeStage`）**：在运行时注入之后，移除 `proxy-groups[].proxies` 中指向不存在的节点/代理组（或组自身）的成员，以及 `use` 中指向不存在的 `proxy-providers` 的项；没有 `proxies`、`use` 和 `include-all*` 的代理组补上 `DIRECT`；删除策略指向不存在的节点或代理组的规则（只处理载荷不含逗号的规则类型，逻辑规则、`SUB-RULE` 与 `*-REGEX` 保持不动）；`allow-lan` 开启时把回环 `bind-address` 改为 `*`。每项修正都输出 warning 级 `StageLog`，脚本删除节点后不会再导致 `mihomo -t` 失败。
+- **试运行**：`CompilerPipeline::trial_stage` 先执行到某个覆写之前（之前失败的覆写被跳过），再对当时配置的副本应用该覆写，返回 `StageTrial`（控制台输出、被忽略修改的警告、错误，以及按顶层键的 `KeyChange`：新增 / 删除 / 修改，并给出列表/映射的元素增删改数量）。`ProfileCommand::TrialOverride` / `CommandBus::trial_override` 对未保存的草稿提供该功能且不写任何文件，覆写编辑器在 **试运行** 面板中展示结果。
+- **黄金样本测试**：`crates/verve-compiler/tests/golden/<case>/` 包含 `profile.yaml`、可选的 `{global,profile}.{merge.yaml,script.js}` 与运行时参数 `case.yaml`，以及期望输出 `expected.yaml` / `expected-logs.json`；`VERVE_GOLDEN_BLESS=1 cargo test -p verve-compiler --test golden` 会用实际输出重写期望文件。
+
 - **YAML 锚点展开与键序保留**：在转 JSON 前调用 `serde_yaml_ng::Value::apply_merge()` 递归展开 `<<: *anchor` 合并键，并开启 `serde_json` 的 `preserve_order` 特性，完整保留 `dns.nameserver-policy`、`hosts` 等顺序敏感映射的原始顺序。
-- **声明式 Merge**：支持深度映射合并与列表扩展原语（`prepend-rules` / `append-rules` / `prepend-proxies` / `append-proxies` / `prepend-proxy-groups` / `append-proxy-groups`）。
+- **声明式 Merge**：深度映射合并，并为 `rules`、`proxies`、`proxy-groups` 提供序列补丁，可写成平铺键（`prepend-rules`、`append-rules`、`delete-rules`，`-proxies` / `-proxy-groups` 同理；原有 `prepend-*` / `append-*` 键继续有效），也可写成只含 `prepend` / `append` / `delete` 键的嵌套映射（`rules: { delete: [...], prepend: [...] }`，即 Clash Verge Rev 序列文件的形式）。补丁在深度合并之后按 delete → prepend → append 顺序执行。`delete` 对规则按逗号分段去空白后的文本匹配，对节点/代理组按名称匹配（名称字符串或带 `name` 的条目）；删除节点或代理组时会同时从所有 `proxy-groups[].proxies` 中移除。未匹配或格式不对的 `delete` 项会产生警告。
 - **连接页一键加规则层（Quick Rules Layer）**：不手工改写原始订阅 YAML，而是作为独立声明式规则片自动注入编译管线，订阅刷新后依然持久生效。
 - **沙箱化 JS 覆写 (`ScriptEngine`)**：兼容 `function main(config, profileName)` 与 `async function main(...)`（通过执行 QuickJS 任务队列求值返回的 Promise；Promise 被拒绝或永不完成时返回诊断，而不会用 `{}` 覆盖整个配置）；基于 `rquickjs` 在 `spawn_blocking` 中以短生命周期 `Runtime/Context` 执行，强制内存上限与超时中断钩子，无文件/网络权限，执行完毕立即释放内存。
 - **权威控制面、TUN 与 DNS 不变量（`RuntimeInjectionStage`）**：注入 `mixed-port` 与 `allow-lan` 时自动剥离冲突的旧监听端口（`port`、`socks-port`、`redir-port`、`tproxy-port` 及冲突 `bind-address`）；注入 `profile: { store-selected: true, store-fake-ip: true }` 保持重载后的 Fake-IP 缓存连续；启用 TUN 时强制保证 `auto-detect-interface: true`、默认 `tcp://any:53` DNS 劫持与 `dns.enable: true` 不变量；精简 DNS 覆写补齐 `respect-rules`、`proxy-server-nameserver`、`fallback-filter` 与 Windows NCSI/NTP/LAN `fake-ip-filter`，避免大陆网络黑洞与任务栏假断网。
-- **可诊断闭环**：任一阶段出错均返回结构化 `CompileDiagnostic { stage, line, col, message }` 与脚本控制台输出，直接投射至 `verve-editor` 行内高亮；内核维持旧配置在线不断网。
+- **可诊断闭环**：任一阶段出错均返回结构化 `CompileDiagnostic { stage, line, col, message }` 与脚本控制台输出，直接投射至 `verve-editor` 行内高亮；内核维持旧配置在线不断网。`StageLog` 带有 `level`（`info` / `warning` / `error`），编辑器控制台据此高亮修正、被忽略的修改与被跳过的覆写。
 
 ### 5.3 内核适配与按需遥测 (`verve-kernel-mihomo` & `TelemetryHub`)
 
@@ -329,6 +338,8 @@ pub enum KernelSupervisor {
 // crates/verve-compiler: 可插拔编译阶段抽象
 pub trait CompilerStage: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Merge / Script 阶段：失败时跳过，并检查被忽略的修改。
+    fn is_override(&self) -> bool { false }
     fn apply(&self, ctx: &CompileContext, doc: &mut serde_json::Value) -> Result<Vec<StageLog>, CompileDiagnostic>;
 }
 

@@ -231,6 +231,7 @@ crates/verve-app/src/
   - **Local machine domain (`LocalMachineConfig`, `local.toml`)**: Persisted window geometry, local kernel path, service mode preference, TUN interface binding, auto-launch & silent-start state.
   - **Runtime metadata (`state.db`, SQLite WAL)**: Subscription quota/expiry history, per-profile node selections, cached latency metadata.
   - All config files carry `schema_version` for deterministic forward migrations and write via same-directory `tempfile -> sync_all -> atomic rename`. Canonical App ID (`APP_ID`) and default data directory (`ConfigManager::default_data_dir()`) are owned in `verve-config`. The `verve-config` v1 forward-migration pipeline rejects unknown future versions with `ConfigError::UnsupportedSchemaVersion`, writes atomic pre-migration `.v<old>.bak` backups before upgrading `settings.toml` / `local.toml`, and tracks `state.db` schema evolution via SQLite `PRAGMA user_version` migrations.
+  - **Startup recovery**: Every save of `settings.toml` / `local.toml` first copies the previous file to `<file>.bak` (only while it still parses). At startup (`ConfigManager::load_{syncable,local}_or_recover`) a file that fails to parse or validate is moved to `<file>.broken-<unix-seconds>` and replaced by the newest readable backup (`<file>.bak`, then `<file>.v<N>.bak` by descending `N`) or defaults; a file whose `schema_version` is newer than supported is left untouched, decoded as the supported version where possible, and its domain becomes read-only for the session (saves are skipped, changes stay in memory). Both cases publish a `StoreNotice` in `SettingsSlice::store_notices`, shown as a banner on the Settings page, instead of failing startup.
 
 ### 5.2 Pluggable immutable compiler pipeline (`verve-compiler`)
 
@@ -238,23 +239,31 @@ All subscription files are read-only inputs. Runtime configs synthesize through 
 
 ```mermaid
 flowchart LR
-    Raw["Raw Profile (Read-Only, << *anchor Expanded)"] --> S1["Stage 1: Profile Merge (YAML + prepend/append)"]
-    S1 --> S2["Stage 2: Profile Script (QuickJS Sandbox)"]
-    S2 --> S3["Stage 3: Global Merge"]
-    S3 --> S4["Stage 4: Global Script"]
+    Raw["Raw Profile (Read-Only, << *anchor Expanded)"] --> S1["Stage 1: Global Merge (YAML + prepend/append/delete)"]
+    S1 --> S2["Stage 2: Global Script (QuickJS Sandbox)"]
+    S2 --> S3["Stage 3: Profile Merge"]
+    S3 --> S4["Stage 4: Profile Script"]
     S4 --> S5["Stage 5: Quick Rules Layer (Add Rule from Connection)"]
     S5 --> S6["Stage 6: Authoritative Runtime Injection (Pipe / Port / Profile / TUN / DNS)"]
-    S6 --> S7["Preflight: Kernel Check (mihomo -t -f tmp)"]
-    S7 -- "Pass" --> Commit["Atomic Switch active.yaml + Keep last_known_good.yaml"]
-    S7 -- "Fail" --> Keep["Keep Active Config Online + Return CompileDiagnostic"]
+    S6 --> S7["Stage 7: Normalize (dangling refs, empty groups, LAN bind)"]
+    S7 --> PF["Preflight: Kernel Check (mihomo -t -f tmp)"]
+    PF -- "Pass" --> Commit["Atomic Switch active.yaml + Keep last_known_good.yaml"]
+    PF -- "Fail" --> Keep["Keep Active Config Online + Return CompileDiagnostic"]
 ```
 
+- **Override order (Clash Verge Rev parity)**: Global Merge → Global Script → Profile Merge → Profile Script, the order Clash Verge Rev's `clash-verge-config-render` applies (`render()` iterates `(global_merge, global_script)` before `(merge_item, script_item)`). Verve `0.1.0` and earlier ran profile overrides first; with the current order a profile override sees (and can adjust) the global overrides' result, and when both prepend rules the profile's rules end up first. Overrides that touch the same keys may need to be reviewed after upgrading.
+- **Failing overrides are skipped, not fatal**: `CompilerPipeline::compile_report` restores the document to its state before an override stage (`CompilerStage::is_override`) that fails, records the diagnostic in `CompileReport::skipped` plus an error-level `StageLog`, and keeps running, so the profile still starts with the remaining overrides. Parse errors of the profile itself and runtime-injection errors remain fatal. `compile_to_yaml` stays strict. In the override editor, a failure of the override being saved, validated, or toggled on is still an error (the running config is kept); other skipped overrides are returned as `OverrideCompileReport::warnings`. Background compiles publish skipped overrides in `ProfilesSlice::last_compile_skipped` (warning banner on the Profiles page).
+- **Ignored changes to app-controlled fields**: Before and after each override stage the pipeline reads the fields `RuntimeInjectionStage` owns (`mixed-port` and legacy listener ports, `allow-lan`, `ipv6`, `unified-delay`, `mode`, `log-level`, `external-controller*`, `secret`, `profile.store-*`, `tun.enable`; `tun.*` while TUN is on; `dns.*` except `proxy-server-nameserver` / `nameserver-policy` while the DNS override is on, or `dns.enable` / `dns.ipv6` while TUN is on). Each one an override changed is reported as a warning `ignored change to `<path>`: controlled by app settings` tied to that override; runtime injection then writes the authoritative value.
+- **Normalization (`NormalizeStage`)**: After runtime injection, removes `proxy-groups[].proxies` members that name missing proxies/groups (or the group itself) and `use` entries that name missing `proxy-providers`; gives a group with no `proxies`, no `use`, and no `include-all*` a single `DIRECT` member; drops rules whose policy names a missing proxy or group (only for rule types whose payload cannot contain commas; logical, `SUB-RULE`, and `*-REGEX` rules are left alone); and replaces a loopback `bind-address` with `*` when `allow-lan` is on. Every fix is a warning `StageLog`, so a script that deletes a node no longer fails `mihomo -t`.
+- **Trial run**: `CompilerPipeline::trial_stage` runs the pipeline up to an override (earlier failing overrides skipped), applies that override to a copy of the configuration as it stands at that point, and returns a `StageTrial` (console logs, ignored-change warnings, error, and per-top-level-key `KeyChange`s: added / removed / changed with list/map item counts). `ProfileCommand::TrialOverride` / `CommandBus::trial_override` expose it for unsaved drafts without writing anything; the override editor shows it in a **Test run** panel.
+- **Golden tests**: `crates/verve-compiler/tests/golden/<case>/` holds `profile.yaml`, optional `{global,profile}.{merge.yaml,script.js}` and `case.yaml` runtime tweaks, and the expected `expected.yaml` / `expected-logs.json`; `VERVE_GOLDEN_BLESS=1 cargo test -p verve-compiler --test golden` rewrites the expectations.
+
 - **YAML anchor expansion & order preservation**: `serde_yaml_ng::Value::apply_merge()` recursively expands `<<: *anchor` merge keys prior to JSON conversion, and `serde_json`'s `preserve_order` feature preserves insertion order for order-sensitive maps such as `dns.nameserver-policy` and `hosts`.
-- **Declarative Merge**: Deep mapping merge plus list primitives (`prepend-rules`, `append-rules`, `prepend-proxies`, `append-proxies`, `prepend-proxy-groups`, `append-proxy-groups`).
+- **Declarative Merge**: Deep mapping merge plus sequence patches for `rules`, `proxies`, and `proxy-groups`, written either as flat keys (`prepend-rules`, `append-rules`, `delete-rules`, and likewise `-proxies` / `-proxy-groups`; the original `prepend-*` / `append-*` keys keep working) or as a nested mapping whose only keys are `prepend` / `append` / `delete` (`rules: { delete: [...], prepend: [...] }`, the Clash Verge Rev sequence-file shape). Patches apply after the deep merge in the order delete → prepend → append. `delete` matches rules by text with comma-separated segments trimmed, and proxies / groups by name (a name string or an entry with `name`); deleting a proxy or group also removes it from every `proxy-groups[].proxies` list. Unmatched or malformed `delete` entries produce warnings.
 - **Quick Rules layer**: Rules created from the Connections view persist in a dedicated declarative layer rather than mutating raw subscription YAML, surviving subscription refreshes cleanly.
 - **Sandboxed JS override (`ScriptEngine`)**: Compatible with `function main(config, profileName)` and `async function main(...)` (the returned Promise is settled by draining the QuickJS job queue; rejected or never-settling promises fail with a diagnostic instead of replacing the config with `{}`), executed via `rquickjs` inside `spawn_blocking` using a fresh short-lived `Runtime/Context` with strict memory limits, timeout interrupts, and zero filesystem/network capabilities.
 - **Authoritative control-plane, TUN & DNS invariants (`RuntimeInjectionStage`)**: Strips conflicting legacy listener ports (`port`, `socks-port`, `redir-port`, `tproxy-port`, and conflicting `bind-address`) when injecting `mixed-port` and `allow-lan`; injects `profile: { store-selected: true, store-fake-ip: true }` so Fake-IP mappings survive reloads; enforces TUN `auto-detect-interface: true`, `tcp://any:53` default `dns-hijack`, and `dns.enable: true` whenever TUN is active; and synthesizes mainland-China-safe curated DNS (`respect-rules`, `proxy-server-nameserver`, `fallback-filter`, Windows NCSI/NTP/LAN `fake-ip-filter`).
-- **Structured diagnostics**: Failures return `CompileDiagnostic { stage, line, col, message }` plus script console output for inline highlighting in `verve-editor`, while keeping the previous active configuration online.
+- **Structured diagnostics**: Failures return `CompileDiagnostic { stage, line, col, message }` plus script console output for inline highlighting in `verve-editor`, while keeping the previous active configuration online. `StageLog` carries a `level` (`info` / `warning` / `error`) so the editor console can highlight repairs, ignored changes, and skipped overrides.
 
 ### 5.3 Kernel transport & on-demand telemetry (`verve-kernel-mihomo` & `TelemetryHub`)
 
@@ -329,6 +338,8 @@ pub enum KernelSupervisor {
 // crates/verve-compiler: composable compilation stage
 pub trait CompilerStage: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Merge / Script stages: skipped on failure, checked for ignored changes.
+    fn is_override(&self) -> bool { false }
     fn apply(&self, ctx: &CompileContext, doc: &mut serde_json::Value) -> Result<Vec<StageLog>, CompileDiagnostic>;
 }
 
