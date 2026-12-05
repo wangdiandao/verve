@@ -3,7 +3,8 @@
 //! Supports per-profile (`RawYaml` / `Merge` / `Script` / `RuntimePreview`) and global
 //! (`GlobalMerge` / `GlobalScript` / `RuntimePreview`) editing, in-memory validation,
 //! atomic Save & Apply with inline diagnostics + jump-to-line navigation, QuickJS console
-//! output capture, starter templates, search/copy, and external OS editor launch.
+//! output capture, Merge/Script trial runs with a per-key change summary, starter templates,
+//! search/copy, and external OS editor launch.
 
 mod output_panel;
 mod toolbar;
@@ -16,7 +17,7 @@ use gpui::{
 };
 use gpui_base::TestSupportExt as _;
 use gpui_material::{Banner, SemanticTone};
-use verve_core::compiler::{CompileDiagnostic, StageLog};
+use verve_core::compiler::{CompileDiagnostic, StageLog, StageTrial};
 use verve_core::{DomainKind, OverrideTarget};
 use verve_editor::{
     CodeEditor, EditorDiagnostic, EditorDiagnosticSeverity, EditorLanguage, EditorState,
@@ -129,6 +130,14 @@ impl OverrideWorkbenchTab {
         }
     }
 
+    /// Returns `true` for override tabs that can be trial-run (Merge and Script).
+    pub const fn supports_trial(self) -> bool {
+        matches!(
+            self,
+            Self::Merge | Self::Script | Self::GlobalMerge | Self::GlobalScript
+        )
+    }
+
     /// Returns the starter template snippet for Merge or Script tabs, if applicable.
     pub const fn starter_template(self) -> Option<&'static str> {
         match self {
@@ -179,6 +188,8 @@ pub enum WorkbenchPanelTab {
     Diagnostics,
     /// Captured compiler stage and QuickJS `console.*` output.
     Console,
+    /// Per-key change summary of the latest trial run.
+    TestRun,
 }
 
 /// Native `verve-editor`-powered override workbench side sheet.
@@ -193,7 +204,10 @@ pub struct OverrideWorkbenchSheet {
     pub(super) busy: bool,
     load_error: Option<String>,
     pub(super) diagnostics: Vec<CompileDiagnostic>,
+    /// Other overrides that failed and were skipped (the configuration was still produced).
+    pub(super) warnings: Vec<CompileDiagnostic>,
     pub(super) console_logs: Vec<StageLog>,
+    pub(super) trial: Option<StageTrial>,
     pub(super) panel_open: bool,
     pub(super) panel_tab: WorkbenchPanelTab,
     pub(super) panel_scroll: ScrollHandle,
@@ -250,8 +264,10 @@ impl OverrideWorkbenchSheet {
         let profiles = store.read(cx).profiles().clone();
         let initial_logs = profiles.last_compile_logs.clone();
         let initial_diags = profiles.last_compile_diagnostics.clone();
-        let panel_open = !initial_diags.is_empty() || !initial_logs.is_empty();
-        let panel_tab = if !initial_diags.is_empty() {
+        let initial_warnings = profiles.last_compile_skipped.clone();
+        let panel_open =
+            !initial_diags.is_empty() || !initial_warnings.is_empty() || !initial_logs.is_empty();
+        let panel_tab = if !initial_diags.is_empty() || !initial_warnings.is_empty() {
             WorkbenchPanelTab::Diagnostics
         } else if !initial_logs.is_empty() {
             WorkbenchPanelTab::Console
@@ -284,7 +300,9 @@ impl OverrideWorkbenchSheet {
             busy: false,
             load_error: None,
             diagnostics: initial_diags,
+            warnings: initial_warnings,
             console_logs: initial_logs,
+            trial: None,
             panel_open,
             panel_tab,
             panel_scroll: ScrollHandle::new(),
@@ -319,6 +337,16 @@ impl OverrideWorkbenchSheet {
     /// Returns the latest compilation/preflight diagnostics displayed in the bottom panel.
     pub fn diagnostics(&self) -> &[CompileDiagnostic] {
         &self.diagnostics
+    }
+
+    /// Returns diagnostics of other overrides that were skipped during the latest compile.
+    pub fn warnings(&self) -> &[CompileDiagnostic] {
+        &self.warnings
+    }
+
+    /// Returns the latest trial-run result, if any.
+    pub fn trial(&self) -> Option<&StageTrial> {
+        self.trial.as_ref()
     }
 
     /// Returns the latest captured stage and QuickJS `console.*` logs.
@@ -377,6 +405,10 @@ impl OverrideWorkbenchSheet {
         self.active_tab = normalized;
         self.load_error = None;
         self.large_file_mode = false;
+        self.trial = None;
+        if self.panel_tab == WorkbenchPanelTab::TestRun {
+            self.panel_tab = WorkbenchPanelTab::Diagnostics;
+        }
         self.editor_state = create_editor_state(
             normalized.language(),
             "",
@@ -467,6 +499,7 @@ impl OverrideWorkbenchSheet {
                         match result {
                             Ok(report) => {
                                 this.diagnostics = report.diagnostics.clone();
+                                this.warnings = report.warnings.clone();
                                 this.console_logs = report.logs.clone();
                                 if this.load_generation == generation {
                                     if report.diagnostics.is_empty() {
@@ -483,6 +516,16 @@ impl OverrideWorkbenchSheet {
                                         rust_i18n::t!(
                                             "profiles.workbench.save_compile_error",
                                             count = report.diagnostics.len()
+                                        )
+                                        .into_owned(),
+                                    );
+                                } else if !report.warnings.is_empty() {
+                                    this.panel_open = true;
+                                    this.panel_tab = WorkbenchPanelTab::Diagnostics;
+                                    this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "profiles.workbench.saved_with_skipped_toast",
+                                            count = report.warnings.len()
                                         )
                                         .into_owned(),
                                     );
@@ -539,6 +582,7 @@ impl OverrideWorkbenchSheet {
                         match result {
                             Ok(report) => {
                                 this.diagnostics = report.diagnostics.clone();
+                                this.warnings = report.warnings.clone();
                                 this.console_logs = report.logs.clone();
                                 if this.load_generation == generation {
                                     if report.diagnostics.is_empty() {
@@ -558,6 +602,16 @@ impl OverrideWorkbenchSheet {
                                         )
                                         .into_owned(),
                                     );
+                                } else if !report.warnings.is_empty() {
+                                    this.panel_open = true;
+                                    this.panel_tab = WorkbenchPanelTab::Diagnostics;
+                                    this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "profiles.workbench.validate_with_skipped_toast",
+                                            count = report.warnings.len()
+                                        )
+                                        .into_owned(),
+                                    );
                                 } else {
                                     if !report.logs.is_empty() {
                                         this.panel_open = true;
@@ -568,6 +622,74 @@ impl OverrideWorkbenchSheet {
                                             .into_owned(),
                                     );
                                 }
+                            }
+                            Err(err) => {
+                                this.load_error = Some(err.to_string());
+                                this.commands.notify_error(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    /// Trial-runs the current (possibly unsaved) Merge / Script draft against the
+    /// configuration as it stands just before this override, without writing anything, and
+    /// shows the per-key change summary in the Test run panel.
+    pub fn run_trial(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loading || !self.active_tab.supports_trial() {
+            return;
+        }
+        let target = self.active_tab.override_target(&self.scope);
+        let text = self.editor_text(cx);
+        let generation = self.load_generation;
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+
+        self.busy = true;
+        self.load_error = None;
+        cx.notify();
+
+        window
+            .spawn(cx, async move |cx| {
+                let result = commands.trial_override(target, text).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.busy = false;
+                        match result {
+                            Ok(trial) => {
+                                this.console_logs = trial.logs.clone();
+                                this.warnings = trial.skipped_before.clone();
+                                this.diagnostics = trial.error.iter().cloned().collect();
+                                if this.load_generation == generation {
+                                    if this.diagnostics.is_empty() {
+                                        clear_diagnostics(&this.editor_state, cx);
+                                    } else {
+                                        let mapped = map_compile_diagnostics(&this.diagnostics);
+                                        apply_diagnostics(&this.editor_state, &mapped, cx);
+                                    }
+                                }
+                                match &trial.error {
+                                    Some(err) => this.commands.notify_error(
+                                        rust_i18n::t!(
+                                            "profiles.workbench.test_run_error_toast",
+                                            error = err.message.clone()
+                                        )
+                                        .into_owned(),
+                                    ),
+                                    None => this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "profiles.workbench.test_run_ok_toast",
+                                            count = trial.changes.len()
+                                        )
+                                        .into_owned(),
+                                    ),
+                                }
+                                this.trial = Some(trial);
+                                this.panel_open = true;
+                                this.panel_tab = WorkbenchPanelTab::TestRun;
                             }
                             Err(err) => {
                                 this.load_error = Some(err.to_string());
@@ -822,5 +944,9 @@ mod tests {
             OverrideWorkbenchTab::RuntimePreview.override_target(&profile_scope),
             OverrideTarget::ActiveRuntimeYaml
         );
+        assert!(OverrideWorkbenchTab::Script.supports_trial());
+        assert!(OverrideWorkbenchTab::GlobalMerge.supports_trial());
+        assert!(!OverrideWorkbenchTab::RawYaml.supports_trial());
+        assert!(!OverrideWorkbenchTab::RuntimePreview.supports_trial());
     }
 }

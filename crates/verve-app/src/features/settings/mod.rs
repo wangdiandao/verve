@@ -16,7 +16,9 @@ use gpui::{
     ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance, div,
     px,
 };
+use gpui_material::{Banner, SemanticTone};
 use verve_core::DomainKind;
+use verve_core::config::StoreNoticeKind;
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, SegmentedControl, SegmentedItem, apply_theme,
     build_material_theme, theme_tokens,
@@ -187,6 +189,65 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// Banners for `settings.toml` / `local.toml` files recovered from a backup or opened
+    /// read-only at startup ([`verve_core::SettingsSlice::store_notices`]).
+    fn render_store_notices(&self, cx: &mut Context<Self>) -> Vec<Banner> {
+        let settings = self.store.read(cx).settings().clone();
+        settings
+            .store_notices
+            .iter()
+            .enumerate()
+            .map(|(idx, notice)| {
+                let file = notice.file.clone();
+                match &notice.kind {
+                    StoreNoticeKind::Recovered {
+                        error,
+                        backup,
+                        moved_to,
+                    } => {
+                        let moved = moved_to.as_ref().map_or_else(
+                            || rust_i18n::t!("settings.store_notice.moved_unknown").into_owned(),
+                            |path| path.display().to_string(),
+                        );
+                        let body = match backup {
+                            Some(backup) => rust_i18n::t!(
+                                "settings.store_notice.recovered_backup",
+                                backup = backup.display().to_string(),
+                                moved = moved
+                            ),
+                            None => rust_i18n::t!(
+                                "settings.store_notice.recovered_default",
+                                moved = moved
+                            ),
+                        };
+                        Banner::new(("settings-store-notice", idx), format!("{body}\n{error}"))
+                            .title(
+                                rust_i18n::t!("settings.store_notice.recovered_title", file = file)
+                                    .into_owned(),
+                            )
+                            .tone(SemanticTone::Warning)
+                    }
+                    StoreNoticeKind::NewerSchema { found, supported } => Banner::new(
+                        ("settings-store-notice", idx),
+                        rust_i18n::t!(
+                            "settings.store_notice.newer_body",
+                            found = found,
+                            supported = supported
+                        )
+                        .into_owned(),
+                    )
+                    .title(
+                        rust_i18n::t!("settings.store_notice.newer_title", file = file)
+                            .into_owned(),
+                    )
+                    .tone(SemanticTone::Warning),
+                }
+            })
+            .collect()
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let form_body = match self.active_category {
@@ -218,6 +279,7 @@ impl Render for SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
+                    .children(self.render_store_notices(cx))
                     .child(form_body),
             );
 

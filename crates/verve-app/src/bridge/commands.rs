@@ -5,6 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use verve_core::compiler::StageTrial;
 use verve_core::config::{
     DnsConfig, ExternalControllerConfig, HotkeysConfig, ProfileEntry, TunConfig, WebDavConfig,
 };
@@ -672,6 +673,17 @@ impl CommandDispatcher {
     ) -> Result<OverrideCompileReport, CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.preview_compile(profile_id, draft).await })
+            .await
+    }
+
+    /// Trial-runs a Merge / Script draft against the configuration just before that override.
+    pub async fn trial_override(
+        &self,
+        target: OverrideTarget,
+        content: String,
+    ) -> Result<StageTrial, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.trial_override(target, content).await })
             .await
     }
 

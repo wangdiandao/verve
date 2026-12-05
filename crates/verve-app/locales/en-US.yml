@@ -215,6 +215,7 @@ proxies:
 profiles:
   title: "Profiles"
   compile_failed: "Last profile compile failed"
+  overrides_skipped: "%{count} override(s) failed and were skipped; the profile runs without them"
   new_local_btn: "New / Import Local"
   update_all_btn: "Update All"
   global_overrides_btn: "Global Overrides"
@@ -332,6 +333,23 @@ profiles:
     no_console_logs: "No console output"
     line_col: "Line %{line}:%{col}"
     line_only: "Line %{line}"
+    test_run_btn: "Test run"
+    test_run_tab: "Test run (%{count})"
+    no_test_run: "Test run shows what this override changes, using the configuration as it stands just before it. Nothing is saved."
+    test_run_ok_toast: "Test run finished: %{count} top-level key(s) changed"
+    test_run_error_toast: "Test run failed: %{error}"
+    test_run_no_changes: "No top-level keys changed"
+    test_run_skipped_before: "%{count} earlier override(s) failed and were skipped for this run"
+    change_added: "added"
+    change_removed: "removed"
+    change_changed: "changed"
+    shape_list: "list of %{count}"
+    shape_map: "map of %{count}"
+    delta: "+%{added} −%{removed}"
+    delta_with_changed: "+%{added} −%{removed} ~%{changed}"
+    skipped_badge: "%{stage} skipped"
+    saved_with_skipped_toast: "Saved; %{count} other override(s) failed and were skipped"
+    validate_with_skipped_toast: "Valid; %{count} other override(s) failed and were skipped"
   meta_sheet:
     title: "Edit Profile: %{name}"
     name_label: "Profile Name"
@@ -465,6 +483,13 @@ activity:
 
 settings:
   title: "Settings"
+  store_notice:
+    recovered_title: "%{file} could not be read"
+    recovered_backup: "Restored from %{backup}. The unreadable file was moved to %{moved}."
+    recovered_default: "Reset to defaults. The unreadable file was moved to %{moved}."
+    moved_unknown: "(could not be moved)"
+    newer_title: "%{file} was written by a newer Verve"
+    newer_body: "Its schema version %{found} is newer than this build supports (%{supported}). Settings are read-only for this session: changes apply now but are not saved."
   saved_toast: "Settings saved"
   category_nav_label: "Settings categories"
   category:
