@@ -4,6 +4,38 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- The kernel restarts automatically after an unexpected exit (after 1 s, 2 s and 4 s; it gives up after more than 3 crashes within 60 s). The title bar shows `Restarting (n/3)`, and the system proxy is re-applied once the kernel is back.
+- Most settings changes (ports, mode, log level, LAN access, IPv6, TUN options) are applied in place via `PATCH /configs` instead of a full reload, keeping rules, selections and open connections; other changes still use the transactional reload with rollback. `mihomo -t` results are cached.
+- Missing GeoIP/GeoSite databases are downloaded before the first kernel start (MetaCubeX/meta-rules-dat with a jsDelivr fallback, SHA-256 verified), with progress shown in the title bar.
+- Installing, repairing or uninstalling the privileged service no longer counts as a kernel crash; a kernel that was running is started again afterwards.
+- Subscription downloads try the route that last worked for that URL first and fall back across direct, the kernel proxy and the OS system proxy; requests through the kernel send its first `authentication` credential.
+
+### Compiler & Overrides
+
+- **Override order now matches Clash Verge Rev**: global Merge and Script run before the profile's own Merge and Script. Overrides that relied on the previous order (profile first) may need adjusting.
+- Merge patches support `delete` for rules, proxies and proxy groups (`delete-*` keys or Clash Verge Rev's nested `{prepend, append, delete}` form); deleting a node or group also removes it from group member lists.
+- A final normalize step removes group members and rules that point to missing nodes, groups or providers, adds `DIRECT` to groups left empty, and fixes a loopback `bind-address` when LAN access is on, with a warning for each fix.
+- A failing Merge or Script is skipped with an error tied to that override instead of stopping the whole profile; overrides that try to change settings controlled by Verve get an "ignored change" warning.
+- The override editor has a **Test run** button that shows, per top-level key, what the draft changes without saving it.
+
+### UI & UX
+
+- Import profiles, overrides, DNS, network settings, hotkeys and appearance from Clash Verge Rev under **Settings → Data & Maintenance**, with a per-part choice and an automatic backup first.
+- The proxies page renders only visible rows, so large subscriptions stay fast; latency results only repaint their badges.
+- After an unexpected crash, Verve shows a one-time notice on the next start with shortcuts to export a diagnostic bundle or open the logs folder (crash details are written to `logs/crash-*.log`).
+- The tray has a **More** submenu (close all connections, copy terminal proxy command, restart kernel, update current/all profiles, open data or logs folder), state icons for idle / system proxy / TUN / error, and a live ↑/↓ speed tooltip.
+- The System Proxy guard pauses after another program changes the system proxy more than 5 times within a minute and says so under the switch; turning System Proxy off only restores the original settings if the system proxy still points at Verve.
+
+### System & Service
+
+- A portable build (`Verve-<version>-windows-x64-portable.zip`) is published alongside the installer: a `.portable` file next to `verve-app.exe` keeps all data in its `data` folder, and the in-app updater never runs the installer for it.
+- The installer and portable zip include third-party license notices; release binaries are built with thin LTO and stripped debug info.
+- The privileged service starts Mihomo with a minimal environment and pins its control endpoints, so a staged config cannot make the SYSTEM kernel bind or remove arbitrary paths.
+- The service stops the kernel cleanly at Windows shutdown (pre-shutdown notification) and retries installation while Windows still has the old service marked for deletion.
+- A corrupt `settings.toml` / `local.toml` is moved aside and the newest backup is used; a settings file from a newer Verve opens read-only instead of preventing startup.
+
 ## 0.1.0 - 2026-12-04
 
 First public release of Verve, a native Windows desktop client for the Mihomo proxy kernel.
