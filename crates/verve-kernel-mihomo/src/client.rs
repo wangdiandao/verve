@@ -18,7 +18,7 @@ use verve_kernel::{
     TelemetryKind, TelemetryStream,
 };
 
-use crate::preflight;
+use crate::preflight::PreflightCache;
 use crate::schema::{
     ConfigsResponse, DelayResponse, ErrorMessageResponse, PatchModeRequest, ProxiesResponse,
     ProxyProvidersResponse, ReloadConfigRequest, RuleProvidersResponse, RulesResponse,
@@ -88,6 +88,7 @@ pub struct MihomoKernel {
     config: MihomoKernelConfig,
     secret: Arc<RwLock<Option<String>>>,
     log_level: Arc<RwLock<LogLevel>>,
+    preflight_cache: Arc<PreflightCache>,
 }
 
 fn normalize_secret(secret: Option<String>) -> Option<String> {
@@ -102,7 +103,21 @@ impl MihomoKernel {
             config,
             secret: Arc::new(RwLock::new(initial_secret)),
             log_level: Arc::new(RwLock::new(LogLevel::Info)),
+            preflight_cache: Arc::new(PreflightCache::default()),
         }
+    }
+
+    /// Returns a new client for `config` that keeps this client's current Bearer secret, `/logs`
+    /// severity, and `mihomo -t` preflight result cache (used when the binary path or control
+    /// endpoint changes at runtime).
+    pub fn reconfigured(&self, mut config: MihomoKernelConfig) -> Self {
+        config.secret = self.current_secret();
+        let next = Self {
+            preflight_cache: Arc::clone(&self.preflight_cache),
+            ..Self::new(config)
+        };
+        next.set_log_level(self.log_level());
+        next
     }
 
     /// Returns a reference to the underlying kernel configuration.
@@ -352,13 +367,14 @@ impl ProxyKernel for MihomoKernel {
     }
 
     async fn validate_config(&self, path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
-        preflight::run_preflight(
-            &self.config.binary_path,
-            &self.config.work_dir,
-            path,
-            self.config.preflight_timeout,
-        )
-        .await
+        self.preflight_cache
+            .run(
+                &self.config.binary_path,
+                &self.config.work_dir,
+                path,
+                self.config.preflight_timeout,
+            )
+            .await
     }
 
     async fn reload_config(&self, path: &Path) -> Result<(), KernelError> {
@@ -377,6 +393,22 @@ impl ProxyKernel for MihomoKernel {
 
     async fn set_mode(&self, mode: ProxyMode) -> Result<(), KernelError> {
         MihomoKernel::set_mode(self, mode).await
+    }
+
+    async fn patch_config(&self, patch: &serde_json::Value) -> Result<(), KernelError> {
+        if !patch.is_object() {
+            return Err(KernelError::Protocol(
+                "PATCH /configs body must be a JSON object".into(),
+            ));
+        }
+        // Re-creating listeners or the TUN device can take longer than a plain REST call.
+        self.request_empty(
+            Method::PATCH,
+            "/configs",
+            Some(patch),
+            self.effective_reload_timeout(),
+        )
+        .await
     }
 
     async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {

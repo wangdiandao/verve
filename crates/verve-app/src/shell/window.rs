@@ -19,7 +19,10 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
 use verve_core::kernel::TelemetryKind;
-use verve_core::{DomainKind, RuntimeSlice, ServiceControlAction, ServiceStatus};
+use verve_core::{
+    DomainKind, GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceControlAction,
+    ServiceStatus,
+};
 use verve_ui_kit::{
     AppearanceMode, ChartWindow, DEFAULT_SEED_ARGB, HealthIndicator, KernelHealthState,
     MiniSparkline, TrafficDataPoint, apply_theme, build_material_theme, format_bytes,
@@ -776,6 +779,11 @@ impl AppShell {
         let needs_repair = runtime.service_needs_repair;
         let title = if needs_repair {
             rust_i18n::t!("shell.runtime_alert.service_repair_title").into_owned()
+        } else if matches!(
+            runtime.kernel_recovery,
+            KernelRecoveryState::Restarting { .. }
+        ) {
+            rust_i18n::t!("shell.runtime_alert.kernel_restarting_title").into_owned()
         } else {
             rust_i18n::t!("shell.runtime_alert.kernel_error_title").into_owned()
         };
@@ -889,6 +897,62 @@ fn runtime_alert_key(runtime: &RuntimeSlice) -> Option<String> {
     ))
 }
 
+/// Resolves the title-bar health indicator state and label, including automatic crash
+/// recovery and the first-start geo database download.
+#[must_use]
+pub fn resolve_health_indicator(runtime: &RuntimeSlice) -> (KernelHealthState, String) {
+    if runtime.kernel_running {
+        return (
+            KernelHealthState::Running,
+            rust_i18n::t!("shell.health.running", port = runtime.mixed_port).into_owned(),
+        );
+    }
+    if let KernelRecoveryState::Restarting {
+        attempt,
+        max_attempts,
+        ..
+    } = runtime.kernel_recovery
+    {
+        return (
+            KernelHealthState::Starting,
+            rust_i18n::t!(
+                "shell.health.restarting",
+                attempt = attempt,
+                max = max_attempts
+            )
+            .into_owned(),
+        );
+    }
+    if let Some(percent) = runtime.geo_data.progress_percent() {
+        return (
+            KernelHealthState::Starting,
+            rust_i18n::t!("shell.health.geo_downloading", percent = percent).into_owned(),
+        );
+    }
+    if runtime.service_needs_repair {
+        return (
+            KernelHealthState::Fault,
+            rust_i18n::t!("shell.health.repair_needed").into_owned(),
+        );
+    }
+    if runtime.last_error.is_some() {
+        return (
+            KernelHealthState::Fault,
+            rust_i18n::t!("shell.health.fault").into_owned(),
+        );
+    }
+    if matches!(runtime.geo_data, GeoDataState::Failed { .. }) {
+        return (
+            KernelHealthState::Fault,
+            rust_i18n::t!("shell.health.geo_failed").into_owned(),
+        );
+    }
+    (
+        KernelHealthState::Stopped,
+        rust_i18n::t!("shell.health.stopped").into_owned(),
+    )
+}
+
 /// Resolves the human-readable alert message for [`RuntimeSlice::last_error`] or
 /// [`RuntimeSlice::service_needs_repair`].
 #[must_use]
@@ -937,37 +1001,23 @@ impl Render for AppShell {
             let _ = shell_entity.update(cx, |shell, cx| shell.toggle_sidebar(cx));
         });
 
-        let (health_state, health_label) = if runtime.kernel_running {
-            (
-                KernelHealthState::Running,
-                rust_i18n::t!("shell.health.running", port = runtime.mixed_port).into_owned(),
-            )
-        } else if runtime.service_needs_repair {
-            (
-                KernelHealthState::Fault,
-                rust_i18n::t!("shell.health.repair_needed").into_owned(),
-            )
-        } else if runtime.last_error.is_some() {
-            (
-                KernelHealthState::Fault,
-                rust_i18n::t!("shell.health.fault").into_owned(),
-            )
-        } else {
-            (
-                KernelHealthState::Stopped,
-                rust_i18n::t!("shell.health.stopped").into_owned(),
-            )
-        };
+        let (health_state, health_label) = resolve_health_indicator(&runtime);
 
         let health_pill = HealthIndicator::new(health_state).label(health_label);
-        let health_tooltip = resolve_runtime_alert_message(&runtime).or_else(|| {
-            runtime
-                .kernel_version
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-        });
+        let geo_failure = match &runtime.geo_data {
+            GeoDataState::Failed { message } if !runtime.kernel_running => Some(message.clone()),
+            _ => None,
+        };
+        let health_tooltip = resolve_runtime_alert_message(&runtime)
+            .or(geo_failure)
+            .or_else(|| {
+                runtime
+                    .kernel_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+            });
         let health_widget = match health_tooltip {
             Some(tip) => {
                 Tooltip::plain("verve-health-tooltip", health_pill, tip).into_any_element()

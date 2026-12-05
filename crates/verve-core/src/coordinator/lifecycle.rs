@@ -14,11 +14,12 @@ use verve_kernel::{
 };
 use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 
+use crate::coordinator::apply::{ApplyPlan, patch_touches_tun, plan_config_apply};
 use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
 use crate::error::CoreError;
 use crate::service_ipc::ServiceErrorKind;
-use crate::snapshot::ServiceStatus;
+use crate::snapshot::{KernelRecoveryState, ServiceStatus};
 
 /// Number of consecutive watchdog supervisor IPC failures (with unresponsive Mihomo control plane)
 /// before confirming kernel/service loss and disabling OS System Proxy.
@@ -188,6 +189,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.kernel_version = kernel_version;
             runtime.kernel_started_at_unix_secs =
                 runtime.kernel_started_at_unix_secs.or(Some(started_at));
+            // A running kernel ends any pending crash recovery.
+            runtime.kernel_recovery = KernelRecoveryState::Idle;
             runtime.control_endpoint = Some(self.config.control_endpoint.clone());
             if is_service {
                 runtime.service_status = ServiceStatus::Available {
@@ -389,6 +392,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if !self.kernel_expected_running {
             return;
         }
+        if self.service_maintenance.is_some()
+            && matches!(self.supervisor, KernelSupervisor::Service(_))
+        {
+            // The privileged service is being installed/repaired/uninstalled: a dropped service
+            // connection or kernel is expected and handled when maintenance finishes.
+            return;
+        }
         match self.supervisor.refresh_running().await {
             Ok(true) => {
                 self.watchdog_consecutive_ipc_failures = 0;
@@ -487,18 +497,27 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             } else if matches!(runtime.service_status, ServiceStatus::Available { .. }) {
                 runtime.service_status = ServiceStatus::Available { running_pid: None };
             }
-            runtime.last_error = Some(loss_msg);
+            runtime.last_error = Some(loss_msg.clone());
         });
         self.publish_sysproxy_readback().await;
 
         if was_tun_active {
             flush_dns_cache_best_effort("watchdog_kernel_loss").await;
         }
+
+        // Bring the kernel back with bounded backoff; the user's system proxy intent is kept and
+        // re-applied once the restarted kernel is ready.
+        self.schedule_crash_restart(loss_msg);
     }
 
     /// Compiles, preflight-validates, commits `active.yaml` (backing up `last_known_good.yaml`),
-    /// and if the kernel is running reloads it transactionally — automatically rolling back to
-    /// `last_known_good.yaml` if `reload_config` fails.
+    /// and if the kernel is running applies it with the cheapest safe method:
+    ///
+    /// - unchanged runtime config: nothing is sent to the kernel;
+    /// - only patchable keys changed (ports, mode, log level, LAN, IPv6, TUN sub-keys): an
+    ///   in-place `PATCH /configs` that keeps rules, selections, and connections;
+    /// - anything else (or a failed/unsupported PATCH): a transactional reload that automatically
+    ///   rolls back to `last_known_good.yaml` if `reload_config` fails.
     ///
     /// A transient post-reload proxy-topology fetch error is logged as a warning and does NOT
     /// return `Err`, preventing callers from rolling back `self.syncable` out of sync with the
@@ -508,9 +527,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         profile_id: &str,
         post_reload_secret: Option<Option<String>>,
     ) -> Result<CommittedConfig, CoreError> {
+        // A configuration change gives a crashing kernel a fresh automatic-restart budget.
+        self.crash_tracker.reset();
+        let previous_yaml = if self.supervisor.is_running() {
+            tokio::fs::read_to_string(self.config_manager.runtime_dir().join("active.yaml"))
+                .await
+                .ok()
+        } else {
+            None
+        };
         let (_profile, committed) = self.compile_and_commit_profile(profile_id).await?;
         if self.supervisor.is_running() {
-            self.reload_or_rollback_active(&committed).await?;
+            let plan = previous_yaml.as_deref().map_or(ApplyPlan::Reload, |old| {
+                plan_config_apply(old, &committed.yaml)
+            });
+            let wait_for_tun = self.apply_committed_config(plan, &committed).await?;
             if let Some(secret) = post_reload_secret {
                 self.kernel.set_secret(secret);
             }
@@ -522,12 +553,55 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     "post-reload proxy topology refresh failed transiently; keeping applied config"
                 );
             }
-            // Mihomo applies `PUT /configs` synchronously, so the TUN state is final here.
-            self.verify_live_tun_state(false).await;
+            // Mihomo applies `PUT /configs` synchronously, so the TUN state is final here; a
+            // patched TUN device may still be coming up.
+            self.verify_live_tun_state(wait_for_tun).await;
         } else if let Some(secret) = post_reload_secret {
             self.kernel.set_secret(secret);
         }
         Ok(committed)
+    }
+
+    /// Applies an already committed `active.yaml` to the running kernel according to `plan`.
+    ///
+    /// Returns whether the TUN device was patched in place (so callers wait for it).
+    async fn apply_committed_config(
+        &mut self,
+        plan: ApplyPlan,
+        committed: &CommittedConfig,
+    ) -> Result<bool, CoreError> {
+        match plan {
+            ApplyPlan::Noop => {
+                tracing::debug!("runtime config unchanged; skipping kernel reload");
+                Ok(false)
+            }
+            ApplyPlan::Patch(body) => match self.kernel.patch_config(&body).await {
+                Ok(()) => {
+                    let keys: Vec<&str> = body
+                        .as_object()
+                        .map(|map| map.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    tracing::info!(?keys, "applied runtime config change via PATCH /configs");
+                    Ok(patch_touches_tun(&body))
+                }
+                Err(KernelError::Unsupported(_)) => {
+                    self.reload_or_rollback_active(committed).await?;
+                    Ok(false)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "PATCH /configs failed; falling back to a full transactional reload"
+                    );
+                    self.reload_or_rollback_active(committed).await?;
+                    Ok(false)
+                }
+            },
+            ApplyPlan::Reload => {
+                self.reload_or_rollback_active(committed).await?;
+                Ok(false)
+            }
+        }
     }
 
     /// Applies `committed.active_path` to the running kernel:
@@ -758,6 +832,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.shutdown_token.cancel();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;
+        self.crash_restart_due = None;
         if let Some(ref mgr) = self.hotkey_manager {
             mgr.shutdown();
         }

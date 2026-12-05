@@ -115,6 +115,9 @@ impl OverviewView {
         if sysproxy_requires_kernel {
             sysproxy_row = sysproxy_row
                 .subtitle(rust_i18n::t!("overview.system_proxy.requires_kernel").into_owned());
+        } else if runtime.sysproxy_guard_paused {
+            sysproxy_row = sysproxy_row
+                .subtitle(rust_i18n::t!("overview.system_proxy.guard_paused").into_owned());
         }
 
         let tun_view = cx.weak_entity();

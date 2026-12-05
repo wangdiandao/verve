@@ -17,6 +17,7 @@ use verve_sys::{
 
 use crate::commands::{KernelCommand, ServiceControlAction};
 use crate::coordinator::lifecycle::{flush_dns_cache_best_effort, precheck_mixed_port_available};
+use crate::coordinator::recovery::DeferredStart;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, ServiceProbeResult, proxy_mode_to_str, send_reply,
 };
@@ -37,36 +38,35 @@ const SERVICE_INSTALL_READY_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a freshly installed `verve-service` to accept IPC handshakes.
 const SERVICE_INSTALL_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Window in which the System Proxy Guard counts external changes of the OS proxy.
+const SYSPROXY_TAMPER_WINDOW: Duration = Duration::from_secs(60);
+
+/// External OS proxy changes tolerated inside [`SYSPROXY_TAMPER_WINDOW`]; one more pauses the
+/// guard instead of fighting another application forever.
+const SYSPROXY_TAMPER_LIMIT: usize = 5;
+
 impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn dispatch_kernel_command(&mut self, command: KernelCommand) {
         match command {
             KernelCommand::BootstrapRuntime { reply } => {
-                let res = self.handle_bootstrap_runtime().await;
-                if let Err(ref err) = res {
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-                }
-                send_reply("bootstrap_runtime", reply, res);
+                self.reset_crash_recovery();
+                self.start_with_geo_gate(DeferredStart::Bootstrap(reply))
+                    .await;
             }
             KernelCommand::StartKernel { reply } => {
-                let res = self.handle_start_kernel().await;
-                if let Err(ref err) = res {
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-                }
-                send_reply("start_kernel", reply, res);
+                self.reset_crash_recovery();
+                self.start_with_geo_gate(DeferredStart::Start(reply)).await;
             }
             KernelCommand::StopKernel { reply } => {
+                self.reset_crash_recovery();
+                self.cancel_deferred_starts();
                 let res = self.handle_stop_kernel().await;
                 send_reply("stop_kernel", reply, res);
             }
             KernelCommand::RestartKernel { reply } => {
-                let res = self.handle_restart_kernel().await;
-                if let Err(ref err) = res {
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
-                }
-                send_reply("restart_kernel", reply, res);
+                self.reset_crash_recovery();
+                self.start_with_geo_gate(DeferredStart::Restart(reply))
+                    .await;
             }
             KernelCommand::SetProxyMode { mode, reply } => {
                 let res = self.handle_set_proxy_mode(mode).await;
@@ -300,38 +300,110 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Immediately verifies that host OS system proxy (including bypass list, PAC, and AutoDetect)
     /// still matches Verve's takeover target and re-applies on drift inside `spawn_blocking`.
+    ///
+    /// When another application changes the OS proxy more than [`SYSPROXY_TAMPER_LIMIT`] times
+    /// within [`SYSPROXY_TAMPER_WINDOW`], the guard pauses (publishing
+    /// `RuntimeSlice::sysproxy_guard_paused`) instead of fighting it; toggling System Proxy or
+    /// the guard setting resumes it.
     pub(super) async fn verify_sysproxy_guard_now(&mut self) {
         self.last_sysproxy_guard_check = Instant::now();
-        if !self.sysproxy_applied {
+        if !self.sysproxy_applied || self.sysproxy_guard_paused {
             return;
         }
 
         let manager = self.sysproxy_manager.clone();
         let port = self.syncable.mixed_port;
         let bypass = self.effective_bypass_list();
-        match tokio::task::spawn_blocking(move || {
-            manager.ensure_takeover("127.0.0.1", port, &bypass)
-        })
-        .await
+        let drifted = {
+            let manager = manager.clone();
+            let bypass = bypass.clone();
+            tokio::task::spawn_blocking(move || manager.check_drift("127.0.0.1", port, &bypass))
+                .await
+        };
+        match drifted {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "system proxy guard failed to read OS proxy");
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "system proxy guard blocking task failed");
+                return;
+            }
+        }
+
+        if self.record_sysproxy_tamper(Instant::now()) {
+            tracing::warn!(
+                limit = SYSPROXY_TAMPER_LIMIT,
+                window_secs = SYSPROXY_TAMPER_WINDOW.as_secs(),
+                "OS system proxy keeps being changed by another application; pausing System Proxy Guard"
+            );
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.sysproxy_guard_paused = true;
+            });
+            return;
+        }
+
+        match tokio::task::spawn_blocking(move || manager.enable("127.0.0.1", port, &bypass)).await
         {
-            Ok(Ok(true)) => {
+            Ok(Ok(())) => {
                 tracing::warn!(
                     desired_port = port,
                     "system proxy drift (host/port/bypass/PAC/AutoDetect) detected by guard; re-applied Verve takeover"
                 );
             }
-            Ok(Ok(false)) => {}
             Ok(Err(err)) => {
-                tracing::warn!(
-                    error = %err,
-                    "system proxy guard failed to check or re-apply OS proxy"
-                );
+                tracing::warn!(error = %err, "system proxy guard failed to re-apply OS proxy");
             }
             Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "system proxy guard blocking task failed"
-                );
+                tracing::warn!(error = %err, "system proxy guard blocking task failed");
+            }
+        }
+    }
+
+    /// Records one external OS proxy change seen by the guard; returns `true` (and pauses the
+    /// guard) once more than [`SYSPROXY_TAMPER_LIMIT`] changes fall inside the window.
+    fn record_sysproxy_tamper(&mut self, now: Instant) -> bool {
+        while self
+            .sysproxy_guard_tampers
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= SYSPROXY_TAMPER_WINDOW)
+        {
+            self.sysproxy_guard_tampers.pop_front();
+        }
+        self.sysproxy_guard_tampers.push_back(now);
+        if self.sysproxy_guard_tampers.len() > SYSPROXY_TAMPER_LIMIT {
+            self.sysproxy_guard_paused = true;
+        }
+        self.sysproxy_guard_paused
+    }
+
+    /// Clears guard contention state after an explicit user decision (System Proxy toggle or
+    /// guard policy change) so the guard resumes re-applying.
+    fn resume_sysproxy_guard(&mut self) {
+        self.sysproxy_guard_tampers.clear();
+        if self.sysproxy_guard_paused {
+            self.sysproxy_guard_paused = false;
+            tracing::info!("System Proxy Guard resumed by user action");
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.sysproxy_guard_paused = false;
+            });
+        }
+    }
+
+    /// Fails every start that was waiting for the geo database download (the user stopped the
+    /// kernel in the meantime).
+    fn cancel_deferred_starts(&mut self) {
+        for action in std::mem::take(&mut self.deferred_starts) {
+            let cancelled = || CoreError::InvalidInput("kernel start cancelled by stop".into());
+            match action {
+                DeferredStart::Start(reply) | DeferredStart::Restart(reply) => {
+                    send_reply("start_kernel", reply, Err(cancelled()));
+                }
+                DeferredStart::Bootstrap(reply) => {
+                    send_reply("bootstrap_runtime", reply, Err(cancelled()));
+                }
             }
         }
     }
@@ -414,6 +486,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_set_system_proxy(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.resume_sysproxy_guard();
         let apply_res = if enabled {
             let _ = self.supervisor.refresh_running().await;
             if !self.supervisor.is_running() {
@@ -476,6 +549,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
         if let Some(v) = sysproxy_guard_enabled {
             candidate.sysproxy_guard_enabled = v;
+            self.resume_sysproxy_guard();
         }
         if let Some(v) = sysproxy_guard_interval_secs {
             candidate.sysproxy_guard_interval_secs = v;
@@ -1069,11 +1143,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         result: Ok(status),
                         probe: Some(probe),
+                        ends_maintenance: false,
                         reply,
                     });
                 });
             }
             ServiceControlAction::Install => {
+                // Installing or repairing stops the running service (and the kernel it
+                // supervises); that drop is expected and the kernel is restarted afterwards.
+                let service_kernel_running = self.kernel_expected_running
+                    && matches!(self.supervisor, KernelSupervisor::Service(_));
+                self.begin_service_maintenance(service_kernel_running);
                 let mut trusted_dirs = Vec::new();
                 let mut bin_to_hash: Option<PathBuf> = None;
 
@@ -1128,6 +1208,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             result: Err(err),
                             probe: Some(probe),
+                            ends_maintenance: true,
                             reply,
                         });
                         return;
@@ -1141,13 +1222,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         result: Ok(status),
                         probe: Some(probe),
+                        ends_maintenance: true,
                         reply,
                     });
                 });
             }
             ServiceControlAction::Uninstall => {
                 // Stop any service-supervised kernel first, disable service_mode_enabled, and
-                // switch back to Direct supervision before removing the OS service.
+                // switch back to Direct supervision before removing the OS service. A kernel
+                // that was running is started again (directly) once the uninstall completes.
+                self.begin_service_maintenance(self.kernel_expected_running);
                 if matches!(self.supervisor, KernelSupervisor::Service(_)) {
                     let _ = self.supervisor.refresh_running().await;
                     if self.supervisor.is_running()
@@ -1179,6 +1263,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             result: Err(err),
                             probe: Some(probe),
+                            ends_maintenance: true,
                             reply,
                         });
                         return;
@@ -1189,6 +1274,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         result: Ok(status),
                         probe: Some(probe),
+                        ends_maintenance: true,
                         reply,
                     });
                 });

@@ -1,11 +1,152 @@
 //! Configuration preflight validation using `<mihomo> -t -d <work_dir> -f <path>`.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use verve_kernel::ConfigDiagnostic;
+
+/// Maximum number of definitive preflight results remembered per kernel client.
+const PREFLIGHT_CACHE_CAPACITY: usize = 16;
+
+/// Geo databases in the kernel working directory that influence `mihomo -t` (GEOIP / GEOSITE /
+/// IP-ASN rules load them while parsing), so their size and modification time are part of the
+/// cache key.
+const PREFLIGHT_GEO_FILES: &[&str] = &[
+    "Country.mmdb",
+    "geoip.metadb",
+    "ASN.mmdb",
+    "GeoIP.dat",
+    "GeoSite.dat",
+];
+
+type PreflightResult = Result<(), Vec<ConfigDiagnostic>>;
+
+/// Bounded cache of definitive `mihomo -t` results keyed by a SHA-256 fingerprint of the
+/// configuration bytes, the kernel binary (path, size, mtime), the working directory, and the
+/// geo databases inside it.
+///
+/// Only results produced by a completed `mihomo -t` run are cached; spawn failures, missing
+/// binaries, and timeouts are always retried.
+#[derive(Debug, Default)]
+pub(crate) struct PreflightCache {
+    entries: Mutex<VecDeque<([u8; 32], PreflightResult)>>,
+}
+
+impl PreflightCache {
+    /// Runs (or replays a cached) `mihomo -t -d <work_dir> -f <config_path>` preflight.
+    pub(crate) async fn run(
+        &self,
+        binary_path: &Path,
+        work_dir: &Path,
+        config_path: &Path,
+        timeout: Duration,
+    ) -> PreflightResult {
+        let key = {
+            let (binary, work, config) = (
+                binary_path.to_path_buf(),
+                work_dir.to_path_buf(),
+                config_path.to_path_buf(),
+            );
+            tokio::task::spawn_blocking(move || preflight_fingerprint(&binary, &work, &config))
+                .await
+                .ok()
+                .flatten()
+        };
+
+        if let Some(key) = key
+            && let Some(cached) = self.lookup(&key)
+        {
+            tracing::debug!("reusing cached mihomo preflight result");
+            return cached;
+        }
+
+        let outcome = run_preflight_outcome(binary_path, work_dir, config_path, timeout).await;
+        if outcome.definitive
+            && let Some(key) = key
+        {
+            self.insert(key, outcome.result.clone());
+        }
+        outcome.result
+    }
+
+    fn lookup(&self, key: &[u8; 32]) -> Option<PreflightResult> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, result)| result.clone())
+    }
+
+    fn insert(&self, key: [u8; 32], result: PreflightResult) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|(k, _)| *k != key);
+        while entries.len() >= PREFLIGHT_CACHE_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back((key, result));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+/// Computes the preflight cache key, or `None` when the configuration or binary metadata cannot
+/// be read (for example a bare `mihomo` resolved through `PATH`), in which case nothing is cached.
+fn preflight_fingerprint(
+    binary_path: &Path,
+    work_dir: &Path,
+    config_path: &Path,
+) -> Option<[u8; 32]> {
+    fn file_stamp(path: &Path) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some(format!("{}:{modified}", meta.len()))
+    }
+
+    let yaml = std::fs::read(config_path).ok()?;
+    let binary_stamp = file_stamp(binary_path)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&yaml);
+    hasher.update([0]);
+    hasher.update(binary_path.as_os_str().as_encoded_bytes());
+    hasher.update([0]);
+    hasher.update(binary_stamp.as_bytes());
+    hasher.update([0]);
+    hasher.update(work_dir.as_os_str().as_encoded_bytes());
+    for name in PREFLIGHT_GEO_FILES {
+        let stamp = file_stamp(&work_dir.join(name)).unwrap_or_else(|| "-".to_owned());
+        hasher.update([0]);
+        hasher.update(format!("{name}={stamp}").as_bytes());
+    }
+    Some(hasher.finalize().into())
+}
+
+struct PreflightOutcome {
+    result: PreflightResult,
+    /// `true` when `mihomo -t` ran to completion, so the result only depends on the inputs.
+    definitive: bool,
+}
 
 /// Windows process creation flag preventing a flashing console window when spawning `mihomo -t`.
 #[cfg(windows)]
@@ -15,29 +156,42 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 ///
 /// Fails explicitly when `binary_path` is empty or missing, when `mihomo -t` exits non-zero,
 /// OR when stdout/stderr contains fatal Mihomo diagnostics even on a zero exit code.
+#[cfg(test)]
 pub(crate) async fn run_preflight(
     binary_path: &Path,
     work_dir: &Path,
     config_path: &Path,
     timeout: Duration,
-) -> Result<(), Vec<ConfigDiagnostic>> {
-    if binary_path.as_os_str().is_empty() {
-        return Err(vec![ConfigDiagnostic {
+) -> PreflightResult {
+    run_preflight_outcome(binary_path, work_dir, config_path, timeout)
+        .await
+        .result
+}
+
+/// Uncached preflight run that also reports whether the result is definitive (cacheable).
+async fn run_preflight_outcome(
+    binary_path: &Path,
+    work_dir: &Path,
+    config_path: &Path,
+    timeout: Duration,
+) -> PreflightOutcome {
+    let transient = |message: String| PreflightOutcome {
+        result: Err(vec![ConfigDiagnostic {
             line: None,
             column: None,
-            message: "mihomo binary path is empty; cannot validate configuration".into(),
-        }]);
+            message,
+        }]),
+        definitive: false,
+    };
+    if binary_path.as_os_str().is_empty() {
+        return transient("mihomo binary path is empty; cannot validate configuration".into());
     }
     if (binary_path.is_absolute() || binary_path.components().count() > 1) && !binary_path.exists()
     {
-        return Err(vec![ConfigDiagnostic {
-            line: None,
-            column: None,
-            message: format!(
-                "mihomo binary not found at `{}`; cannot validate configuration",
-                binary_path.display()
-            ),
-        }]);
+        return transient(format!(
+            "mihomo binary not found at `{}`; cannot validate configuration",
+            binary_path.display()
+        ));
     }
 
     let mut cmd = Command::new(binary_path);
@@ -58,28 +212,34 @@ pub(crate) async fn run_preflight(
     let output = match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => {
-            return Err(vec![ConfigDiagnostic {
-                line: None,
-                column: None,
-                message: format!(
-                    "failed to spawn mihomo preflight `{}`: {err}",
-                    binary_path.display()
-                ),
-            }]);
+            return transient(format!(
+                "failed to spawn mihomo preflight `{}`: {err}",
+                binary_path.display()
+            ));
         }
         Err(_) => {
-            return Err(vec![timeout_diagnostic(timeout)]);
+            return PreflightOutcome {
+                result: Err(vec![timeout_diagnostic(timeout)]),
+                definitive: false,
+            };
         }
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.success() && !has_fatal_preflight_output(&stdout, &stderr) {
-        return Ok(());
+    let result = if output.status.success() && !has_fatal_preflight_output(&stdout, &stderr) {
+        Ok(())
+    } else {
+        Err(parse_preflight_diagnostics(
+            &stdout,
+            &stderr,
+            output.status.code(),
+        ))
+    };
+    PreflightOutcome {
+        result,
+        definitive: true,
     }
-
-    let diagnostics = parse_preflight_diagnostics(&stdout, &stderr, output.status.code());
-    Err(diagnostics)
 }
 
 /// Returns `true` if `mihomo -t` output contains fatal diagnostic markers that indicate
@@ -402,5 +562,87 @@ configuration file C:\temp\broken.yaml test failed"#;
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn preflight_cache_reuses_definitive_results_until_inputs_change() {
+        let dir = tempfile_dir("verve-preflight-cache");
+
+        #[cfg(windows)]
+        let fake_bin = {
+            let script = dir.join("fake-mihomo.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\necho run>> \"%~dp0runs.txt\"\r\nexit /b 0\r\n",
+            )
+            .expect("write fake cmd");
+            script
+        };
+
+        #[cfg(unix)]
+        let fake_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("fake-mihomo.sh");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs.txt\"\nexit 0\n",
+            )
+            .expect("write fake sh");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake sh");
+            script
+        };
+        let runs = || {
+            std::fs::read_to_string(dir.join("runs.txt"))
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+
+        let cfg = dir.join("candidate.yaml");
+        std::fs::write(&cfg, "mode: rule\n").expect("write config");
+        let cache = PreflightCache::default();
+        let timeout = Duration::from_secs(10);
+
+        cache
+            .run(&fake_bin, &dir, &cfg, timeout)
+            .await
+            .expect("first run");
+        cache
+            .run(&fake_bin, &dir, &cfg, timeout)
+            .await
+            .expect("cached run");
+        assert_eq!(runs(), 1, "identical inputs must reuse the cached result");
+
+        std::fs::write(&cfg, "mode: global\n").expect("rewrite config");
+        cache
+            .run(&fake_bin, &dir, &cfg, timeout)
+            .await
+            .expect("changed yaml");
+        assert_eq!(runs(), 2, "changed YAML must re-run mihomo -t");
+
+        std::fs::write(dir.join("GeoSite.dat"), b"\x0a").expect("write geo");
+        cache
+            .run(&fake_bin, &dir, &cfg, timeout)
+            .await
+            .expect("changed geo");
+        assert_eq!(runs(), 3, "new geo database must re-run mihomo -t");
+        assert_eq!(cache.len(), 3);
+
+        let missing = dir.join("missing-mihomo.exe");
+        cache
+            .run(&missing, &dir, &cfg, timeout)
+            .await
+            .expect_err("missing binary fails");
+        assert_eq!(cache.len(), 3, "non-definitive failures are never cached");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
     }
 }

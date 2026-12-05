@@ -20,5 +20,5 @@ pub use update_dialog::{
 };
 pub use window::{
     AppDataDir, AppShell, default_main_window_options, default_main_window_options_with_size,
-    resolve_runtime_alert_message, resolve_saved_window_size,
+    resolve_health_indicator, resolve_runtime_alert_message, resolve_saved_window_size,
 };

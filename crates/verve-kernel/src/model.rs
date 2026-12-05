@@ -400,4 +400,7 @@ pub enum KernelError {
     /// Generic I/O error.
     #[error("kernel I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// The kernel adapter does not implement the requested optional operation.
+    #[error("kernel operation is not supported: {0}")]
+    Unsupported(&'static str),
 }
