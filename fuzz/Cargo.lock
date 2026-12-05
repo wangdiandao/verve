@@ -1785,7 +1785,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "verve-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "rand",
@@ -1809,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "verve-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "verve-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "argon2",
