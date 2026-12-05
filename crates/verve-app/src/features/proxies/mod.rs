@@ -281,6 +281,7 @@ impl ProxiesView {
         let key = proxy_layout_key(
             visible,
             &proxies.nodes,
+            &proxies.delay_testing,
             topology,
             &self.search_query,
             &sort_of,

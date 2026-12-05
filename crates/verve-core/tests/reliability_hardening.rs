@@ -78,6 +78,7 @@ impl ReliabilityMockKernel {
                 fixed: None,
                 all: vec!["hk-01".into(), "jp-timeout".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         };

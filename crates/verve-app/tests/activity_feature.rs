@@ -86,6 +86,7 @@ impl ProxyKernel for ActivityTestKernel {
                     fixed: None,
                     all: vec!["hk-01".into(), "DIRECT".into()],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "Streaming".into(),
@@ -94,6 +95,7 @@ impl ProxyKernel for ActivityTestKernel {
                     fixed: None,
                     all: vec!["hk-01".into()],
                     hidden: false,
+                    test_url: None,
                 },
             ],
             nodes,
@@ -586,6 +588,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
                 fixed: None,
                 all: vec!["hk-01".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             },
             ProxyGroup {
                 name: "Streaming".into(),
@@ -594,6 +597,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
                 fixed: None,
                 all: vec!["hk-01".into()],
                 hidden: false,
+                test_url: None,
             },
         ];
     });

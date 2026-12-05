@@ -622,6 +622,7 @@ mod tests {
             fixed: None,
             all: vec!["hk-01".into()],
             hidden: true,
+            test_url: None,
         };
         let url_test = ProxyGroup {
             name: "Auto".into(),
@@ -630,6 +631,7 @@ mod tests {
             fixed: None,
             all: vec!["sg-01".into()],
             hidden: false,
+            test_url: None,
         };
         let visible_select = ProxyGroup {
             name: "Proxy".into(),
@@ -638,6 +640,7 @@ mod tests {
             fixed: None,
             all: vec!["hk-01".into(), "jp-01".into()],
             hidden: false,
+            test_url: None,
         };
 
         let global_select = ProxyGroup {
@@ -647,6 +650,7 @@ mod tests {
             fixed: None,
             all: vec!["Proxy".into(), "DIRECT".into()],
             hidden: false,
+            test_url: None,
         };
 
         let mixed = [

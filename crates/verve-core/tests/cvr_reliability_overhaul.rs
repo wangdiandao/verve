@@ -117,6 +117,7 @@ impl ProxyKernel for TestKernel {
                 fixed: None,
                 all: vec!["tokyo-01".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         })

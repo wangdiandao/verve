@@ -4,6 +4,15 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Latency tests show each node's result as soon as it arrives instead of after the whole group finishes, and run up to 32 tests at a time instead of 8.
+- A proxy group is tested with the test URL set in its config (`url`); groups without one use the default test URL from settings.
+
+### UI & UX
+
+- Nodes being tested show a pending latency badge, and a group sorted by latency keeps its order until its test finishes.
+
 ## 0.2.0 - 2026-12-05
 
 ### Core & Kernel

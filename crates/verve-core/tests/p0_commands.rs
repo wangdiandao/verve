@@ -72,6 +72,7 @@ impl P0MockKernel {
                         "COMPATIBLE".into(),
                     ],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "Auto".into(),
@@ -80,6 +81,7 @@ impl P0MockKernel {
                     fixed: None,
                     all: vec!["sg-01".into(), "us-fail".into(), "hk-01".into()],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "HiddenGroup".into(),
@@ -88,6 +90,7 @@ impl P0MockKernel {
                     fixed: None,
                     all: vec!["hk-01".into()],
                     hidden: true,
+                    test_url: None,
                 },
             ],
             nodes,

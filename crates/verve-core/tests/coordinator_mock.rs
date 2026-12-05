@@ -85,6 +85,7 @@ impl Default for MockState {
                 fixed: None,
                 all: vec!["hk-01".into(), "jp-01".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         };
@@ -355,6 +356,7 @@ async fn snapshot_store_preserves_untouched_arc_pointers_and_revisions() {
             fixed: None,
             all: vec!["DIRECT".into()],
             hidden: false,
+            test_url: None,
         });
     });
     assert_eq!(rev, 1);

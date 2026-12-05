@@ -180,6 +180,7 @@ impl ProxyKernel for V006MockKernel {
                     fixed: None,
                     all: vec!["hk-01".into(), "jp-01".into()],
                     hidden: false,
+                    test_url: None,
                 },
                 ProxyGroup {
                     name: "Auto".into(),
@@ -188,6 +189,7 @@ impl ProxyKernel for V006MockKernel {
                     fixed,
                     all: vec!["hk-01".into(), "jp-01".into()],
                     hidden: false,
+                    test_url: None,
                 },
             ],
             nodes,

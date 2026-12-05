@@ -176,6 +176,10 @@ mod tests {
         assert_eq!(LatencyBadge::new(Some(0)).formatted_text(), "0 ms");
         assert_eq!(LatencyBadge::new(Some(65535)).formatted_text(), "65535 ms");
         assert_eq!(LatencyBadge::new(None).formatted_text(), "--");
+        let testing = LatencyBadge::new(Some(42)).testing(true);
+        assert_eq!(testing.formatted_text(), "…");
+        assert_eq!(testing.formatted_shared_text().as_ref(), "…");
+        assert_eq!(testing.band(), LatencyBand::Unavailable);
         assert_eq!(
             LatencyBadge::new(None).formatted_shared_text().as_ref(),
             "--"

@@ -123,6 +123,7 @@ impl ProxyKernel for SimpleMockKernel {
                 fixed: None,
                 all: vec!["DIRECT".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         })

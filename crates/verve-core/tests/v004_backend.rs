@@ -75,6 +75,7 @@ impl Default for V004MockKernel {
                 fixed: None,
                 all: vec!["hk-01".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         };

@@ -72,6 +72,7 @@ impl ProxyKernel for V005MockKernel {
                 fixed: None,
                 all: vec!["node-a".into(), "node-b".into(), "DIRECT".into()],
                 hidden: false,
+                test_url: None,
             }],
             nodes,
         })

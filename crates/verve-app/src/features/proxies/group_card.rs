@@ -126,6 +126,13 @@ impl ProxiesView {
             .as_deref()
             .and_then(|name| proxies.nodes.get(name))
             .and_then(|node| node.latest_delay_ms);
+        let selected_testing = active_now
+            .as_deref()
+            .is_some_and(|name| proxies.delay_testing.contains(name));
+        let group_under_test = group
+            .all
+            .iter()
+            .any(|member| proxies.delay_testing.contains(member));
 
         let kind_label = localized_group_kind(&group.kind);
         let count_label = if self.search_query.trim().is_empty() {
@@ -242,7 +249,7 @@ impl ProxiesView {
                                 .text_color(tokens.on_surface_variant)
                                 .child(current.to_owned()),
                         )
-                        .child(LatencyBadge::new(selected_delay))
+                        .child(LatencyBadge::new(selected_delay).testing(selected_testing))
                     }),
             );
 
@@ -305,6 +312,7 @@ impl ProxiesView {
             symbol_icon(Symbol::SPEED),
         )
         .size(ControlSize::ExtraSmall)
+        .disabled(group_under_test)
         .on_activate(move |_, _| {
             group_test_cmd.test_group_delay(
                 group_test_name.clone(),
@@ -389,6 +397,7 @@ impl ProxiesView {
         let is_selectable = is_group_selectable(&group.kind);
         let highlighted = self.highlighted_target();
         let delay_timeout = probe.timeout;
+        let group_test_url = group.effective_test_url(&probe.url).to_owned();
 
         let mut row = div().w_full().flex().flex_row().gap(px(8.0));
         let shown = range.len();
@@ -402,6 +411,7 @@ impl ProxiesView {
                 .map(|n| n.protocol.clone())
                 .unwrap_or_else(|| rust_i18n::t!("proxies.protocol_group").into_owned());
             let delay = node_meta.and_then(|n| n.latest_delay_ms);
+            let testing = proxies.delay_testing.contains(member.as_str());
             let udp = node_meta.is_some_and(|n| n.udp);
 
             let bg = if is_selected {
@@ -427,7 +437,7 @@ impl ProxiesView {
 
             let probe_cmd = self.commands.clone();
             let probe_node = member.clone();
-            let probe_url = probe.url.clone();
+            let probe_url = group_test_url.clone();
 
             let protocol_text = if udp {
                 rust_i18n::t!("proxies.protocol_udp", protocol = protocol).into_owned()
@@ -485,7 +495,7 @@ impl ProxiesView {
                                 .text_color(title_color)
                                 .child(member.clone()),
                         )
-                        .child(LatencyBadge::new(delay)),
+                        .child(LatencyBadge::new(delay).testing(testing)),
                 )
                 .child(
                     div()
@@ -511,6 +521,7 @@ impl ProxiesView {
                                 symbol_icon(Symbol::SPEED),
                             )
                             .size(ControlSize::ExtraSmall)
+                            .disabled(testing)
                             .on_activate(move |_, _| {
                                 probe_cmd.test_delay(
                                     probe_node.clone(),

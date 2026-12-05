@@ -257,6 +257,9 @@ pub struct ProxiesSlice {
     pub nodes: BTreeMap<String, ProxyNode>,
     /// Registered external proxy providers.
     pub providers: Vec<ProxyProviderInfo>,
+    /// Nodes with a latency probe in flight; each leaves the set when its result arrives.
+    #[serde(default)]
+    pub delay_testing: BTreeSet<String>,
 }
 
 /// Last failed remote subscription refresh attempt for one profile.

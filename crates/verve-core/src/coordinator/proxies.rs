@@ -1,18 +1,24 @@
 //! Proxy topology, selection persistence, non-blocking delay testing, and external providers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::oneshot;
-use verve_kernel::{ProviderKind, ProxyKernel, ProxyProviderInfo, ProxyTopology};
+use verve_kernel::{
+    KernelError, ProviderKind, ProxyGroup, ProxyKernel, ProxyProviderInfo, ProxyTopology,
+};
 
 use crate::commands::{BatchDelayResults, ProxyCommand};
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs, send_reply};
 use crate::error::CoreError;
 
-const MAX_CONCURRENT_DELAY_TESTS: usize = 8;
+/// Latency probes in flight per test batch.
+const MAX_CONCURRENT_DELAY_TESTS: usize = 32;
+
+/// How often a running latency test publishes the results that arrived since the last update.
+const DELAY_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Sentinel stored in SQLite `delay_cache` when a node times out during a latency probe so
 /// `overlay_cached_delays` never resurrects stale latency values across refreshes or restarts.
@@ -39,8 +45,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 timeout,
                 reply,
             } => {
-                let res = self.handle_test_delay(&node, &url, timeout).await;
-                send_reply("test_delay", reply, res);
+                self.spawn_delay_test(
+                    DelayScope::Node { node, url },
+                    timeout,
+                    DelayReply::Single(reply),
+                );
             }
             ProxyCommand::TestGroupDelay {
                 group,
@@ -48,14 +57,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 timeout,
                 reply,
             } => {
-                self.spawn_test_group_delay(group, url, timeout, reply);
+                self.spawn_delay_test(
+                    DelayScope::Group { group, url },
+                    timeout,
+                    DelayReply::Batch {
+                        action: "test_group_delay",
+                        reply,
+                    },
+                );
             }
             ProxyCommand::TestAllGroupsDelay {
                 url,
                 timeout,
                 reply,
             } => {
-                self.spawn_test_all_groups_delay(url, timeout, reply);
+                self.spawn_delay_test(
+                    DelayScope::AllGroups { url },
+                    timeout,
+                    DelayReply::Batch {
+                        action: "test_all_groups_delay",
+                        reply,
+                    },
+                );
             }
             ProxyCommand::UpdateProvider { kind, name, reply } => {
                 let res = self.handle_update_provider(kind, &name).await;
@@ -101,11 +124,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Clears all proxy groups, nodes, and providers from `ProxiesSlice` (used on kernel stop,
     /// unexpected crash, shutdown, and active profile deletion).
-    pub(super) fn clear_proxies_slice(&self) {
+    ///
+    /// Latency test batches still in flight are discarded, so their failed probes against the
+    /// stopped kernel never overwrite cached latencies.
+    pub(super) fn clear_proxies_slice(&mut self) {
+        self.delay_tests.discard_all();
         let current = self.snapshots.snapshot();
         if current.proxies.groups.is_empty()
             && current.proxies.nodes.is_empty()
             && current.proxies.providers.is_empty()
+            && current.proxies.delay_testing.is_empty()
         {
             return;
         }
@@ -113,6 +141,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             proxies.groups.clear();
             proxies.nodes.clear();
             proxies.providers.clear();
+            proxies.delay_testing.clear();
         });
     }
 
@@ -246,187 +275,107 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) async fn handle_test_delay(
+    /// Runs a latency test on a spawned task so `run_loop` stays responsive; results stream
+    /// back through [`InternalEvent::DelayProgress`] and the reply follows
+    /// [`InternalEvent::DelayFinished`].
+    pub(super) fn spawn_delay_test(
         &mut self,
-        node: &str,
-        url: &str,
+        scope: DelayScope,
         timeout: Duration,
-    ) -> Result<u16, CoreError> {
-        let now = now_unix_secs();
-        match self.kernel.test_delay(node, url, timeout).await {
-            Ok(delay) => {
-                self.state_store.set_delay_ms(node, delay, now)?;
-                let mut topology = self.kernel.fetch_proxies().await?;
-                let delay_cache = self.state_store.get_delay_cache()?;
-                overlay_cached_delays(&mut topology, &delay_cache);
-                if let Some(entry) = topology.nodes.get_mut(node) {
-                    entry.latest_delay_ms = Some(delay);
-                }
-
-                self.snapshots.publish_proxies(|proxies| {
-                    proxies.groups = topology.groups;
-                    proxies.nodes = topology.nodes;
-                });
-
-                Ok(delay)
-            }
-            Err(err) => {
-                // Clear stale cached latency in SQLite & snapshot so timed-out nodes never
-                // keep displaying old green latencies.
-                let _ = self
-                    .state_store
-                    .set_delay_ms(node, CLEARED_DELAY_SENTINEL, now);
-                self.snapshots.publish_proxies(|proxies| {
-                    if let Some(entry) = proxies.nodes.get_mut(node) {
-                        entry.latest_delay_ms = None;
-                    }
-                });
-                Err(CoreError::Kernel(err))
-            }
-        }
-    }
-
-    /// Offloads group batch latency probing to a spawned Tokio task so `run_loop` stays responsive.
-    pub(super) fn spawn_test_group_delay(
-        &self,
-        group: String,
-        url: String,
-        timeout: Duration,
-        reply: Option<oneshot::Sender<Result<BatchDelayResults, CoreError>>>,
+        reply: DelayReply,
     ) {
+        let batch = self.delay_tests.next_batch();
         let kernel = Arc::clone(&self.kernel);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
-
-        tokio::spawn(async move {
-            let topology = match tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    send_reply("test_group_delay", reply, Err(CoreError::ChannelClosed));
-                    return;
-                }
-                res = kernel.fetch_proxies() => res,
-            } {
-                Ok(topology) => topology,
-                Err(err) => {
-                    send_reply("test_group_delay", reply, Err(CoreError::Kernel(err)));
-                    return;
-                }
-            };
-
-            let Some(target_group) = topology.groups.iter().find(|g| g.name == group) else {
-                send_reply(
-                    "test_group_delay",
-                    reply,
-                    Err(CoreError::InvalidInput(format!(
-                        "proxy group `{group}` not found"
-                    ))),
-                );
-                return;
-            };
-
-            let group_names: HashSet<&str> =
-                topology.groups.iter().map(|g| g.name.as_str()).collect();
-            let mut seen = HashSet::new();
-            let mut targets = Vec::new();
-            for member in &target_group.all {
-                if is_builtin_proxy_name(member) || group_names.contains(member.as_str()) {
-                    continue;
-                }
-                if seen.insert(member.as_str()) {
-                    targets.push(member.clone());
-                }
-            }
-
-            run_spawned_delay_probes(kernel, tx, cancel, topology, targets, url, timeout, reply)
-                .await;
-        });
+        tokio::spawn(run_delay_test(
+            kernel, tx, cancel, batch, scope, timeout, reply,
+        ));
     }
 
-    /// Offloads all-groups batch latency probing to a spawned Tokio task so `run_loop` stays responsive.
-    pub(super) fn spawn_test_all_groups_delay(
-        &self,
-        url: String,
-        timeout: Duration,
-        reply: Option<oneshot::Sender<Result<BatchDelayResults, CoreError>>>,
-    ) {
-        let kernel = Arc::clone(&self.kernel);
-        let tx = self.internal_tx.clone();
-        let cancel = self.shutdown_token.child_token();
-
-        tokio::spawn(async move {
-            let topology = match tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    send_reply("test_all_groups_delay", reply, Err(CoreError::ChannelClosed));
-                    return;
-                }
-                res = kernel.fetch_proxies() => res,
-            } {
-                Ok(topology) => topology,
-                Err(err) => {
-                    send_reply("test_all_groups_delay", reply, Err(CoreError::Kernel(err)));
-                    return;
-                }
-            };
-
-            let group_names: HashSet<&str> =
-                topology.groups.iter().map(|g| g.name.as_str()).collect();
-            let mut seen = HashSet::new();
-            let mut targets = Vec::new();
-
-            for group in topology.groups.iter().filter(|g| !g.hidden) {
-                for member in &group.all {
-                    if is_builtin_proxy_name(member) || group_names.contains(member.as_str()) {
-                        continue;
-                    }
-                    if seen.insert(member.as_str()) {
-                        targets.push(member.clone());
-                    }
-                }
-            }
-
-            run_spawned_delay_probes(kernel, tx, cancel, topology, targets, url, timeout, reply)
-                .await;
-        });
-    }
-
-    pub(super) fn commit_delay_batch_results(
-        &mut self,
-        mut topology: ProxyTopology,
-        measured: Vec<(String, Option<u16>)>,
-    ) -> Result<BatchDelayResults, CoreError> {
-        let now = now_unix_secs();
-        let mut results = BTreeMap::new();
-        for (node, delay) in measured {
-            match delay {
-                Some(ms) if ms > 0 => {
-                    self.state_store.set_delay_ms(&node, ms, now)?;
-                    results.insert(node, Some(ms));
-                }
-                _ => {
-                    // Clear stale latency in SQLite when a node times out / returns 0.
-                    self.state_store
-                        .set_delay_ms(&node, CLEARED_DELAY_SENTINEL, now)?;
-                    results.insert(node, None);
-                }
-            }
+    /// Marks the resolved targets of `batch` as in flight.
+    pub(super) fn start_delay_batch(&mut self, batch: DelayBatchId, nodes: Vec<String>) {
+        if !self.delay_tests.start(batch, nodes) {
+            return;
         }
-
-        let delay_cache = self.state_store.get_delay_cache()?;
-        overlay_cached_delays(&mut topology, &delay_cache);
-        for (node, delay) in &results {
-            if let Some(entry) = topology.nodes.get_mut(node) {
-                entry.latest_delay_ms = *delay;
-            }
-        }
-
+        let testing = self.delay_tests.in_flight();
         self.snapshots.publish_proxies(|proxies| {
-            proxies.groups = topology.groups;
-            proxies.nodes = topology.nodes;
+            proxies.delay_testing = testing;
         });
+    }
 
-        Ok(results)
+    /// Caches and publishes latency results of a live batch; results of a discarded batch are
+    /// dropped.
+    pub(super) fn apply_delay_results(
+        &mut self,
+        batch: DelayBatchId,
+        measured: Vec<(String, Option<u16>)>,
+    ) {
+        if measured.is_empty() || !self.delay_tests.complete(batch, &measured) {
+            return;
+        }
+        let now = now_unix_secs();
+        for (node, delay) in &measured {
+            // A failed probe stores the sentinel so a stale latency is never resurrected.
+            let stored = delay.unwrap_or(CLEARED_DELAY_SENTINEL);
+            if let Err(err) = self.state_store.set_delay_ms(node, stored, now) {
+                tracing::warn!(node = %node, error = %err, "failed to cache latency result");
+            }
+        }
+        let testing = self.delay_tests.in_flight();
+        self.snapshots.publish_proxies(|proxies| {
+            for (node, delay) in &measured {
+                if let Some(entry) = proxies.nodes.get_mut(node) {
+                    entry.latest_delay_ms = *delay;
+                }
+            }
+            proxies.delay_testing = testing;
+        });
+    }
+
+    /// Applies the last results of a batch, publishes the topology fetched after its probes,
+    /// and answers the caller.
+    pub(super) fn finish_delay_batch(&mut self, finished: DelayFinished) {
+        let DelayFinished {
+            batch,
+            topology,
+            unsent,
+            outcomes,
+            reply,
+        } = finished;
+        if self.delay_tests.is_live(batch) {
+            self.apply_delay_results(batch, unsent);
+            self.delay_tests.finish(batch);
+            let testing = self.delay_tests.in_flight();
+            match topology {
+                Some(mut topology) => {
+                    match self.state_store.get_delay_cache() {
+                        Ok(cache) => overlay_cached_delays(&mut topology, &cache),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to read cached latencies");
+                        }
+                    }
+                    for (node, outcome) in &outcomes {
+                        if let Some(entry) = topology.nodes.get_mut(node) {
+                            entry.latest_delay_ms = probe_delay(outcome);
+                        }
+                    }
+                    self.snapshots.publish_proxies(|proxies| {
+                        proxies.groups = topology.groups;
+                        proxies.nodes = topology.nodes;
+                        proxies.delay_testing = testing;
+                    });
+                }
+                None => {
+                    if self.snapshots.snapshot().proxies.delay_testing != testing {
+                        self.snapshots.publish_proxies(|proxies| {
+                            proxies.delay_testing = testing;
+                        });
+                    }
+                }
+            }
+        }
+        reply.complete(outcomes);
     }
 
     pub(super) async fn handle_refresh_proxy_providers(
@@ -523,43 +472,273 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_spawned_delay_probes<K: ProxyKernel>(
+/// Identifies a latency test batch; batches started before the last
+/// [`DelayTests::discard_all`] are stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DelayBatchId {
+    generation: u64,
+    id: u64,
+}
+
+/// Latency test batches in flight.
+#[derive(Debug, Default)]
+pub(crate) struct DelayTests {
+    generation: u64,
+    next_id: u64,
+    /// Nodes of each live batch whose results have not arrived yet.
+    pending: BTreeMap<u64, BTreeSet<String>>,
+}
+
+impl DelayTests {
+    fn next_batch(&mut self) -> DelayBatchId {
+        self.next_id += 1;
+        DelayBatchId {
+            generation: self.generation,
+            id: self.next_id,
+        }
+    }
+
+    /// Forgets every batch; their later events are ignored.
+    fn discard_all(&mut self) {
+        self.generation += 1;
+        self.pending.clear();
+    }
+
+    fn is_live(&self, batch: DelayBatchId) -> bool {
+        batch.generation == self.generation
+    }
+
+    /// Registers the targets of `batch`; returns `false` for a stale batch.
+    fn start(&mut self, batch: DelayBatchId, nodes: Vec<String>) -> bool {
+        if !self.is_live(batch) {
+            return false;
+        }
+        self.pending.insert(batch.id, nodes.into_iter().collect());
+        true
+    }
+
+    /// Removes measured nodes from the batch's pending set; returns `false` for a stale batch.
+    fn complete(&mut self, batch: DelayBatchId, measured: &[(String, Option<u16>)]) -> bool {
+        if !self.is_live(batch) {
+            return false;
+        }
+        if let Some(pending) = self.pending.get_mut(&batch.id) {
+            for (node, _) in measured {
+                pending.remove(node);
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self, batch: DelayBatchId) {
+        self.pending.remove(&batch.id);
+    }
+
+    /// Nodes with a probe in flight across all live batches.
+    fn in_flight(&self) -> BTreeSet<String> {
+        self.pending.values().flatten().cloned().collect()
+    }
+}
+
+/// Which nodes a latency test probes.
+#[derive(Debug)]
+pub(crate) enum DelayScope {
+    /// One node against `url`.
+    Node { node: String, url: String },
+    /// Leaf members of `group` against the group's test URL, or `url` when it has none.
+    Group { group: String, url: String },
+    /// Each leaf node of the visible groups once, against the test URL of the first visible
+    /// group containing it, or `url` when that group has none.
+    AllGroups { url: String },
+}
+
+impl DelayScope {
+    /// Resolves `(node, url)` probe targets, fetching the topology when needed.
+    async fn targets<K: ProxyKernel>(self, kernel: &K) -> Result<Vec<(String, String)>, CoreError> {
+        match self {
+            Self::Node { node, url } => Ok(vec![(node, url)]),
+            Self::Group { group, url } => {
+                let topology = kernel.fetch_proxies().await?;
+                let target = topology
+                    .groups
+                    .iter()
+                    .find(|g| g.name == group)
+                    .ok_or_else(|| {
+                        CoreError::InvalidInput(format!("proxy group `{group}` not found"))
+                    })?;
+                Ok(delay_targets(&topology, std::iter::once(target), &url))
+            }
+            Self::AllGroups { url } => {
+                let topology = kernel.fetch_proxies().await?;
+                let visible = topology.groups.iter().filter(|g| !g.hidden);
+                Ok(delay_targets(&topology, visible, &url))
+            }
+        }
+    }
+}
+
+/// Leaf members of `groups`, each listed once with the test URL of the first group naming it.
+fn delay_targets<'a>(
+    topology: &ProxyTopology,
+    groups: impl Iterator<Item = &'a ProxyGroup>,
+    default_url: &str,
+) -> Vec<(String, String)> {
+    let group_names: HashSet<&str> = topology.groups.iter().map(|g| g.name.as_str()).collect();
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for group in groups {
+        let url = group.effective_test_url(default_url);
+        for member in &group.all {
+            if is_builtin_proxy_name(member) || group_names.contains(member.as_str()) {
+                continue;
+            }
+            if seen.insert(member.as_str()) {
+                targets.push((member.clone(), url.to_owned()));
+            }
+        }
+    }
+    targets
+}
+
+/// Final report of a latency test task.
+#[derive(Debug)]
+pub(crate) struct DelayFinished {
+    batch: DelayBatchId,
+    /// Topology fetched after the probes, so automatic groups show the node they picked.
+    topology: Option<ProxyTopology>,
+    /// Results not yet sent in a progress event.
+    unsent: Vec<(String, Option<u16>)>,
+    /// Every probe outcome of the batch.
+    outcomes: Vec<(String, Result<u16, KernelError>)>,
+    reply: DelayReply,
+}
+
+/// Reply channel of a latency test command.
+#[derive(Debug)]
+pub(crate) enum DelayReply {
+    /// `TestDelay`: the node's delay or the kernel error.
+    Single(Option<oneshot::Sender<Result<u16, CoreError>>>),
+    /// `TestGroupDelay` / `TestAllGroupsDelay`: per-node delays (`None` for failed probes).
+    Batch {
+        action: &'static str,
+        reply: Option<oneshot::Sender<Result<BatchDelayResults, CoreError>>>,
+    },
+}
+
+impl DelayReply {
+    fn fail(self, err: CoreError) {
+        match self {
+            Self::Single(reply) => send_reply("test_delay", reply, Err(err)),
+            Self::Batch { action, reply } => send_reply(action, reply, Err(err)),
+        }
+    }
+
+    fn complete(self, outcomes: Vec<(String, Result<u16, KernelError>)>) {
+        match self {
+            Self::Single(reply) => {
+                let res = match outcomes.into_iter().next() {
+                    Some((_, Ok(delay))) => Ok(delay),
+                    Some((_, Err(err))) => Err(CoreError::Kernel(err)),
+                    None => Err(CoreError::ChannelClosed),
+                };
+                send_reply("test_delay", reply, res);
+            }
+            Self::Batch { action, reply } => {
+                let results = outcomes
+                    .iter()
+                    .map(|(node, outcome)| (node.clone(), probe_delay(outcome)))
+                    .collect();
+                send_reply(action, reply, Ok(results));
+            }
+        }
+    }
+}
+
+/// Delay of a successful probe; `None` for failures and zero readings.
+fn probe_delay(outcome: &Result<u16, KernelError>) -> Option<u16> {
+    match outcome {
+        Ok(delay) if *delay > 0 => Some(*delay),
+        _ => None,
+    }
+}
+
+async fn run_delay_test<K: ProxyKernel>(
     kernel: Arc<K>,
     tx: tokio::sync::mpsc::UnboundedSender<InternalEvent>,
     cancel: tokio_util::sync::CancellationToken,
-    topology: ProxyTopology,
-    targets: Vec<String>,
-    url: String,
+    batch: DelayBatchId,
+    scope: DelayScope,
     timeout: Duration,
-    reply: Option<oneshot::Sender<Result<BatchDelayResults, CoreError>>>,
+    reply: DelayReply,
 ) {
-    let probe_fut = stream::iter(targets)
-        .map(|node| {
-            let kernel = Arc::clone(&kernel);
-            let probe_url = url.clone();
-            async move {
-                let delay = kernel.test_delay(&node, &probe_url, timeout).await.ok();
-                (node, delay)
-            }
-        })
-        .buffer_unordered(MAX_CONCURRENT_DELAY_TESTS)
-        .collect::<Vec<_>>();
-
-    let measured = tokio::select! {
+    let targets = tokio::select! {
         biased;
-        _ = cancel.cancelled() => {
-            send_reply("test_group_delay", reply, Err(CoreError::ChannelClosed));
+        () = cancel.cancelled() => {
+            reply.fail(CoreError::ChannelClosed);
             return;
         }
-        res = probe_fut => res,
+        res = scope.targets(&*kernel) => match res {
+            Ok(targets) => targets,
+            Err(err) => {
+                reply.fail(err);
+                return;
+            }
+        },
     };
+    let nodes = targets.iter().map(|(node, _)| node.clone()).collect();
+    let _ = tx.send(InternalEvent::DelayStarted { batch, nodes });
 
-    let _ = tx.send(InternalEvent::DelayBatch {
+    let mut probes = stream::iter(targets)
+        .map(|(node, url)| {
+            let kernel = Arc::clone(&kernel);
+            async move {
+                let outcome = kernel.test_delay(&node, &url, timeout).await;
+                (node, outcome)
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_DELAY_TESTS);
+
+    let mut flush = tokio::time::interval(DELAY_PROGRESS_INTERVAL);
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    flush.reset();
+    let mut unsent = Vec::new();
+    let mut outcomes = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                reply.fail(CoreError::ChannelClosed);
+                return;
+            }
+            _ = flush.tick(), if !unsent.is_empty() => {
+                let measured = std::mem::take(&mut unsent);
+                let _ = tx.send(InternalEvent::DelayProgress { batch, measured });
+            }
+            next = probes.next() => match next {
+                Some((node, outcome)) => {
+                    unsent.push((node.clone(), probe_delay(&outcome)));
+                    outcomes.push((node, outcome));
+                }
+                None => break,
+            },
+        }
+    }
+
+    let topology = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            reply.fail(CoreError::ChannelClosed);
+            return;
+        }
+        res = kernel.fetch_proxies() => res.ok(),
+    };
+    let _ = tx.send(InternalEvent::DelayFinished(Box::new(DelayFinished {
+        batch,
         topology,
-        measured,
+        unsent,
+        outcomes,
         reply,
-    });
+    })));
 }
 
 pub(super) fn overlay_cached_delays(
