@@ -1,6 +1,6 @@
 //! Activity feature slice: Concept C ("Editorial Sanctuary") Connections / Rules / Logs
 //! views with strict RAII on-demand [`UiTelemetryLease`] management, borderless tonal
-//! virtualized data surfaces, contextual bottom [`FloatingActionDock`], and floating side sheets.
+//! virtualized data surfaces, contextual bottom [`verve_ui_kit::FloatingActionDock`], and floating side sheets.
 
 pub mod connections;
 pub mod logs;

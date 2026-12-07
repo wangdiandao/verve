@@ -26,11 +26,7 @@ pub use format::{
     format_unix_date, format_unix_datetime, format_unix_time_hms_ms, write_bytes,
     write_elapsed_compact, write_throughput_bps,
 };
-pub use primitives::{
-    EmptyState, HealthIndicator, InlineFieldRow, LatencyBadge, MetricTile, SectionCard,
-    SegmentedControl, SegmentedItem, SheetBody, SheetFooter, SwitchGroup, SwitchRow,
-    segmented_group,
-};
+pub use primitives::{LatencyBadge, SheetBody, SheetFooter, segmented_group};
 pub use theme::{
     AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, LatencyBand, SEED_COLOR_PRESETS,
     ThemeSeedPreset, ThemeTokens, apply_theme, build_material_theme, format_hex_seed_color,
@@ -64,26 +60,20 @@ mod tests {
                 .gap(px(12.0))
                 .p(px(16.0))
                 .child(
-                    SectionCard::new()
-                        .title("Overview")
-                        .subtitle("Material 3 primitives & Canvas telemetry")
-                        .header_trailing(HealthIndicator::new(KernelHealthState::Running))
+                    SheetBody::new()
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .gap(px(8.0))
                                 .child(
-                                    MetricTile::new("Download", format_throughput_bps(12_800))
-                                        .value_role(gpui_material::theme::ColorRole::Primary),
+                                    TonalPill::new(format_throughput_bps(12_800))
+                                        .tone(TonalPillTone::Primary),
                                 )
                                 .child(
-                                    MetricTile::new("Upload", format_throughput_bps(4_096))
-                                        .sublabel(format_duration_hms(252)),
-                                )
-                                .child(HealthIndicator::new(KernelHealthState::Starting))
-                                .child(
-                                    HealthIndicator::new(KernelHealthState::Fault).label("Error"),
+                                    TonalPill::new(format_duration_hms(252))
+                                        .tone(TonalPillTone::Success)
+                                        .leading_dot(true),
                                 )
                                 .child(LatencyBadge::new(Some(42)))
                                 .child(LatencyBadge::new(Some(240)))
@@ -111,9 +101,10 @@ mod tests {
                         )),
                 )
                 .child(
-                    EmptyState::new("No active rules", "Add a rule to inspect traffic.")
-                        .action(HealthIndicator::new(KernelHealthState::Stopped)),
+                    SheetFooter::new()
+                        .child(TonalPill::new("Stopped").tone(TonalPillTone::Neutral)),
                 )
+                .child(EmptyCanvas::new("No active rules"))
         }
     }
 
