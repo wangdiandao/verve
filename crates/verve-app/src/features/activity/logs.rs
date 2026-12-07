@@ -383,7 +383,7 @@ pub(crate) fn render_logs_tab(
         .gap(px(8.0))
         .child(
             TonalPill::new(count_text)
-                .tone(TonalPillTone::Secondary)
+                .tone(TonalPillTone::Neutral)
                 .leading_dot(!is_paused && total_count > 0),
         );
 

@@ -397,7 +397,7 @@ pub(crate) fn render_connection_row(
                         .items_center()
                         .gap(px(8.0))
                         .child(TonalPill::new(proto_label).tone(if is_udp {
-                            TonalPillTone::Tertiary
+                            TonalPillTone::Secondary
                         } else {
                             TonalPillTone::Primary
                         }))

@@ -1,7 +1,8 @@
 //! One-time "Verve closed unexpectedly last time" notice backed by [`crate::crash`] records.
 
 use gpui::{AnyElement, App, Context, Global, IntoElement, ParentElement, Styled, div, px};
-use gpui_material::{Banner, Button, ControlSize, SemanticTone};
+use gpui_material::theme::CornerShape;
+use gpui_material::{Banner, BannerColors, Button, ControlSize, SemanticTone};
 use gpui_material_symbols::Symbol;
 
 use crate::bridge::CommandDispatcher;
@@ -91,6 +92,11 @@ pub(crate) fn render_crash_notice_banner(
     let banner = Banner::new("shell-crash-notice-banner", message)
         .title(rust_i18n::t!("shell.crash_notice.title").into_owned())
         .tone(SemanticTone::Warning)
+        .shape(CornerShape::Radii([20.0; 4]))
+        .colors(BannerColors {
+            border: Some(gpui::transparent_black()),
+            ..Default::default()
+        })
         .icon(symbol_icon(Symbol::WARNING))
         .actions_content(
             div()
@@ -112,8 +118,10 @@ pub(crate) fn render_crash_notice_banner(
         div()
             .flex_none()
             .w_full()
-            .px(px(14.0))
-            .pt(px(10.0))
+            .max_w(px(840.0))
+            .mx_auto()
+            .px(px(28.0))
+            .pt(px(8.0))
             .child(banner)
             .into_any_element(),
     )

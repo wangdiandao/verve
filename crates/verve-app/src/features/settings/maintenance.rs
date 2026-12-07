@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    Render, SharedString, Styled, Subscription, Window, div, img, prelude::FluentBuilder, px,
+    Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
@@ -21,7 +21,7 @@ use verve_core::{
 };
 use verve_ui_kit::{
     ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter,
-    TonalPill, TonalPillTone, format_bytes,
+    TonalPill, TonalPillTone, VerveLogoMark, format_bytes,
 };
 
 use super::diagnostics_sheet::DiagnosticPreviewSheet;
@@ -35,7 +35,7 @@ use super::{
     settings_section, tonal_banner, validation_error_pill,
 };
 use crate::shell::nav::symbol_icon;
-use crate::shell::{ConfirmDialogSpec, SideSheetSpec, open_update_dialog, verve_brand_icon};
+use crate::shell::{ConfirmDialogSpec, SideSheetSpec, open_update_dialog};
 
 const LOG_RETENTION_PRESETS: [u32; 5] = [0, 3, 7, 14, 30];
 
@@ -1980,10 +1980,9 @@ impl SettingsView {
                         .gap(px(14.0))
                         .min_w_0()
                         .child(
-                            img(verve_brand_icon())
-                                .size(px(48.0))
-                                .rounded(px(14.0))
-                                .flex_none(),
+                            VerveLogoMark::new()
+                                .id("settings-about-logo-mark")
+                                .size(px(48.0)),
                         )
                         .child(
                             div()

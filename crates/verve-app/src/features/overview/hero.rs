@@ -11,8 +11,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::ServiceStatus;
 use verve_core::kernel::ProxyMode;
 use verve_ui_kit::{
-    ChartWindow, LatencyBadge, MorphLoader, SoftBurstEmblem, TonalPill, TonalPillTone,
-    TrafficChart, TrafficDataPoint, format_bytes, theme_tokens,
+    ChartWindow, KernelHealthState, LatencyBadge, MorphLoader, SoftBurstEmblem, TonalPill,
+    TonalPillTone, TrafficChart, TrafficDataPoint, format_bytes, theme_tokens,
 };
 
 use crate::shell::nav::symbol_icon;
@@ -36,6 +36,14 @@ impl OverviewView {
         let now_unix_secs = snapshot.now_unix_secs;
 
         let (health_state, _) = resolve_health_indicator(runtime);
+        // Keep the hero SoftBurst serene: Sage primary when running, calm neutral when stopped
+        // or when service needs repair (service-repair stays as a clean tonal pill, never a loud
+        // red SoftBurst).
+        let emblem_health = match health_state {
+            KernelHealthState::Running => KernelHealthState::Running,
+            KernelHealthState::Starting => KernelHealthState::Starting,
+            KernelHealthState::Stopped | KernelHealthState::Fault => KernelHealthState::Stopped,
+        };
 
         let kernel_version = runtime
             .kernel_version
@@ -60,7 +68,7 @@ impl OverviewView {
             match &runtime.service_status {
                 ServiceStatus::Available { .. } => (
                     rust_i18n::t!("overview.status_bar.service_active").into_owned(),
-                    TonalPillTone::Success,
+                    TonalPillTone::Primary,
                 ),
                 ServiceStatus::Unavailable { .. } => (
                     rust_i18n::t!("overview.status_bar.service_unavailable").into_owned(),
@@ -68,14 +76,14 @@ impl OverviewView {
                 ),
                 ServiceStatus::Unknown => (
                     rust_i18n::t!("overview.status_bar.service_probing").into_owned(),
-                    TonalPillTone::Warning,
+                    TonalPillTone::Neutral,
                 ),
             }
         } else {
             match &runtime.service_status {
                 ServiceStatus::Available { .. } => (
                     rust_i18n::t!("overview.status_bar.service_direct_ready").into_owned(),
-                    TonalPillTone::Info,
+                    TonalPillTone::Secondary,
                 ),
                 ServiceStatus::Unavailable { .. } | ServiceStatus::Unknown => (
                     rust_i18n::t!("overview.status_bar.service_direct").into_owned(),
@@ -126,7 +134,7 @@ impl OverviewView {
                     .child(
                         SoftBurstEmblem::new("overview-hero-emblem")
                             .size(px(36.0))
-                            .health(health_state),
+                            .health(emblem_health),
                     )
                     .child(status_pills),
             )
@@ -219,7 +227,7 @@ impl OverviewView {
                             .child(
                                 Text::title_small(format!("{up_unit} ↑"))
                                     .emphasized(true)
-                                    .color(ColorRole::Tertiary),
+                                    .color(ColorRole::Secondary),
                             ),
                     ),
             )
@@ -244,7 +252,7 @@ impl OverviewView {
                 rust_i18n::t!("overview.traffic_card.window_1m").into_owned(),
             ),
             &tokens,
-            tokens.surface_container_low,
+            tokens.surface_container_high,
         )
         .selected(self.chart_window == ChartWindow::OneMinute)
         .on_change(move |selected, _, cx| {
@@ -260,7 +268,7 @@ impl OverviewView {
                 rust_i18n::t!("overview.traffic_card.window_5m").into_owned(),
             ),
             &tokens,
-            tokens.surface_container_low,
+            tokens.surface_container_high,
         )
         .selected(self.chart_window == ChartWindow::FiveMinutes)
         .on_change(move |selected, _, cx| {
@@ -392,7 +400,7 @@ impl OverviewView {
             style_editorial_chip(
                 Chip::assist("overview-exit-ip-refresh", label),
                 &tokens,
-                tokens.surface_container_low,
+                tokens.surface_container_high,
             )
         }
         .disabled(self.exit_ip_loading)

@@ -27,9 +27,9 @@ use gpui::{
 use gpui_base::{VirtualListScrollHandle, v_virtual_list};
 use gpui_material::theme::CornerShape;
 use gpui_material::{
-    Badge, Banner, Button, ButtonVariant, Chip, ChipColors, ChipStateColors, ControlBorder,
-    ControlShapes, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, TextField,
-    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
+    Badge, Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors,
+    ControlBorder, ControlShapes, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text,
+    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyMode};
@@ -564,6 +564,11 @@ impl Render for ProxiesView {
                 )
                 .title(rust_i18n::t!("safety.global_direct.title").into_owned())
                 .tone(SemanticTone::Warning)
+                .shape(CornerShape::Radii([20.0; 4]))
+                .colors(BannerColors {
+                    border: Some(gpui::transparent_black()),
+                    ..Default::default()
+                })
                 .icon(symbol_icon(Symbol::WARNING))
                 .actions_content(
                     div()

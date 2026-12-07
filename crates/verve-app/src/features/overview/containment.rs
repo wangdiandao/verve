@@ -429,7 +429,7 @@ impl OverviewView {
                                     ),
                             )
                             .child(
-                                Button::text(
+                                Button::tonal(
                                     "overview-open-proxies",
                                     rust_i18n::t!("overview.outbound.all_proxies").into_owned(),
                                 )

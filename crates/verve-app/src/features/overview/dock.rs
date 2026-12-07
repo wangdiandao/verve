@@ -1,12 +1,14 @@
 //! Overview contextual bottom `FloatingActionDock`: quick proxy mode cycle pill,
-//! Copy Terminal Proxy `SplitButton` (all 6 shells + optional LAN host switch),
+//! Copy Terminal Proxy `EditorialSplitButton` (all 6 shells + optional LAN host switch),
 //! on-demand Exit IP probe button, and Start/Restart Kernel primary quick action.
 
-use gpui::{ClipboardItem, Context, IntoElement, ParentElement, Window, px};
-use gpui_material::{Button, ButtonVariant, ControlSize, MenuItem, SplitButton, Tooltip};
+use gpui::{Anchor, ClipboardItem, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_material::{Button, ControlSize, MenuItem, Text, Tooltip};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ProxyMode;
-use verve_ui_kit::{DockDivider, FloatingActionDock, MorphLoader};
+use verve_ui_kit::{
+    DockDivider, EditorialSplitButton, FloatingActionDock, MorphLoader, theme_tokens,
+};
 
 use crate::shell::nav::symbol_icon;
 
@@ -108,6 +110,7 @@ impl OverviewView {
             );
         }
 
+        let tokens = theme_tokens(cx);
         let copy_label = if compact {
             active_shell.label().to_owned()
         } else {
@@ -119,19 +122,29 @@ impl OverviewView {
         };
         let copy_cmd = terminal_cmd.clone();
         let copy_commands = self.commands.clone();
+        let split_leading = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .text_color(tokens.on_secondary_container)
+            .child(symbol_icon(Symbol::TERMINAL).size(px(18.0)))
+            .child(
+                Text::label_large(copy_label.clone())
+                    .emphasized(true)
+                    .color_override(tokens.on_secondary_container),
+            );
         let terminal_split = Tooltip::plain(
             "overview-terminal-proxy-tooltip",
-            // UPSTREAM(gpui-material): `SplitButton` builds its internal `Menu::composed` without
-            // exposing `.menu_appearance(...)`, keeping dropdown corners at default `ExtraSmall` (4dp).
-            SplitButton::new(
+            EditorialSplitButton::new(
                 "overview-terminal-proxy-split",
                 copy_label,
                 rust_i18n::t!("overview.terminal_proxy.select_shell").into_owned(),
                 shell_menu_items,
             )
-            .size(ControlSize::Small)
-            .variant(ButtonVariant::FilledTonal)
-            .leading_icon(symbol_icon(Symbol::TERMINAL))
+            .height(px(40.0))
+            .menu_anchor(Anchor::BottomRight)
+            .leading_content(split_leading)
             .on_activate(move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
                 copy_commands.notify_info(

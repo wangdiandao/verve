@@ -105,9 +105,9 @@ impl ProfilesView {
             .items_center()
             .gap(px(6.0))
             .child(TonalPill::new(source_pill).tone(if is_active {
-                TonalPillTone::Primary
-            } else {
                 TonalPillTone::Secondary
+            } else {
+                TonalPillTone::Primary
             }))
             .child(
                 div()
@@ -146,7 +146,7 @@ impl ProfilesView {
         if entry.script_file_name.is_some() {
             pills_row = pills_row.child(
                 TonalPill::new(rust_i18n::t!("profiles.badge.script").into_owned())
-                    .tone(TonalPillTone::Tertiary),
+                    .tone(TonalPillTone::Neutral),
             );
         }
 
@@ -587,7 +587,7 @@ fn render_usage_section(
         (_, Some(expire)) => (
             rust_i18n::t!("profiles.expires_label", date = format_unix_date(expire)).into_owned(),
             if is_active {
-                TonalPillTone::Primary
+                TonalPillTone::Secondary
             } else {
                 TonalPillTone::Neutral
             },
@@ -615,7 +615,7 @@ fn render_usage_section(
                 SemanticTone::Warning => TonalPillTone::Warning,
                 _ => {
                     if is_active {
-                        TonalPillTone::Primary
+                        TonalPillTone::Secondary
                     } else {
                         TonalPillTone::Neutral
                     }

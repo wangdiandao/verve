@@ -471,11 +471,7 @@ pub(crate) fn render_connections_tab(
         .gap(px(8.0))
         .child(
             TonalPill::new(count_text)
-                .tone(if view_mode == ConnectionsViewMode::Active {
-                    TonalPillTone::Secondary
-                } else {
-                    TonalPillTone::Neutral
-                })
+                .tone(TonalPillTone::Neutral)
                 .leading_dot(view_mode == ConnectionsViewMode::Active && !is_paused),
         );
 
@@ -505,7 +501,7 @@ pub(crate) fn render_connections_tab(
             )
             .child(
                 TonalPill::new(format!("↑ {}", format_throughput_bps(metrics.total_up_bps)))
-                    .tone(TonalPillTone::Tertiary),
+                    .tone(TonalPillTone::Secondary),
             );
     }
 

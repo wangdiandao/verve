@@ -16,14 +16,14 @@ use gpui::{
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt as _;
 use gpui_material::foundation::{animate, current_material_theme};
-use gpui_material::theme::{MotionKind, MotionScheme, MotionSpec, MotionSpeed};
+use gpui_material::theme::{CornerShape, MotionKind, MotionScheme, MotionSpec, MotionSpeed};
 use gpui_material::window_chrome::{
     CaptionButtonLabels, CaptionButtons, ChromePlatform, DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING,
     title_bar_window_options_with_height,
 };
 use gpui_material::{
-    Banner, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar, SnackbarHost, Text,
-    Tooltip,
+    Banner, BannerColors, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar,
+    SnackbarHost, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
@@ -1309,7 +1309,8 @@ impl AppShell {
         } else {
             SettingsCategory::Kernel
         };
-        let settings_btn = Button::outlined(
+        let tokens = theme_tokens(cx);
+        let settings_btn = Button::text(
             "shell-alert-open-settings",
             if needs_repair {
                 rust_i18n::t!("shell.runtime_alert.open_service_settings").into_owned()
@@ -1330,6 +1331,15 @@ impl AppShell {
         let banner = Banner::new("shell-runtime-alert-banner", message)
             .title(title)
             .tone(SemanticTone::Danger)
+            .shape(CornerShape::Radii([20.0; 4]))
+            .colors(BannerColors {
+                container: Some(tokens.error_container),
+                title: Some(tokens.on_error_container),
+                message: Some(tokens.on_error_container),
+                icon: Some(tokens.error),
+                border: Some(gpui::transparent_black()),
+                dismiss: Some(tokens.on_error_container),
+            })
             .icon(icon)
             .actions_content(
                 div()
@@ -1352,7 +1362,9 @@ impl AppShell {
             div()
                 .flex_none()
                 .w_full()
-                .px(px(20.0))
+                .max_w(px(840.0))
+                .mx_auto()
+                .px(px(28.0))
                 .pt(px(8.0))
                 .child(banner)
                 .into_any_element(),

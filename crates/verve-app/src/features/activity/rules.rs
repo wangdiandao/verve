@@ -388,7 +388,7 @@ pub(crate) fn render_rules_tab(
         )
         .into_owned()
     };
-    let count_pill = TonalPill::new(count_text).tone(TonalPillTone::Secondary);
+    let count_pill = TonalPill::new(count_text).tone(TonalPillTone::Neutral);
 
     let mut chips = div()
         .flex_1()

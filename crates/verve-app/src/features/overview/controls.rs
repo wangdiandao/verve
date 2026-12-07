@@ -91,7 +91,7 @@ impl OverviewView {
 
         let tun_view = cx.weak_entity();
         let tun_switch = HeroTogglePill::new("overview-tun-mode", tun_label, runtime.tun_enabled)
-            .tone(HeroToggleTone::Tertiary)
+            .tone(HeroToggleTone::Primary)
             .icon(symbol_icon_state(Symbol::ROUTER, runtime.tun_enabled).size(px(22.0)))
             .status_label(tun_status)
             .disabled(tun_disabled)

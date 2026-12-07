@@ -47,8 +47,9 @@ pub(super) struct ProbeSettings {
 fn kind_pill_tone(kind: &ProxyGroupKind) -> TonalPillTone {
     match kind {
         ProxyGroupKind::Select => TonalPillTone::Primary,
-        ProxyGroupKind::UrlTest => TonalPillTone::Secondary,
-        ProxyGroupKind::Fallback | ProxyGroupKind::LoadBalance => TonalPillTone::Tertiary,
+        ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::LoadBalance => {
+            TonalPillTone::Secondary
+        }
         _ => TonalPillTone::Neutral,
     }
 }
@@ -84,7 +85,7 @@ impl ProxiesView {
 
         let is_group_highlighted = self.highlighted_group() == Some(group.name.as_str());
         let frame_bg = if is_group_highlighted && is_header {
-            tokens.tertiary_container
+            tokens.secondary_container
         } else {
             tokens.surface_container_low
         };
@@ -191,12 +192,12 @@ impl ProxiesView {
             Symbol::EXPAND_MORE
         };
         let title_fg = if is_highlighted {
-            tokens.on_tertiary_container
+            tokens.on_secondary_container
         } else {
             tokens.on_surface
         };
         let active_fg = if is_highlighted {
-            tokens.on_tertiary_container
+            tokens.on_secondary_container
         } else {
             tokens.on_surface_variant
         };
@@ -258,7 +259,7 @@ impl ProxiesView {
                                         )
                                         .into_owned(),
                                     )
-                                    .tone(TonalPillTone::Tertiary)
+                                    .tone(TonalPillTone::Secondary)
                                     .leading_icon(
                                         symbol_icon_filled(Symbol::PUSH_PIN).size(px(13.0)),
                                     ),
@@ -463,11 +464,11 @@ impl ProxiesView {
 
             let (bg, hover_bg, title_color, orb_bg, orb_fg, chip_bg, chip_fg) = if is_highlighted {
                 (
-                    tokens.tertiary_container,
-                    tokens.tertiary_container,
-                    tokens.on_tertiary_container,
-                    tokens.tertiary,
-                    tokens.on_tertiary,
+                    tokens.secondary_container,
+                    tokens.secondary_container,
+                    tokens.on_secondary_container,
+                    tokens.secondary,
+                    tokens.on_secondary,
                     tokens.surface_container_low,
                     tokens.on_surface,
                 )
@@ -547,11 +548,7 @@ impl ProxiesView {
                         ),
                 );
             if udp {
-                let (udp_bg, udp_fg) = if is_selected {
-                    (tokens.secondary_container, tokens.on_secondary_container)
-                } else {
-                    (tokens.tertiary_container, tokens.on_tertiary_container)
-                };
+                let (udp_bg, udp_fg) = (tokens.secondary_container, tokens.on_secondary_container);
                 meta_chips = meta_chips.child(
                     div()
                         .flex_none()

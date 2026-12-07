@@ -953,7 +953,7 @@ impl SettingsView {
                 div()
                     .size(px(14.0))
                     .rounded_full()
-                    .bg(preview_tokens.tertiary_container),
+                    .bg(preview_tokens.secondary_container),
             );
 
         let hex_field = TextField::filled(
