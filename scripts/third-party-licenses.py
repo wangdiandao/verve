@@ -159,7 +159,18 @@ def mihomo_section() -> str:
         f"https://github.com/{repo}/tree/{version}. The GPL-3.0 text is in the LICENSE file next "
         f"to this notice."
     )
-    return "Bundled executables\n-------------------\n\n" + wrap(text.split(" "))
+    geodata_text = (
+        "Verve installers and portable archives also bundle default GeoIP/GeoSite/ASN databases "
+        "(geodata/Country.mmdb, geodata/GeoIP.dat, geodata/GeoSite.dat, geodata/ASN.mmdb) from "
+        "https://github.com/MetaCubeX/meta-rules-dat (GPL-3.0). This product includes GeoLite2 "
+        "data created by MaxMind, available from https://www.maxmind.com."
+    )
+    return (
+        "Bundled executables and data\n----------------------------\n\n"
+        + wrap(text.split(" "))
+        + "\n"
+        + wrap(geodata_text.split(" "))
+    )
 
 
 def render(crates: dict[tuple[str, str], dict]) -> str:

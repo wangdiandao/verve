@@ -6,9 +6,10 @@
 .DESCRIPTION
     1. Resolves workspace version from Cargo.toml (unless -Version is explicitly passed).
     2. Builds `verve-app` and `verve-service` in release mode (unless -SkipBuild is set).
-    3. Fetches and SHA-256 verifies the pinned Mihomo sidecar via `scripts/fetch-mihomo.ps1`.
-    4. Stages `verve-app.exe`, `verve-service.exe`, `mihomo.exe`, `verve.ico`, `LICENSE`, and
-       `THIRD-PARTY-LICENSES.txt`.
+    3. Fetches and SHA-256 verifies the pinned Mihomo sidecar via `scripts/fetch-mihomo.ps1` and
+       the default GeoData databases via `scripts/fetch-geodata.ps1`.
+    4. Stages `verve-app.exe`, `verve-service.exe`, `mihomo.exe`, `geodata\*`, `verve.ico`,
+       `LICENSE`, and `THIRD-PARTY-LICENSES.txt`.
     5. Compiles `packaging/windows/nsis/verve.nsi` with `makensis.exe` (unless -StageOnly is set).
     6. Packs the portable zip: a top-level `Verve\` folder with the same binaries and notices plus an
        empty `.portable` marker, so Verve keeps its data in `Verve\data` next to the executable.
@@ -55,6 +56,7 @@ $iconFile = Join-Path $repoRoot "packaging\windows\verve.ico"
 $licenseFile = Join-Path $repoRoot "LICENSE"
 $thirdPartyFile = Join-Path $repoRoot "assets\THIRD-PARTY-LICENSES.txt"
 $fetchMihomo = Join-Path $scriptDir "fetch-mihomo.ps1"
+$fetchGeodata = Join-Path $scriptDir "fetch-geodata.ps1"
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $tomlText = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
@@ -102,7 +104,7 @@ if (-not $SkipBuild) {
 $appExe = Join-Path $ReleaseDir "verve-app.exe"
 $serviceExe = Join-Path $ReleaseDir "verve-service.exe"
 
-foreach ($required in @($appExe, $serviceExe, $nsisScript, $iconFile, $licenseFile, $thirdPartyFile, $fetchMihomo)) {
+foreach ($required in @($appExe, $serviceExe, $nsisScript, $iconFile, $licenseFile, $thirdPartyFile, $fetchMihomo, $fetchGeodata)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "Required packaging input not found: $required"
     }
@@ -125,6 +127,12 @@ $mihomoArch = if ($Arch -eq "arm64") { "arm64" } else { "amd64" }
 & $fetchMihomo -OutDir $stagingDir -Arch $mihomoArch
 if ($LASTEXITCODE -ne 0) {
     throw "fetch-mihomo.ps1 failed with exit code $LASTEXITCODE"
+}
+
+$geodataStagingDir = Join-Path $stagingDir "geodata"
+& $fetchGeodata -OutDir $geodataStagingDir
+if ($LASTEXITCODE -ne 0) {
+    throw "fetch-geodata.ps1 failed with exit code $LASTEXITCODE"
 }
 
 if ($StageOnly) {
@@ -182,7 +190,17 @@ function New-PortableZip {
     if (-not [string]::IsNullOrWhiteSpace($env:SOURCE_DATE_EPOCH)) {
         $timestamp = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH)
     }
-    $files = @("verve-app.exe", "verve-service.exe", "mihomo.exe", "LICENSE", "THIRD-PARTY-LICENSES.txt")
+    $files = @(
+        "verve-app.exe",
+        "verve-service.exe",
+        "mihomo.exe",
+        "geodata/Country.mmdb",
+        "geodata/GeoIP.dat",
+        "geodata/GeoSite.dat",
+        "geodata/ASN.mmdb",
+        "LICENSE",
+        "THIRD-PARTY-LICENSES.txt"
+    )
 
     if (Test-Path -LiteralPath $Destination) {
         Remove-Item -LiteralPath $Destination -Force
@@ -199,7 +217,8 @@ function New-PortableZip {
                 $entry = $zip.CreateEntry("Verve/$name", [System.IO.Compression.CompressionLevel]::Optimal)
                 $entry.LastWriteTime = $timestamp
                 $out = $entry.Open()
-                $in = [System.IO.File]::OpenRead((Join-Path $SourceDir $name))
+                $srcPath = Join-Path $SourceDir ($name -replace '/', '\')
+                $in = [System.IO.File]::OpenRead($srcPath)
                 try {
                     $in.CopyTo($out)
                 } finally {

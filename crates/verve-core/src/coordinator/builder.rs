@@ -95,6 +95,11 @@ pub struct CoordinatorConfig {
     /// tests never touch the network; [`MihomoCoordinatorBuilder`] uses
     /// [`crate::DEFAULT_GEO_DATA_SOURCES`].
     pub geo_data_sources: Vec<String>,
+    /// Optional directory containing bundled default geo databases (such as `<exe_dir>/geodata`)
+    /// seeded into the runtime directory when missing so offline first starts work without network
+    /// access. `None` (the [`CoordinatorConfig::default`]) disables bundled seeding;
+    /// [`MihomoCoordinatorBuilder`] defaults to [`crate::default_bundled_geo_data_dir`].
+    pub bundled_geo_data_dir: Option<PathBuf>,
     /// Optional callback notified whenever the resolved Mihomo executable path changes.
     pub binary_path_updater: Option<BinaryPathUpdater>,
     /// Optional override backend for OS system proxy takeover (defaults to [`OsSystemProxyBackend`]
@@ -141,6 +146,12 @@ impl CoordinatorConfig {
         self.precheck_mixed_port = enabled;
         self
     }
+
+    /// Sets the directory containing bundled default geo databases for offline first-start seeding.
+    pub fn with_bundled_geo_data_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.bundled_geo_data_dir = dir;
+        self
+    }
 }
 
 impl fmt::Debug for CoordinatorConfig {
@@ -169,6 +180,7 @@ impl fmt::Debug for CoordinatorConfig {
             )
             .field("crash_restart_base_delay", &self.crash_restart_base_delay)
             .field("geo_data_sources", &self.geo_data_sources)
+            .field("bundled_geo_data_dir", &self.bundled_geo_data_dir)
             .field(
                 "has_binary_path_updater",
                 &self.binary_path_updater.is_some(),
@@ -223,6 +235,7 @@ impl Default for CoordinatorConfig {
             sysproxy_guard_interval_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: Vec::new(),
+            bundled_geo_data_dir: None,
             binary_path_updater: None,
             system_proxy_backend: None,
             service_ipc_client: None,
@@ -348,6 +361,7 @@ pub struct MihomoCoordinatorBuilder {
     precheck_mixed_port: bool,
     kernel_watchdog_interval: Duration,
     geo_data_sources: Vec<String>,
+    bundled_geo_data_dir: Option<PathBuf>,
     system_proxy_backend: Option<Arc<dyn SystemProxyBackend>>,
     service_ipc_client: Option<Arc<dyn ServiceIpcClient>>,
     subscription_fetcher: Option<Arc<dyn SubscriptionFetcher>>,
@@ -385,6 +399,7 @@ impl MihomoCoordinatorBuilder {
                 .iter()
                 .map(|source| (*source).to_owned())
                 .collect(),
+            bundled_geo_data_dir: crate::geo::default_bundled_geo_data_dir(),
             system_proxy_backend: None,
             service_ipc_client: None,
             subscription_fetcher: None,
@@ -487,6 +502,13 @@ impl MihomoCoordinatorBuilder {
     /// list disables the download and lets Mihomo fetch missing databases itself).
     pub fn geo_data_sources(mut self, sources: Vec<String>) -> Self {
         self.geo_data_sources = sources;
+        self
+    }
+
+    /// Overrides the directory containing bundled default geo databases seeded into the runtime
+    /// directory when missing (`None` disables bundled seeding).
+    pub fn bundled_geo_data_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.bundled_geo_data_dir = dir;
         self
     }
 
@@ -618,6 +640,7 @@ impl MihomoCoordinatorBuilder {
             sysproxy_guard_interval_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
+            bundled_geo_data_dir: self.bundled_geo_data_dir,
             binary_path_updater: None,
             system_proxy_backend: self.system_proxy_backend,
             service_ipc_client: self.service_ipc_client,
@@ -705,6 +728,7 @@ impl MihomoCoordinatorBuilder {
             sysproxy_guard_interval_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
+            bundled_geo_data_dir: self.bundled_geo_data_dir,
             binary_path_updater: Some(binary_path_updater),
             system_proxy_backend: self.system_proxy_backend,
             service_ipc_client: self.service_ipc_client,

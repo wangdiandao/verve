@@ -785,3 +785,69 @@ async fn failed_geo_download_is_surfaced_but_does_not_block_the_start() {
     h.handle.shutdown().await.expect("shutdown");
     server.abort();
 }
+
+#[tokio::test]
+async fn bundled_geo_databases_seed_offline_without_network_download() {
+    let bundled = tempfile::tempdir().expect("bundled geodata dir");
+    let geosite = b"\x0a\x04\x0a\x02cn".to_vec();
+    let mut mmdb = vec![9_u8; 32];
+    mmdb.extend_from_slice(b"\xAB\xCD\xEFMaxMind.com");
+    std::fs::write(bundled.path().join("GeoSite.dat"), &geosite).unwrap();
+    std::fs::write(bundled.path().join("Country.mmdb"), &mmdb).unwrap();
+
+    // Point the online downloader at an empty 404 server to prove no network fetch is attempted
+    // once bundled geodata is seeded.
+    let (source, server) = serve_routes(HashMap::new()).await;
+    let bundled_path = bundled.path().to_path_buf();
+    let profile = "rules:\n  - GEOSITE,cn,DIRECT\n  - GEOIP,cn,DIRECT\n  - MATCH,DIRECT\n";
+    let (mut h, yaml) = spawn_service_mode(profile, move |config, _, _| {
+        config.geo_data_sources = vec![source];
+        config.bundled_geo_data_dir = Some(bundled_path);
+    });
+    h.activate(&yaml).await;
+
+    tokio::time::timeout(WAIT, h.handle.bus().start_kernel())
+        .await
+        .expect("start finishes")
+        .expect("start succeeds offline using bundled geodata");
+
+    assert_eq!(
+        std::fs::read(h.runtime_dir.join("GeoSite.dat")).unwrap(),
+        geosite
+    );
+    assert_eq!(
+        std::fs::read(h.runtime_dir.join("Country.mmdb")).unwrap(),
+        mmdb
+    );
+    let snap = h.handle.snapshot();
+    assert!(snap.runtime.kernel_running);
+    assert_eq!(snap.runtime.geo_data, GeoDataState::Idle);
+
+    // Deleting a runtime geo file and restarting re-seeds it from the bundle without overwriting
+    // a user-updated sibling file.
+    let user_updated_geosite = b"\x0a\x06\x0a\x04user".to_vec();
+    std::fs::write(h.runtime_dir.join("GeoSite.dat"), &user_updated_geosite).unwrap();
+    std::fs::remove_file(h.runtime_dir.join("Country.mmdb")).unwrap();
+
+    tokio::time::timeout(WAIT, h.handle.bus().stop_kernel())
+        .await
+        .expect("stop finishes")
+        .expect("stop succeeds");
+    tokio::time::timeout(WAIT, h.handle.bus().start_kernel())
+        .await
+        .expect("restart finishes")
+        .expect("restart succeeds offline");
+
+    assert_eq!(
+        std::fs::read(h.runtime_dir.join("Country.mmdb")).unwrap(),
+        mmdb
+    );
+    assert_eq!(
+        std::fs::read(h.runtime_dir.join("GeoSite.dat")).unwrap(),
+        user_updated_geosite
+    );
+    assert_eq!(h.handle.snapshot().runtime.geo_data, GeoDataState::Idle);
+
+    h.handle.shutdown().await.expect("shutdown");
+    server.abort();
+}

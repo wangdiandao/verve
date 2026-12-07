@@ -1,6 +1,7 @@
-//! First-start geo database gate: before a user-initiated kernel start, downloads the GeoIP /
-//! GeoSite / ASN databases the compiled configuration needs in the background, deferring the
-//! start (and its reply) until the download finishes so the coordinator loop never blocks.
+//! First-start geo database gate: seeds missing GeoIP / GeoSite / ASN databases from bundled
+//! application resources first (for offline first starts), and if any database required by the
+//! compiled configuration is still missing, downloads it in the background while deferring the
+//! start (and its reply) so the coordinator loop never blocks.
 
 use std::sync::Arc;
 
@@ -11,18 +12,38 @@ use crate::coordinator::{AppCoordinator, InternalEvent};
 use crate::error::CoreError;
 use crate::geo::{
     GeoDataState, GeoFile, all_geo_files_present, missing_geo_files, required_geo_files,
+    seed_missing_geo_files,
 };
 
 impl<K: ProxyKernel> AppCoordinator<K> {
+    /// Seeds any missing databases in `files` from `config.bundled_geo_data_dir` into the runtime
+    /// directory on a blocking thread, never overwriting existing files.
+    pub(super) async fn seed_bundled_geo_files(&mut self, files: &[GeoFile]) -> usize {
+        let Some(bundled_dir) = self.config.bundled_geo_data_dir.clone() else {
+            return 0;
+        };
+        let runtime_dir = self.config_manager.runtime_dir();
+        let missing = missing_geo_files(&runtime_dir, files);
+        if missing.is_empty() {
+            return 0;
+        }
+        tokio::task::spawn_blocking(move || {
+            seed_missing_geo_files(&bundled_dir, &runtime_dir, &missing)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Runs `action` now, or queues it behind a (new or in-flight) geo database download when
-    /// databases required by the active profile are missing from the runtime directory.
+    /// databases required by the active profile are still missing from the runtime directory
+    /// after bundled seeding.
     pub(super) async fn start_with_geo_gate(&mut self, action: DeferredStart) {
         if self.geo_download_in_flight {
             self.deferred_starts.push(action);
             return;
         }
         match self.missing_geo_files_for_start().await {
-            Some(missing) if !missing.is_empty() => {
+            Some(missing) if !missing.is_empty() && self.geo_downloader.is_some() => {
                 self.deferred_starts.push(action);
                 self.spawn_geo_download(missing);
             }
@@ -30,11 +51,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
-    /// Returns the geo databases the active profile needs but the runtime directory lacks, or
-    /// `None` when the gate does not apply (disabled, no profile, kernel already running, or the
-    /// profile does not compile; the regular start path reports compile errors).
+    /// Returns the geo databases the active profile needs but the runtime directory still lacks
+    /// after seeding from `bundled_geo_data_dir`, or `None` when the gate does not apply
+    /// (disabled, no profile, kernel already running, or the profile does not compile; the
+    /// regular start path reports compile errors).
     async fn missing_geo_files_for_start(&mut self) -> Option<Vec<GeoFile>> {
-        self.geo_downloader.as_ref()?;
+        if self.geo_downloader.is_none() && self.config.bundled_geo_data_dir.is_none() {
+            return None;
+        }
         let active_id = self.syncable.active_profile_id.clone()?;
         if self.supervisor.is_running() {
             return None;
@@ -50,6 +74,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await.ok()?;
         let yaml = report.yaml?;
         let required = required_geo_files(&yaml);
+        let missing = missing_geo_files(&runtime_dir, &required);
+        if missing.is_empty() {
+            return Some(Vec::new());
+        }
+        self.seed_bundled_geo_files(&missing).await;
         Some(missing_geo_files(&runtime_dir, &required))
     }
 

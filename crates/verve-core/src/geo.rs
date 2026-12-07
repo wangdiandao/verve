@@ -3,10 +3,15 @@
 //! Mihomo loads `Country.mmdb`, `GeoSite.dat`, `GeoIP.dat`, or `ASN.mmdb` while parsing a config
 //! that uses `GEOIP` / `GEOSITE` / `IP-ASN` rules or DNS geo filters, and downloads a missing
 //! database itself from GitHub inside `mihomo -t` and at startup. On networks where GitHub is slow
-//! or blocked that stalls (or fails) the very first start. Verve therefore downloads the databases
-//! the compiled configuration needs *before* the first start, from the `MetaCubeX/meta-rules-dat`
-//! release with a jsDelivr mirror fallback, verifies them against the published `.sha256sum`
-//! files, and writes them atomically. Later refreshes are left to the kernel's own geo update.
+//! or blocked that stalls (or fails) the very first start.
+//!
+//! Release builds bundle verified default databases in `geodata/` next to the application
+//! executable, and Verve seeds any missing files from there into the runtime directory first
+//! (never overwriting existing files) so completely offline first starts succeed immediately.
+//! When any required database is still missing (for example in a dev build without bundled
+//! geodata), Verve downloads it from the `MetaCubeX/meta-rules-dat` release with a jsDelivr
+//! mirror fallback, verifies it against the published `.sha256sum`, and writes it atomically.
+//! Later refreshes are left to the kernel's own geo update.
 
 use std::io::Write;
 use std::net::IpAddr;
@@ -18,6 +23,9 @@ use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::CoreError;
+
+/// Subdirectory next to the application executable holding bundled default geo databases.
+pub const BUNDLED_GEO_DATA_DIR_NAME: &str = "geodata";
 
 /// Default download sources tried in order: the GitHub release, then the jsDelivr mirror.
 pub const DEFAULT_GEO_DATA_SOURCES: [&str; 2] = [
@@ -85,6 +93,21 @@ pub const GEO_GEOSITE_DAT: GeoFile = GeoFile {
     upstream: "geosite.dat",
     format: GeoFormat::Dat,
 };
+
+/// Every geo database Verve knows about, in canonical order.
+pub const ALL_GEO_FILES: [GeoFile; 4] = [
+    GEO_COUNTRY_MMDB,
+    GEO_GEOIP_DAT,
+    GEO_GEOSITE_DAT,
+    GEO_ASN_MMDB,
+];
+
+/// Returns `<exe_dir>/geodata` when the current executable path can be resolved.
+pub fn default_bundled_geo_data_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(BUNDLED_GEO_DATA_DIR_NAME)))
+}
 
 /// Progress of the first-start geo database bootstrap published in
 /// [`crate::RuntimeSlice::geo_data`].
@@ -241,14 +264,84 @@ pub fn missing_geo_files(dir: &Path, required: &[GeoFile]) -> Vec<GeoFile> {
 
 /// Returns `true` when every geo database Verve knows about is already present in `dir`.
 pub fn all_geo_files_present(dir: &Path) -> bool {
-    [
-        GEO_COUNTRY_MMDB,
-        GEO_ASN_MMDB,
-        GEO_GEOIP_DAT,
-        GEO_GEOSITE_DAT,
-    ]
-    .iter()
-    .all(|file| geo_file_present(dir, file))
+    ALL_GEO_FILES.iter().all(|file| geo_file_present(dir, file))
+}
+
+fn find_geo_file_in_dir(dir: &Path, file: &GeoFile) -> Option<PathBuf> {
+    let candidates = [
+        file.name.to_owned(),
+        file.name.to_ascii_lowercase(),
+        file.upstream.to_owned(),
+    ];
+    candidates.into_iter().find_map(|name| {
+        let path = dir.join(name);
+        std::fs::metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            .then_some(path)
+    })
+}
+
+/// Copies any requested geo databases that are missing from `runtime_dir` out of `bundled_dir`.
+///
+/// Existing files in `runtime_dir` are never overwritten so user-updated databases are preserved.
+/// Each candidate file is size-bounded and format-checked before being written atomically;
+/// missing or corrupt bundled files are skipped with a warning so online fallback can still fetch
+/// them. Returns the number of files written.
+pub fn seed_missing_geo_files(bundled_dir: &Path, runtime_dir: &Path, files: &[GeoFile]) -> usize {
+    if !bundled_dir.is_dir() {
+        return 0;
+    }
+    let mut seeded = 0;
+    for file in files {
+        if geo_file_present(runtime_dir, file) {
+            continue;
+        }
+        let Some(source) = find_geo_file_in_dir(bundled_dir, file) else {
+            continue;
+        };
+        let meta = match std::fs::metadata(&source) {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::warn!(file = file.name, source = %source.display(), error = %err, "failed to stat bundled geo database");
+                continue;
+            }
+        };
+        if meta.len() == 0 || meta.len() > MAX_GEO_FILE_BYTES {
+            tracing::warn!(
+                file = file.name,
+                source = %source.display(),
+                bytes = meta.len(),
+                "bundled geo database size out of bounds; skipping"
+            );
+            continue;
+        }
+        let data = match std::fs::read(&source) {
+            Ok(data) => data,
+            Err(err) => {
+                tracing::warn!(file = file.name, source = %source.display(), error = %err, "failed to read bundled geo database");
+                continue;
+            }
+        };
+        if let Err(err) = check_format(file, &data) {
+            tracing::warn!(file = file.name, source = %source.display(), error = %err, "bundled geo database failed format check; skipping");
+            continue;
+        }
+        let target = runtime_dir.join(file.name);
+        match write_atomic(&target, &data) {
+            Ok(()) => {
+                tracing::info!(
+                    file = file.name,
+                    source = %source.display(),
+                    "seeded missing geo database from bundled resources"
+                );
+                seeded += 1;
+            }
+            Err(err) => {
+                tracing::warn!(file = file.name, target = %target.display(), error = %err, "failed to seed bundled geo database");
+            }
+        }
+    }
+    seeded
 }
 
 /// Bounded, checksum-verified downloader for `meta-rules-dat` geo databases.
@@ -574,6 +667,51 @@ dns:
         mmdb.extend_from_slice(MMDB_MARKER);
         assert!(check_format(&GEO_COUNTRY_MMDB, &mmdb).is_ok());
         assert!(check_format(&GEO_COUNTRY_MMDB, b"\x0a").is_err());
+    }
+
+    #[test]
+    fn seeds_missing_bundled_geo_files_without_overwriting_existing() {
+        let bundled = tempfile::tempdir().expect("bundled dir");
+        let runtime = tempfile::tempdir().expect("runtime dir");
+
+        let mut country = vec![1_u8; 32];
+        country.extend_from_slice(MMDB_MARKER);
+        let geosite = b"\x0a\x04\x0a\x02cn".to_vec();
+        let geoip_existing = b"\x0a\x04\x0a\x02us".to_vec();
+        let geoip_bundled = b"\x0a\x04\x0a\x02jp".to_vec();
+
+        // Write valid bundled files (including upstream-named fallback for Country.mmdb)
+        // plus one corrupt file (ASN.mmdb) that must be skipped.
+        std::fs::write(bundled.path().join("geoip.metadb"), &country).unwrap();
+        std::fs::write(bundled.path().join("GeoSite.dat"), &geosite).unwrap();
+        std::fs::write(bundled.path().join("GeoIP.dat"), &geoip_bundled).unwrap();
+        std::fs::write(bundled.path().join("ASN.mmdb"), b"<html>error</html>").unwrap();
+
+        // Pre-populate GeoIP.dat in runtime_dir to verify existing files are never overwritten.
+        std::fs::write(runtime.path().join("GeoIP.dat"), &geoip_existing).unwrap();
+
+        let seeded = seed_missing_geo_files(bundled.path(), runtime.path(), &ALL_GEO_FILES);
+        assert_eq!(seeded, 2);
+        assert_eq!(
+            std::fs::read(runtime.path().join("Country.mmdb")).unwrap(),
+            country
+        );
+        assert_eq!(
+            std::fs::read(runtime.path().join("GeoSite.dat")).unwrap(),
+            geosite
+        );
+        assert_eq!(
+            std::fs::read(runtime.path().join("GeoIP.dat")).unwrap(),
+            geoip_existing
+        );
+        assert!(!runtime.path().join("ASN.mmdb").exists());
+
+        // Missing bundled directory is a clean no-op.
+        let nonexistent = bundled.path().join("does-not-exist");
+        assert_eq!(
+            seed_missing_geo_files(&nonexistent, runtime.path(), &ALL_GEO_FILES),
+            0
+        );
     }
     /// Serves `routes` (path -> body) over loopback HTTP/1.1 until the returned task is aborted.
     async fn serve(
