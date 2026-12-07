@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use verve_compiler::{CompileDiagnostic, CompilerPipeline};
 use verve_config::{DnsConfig, ExternalControllerConfig, SyncableConfig, TunConfig};
-use verve_kernel::{KernelError, KernelSupervisor, ProxyKernel, ProxyMode, ServiceIpcClient};
+use verve_kernel::{
+    DnsQueryResult, KernelError, KernelSupervisor, ProxyKernel, ProxyMode, ServiceIpcClient,
+};
 use verve_sync::sha256_hex;
 use verve_sys::{
     SystemProxyBackend, SystemProxyState, collect_network_interfaces, is_process_elevated,
@@ -162,6 +164,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             KernelCommand::UpdateGeoData { reply } => {
                 let res = self.handle_update_geodata().await;
                 send_reply("update_geodata", reply, res);
+            }
+            KernelCommand::QueryDns {
+                name,
+                record_type,
+                reply,
+            } => {
+                self.handle_query_dns(name, record_type, reply);
+            }
+            KernelCommand::FlushFakeIpCache { reply } => {
+                self.handle_flush_fakeip_cache(reply);
+            }
+            KernelCommand::FlushDnsCache { reply } => {
+                self.handle_flush_dns_cache(reply);
             }
             KernelCommand::UpdateExternalControllerSettings { config, reply } => {
                 let res = self
@@ -1044,6 +1059,63 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn handle_update_geodata(&mut self) -> Result<(), CoreError> {
         self.kernel.update_geodata().await?;
         Ok(())
+    }
+
+    pub(super) fn handle_query_dns(
+        &self,
+        name: String,
+        record_type: String,
+        reply: Option<oneshot::Sender<Result<DnsQueryResult, CoreError>>>,
+    ) {
+        let trimmed_name = name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            send_reply(
+                "query_dns",
+                reply,
+                Err(CoreError::InvalidInput(
+                    "DNS query domain name must not be empty".into(),
+                )),
+            );
+            return;
+        }
+        let normalized_type = {
+            let trimmed = record_type.trim();
+            if trimmed.is_empty() {
+                "A".to_owned()
+            } else {
+                trimmed.to_ascii_uppercase()
+            }
+        };
+        let kernel = Arc::clone(&self.kernel);
+        tokio::spawn(async move {
+            let res = kernel
+                .query_dns(&trimmed_name, &normalized_type)
+                .await
+                .map_err(CoreError::from);
+            send_reply("query_dns", reply, res);
+        });
+    }
+
+    pub(super) fn handle_flush_fakeip_cache(
+        &self,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let kernel = Arc::clone(&self.kernel);
+        tokio::spawn(async move {
+            let res = kernel.flush_fakeip_cache().await.map_err(CoreError::from);
+            send_reply("flush_fakeip_cache", reply, res);
+        });
+    }
+
+    pub(super) fn handle_flush_dns_cache(
+        &self,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let kernel = Arc::clone(&self.kernel);
+        tokio::spawn(async move {
+            let res = kernel.flush_dns_cache().await.map_err(CoreError::from);
+            send_reply("flush_dns_cache", reply, res);
+        });
     }
 
     /// Transactional external TCP controller settings update.

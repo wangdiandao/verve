@@ -3,6 +3,7 @@
 
 mod cvr_import_sheet;
 mod diagnostics_sheet;
+mod dns_query_sheet;
 mod dns_sheet;
 mod general;
 mod kernel;
@@ -26,6 +27,7 @@ use verve_ui_kit::{
 
 pub use cvr_import_sheet::{CvrImportSheet, note_text as cvr_import_note_text};
 pub use diagnostics_sheet::{DiagnosticPreviewSheet, DiagnosticSection};
+pub use dns_query_sheet::{DNS_RECORD_TYPES, DnsQuerySheet};
 pub use dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};
 pub use maintenance::{LocalBackupSheet, WebDavConfigSheet};
 pub use validators::{

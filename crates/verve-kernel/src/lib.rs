@@ -8,10 +8,11 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use model::{
-    ClosedConnectionInfo, ConfigDiagnostic, ConnectionInfo, ControlEndpoint, KernelCapabilities,
-    KernelError, LogEntry, LogLevel, MemorySample, ProviderKind, ProxyGroup, ProxyGroupKind,
-    ProxyMode, ProxyNode, ProxyProviderInfo, ProxyTopology, RuleEntry, RuleProviderInfo,
-    RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream, TrafficSample,
+    ClosedConnectionInfo, ConfigDiagnostic, ConnectionInfo, ControlEndpoint, DnsAnswer,
+    DnsQueryResult, KernelCapabilities, KernelError, LogEntry, LogLevel, MemorySample,
+    ProviderKind, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode, ProxyProviderInfo,
+    ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, TelemetryEvent, TelemetryKind,
+    TelemetryStream, TrafficSample,
 };
 pub use supervisor::{
     DIRECT_PID_FILE_NAME, DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor,
@@ -143,6 +144,27 @@ pub trait ProxyKernel: Send + Sync + 'static {
 
     /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
     fn update_geodata(&self) -> impl Future<Output = Result<(), KernelError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Resolves `name` for DNS record type `record_type` (for example `"A"`, `"AAAA"`, `"CNAME"`)
+    /// through the running kernel's DNS resolver.
+    fn query_dns(
+        &self,
+        name: &str,
+        record_type: &str,
+    ) -> impl Future<Output = Result<DnsQueryResult, KernelError>> + Send {
+        let _ = (name, record_type);
+        async { Err(KernelError::Unsupported("query_dns")) }
+    }
+
+    /// Clears the running kernel's FakeIP address mapping cache.
+    fn flush_fakeip_cache(&self) -> impl Future<Output = Result<(), KernelError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Clears the running kernel's DNS response cache.
+    fn flush_dns_cache(&self) -> impl Future<Output = Result<(), KernelError>> + Send {
         async { Ok(()) }
     }
 
