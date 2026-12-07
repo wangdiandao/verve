@@ -16,7 +16,9 @@ use verve_core::{DomainKind, ProfilesSlice, ProxiesSlice, RuntimeSlice, Telemetr
 use verve_ui_kit::format_throughput_bps;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
-use crate::features::overview::{TerminalShell, format_terminal_proxy_command};
+use crate::features::overview::{
+    LOOPBACK_PROXY_HOST, TerminalShell, format_terminal_proxy_command,
+};
 use crate::shell::os_open::open_path;
 use crate::shell::sheet_host::ConfirmDialogSpec;
 use crate::shell::window::ActiveAppShell;
@@ -24,7 +26,6 @@ use crate::shell::window::ActiveAppShell;
 const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_millis(300);
 /// Minimum interval between two tray tooltip speed updates.
 pub const TRAY_SPEED_TOOLTIP_INTERVAL: Duration = Duration::from_secs(2);
-const LOOPBACK_PROXY_HOST: &str = "127.0.0.1";
 
 /// Factory opening a fresh main [`crate::shell::AppShell`] window.
 pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Result<WindowHandle<Root>>>;

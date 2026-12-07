@@ -12,10 +12,14 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### UI & UX
 
-- Nodes being tested show a pending latency badge, and a group sorted by latency keeps its order until its test finishes.
+- Nodes being tested show a pending latency badge (including in the Proxy Providers sheet), and a group sorted by latency keeps its order until its test finishes.
 - Added a DNS Query & Cache Flush side sheet under **Settings → Kernel & Overrides → DNS Override** to resolve `A`/`AAAA`/`CNAME`/`TXT`/`MX`/`HTTPS` records through the running kernel and flush FakeIP or DNS caches.
 - **Activity → Rules** now includes a **Quick Rules** management sheet (view, manually add, and delete saved quick rules), target-policy filter chips, and one-click jump to matching proxy groups.
 - Added UX safety guards: a Global-mode-on-`DIRECT` warning banner (with one-click **Choose Proxy** and **Switch to Rule Mode** actions) in Overview and Proxies, a previous-revision fallback banner in Overview and the TitleBar health tooltip when a live reload fails, and an unsaved-changes confirmation guard when closing the Override Workbench or DNS YAML editor.
+- In-app keyboard shortcuts navigate between routes (`Ctrl+1`..`Ctrl+5`) and toggle the navigation rail (`Ctrl+B`) without interfering with text inputs or the override editor.
+- Global Hotkeys settings now use an interactive keystroke recorder (`Record` / `Esc` to cancel / `Clear`) instead of raw text entry.
+- Terminal proxy command quick-copy now supports Nushell and can toggle between loopback (`127.0.0.1`) and the detected LAN IP when Allow LAN is enabled.
+- Profile cards expose the read-only Profile Details sheet from the `⋯` overflow menu.
 
 ## 0.2.0 - 2026-12-05
 

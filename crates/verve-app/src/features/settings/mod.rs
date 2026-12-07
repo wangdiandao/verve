@@ -29,6 +29,7 @@ pub use cvr_import_sheet::{CvrImportSheet, note_text as cvr_import_note_text};
 pub use diagnostics_sheet::{DiagnosticPreviewSheet, DiagnosticSection};
 pub use dns_query_sheet::{DNS_RECORD_TYPES, DnsQuerySheet};
 pub use dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};
+pub use general::format_recorded_hotkey;
 pub use maintenance::{LocalBackupSheet, WebDavConfigSheet};
 pub use validators::{
     AppDirKind, MIN_TUN_MTU, NARROW_VIEWPORT_BREAKPOINT_PX, SettingsCategory, SettingsFormSnapshot,

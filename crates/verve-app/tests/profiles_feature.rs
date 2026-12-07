@@ -870,3 +870,113 @@ fn profiles_renders_compile_diagnostic_banner_when_activation_fails(cx: &mut Tes
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn profile_detail_sheet_trigger_opens_and_renders_in_both_locales(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(TestKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session(
+                    "gpui-test-profile-detail-sheet",
+                ),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    rt.block_on(async {
+        handle
+            .bus()
+            .import_local_profile(
+                "detail-demo",
+                "Detail Demo",
+                DEFAULT_LOCAL_YAML_TEMPLATE,
+                None,
+            )
+            .await
+            .unwrap();
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let shell_cap = Rc::clone(&shell_ref);
+
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *shell_cap.borrow_mut() = Some(shell.clone());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+
+    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let sheet_host = cx.read(|cx| shell.read(cx).sheet_host().clone());
+    let profiles_view = cx.update(|cx| {
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        cx.new(|cx| ProfilesView::new(store.clone(), commands.clone(), shell_handle, cx))
+    });
+
+    // Draw Profiles route (including the overflow menu with the "Details" item) and trigger ProfileDetailSheet.
+    for locale in ["en-US", "zh-CN"] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window.into(), |_, window, cx| {
+            shell.update(cx, |s, cx| s.navigate(RouteId::Profiles, window, cx));
+            let _ = window.draw(cx);
+            let opened =
+                profiles_view.update(cx, |v, cx| v.open_profile_detail("detail-demo", window, cx));
+            assert!(opened, "open_profile_detail must succeed for detail-demo");
+            assert!(
+                sheet_host.read(cx).is_open(cx),
+                "SideSheetHost must open ProfileDetailSheet"
+            );
+            let _ = window.draw(cx);
+            sheet_host.update(cx, |host, cx| host.close(window, cx));
+            assert!(!sheet_host.read(cx).is_open(cx));
+        })
+        .expect("ProfileDetailSheet render must succeed");
+    }
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

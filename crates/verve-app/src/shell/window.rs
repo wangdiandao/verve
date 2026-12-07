@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Global, IntoElement,
-    ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, img, px, size,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Global,
+    InteractiveElement, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
+    Window, WindowAppearance, WindowBounds, WindowOptions, div, img, px, size,
 };
 use gpui_material::theme::LogicalEdges;
 use gpui_material::window_chrome::{
@@ -40,6 +40,10 @@ use crate::features::proxies::ProxiesView;
 use crate::features::settings::{SettingsCategory, SettingsView};
 use crate::shell::nav::{RouteId, route_registry, symbol_icon};
 use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::shortcuts::{
+    NavigateActivity, NavigateOverview, NavigateProfiles, NavigateProxies, NavigateSettings,
+    SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
+};
 use crate::shell::update_dialog::{
     AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update, verve_brand_icon,
 };
@@ -172,6 +176,7 @@ pub struct AppShell {
     modal_host: Entity<ModalDialogHost>,
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
+    focus_handle: FocusHandle,
     _telemetry_lease: UiTelemetryLease,
     _store_sub: Subscription,
     _rail_obs: Subscription,
@@ -186,6 +191,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        bind_shell_shortcuts(cx);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         window.on_window_should_close(cx, |window, cx| {
             // Persist the restore (windowed) size, not the maximized/fullscreen viewport, so the
             // next launch never opens as a giant "windowed" window.
@@ -342,6 +351,7 @@ impl AppShell {
             modal_host,
             snackbar_host,
             shell_handle,
+            focus_handle,
             _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
             _rail_obs: rail_obs,
@@ -602,6 +612,11 @@ impl AppShell {
             })
             .detach();
         true
+    }
+
+    /// Returns the root [`FocusHandle`] for this [`AppShell`] window.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     /// Returns the shell capability handle passed to feature slices.
@@ -1151,6 +1166,26 @@ impl Render for AppShell {
 
         div()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .key_context(SHELL_KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &NavigateOverview, window, cx| {
+                this.navigate(RouteId::Overview, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateProxies, window, cx| {
+                this.navigate(RouteId::Proxies, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateProfiles, window, cx| {
+                this.navigate(RouteId::Profiles, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateActivity, window, cx| {
+                this.navigate(RouteId::Activity, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateSettings, window, cx| {
+                this.navigate(RouteId::Settings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
             .flex()
             .flex_col()
             .bg(tokens.surface)

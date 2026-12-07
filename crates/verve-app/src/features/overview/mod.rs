@@ -30,7 +30,10 @@ use verve_ui_kit::{ChartWindow, format_duration_hms, theme_tokens};
 pub use crate::features::profile_metrics::{
     ProfileExpiryStatus, QuotaSummary, compute_quota_summary, resolve_profile_expiry,
 };
-pub use terminal_proxy::{TerminalShell, format_terminal_proxy_command};
+pub use terminal_proxy::{
+    LOOPBACK_PROXY_HOST, TerminalShell, detect_primary_lan_ipv4, format_terminal_proxy_command,
+    resolve_terminal_proxy_host, select_primary_lan_ipv4,
+};
 
 use crate::bridge::proxy_groups::is_global_mode_on_direct;
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
@@ -41,7 +44,6 @@ use crate::shell::sheet_host::ShellHandle;
 /// Viewport width threshold (in logical pixels) at which Overview switches to a two-column layout.
 pub const TWO_COLUMN_BREAKPOINT_PX: f32 = 920.0;
 
-pub(super) const LOOPBACK_PROXY_HOST: &str = "127.0.0.1";
 pub(super) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Selects the primary visible proxy group for Overview quick-switching according to the active
@@ -137,6 +139,8 @@ pub struct OverviewView {
     pub(super) shell: ShellHandle,
     pub(super) chart_window: ChartWindow,
     pub(super) terminal_shell: TerminalShell,
+    pub(super) terminal_use_lan: bool,
+    pub(super) detected_lan_ip: Option<String>,
     scroll: ScrollHandle,
     profile_dropdown: Option<Entity<ExposedDropdownState>>,
     last_profile_display: Option<String>,
@@ -182,6 +186,8 @@ impl OverviewView {
             shell,
             chart_window: ChartWindow::OneMinute,
             terminal_shell: TerminalShell::default_for_platform(),
+            terminal_use_lan: false,
+            detected_lan_ip: detect_primary_lan_ipv4(),
             scroll: ScrollHandle::new(),
             profile_dropdown: None,
             last_profile_display: None,
@@ -468,6 +474,35 @@ impl OverviewView {
         }
     }
 
+    /// Returns `true` when the terminal proxy command is toggled to use the host LAN IP
+    /// (effective only when `allow_lan` is enabled and a LAN IP was detected).
+    #[must_use]
+    pub const fn terminal_use_lan(&self) -> bool {
+        self.terminal_use_lan
+    }
+
+    /// Toggles between loopback (`127.0.0.1`) and LAN IP for the terminal proxy command.
+    pub fn set_terminal_use_lan(&mut self, use_lan: bool, cx: &mut Context<Self>) {
+        if self.terminal_use_lan != use_lan {
+            self.terminal_use_lan = use_lan;
+            cx.notify();
+        }
+    }
+
+    /// Returns the detected non-loopback LAN IPv4 address, if any.
+    #[must_use]
+    pub fn detected_lan_ip(&self) -> Option<&str> {
+        self.detected_lan_ip.as_deref()
+    }
+
+    /// Overrides the detected LAN IPv4 address (useful in headless tests or after network changes).
+    pub fn set_detected_lan_ip(&mut self, lan_ip: Option<String>, cx: &mut Context<Self>) {
+        if self.detected_lan_ip != lan_ip {
+            self.detected_lan_ip = lan_ip;
+            cx.notify();
+        }
+    }
+
     /// Returns the currently selected traffic chart time window.
     #[must_use]
     pub const fn chart_window(&self) -> ChartWindow {
@@ -548,7 +583,7 @@ impl Render for OverviewView {
             now_unix_secs,
         };
 
-        let network_card = self.render_network_card(snapshot.runtime, cx);
+        let network_card = self.render_network_card(snapshot.runtime, snapshot.settings, cx);
         let profile_outbound_card = self.render_profile_outbound_card(&snapshot, window, cx);
         let traffic_card = self.render_traffic_card(snapshot.telemetry, cx);
         let status_bar = self.render_status_bar(

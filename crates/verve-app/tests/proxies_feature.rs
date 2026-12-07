@@ -802,12 +802,40 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         sheet.update(cx, |s, cx| s.toggle_provider_expanded("airport-main", cx));
         assert!(sheet.read(cx).is_provider_expanded("airport-main"));
         let _ = window.draw(cx);
+    })
+    .expect("expand provider node list draw must succeed");
 
+    // 3b. Mark a provider node as currently delay-testing and verify ProxyProvidersSheet draws cleanly
+    // with the pending LatencyBadge testing indicator.
+    snapshots.publish_proxies(|p| {
+        p.delay_testing.insert("HK-01".to_owned());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore reflects delay_testing for provider node HK-01",
+        |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.contains("HK-01")),
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .expect("provider sheet with active delay_testing badge must draw cleanly");
+
+    snapshots.publish_proxies(|p| {
+        p.delay_testing.remove("HK-01");
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore clears delay_testing for provider node HK-01",
+        |cx| cx.read(|cx| !store.read(cx).proxies().delay_testing.contains("HK-01")),
+    );
+    cx.update_window(window.into(), |_, window, cx| {
         sheet.update(cx, |s, cx| s.toggle_provider_expanded("airport-main", cx));
         assert!(!sheet.read(cx).is_provider_expanded("airport-main"));
         let _ = window.draw(cx);
     })
-    .expect("expand/collapse provider node list draw must succeed");
+    .expect("collapse provider node list draw must succeed");
 
     // 4. Dispatch health check, single-provider update, and update-all commands.
     cx.update(|cx| {

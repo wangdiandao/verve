@@ -5,6 +5,7 @@ pub mod crash_notice;
 pub mod nav;
 pub(crate) mod os_open;
 pub mod sheet_host;
+pub mod shortcuts;
 pub mod tray;
 pub mod update_dialog;
 pub mod window;
@@ -14,6 +15,10 @@ pub use nav::{RouteDescriptor, RouteId, route_registry};
 pub use sheet_host::{
     ConfirmCallback, ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ModalDialogSpec,
     NavigateCallback, NavigateProxyGroupCallback, ShellHandle, SideSheetHost, SideSheetSpec,
+};
+pub use shortcuts::{
+    HOTKEY_RECORDER_KEY_CONTEXT, NavigateActivity, NavigateOverview, NavigateProfiles,
+    NavigateProxies, NavigateSettings, SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
 };
 pub use tray::{QuitCallback, TrayController, WindowOpener};
 pub use update_dialog::{
