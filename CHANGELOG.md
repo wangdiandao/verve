@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-07
+
 ### Core & Kernel
 
 - Windows installers and portable builds now bundle default GeoIP, GeoSite, and ASN databases (`geodata/Country.mmdb`, `GeoIP.dat`, `GeoSite.dat`, `ASN.mmdb`) and seed any missing runtime files from them automatically (never overwriting existing files), so first-time offline starts work without downloading from GitHub or jsDelivr.
@@ -20,6 +22,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Global Hotkeys settings now use an interactive keystroke recorder (`Record` / `Esc` to cancel / `Clear`) instead of raw text entry.
 - Terminal proxy command quick-copy now supports Nushell and can toggle between loopback (`127.0.0.1`) and the detected LAN IP when Allow LAN is enabled.
 - Profile cards expose the read-only Profile Details sheet from the `⋯` overflow menu.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.2.0...v0.3.0
 
 ## 0.2.0 - 2026-12-05
 
