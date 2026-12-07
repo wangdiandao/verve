@@ -5,22 +5,26 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    px,
 };
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ControlSize, SemanticTone, TextField, TextFieldState, TextFieldVariant,
+    Button, ControlSize, SemanticTone, Switch, Text, TextField, TextFieldState, TextFieldVariant,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
 use verve_core::{
     CvrImportNote, CvrImportPart, CvrImportPlan, CvrImportReport, default_cvr_data_dir,
 };
-use verve_ui_kit::{SectionCard, SheetBody, SheetFooter, SwitchGroup, SwitchRow, theme_tokens};
+use verve_ui_kit::{
+    EditorialHeader, EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
+    SheetFooter, TonalPill, TonalPillTone,
+};
 
-use super::SettingsView;
 use super::validators::open_path_or_url_in_os;
+use super::{SettingsView, setting_action_row, settings_section, tonal_banner};
 use crate::bridge::CommandDispatcher;
 use crate::shell::SideSheetSpec;
 use crate::shell::nav::symbol_icon;
@@ -229,27 +233,64 @@ impl CvrImportSheet {
             .detach();
     }
 
-    fn render_parts(&self, plan: &CvrImportPlan, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut group = SwitchGroup::new();
+    fn render_parts(&self, plan: &CvrImportPlan, cx: &mut Context<Self>) -> SegmentedGroup {
+        let mut group = SegmentedGroup::new();
         for part in plan.available_parts() {
             let weak = cx.weak_entity();
-            let row = SwitchRow::new(
+            let label = part_label(part);
+            let summary = part_summary(plan, part);
+            let checked = self.selected.contains(&part);
+            let sw = Switch::new(
                 format!("cvr-import-part-{}", part_id(part)),
-                part_label(part),
-                self.selected.contains(&part),
+                label.clone(),
+                checked,
             )
-            .subtitle(part_summary(plan, part))
+            .show_label(false)
             .disabled(self.applying)
+            .checked_icon(symbol_icon(Symbol::CHECK).size(px(14.0)))
             .on_change(move |on, _, cx| {
                 let _ = weak.update(cx, |this, cx| this.set_part_selected(part, on, cx));
             });
-            group = group.row(row);
+
+            let mut left = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    Text::title_small(label)
+                        .emphasized(true)
+                        .color(ColorRole::OnSurface),
+                );
+            if !summary.is_empty() {
+                left = left.child(div().flex().flex_row().flex_wrap().child(
+                    TonalPill::new(summary).tone(if checked {
+                        TonalPillTone::Secondary
+                    } else {
+                        TonalPillTone::Neutral
+                    }),
+                ));
+            }
+
+            group = group.row(
+                SegmentedRow::new().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(left)
+                        .child(div().flex_none().child(sw)),
+                ),
+            );
         }
         group
     }
 
     fn render_report(&self, report: &CvrImportReport, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
         let applied = report
             .applied
             .iter()
@@ -260,7 +301,7 @@ impl CvrImportSheet {
         let open_backup = {
             let commands = self.commands.clone();
             let backup = backup.clone();
-            Button::outlined(
+            Button::tonal(
                 "cvr-import-open-backup",
                 rust_i18n::t!("settings.maintenance.cvr_import.open_backup_btn").into_owned(),
             )
@@ -273,62 +314,83 @@ impl CvrImportSheet {
             })
         };
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.maintenance.cvr_import.report_title").into_owned())
-            .header_trailing(open_backup);
+        let mut group = SegmentedGroup::new();
         if !applied.is_empty() {
-            card = card.child(
-                Banner::new(
-                    "cvr-import-applied",
-                    rust_i18n::t!(
-                        "settings.maintenance.cvr_import.applied",
-                        parts = applied.as_str()
+            group = group.row(
+                SegmentedRow::new().child(
+                    tonal_banner(
+                        "cvr-import-applied",
+                        rust_i18n::t!(
+                            "settings.maintenance.cvr_import.applied",
+                            parts = applied.as_str()
+                        )
+                        .into_owned(),
+                        SemanticTone::Success,
                     )
-                    .into_owned(),
-                )
-                .tone(SemanticTone::Success),
+                    .icon(symbol_icon(Symbol::CHECK_CIRCLE)),
+                ),
             );
         }
         for (idx, (part, error)) in report.failed.iter().enumerate() {
-            card = card.child(
-                Banner::new(
-                    format!("cvr-import-failed-{idx}"),
+            group = group.row(
+                SegmentedRow::new().child(
+                    tonal_banner(
+                        format!("cvr-import-failed-{idx}"),
+                        rust_i18n::t!(
+                            "settings.maintenance.cvr_import.failed",
+                            part = part_label(*part),
+                            error = error.as_str()
+                        )
+                        .into_owned(),
+                        SemanticTone::Danger,
+                    )
+                    .icon(symbol_icon(Symbol::ERROR)),
+                ),
+            );
+        }
+        group = group.row(
+            SegmentedRow::new().child(
+                Text::body_small(
                     rust_i18n::t!(
-                        "settings.maintenance.cvr_import.failed",
-                        part = part_label(*part),
-                        error = error.as_str()
+                        "settings.maintenance.cvr_import.backup_at",
+                        path = backup.as_str()
                     )
                     .into_owned(),
                 )
-                .tone(SemanticTone::Danger),
-            );
-        }
-        card.child(
-            div().text_xs().text_color(tokens.on_surface_variant).child(
-                rust_i18n::t!(
-                    "settings.maintenance.cvr_import.backup_at",
-                    path = backup.as_str()
-                )
-                .into_owned(),
+                .color(ColorRole::OnSurfaceVariant)
+                .wrap(),
             ),
-        )
-        .child(render_notes("cvr-import-report-notes", &report.notes, cx))
+        );
+
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(settings_section(
+                rust_i18n::t!("settings.maintenance.cvr_import.report_title").into_owned(),
+                Some(open_backup.into_any_element()),
+                group,
+            ));
+
+        if !report.notes.is_empty() {
+            col = col.child(render_notes("cvr-import-report-notes", &report.notes, cx));
+        }
+        col
     }
 }
 
 impl Render for CvrImportSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-
-        let dir_field = TextField::outlined(
+        let dir_field = TextField::filled(
             "cvr-import-dir",
             rust_i18n::t!("settings.maintenance.cvr_import.dir_label").into_owned(),
             &self.dir_input,
         )
-        .variant(TextFieldVariant::Outlined);
+        .variant(TextFieldVariant::Filled);
 
         let browse_view = cx.weak_entity();
-        let browse_btn = Button::outlined(
+        let browse_btn = Button::tonal(
             "cvr-import-browse",
             rust_i18n::t!("settings.maintenance.cvr_import.browse_btn").into_owned(),
         )
@@ -340,7 +402,7 @@ impl Render for CvrImportSheet {
         });
 
         let scan_view = cx.weak_entity();
-        let scan_btn = Button::tonal(
+        let scan_btn = Button::filled(
             "cvr-import-scan",
             rust_i18n::t!("settings.maintenance.cvr_import.scan_btn").into_owned(),
         )
@@ -352,49 +414,70 @@ impl Render for CvrImportSheet {
             let _ = scan_view.update(cx, |this, cx| this.scan(window, cx));
         });
 
-        let mut body = SheetBody::new()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(tokens.on_surface_variant)
-                    .child(rust_i18n::t!("settings.maintenance.cvr_import.intro").into_owned()),
-            )
-            .child(dir_field)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(browse_btn)
-                    .child(scan_btn),
+        let dir_group = SegmentedGroup::new()
+            .row(SegmentedRow::new().child(dir_field))
+            .row(
+                SegmentedRow::new().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .when(self.scanning, |el| {
+                            el.child(
+                                MorphLoader::new(
+                                    "cvr-import-scan-loader",
+                                    rust_i18n::t!("settings.maintenance.cvr_import.scan_btn")
+                                        .into_owned(),
+                                )
+                                .size(px(20.0)),
+                            )
+                        })
+                        .child(browse_btn)
+                        .child(scan_btn),
+                ),
             );
+
+        let mut body = SheetBody::new().child(dir_group);
+
         if let Some(error) = self.error.clone() {
-            body = body.child(Banner::new("cvr-import-error", error).tone(SemanticTone::Danger));
+            body = body.child(
+                tonal_banner("cvr-import-error", error, SemanticTone::Danger)
+                    .icon(symbol_icon(Symbol::ERROR)),
+            );
         }
+
         if let Some(plan) = self.plan.clone() {
             if plan.available_parts().is_empty() {
                 body = body.child(
-                    Banner::new(
-                        "cvr-import-nothing",
+                    EmptyCanvas::new(
                         rust_i18n::t!("settings.maintenance.cvr_import.nothing").into_owned(),
                     )
-                    .tone(SemanticTone::Info),
+                    .icon(symbol_icon(Symbol::FOLDER_OPEN).size(px(28.0))),
                 );
             } else {
-                body = body.child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_surface)
-                        .child(
-                            rust_i18n::t!("settings.maintenance.cvr_import.parts_title")
-                                .into_owned(),
-                        ),
-                );
-                body = body.child(self.render_parts(&plan, cx));
+                body = body.child(settings_section(
+                    rust_i18n::t!("settings.maintenance.cvr_import.parts_title").into_owned(),
+                    Some(
+                        TonalPill::new(format!(
+                            "{}/{}",
+                            self.selected.len(),
+                            plan.available_parts().len()
+                        ))
+                        .tone(TonalPillTone::Primary)
+                        .into_any_element(),
+                    ),
+                    self.render_parts(&plan, cx),
+                ));
             }
-            body = body.child(render_notes("cvr-import-plan-notes", &plan.notes, cx));
+            if !plan.notes.is_empty() {
+                body = body.child(render_notes("cvr-import-plan-notes", &plan.notes, cx));
+            }
         }
+
         if let Some(report) = self.report.clone() {
             body = body.child(self.render_report(&report, cx));
         }
@@ -428,17 +511,16 @@ impl Render for CvrImportSheet {
             )
             .child(
                 SheetFooter::new()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(
-                                rust_i18n::t!("settings.maintenance.cvr_import.backup_hint")
+                    .when(self.applying, |footer| {
+                        footer.child(
+                            MorphLoader::new(
+                                "cvr-import-apply-loader",
+                                rust_i18n::t!("settings.maintenance.cvr_import.apply_btn")
                                     .into_owned(),
-                            ),
-                    )
+                            )
+                            .size(px(20.0)),
+                        )
+                    })
                     .child(apply_btn),
             )
     }
@@ -447,31 +529,31 @@ impl Render for CvrImportSheet {
 fn render_notes(
     id: &'static str,
     notes: &[CvrImportNote],
-    cx: &mut Context<CvrImportSheet>,
+    _cx: &mut Context<CvrImportSheet>,
 ) -> impl IntoElement {
-    let tokens = theme_tokens(cx);
+    let group = SegmentedGroup::new().rows(notes.iter().map(|note| {
+        SegmentedRow::new().padding_y(px(10.0)).child(
+            Text::body_small(note_text(note))
+                .color(ColorRole::OnSurface)
+                .wrap(),
+        )
+    }));
+
     div()
         .id(id)
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .when(!notes.is_empty(), |el| {
-            el.child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_surface)
-                    .child(
-                        rust_i18n::t!("settings.maintenance.cvr_import.notes_title").into_owned(),
-                    ),
-            )
-        })
-        .children(notes.iter().map(|note| {
-            div()
-                .text_xs()
-                .text_color(tokens.on_surface_variant)
-                .child(format!("• {}", note_text(note)))
-        }))
+        .gap(px(8.0))
+        .child(
+            div().px(px(4.0)).child(
+                EditorialHeader::new(
+                    rust_i18n::t!("settings.maintenance.cvr_import.notes_title").into_owned(),
+                )
+                .section(),
+            ),
+        )
+        .child(group)
 }
 
 fn part_id(part: CvrImportPart) -> &'static str {
@@ -639,7 +721,7 @@ impl SettingsView {
         self.shell.open_sheet(spec, window, cx);
     }
 
-    pub(super) fn render_cvr_import_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_cvr_import_row(&self, cx: &mut Context<Self>) -> SegmentedRow {
         let view = cx.weak_entity();
         let open_btn = Button::tonal(
             "settings-cvr-import-open",
@@ -650,8 +732,10 @@ impl SettingsView {
         .on_activate(move |window, cx| {
             let _ = view.update(cx, |this, cx| this.open_cvr_import_sheet(window, cx));
         });
-        SectionCard::new()
-            .title(rust_i18n::t!("settings.maintenance.cvr_import.title").into_owned())
-            .header_trailing(open_btn)
+        setting_action_row(
+            rust_i18n::t!("settings.maintenance.cvr_import.title").into_owned(),
+            None,
+            open_btn,
+        )
     }
 }

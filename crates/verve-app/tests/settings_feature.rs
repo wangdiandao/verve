@@ -814,10 +814,18 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     let settings_view = view_cap.borrow().clone().expect("settings view");
 
     let tabs_group_id = ElementId::from("settings-category-tabs");
-    let network_tab_id = ElementId::from((tabs_group_id.clone(), SharedString::from("network")));
-    let general_tab_id = ElementId::from((tabs_group_id.clone(), SharedString::from("general")));
+    let tab_id_for = |locale: &'static str, slug: &'static str| {
+        let inner_group = ElementId::from((
+            ElementId::from("settings-category-tabs-inner"),
+            SharedString::from(locale),
+        ));
+        ElementId::from((inner_group, SharedString::from(slug)))
+    };
+    let network_tab_zh = tab_id_for("zh-CN", "network");
+    let general_tab_zh = tab_id_for("zh-CN", "general");
+    let general_tab_en = tab_id_for("en-US", "general");
 
-    // 1. Horizontal category tab bar exposes Group + toggle button controls with localized names and selection.
+    // 1. Centered connected ModeButtonGroup exposes Role::Group + accessible toggle buttons with localized names and checked state.
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
         let group = gpui_base::test_support::find(window, &[], &tabs_group_id)
@@ -825,18 +833,18 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         assert_eq!(group.role(), Some(Role::Group));
         assert_eq!(group.label(), Some("设置分类"));
 
-        let network_tab = gpui_base::test_support::find(window, &[], &network_tab_id)
+        let network_tab = gpui_base::test_support::find(window, &[], &network_tab_zh)
             .expect("network category tab must be observable");
         assert_eq!(network_tab.label(), Some("网络与接管"));
-        assert_eq!(network_tab.selected(), Some(true));
+        assert_eq!(network_tab.checked(), Some(true));
 
-        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_zh)
             .expect("general category tab must be observable");
         assert_eq!(general_tab.label(), Some("常规与外观"));
-        assert_eq!(general_tab.selected(), Some(false));
+        assert_eq!(general_tab.checked(), Some(false));
 
         // Clicking the accessible General tab switches the active category.
-        click_observed_element(window, general_tab_id.clone(), cx);
+        click_observed_element(window, general_tab_zh.clone(), cx);
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -846,7 +854,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         SettingsCategory::General
     );
 
-    // 2. General category exposes ChipGroup + 7 accessible toggle swatches with localized labels & checked state.
+    // 2. General category exposes accessible Role::Group + 7 circular seed swatch controls with localized labels & checked state.
     let swatch_group_id = ElementId::from("settings-seed-swatches");
     let initial_primary = cx.read(|cx| theme_tokens(cx).primary);
     let ocean_blue = SEED_COLOR_PRESETS
@@ -857,9 +865,9 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
 
-        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_zh)
             .expect("general category tab must remain observable");
-        assert_eq!(general_tab.selected(), Some(true));
+        assert_eq!(general_tab.checked(), Some(true));
 
         let group = gpui_base::test_support::find(window, &[], &swatch_group_id)
             .expect("settings-seed-swatches group must be observable");
@@ -885,7 +893,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
             assert_eq!(swatch.checked(), Some(expected_checked));
         }
 
-        // Click the Ocean Blue swatch chip and verify live selection update.
+        // Click the Ocean Blue circular swatch and verify live selection update.
         let ocean_activate_id = ElementId::from((
             ElementId::from((swatch_group_id.clone(), SharedString::from("ocean_blue"))),
             "activate",
@@ -907,13 +915,20 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         },
     );
 
-    // 3. Switch to en-US and verify localized English accessible labels & updated checked state.
+    // 3. Switch to en-US and verify localized English accessible labels & updated checked state
+    //    (including all 4 category segments remaining visible without ButtonGroup overflow trap).
     verve_app::i18n::apply_locale("en-US");
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
-        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_en)
             .expect("general tab in en-US");
         assert_eq!(general_tab.label(), Some("General & Appearance"));
+        assert_eq!(general_tab.checked(), Some(true));
+        let maint_tab_en = tab_id_for("en-US", "maintenance");
+        assert!(
+            gpui_base::test_support::find(window, &[], &maint_tab_en).is_some(),
+            "maintenance tab must stay visible in en-US without ButtonGroup overflow"
+        );
 
         let ocean_activate_id = ElementId::from((
             ElementId::from((swatch_group_id.clone(), SharedString::from("ocean_blue"))),
@@ -1376,9 +1391,12 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
     })
     .unwrap();
 
-    // Switch to Maintenance tab and verify About card renders + Check for Updates re-opens dialog.
+    // Switch to Maintenance tab and verify About section renders + Check for Updates re-opens dialog.
     let maint_tab_id = ElementId::from((
-        ElementId::from("settings-category-tabs"),
+        ElementId::from((
+            ElementId::from("settings-category-tabs-inner"),
+            SharedString::from("zh-CN"),
+        )),
         SharedString::from("maintenance"),
     ));
     cx.update_window(window.into(), |_, window, cx| {

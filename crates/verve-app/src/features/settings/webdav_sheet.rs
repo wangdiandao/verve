@@ -2,18 +2,22 @@
 //! with refresh, guarded restore, and guarded delete actions.
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
-    px,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonVariant, Divider, SemanticTone, TextField, TextFieldState,
+    Button, ButtonVariant, ControlSize, SemanticTone, Text, TextField, TextFieldState,
     TextFieldVariant,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::sync::BackupMeta;
-use verve_ui_kit::{EmptyState, format_bytes, format_unix_datetime, theme_tokens};
+use verve_ui_kit::{
+    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, TonalPill, TonalPillTone, format_bytes,
+    format_unix_datetime,
+};
 
+use super::tonal_banner;
 use crate::bridge::{CommandDispatcher, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ConfirmDialogSpec, ShellHandle};
@@ -231,13 +235,12 @@ impl WebDavHistorySheet {
 
 impl Render for WebDavHistorySheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-
         let refresh_view = cx.weak_entity();
         let refresh_btn = Button::tonal(
             "webdav-history-refresh",
             rust_i18n::t!("common.refresh").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::REFRESH))
         .loading(self.loading)
         .on_activate(move |window, cx| {
@@ -247,50 +250,71 @@ impl Render for WebDavHistorySheet {
         });
 
         let header = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_surface_variant)
-                    .child(
-                        rust_i18n::t!(
-                            "settings.maintenance.webdav.history_count",
-                            count = self.snapshots.len()
-                        )
-                        .into_owned(),
-                    ),
+                TonalPill::new(
+                    rust_i18n::t!(
+                        "settings.maintenance.webdav.history_count",
+                        count = self.snapshots.len()
+                    )
+                    .into_owned(),
+                )
+                .tone(TonalPillTone::Secondary),
             )
-            .child(refresh_btn);
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when(self.loading, |el| {
+                        el.child(
+                            MorphLoader::new(
+                                "webdav-history-loading",
+                                rust_i18n::t!("common.refresh").into_owned(),
+                            )
+                            .size(px(18.0)),
+                        )
+                    })
+                    .child(refresh_btn),
+            );
 
         let passphrase_field = TextField::secure(
             "webdav-history-passphrase",
             rust_i18n::t!("settings.maintenance.webdav.history_passphrase_label").into_owned(),
             &self.passphrase_input,
         )
-        .variant(TextFieldVariant::Outlined);
+        .variant(TextFieldVariant::Filled);
 
-        let list_body = if self.snapshots.is_empty() && !self.loading {
-            EmptyState::new(
+        let list_body = if self.loading && self.snapshots.is_empty() {
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    MorphLoader::new(
+                        "webdav-history-center-loader",
+                        rust_i18n::t!("common.refresh").into_owned(),
+                    )
+                    .size(px(48.0))
+                    .contained(true),
+                )
+                .into_any_element()
+        } else if self.snapshots.is_empty() {
+            EmptyCanvas::new(
                 rust_i18n::t!("settings.maintenance.webdav.history_empty").into_owned(),
-                "",
             )
-            .borderless()
+            .icon(symbol_icon(Symbol::CLOUD_QUEUE).size(px(28.0)))
             .into_any_element()
         } else {
-            let mut list = div()
-                .id("webdav-history-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .flex()
-                .flex_col()
-                .gap(px(10.0));
+            let mut group = SegmentedGroup::new();
 
             for (idx, meta) in self.snapshots.iter().enumerate() {
                 let is_busy = self.busy_snapshot_id.as_deref() == Some(meta.id.as_str());
@@ -305,11 +329,6 @@ impl Render for WebDavHistorySheet {
                 } else {
                     meta.checksum_sha256.as_str()
                 };
-                let subtitle = if short_sha.is_empty() {
-                    format!("{created_str} · {size_str}")
-                } else {
-                    format!("{created_str} · {size_str} · {short_sha}")
-                };
 
                 let restore_view = cx.weak_entity();
                 let restore_id = meta.id.clone();
@@ -317,6 +336,7 @@ impl Render for WebDavHistorySheet {
                     format!("webdav-snapshot-restore-{idx}"),
                     rust_i18n::t!("settings.maintenance.webdav.history_restore_btn").into_owned(),
                 )
+                .size(ControlSize::Small)
                 .variant(ButtonVariant::FilledTonal)
                 .leading_icon(symbol_icon(Symbol::DOWNLOAD))
                 .loading(is_busy)
@@ -328,10 +348,11 @@ impl Render for WebDavHistorySheet {
 
                 let delete_view = cx.weak_entity();
                 let delete_id = meta.id.clone();
-                let delete_btn = Button::outlined(
+                let delete_btn = Button::tonal(
                     format!("webdav-snapshot-delete-{idx}"),
                     rust_i18n::t!("settings.maintenance.webdav.history_delete_btn").into_owned(),
                 )
+                .size(ControlSize::Small)
                 .tone(SemanticTone::Danger)
                 .leading_icon(symbol_icon(Symbol::DELETE))
                 .disabled(is_busy)
@@ -341,43 +362,62 @@ impl Render for WebDavHistorySheet {
                     });
                 });
 
-                list = list.child(
-                    div()
-                        .w_full()
-                        .p(px(12.0))
-                        .rounded(px(12.0))
-                        .bg(tokens.surface_container_low)
-                        .border_1()
-                        .border_color(tokens.outline_variant)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.on_surface)
-                                .child(meta.id.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(tokens.on_surface_variant)
-                                .child(subtitle),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(restore_btn)
-                                .child(delete_btn),
-                        ),
+                let mut meta_pills = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(TonalPill::new(created_str).tone(TonalPillTone::Neutral))
+                    .child(TonalPill::new(size_str).tone(TonalPillTone::Secondary));
+                if !short_sha.is_empty() {
+                    meta_pills = meta_pills
+                        .child(TonalPill::new(short_sha.to_owned()).tone(TonalPillTone::Neutral));
+                }
+
+                group = group.row(
+                    SegmentedRow::new().child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                Text::title_small(meta.id.clone())
+                                    .emphasized(true)
+                                    .color(ColorRole::OnSurface),
+                            )
+                            .child(meta_pills)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(is_busy, |el| {
+                                        el.child(
+                                            MorphLoader::new(
+                                                ("webdav-snapshot-loader", idx),
+                                                meta.id.clone(),
+                                            )
+                                            .size(px(18.0)),
+                                        )
+                                    })
+                                    .child(restore_btn)
+                                    .child(delete_btn),
+                            ),
+                    ),
                 );
             }
 
-            list.into_any_element()
+            div()
+                .id("webdav-history-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(group)
+                .into_any_element()
         };
 
         div()
@@ -387,11 +427,13 @@ impl Render for WebDavHistorySheet {
             .flex_col()
             .gap(px(12.0))
             .child(header)
-            .child(passphrase_field)
+            .child(SegmentedGroup::new().row(SegmentedRow::new().child(passphrase_field)))
             .when_some(self.error_message.clone(), |el, msg| {
-                el.child(Banner::new("webdav-history-error", msg).tone(SemanticTone::Danger))
+                el.child(
+                    tonal_banner("webdav-history-error", msg, SemanticTone::Danger)
+                        .icon(symbol_icon(Symbol::ERROR)),
+                )
             })
-            .child(Divider::horizontal())
             .child(list_body)
     }
 }

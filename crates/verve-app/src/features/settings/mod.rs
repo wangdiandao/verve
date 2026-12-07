@@ -1,5 +1,6 @@
-//! Settings feature slice: sleek top horizontal 4-category tab bar and modular per-category
-//! sections for Network & Takeover, Kernel & Overrides, General & Appearance, and Data & Maintenance.
+//! Settings feature slice: Concept C ("Editorial Sanctuary") Material 3 Expressive canvas
+//! with a centered connected pill category switcher and borderless segmented containment stacks
+//! for Network, Kernel, General, and Maintenance.
 
 mod cvr_import_sheet;
 mod diagnostics_sheet;
@@ -13,16 +14,21 @@ mod validators;
 mod webdav_sheet;
 
 use gpui::{
-    App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance, div,
-    px,
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, WindowAppearance, div, px,
 };
-use gpui_material::{Banner, SemanticTone};
+#[cfg(any(test, feature = "test-support"))]
+use gpui_base::TestSupportExt;
+use gpui_material::theme::{ColorRole, CornerShape};
+use gpui_material::{Banner, BannerColors, ControlSize, SemanticTone, Switch, Text};
+use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::config::StoreNoticeKind;
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, SegmentedControl, SegmentedItem, apply_theme,
-    build_material_theme, theme_tokens,
+    AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption, PageCanvas,
+    SegmentedGroup, SegmentedRow, TonalPill, TonalPillTone, apply_theme, build_material_theme,
+    theme_tokens,
 };
 
 pub use cvr_import_sheet::{CvrImportSheet, note_text as cvr_import_note_text};
@@ -42,6 +48,164 @@ pub use webdav_sheet::WebDavHistorySheet;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::ShellHandle;
+use crate::shell::nav::{symbol_icon, symbol_icon_state};
+
+/// Derives a locale-scoped [`ElementId`] for shrink-wrapped [`ModeButtonGroup`] controls.
+///
+/// // UPSTREAM(gpui-material): `gpui_material::ButtonGroup` (`gpui-material-extras 0.4.3`) caches
+/// // its last measured `bounds.size.width` inside `GroupState` keyed on `self.id`. When nested in
+/// // a shrink-wrapped (`flex_none`) pill track like `ModeButtonGroup`, switching from shorter
+/// // `zh-CN` labels to longer `en-US` labels compares the new preferred widths against the stale
+/// // narrower width and traps trailing segments inside the overflow menu permanently. Scoping the
+/// // `ModeButtonGroup` ID by active locale resets `GroupState` cleanly on runtime locale switches.
+pub(super) fn locale_group_id(base: &'static str) -> ElementId {
+    ElementId::from((
+        ElementId::from(base),
+        SharedString::from(rust_i18n::locale().to_string()),
+    ))
+}
+
+/// Renders an Editorial Sanctuary section: emphasized [`EditorialHeader`] (`TitleMedium`) above a
+/// borderless [`SegmentedGroup`] (`24px` outer / `4px` inner radii on `surface_container_low`).
+pub(super) fn settings_section(
+    title: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    group: SegmentedGroup,
+) -> impl IntoElement {
+    let mut header = EditorialHeader::new(title).section();
+    if let Some(trailing) = trailing {
+        header = header.trailing(trailing);
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(div().px(px(4.0)).child(header))
+        .child(group)
+}
+
+/// Builds a borderless [`SegmentedRow`] pairing a crisp emphasized label with a Material 3
+/// [`Switch`] (including a checkmark thumb icon when checked).
+pub(super) fn setting_switch_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    disabled: bool,
+    on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> SegmentedRow {
+    let label: SharedString = label.into();
+    let sw = Switch::new(id, label.clone(), checked)
+        .show_label(false)
+        .disabled(disabled)
+        .checked_icon(symbol_icon(Symbol::CHECK).size(px(14.0)))
+        .on_change(on_change);
+
+    let text_el = if disabled {
+        Text::title_small(label)
+            .emphasized(true)
+            .color(ColorRole::OnSurfaceVariant)
+    } else {
+        Text::title_small(label)
+            .emphasized(true)
+            .color(ColorRole::OnSurface)
+    };
+
+    SegmentedRow::new().child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(14.0))
+            .child(div().flex_1().min_w_0().child(text_el))
+            .child(div().flex_none().child(sw)),
+    )
+}
+
+/// Builds a borderless [`SegmentedRow`] pairing an emphasized setting title on the left with a
+/// right-aligned control (choice pills, numeric input, or action group), wrapping gracefully.
+pub(super) fn setting_choice_row(
+    label: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> SegmentedRow {
+    SegmentedRow::new().child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                Text::title_small(label)
+                    .emphasized(true)
+                    .color(ColorRole::OnSurface),
+            )
+            .child(div().flex_none().child(control)),
+    )
+}
+
+/// Builds a borderless [`SegmentedRow`] pairing an emphasized title + optional status [`TonalPill`]
+/// on the left with right-aligned action controls.
+pub(super) fn setting_action_row(
+    label: impl Into<SharedString>,
+    badge: Option<AnyElement>,
+    actions: impl IntoElement,
+) -> SegmentedRow {
+    let mut left = div()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            Text::title_small(label)
+                .emphasized(true)
+                .color(ColorRole::OnSurface),
+        );
+    if let Some(badge) = badge {
+        left = left.child(badge);
+    }
+
+    SegmentedRow::new().child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(left)
+            .child(div().flex_none().child(actions)),
+    )
+}
+
+/// Crisp inline validation error pill rendered ONLY when an input fails validation.
+pub(super) fn validation_error_pill(message: impl Into<SharedString>) -> TonalPill {
+    TonalPill::new(message)
+        .tone(TonalPillTone::Error)
+        .leading_icon(symbol_icon(Symbol::ERROR).size(px(14.0)))
+}
+
+/// Borderless M3 tonal [`Banner`] with expressive `20px` rounded corners and zero `1px` outline.
+pub(super) fn tonal_banner(
+    id: impl Into<ElementId>,
+    message: impl Into<SharedString>,
+    tone: SemanticTone,
+) -> Banner {
+    Banner::new(id, message)
+        .tone(tone)
+        .shape(CornerShape::Radii([20.0; 4]))
+        .colors(BannerColors {
+            border: Some(gpui::transparent_black()),
+            ..Default::default()
+        })
+}
 
 /// Vertical feature view projecting [`verve_core::SettingsSlice`] and [`verve_core::RuntimeSlice`]
 /// across all four settings categories (`Network`, `Kernel`, `General`, `Maintenance`).
@@ -146,20 +310,28 @@ impl SettingsView {
         cx.refresh_windows();
     }
 
-    fn render_category_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
+    fn render_category_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let weak = cx.weak_entity();
-        let active_id = self.active_category.id_str();
+        let active = self.active_category;
+        let active_id = active.id_str();
+        let nav_label = rust_i18n::t!("settings.category_nav_label").into_owned();
 
-        let tabs = SegmentedControl::new(
-            "settings-category-tabs",
-            rust_i18n::t!("settings.category_nav_label").into_owned(),
-            SettingsCategory::ALL
-                .iter()
-                .map(|cat| SegmentedItem::new(cat.id_str(), cat.localized_label())),
+        // UPSTREAM(gpui-material): `ButtonGroup` does not call `.test_support()` on its root
+        // `Role::Group` container and caches shrink-wrapped width across runtime locale changes;
+        // wrap the locale-keyed `ModeButtonGroup` in an observable `Role::Group` vessel.
+        let switcher = ModeButtonGroup::new(
+            locale_group_id("settings-category-tabs-inner"),
+            nav_label.clone(),
+            SettingsCategory::ALL.iter().map(|cat| {
+                let sym = cat.symbol();
+                let filled = *cat == active;
+                ModeOption::new(cat.id_str(), cat.localized_label())
+                    .icon(move || symbol_icon_state(sym, filled).size(px(16.0)))
+            }),
         )
+        .size(ControlSize::Small)
         .selected(active_id)
-        .on_select(move |selected, _, cx| {
+        .on_change(move |selected, _, cx| {
             if let Some(category) = SettingsCategory::from_id_str(selected.as_ref()) {
                 let _ = weak.update(cx, |this, cx| {
                     this.select_category(category, cx);
@@ -167,35 +339,31 @@ impl SettingsView {
             }
         });
 
+        let group_vessel = div()
+            .id("settings-category-tabs")
+            .role(Role::Group)
+            .aria_label(nav_label)
+            .flex_none()
+            .child(switcher);
+
+        #[cfg(any(test, feature = "test-support"))]
+        let group_vessel = group_vessel.test_support();
+
         div()
             .id("settings-category-header")
-            .flex_none()
             .w_full()
-            .px(px(16.0))
-            .py(px(12.0))
-            .border_b_1()
-            .border_color(tokens.outline_variant)
             .flex()
             .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.on_surface)
-                    .child(rust_i18n::t!("settings.title").into_owned()),
-            )
-            .child(tabs)
+            .justify_center()
+            .pt(px(4.0))
+            .child(group_vessel)
     }
-}
 
-impl SettingsView {
-    /// Banners for `settings.toml` / `local.toml` files recovered from a backup or opened
-    /// read-only at startup ([`verve_core::SettingsSlice::store_notices`]).
+    /// Warning banners for `settings.toml` / `local.toml` files recovered from a backup or opened
+    /// read-only at startup ([`verve_core::SettingsSlice::store_notices`]), rendered cleanly in M3
+    /// `warning_container` above the category switcher whenever present.
     fn render_store_notices(&self, cx: &mut Context<Self>) -> Vec<Banner> {
+        let tokens = theme_tokens(cx);
         let settings = self.store.read(cx).settings().clone();
         settings
             .store_notices
@@ -203,6 +371,14 @@ impl SettingsView {
             .enumerate()
             .map(|(idx, notice)| {
                 let file = notice.file.clone();
+                let warning_colors = BannerColors {
+                    container: Some(tokens.warning_container),
+                    title: Some(tokens.on_warning_container),
+                    message: Some(tokens.on_warning_container),
+                    icon: Some(tokens.warning),
+                    border: Some(gpui::transparent_black()),
+                    dismiss: Some(tokens.on_warning_container),
+                };
                 match &notice.kind {
                     StoreNoticeKind::Recovered {
                         error,
@@ -230,6 +406,9 @@ impl SettingsView {
                                     .into_owned(),
                             )
                             .tone(SemanticTone::Warning)
+                            .icon(symbol_icon(Symbol::WARNING))
+                            .shape(CornerShape::Radii([20.0; 4]))
+                            .colors(warning_colors)
                     }
                     StoreNoticeKind::NewerSchema { found, supported } => Banner::new(
                         ("settings-store-notice", idx),
@@ -244,7 +423,10 @@ impl SettingsView {
                         rust_i18n::t!("settings.store_notice.newer_title", file = file)
                             .into_owned(),
                     )
-                    .tone(SemanticTone::Warning),
+                    .tone(SemanticTone::Warning)
+                    .icon(symbol_icon(Symbol::WARNING))
+                    .shape(CornerShape::Radii([20.0; 4]))
+                    .colors(warning_colors),
                 }
             })
             .collect()
@@ -253,6 +435,8 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let notices = self.render_store_notices(cx);
+        let switcher = self.render_category_switcher(cx);
         let form_body = match self.active_category {
             SettingsCategory::Network => {
                 self.render_network_category(window, cx).into_any_element()
@@ -266,32 +450,34 @@ impl Render for SettingsView {
                 .into_any_element(),
         };
 
-        let content_pane = div()
-            .id("settings-content-pane")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
-            .child(
+        let mut canvas = PageCanvas::new().bottom_clearance(px(48.0));
+        if !notices.is_empty() {
+            canvas = canvas.child(
                 div()
                     .w_full()
-                    .max_w(px(920.0))
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
-                    .children(self.render_store_notices(cx))
-                    .child(form_body),
+                    .gap(px(10.0))
+                    .children(notices),
             );
+        }
+        canvas = canvas.child(switcher).child(form_body);
 
         div()
             .id("settings-page")
             .size_full()
             .flex()
             .flex_col()
-            .child(self.render_category_header(cx))
-            .child(content_pane)
+            .child(
+                div()
+                    .id("settings-content-pane")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(canvas),
+            )
     }
 }

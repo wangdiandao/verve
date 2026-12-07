@@ -4,12 +4,10 @@
 //! - [`ActiveRuntimePreviewSheet`]: read-only preview of compiled `runtime/active.yaml`.
 
 use gpui::{
-    ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Window, div, prelude::FluentBuilder, px,
+    ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+    Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::{
-    Banner, Button, ButtonVariant, Divider, IconButton, IconToggleButton, SemanticTone,
-};
+use gpui_material::{Button, ControlSize, IconButton, IconToggleButton, SemanticTone};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::CompileDiagnostic;
 use verve_core::config::DEFAULT_DNS_RAW_YAML;
@@ -18,8 +16,9 @@ use verve_editor::{
     CodeEditor, EditorDiagnostic, EditorDiagnosticSeverity, EditorLanguage, EditorState,
     apply_diagnostics, clear_diagnostics, create_editor_state, set_soft_wrap,
 };
-use verve_ui_kit::theme_tokens;
+use verve_ui_kit::{MorphLoader, TonalPill, TonalPillTone, theme_tokens};
 
+use super::tonal_banner;
 use crate::bridge::{CommandDispatcher, UiStore};
 use crate::shell::nav::symbol_icon;
 
@@ -151,11 +150,13 @@ impl DnsYamlEditorSheet {
 
 impl Render for DnsYamlEditorSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let save_view = cx.weak_entity();
         let save_btn = Button::filled(
             "dns-yaml-save-apply",
             rust_i18n::t!("profiles.workbench.save_apply_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::SAVE))
         .loading(self.saving)
         .on_activate(move |window, cx| {
@@ -165,10 +166,11 @@ impl Render for DnsYamlEditorSheet {
         });
 
         let tpl_view = cx.weak_entity();
-        let template_btn = Button::outlined(
+        let template_btn = Button::tonal(
             "dns-yaml-template",
             rust_i18n::t!("profiles.workbench.template_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CODE))
         .on_activate(move |window, cx| {
             let _ = tpl_view.update(cx, |this, cx| {
@@ -230,7 +232,16 @@ impl Render for DnsYamlEditorSheet {
                     .items_center()
                     .gap(px(8.0))
                     .child(save_btn)
-                    .child(template_btn),
+                    .child(template_btn)
+                    .when(self.saving, |el| {
+                        el.child(
+                            MorphLoader::new(
+                                "dns-yaml-saving-loader",
+                                rust_i18n::t!("profiles.workbench.save_apply_btn").into_owned(),
+                            )
+                            .size(px(18.0)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -248,18 +259,27 @@ impl Render for DnsYamlEditorSheet {
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(toolbar)
             .when_some(self.error_message.clone(), |el, msg| {
-                el.child(Banner::new("dns-yaml-error-banner", msg).tone(SemanticTone::Danger))
+                el.child(
+                    tonal_banner("dns-yaml-error-banner", msg, SemanticTone::Danger)
+                        .icon(symbol_icon(Symbol::ERROR)),
+                )
             })
-            .child(Divider::horizontal())
             .child(
-                div().flex_1().min_h(px(360.0)).w_full().child(
-                    CodeEditor::new("settings-dns-yaml-editor", &self.editor_state).aria_label(
-                        rust_i18n::t!("settings.dns.yaml_editor_aria_label").into_owned(),
+                div()
+                    .flex_1()
+                    .min_h(px(360.0))
+                    .w_full()
+                    .rounded(px(20.0))
+                    .overflow_hidden()
+                    .bg(tokens.surface_container_lowest)
+                    .child(
+                        CodeEditor::new("settings-dns-yaml-editor", &self.editor_state).aria_label(
+                            rust_i18n::t!("settings.dns.yaml_editor_aria_label").into_owned(),
+                        ),
                     ),
-                ),
             )
     }
 }
@@ -347,11 +367,11 @@ impl Render for ActiveRuntimePreviewSheet {
 
         let copy_editor = self.editor_state.clone();
         let copy_commands = self.commands.clone();
-        let copy_btn = Button::new(
+        let copy_btn = Button::tonal(
             "active-yaml-copy",
             rust_i18n::t!("common.copy").into_owned(),
         )
-        .variant(ButtonVariant::Outlined)
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CONTENT_COPY))
         .on_activate(move |_, cx| {
             let text = copy_editor.read(cx).value().to_string();
@@ -365,6 +385,7 @@ impl Render for ActiveRuntimePreviewSheet {
             "active-yaml-refresh",
             rust_i18n::t!("common.refresh").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::REFRESH))
         .loading(self.loading)
         .on_activate(move |window, cx| {
@@ -377,19 +398,13 @@ impl Render for ActiveRuntimePreviewSheet {
             .w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.0))
             .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded_full()
-                    .bg(tokens.secondary_container)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_secondary_container)
-                    .child(rust_i18n::t!("profiles.workbench.readonly_badge").into_owned()),
+                TonalPill::new(rust_i18n::t!("profiles.workbench.readonly_badge").into_owned())
+                    .tone(TonalPillTone::Secondary),
             )
             .child(
                 div()
@@ -397,6 +412,15 @@ impl Render for ActiveRuntimePreviewSheet {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
+                    .when(self.loading, |el| {
+                        el.child(
+                            MorphLoader::new(
+                                "active-yaml-loading-loader",
+                                rust_i18n::t!("common.refresh").into_owned(),
+                            )
+                            .size(px(18.0)),
+                        )
+                    })
                     .child(wrap_btn)
                     .child(copy_btn)
                     .child(refresh_btn),
@@ -407,18 +431,28 @@ impl Render for ActiveRuntimePreviewSheet {
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(toolbar)
             .when_some(self.empty_notice.clone(), |el, msg| {
-                el.child(Banner::new("active-yaml-empty-banner", msg))
+                el.child(
+                    tonal_banner("active-yaml-empty-banner", msg, SemanticTone::Info)
+                        .icon(symbol_icon(Symbol::INFO)),
+                )
             })
-            .child(Divider::horizontal())
             .child(
-                div().flex_1().min_h(px(360.0)).w_full().child(
-                    CodeEditor::new("settings-active-yaml-editor", &self.editor_state).aria_label(
-                        rust_i18n::t!("settings.kernel.active_yaml_title").into_owned(),
+                div()
+                    .flex_1()
+                    .min_h(px(360.0))
+                    .w_full()
+                    .rounded(px(20.0))
+                    .overflow_hidden()
+                    .bg(tokens.surface_container_lowest)
+                    .child(
+                        CodeEditor::new("settings-active-yaml-editor", &self.editor_state)
+                            .aria_label(
+                                rust_i18n::t!("settings.kernel.active_yaml_title").into_owned(),
+                            ),
                     ),
-                ),
             )
     }
 }

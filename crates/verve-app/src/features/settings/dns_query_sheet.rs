@@ -3,19 +3,21 @@
 //! `POST /cache/dns/flush`).
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, SemanticTone,
-    TextField, TextFieldEvent, TextFieldState,
+    Button, ControlSize, SemanticTone, Text, TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DnsQueryResult;
 use verve_ui_kit::{
-    EmptyState, SheetBody, SheetFooter, mono_font_family, segmented_group, theme_tokens,
+    EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
+    SheetFooter, TonalPill, TonalPillTone, mono_font_family,
 };
 
+use super::tonal_banner;
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
@@ -265,23 +267,37 @@ impl DnsQuerySheet {
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let tokens = theme_tokens(cx);
         let mono = mono_font_family(cx);
 
+        if self.querying && self.result.is_none() {
+            return div()
+                .w_full()
+                .py(px(48.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    MorphLoader::new(
+                        "dns-query-center-loader",
+                        rust_i18n::t!("settings.dns.query.query_btn").into_owned(),
+                    )
+                    .size(px(48.0))
+                    .contained(true),
+                )
+                .into_any_element();
+        }
+
         let Some(result) = self.result.as_ref() else {
-            return EmptyState::new(
-                rust_i18n::t!("settings.dns.query.empty_title").into_owned(),
-                rust_i18n::t!("settings.dns.query.empty_desc").into_owned(),
-            )
-            .into_any_element();
+            return EmptyCanvas::new(rust_i18n::t!("settings.dns.query.empty_title").into_owned())
+                .icon(symbol_icon(Symbol::DNS).size(px(28.0)))
+                .into_any_element();
         };
 
         let status_label = result.status_label();
-        let status_is_ok = result.status == 0;
-        let (status_bg, status_fg) = if status_is_ok {
-            (tokens.primary_container, tokens.on_primary_container)
+        let status_tone = if result.status == 0 {
+            TonalPillTone::Success
         } else {
-            (tokens.error_container, tokens.on_error_container)
+            TonalPillTone::Error
         };
 
         let query_summary = self
@@ -292,6 +308,7 @@ impl DnsQuerySheet {
 
         let header = div()
             .w_full()
+            .px(px(4.0))
             .flex()
             .flex_row()
             .flex_wrap()
@@ -302,163 +319,117 @@ impl DnsQuerySheet {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(status_bg)
-                            .text_color(status_fg)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_family(mono.clone())
-                            .child(format!("{status_label} ({})", result.status)),
+                        TonalPill::new(format!("{status_label} ({})", result.status))
+                            .tone(status_tone)
+                            .leading_dot(true),
                     )
                     .when(!query_summary.is_empty(), |el| {
                         el.child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.on_surface)
-                                .font_family(mono.clone())
-                                .child(query_summary),
+                            div().font_family(mono.clone()).child(
+                                Text::title_small(query_summary)
+                                    .emphasized(true)
+                                    .color(ColorRole::OnSurface),
+                            ),
                         )
                     }),
             )
             .child(
-                div().text_xs().text_color(tokens.on_surface_variant).child(
+                TonalPill::new(
                     rust_i18n::t!(
                         "settings.dns.query.answer_count",
                         count = result.answers.len()
                     )
                     .into_owned(),
-                ),
+                )
+                .tone(TonalPillTone::Secondary),
             );
 
-        let comment_row = result.comment.as_ref().map(|comment| {
-            div()
-                .w_full()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(tokens.surface_container)
-                .text_xs()
-                .text_color(tokens.on_surface_variant)
-                .child(comment.clone())
-        });
+        let comment_pill = result
+            .comment
+            .as_ref()
+            .filter(|c| !c.trim().is_empty())
+            .map(|comment| TonalPill::new(comment.clone()).tone(TonalPillTone::Neutral));
 
-        let body: gpui::AnyElement =
-            if result.answers.is_empty() {
-                EmptyState::new(
-                    rust_i18n::t!("settings.dns.query.no_answers_title").into_owned(),
-                    rust_i18n::t!("settings.dns.query.no_answers_desc").into_owned(),
-                )
+        let body: gpui::AnyElement = if result.answers.is_empty() {
+            EmptyCanvas::new(rust_i18n::t!("settings.dns.query.no_answers_title").into_owned())
+                .icon(symbol_icon(Symbol::DNS).size(px(28.0)))
                 .into_any_element()
-            } else {
-                let mut table =
-                    div()
-                        .id("dns-query-answers-table")
-                        .w_full()
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(tokens.outline_variant)
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
+        } else {
+            let mut group = SegmentedGroup::new();
+            for (idx, answer) in result.answers.iter().enumerate() {
+                group = group.row(
+                    SegmentedRow::new()
+                        .id(("dns-query-answer-row", idx))
+                        .padding_y(px(12.0))
                         .child(
                             div()
                                 .w_full()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .bg(tokens.surface_container)
-                                .border_b_1()
-                                .border_color(tokens.outline_variant)
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
+                                .justify_between()
                                 .gap(px(10.0))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.on_surface_variant)
-                                .child(div().w(px(160.0)).flex_none().child(
-                                    rust_i18n::t!("settings.dns.query.col_name").into_owned(),
-                                ))
-                                .child(div().w(px(64.0)).flex_none().child(
-                                    rust_i18n::t!("settings.dns.query.col_type").into_owned(),
-                                ))
-                                .child(div().w(px(64.0)).flex_none().child(
-                                    rust_i18n::t!("settings.dns.query.col_ttl").into_owned(),
-                                ))
-                                .child(div().flex_1().min_w_0().child(
-                                    rust_i18n::t!("settings.dns.query.col_data").into_owned(),
-                                )),
-                        );
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w_0()
+                                        .child(
+                                            TonalPill::new(answer.record_type_label().into_owned())
+                                                .tone(TonalPillTone::Primary),
+                                        )
+                                        .child(
+                                            div().font_family(mono.clone()).min_w_0().child(
+                                                Text::body_medium(answer.data.clone())
+                                                    .emphasized(true)
+                                                    .color(ColorRole::OnSurface),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div().font_family(mono.clone()).child(
+                                                Text::body_small(answer.name.clone())
+                                                    .color(ColorRole::OnSurfaceVariant),
+                                            ),
+                                        )
+                                        .child(
+                                            TonalPill::new(format!("{}s", answer.ttl))
+                                                .tone(TonalPillTone::Neutral),
+                                        ),
+                                ),
+                        ),
+                );
+            }
 
-                for (idx, answer) in result.answers.iter().enumerate() {
-                    let row = div()
-                        .id(("dns-query-answer-row", idx))
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .when(idx > 0, |el| {
-                            el.border_t_1().border_color(tokens.outline_variant)
-                        })
-                        .bg(if idx % 2 == 1 {
-                            tokens.surface_container_low
-                        } else {
-                            tokens.surface
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap(px(10.0))
-                        .text_xs()
-                        .font_family(mono.clone())
-                        .child(
-                            div()
-                                .w(px(160.0))
-                                .flex_none()
-                                .text_color(tokens.on_surface)
-                                .overflow_hidden()
-                                .child(answer.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .flex_none()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.primary)
-                                .child(answer.record_type_label().into_owned()),
-                        )
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .flex_none()
-                                .text_color(tokens.on_surface_variant)
-                                .child(format!("{}s", answer.ttl)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(tokens.on_surface)
-                                .child(answer.data.clone()),
-                        );
-                    table = table.child(row);
-                }
-
-                table.into_any_element()
-            };
+            div()
+                .id("dns-query-answers-table")
+                .w_full()
+                .child(group)
+                .into_any_element()
+        };
 
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(header)
-            .children(comment_row)
+            .when_some(comment_pill, |el, pill| {
+                el.child(div().px(px(4.0)).child(pill))
+            })
             .child(body)
             .into_any_element()
     }
@@ -466,9 +437,7 @@ impl DnsQuerySheet {
 
 impl Render for DnsQuerySheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-
-        let domain_field = TextField::outlined(
+        let domain_field = TextField::filled(
             "dns-query-domain-input",
             rust_i18n::t!("settings.dns.query.domain_label").into_owned(),
             &self.domain_input,
@@ -479,6 +448,7 @@ impl Render for DnsQuerySheet {
             "dns-query-submit",
             rust_i18n::t!("settings.dns.query.query_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::SEARCH))
         .loading(self.querying)
         .on_activate(move |window, cx| {
@@ -488,33 +458,25 @@ impl Render for DnsQuerySheet {
         });
 
         let type_view = cx.weak_entity();
-        let type_selector = segmented_group(
-            ButtonGroup::connected(
-                "dns-query-rr-type",
-                rust_i18n::t!("settings.dns.query.type_label").into_owned(),
-                DNS_RECORD_TYPES
-                    .iter()
-                    .map(|rr| ButtonGroupItem::new(*rr, *rr)),
-            )
-            .size(ControlSize::Small)
-            .selection(
-                ButtonGroupSelection::SingleRequired,
-                [self.record_type.clone()],
-            )
-            .on_change(move |selected, _, cx| {
-                if let Some(first) = selected.first().cloned() {
-                    let _ = type_view.update(cx, |this, cx| {
-                        this.set_record_type(first, cx);
-                    });
-                }
-            }),
-        );
+        let type_selector = ModeButtonGroup::new(
+            "dns-query-rr-type",
+            rust_i18n::t!("settings.dns.query.type_label").into_owned(),
+            DNS_RECORD_TYPES.iter().map(|rr| ModeOption::new(*rr, *rr)),
+        )
+        .size(ControlSize::Small)
+        .selected(self.record_type.clone())
+        .on_change(move |selected, _, cx| {
+            let _ = type_view.update(cx, |this, cx| {
+                this.set_record_type(selected, cx);
+            });
+        });
 
         let flush_fakeip_view = cx.weak_entity();
-        let flush_fakeip_btn = Button::outlined(
+        let flush_fakeip_btn = Button::tonal(
             "dns-query-flush-fakeip",
             rust_i18n::t!("settings.dns.query.flush_fakeip_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::DELETE))
         .loading(self.flushing_fakeip)
         .on_activate(move |window, cx| {
@@ -524,10 +486,11 @@ impl Render for DnsQuerySheet {
         });
 
         let flush_dns_view = cx.weak_entity();
-        let flush_dns_btn = Button::outlined(
+        let flush_dns_btn = Button::tonal(
             "dns-query-flush-dns",
             rust_i18n::t!("settings.dns.query.flush_dns_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::DELETE))
         .loading(self.flushing_dns)
         .on_activate(move |window, cx| {
@@ -536,60 +499,77 @@ impl Render for DnsQuerySheet {
             });
         });
 
-        let error_banner = self
-            .error_message
-            .as_ref()
-            .map(|msg| Banner::new("dns-query-error", msg.clone()).tone(SemanticTone::Danger));
+        let error_banner = self.error_message.as_ref().map(|msg| {
+            tonal_banner("dns-query-error", msg.clone(), SemanticTone::Danger)
+                .icon(symbol_icon(Symbol::ERROR))
+        });
+
+        let query_group = SegmentedGroup::new()
+            .row(
+                SegmentedRow::new().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(div().flex_1().min_w_0().child(domain_field))
+                        .when(self.querying, |el| {
+                            el.child(
+                                MorphLoader::new(
+                                    "dns-query-inline-loader",
+                                    rust_i18n::t!("settings.dns.query.query_btn").into_owned(),
+                                )
+                                .size(px(20.0)),
+                            )
+                        })
+                        .child(query_btn),
+                ),
+            )
+            .row(
+                SegmentedRow::new().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            Text::title_small(
+                                rust_i18n::t!("settings.dns.query.type_label").into_owned(),
+                            )
+                            .emphasized(true)
+                            .color(ColorRole::OnSurface),
+                        )
+                        .child(type_selector),
+                ),
+            );
 
         div()
             .id("dns-query-sheet")
             .size_full()
             .flex()
             .flex_col()
+            .gap(px(14.0))
             .child(
                 SheetBody::new()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_end()
-                                    .gap(px(10.0))
-                                    .child(div().flex_1().min_w_0().child(domain_field))
-                                    .child(query_btn),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tokens.on_surface_variant)
-                                            .child(
-                                                rust_i18n::t!("settings.dns.query.type_label")
-                                                    .into_owned(),
-                                            ),
-                                    )
-                                    .child(type_selector),
-                            ),
-                    )
+                    .child(query_group)
                     .children(error_banner)
                     .child(self.render_results(cx)),
             )
             .child(
                 SheetFooter::new()
+                    .when(self.flushing_fakeip || self.flushing_dns, |footer| {
+                        footer.child(
+                            MorphLoader::new(
+                                "dns-query-flush-loader",
+                                rust_i18n::t!("settings.dns.query.flush_dns_btn").into_owned(),
+                            )
+                            .size(px(18.0)),
+                        )
+                    })
                     .child(flush_fakeip_btn)
                     .child(flush_dns_btn),
             )

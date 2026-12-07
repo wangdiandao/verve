@@ -5,27 +5,32 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, SemanticTone,
-    TextAreaState, TextField, TextFieldEvent, TextFieldState, TextFieldVariant, Tooltip,
+    Button, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextField, TextFieldEvent,
+    TextFieldState, TextFieldVariant, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{DnsConfig, ExternalControllerConfig};
 use verve_core::{MihomoBinaryResolution, Revision, SettingsSlice};
 use verve_ui_kit::{
-    InlineFieldRow, SectionCard, SwitchGroup, SwitchRow, segmented_group, theme_tokens,
+    ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow, TonalPill,
+    TonalPillTone,
 };
 
-use super::SettingsView;
 use super::dns_query_sheet::DnsQuerySheet;
 use super::dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};
 use super::validators::{
     format_hosts_entries, format_list_entries, generate_controller_secret, parse_hosts_entries,
     parse_list_entries, sync_multiline_input, sync_single_input, validate_delay_timeout_ms,
     validate_http_url,
+};
+use super::{
+    SettingsView, locale_group_id, setting_choice_row, setting_switch_row, settings_section,
+    tonal_banner, validation_error_pill,
 };
 use crate::shell::SideSheetSpec;
 use crate::shell::nav::symbol_icon;
@@ -1234,9 +1239,10 @@ impl SettingsView {
 
         div()
             .id("settings-category-kernel")
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(24.0))
             .child(self.render_kernel_binary_card(&settings, cx))
             .child(self.render_kernel_behavior_card(&settings, cx))
             .child(self.render_dns_override_card(&settings, cx))
@@ -1249,50 +1255,38 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
         let Some(inputs) = self.kernel.inputs.as_ref() else {
-            return SectionCard::new();
+            return div().into_any_element();
         };
 
         let resolution = self.store.read(cx).runtime().kernel_binary.clone();
-        let (pill_label, pill_bg, pill_fg) = match &resolution {
+        let (pill_label, pill_tone) = match &resolution {
             MihomoBinaryResolution::Sidecar(_) => (
                 rust_i18n::t!("settings.kernel.binary_source_sidecar").into_owned(),
-                tokens.success_container,
-                tokens.on_success_container,
+                TonalPillTone::Success,
             ),
             MihomoBinaryResolution::Custom(_) => (
                 rust_i18n::t!("settings.kernel.binary_source_custom").into_owned(),
-                tokens.primary_container,
-                tokens.on_primary_container,
+                TonalPillTone::Primary,
             ),
             MihomoBinaryResolution::SystemPath(_) => (
                 rust_i18n::t!("settings.kernel.binary_source_system").into_owned(),
-                tokens.secondary_container,
-                tokens.on_secondary_container,
+                TonalPillTone::Secondary,
             ),
             MihomoBinaryResolution::NotFound => (
                 rust_i18n::t!("settings.kernel.binary_source_missing").into_owned(),
-                tokens.error_container,
-                tokens.on_error_container,
+                TonalPillTone::Error,
             ),
         };
 
         let status_pill = div()
             .id("settings-kernel-binary-status")
-            .flex_none()
-            .px(px(10.0))
-            .py(px(3.0))
-            .rounded_full()
-            .bg(pill_bg)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(pill_fg)
-            .child(pill_label);
+            .child(TonalPill::new(pill_label).tone(pill_tone).leading_dot(true));
 
         let header_trailing = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .when_some(resolution.path(), |el, path| {
@@ -1300,25 +1294,19 @@ impl SettingsView {
                 let full_tip = path.display().to_string();
                 el.child(Tooltip::plain(
                     "settings-kernel-binary-resolved-path",
-                    div()
-                        .max_w(px(260.0))
-                        .truncate()
-                        .text_xs()
-                        .text_color(tokens.on_surface_variant)
-                        .child(compact),
+                    TonalPill::new(compact).tone(TonalPillTone::Neutral),
                     full_tip,
                 ))
             })
-            .child(status_pill);
+            .child(status_pill)
+            .into_any_element();
 
-        let mut path_field = TextField::outlined(
+        let path_field = TextField::filled(
             "settings-kernel-binary-path",
             rust_i18n::t!("settings.kernel.binary_path_label").into_owned(),
             &inputs.mihomo_binary_path,
-        );
-        if let Some(err) = self.kernel.binary_path_error.as_ref() {
-            path_field = path_field.error(err.clone());
-        }
+        )
+        .invalid(self.kernel.binary_path_error.is_some());
 
         let apply_view = cx.weak_entity();
         let apply_btn = Button::filled(
@@ -1337,7 +1325,7 @@ impl SettingsView {
         let has_custom = settings.local.mihomo_binary_path.is_some();
         let reset_view = cx.weak_entity();
         let reset_btn = has_custom.then(|| {
-            Button::outlined(
+            Button::tonal(
                 "settings-kernel-binary-reset",
                 rust_i18n::t!("settings.kernel.binary_reset").into_owned(),
             )
@@ -1351,20 +1339,41 @@ impl SettingsView {
             })
         });
 
-        SectionCard::new()
-            .title(rust_i18n::t!("settings.kernel.binary_title").into_owned())
-            .header_trailing(header_trailing)
-            .child(path_field)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(apply_btn)
-                    .when_some(reset_btn, |el, btn| el.child(btn)),
-            )
+        let mut path_row = SegmentedRow::new().child(path_field);
+        if let Some(err) = self.kernel.binary_path_error.as_ref() {
+            path_row = path_row.child(div().pt(px(8.0)).child(validation_error_pill(err.clone())));
+        }
+
+        let action_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .when(self.kernel.binary_path_saving, |el| {
+                    el.child(
+                        MorphLoader::new(
+                            "settings-kernel-binary-loader",
+                            rust_i18n::t!("settings.kernel.binary_apply").into_owned(),
+                        )
+                        .size(px(20.0)),
+                    )
+                })
+                .when_some(reset_btn, |el, btn| el.child(btn))
+                .child(apply_btn),
+        );
+
+        let group = SegmentedGroup::new().row(path_row).row(action_row);
+
+        settings_section(
+            rust_i18n::t!("settings.kernel.binary_title").into_owned(),
+            Some(header_trailing),
+            group,
+        )
+        .into_any_element()
     }
 
     fn render_kernel_behavior_card(
@@ -1374,7 +1383,7 @@ impl SettingsView {
     ) -> impl IntoElement {
         let syncable = &settings.syncable;
         let Some(inputs) = self.kernel.inputs.as_ref() else {
-            return SectionCard::new();
+            return div().into_any_element();
         };
 
         let current_level = match syncable.log_level.as_str() {
@@ -1383,94 +1392,118 @@ impl SettingsView {
         };
         let level_cmd = self.commands.clone();
         let level_syncable = syncable.clone();
-        let log_level_selector = segmented_group(
-            ButtonGroup::connected(
-                "settings-kernel-log-level",
-                rust_i18n::t!("settings.kernel.log_level_label").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "debug",
-                        rust_i18n::t!("settings.kernel.log_level.debug").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "info",
-                        rust_i18n::t!("settings.kernel.log_level.info").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "warning",
-                        rust_i18n::t!("settings.kernel.log_level.warning").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "error",
-                        rust_i18n::t!("settings.kernel.log_level.error").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(ButtonGroupSelection::SingleRequired, [current_level.into()])
-            .on_change(move |selected, _, _| {
-                if let Some(first) = selected.first() {
-                    level_cmd.update_kernel_settings(
-                        first.as_ref(),
-                        level_syncable.unified_delay,
-                        level_syncable.auto_close_connections,
-                        level_syncable.default_delay_test_url.clone(),
-                        level_syncable.default_delay_test_timeout_ms,
-                    );
-                }
-            }),
-        );
+        let log_level_selector = ModeButtonGroup::new(
+            locale_group_id("settings-kernel-log-level"),
+            rust_i18n::t!("settings.kernel.log_level_label").into_owned(),
+            [
+                ModeOption::new(
+                    "debug",
+                    rust_i18n::t!("settings.kernel.log_level.debug").into_owned(),
+                ),
+                ModeOption::new(
+                    "info",
+                    rust_i18n::t!("settings.kernel.log_level.info").into_owned(),
+                ),
+                ModeOption::new(
+                    "warning",
+                    rust_i18n::t!("settings.kernel.log_level.warning").into_owned(),
+                ),
+                ModeOption::new(
+                    "error",
+                    rust_i18n::t!("settings.kernel.log_level.error").into_owned(),
+                ),
+            ],
+        )
+        .size(ControlSize::Small)
+        .selected(current_level)
+        .on_change(move |selected, _, _| {
+            level_cmd.update_kernel_settings(
+                selected.as_ref(),
+                level_syncable.unified_delay,
+                level_syncable.auto_close_connections,
+                level_syncable.default_delay_test_url.clone(),
+                level_syncable.default_delay_test_timeout_ms,
+            );
+        });
 
         let ud_cmd = self.commands.clone();
         let ud_syncable = syncable.clone();
-        let unified_delay_row = SwitchRow::new(
+        let unified_delay_row = setting_switch_row(
             "settings-unified-delay",
             rust_i18n::t!("settings.kernel.unified_delay").into_owned(),
             syncable.unified_delay,
-        )
-        .on_change(move |enabled, _, _| {
-            ud_cmd.update_kernel_settings(
-                ud_syncable.log_level.clone(),
-                enabled,
-                ud_syncable.auto_close_connections,
-                ud_syncable.default_delay_test_url.clone(),
-                ud_syncable.default_delay_test_timeout_ms,
-            );
-        });
+            false,
+            move |enabled, _, _| {
+                ud_cmd.update_kernel_settings(
+                    ud_syncable.log_level.clone(),
+                    enabled,
+                    ud_syncable.auto_close_connections,
+                    ud_syncable.default_delay_test_url.clone(),
+                    ud_syncable.default_delay_test_timeout_ms,
+                );
+            },
+        );
 
         let ac_cmd = self.commands.clone();
         let ac_syncable = syncable.clone();
-        let auto_close_row = SwitchRow::new(
+        let auto_close_row = setting_switch_row(
             "settings-auto-close-connections",
             rust_i18n::t!("settings.kernel.auto_close_connections").into_owned(),
             ac_syncable.auto_close_connections,
-        )
-        .on_change(move |enabled, _, _| {
-            ac_cmd.update_kernel_settings(
-                ac_syncable.log_level.clone(),
-                ac_syncable.unified_delay,
-                enabled,
-                ac_syncable.default_delay_test_url.clone(),
-                ac_syncable.default_delay_test_timeout_ms,
-            );
-        });
+            false,
+            move |enabled, _, _| {
+                ac_cmd.update_kernel_settings(
+                    ac_syncable.log_level.clone(),
+                    ac_syncable.unified_delay,
+                    enabled,
+                    ac_syncable.default_delay_test_url.clone(),
+                    ac_syncable.default_delay_test_timeout_ms,
+                );
+            },
+        );
 
-        let mut delay_url_field = TextField::outlined(
+        let delay_url_field = TextField::filled(
             "settings-delay-test-url",
             rust_i18n::t!("settings.kernel.delay_url_label").into_owned(),
             &inputs.delay_test_url,
-        );
-        if let Some(err) = self.kernel.delay_url_error.as_ref() {
-            delay_url_field = delay_url_field.error(err.clone());
-        }
+        )
+        .invalid(self.kernel.delay_url_error.is_some());
 
-        let mut delay_timeout_field = TextField::outlined(
+        let delay_timeout_field = TextField::filled(
             "settings-delay-test-timeout",
             rust_i18n::t!("settings.kernel.delay_timeout_label").into_owned(),
             &inputs.delay_test_timeout_ms,
+        )
+        .invalid(self.kernel.delay_timeout_error.is_some());
+
+        let mut probe_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.0))
+                .child(div().flex_1().min_w(px(240.0)).child(delay_url_field))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(144.0)).max_w_full().child(delay_timeout_field))
+                        .child(TonalPill::new("ms").tone(TonalPillTone::Secondary)),
+                ),
         );
-        if let Some(err) = self.kernel.delay_timeout_error.as_ref() {
-            delay_timeout_field = delay_timeout_field.error(err.clone());
+        if self.kernel.delay_url_error.is_some() || self.kernel.delay_timeout_error.is_some() {
+            let mut errs = div().pt(px(8.0)).flex().flex_row().flex_wrap().gap(px(8.0));
+            if let Some(err) = self.kernel.delay_url_error.as_ref() {
+                errs = errs.child(validation_error_pill(err.clone()));
+            }
+            if let Some(err) = self.kernel.delay_timeout_error.as_ref() {
+                errs = errs.child(validation_error_pill(err.clone()));
+            }
+            probe_row = probe_row.child(errs);
         }
 
         let apply_view = cx.weak_entity();
@@ -1487,43 +1520,55 @@ impl SettingsView {
             });
         });
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.kernel.title").into_owned())
-            .child(InlineFieldRow::new(
-                rust_i18n::t!("settings.kernel.log_level_label").into_owned(),
-                log_level_selector,
-            ))
-            .child(
-                SwitchGroup::new()
-                    .row(unified_delay_row)
-                    .row(auto_close_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().flex_1().min_w(px(260.0)).child(delay_url_field))
-                    .child(div().w(px(180.0)).max_w_full().child(delay_timeout_field)),
-            );
-
+        let mut action_row = SegmentedRow::new();
         if let Some(err) = self.kernel.kernel_apply_error.as_ref() {
-            card = card.child(
-                Banner::new("settings-kernel-apply-error", err.clone())
-                    .tone(SemanticTone::Danger)
+            action_row = action_row.child(
+                div().pb(px(10.0)).child(
+                    tonal_banner(
+                        "settings-kernel-apply-error",
+                        err.clone(),
+                        SemanticTone::Danger,
+                    )
                     .icon(symbol_icon(Symbol::ERROR)),
+                ),
             );
         }
-
-        card.child(
+        action_row = action_row.child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_end()
                 .gap(px(8.0))
+                .when(self.kernel.kernel_saving, |el| {
+                    el.child(
+                        MorphLoader::new(
+                            "settings-kernel-saving-loader",
+                            rust_i18n::t!("settings.kernel.apply").into_owned(),
+                        )
+                        .size(px(20.0)),
+                    )
+                })
                 .child(apply_btn),
+        );
+
+        let group = SegmentedGroup::new()
+            .row(setting_choice_row(
+                rust_i18n::t!("settings.kernel.log_level_label").into_owned(),
+                log_level_selector,
+            ))
+            .row(unified_delay_row)
+            .row(auto_close_row)
+            .row(probe_row)
+            .row(action_row);
+
+        settings_section(
+            rust_i18n::t!("settings.kernel.title").into_owned(),
+            None,
+            group,
         )
+        .into_any_element()
     }
 
     fn render_dns_override_card(
@@ -1533,24 +1578,11 @@ impl SettingsView {
     ) -> impl IntoElement {
         let dns = &settings.syncable.dns;
         let Some(inputs) = self.kernel.inputs.as_ref() else {
-            return SectionCard::new();
+            return div().into_any_element();
         };
 
-        let enable_cmd = self.commands.clone();
-        let enable_dns = dns.clone();
-        let enable_row = SwitchRow::new(
-            "settings-dns-enabled",
-            rust_i18n::t!("settings.dns.enabled").into_owned(),
-            dns.enabled,
-        )
-        .on_change(move |enabled, _, _| {
-            let mut next = enable_dns.clone();
-            next.enabled = enabled;
-            enable_cmd.update_dns_settings(next);
-        });
-
         let query_dns_view = cx.weak_entity();
-        let query_dns_btn = Button::outlined(
+        let query_dns_btn = Button::tonal(
             "settings-dns-open-query-sheet",
             rust_i18n::t!("settings.dns.query.open_btn").into_owned(),
         )
@@ -1582,16 +1614,33 @@ impl SettingsView {
             .items_center()
             .gap(px(8.0))
             .child(query_dns_btn)
-            .child(edit_yaml_btn);
+            .child(edit_yaml_btn)
+            .into_any_element();
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.dns.title").into_owned())
-            .header_trailing(header_actions)
-            .child(SwitchGroup::new().row(enable_row));
+        let enable_cmd = self.commands.clone();
+        let enable_dns = dns.clone();
+        let enable_row = setting_switch_row(
+            "settings-dns-enabled",
+            rust_i18n::t!("settings.dns.enabled").into_owned(),
+            dns.enabled,
+            false,
+            move |enabled, _, _| {
+                let mut next = enable_dns.clone();
+                next.enabled = enabled;
+                enable_cmd.update_dns_settings(next);
+            },
+        );
 
-        // Progressive disclosure: collapse the 7-field DNS form when DNS override is disabled.
+        let mut group = SegmentedGroup::new().row(enable_row);
+
+        // Progressive disclosure: collapse all DNS sub-fields when DNS override is disabled.
         if !dns.enabled {
-            return card;
+            return settings_section(
+                rust_i18n::t!("settings.dns.title").into_owned(),
+                Some(header_actions),
+                group,
+            )
+            .into_any_element();
         }
 
         let current_mode = if dns.mode.eq_ignore_ascii_case("yaml") {
@@ -1601,33 +1650,23 @@ impl SettingsView {
         };
         let mode_cmd = self.commands.clone();
         let mode_dns = dns.clone();
-        let mode_selector = segmented_group(
-            ButtonGroup::connected(
-                "settings-dns-mode",
-                rust_i18n::t!("settings.dns.mode_label").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "form",
-                        rust_i18n::t!("settings.dns.mode.form").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "yaml",
-                        rust_i18n::t!("settings.dns.mode.yaml").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(ButtonGroupSelection::SingleRequired, [current_mode.into()])
-            .on_change(move |selected, _, _| {
-                if let Some(first) = selected.first() {
-                    let mut next = mode_dns.clone();
-                    next.mode = first.as_ref().to_owned();
-                    mode_cmd.update_dns_settings(next);
-                }
-            }),
-        );
+        let mode_selector = ModeButtonGroup::new(
+            locale_group_id("settings-dns-mode"),
+            rust_i18n::t!("settings.dns.mode_label").into_owned(),
+            [
+                ModeOption::new("form", rust_i18n::t!("settings.dns.mode.form").into_owned()),
+                ModeOption::new("yaml", rust_i18n::t!("settings.dns.mode.yaml").into_owned()),
+            ],
+        )
+        .size(ControlSize::Small)
+        .selected(current_mode)
+        .on_change(move |selected, _, _| {
+            let mut next = mode_dns.clone();
+            next.mode = selected.as_ref().to_owned();
+            mode_cmd.update_dns_settings(next);
+        });
 
-        card = card.child(InlineFieldRow::new(
+        group = group.row(setting_choice_row(
             rust_i18n::t!("settings.dns.mode_label").into_owned(),
             mode_selector,
         ));
@@ -1640,61 +1679,74 @@ impl SettingsView {
             };
             let enh_cmd = self.commands.clone();
             let enh_dns = dns.clone();
-            let enhanced_selector = segmented_group(
-                ButtonGroup::connected(
-                    "settings-dns-enhanced-mode",
-                    rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
-                    [
-                        ButtonGroupItem::new(
-                            "fake-ip",
-                            rust_i18n::t!("settings.dns.enhanced.fake_ip").into_owned(),
-                        ),
-                        ButtonGroupItem::new(
-                            "redir-host",
-                            rust_i18n::t!("settings.dns.enhanced.redir_host").into_owned(),
-                        ),
-                    ],
-                )
-                .size(ControlSize::Small)
-                .selection(
-                    ButtonGroupSelection::SingleRequired,
-                    [current_enhanced.into()],
-                )
-                .on_change(move |selected, _, _| {
-                    if let Some(first) = selected.first() {
-                        let mut next = enh_dns.clone();
-                        next.enhanced_mode = first.as_ref().to_owned();
-                        enh_cmd.update_dns_settings(next);
-                    }
-                }),
-            );
+            let enhanced_selector = ModeButtonGroup::new(
+                locale_group_id("settings-dns-enhanced-mode"),
+                rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
+                [
+                    ModeOption::new(
+                        "fake-ip",
+                        rust_i18n::t!("settings.dns.enhanced.fake_ip").into_owned(),
+                    ),
+                    ModeOption::new(
+                        "redir-host",
+                        rust_i18n::t!("settings.dns.enhanced.redir_host").into_owned(),
+                    ),
+                ],
+            )
+            .size(ControlSize::Small)
+            .selected(current_enhanced)
+            .on_change(move |selected, _, _| {
+                let mut next = enh_dns.clone();
+                next.enhanced_mode = selected.as_ref().to_owned();
+                enh_cmd.update_dns_settings(next);
+            });
 
-            let fake_ip_range_field = TextField::outlined(
-                "settings-dns-fake-ip-range",
-                rust_i18n::t!("settings.dns.fake_ip_range_label").into_owned(),
-                &inputs.dns_fake_ip_range,
-            );
-            let fake_ip_filter_field = TextField::outlined(
-                "settings-dns-fake-ip-filter",
-                rust_i18n::t!("settings.dns.fake_ip_filter_label").into_owned(),
-                &inputs.dns_fake_ip_filter,
-            );
-            let default_ns_field = TextField::outlined(
+            group = group.row(setting_choice_row(
+                rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
+                enhanced_selector,
+            ));
+
+            if current_enhanced == "fake-ip" {
+                let fake_ip_range_field = TextField::filled(
+                    "settings-dns-fake-ip-range",
+                    rust_i18n::t!("settings.dns.fake_ip_range_label").into_owned(),
+                    &inputs.dns_fake_ip_range,
+                );
+                let fake_ip_filter_field = TextField::filled(
+                    "settings-dns-fake-ip-filter",
+                    rust_i18n::t!("settings.dns.fake_ip_filter_label").into_owned(),
+                    &inputs.dns_fake_ip_filter,
+                );
+                group = group.row(
+                    SegmentedRow::new().child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .child(div().w(px(200.0)).max_w_full().child(fake_ip_range_field))
+                            .child(div().flex_1().min_w(px(220.0)).child(fake_ip_filter_field)),
+                    ),
+                );
+            }
+
+            let default_ns_field = TextField::filled(
                 "settings-dns-default-ns",
                 rust_i18n::t!("settings.dns.default_ns_label").into_owned(),
                 &inputs.dns_default_nameserver,
             );
-            let nameserver_field = TextField::outlined(
+            let nameserver_field = TextField::filled(
                 "settings-dns-nameserver",
                 rust_i18n::t!("settings.dns.nameserver_label").into_owned(),
                 &inputs.dns_nameserver,
             );
-            let direct_ns_field = TextField::outlined(
+            let direct_ns_field = TextField::filled(
                 "settings-dns-direct-ns",
                 rust_i18n::t!("settings.dns.direct_ns_label").into_owned(),
                 &inputs.dns_direct_nameserver,
             );
-            let fallback_field = TextField::outlined(
+            let fallback_field = TextField::filled(
                 "settings-dns-fallback",
                 rust_i18n::t!("settings.dns.fallback_label").into_owned(),
                 &inputs.dns_fallback,
@@ -1704,7 +1756,7 @@ impl SettingsView {
                 rust_i18n::t!("settings.dns.hosts_label").into_owned(),
                 &inputs.dns_hosts,
             )
-            .variant(TextFieldVariant::Outlined);
+            .variant(TextFieldVariant::Filled);
 
             let apply_view = cx.weak_entity();
             let apply_btn = Button::filled(
@@ -1721,7 +1773,7 @@ impl SettingsView {
             });
 
             let defaults_view = cx.weak_entity();
-            let defaults_btn = Button::outlined(
+            let defaults_btn = Button::tonal(
                 "settings-dns-safe-defaults",
                 rust_i18n::t!("settings.dns.safe_defaults").into_owned(),
             )
@@ -1734,63 +1786,76 @@ impl SettingsView {
                 });
             });
 
-            card = card
-                .child(InlineFieldRow::new(
-                    rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
-                    enhanced_selector,
-                ))
-                .when(current_enhanced == "fake-ip", |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(12.0))
-                            .child(div().w(px(200.0)).max_w_full().child(fake_ip_range_field))
-                            .child(div().flex_1().min_w(px(220.0)).child(fake_ip_filter_field)),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(12.0))
-                        .child(div().flex_1().min_w(px(220.0)).child(default_ns_field))
-                        .child(div().flex_1().min_w(px(220.0)).child(nameserver_field)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(12.0))
-                        .child(div().flex_1().min_w(px(220.0)).child(direct_ns_field))
-                        .child(div().flex_1().min_w(px(220.0)).child(fallback_field)),
-                )
-                .child(hosts_field);
-
+            let mut action_row = SegmentedRow::new();
             if let Some(err) = self.kernel.dns_apply_error.as_ref() {
-                card = card.child(
-                    Banner::new("settings-dns-apply-error", err.clone())
-                        .tone(SemanticTone::Danger)
+                action_row = action_row.child(
+                    div().pb(px(10.0)).child(
+                        tonal_banner(
+                            "settings-dns-apply-error",
+                            err.clone(),
+                            SemanticTone::Danger,
+                        )
                         .icon(symbol_icon(Symbol::ERROR)),
+                    ),
                 );
             }
-
-            card = card.child(
+            action_row = action_row.child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
+                    .justify_end()
                     .gap(px(8.0))
-                    .child(apply_btn)
-                    .child(defaults_btn),
+                    .when(self.kernel.dns_saving, |el| {
+                        el.child(
+                            MorphLoader::new(
+                                "settings-dns-saving-loader",
+                                rust_i18n::t!("settings.dns.apply").into_owned(),
+                            )
+                            .size(px(20.0)),
+                        )
+                    })
+                    .child(defaults_btn)
+                    .child(apply_btn),
             );
+
+            group = group
+                .row(
+                    SegmentedRow::new().child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .child(div().flex_1().min_w(px(220.0)).child(default_ns_field))
+                            .child(div().flex_1().min_w(px(220.0)).child(nameserver_field)),
+                    ),
+                )
+                .row(
+                    SegmentedRow::new().child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(12.0))
+                            .child(div().flex_1().min_w(px(220.0)).child(direct_ns_field))
+                            .child(div().flex_1().min_w(px(220.0)).child(fallback_field)),
+                    ),
+                )
+                .row(SegmentedRow::new().child(hosts_field))
+                .row(action_row);
         }
 
-        card
+        settings_section(
+            rust_i18n::t!("settings.dns.title").into_owned(),
+            Some(header_actions),
+            group,
+        )
+        .into_any_element()
     }
 
     fn render_geodata_runtime_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1814,7 +1879,7 @@ impl SettingsView {
         });
 
         let preview_view = cx.weak_entity();
-        let preview_btn = Button::outlined(
+        let preview_btn = Button::tonal(
             "settings-preview-active-yaml",
             rust_i18n::t!("settings.kernel.preview_active_yaml").into_owned(),
         )
@@ -1828,10 +1893,11 @@ impl SettingsView {
 
         let power_view = cx.weak_entity();
         let power_btn = if kernel_running {
-            Button::outlined(
+            Button::tonal(
                 "settings-kernel-power-toggle",
                 rust_i18n::t!("settings.kernel.stop_kernel").into_owned(),
             )
+            .tone(SemanticTone::Danger)
             .leading_icon(symbol_icon(Symbol::STOP))
         } else {
             Button::filled(
@@ -1850,7 +1916,7 @@ impl SettingsView {
         });
 
         let restart_view = cx.weak_entity();
-        let restart_btn = Button::outlined(
+        let restart_btn = Button::tonal(
             "settings-kernel-restart",
             rust_i18n::t!("settings.kernel.restart_kernel").into_owned(),
         )
@@ -1864,8 +1930,7 @@ impl SettingsView {
             });
         });
 
-        let mut card =
-            SectionCard::new().title(rust_i18n::t!("settings.kernel.runtime_title").into_owned());
+        let mut group = SegmentedGroup::new();
 
         if let Some(exit_reason) = runtime
             .service_last_exit_reason
@@ -1873,28 +1938,48 @@ impl SettingsView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            card = card.child(
-                Banner::new(
-                    "settings-kernel-service-last-exit-reason",
-                    exit_reason.to_owned(),
-                )
-                .title(rust_i18n::t!("settings.service.last_exit_reason_title").into_owned())
-                .tone(SemanticTone::Warning)
-                .icon(symbol_icon(Symbol::WARNING)),
+            group = group.row(
+                SegmentedRow::new().child(
+                    tonal_banner(
+                        "settings-kernel-service-last-exit-reason",
+                        exit_reason.to_owned(),
+                        SemanticTone::Warning,
+                    )
+                    .title(rust_i18n::t!("settings.service.last_exit_reason_title").into_owned())
+                    .icon(symbol_icon(Symbol::WARNING)),
+                ),
             );
         }
 
-        card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(power_btn)
-                .child(restart_btn)
-                .child(geodata_btn)
-                .child(preview_btn),
+        group = group.row(
+            SegmentedRow::new().child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(power_btn)
+                    .child(restart_btn)
+                    .child(geodata_btn)
+                    .child(preview_btn)
+                    .when(lifecycle_busy || self.kernel.geodata_updating, |el| {
+                        el.child(
+                            MorphLoader::new(
+                                "settings-kernel-runtime-loader",
+                                rust_i18n::t!("settings.kernel.runtime_title").into_owned(),
+                            )
+                            .size(px(20.0)),
+                        )
+                    }),
+            ),
+        );
+
+        settings_section(
+            rust_i18n::t!("settings.kernel.runtime_title").into_owned(),
+            None,
+            group,
         )
     }
 
@@ -1903,7 +1988,6 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
         let saved_enabled = settings.syncable.external_controller.enabled;
         let expanded = self.kernel.external_controller_expanded;
         let chevron = if expanded {
@@ -1912,133 +1996,134 @@ impl SettingsView {
             Symbol::CHEVRON_RIGHT
         };
 
-        let status_label = if saved_enabled {
-            rust_i18n::t!("settings.external_controller.status_enabled").into_owned()
+        let status_pill = if saved_enabled {
+            let addr = settings.syncable.external_controller.listen_addr.trim();
+            let label = if addr.is_empty() {
+                rust_i18n::t!("settings.external_controller.status_enabled").into_owned()
+            } else {
+                addr.to_owned()
+            };
+            TonalPill::new(label)
+                .tone(TonalPillTone::Primary)
+                .leading_dot(true)
         } else {
-            rust_i18n::t!("settings.external_controller.status_disabled").into_owned()
-        };
-        let (badge_bg, badge_fg) = if saved_enabled {
-            (tokens.primary_container, tokens.on_primary_container)
-        } else {
-            (tokens.surface_container_high, tokens.on_surface_variant)
+            TonalPill::new(
+                rust_i18n::t!("settings.external_controller.status_disabled").into_owned(),
+            )
+            .tone(TonalPillTone::Neutral)
         };
 
         let toggle_view = cx.weak_entity();
-        let toggle_btn = Button::text(
-            "settings-ext-ctrl-header",
-            rust_i18n::t!("settings.external_controller.title").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(chevron))
-        .on_activate(move |_, cx| {
-            let _ = toggle_view.update(cx, |this, cx| {
-                this.toggle_external_controller_expanded(cx);
-            });
-        });
-
-        let security_tip = rust_i18n::t!("settings.external_controller.security_hint").into_owned();
-        let shield_badge = Tooltip::plain(
-            "settings-ext-ctrl-shield-hint",
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(24.0))
-                .rounded_full()
-                .text_color(tokens.on_surface_variant)
-                .child(symbol_icon(Symbol::SHIELD).size(px(16.0))),
-            security_tip,
-        );
-
-        let header = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
+        let header_row = SegmentedRow::new()
+            .id("settings-ext-ctrl-header")
+            .aria_label(rust_i18n::t!("settings.external_controller.title").into_owned())
+            .expanded(expanded)
+            .on_click(move |_, cx| {
+                let _ = toggle_view.update(cx, |this, cx| {
+                    this.toggle_external_controller_expanded(cx);
+                });
+            })
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(toggle_btn)
-                    .child(shield_badge),
-            )
-            .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded_full()
-                    .bg(badge_bg)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(badge_fg)
-                    .child(status_label),
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                Text::title_small(
+                                    rust_i18n::t!("settings.external_controller.title")
+                                        .into_owned(),
+                                )
+                                .emphasized(true)
+                                .color(ColorRole::OnSurface),
+                            )
+                            .child(status_pill),
+                    )
+                    .child(div().flex_none().child(symbol_icon(chevron).size(px(20.0)))),
             );
 
-        let mut card = div()
-            .id("settings-ext-ctrl-card")
-            .w_full()
-            .p(px(14.0))
-            .rounded(px(16.0))
-            .bg(tokens.surface_container_low)
-            .border_1()
-            .border_color(tokens.outline_variant)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(header);
+        let mut group = SegmentedGroup::new().row(header_row);
 
         if !expanded {
-            return card;
+            return div().id("settings-ext-ctrl-card").w_full().child(group);
         }
 
         let Some(inputs) = self.kernel.inputs.as_ref() else {
-            return card;
+            return div().id("settings-ext-ctrl-card").w_full().child(group);
         };
 
         let enable_view = cx.weak_entity();
-        let enable_row = SwitchRow::new(
+        let enable_label: SharedString = rust_i18n::t!("settings.external_controller.enabled")
+            .into_owned()
+            .into();
+        let enable_switch = Switch::new(
             "settings-ext-ctrl-enabled",
-            rust_i18n::t!("settings.external_controller.enabled").into_owned(),
+            enable_label.clone(),
             self.kernel.ext_ctrl_enabled_draft,
         )
+        .show_label(false)
+        .checked_icon(symbol_icon(Symbol::CHECK).size(px(14.0)))
         .on_change(move |enabled, _, cx| {
             let _ = enable_view.update(cx, |this, cx| {
                 this.set_external_controller_enabled_draft(enabled, cx);
             });
         });
 
+        let enable_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(14.0))
+                .child(
+                    Text::title_small(enable_label)
+                        .emphasized(true)
+                        .color(ColorRole::OnSurface),
+                )
+                .child(div().flex_none().child(enable_switch)),
+        );
+
         let private_view = cx.weak_entity();
-        let cors_private_row = SwitchRow::new(
+        let cors_private_row = setting_switch_row(
             "settings-ext-ctrl-cors-private",
             rust_i18n::t!("settings.external_controller.cors_private_network").into_owned(),
             self.kernel.ext_ctrl_cors_private_draft,
-        )
-        .on_change(move |enabled, _, cx| {
-            let _ = private_view.update(cx, |this, cx| {
-                this.set_external_controller_cors_private_draft(enabled, cx);
-            });
-        });
+            false,
+            move |enabled, _, cx| {
+                let _ = private_view.update(cx, |this, cx| {
+                    this.set_external_controller_cors_private_draft(enabled, cx);
+                });
+            },
+        );
 
-        let listen_addr_field = TextField::outlined(
+        let listen_addr_field = TextField::filled(
             "settings-ext-ctrl-listen-addr",
             rust_i18n::t!("settings.external_controller.listen_addr_label").into_owned(),
             &inputs.ext_ctrl_listen_addr,
         );
 
+        // Zero permanent supporting_text prose ("至少 8 位字符"); validation errors surface
+        // cleanly via the conditional error banner only when invalid.
         let secret_field = TextField::secure(
             "settings-ext-ctrl-secret",
             rust_i18n::t!("settings.external_controller.secret_label").into_owned(),
             &inputs.ext_ctrl_secret,
         )
-        .supporting_text(rust_i18n::t!("settings.external_controller.secret_helper").into_owned())
-        .variant(TextFieldVariant::Outlined);
+        .variant(TextFieldVariant::Filled)
+        .invalid(self.kernel.ext_ctrl_error.is_some());
 
         let gen_view = cx.weak_entity();
-        let gen_secret_btn = Button::outlined(
+        let gen_secret_btn = Button::tonal(
             "settings-ext-ctrl-generate-secret",
             rust_i18n::t!("settings.external_controller.generate_secret_btn").into_owned(),
         )
@@ -2050,7 +2135,7 @@ impl SettingsView {
             });
         });
 
-        let cors_origins_field = TextField::outlined(
+        let cors_origins_field = TextField::filled(
             "settings-ext-ctrl-cors-origins",
             rust_i18n::t!("settings.external_controller.cors_origins_label").into_owned(),
             &inputs.ext_ctrl_cors_origins,
@@ -2070,44 +2155,66 @@ impl SettingsView {
             });
         });
 
-        card = card
-            .child(SwitchGroup::new().row(enable_row).row(cors_private_row))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().w(px(240.0)).max_w_full().child(listen_addr_field))
-                    .child(div().flex_1().min_w(px(240.0)).child(cors_origins_field)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(div().flex_1().min_w(px(240.0)).child(secret_field))
-                    .child(div().pt(px(8.0)).child(gen_secret_btn)),
-            );
-
+        let mut action_row = SegmentedRow::new();
         if let Some(err) = self.kernel.ext_ctrl_error.as_ref() {
-            card = card.child(
-                Banner::new("settings-ext-ctrl-error", err.clone())
-                    .tone(SemanticTone::Danger)
-                    .icon(symbol_icon(Symbol::ERROR)),
+            action_row = action_row.child(
+                div().pb(px(10.0)).child(
+                    tonal_banner("settings-ext-ctrl-error", err.clone(), SemanticTone::Danger)
+                        .icon(symbol_icon(Symbol::ERROR)),
+                ),
             );
         }
-
-        card.child(
+        action_row = action_row.child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_end()
                 .gap(px(8.0))
+                .when(self.kernel.ext_ctrl_saving, |el| {
+                    el.child(
+                        MorphLoader::new(
+                            "settings-ext-ctrl-saving-loader",
+                            rust_i18n::t!("settings.external_controller.apply").into_owned(),
+                        )
+                        .size(px(20.0)),
+                    )
+                })
                 .child(apply_btn),
-        )
+        );
+
+        group = group
+            .row(enable_row)
+            .row(cors_private_row)
+            .row(
+                SegmentedRow::new().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .child(div().w(px(220.0)).max_w_full().child(listen_addr_field))
+                        .child(div().flex_1().min_w(px(220.0)).child(cors_origins_field)),
+                ),
+            )
+            .row(
+                SegmentedRow::new().child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(div().flex_1().min_w(px(240.0)).child(secret_field))
+                        .child(gen_secret_btn),
+                ),
+            )
+            .row(action_row);
+
+        div().id("settings-ext-ctrl-card").w_full().child(group)
     }
 }
 

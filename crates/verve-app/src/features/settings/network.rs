@@ -2,12 +2,13 @@
 //! system proxy bypass, TUN core configuration, and privileged `verve-service` supervision.
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, Subscription, Window, div, px,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, SemanticTone,
-    TextAreaState, TextField, TextFieldEvent, TextFieldState, TextFieldVariant,
+    Button, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextField, TextFieldEvent,
+    TextFieldState, TextFieldVariant,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::TunConfig;
@@ -15,15 +16,18 @@ use verve_core::{
     Revision, RuntimeSlice, ServiceControlAction, ServiceErrorKind, ServiceStatus, SettingsSlice,
 };
 use verve_ui_kit::{
-    HealthIndicator, InlineFieldRow, KernelHealthState, SectionCard, SwitchGroup, SwitchRow,
-    segmented_group, theme_tokens,
+    KernelHealthState, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow,
+    TonalPill, TonalPillTone,
 };
 
-use super::SettingsView;
 use super::validators::{
     format_list_entries, normalize_optional_text, normalize_tun_stack, parse_list_entries,
     sync_multiline_input, sync_single_input, validate_mixed_port,
     validate_sysproxy_guard_interval_secs, validate_tun_mtu,
+};
+use super::{
+    SettingsView, locale_group_id, setting_choice_row, setting_switch_row, settings_section,
+    tonal_banner, validation_error_pill,
 };
 use crate::shell::ConfirmDialogSpec;
 use crate::shell::nav::symbol_icon;
@@ -1036,9 +1040,10 @@ impl SettingsView {
 
         div()
             .id("settings-category-network")
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(24.0))
             .child(self.render_inbound_card(&settings, cx))
             .child(self.render_tun_card(&settings, cx))
             .child(self.render_service_card(&settings, cx))
@@ -1051,78 +1056,202 @@ impl SettingsView {
     ) -> impl IntoElement {
         let syncable = &settings.syncable;
         let Some(inputs) = self.network.inputs.as_ref() else {
-            return SectionCard::new();
+            return div().into_any_element();
         };
 
-        let mut port_field = TextField::outlined(
+        let port_field = TextField::filled(
             "settings-mixed-port",
             rust_i18n::t!("common.mixed_port").into_owned(),
             &inputs.mixed_port,
+        )
+        .show_label(false)
+        .invalid(self.network.mixed_port_error.is_some());
+
+        let mut port_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    Text::title_small(rust_i18n::t!("common.mixed_port").into_owned())
+                        .emphasized(true)
+                        .color(ColorRole::OnSurface),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(TonalPill::new(":").tone(TonalPillTone::Primary))
+                        .child(div().w(px(136.0)).max_w_full().child(port_field)),
+                ),
         );
         if let Some(err) = self.network.mixed_port_error.as_ref() {
-            port_field = port_field.error(err.clone());
+            port_row = port_row.child(div().pt(px(8.0)).child(validation_error_pill(err.clone())));
         }
 
         let lan_commands = self.commands.clone();
         let lan_port = syncable.mixed_port;
         let lan_ipv6 = syncable.ipv6;
         let lan_bypass = syncable.system_proxy_bypass.clone();
-        let allow_lan_row = SwitchRow::new(
+        let allow_lan_row = setting_switch_row(
             "settings-allow-lan",
             rust_i18n::t!("settings.network.allow_lan").into_owned(),
             syncable.allow_lan,
-        )
-        .on_change(move |enabled, _, _| {
-            lan_commands.update_network_settings(lan_port, enabled, lan_ipv6, lan_bypass.clone());
-        });
+            false,
+            move |enabled, _, _| {
+                lan_commands.update_network_settings(
+                    lan_port,
+                    enabled,
+                    lan_ipv6,
+                    lan_bypass.clone(),
+                );
+            },
+        );
 
         let ipv6_commands = self.commands.clone();
         let ipv6_port = syncable.mixed_port;
         let ipv6_allow_lan = syncable.allow_lan;
         let ipv6_bypass = syncable.system_proxy_bypass.clone();
-        let ipv6_row = SwitchRow::new(
+        let ipv6_row = setting_switch_row(
             "settings-ipv6",
             rust_i18n::t!("settings.network.ipv6").into_owned(),
             syncable.ipv6,
-        )
-        .on_change(move |enabled, _, _| {
-            ipv6_commands.update_network_settings(
-                ipv6_port,
-                ipv6_allow_lan,
-                enabled,
-                ipv6_bypass.clone(),
-            );
-        });
+            false,
+            move |enabled, _, _| {
+                ipv6_commands.update_network_settings(
+                    ipv6_port,
+                    ipv6_allow_lan,
+                    enabled,
+                    ipv6_bypass.clone(),
+                );
+            },
+        );
 
         let default_bypass_commands = self.commands.clone();
-        let default_bypass_row = SwitchRow::new(
+        let default_bypass_row = setting_switch_row(
             "settings-use-default-bypass",
             rust_i18n::t!("settings.network.use_default_bypass").into_owned(),
             syncable.use_default_bypass,
-        )
-        .on_change(move |enabled, _, _| {
-            default_bypass_commands.set_use_default_bypass(enabled);
-        });
+            false,
+            move |enabled, _, _| {
+                default_bypass_commands.set_use_default_bypass(enabled);
+            },
+        );
 
+        // Progressive disclosure: System Proxy Guard interval expands smoothly inside the guard row
+        // only when System Proxy Guard is enabled.
         let guard_commands = self.commands.clone();
-        let guard_row = SwitchRow::new(
+        let guard_label: SharedString = rust_i18n::t!("settings.network.sysproxy_guard")
+            .into_owned()
+            .into();
+        let guard_switch = Switch::new(
             "settings-sysproxy-guard",
-            rust_i18n::t!("settings.network.sysproxy_guard").into_owned(),
+            guard_label.clone(),
             syncable.sysproxy_guard_enabled,
         )
+        .show_label(false)
+        .checked_icon(symbol_icon(Symbol::CHECK).size(px(14.0)))
         .on_change(move |enabled, _, _| {
             guard_commands.set_sysproxy_guard(enabled, None);
         });
 
-        let mut bypass_field = TextField::multiline(
+        let mut guard_row = SegmentedRow::new()
+            .expanded(syncable.sysproxy_guard_enabled)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.0))
+                    .child(
+                        Text::title_small(guard_label)
+                            .emphasized(true)
+                            .color(ColorRole::OnSurface),
+                    )
+                    .child(div().flex_none().child(guard_switch)),
+            );
+
+        if syncable.sysproxy_guard_enabled {
+            let interval_field = TextField::filled(
+                "settings-sysproxy-guard-interval",
+                rust_i18n::t!("settings.network.sysproxy_guard_interval").into_owned(),
+                &inputs.sysproxy_guard_interval,
+            )
+            .show_label(false)
+            .invalid(self.network.sysproxy_guard_interval_error.is_some());
+
+            let mut disclosure = div()
+                .w_full()
+                .pt(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            Text::body_medium(
+                                rust_i18n::t!("settings.network.sysproxy_guard_interval")
+                                    .into_owned(),
+                            )
+                            .emphasized(true)
+                            .color(ColorRole::OnSurfaceVariant),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(div().w(px(120.0)).max_w_full().child(interval_field))
+                                .child(TonalPill::new("s").tone(TonalPillTone::Secondary)),
+                        ),
+                );
+            if let Some(err) = self.network.sysproxy_guard_interval_error.as_ref() {
+                disclosure = disclosure.child(validation_error_pill(err.clone()));
+            }
+            guard_row = guard_row.child(disclosure);
+        }
+
+        let bypass_field = TextField::multiline(
             "settings-system-proxy-bypass",
             rust_i18n::t!("settings.network.bypass").into_owned(),
             &inputs.bypass,
         )
-        .variant(TextFieldVariant::Outlined);
-        let dropped_bypass = &self.store.read(cx).runtime().sysproxy_bypass_dropped;
+        .variant(TextFieldVariant::Filled);
+        let dropped_bypass = self
+            .store
+            .read(cx)
+            .runtime()
+            .sysproxy_bypass_dropped
+            .clone();
+
+        let mut bypass_row = SegmentedRow::new().child(bypass_field);
         if !dropped_bypass.is_empty() {
-            bypass_field = bypass_field.supporting_text(bypass_dropped_warning(dropped_bypass));
+            bypass_row = bypass_row.child(
+                div().pt(px(10.0)).child(
+                    tonal_banner(
+                        "settings-bypass-dropped-warning",
+                        bypass_dropped_warning(&dropped_bypass),
+                        SemanticTone::Warning,
+                    )
+                    .icon(symbol_icon(Symbol::WARNING)),
+                ),
+            );
         }
 
         let apply_view = cx.weak_entity();
@@ -1140,7 +1269,7 @@ impl SettingsView {
         });
 
         let reset_view = cx.weak_entity();
-        let reset_bypass_btn = Button::outlined(
+        let reset_bypass_btn = Button::tonal(
             "settings-bypass-reset",
             rust_i18n::t!("settings.network.reset_bypass").into_owned(),
         )
@@ -1153,52 +1282,56 @@ impl SettingsView {
             });
         });
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.network.title").into_owned())
-            .child(div().w(px(240.0)).max_w_full().child(port_field))
-            .child(
-                SwitchGroup::new()
-                    .row(allow_lan_row)
-                    .row(ipv6_row)
-                    .row(default_bypass_row)
-                    .row(guard_row),
-            );
-
-        if syncable.sysproxy_guard_enabled {
-            let mut interval_field = TextField::outlined(
-                "settings-sysproxy-guard-interval",
-                rust_i18n::t!("settings.network.sysproxy_guard_interval").into_owned(),
-                &inputs.sysproxy_guard_interval,
-            )
-            .show_label(false);
-            if let Some(err) = self.network.sysproxy_guard_interval_error.as_ref() {
-                interval_field = interval_field.error(err.clone());
-            }
-            card = card.child(InlineFieldRow::new(
-                rust_i18n::t!("settings.network.sysproxy_guard_interval").into_owned(),
-                div().w(px(140.0)).max_w_full().child(interval_field),
-            ));
-        }
-
-        card = card.child(bypass_field);
+        let mut action_row = SegmentedRow::new();
         if let Some(err) = self.network.network_apply_error.as_ref() {
-            card = card.child(
-                Banner::new("settings-network-apply-error", err.clone())
-                    .tone(SemanticTone::Danger)
+            action_row = action_row.child(
+                div().pb(px(10.0)).child(
+                    tonal_banner(
+                        "settings-network-apply-error",
+                        err.clone(),
+                        SemanticTone::Danger,
+                    )
                     .icon(symbol_icon(Symbol::ERROR)),
+                ),
             );
         }
-
-        card.child(
+        action_row = action_row.child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .justify_end()
                 .gap(px(8.0))
-                .child(apply_btn)
-                .child(reset_bypass_btn),
+                .when(self.network.network_saving, |el| {
+                    el.child(
+                        MorphLoader::new(
+                            "settings-network-saving-loader",
+                            rust_i18n::t!("common.apply").into_owned(),
+                        )
+                        .size(px(20.0)),
+                    )
+                })
+                .child(reset_bypass_btn)
+                .child(apply_btn),
+        );
+
+        let group = SegmentedGroup::new()
+            .row(port_row)
+            .row(allow_lan_row)
+            .row(ipv6_row)
+            .row(default_bypass_row)
+            .row(guard_row)
+            .row(bypass_row)
+            .row(action_row);
+
+        settings_section(
+            rust_i18n::t!("settings.network.title").into_owned(),
+            None,
+            group,
         )
+        .into_any_element()
     }
 
     fn render_tun_card(
@@ -1209,108 +1342,129 @@ impl SettingsView {
         let tun = &settings.syncable.tun;
         let local_iface = settings.local.tun_interface_name.clone();
         let Some(inputs) = self.network.inputs.as_ref() else {
-            return SectionCard::new();
+            return div().into_any_element();
         };
 
         let current_stack = normalize_tun_stack(&tun.stack).unwrap_or("mixed");
         let stack_commands = self.commands.clone();
         let stack_tun = tun.clone();
         let stack_iface = local_iface.clone();
-        let stack_selector = segmented_group(
-            ButtonGroup::connected(
-                "settings-tun-stack",
-                rust_i18n::t!("settings.tun.stack_label").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "system",
-                        rust_i18n::t!("settings.tun.stack.system").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "gvisor",
-                        rust_i18n::t!("settings.tun.stack.gvisor").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "mixed",
-                        rust_i18n::t!("settings.tun.stack.mixed").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(ButtonGroupSelection::SingleRequired, [current_stack.into()])
-            .on_change(move |selected, _, _| {
-                if let Some(first) = selected.first()
-                    && let Some(stack) = normalize_tun_stack(first.as_ref())
-                {
-                    let mut next = stack_tun.clone();
-                    next.stack = stack.to_owned();
-                    stack_commands.update_tun_settings(next, stack_iface.clone());
-                }
-            }),
-        );
+        let stack_selector = ModeButtonGroup::new(
+            locale_group_id("settings-tun-stack"),
+            rust_i18n::t!("settings.tun.stack_label").into_owned(),
+            [
+                ModeOption::new(
+                    "system",
+                    rust_i18n::t!("settings.tun.stack.system").into_owned(),
+                ),
+                ModeOption::new(
+                    "gvisor",
+                    rust_i18n::t!("settings.tun.stack.gvisor").into_owned(),
+                ),
+                ModeOption::new(
+                    "mixed",
+                    rust_i18n::t!("settings.tun.stack.mixed").into_owned(),
+                ),
+            ],
+        )
+        .size(ControlSize::Small)
+        .selected(current_stack)
+        .on_change(move |selected, _, _| {
+            if let Some(stack) = normalize_tun_stack(selected.as_ref()) {
+                let mut next = stack_tun.clone();
+                next.stack = stack.to_owned();
+                stack_commands.update_tun_settings(next, stack_iface.clone());
+            }
+        });
 
         let auto_route_commands = self.commands.clone();
         let auto_route_tun = tun.clone();
         let auto_route_iface = local_iface.clone();
-        let auto_route_row = SwitchRow::new(
+        let auto_route_row = setting_switch_row(
             "settings-tun-auto-route",
             rust_i18n::t!("settings.tun.auto_route").into_owned(),
             tun.auto_route,
-        )
-        .on_change(move |enabled, _, _| {
-            let mut next = auto_route_tun.clone();
-            next.auto_route = enabled;
-            auto_route_commands.update_tun_settings(next, auto_route_iface.clone());
-        });
+            false,
+            move |enabled, _, _| {
+                let mut next = auto_route_tun.clone();
+                next.auto_route = enabled;
+                auto_route_commands.update_tun_settings(next, auto_route_iface.clone());
+            },
+        );
 
         let strict_route_commands = self.commands.clone();
         let strict_route_tun = tun.clone();
         let strict_route_iface = local_iface;
-        let strict_route_row = SwitchRow::new(
+        let strict_route_row = setting_switch_row(
             "settings-tun-strict-route",
             rust_i18n::t!("settings.tun.strict_route").into_owned(),
             tun.strict_route,
-        )
-        .on_change(move |enabled, _, _| {
-            let mut next = strict_route_tun.clone();
-            next.strict_route = enabled;
-            strict_route_commands.update_tun_settings(next, strict_route_iface.clone());
-        });
+            false,
+            move |enabled, _, _| {
+                let mut next = strict_route_tun.clone();
+                next.strict_route = enabled;
+                strict_route_commands.update_tun_settings(next, strict_route_iface.clone());
+            },
+        );
 
         let auto_disable_commands = self.commands.clone();
-        let auto_disable_row = SwitchRow::new(
+        let auto_disable_row = setting_switch_row(
             "settings-tun-auto-disable-sysproxy",
             rust_i18n::t!("settings.tun.auto_disable_sysproxy").into_owned(),
             settings.syncable.auto_disable_sysproxy_on_tun,
-        )
-        .on_change(move |enabled, _, _| {
-            auto_disable_commands.set_auto_disable_sysproxy_on_tun(enabled);
-        });
+            false,
+            move |enabled, _, _| {
+                auto_disable_commands.set_auto_disable_sysproxy_on_tun(enabled);
+            },
+        );
 
-        let mut mtu_field = TextField::outlined(
+        let mtu_field = TextField::filled(
             "settings-tun-mtu",
             rust_i18n::t!("settings.tun.mtu_label").into_owned(),
             &inputs.tun_mtu,
+        )
+        .invalid(self.network.tun_mtu_error.is_some());
+
+        let interface_field = TextField::filled(
+            "settings-tun-interface",
+            rust_i18n::t!("settings.tun.interface_label").into_owned(),
+            &inputs.tun_interface,
+        );
+
+        let mut mtu_iface_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(12.0))
+                .child(div().w(px(180.0)).max_w_full().child(mtu_field))
+                .child(div().flex_1().min_w(px(200.0)).child(interface_field)),
         );
         if let Some(err) = self.network.tun_mtu_error.as_ref() {
-            mtu_field = mtu_field.error(err.clone());
+            mtu_iface_row =
+                mtu_iface_row.child(div().pt(px(8.0)).child(validation_error_pill(err.clone())));
         }
 
-        let dns_hijack_field = TextField::outlined(
+        let dns_hijack_field = TextField::filled(
             "settings-tun-dns-hijack",
             rust_i18n::t!("settings.tun.dns_hijack_label").into_owned(),
             &inputs.tun_dns_hijack,
         );
-
-        let exclude_routes_field = TextField::outlined(
+        let exclude_routes_field = TextField::filled(
             "settings-tun-exclude-routes",
             rust_i18n::t!("settings.tun.exclude_routes_label").into_owned(),
             &inputs.tun_exclude_routes,
         );
-
-        let interface_field = TextField::outlined(
-            "settings-tun-interface",
-            rust_i18n::t!("settings.tun.interface_label").into_owned(),
-            &inputs.tun_interface,
+        let routes_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(12.0))
+                .child(div().flex_1().min_w(px(220.0)).child(dns_hijack_field))
+                .child(div().flex_1().min_w(px(220.0)).child(exclude_routes_field)),
         );
 
         let apply_view = cx.weak_entity();
@@ -1328,7 +1482,7 @@ impl SettingsView {
         });
 
         let defaults_view = cx.weak_entity();
-        let defaults_btn = Button::outlined(
+        let defaults_btn = Button::tonal(
             "settings-tun-safe-defaults",
             rust_i18n::t!("settings.tun.safe_defaults").into_owned(),
         )
@@ -1341,55 +1495,59 @@ impl SettingsView {
             });
         });
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.tun.title").into_owned())
-            .child(InlineFieldRow::new(
-                rust_i18n::t!("settings.tun.stack_label").into_owned(),
-                stack_selector,
-            ))
-            .child(
-                SwitchGroup::new()
-                    .row(auto_route_row)
-                    .row(strict_route_row)
-                    .row(auto_disable_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().w(px(200.0)).max_w_full().child(mtu_field))
-                    .child(div().flex_1().min_w(px(200.0)).child(interface_field)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().flex_1().min_w(px(220.0)).child(dns_hijack_field))
-                    .child(div().flex_1().min_w(px(220.0)).child(exclude_routes_field)),
-            );
-
+        let mut action_row = SegmentedRow::new();
         if let Some(err) = self.network.tun_apply_error.as_ref() {
-            card = card.child(
-                Banner::new("settings-tun-apply-error", err.clone())
-                    .tone(SemanticTone::Danger)
+            action_row = action_row.child(
+                div().pb(px(10.0)).child(
+                    tonal_banner(
+                        "settings-tun-apply-error",
+                        err.clone(),
+                        SemanticTone::Danger,
+                    )
                     .icon(symbol_icon(Symbol::ERROR)),
+                ),
             );
         }
-
-        card.child(
+        action_row = action_row.child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .justify_end()
                 .gap(px(8.0))
-                .child(apply_btn)
-                .child(defaults_btn),
+                .when(self.network.tun_saving, |el| {
+                    el.child(
+                        MorphLoader::new(
+                            "settings-tun-saving-loader",
+                            rust_i18n::t!("settings.tun.apply").into_owned(),
+                        )
+                        .size(px(20.0)),
+                    )
+                })
+                .child(defaults_btn)
+                .child(apply_btn),
+        );
+
+        let group = SegmentedGroup::new()
+            .row(setting_choice_row(
+                rust_i18n::t!("settings.tun.stack_label").into_owned(),
+                stack_selector,
+            ))
+            .row(auto_route_row)
+            .row(strict_route_row)
+            .row(auto_disable_row)
+            .row(mtu_iface_row)
+            .row(routes_row)
+            .row(action_row);
+
+        settings_section(
+            rust_i18n::t!("settings.tun.title").into_owned(),
+            None,
+            group,
         )
+        .into_any_element()
     }
 
     fn render_service_card(
@@ -1397,7 +1555,6 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
         let local = &settings.local;
         let runtime = self.store.read(cx).runtime().clone();
         let service_status = &runtime.service_status;
@@ -1406,6 +1563,16 @@ impl SettingsView {
 
         let (health_state, health_label) =
             service_status_badge(service_status, local.service_mode_enabled, needs_repair);
+        let status_tone = match health_state {
+            KernelHealthState::Running => TonalPillTone::Success,
+            KernelHealthState::Starting => TonalPillTone::Warning,
+            KernelHealthState::Fault => TonalPillTone::Error,
+            KernelHealthState::Stopped => TonalPillTone::Neutral,
+        };
+        let status_pill = TonalPill::new(health_label)
+            .tone(status_tone)
+            .leading_dot(true)
+            .into_any_element();
 
         let unavailable_reason = match service_status {
             ServiceStatus::Unavailable { reason: Some(msg) } if !msg.trim().is_empty() => {
@@ -1415,20 +1582,20 @@ impl SettingsView {
         };
 
         let mode_view = cx.weak_entity();
-        let service_mode_row = SwitchRow::new(
+        let service_mode_row = setting_switch_row(
             "settings-service-mode",
             rust_i18n::t!("settings.machine.service_mode").into_owned(),
             local.service_mode_enabled,
-        )
-        .disabled(service_busy)
-        .on_change(move |enabled, window, cx| {
-            let _ = mode_view.update(cx, |this, cx| {
-                this.trigger_set_service_mode(enabled, window, cx);
-            });
-        });
+            service_busy,
+            move |enabled, window, cx| {
+                let _ = mode_view.update(cx, |this, cx| {
+                    this.trigger_set_service_mode(enabled, window, cx);
+                });
+            },
+        );
 
         let check_view = cx.weak_entity();
-        let check_btn = Button::outlined(
+        let check_btn = Button::tonal(
             "settings-service-check",
             rust_i18n::t!("settings.service.check_status").into_owned(),
         )
@@ -1453,7 +1620,7 @@ impl SettingsView {
                 .tone(SemanticTone::Danger)
                 .leading_icon(symbol_icon(Symbol::BUILD))
         } else {
-            Button::tonal("settings-service-install", install_label)
+            Button::filled("settings-service-install", install_label)
                 .leading_icon(symbol_icon(Symbol::DOWNLOAD))
         }
         .size(ControlSize::Small)
@@ -1466,7 +1633,7 @@ impl SettingsView {
         });
 
         let uninstall_view = cx.weak_entity();
-        let uninstall_btn = Button::outlined(
+        let uninstall_btn = Button::tonal(
             "settings-service-uninstall",
             rust_i18n::t!("settings.service.uninstall").into_owned(),
         )
@@ -1481,10 +1648,7 @@ impl SettingsView {
             });
         });
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.service.title").into_owned())
-            .header_trailing(HealthIndicator::new(health_state).label(health_label))
-            .child(SwitchGroup::new().row(service_mode_row));
+        let mut group = SegmentedGroup::new().row(service_mode_row);
 
         let service_version = runtime
             .service_version
@@ -1495,85 +1659,67 @@ impl SettingsView {
             || runtime.service_restart_count > 0
             || runtime.service_supports_staging
         {
-            let mut meta_row = div()
+            let mut pills = div()
                 .id("settings-service-metadata")
+                .w_full()
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(10.0));
+                .gap(px(8.0));
             if let Some(version) = service_version {
-                meta_row =
-                    meta_row.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(div().text_xs().text_color(tokens.on_surface_variant).child(
-                                rust_i18n::t!("settings.service.version_label").into_owned(),
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.on_surface)
-                                    .child(version.to_owned()),
-                            ),
-                    );
+                pills = pills.child(
+                    TonalPill::new(format!(
+                        "{} {version}",
+                        rust_i18n::t!("settings.service.version_label")
+                    ))
+                    .tone(TonalPillTone::Primary),
+                );
             }
             if runtime.service_supports_staging {
-                meta_row = meta_row.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(tokens.secondary_container)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_secondary_container)
-                        .child(rust_i18n::t!("settings.service.staging_supported").into_owned()),
+                pills = pills.child(
+                    TonalPill::new(
+                        rust_i18n::t!("settings.service.staging_supported").into_owned(),
+                    )
+                    .tone(TonalPillTone::Secondary),
                 );
             }
             if runtime.service_restart_count > 0 {
-                meta_row =
-                    meta_row.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(div().text_xs().text_color(tokens.on_surface_variant).child(
-                                rust_i18n::t!("settings.service.restarts_label").into_owned(),
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.on_surface)
-                                    .child(runtime.service_restart_count.to_string()),
-                            ),
-                    );
+                pills = pills.child(
+                    TonalPill::new(format!(
+                        "{} {}",
+                        rust_i18n::t!("settings.service.restarts_label"),
+                        runtime.service_restart_count
+                    ))
+                    .tone(TonalPillTone::Warning),
+                );
             }
-            card = card.child(meta_row);
+            group = group.row(SegmentedRow::new().child(pills));
         }
 
         if needs_repair {
-            card = card.child(
-                Banner::new(
-                    "settings-service-repair-banner",
-                    service_repair_detail(&runtime),
-                )
-                .title(rust_i18n::t!("settings.service.repair_banner_title").into_owned())
-                .tone(SemanticTone::Danger)
-                .icon(symbol_icon(Symbol::BUILD)),
+            group = group.row(
+                SegmentedRow::new().child(
+                    tonal_banner(
+                        "settings-service-repair-banner",
+                        service_repair_detail(&runtime),
+                        SemanticTone::Danger,
+                    )
+                    .title(rust_i18n::t!("settings.service.repair_banner_title").into_owned())
+                    .icon(symbol_icon(Symbol::BUILD)),
+                ),
             );
         } else if let Some(reason) = unavailable_reason {
-            card = card.child(
-                Banner::new("settings-service-unavailable-detail", reason)
+            group = group.row(
+                SegmentedRow::new().child(
+                    tonal_banner(
+                        "settings-service-unavailable-detail",
+                        reason,
+                        SemanticTone::Warning,
+                    )
                     .title(rust_i18n::t!("settings.service.unavailable_reason_title").into_owned())
-                    .tone(SemanticTone::Warning)
                     .icon(symbol_icon(Symbol::SHIELD)),
+                ),
             );
         }
 
@@ -1583,24 +1729,48 @@ impl SettingsView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            card = card.child(
-                Banner::new("settings-service-last-exit-reason", exit_reason.to_owned())
+            group = group.row(
+                SegmentedRow::new().child(
+                    tonal_banner(
+                        "settings-service-last-exit-reason",
+                        exit_reason.to_owned(),
+                        SemanticTone::Warning,
+                    )
                     .title(rust_i18n::t!("settings.service.last_exit_reason_title").into_owned())
-                    .tone(SemanticTone::Warning)
                     .icon(symbol_icon(Symbol::WARNING)),
+                ),
             );
         }
 
-        card.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(check_btn)
-                .child(install_btn)
-                .child(uninstall_btn),
+        group = group.row(
+            SegmentedRow::new().child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .when(service_busy, |el| {
+                        el.child(
+                            MorphLoader::new(
+                                "settings-service-busy-loader",
+                                rust_i18n::t!("settings.service.title").into_owned(),
+                            )
+                            .size(px(20.0)),
+                        )
+                    })
+                    .child(check_btn)
+                    .child(install_btn)
+                    .child(uninstall_btn),
+            ),
+        );
+
+        settings_section(
+            rust_i18n::t!("settings.service.title").into_owned(),
+            Some(status_pill),
+            group,
         )
     }
 }
