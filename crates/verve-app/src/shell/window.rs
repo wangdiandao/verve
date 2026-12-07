@@ -227,6 +227,7 @@ impl AppShell {
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
+        let weak_shell_proxy = weak_shell.clone();
         cx.set_global(ActiveAppShell(weak_shell.clone()));
         let shell_handle = ShellHandle::new(
             sheet_host.downgrade(),
@@ -235,6 +236,11 @@ impl AppShell {
             move |route, window, cx| {
                 let _ = weak_shell.update(cx, |shell, cx| {
                     shell.navigate(route, window, cx);
+                });
+            },
+            move |group_name, window, cx| {
+                let _ = weak_shell_proxy.update(cx, |shell, cx| {
+                    shell.navigate_to_proxy_group(group_name, window, cx);
                 });
             },
         );
@@ -428,6 +434,51 @@ impl AppShell {
         self.active_view =
             Self::build_route_view(route, &self.store, &self.commands, &self.shell_handle, cx);
         cx.notify();
+    }
+
+    /// Navigates to [`RouteId::Proxies`] and expands, highlights, and scrolls to `group_name`.
+    pub fn navigate_to_proxy_group(
+        &mut self,
+        group_name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group_name = group_name.into();
+        self.sheet_host.update(cx, |host, cx| {
+            host.close(window, cx);
+        });
+        if self.active_route != RouteId::Proxies {
+            self.active_route = RouteId::Proxies;
+            self.active_view = Self::build_route_view(
+                RouteId::Proxies,
+                &self.store,
+                &self.commands,
+                &self.shell_handle,
+                cx,
+            );
+        }
+        if let ActiveRouteView::Proxies(view) = &self.active_view {
+            view.update(cx, |proxies, cx| {
+                proxies.focus_group(&group_name, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Returns the active [`ProxiesView`] entity when mounted on [`RouteId::Proxies`].
+    pub fn active_proxies_view(&self) -> Option<Entity<ProxiesView>> {
+        match &self.active_view {
+            ActiveRouteView::Proxies(view) => Some(view.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns the active [`ActivityView`] entity when mounted on [`RouteId::Activity`].
+    pub fn active_activity_view(&self) -> Option<Entity<ActivityView>> {
+        match &self.active_view {
+            ActiveRouteView::Activity(view) => Some(view.clone()),
+            _ => None,
+        }
     }
 
     /// Navigates to [`RouteId::Settings`] and selects `category`.

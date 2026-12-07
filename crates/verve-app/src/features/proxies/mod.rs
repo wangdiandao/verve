@@ -59,6 +59,7 @@ pub struct ProxiesView {
     collapsed_groups: HashSet<String>,
     group_sort_modes: HashMap<String, ProxySortMode>,
     highlighted_target: Option<(String, String)>,
+    highlighted_group: Option<String>,
     _store_sub: Subscription,
 }
 
@@ -94,6 +95,7 @@ impl ProxiesView {
             collapsed_groups: HashSet::new(),
             group_sort_modes: HashMap::new(),
             highlighted_target: None,
+            highlighted_group: None,
             _store_sub: store_sub,
         }
     }
@@ -180,6 +182,7 @@ impl ProxiesView {
         let next = query.into();
         self.search_query = next.clone();
         self.highlighted_target = None;
+        self.highlighted_group = None;
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
             editor.set_value(next, window, cx);
@@ -199,10 +202,53 @@ impl ProxiesView {
             .map(|(g, n)| (g.as_str(), n.as_str()))
     }
 
+    /// Returns the proxy group name currently highlighted by a rule-jump focus action, if any.
+    pub fn highlighted_group(&self) -> Option<&str> {
+        self.highlighted_group.as_deref()
+    }
+
     pub(super) fn clear_highlight(&mut self, cx: &mut Context<Self>) {
-        if self.highlighted_target.take().is_some() {
+        let cleared_target = self.highlighted_target.take().is_some();
+        let cleared_group = self.highlighted_group.take().is_some();
+        if cleared_target || cleared_group {
             cx.notify();
         }
+    }
+
+    /// Expands `group_name`, clears any search filter hiding it, highlights its card, and schedules
+    /// scrolling to its header row. Returns `true` if `group_name` exists in `ProxiesSlice::groups`.
+    pub fn focus_group(
+        &mut self,
+        group_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let exists = self
+            .store
+            .read(cx)
+            .proxies()
+            .groups
+            .iter()
+            .any(|g| g.name == group_name);
+        if !exists {
+            return false;
+        }
+
+        self.collapsed_groups.remove(group_name);
+        if !self.search_query.trim().is_empty() {
+            self.search_query.clear();
+            if let Some(state) = &self.search_state {
+                state.update(cx, |editor, cx| {
+                    editor.set_value(String::new(), window, cx);
+                });
+            }
+        }
+
+        self.highlighted_target = None;
+        self.highlighted_group = Some(group_name.to_owned());
+        self.pending_reveal = Some((group_name.to_owned(), None));
+        cx.notify();
+        true
     }
 
     /// Expands `group_name`, clears any search filter hiding its active node, highlights the
@@ -233,6 +279,7 @@ impl ProxiesView {
         }
 
         self.highlighted_target = Some((group_name.to_owned(), selected.clone()));
+        self.highlighted_group = None;
         self.pending_reveal = Some((group_name.to_owned(), Some(selected.clone())));
         self.commands.notify_info(
             rust_i18n::t!(
@@ -345,6 +392,7 @@ impl ProxiesView {
                 if this.search_query != next {
                     this.search_query = next;
                     this.highlighted_target = None;
+                    this.highlighted_group = None;
                     cx.notify();
                 }
             }

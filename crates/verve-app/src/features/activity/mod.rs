@@ -3,6 +3,7 @@
 
 pub mod connections;
 pub mod logs;
+pub mod quick_rules_manage_sheet;
 pub mod rules;
 
 use std::path::PathBuf;
@@ -26,7 +27,13 @@ pub use connections::{
     extract_domain_suffix, filter_and_sort_connections,
 };
 pub use logs::{LogLevelFilter, filter_logs, format_log_copy_line, log_level_tag};
-pub use rules::{RuleProvidersSheet, filter_rules, format_rule_line};
+pub use quick_rules_manage_sheet::{
+    MANUAL_QUICK_RULE_TYPES, QuickRulesManageSheet, format_manual_quick_rule,
+};
+pub use rules::{
+    RuleProvidersSheet, collect_rule_target_buckets, filter_rules, filter_rules_with_target,
+    format_rule_line,
+};
 
 /// Zero-allocation ASCII case-insensitive substring matcher with Unicode fallback only when
 /// `needle_lower_non_ascii` is `Some(...)`.
@@ -138,7 +145,10 @@ impl ActivityView {
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(
                 ev.0,
-                DomainKind::Activity | DomainKind::Runtime | DomainKind::Settings
+                DomainKind::Activity
+                    | DomainKind::Proxies
+                    | DomainKind::Runtime
+                    | DomainKind::Settings
             ) {
                 cx.notify();
             }
@@ -366,6 +376,18 @@ impl ActivityView {
         cx.notify();
     }
 
+    /// Returns the active Rules target-policy filter, if any.
+    pub fn rules_target_filter(&self) -> Option<&str> {
+        self.rules_state.target_filter()
+    }
+
+    /// Updates the Rules target-policy filter (`None` shows all rules).
+    pub fn set_rules_target_filter(&mut self, target: Option<String>, cx: &mut Context<Self>) {
+        if self.rules_state.set_target_filter(target) {
+            cx.notify();
+        }
+    }
+
     /// Returns the filtered rules paired with their 1-based original indices.
     pub fn visible_rules(&self, cx: &App) -> Vec<(usize, RuleEntry)> {
         self.rules_state
@@ -380,6 +402,44 @@ impl ActivityView {
     /// Copies `rule` to the clipboard and emits an informational toast.
     pub fn copy_rule(&self, rule: &RuleEntry, cx: &mut App) {
         rules::copy_rule_to_clipboard(rule, &self.commands, cx);
+    }
+
+    /// Navigates to the Proxies route and focuses/highlights `group_name` if it matches a
+    /// non-hidden proxy group in `ProxiesSlice`.
+    pub fn jump_to_proxy_group(
+        &self,
+        group_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = group_name.trim();
+        let exists = self
+            .store
+            .read(cx)
+            .proxies()
+            .groups
+            .iter()
+            .any(|g| !g.hidden && g.name == trimmed);
+        if !exists {
+            return false;
+        }
+        self.shell.navigate_to_proxy_group(trimmed, window, cx);
+        true
+    }
+
+    /// Opens the `460px` [`QuickRulesManageSheet`] in the shell's side sheet host.
+    pub fn open_quick_rules_manage_sheet(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<QuickRulesManageSheet> {
+        quick_rules_manage_sheet::open_quick_rules_manage_sheet(
+            self.store.clone(),
+            self.commands.clone(),
+            &self.shell,
+            window,
+            cx,
+        )
     }
 
     /// Opens the `460px` [`RuleProvidersSheet`] in the shell's side sheet host.

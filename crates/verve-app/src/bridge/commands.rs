@@ -750,6 +750,13 @@ impl CommandDispatcher {
             .await
     }
 
+    /// Removes a declarative quick rule on Tokio and awaits completion.
+    pub async fn request_remove_quick_rule(&self, rule: String) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.remove_quick_rule(rule).await })
+            .await
+    }
+
     /// Updates kernel behavior settings (`log_level`, `unified_delay`, `auto_close_connections`,
     /// default delay probe URL and timeout).
     pub fn update_kernel_settings(

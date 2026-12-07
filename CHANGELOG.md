@@ -14,6 +14,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Nodes being tested show a pending latency badge, and a group sorted by latency keeps its order until its test finishes.
 - Added a DNS Query & Cache Flush side sheet under **Settings → Kernel & Overrides → DNS Override** to resolve `A`/`AAAA`/`CNAME`/`TXT`/`MX`/`HTTPS` records through the running kernel and flush FakeIP or DNS caches.
+- **Activity → Rules** now includes a **Quick Rules** management sheet (view, manually add, and delete saved quick rules), target-policy filter chips, and one-click jump to matching proxy groups.
 
 ## 0.2.0 - 2026-12-05
 

@@ -1,15 +1,17 @@
-//! Rules tab: virtualized routing rules list with keyword search, clipboard copy,
-//! and scoped external rule providers side sheet.
+//! Rules tab: virtualized routing rules list with keyword search, target-policy filter chips,
+//! clipboard copy, jump-to-proxy-group, quick rules manager, and scoped external rule providers
+//! side sheet.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_material::{
-    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextField,
+    Badge, Button, ButtonVariant, Chip, ControlSize, IconButton, IconButtonVariant, TextField,
     TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
@@ -21,10 +23,11 @@ use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
-use super::{ActivityView, contains_ignore_case, prepare_search_needle};
+use super::{ActivityView, cmp_ignore_case, contains_ignore_case, prepare_search_needle};
 
 const RULE_ROW_HEIGHT_PX: f32 = 40.0;
 const RULE_PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
+const MAX_TARGET_FILTER_CHIPS: usize = 12;
 
 /// Formats a [`RuleEntry`] into its canonical Mihomo rule line
 /// (`KIND,PAYLOAD,PROXY`, or `KIND,PROXY` when `payload` is empty).
@@ -47,17 +50,67 @@ fn rule_matches(rule: &RuleEntry, needle: &str, needle_lower: Option<&str>) -> b
         || contains_ignore_case(&rule.proxy, needle, needle_lower)
 }
 
-/// Filters `rules` using case-insensitive substring matching against `kind`, `payload`,
-/// and `proxy`, preserving each entry's 1-based original rule index.
-pub fn filter_rules(rules: &[RuleEntry], query: &str) -> Vec<(usize, RuleEntry)> {
+fn rule_matches_target(rule: &RuleEntry, target: Option<&str>) -> bool {
+    match target.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(expected) => rule.proxy.trim() == expected,
+        None => true,
+    }
+}
+
+/// Collects distinct non-empty target policies present in `rules`, ordered by rule count
+/// descending (breaking ties case-insensitively by target name) and capped at `max_buckets`.
+pub fn collect_rule_target_buckets(
+    rules: &[RuleEntry],
+    max_buckets: usize,
+) -> Vec<(String, usize)> {
+    if max_buckets == 0 {
+        return Vec::new();
+    }
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for rule in rules {
+        let target = rule.proxy.trim();
+        if !target.is_empty() {
+            *counts.entry(target).or_insert(0) += 1;
+        }
+    }
+    let mut buckets: Vec<(String, usize)> = counts
+        .into_iter()
+        .map(|(target, count)| (target.to_owned(), count))
+        .collect();
+    buckets.sort_by(|(a_name, a_count), (b_name, b_count)| {
+        b_count
+            .cmp(a_count)
+            .then_with(|| cmp_ignore_case(a_name, b_name))
+            .then_with(|| a_name.cmp(b_name))
+    });
+    buckets.truncate(max_buckets);
+    buckets
+}
+
+/// Filters `rules` by optional exact target policy and case-insensitive substring matching against
+/// `kind`, `payload`, and `proxy`, preserving each entry's 1-based original rule index.
+pub fn filter_rules_with_target(
+    rules: &[RuleEntry],
+    query: &str,
+    target: Option<&str>,
+) -> Vec<(usize, RuleEntry)> {
     let (needle, needle_lower) = prepare_search_needle(query);
     let needle_lower = needle_lower.as_deref();
     rules
         .iter()
         .enumerate()
-        .filter(|(_, rule)| needle.is_empty() || rule_matches(rule, needle, needle_lower))
+        .filter(|(_, rule)| {
+            rule_matches_target(rule, target)
+                && (needle.is_empty() || rule_matches(rule, needle, needle_lower))
+        })
         .map(|(idx, rule)| (idx + 1, rule.clone()))
         .collect()
+}
+
+/// Filters `rules` using case-insensitive substring matching against `kind`, `payload`,
+/// and `proxy`, preserving each entry's 1-based original rule index.
+pub fn filter_rules(rules: &[RuleEntry], query: &str) -> Vec<(usize, RuleEntry)> {
+    filter_rules_with_target(rules, query, None)
 }
 
 /// Copies `rule` to the system clipboard and emits an informational toast.
@@ -89,6 +142,7 @@ fn dispatch_update_rule_provider(commands: &CommandDispatcher, name: String) {
 struct RulesCacheKey {
     rules_rev: Revision,
     query: String,
+    target_filter: Option<String>,
 }
 
 struct RulesFilterCache {
@@ -101,6 +155,7 @@ pub(crate) struct RulesTabState {
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
+    target_filter: Option<String>,
     cache: Option<RulesFilterCache>,
     cache_rebuilds: usize,
     list_scroll: UniformListScrollHandle,
@@ -112,6 +167,7 @@ impl RulesTabState {
             search_state: None,
             _search_sub: None,
             search_query: String::new(),
+            target_filter: None,
             cache: None,
             cache_rebuilds: 0,
             list_scroll: UniformListScrollHandle::new(),
@@ -122,29 +178,47 @@ impl RulesTabState {
         &self.search_query
     }
 
+    pub(crate) fn target_filter(&self) -> Option<&str> {
+        self.target_filter.as_deref()
+    }
+
+    pub(crate) fn set_target_filter(&mut self, target: Option<String>) -> bool {
+        let normalized = target
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        if self.target_filter != normalized {
+            self.target_filter = normalized;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn cache_rebuilds(&self) -> usize {
         self.cache_rebuilds
     }
 
     pub(crate) fn visible_rules(&self, rules: &[RuleEntry]) -> Vec<(usize, RuleEntry)> {
-        filter_rules(rules, &self.search_query)
+        filter_rules_with_target(rules, &self.search_query, self.target_filter.as_deref())
     }
 
-    /// Returns `None` when the search query is empty (allowing zero-allocation direct indexing
-    /// into `activity.rules[ix]`), or a cached `Arc<Vec<usize>>` of matching indices keyed by
-    /// `(rules_rev, query)`.
+    /// Returns `None` when both the search query and target filter are empty (allowing
+    /// zero-allocation direct indexing into `activity.rules[ix]`), or a cached `Arc<Vec<usize>>`
+    /// of matching indices keyed by `(rules_rev, query, target_filter)`.
     pub(crate) fn filtered_indices(
         &mut self,
         rules: &[RuleEntry],
         rules_rev: Revision,
     ) -> Option<Arc<Vec<usize>>> {
         let trimmed = self.search_query.trim();
-        if trimmed.is_empty() {
+        let target = self.target_filter.as_deref();
+        if trimmed.is_empty() && target.is_none() {
             return None;
         }
         if let Some(cache) = &self.cache
             && cache.key.rules_rev == rules_rev
             && cache.key.query == trimmed
+            && cache.key.target_filter.as_deref() == target
         {
             return Some(Arc::clone(&cache.filtered_indices));
         }
@@ -153,13 +227,18 @@ impl RulesTabState {
         let indices: Vec<usize> = rules
             .iter()
             .enumerate()
-            .filter_map(|(idx, rule)| rule_matches(rule, needle, needle_lower).then_some(idx))
+            .filter_map(|(idx, rule)| {
+                (rule_matches_target(rule, target)
+                    && (needle.is_empty() || rule_matches(rule, needle, needle_lower)))
+                .then_some(idx)
+            })
             .collect();
         let indices = Arc::new(indices);
         self.cache = Some(RulesFilterCache {
             key: RulesCacheKey {
                 rules_rev,
                 query: trimmed.to_owned(),
+                target_filter: self.target_filter.clone(),
             },
             filtered_indices: Arc::clone(&indices),
         });
@@ -253,8 +332,20 @@ pub(crate) fn render_rules_tab(
     let store = view.store.read(cx);
     let kernel_running = store.runtime().kernel_running;
     let activity = store.activity().clone();
+    let quick_rules_count = store.settings().syncable.quick_rules.len();
+    let jumpable_groups: Arc<HashSet<String>> = Arc::new(
+        store
+            .proxies()
+            .groups
+            .iter()
+            .filter(|g| !g.hidden)
+            .map(|g| g.name.clone())
+            .collect(),
+    );
     let total_count = activity.rules.len();
     let provider_count = activity.rule_providers.len();
+    let active_target = view.rules_state.target_filter().map(str::to_owned);
+    let target_buckets = collect_rule_target_buckets(&activity.rules, MAX_TARGET_FILTER_CHIPS);
     let filtered_indices = view
         .rules_state
         .filtered_indices(&activity.rules, activity.rules_rev);
@@ -294,6 +385,24 @@ pub(crate) fn render_rules_tab(
         .font_weight(FontWeight::MEDIUM)
         .text_color(tokens.on_surface_variant)
         .child(count_text);
+
+    let quick_rules_view = cx.weak_entity();
+    let mut quick_rules_btn = Button::new(
+        "activity-rules-quick-rules",
+        rust_i18n::t!("activity.rules.quick_rules_btn").into_owned(),
+    )
+    .size(ControlSize::Small)
+    .variant(ButtonVariant::Outlined)
+    .leading_icon(symbol_icon(Symbol::BOLT))
+    .on_activate(move |window, cx| {
+        let _ = quick_rules_view.update(cx, |this, cx| {
+            this.open_quick_rules_manage_sheet(window, cx);
+        });
+    });
+    if quick_rules_count > 0 {
+        quick_rules_btn =
+            quick_rules_btn.trailing_icon(Badge::standalone_count(quick_rules_count, 99));
+    }
 
     let providers_view = cx.weak_entity();
     let mut providers_btn = Button::new(
@@ -351,9 +460,77 @@ pub(crate) fn render_rules_tab(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
+                .child(quick_rules_btn)
                 .child(providers_btn)
                 .child(refresh_btn),
         );
+
+    let target_filter_bar = if !target_buckets.is_empty() || active_target.is_some() {
+        let all_view = cx.weak_entity();
+        let mut chips = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                Chip::filter(
+                    "activity-rules-target-all",
+                    rust_i18n::t!("activity.rules.filter_all").into_owned(),
+                )
+                .selected(active_target.is_none())
+                .on_change(move |_, _, cx| {
+                    let _ = all_view.update(cx, |this, cx| {
+                        this.set_rules_target_filter(None, cx);
+                    });
+                }),
+            );
+
+        let mut active_rendered = active_target.is_none();
+        for (idx, (target, count)) in target_buckets.iter().enumerate() {
+            let is_selected = active_target.as_deref() == Some(target.as_str());
+            if is_selected {
+                active_rendered = true;
+            }
+            let chip_view = cx.weak_entity();
+            let target_name = target.clone();
+            chips = chips.child(
+                Chip::filter(
+                    ("activity-rules-target", idx),
+                    format!("{target} ({count})"),
+                )
+                .selected(is_selected)
+                .on_change(move |_, _, cx| {
+                    let _ = chip_view.update(cx, |this, cx| {
+                        let next = if is_selected {
+                            None
+                        } else {
+                            Some(target_name.clone())
+                        };
+                        this.set_rules_target_filter(next, cx);
+                    });
+                }),
+            );
+        }
+
+        if !active_rendered && let Some(extra_target) = active_target {
+            let chip_view = cx.weak_entity();
+            chips = chips.child(
+                Chip::filter("activity-rules-target-active", extra_target)
+                    .selected(true)
+                    .on_change(move |_, _, cx| {
+                        let _ = chip_view.update(cx, |this, cx| {
+                            this.set_rules_target_filter(None, cx);
+                        });
+                    }),
+            );
+        }
+
+        Some(chips)
+    } else {
+        None
+    };
 
     let list_body: AnyElement = if total_count == 0 {
         div()
@@ -388,6 +565,8 @@ pub(crate) fn render_rules_tab(
         let row_tokens = *tokens;
         let row_mono = mono_font;
         let row_commands = view.commands.clone();
+        let row_shell = view.shell.clone();
+        let row_groups = jumpable_groups;
 
         div()
             .flex_1()
@@ -402,9 +581,11 @@ pub(crate) fn render_rules_tab(
                                 ix,
                                 src_idx,
                                 &rules,
+                                &row_groups,
                                 &row_tokens,
                                 &row_mono,
                                 &row_commands,
+                                &row_shell,
                             )
                         })
                         .collect::<Vec<AnyElement>>()
@@ -435,20 +616,40 @@ pub(crate) fn render_rules_tab(
         .flex_col()
         .gap(px(10.0))
         .child(toolbar)
+        .when_some(target_filter_bar, |el, bar| el.child(bar))
         .child(list_card)
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_rule_row(
     ix: usize,
     src_idx: usize,
     rules: &Arc<Vec<RuleEntry>>,
+    jumpable_groups: &Arc<HashSet<String>>,
     tokens: &ThemeTokens,
     mono_font: &SharedString,
     commands: &CommandDispatcher,
+    shell: &ShellHandle,
 ) -> AnyElement {
     let rule = &rules[src_idx];
     let rule_num = src_idx + 1;
+    let target_group = rule.proxy.trim();
+    let jump_btn = jumpable_groups.contains(target_group).then(|| {
+        let jump_shell = shell.clone();
+        let group_name = target_group.to_owned();
+        IconButton::new(
+            SharedString::from(format!("activity-rule-jump-{ix}")),
+            rust_i18n::t!("activity.rules.jump_to_group_tooltip", group = target_group)
+                .into_owned(),
+            symbol_icon(Symbol::OPEN_IN_NEW),
+        )
+        .size(ControlSize::ExtraSmall)
+        .on_activate(move |window, cx| {
+            jump_shell.navigate_to_proxy_group(group_name.clone(), window, cx);
+        })
+    });
+
     let copy_rules = Arc::clone(rules);
     let copy_cmd = commands.clone();
     let copy_btn = IconButton::new(
@@ -529,6 +730,7 @@ fn render_rule_row(
                 .text_color(tokens.on_primary_container)
                 .child(rule.proxy.clone()),
         )
+        .when_some(jump_btn, |row, btn| row.child(div().flex_none().child(btn)))
         .child(div().flex_none().child(copy_btn))
         .into_any_element()
 }
@@ -809,5 +1011,55 @@ mod tests {
         let by_proxy = filter_rules(&rules, "fallback");
         assert_eq!(by_proxy.len(), 1);
         assert_eq!(by_proxy[0].0, 3);
+
+        let by_target = filter_rules_with_target(&rules, "", Some("DIRECT"));
+        assert_eq!(by_target.len(), 1);
+        assert_eq!(by_target[0].0, 2);
+
+        let by_target_and_query = filter_rules_with_target(&rules, "github", Some("Proxy"));
+        assert_eq!(by_target_and_query.len(), 1);
+        assert_eq!(by_target_and_query[0].0, 1);
+
+        let mismatched = filter_rules_with_target(&rules, "github", Some("DIRECT"));
+        assert!(mismatched.is_empty());
+    }
+
+    #[test]
+    fn collect_rule_target_buckets_orders_by_frequency_then_name() {
+        let rules = vec![
+            RuleEntry {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "a.com".into(),
+                proxy: "Proxy".into(),
+            },
+            RuleEntry {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "b.com".into(),
+                proxy: "DIRECT".into(),
+            },
+            RuleEntry {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "c.com".into(),
+                proxy: "Proxy".into(),
+            },
+            RuleEntry {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "d.com".into(),
+                proxy: "Streaming".into(),
+            },
+        ];
+
+        assert_eq!(
+            collect_rule_target_buckets(&rules, 10),
+            vec![
+                ("Proxy".to_owned(), 2),
+                ("DIRECT".to_owned(), 1),
+                ("Streaming".to_owned(), 1),
+            ]
+        );
+        assert_eq!(
+            collect_rule_target_buckets(&rules, 2),
+            vec![("Proxy".to_owned(), 2), ("DIRECT".to_owned(), 1)]
+        );
     }
 }

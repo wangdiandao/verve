@@ -66,11 +66,20 @@ impl ProxiesView {
             return outer.into_any_element();
         };
 
+        let is_group_highlighted = self.highlighted_group() == Some(group.name.as_str());
         let frame = div()
             .size_full()
             .px(px(CARD_PADDING_X))
-            .bg(tokens.surface_container_low)
-            .border_color(tokens.outline_variant)
+            .bg(if is_group_highlighted && is_header {
+                tokens.tertiary_container
+            } else {
+                tokens.surface_container_low
+            })
+            .border_color(if is_group_highlighted {
+                tokens.tertiary
+            } else {
+                tokens.outline_variant
+            })
             .border_x_1()
             .when(is_header, |f| {
                 f.border_t_1()
@@ -168,6 +177,7 @@ impl ProxiesView {
             .cursor_pointer()
             .on_click(move |_, _, cx| {
                 let _ = toggle_view.update(cx, |this, cx| {
+                    this.clear_highlight(cx);
                     this.toggle_group_collapsed(toggle_group.clone(), cx);
                 });
             })

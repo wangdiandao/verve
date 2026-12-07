@@ -48,6 +48,9 @@ pub type ConfirmCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Callback invoked when a feature slice requests shell route navigation.
 pub type NavigateCallback = Rc<dyn Fn(RouteId, &mut Window, &mut App)>;
 
+/// Callback invoked when a feature slice requests navigating to Proxies and focusing a group.
+pub type NavigateProxyGroupCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
 /// Descriptor submitted by any feature module to present a lightweight confirmation [`Dialog`].
 #[derive(Clone)]
 pub struct ConfirmDialogSpec {
@@ -382,6 +385,7 @@ pub struct ShellHandle {
     confirm_host: WeakEntity<ConfirmDialogHost>,
     modal_host: WeakEntity<ModalDialogHost>,
     on_navigate: NavigateCallback,
+    on_navigate_proxy_group: NavigateProxyGroupCallback,
 }
 
 impl ShellHandle {
@@ -390,12 +394,14 @@ impl ShellHandle {
         confirm_host: WeakEntity<ConfirmDialogHost>,
         modal_host: WeakEntity<ModalDialogHost>,
         on_navigate: impl Fn(RouteId, &mut Window, &mut App) + 'static,
+        on_navigate_proxy_group: impl Fn(String, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             sheet_host,
             confirm_host,
             modal_host,
             on_navigate: Rc::new(on_navigate),
+            on_navigate_proxy_group: Rc::new(on_navigate_proxy_group),
         }
     }
 
@@ -444,5 +450,15 @@ impl ShellHandle {
     /// Navigates the main window to `route`.
     pub fn navigate(&self, route: RouteId, window: &mut Window, cx: &mut App) {
         (self.on_navigate)(route, window, cx);
+    }
+
+    /// Navigates the main window to [`RouteId::Proxies`] and focuses/highlights `group_name`.
+    pub fn navigate_to_proxy_group(
+        &self,
+        group_name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        (self.on_navigate_proxy_group)(group_name.into(), window, cx);
     }
 }

@@ -13,7 +13,7 @@ pub use crash_notice::{PendingCrashNotice, dismiss_crash_notice, pending_crash_n
 pub use nav::{RouteDescriptor, RouteId, route_registry};
 pub use sheet_host::{
     ConfirmCallback, ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ModalDialogSpec,
-    NavigateCallback, ShellHandle, SideSheetHost, SideSheetSpec,
+    NavigateCallback, NavigateProxyGroupCallback, ShellHandle, SideSheetHost, SideSheetSpec,
 };
 pub use tray::{QuitCallback, TrayController, WindowOpener};
 pub use update_dialog::{
