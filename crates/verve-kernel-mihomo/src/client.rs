@@ -13,16 +13,16 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use verve_kernel::{
-    ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, LogLevel, ProviderKind,
-    ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryEvent,
-    TelemetryKind, TelemetryStream,
+    ConfigDiagnostic, ControlEndpoint, DnsQueryResult, KernelCapabilities, KernelError, LogLevel,
+    ProviderKind, ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot,
+    TelemetryEvent, TelemetryKind, TelemetryStream,
 };
 
 use crate::preflight::PreflightCache;
 use crate::schema::{
-    ConfigsResponse, DelayResponse, ErrorMessageResponse, PatchModeRequest, ProxiesResponse,
-    ProxyProvidersResponse, ReloadConfigRequest, RuleProvidersResponse, RulesResponse,
-    SelectProxyRequest, VersionResponse, into_rule_snapshot, parse_telemetry_frame,
+    ConfigsResponse, DelayResponse, DnsQueryResponse, ErrorMessageResponse, PatchModeRequest,
+    ProxiesResponse, ProxyProvidersResponse, ReloadConfigRequest, RuleProvidersResponse,
+    RulesResponse, SelectProxyRequest, VersionResponse, into_rule_snapshot, parse_telemetry_frame,
 };
 use crate::transport::{
     HttpResponse, IpcStream, encode_segment, open_websocket, send_http_request,
@@ -596,6 +596,42 @@ impl ProxyKernel for MihomoKernel {
             .max(self.config.request_timeout);
         self.request_empty(Method::POST, "/configs/geo", None::<&()>, timeout)
             .await
+    }
+
+    async fn query_dns(
+        &self,
+        name: &str,
+        record_type: &str,
+    ) -> Result<DnsQueryResult, KernelError> {
+        let path = format!(
+            "/dns/query?name={}&type={}",
+            encode_segment(name),
+            encode_segment(record_type)
+        );
+        let resp: DnsQueryResponse = self
+            .request_json(Method::GET, &path, None::<&()>, self.config.request_timeout)
+            .await?;
+        Ok(resp.into_dns_query_result())
+    }
+
+    async fn flush_fakeip_cache(&self) -> Result<(), KernelError> {
+        self.request_empty(
+            Method::POST,
+            "/cache/fakeip/flush",
+            None::<&()>,
+            self.config.request_timeout,
+        )
+        .await
+    }
+
+    async fn flush_dns_cache(&self) -> Result<(), KernelError> {
+        self.request_empty(
+            Method::POST,
+            "/cache/dns/flush",
+            None::<&()>,
+            self.config.request_timeout,
+        )
+        .await
     }
 
     async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {

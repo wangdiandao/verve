@@ -20,6 +20,7 @@ use verve_ui_kit::{
 };
 
 use super::SettingsView;
+use super::dns_query_sheet::DnsQuerySheet;
 use super::dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};
 use super::validators::{
     format_hosts_entries, format_list_entries, generate_controller_secret, parse_hosts_entries,
@@ -976,11 +977,35 @@ impl SettingsView {
         let store = self.store.clone();
         let commands = self.commands.clone();
         let sheet = cx.new(|cx| DnsYamlEditorSheet::new(store, commands, window, cx));
+        let sheet_weak = sheet.downgrade();
+        let shell_guard = self.shell.clone();
         let spec = SideSheetSpec::new(
             rust_i18n::t!("settings.dns.yaml_sheet_title").into_owned(),
             sheet.into(),
         )
-        .width(px(680.0));
+        .width(px(680.0))
+        .before_close(move |window, cx| {
+            let dirty = sheet_weak
+                .read_with(cx, |sheet, cx| sheet.is_dirty(cx))
+                .unwrap_or(false);
+            if !dirty {
+                return true;
+            }
+            shell_guard.confirm_discard_unsaved_sheet(window, cx);
+            false
+        });
+        self.shell.open_sheet(spec, window, cx);
+    }
+
+    /// Opens the scoped 640px [`DnsQuerySheet`] side sheet for DNS queries and cache flushes.
+    pub fn open_dns_query_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        let sheet = cx.new(|cx| DnsQuerySheet::new(commands, window, cx));
+        let spec = SideSheetSpec::new(
+            rust_i18n::t!("settings.dns.query.sheet_title").into_owned(),
+            sheet.into(),
+        )
+        .width(px(640.0));
         self.shell.open_sheet(spec, window, cx);
     }
 
@@ -1524,6 +1549,19 @@ impl SettingsView {
             enable_cmd.update_dns_settings(next);
         });
 
+        let query_dns_view = cx.weak_entity();
+        let query_dns_btn = Button::outlined(
+            "settings-dns-open-query-sheet",
+            rust_i18n::t!("settings.dns.query.open_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::SEARCH))
+        .on_activate(move |window, cx| {
+            let _ = query_dns_view.update(cx, |this, cx| {
+                this.open_dns_query_sheet(window, cx);
+            });
+        });
+
         let edit_yaml_view = cx.weak_entity();
         let edit_yaml_btn = Button::tonal(
             "settings-dns-open-yaml-editor",
@@ -1537,9 +1575,18 @@ impl SettingsView {
             });
         });
 
+        let header_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(query_dns_btn)
+            .child(edit_yaml_btn);
+
         let mut card = SectionCard::new()
             .title(rust_i18n::t!("settings.dns.title").into_owned())
-            .header_trailing(edit_yaml_btn)
+            .header_trailing(header_actions)
             .child(SwitchGroup::new().row(enable_row));
 
         // Progressive disclosure: collapse the 7-field DNS form when DNS override is disabled.

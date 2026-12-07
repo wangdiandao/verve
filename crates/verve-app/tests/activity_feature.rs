@@ -17,11 +17,12 @@ use gpui::{
 };
 use gpui_material::MaterialRoot;
 use verve_app::features::activity::{
-    ActivityTab, ActivityView, ConnectionSortColumn, LogLevelFilter, ProtocolFilter, SortDirection,
+    ActivityTab, ActivityView, ConnectionSortColumn, LogLevelFilter, ProtocolFilter,
+    QuickRulesManageSheet, SortDirection, collect_rule_target_buckets,
 };
 use verve_app::{
-    AppShell, CommandDispatcher, ConfirmDialogHost, SideSheetHost, TelemetrySource, UiStore,
-    default_main_window_options,
+    AppShell, CommandDispatcher, ConfirmDialogHost, RouteId, SideSheetHost, TelemetrySource,
+    UiStore, default_main_window_options,
 };
 use verve_core::compiler::CompilerPipeline;
 use verve_core::config::ConfigManager;
@@ -1023,6 +1024,321 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     }
 
     // Restore default locale and clean up cleanly.
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(ActivityTestKernel::default());
+    *kernel.rules_snapshot.lock().unwrap() = sample_rule_snapshot();
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-rules-ux"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let sheet_commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let toast_rx = sheet_commands.subscribe_toasts();
+
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let mut rules = sample_rule_snapshot().rules;
+    rules.push(RuleEntry {
+        kind: "DOMAIN-SUFFIX".into(),
+        payload: "netflix.com".into(),
+        proxy: "Streaming".into(),
+    });
+    snapshots.publish_activity(|a| {
+        a.rules = Arc::new(rules.clone());
+        a.rules_rev += 1;
+    });
+    snapshots.publish_proxies(|p| {
+        p.groups = vec![
+            ProxyGroup {
+                name: "Proxy".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-01".into()),
+                fixed: None,
+                all: vec!["hk-01".into(), "DIRECT".into()],
+                hidden: false,
+                test_url: None,
+            },
+            ProxyGroup {
+                name: "Streaming".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-01".into()),
+                fixed: None,
+                all: vec!["hk-01".into()],
+                hidden: false,
+                test_url: None,
+            },
+        ];
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives rules and proxy groups",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).activity().rules.len() == 4
+                    && store.read(cx).proxies().groups.len() == 2
+            })
+        },
+    );
+
+    let shell_cap: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            let shell_cap = Rc::clone(&shell_cap);
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *shell_cap.borrow_mut() = Some(shell.clone());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+    let shell_entity = shell_cap.borrow().clone().unwrap();
+
+    // Navigate to Activity -> Rules
+    let activity_view = cx
+        .update_window(window.into(), |_, window, cx| {
+            shell_entity.update(cx, |shell, cx| {
+                shell.navigate(RouteId::Activity, window, cx);
+            });
+            let activity = shell_entity
+                .read(cx)
+                .active_activity_view()
+                .expect("ActivityView must be mounted");
+            activity.update(cx, |view, cx| view.switch_tab(ActivityTab::Rules, cx));
+            let _ = window.draw(cx);
+            activity
+        })
+        .expect("mount Activity -> Rules");
+
+    // 1. Target-policy filter chips & combined keyword filtering
+    let buckets = collect_rule_target_buckets(&rules, 12);
+    assert_eq!(buckets.len(), 3);
+    assert_eq!(buckets[0], ("Proxy".to_owned(), 2));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        assert_eq!(activity_view.read(cx).visible_rules(cx).len(), 4);
+
+        activity_view.update(cx, |v, cx| {
+            v.set_rules_target_filter(Some("Proxy".into()), cx)
+        });
+        assert_eq!(activity_view.read(cx).rules_target_filter(), Some("Proxy"));
+        let proxy_rules = activity_view.read(cx).visible_rules(cx);
+        assert_eq!(proxy_rules.len(), 2);
+        assert!(proxy_rules.iter().all(|(_, r)| r.proxy == "Proxy"));
+        let _ = window.draw(cx);
+
+        // Combine target filter with keyword search
+        activity_view.update(cx, |v, cx| v.set_rules_query("github", window, cx));
+        let narrow = activity_view.read(cx).visible_rules(cx);
+        assert_eq!(narrow.len(), 1);
+        assert_eq!(narrow[0].1.payload, "github.com");
+        let _ = window.draw(cx);
+
+        // Reset both filters
+        activity_view.update(cx, |v, cx| {
+            v.set_rules_query("", window, cx);
+            v.set_rules_target_filter(None, cx);
+        });
+        assert_eq!(activity_view.read(cx).visible_rules(cx).len(), 4);
+        let _ = window.draw(cx);
+    })
+    .expect("target policy filtering");
+
+    // 2. Quick Rules Management Sheet: view, add (manual + MATCH), and delete
+    let manage_sheet = cx
+        .update_window(window.into(), |_, window, cx| {
+            // Verify ActivityView opens QuickRulesManageSheet into ShellHandle's SideSheetHost
+            let view_sheet =
+                activity_view.update(cx, |v, cx| v.open_quick_rules_manage_sheet(window, cx));
+            assert!(shell_entity.read(cx).sheet_host().read(cx).is_open(cx));
+            assert!(view_sheet.read(cx).saved_rules(cx).is_empty());
+            let _ = window.draw(cx);
+            drop(view_sheet);
+
+            // Mount a sheet backed by `sheet_commands` so we can assert exact snackbar toasts
+            // without racing AppShell's background snackbar drainer.
+            let sheet =
+                cx.new(|cx| QuickRulesManageSheet::new(store.clone(), sheet_commands.clone(), cx));
+            assert!(sheet.read(cx).saved_rules(cx).is_empty());
+
+            // Empty payload rejected for DOMAIN-SUFFIX
+            assert!(!sheet.update(cx, |s, cx| s.add_rule(window, cx)));
+
+            // Add manual DOMAIN-SUFFIX rule
+            sheet.update(cx, |s, cx| {
+                s.select_rule_type("DOMAIN-SUFFIX", cx);
+                s.set_payload("example.com", window, cx);
+                s.select_policy("Proxy", cx);
+            });
+            assert_eq!(
+                sheet.read(cx).preview_rule().as_deref(),
+                Ok("DOMAIN-SUFFIX,example.com,Proxy")
+            );
+            assert!(sheet.update(cx, |s, cx| s.add_rule(window, cx)));
+            // Busy guard prevents duplicate in-flight submission
+            assert!(!sheet.update(cx, |s, cx| s.add_rule(window, cx)));
+            let _ = window.draw(cx);
+            sheet
+        })
+        .expect("open QuickRulesManageSheet and add rule");
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "manual quick rule persisted to SettingsSlice",
+        |cx| {
+            cx.read(|cx| {
+                !manage_sheet.read(cx).is_busy()
+                    && store
+                        .read(cx)
+                        .settings()
+                        .syncable
+                        .quick_rules
+                        .contains(&"DOMAIN-SUFFIX,example.com,Proxy".to_owned())
+            })
+        },
+    );
+
+    // Drain added toast
+    let mut saw_added_toast = false;
+    while let Ok(toast) = toast_rx.try_recv() {
+        if !toast.is_error && toast.message.contains("DOMAIN-SUFFIX,example.com,Proxy") {
+            saw_added_toast = true;
+        }
+    }
+    assert!(saw_added_toast, "adding quick rule must emit info snackbar");
+
+    // Add a MATCH rule and then delete the first rule
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(manage_sheet.read(cx).payload().is_empty());
+        manage_sheet.update(cx, |s, cx| {
+            s.select_rule_type("MATCH", cx);
+            s.select_policy("DIRECT", cx);
+        });
+        assert_eq!(
+            manage_sheet.read(cx).preview_rule().as_deref(),
+            Ok("MATCH,DIRECT")
+        );
+        assert!(manage_sheet.update(cx, |s, cx| s.add_rule(window, cx)));
+        let _ = window.draw(cx);
+    })
+    .expect("add MATCH quick rule");
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "MATCH quick rule persisted",
+        |cx| {
+            cx.read(|cx| {
+                !manage_sheet.read(cx).is_busy() && manage_sheet.read(cx).saved_rules(cx).len() == 2
+            })
+        },
+    );
+
+    // Delete DOMAIN-SUFFIX,example.com,Proxy via remove_quick_rule
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(manage_sheet.update(cx, |s, cx| {
+            s.remove_rule("DOMAIN-SUFFIX,example.com,Proxy", window, cx)
+        }));
+        // Busy guard blocks concurrent deletion
+        assert!(!manage_sheet.update(cx, |s, cx| s.remove_rule("MATCH,DIRECT", window, cx)));
+        let _ = window.draw(cx);
+    })
+    .expect("delete quick rule");
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "removed quick rule disappears from SettingsSlice",
+        |cx| {
+            cx.read(|cx| {
+                !manage_sheet.read(cx).is_busy()
+                    && store.read(cx).settings().syncable.quick_rules == vec!["MATCH,DIRECT"]
+            })
+        },
+    );
+
+    let mut saw_removed_toast = false;
+    while let Ok(toast) = toast_rx.try_recv() {
+        if !toast.is_error && toast.message.contains("DOMAIN-SUFFIX,example.com,Proxy") {
+            saw_removed_toast = true;
+        }
+    }
+    assert!(
+        saw_removed_toast,
+        "removing quick rule must emit info snackbar"
+    );
+    drop(manage_sheet);
+
+    // 3. Jump from a rule target to its matching proxy group
+    cx.update_window(window.into(), |_, window, cx| {
+        // Non-group built-in target DIRECT does not jump
+        assert!(!activity_view.update(cx, |v, cx| v.jump_to_proxy_group("DIRECT", window, cx)));
+        assert_eq!(shell_entity.read(cx).active_route(), RouteId::Activity);
+
+        // Existing proxy group "Streaming" jumps to Proxies and highlights the group
+        assert!(activity_view.update(cx, |v, cx| v.jump_to_proxy_group("Streaming", window, cx)));
+        assert_eq!(shell_entity.read(cx).active_route(), RouteId::Proxies);
+        assert!(!shell_entity.read(cx).sheet_host().read(cx).is_open(cx));
+
+        let proxies_view = shell_entity
+            .read(cx)
+            .active_proxies_view()
+            .expect("ProxiesView must be mounted after jump");
+        assert_eq!(proxies_view.read(cx).highlighted_group(), Some("Streaming"));
+        let _ = window.draw(cx);
+    })
+    .expect("jump to proxy group");
+
     verve_app::i18n::apply_locale("zh-CN");
     cx.update_window(window.into(), |_, window, _| {
         window.remove_window();

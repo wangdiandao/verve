@@ -274,6 +274,23 @@ impl ProfilesView {
             .map(ToOwned::to_owned);
 
         let mut overflow_items: Vec<MenuItem> = Vec::new();
+        {
+            let weak_detail = cx.weak_entity();
+            let detail_id = entry.id.clone();
+            overflow_items.push(
+                MenuItem::new(
+                    format!("profile-details-{idx}"),
+                    rust_i18n::t!("profiles.details_btn").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::INFO))
+                .on_activate(move |window, cx| {
+                    let _ = weak_detail.update(cx, |this, cx| {
+                        this.open_profile_detail(&detail_id, window, cx);
+                    });
+                }),
+            );
+        }
+
         if let Some(url) = homepage_url {
             let homepage_cmds = self.commands.clone();
             overflow_items.push(

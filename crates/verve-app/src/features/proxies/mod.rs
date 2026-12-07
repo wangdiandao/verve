@@ -24,14 +24,15 @@ use gpui::{
 };
 use gpui_base::{VirtualListScrollHandle, v_virtual_list};
 use gpui_material::{
-    Badge, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
-    TextField, TextFieldEvent, TextFieldState,
+    Badge, Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant,
+    ControlSize, SemanticTone, TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyMode};
 use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{EmptyState, segmented_group, theme_tokens};
 
+use crate::bridge::proxy_groups::{find_global_proxy_group, is_global_mode_on_direct};
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
@@ -59,6 +60,7 @@ pub struct ProxiesView {
     collapsed_groups: HashSet<String>,
     group_sort_modes: HashMap<String, ProxySortMode>,
     highlighted_target: Option<(String, String)>,
+    highlighted_group: Option<String>,
     _store_sub: Subscription,
 }
 
@@ -94,6 +96,7 @@ impl ProxiesView {
             collapsed_groups: HashSet::new(),
             group_sort_modes: HashMap::new(),
             highlighted_target: None,
+            highlighted_group: None,
             _store_sub: store_sub,
         }
     }
@@ -180,6 +183,7 @@ impl ProxiesView {
         let next = query.into();
         self.search_query = next.clone();
         self.highlighted_target = None;
+        self.highlighted_group = None;
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
             editor.set_value(next, window, cx);
@@ -199,10 +203,53 @@ impl ProxiesView {
             .map(|(g, n)| (g.as_str(), n.as_str()))
     }
 
+    /// Returns the proxy group name currently highlighted by a rule-jump focus action, if any.
+    pub fn highlighted_group(&self) -> Option<&str> {
+        self.highlighted_group.as_deref()
+    }
+
     pub(super) fn clear_highlight(&mut self, cx: &mut Context<Self>) {
-        if self.highlighted_target.take().is_some() {
+        let cleared_target = self.highlighted_target.take().is_some();
+        let cleared_group = self.highlighted_group.take().is_some();
+        if cleared_target || cleared_group {
             cx.notify();
         }
+    }
+
+    /// Expands `group_name`, clears any search filter hiding it, highlights its card, and schedules
+    /// scrolling to its header row. Returns `true` if `group_name` exists in `ProxiesSlice::groups`.
+    pub fn focus_group(
+        &mut self,
+        group_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let exists = self
+            .store
+            .read(cx)
+            .proxies()
+            .groups
+            .iter()
+            .any(|g| g.name == group_name);
+        if !exists {
+            return false;
+        }
+
+        self.collapsed_groups.remove(group_name);
+        if !self.search_query.trim().is_empty() {
+            self.search_query.clear();
+            if let Some(state) = &self.search_state {
+                state.update(cx, |editor, cx| {
+                    editor.set_value(String::new(), window, cx);
+                });
+            }
+        }
+
+        self.highlighted_target = None;
+        self.highlighted_group = Some(group_name.to_owned());
+        self.pending_reveal = Some((group_name.to_owned(), None));
+        cx.notify();
+        true
     }
 
     /// Expands `group_name`, clears any search filter hiding its active node, highlights the
@@ -233,6 +280,7 @@ impl ProxiesView {
         }
 
         self.highlighted_target = Some((group_name.to_owned(), selected.clone()));
+        self.highlighted_group = None;
         self.pending_reveal = Some((group_name.to_owned(), Some(selected.clone())));
         self.commands.notify_info(
             rust_i18n::t!(
@@ -345,6 +393,7 @@ impl ProxiesView {
                 if this.search_query != next {
                     this.search_query = next;
                     this.highlighted_target = None;
+                    this.highlighted_group = None;
                     cx.notify();
                 }
             }
@@ -424,6 +473,57 @@ impl Render for ProxiesView {
                     )
                     .child(mode_bar),
             );
+
+        if is_global_mode_on_direct(runtime.proxy_mode, &proxies.groups) {
+            let global_group_name = find_global_proxy_group(&proxies.groups)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| GLOBAL_PROXY_GROUP.to_owned());
+            let locate_view = cx.weak_entity();
+            let switch_cmd = self.commands.clone();
+            let choose_btn = Button::new(
+                "proxies-global-direct-choose",
+                rust_i18n::t!("safety.global_direct.choose_proxy").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonVariant::FilledTonal)
+            .tone(SemanticTone::Warning)
+            .on_activate(move |window, cx| {
+                let _ = locate_view.update(cx, |this, cx| {
+                    this.locate_selected_node(&global_group_name, window, cx);
+                });
+            });
+            let rule_btn = Button::new(
+                "proxies-global-direct-rule",
+                rust_i18n::t!("safety.global_direct.switch_rule").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonVariant::Outlined)
+            .tone(SemanticTone::Warning)
+            .on_activate(move |_, _| {
+                switch_cmd.set_proxy_mode(ProxyMode::Rule);
+            });
+            root = root.child(
+                div().w_full().px(px(16.0)).child(
+                    Banner::new(
+                        "proxies-global-direct-banner",
+                        rust_i18n::t!("safety.global_direct.message").into_owned(),
+                    )
+                    .title(rust_i18n::t!("safety.global_direct.title").into_owned())
+                    .tone(SemanticTone::Warning)
+                    .icon(symbol_icon(Symbol::WARNING))
+                    .actions_content(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(choose_btn)
+                            .child(rule_btn),
+                    ),
+                ),
+            );
+        }
 
         if runtime.proxy_mode == ProxyMode::Direct {
             let switch_cmd = self.commands.clone();

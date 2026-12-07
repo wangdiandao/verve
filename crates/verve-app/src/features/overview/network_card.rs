@@ -7,19 +7,22 @@ use gpui_material::{
     ControlSize, Menu, MenuItem, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::RuntimeSlice;
 use verve_core::kernel::ProxyMode;
+use verve_core::{RuntimeSlice, SettingsSlice};
 use verve_ui_kit::{SectionCard, SwitchGroup, SwitchRow, segmented_group, theme_tokens};
 
 use crate::shell::nav::symbol_icon;
 
-use super::terminal_proxy::{TerminalShell, format_terminal_proxy_command};
-use super::{LOOPBACK_PROXY_HOST, OverviewView};
+use super::OverviewView;
+use super::terminal_proxy::{
+    LOOPBACK_PROXY_HOST, TerminalShell, format_terminal_proxy_command, resolve_terminal_proxy_host,
+};
 
 impl OverviewView {
     pub(super) fn render_network_card(
         &self,
         runtime: &RuntimeSlice,
+        settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> SectionCard {
         let tokens = theme_tokens(cx);
@@ -136,8 +139,11 @@ impl OverviewView {
         let switch_group = SwitchGroup::new().row(sysproxy_row).row(tun_row);
 
         let active_shell = self.terminal_shell;
+        let allow_lan = settings.syncable.allow_lan;
+        let lan_ip = self.detected_lan_ip.as_deref();
+        let active_host = resolve_terminal_proxy_host(allow_lan, self.terminal_use_lan, lan_ip);
         let terminal_cmd =
-            format_terminal_proxy_command(active_shell, LOOPBACK_PROXY_HOST, runtime.mixed_port);
+            format_terminal_proxy_command(active_shell, active_host, runtime.mixed_port);
         let copy_cmd = terminal_cmd.clone();
         let copy_commands = self.commands.clone();
         let copy_button = Tooltip::plain(
@@ -189,7 +195,7 @@ impl OverviewView {
             shell_menu_items,
         );
 
-        let terminal_row = div()
+        let mut terminal_row = div()
             .w_full()
             .pt(px(2.0))
             .flex()
@@ -197,7 +203,46 @@ impl OverviewView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(div().flex_none().child(shell_picker))
+            .child(div().flex_none().child(shell_picker));
+
+        if allow_lan && let Some(ip) = lan_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
+            let use_lan = self.terminal_use_lan;
+            let host_view = cx.weak_entity();
+            let host_label = if use_lan {
+                rust_i18n::t!("overview.terminal_proxy.host_lan").into_owned()
+            } else {
+                rust_i18n::t!("overview.terminal_proxy.host_loopback").into_owned()
+            };
+            let host_tooltip = if use_lan {
+                rust_i18n::t!(
+                    "overview.terminal_proxy.switch_to_loopback",
+                    host = LOOPBACK_PROXY_HOST
+                )
+                .into_owned()
+            } else {
+                rust_i18n::t!("overview.terminal_proxy.switch_to_lan", host = ip).into_owned()
+            };
+            let host_toggle = Tooltip::plain(
+                "overview-terminal-host-tooltip",
+                Button::new("overview-terminal-host-toggle", host_label)
+                    .size(ControlSize::ExtraSmall)
+                    .variant(if use_lan {
+                        ButtonVariant::FilledTonal
+                    } else {
+                        ButtonVariant::Outlined
+                    })
+                    .leading_icon(symbol_icon(Symbol::LAN))
+                    .on_activate(move |_, cx| {
+                        let _ = host_view.update(cx, |this, cx| {
+                            this.set_terminal_use_lan(!use_lan, cx);
+                        });
+                    }),
+                host_tooltip,
+            );
+            terminal_row = terminal_row.child(div().flex_none().child(host_toggle));
+        }
+
+        let terminal_row = terminal_row
             .child(
                 div()
                     .flex_1()

@@ -14,6 +14,10 @@ common:
   create: "创建"
   never: "永不过期"
   expired: "已过期"
+  unsaved_changes:
+    title: "放弃未保存的更改？"
+    description: "当前编辑器中还有未保存的修改，直接关闭将会丢失这些更改。"
+    discard: "放弃更改"
 
 mode:
   rule: "规则"
@@ -44,6 +48,7 @@ shell:
     restarting: "自动重启中 (%{attempt}/%{max})"
     geo_downloading: "正在下载地理数据 %{percent}%"
     geo_failed: "地理数据下载失败"
+    previous_revision_tooltip: "正在运行上一份有效配置（重载被拒绝：%{reason}）"
   runtime_alert:
     kernel_error_title: "内核 / 运行时错误"
     kernel_restarting_title: "内核意外退出，正在自动重启"
@@ -66,6 +71,16 @@ shell:
   telemetry:
     ram: "内存 %{value}"
   close_sheet: "关闭侧边栏"
+
+safety:
+  global_direct:
+    title: "全局模式当前正在全部直连（DIRECT）"
+    message: "GLOBAL 代理组当前选择了 DIRECT，所有流量均绕过代理节点。请选择一个代理节点或切换回规则模式。"
+    choose_proxy: "选择代理"
+    switch_rule: "切换为规则模式"
+  previous_revision:
+    title: "正在运行上一份有效配置"
+    message: "最新一次配置重载失败，内核仍在使用上一份可用配置运行：%{reason}"
 
 editor:
   find: "查找"
@@ -124,6 +139,10 @@ overview:
   terminal_proxy:
     copy: "复制"
     copied: "已复制 %{shell} 代理命令到剪贴板"
+    host_loopback: "本机"
+    host_lan: "局域网"
+    switch_to_lan: "切换代理地址为局域网 IP（%{host}）"
+    switch_to_loopback: "切换代理地址为本机回环（%{host}）"
   profile_card:
     title: "当前配置与出口"
     selector_label: "当前配置"
@@ -253,6 +272,7 @@ profiles:
   source_local_pill: "本地"
   source_remote_pill: "远程"
   more_actions_btn: "更多操作"
+  details_btn: "详情"
   overrides_btn: "覆写"
   meta_btn: "编辑元信息"
   open_external_btn: "外部打开"
@@ -462,6 +482,21 @@ activity:
     clear_search: "清空搜索"
     count_total: "%{count} 条规则"
     count_filtered: "%{visible} / %{total} 条规则"
+    filter_all: "全部"
+    quick_rules_btn: "快捷规则"
+    quick_rules_title: "快捷规则管理"
+    quick_rules_add_section: "手动添加快捷规则"
+    quick_rules_type_label: "规则类型"
+    quick_rules_payload_label: "匹配值"
+    quick_rules_payload_placeholder: "例如：github.com、10.0.0.0/8、chrome.exe"
+    quick_rules_saved_count: "已保存快捷规则（%{count}）"
+    quick_rules_empty: "暂无已保存的快捷规则"
+    quick_rules_delete_tooltip: "删除快捷规则 %{rule}"
+    quick_rules_removed_toast: "已删除快捷规则：%{rule}"
+    quick_rules_error_type: "请选择有效的规则类型"
+    quick_rules_error_policy: "请选择有效的目标策略"
+    quick_rules_error_payload: "请输入不含逗号的单行匹配值"
+    jump_to_group_tooltip: "跳转到代理组「%{group}」"
     providers_btn: "规则集合"
     providers_title: "规则集合"
     providers_count: "共 %{count} 个规则集合"
@@ -616,6 +651,11 @@ settings:
     cycle_proxy_mode: "切换代理模式"
     restart_kernel: "重启内核"
     shortcut_placeholder: "例如 Ctrl+Alt+V"
+    record: "录制"
+    cancel_record: "取消"
+    clear_one: "清除"
+    recording_prompt: "请按下快捷键…（Esc 取消）"
+    not_set: "未设置"
     apply: "应用快捷键"
     clear_all: "清空全部"
     saved_toast: "全局快捷键已更新"
@@ -708,6 +748,29 @@ settings:
     yaml_sheet_title: "DNS 原生 YAML 编辑器"
     yaml_saved_toast: "DNS YAML 已保存并应用"
     yaml_editor_aria_label: "DNS YAML 覆写编辑器"
+    query:
+      open_btn: "DNS 查询与缓存"
+      sheet_title: "DNS 查询与缓存清理"
+      domain_label: "域名"
+      domain_placeholder: "example.com"
+      domain_required: "请输入要查询的域名"
+      type_label: "记录类型"
+      query_btn: "查询"
+      empty_title: "尚未执行 DNS 查询"
+      empty_desc: "输入域名并选择记录类型，通过运行中内核的 DNS 解析器查询结果。"
+      no_answers_title: "未返回 DNS 记录"
+      no_answers_desc: "解析器已响应，但该域名和记录类型没有应答记录。"
+      answer_count: "共 %{count} 条记录"
+      col_name: "域名"
+      col_type: "类型"
+      col_ttl: "TTL"
+      col_data: "解析结果"
+      flush_fakeip_btn: "清理 FakeIP 缓存"
+      flush_dns_btn: "清理 DNS 缓存"
+      flush_fakeip_success: "已清理 FakeIP 缓存"
+      flush_fakeip_failed: "清理 FakeIP 缓存失败：%{error}"
+      flush_dns_success: "已清理 DNS 缓存"
+      flush_dns_failed: "清理 DNS 缓存失败：%{error}"
   maintenance:
     local_backup:
       title: "本地加密备份与恢复"

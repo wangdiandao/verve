@@ -14,6 +14,10 @@ common:
   create: "Create"
   never: "Never"
   expired: "Expired"
+  unsaved_changes:
+    title: "Discard unsaved changes?"
+    description: "You have unsaved edits in this editor. Closing now will discard them."
+    discard: "Discard"
 
 mode:
   rule: "Rule"
@@ -44,6 +48,7 @@ shell:
     restarting: "Restarting (%{attempt}/%{max})"
     geo_downloading: "Downloading geo data %{percent}%"
     geo_failed: "Geo data download failed"
+    previous_revision_tooltip: "Running previous valid configuration (reload refused: %{reason})"
   runtime_alert:
     kernel_error_title: "Kernel / Runtime Error"
     kernel_restarting_title: "Kernel exited unexpectedly, restarting automatically"
@@ -66,6 +71,16 @@ shell:
   telemetry:
     ram: "RAM %{value}"
   close_sheet: "Close panel"
+
+safety:
+  global_direct:
+    title: "Global mode is routing all traffic to DIRECT"
+    message: "The GLOBAL group is currently set to DIRECT, so traffic is bypassing all proxy nodes. Choose a proxy node or switch back to Rule mode."
+    choose_proxy: "Choose Proxy"
+    switch_rule: "Switch to Rule Mode"
+  previous_revision:
+    title: "Running previous valid configuration"
+    message: "The latest reload failed, so the kernel is still running the previous working revision: %{reason}"
 
 editor:
   find: "Find"
@@ -124,6 +139,10 @@ overview:
   terminal_proxy:
     copy: "Copy"
     copied: "Copied %{shell} proxy command to clipboard"
+    host_loopback: "Loopback"
+    host_lan: "LAN"
+    switch_to_lan: "Switch proxy host to LAN IP (%{host})"
+    switch_to_loopback: "Switch proxy host to loopback (%{host})"
   profile_card:
     title: "Active Profile & Outbound"
     selector_label: "Active Profile"
@@ -253,6 +272,7 @@ profiles:
   source_local_pill: "Local"
   source_remote_pill: "Remote"
   more_actions_btn: "More actions"
+  details_btn: "Details"
   overrides_btn: "Overrides"
   meta_btn: "Edit Metadata"
   open_external_btn: "Open Externally"
@@ -462,6 +482,21 @@ activity:
     clear_search: "Clear search"
     count_total: "%{count} rules"
     count_filtered: "%{visible} / %{total} rules"
+    filter_all: "All"
+    quick_rules_btn: "Quick Rules"
+    quick_rules_title: "Quick Rules"
+    quick_rules_add_section: "Add Quick Rule"
+    quick_rules_type_label: "Rule Type"
+    quick_rules_payload_label: "Match Value"
+    quick_rules_payload_placeholder: "e.g. github.com, 10.0.0.0/8, chrome.exe"
+    quick_rules_saved_count: "Saved Quick Rules (%{count})"
+    quick_rules_empty: "No saved quick rules yet"
+    quick_rules_delete_tooltip: "Delete quick rule %{rule}"
+    quick_rules_removed_toast: "Removed quick rule: %{rule}"
+    quick_rules_error_type: "Select a valid rule type"
+    quick_rules_error_policy: "Select a valid target policy"
+    quick_rules_error_payload: "Enter a single-line match value without commas"
+    jump_to_group_tooltip: "Jump to proxy group \"%{group}\""
     providers_btn: "Rule Providers"
     providers_title: "Rule Providers"
     providers_count: "%{count} provider(s)"
@@ -616,6 +651,11 @@ settings:
     cycle_proxy_mode: "Cycle Proxy Mode"
     restart_kernel: "Restart Kernel"
     shortcut_placeholder: "e.g. Ctrl+Alt+V"
+    record: "Record"
+    cancel_record: "Cancel"
+    clear_one: "Clear"
+    recording_prompt: "Press keys… (Esc to cancel)"
+    not_set: "Not set"
     apply: "Apply Hotkeys"
     clear_all: "Clear All"
     saved_toast: "Global hotkeys updated"
@@ -708,6 +748,29 @@ settings:
     yaml_sheet_title: "Raw DNS YAML Editor"
     yaml_saved_toast: "DNS YAML saved and applied"
     yaml_editor_aria_label: "DNS YAML override editor"
+    query:
+      open_btn: "DNS Query & Cache"
+      sheet_title: "DNS Query & Cache Flush"
+      domain_label: "Domain"
+      domain_placeholder: "example.com"
+      domain_required: "Please enter a domain name to query"
+      type_label: "Record Type"
+      query_btn: "Query"
+      empty_title: "No DNS query yet"
+      empty_desc: "Enter a domain name and select a record type to query the running kernel's DNS resolver."
+      no_answers_title: "No DNS records returned"
+      no_answers_desc: "The resolver responded without answer records for this domain and type."
+      answer_count: "%{count} record(s)"
+      col_name: "Name"
+      col_type: "Type"
+      col_ttl: "TTL"
+      col_data: "Data"
+      flush_fakeip_btn: "Flush FakeIP Cache"
+      flush_dns_btn: "Flush DNS Cache"
+      flush_fakeip_success: "FakeIP cache flushed"
+      flush_fakeip_failed: "Failed to flush FakeIP cache: %{error}"
+      flush_dns_success: "DNS cache flushed"
+      flush_dns_failed: "Failed to flush DNS cache: %{error}"
   maintenance:
     local_backup:
       title: "Local Encrypted Backup & Restore"

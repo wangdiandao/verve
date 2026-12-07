@@ -336,6 +336,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 kernel_recovery: KernelRecoveryState::Idle,
                 sysproxy_guard_paused: false,
                 geo_data: GeoDataState::Idle,
+                running_previous_revision: None,
                 last_error: None,
             }),
             profiles: Arc::new(ProfilesSlice {

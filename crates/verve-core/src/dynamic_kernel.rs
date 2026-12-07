@@ -6,9 +6,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use verve_kernel::{
-    ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, LogLevel, ProviderKind,
-    ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot, TelemetryKind,
-    TelemetryStream,
+    ConfigDiagnostic, ControlEndpoint, DnsQueryResult, KernelCapabilities, KernelError, LogLevel,
+    ProviderKind, ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot,
+    TelemetryKind, TelemetryStream,
 };
 use verve_kernel_mihomo::{MihomoKernel, MihomoKernelConfig};
 
@@ -167,6 +167,25 @@ impl ProxyKernel for DynamicMihomoKernel {
     async fn update_geodata(&self) -> Result<(), KernelError> {
         let kernel = self.current();
         kernel.update_geodata().await
+    }
+
+    async fn query_dns(
+        &self,
+        name: &str,
+        record_type: &str,
+    ) -> Result<DnsQueryResult, KernelError> {
+        let kernel = self.current();
+        kernel.query_dns(name, record_type).await
+    }
+
+    async fn flush_fakeip_cache(&self) -> Result<(), KernelError> {
+        let kernel = self.current();
+        kernel.flush_fakeip_cache().await
+    }
+
+    async fn flush_dns_cache(&self) -> Result<(), KernelError> {
+        let kernel = self.current();
+        kernel.flush_dns_cache().await
     }
 
     async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {

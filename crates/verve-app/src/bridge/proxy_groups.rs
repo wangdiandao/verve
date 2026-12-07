@@ -54,3 +54,23 @@ pub fn select_primary_selector_group(
         .into_iter()
         .find(|g| g.kind == ProxyGroupKind::Select)
 }
+
+/// Returns the `GLOBAL` proxy group (case-insensitive) when present in `groups`.
+#[must_use]
+pub fn find_global_proxy_group(groups: &[ProxyGroup]) -> Option<&ProxyGroup> {
+    groups
+        .iter()
+        .find(|g| g.name.eq_ignore_ascii_case(GLOBAL_PROXY_GROUP))
+}
+
+/// Returns `true` when the active routing mode is [`ProxyMode::Global`] and the `GLOBAL` group
+/// currently selects `DIRECT` (case-insensitive), meaning all traffic silently bypasses proxies.
+#[must_use]
+pub fn is_global_mode_on_direct(mode: ProxyMode, groups: &[ProxyGroup]) -> bool {
+    if mode != ProxyMode::Global {
+        return false;
+    }
+    find_global_proxy_group(groups)
+        .and_then(|g| g.now.as_deref())
+        .is_some_and(|now| now.trim().eq_ignore_ascii_case("DIRECT"))
+}

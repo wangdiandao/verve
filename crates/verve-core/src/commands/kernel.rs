@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use tokio::sync::oneshot;
 use verve_config::{DnsConfig, ExternalControllerConfig, TunConfig};
-use verve_kernel::ProxyMode;
+use verve_kernel::{DnsQueryResult, ProxyMode};
 
 use crate::commands::{AppCommand, CommandBus};
 use crate::error::CoreError;
@@ -121,6 +121,25 @@ pub enum KernelCommand {
     },
     /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
     UpdateGeoData {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Resolves a domain name through the running kernel's DNS resolver.
+    QueryDns {
+        /// Domain name to resolve.
+        name: String,
+        /// DNS resource record type (for example `"A"`, `"AAAA"`, `"CNAME"`).
+        record_type: String,
+        /// Optional reply channel receiving the structured DNS query result.
+        reply: Option<oneshot::Sender<Result<DnsQueryResult, CoreError>>>,
+    },
+    /// Clears the running kernel's FakeIP address mapping cache.
+    FlushFakeIpCache {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Clears the running kernel's DNS response cache.
+    FlushDnsCache {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
@@ -323,6 +342,38 @@ impl CommandBus {
     /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
     pub async fn update_geodata(&self) -> Result<(), CoreError> {
         self.call(|reply| AppCommand::Kernel(KernelCommand::UpdateGeoData { reply: Some(reply) }))
+            .await
+    }
+
+    /// Resolves `name` for DNS record type `record_type` through the running kernel's DNS resolver.
+    pub async fn query_dns(
+        &self,
+        name: impl Into<String>,
+        record_type: impl Into<String>,
+    ) -> Result<DnsQueryResult, CoreError> {
+        let name = name.into();
+        let record_type = record_type.into();
+        self.call(|reply| {
+            AppCommand::Kernel(KernelCommand::QueryDns {
+                name,
+                record_type,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Clears the running kernel's FakeIP address mapping cache.
+    pub async fn flush_fakeip_cache(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Kernel(KernelCommand::FlushFakeIpCache { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Clears the running kernel's DNS response cache.
+    pub async fn flush_dns_cache(&self) -> Result<(), CoreError> {
+        self.call(|reply| AppCommand::Kernel(KernelCommand::FlushDnsCache { reply: Some(reply) }))
             .await
     }
 

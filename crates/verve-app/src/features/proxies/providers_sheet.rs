@@ -1,7 +1,7 @@
 //! Scoped right-hand side sheet for inspecting, health-checking, and updating
 //! external proxy providers (`ProxiesSlice::providers`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use gpui::{
@@ -133,6 +133,7 @@ impl ProxyProvidersSheet {
         idx: usize,
         provider: &ProxyProviderInfo,
         nodes: &std::collections::BTreeMap<String, ProxyNode>,
+        delay_testing: &BTreeSet<String>,
         kernel_running: bool,
         delay_url: &str,
         delay_timeout: Duration,
@@ -379,6 +380,7 @@ impl ProxyProvidersSheet {
                     let delay = nodes
                         .get(node_name.as_str())
                         .and_then(|node| node.latest_delay_ms);
+                    let testing = delay_testing.contains(node_name.as_str());
                     node_list = node_list.child(
                         div()
                             .id(SharedString::from(format!(
@@ -404,7 +406,7 @@ impl ProxyProvidersSheet {
                                     .text_color(tokens.on_surface)
                                     .child(node_name.clone()),
                             )
-                            .child(LatencyBadge::new(delay)),
+                            .child(LatencyBadge::new(delay).testing(testing)),
                     );
                 }
                 card = card.child(node_list);
@@ -476,6 +478,7 @@ impl Render for ProxyProvidersSheet {
                 idx,
                 provider,
                 &proxies.nodes,
+                &proxies.delay_testing,
                 runtime.kernel_running,
                 &delay_url,
                 delay_timeout,

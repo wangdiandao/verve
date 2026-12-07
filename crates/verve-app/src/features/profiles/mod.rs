@@ -449,8 +449,21 @@ impl ProfilesView {
         let title = rust_i18n::t!("profiles.workbench.global_title").into_owned();
         let view =
             cx.new(|cx| OverrideWorkbenchSheet::global(initial_tab, store, commands, window, cx));
+        let sheet_weak = view.downgrade();
+        let shell_guard = self.shell.clone();
         self.shell.open_sheet(
-            SideSheetSpec::new(title, view.into()).width(px(WORKBENCH_SHEET_WIDTH_PX)),
+            SideSheetSpec::new(title, view.into())
+                .width(px(WORKBENCH_SHEET_WIDTH_PX))
+                .before_close(move |window, cx| {
+                    let dirty = sheet_weak
+                        .read_with(cx, |sheet, cx| sheet.is_dirty(cx))
+                        .unwrap_or(false);
+                    if !dirty {
+                        return true;
+                    }
+                    shell_guard.confirm_discard_unsaved_sheet(window, cx);
+                    false
+                }),
             window,
             cx,
         );
@@ -490,8 +503,21 @@ impl ProfilesView {
                 cx,
             )
         });
+        let sheet_weak = view.downgrade();
+        let shell_guard = self.shell.clone();
         self.shell.open_sheet(
-            SideSheetSpec::new(title, view.into()).width(px(WORKBENCH_SHEET_WIDTH_PX)),
+            SideSheetSpec::new(title, view.into())
+                .width(px(WORKBENCH_SHEET_WIDTH_PX))
+                .before_close(move |window, cx| {
+                    let dirty = sheet_weak
+                        .read_with(cx, |sheet, cx| sheet.is_dirty(cx))
+                        .unwrap_or(false);
+                    if !dirty {
+                        return true;
+                    }
+                    shell_guard.confirm_discard_unsaved_sheet(window, cx);
+                    false
+                }),
             window,
             cx,
         );

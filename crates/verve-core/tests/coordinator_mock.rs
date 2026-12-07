@@ -16,10 +16,10 @@ use verve_core::{
     TelemetryHub,
 };
 use verve_kernel::{
-    ConfigDiagnostic, ControlEndpoint, DirectProcessSupervisor, KernelCapabilities, KernelError,
-    KernelSupervisor, LogEntry, LogLevel, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel,
-    ProxyMode, ProxyNode, ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, TelemetryEvent,
-    TelemetryKind, TelemetryStream, TrafficSample,
+    ConfigDiagnostic, ControlEndpoint, DirectProcessSupervisor, DnsAnswer, DnsQueryResult,
+    KernelCapabilities, KernelError, KernelSupervisor, LogEntry, LogLevel, ProviderKind,
+    ProxyGroup, ProxyGroupKind, ProxyKernel, ProxyMode, ProxyNode, ProxyTopology, RuleEntry,
+    RuleProviderInfo, RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream, TrafficSample,
 };
 
 mod tokio_stream_wrappers {
@@ -51,6 +51,9 @@ struct MockState {
     traffic_script: Mutex<Vec<TrafficSample>>,
     log_script: Mutex<Vec<LogEntry>>,
     keep_stream_open: AtomicBool,
+    dns_queries: Mutex<Vec<(String, String)>>,
+    fakeip_flushes: AtomicUsize,
+    dns_flushes: AtomicUsize,
 }
 
 impl Default for MockState {
@@ -120,6 +123,9 @@ impl Default for MockState {
             traffic_script: Mutex::new(Vec::new()),
             log_script: Mutex::new(Vec::new()),
             keep_stream_open: AtomicBool::new(false),
+            dns_queries: Mutex::new(Vec::new()),
+            fakeip_flushes: AtomicUsize::new(0),
+            dns_flushes: AtomicUsize::new(0),
         }
     }
 }
@@ -240,6 +246,59 @@ impl ProxyKernel for MockKernel {
     }
 
     async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn query_dns(
+        &self,
+        name: &str,
+        record_type: &str,
+    ) -> Result<DnsQueryResult, KernelError> {
+        self.state
+            .lock()
+            .expect("lock mock state")
+            .dns_queries
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), record_type.to_owned()));
+        Ok(DnsQueryResult {
+            status: 0,
+            answers: vec![DnsAnswer {
+                name: format!("{name}."),
+                record_type: match record_type {
+                    "AAAA" => 28,
+                    "CNAME" => 5,
+                    "TXT" => 16,
+                    "MX" => 15,
+                    "HTTPS" => 65,
+                    _ => 1,
+                },
+                ttl: 240,
+                data: if record_type == "AAAA" {
+                    "2606:2800:220:1:248:1893:25c8:1946".into()
+                } else {
+                    "93.184.216.34".into()
+                },
+            }],
+            comment: None,
+        })
+    }
+
+    async fn flush_fakeip_cache(&self) -> Result<(), KernelError> {
+        self.state
+            .lock()
+            .expect("lock mock state")
+            .fakeip_flushes
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn flush_dns_cache(&self) -> Result<(), KernelError> {
+        self.state
+            .lock()
+            .expect("lock mock state")
+            .dns_flushes
+            .fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -721,4 +780,73 @@ async fn telemetry_hub_ref_counts_cancels_on_last_drop_and_bounds_ring_buffers()
 
     drop(log_lease);
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn dns_query_and_cache_flush_commands_round_trip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_manager = ConfigManager::open(dir.path()).expect("config manager");
+    let compiler = CompilerPipeline::default();
+    let supervisor = KernelSupervisor::Direct(DirectProcessSupervisor::new());
+    let kernel = Arc::new(MockKernel::default());
+
+    let mut handle = AppCoordinator::spawn(
+        config_manager,
+        compiler,
+        supervisor,
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("dns-test"),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+    let bus = handle.bus().clone();
+
+    // Empty domain must be rejected cleanly with InvalidInput.
+    let err = bus
+        .query_dns("   ", "A")
+        .await
+        .expect_err("blank domain must fail");
+    assert!(matches!(err, CoreError::InvalidInput(_)));
+
+    // Lowercase record type is normalized and forwarded to ProxyKernel::query_dns.
+    let res = bus
+        .query_dns(" example.com ", "aaaa")
+        .await
+        .expect("query_dns must succeed");
+    assert_eq!(res.status, 0);
+    assert_eq!(res.answers.len(), 1);
+    assert_eq!(res.answers[0].record_type, 28);
+    assert_eq!(res.answers[0].data, "2606:2800:220:1:248:1893:25c8:1946");
+
+    // Empty record type defaults to "A".
+    let default_res = bus
+        .query_dns("example.org", "")
+        .await
+        .expect("default type query must succeed");
+    assert_eq!(default_res.answers[0].record_type, 1);
+
+    bus.flush_fakeip_cache()
+        .await
+        .expect("flush_fakeip_cache must succeed");
+    bus.flush_dns_cache()
+        .await
+        .expect("flush_dns_cache must succeed");
+
+    {
+        let guard = kernel.state.lock().expect("lock mock state");
+        let queries = guard.dns_queries.lock().unwrap().clone();
+        assert_eq!(
+            queries,
+            vec![
+                ("example.com".to_string(), "AAAA".to_string()),
+                ("example.org".to_string(), "A".to_string()),
+            ]
+        );
+        assert_eq!(guard.fakeip_flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.dns_flushes.load(Ordering::SeqCst), 1);
+    }
+
+    handle.shutdown().await.expect("shutdown coordinator");
 }

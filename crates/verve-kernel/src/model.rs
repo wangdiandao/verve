@@ -382,6 +382,67 @@ pub struct ConfigDiagnostic {
     pub message: String,
 }
 
+/// A single DNS resource record returned by [`crate::ProxyKernel::query_dns`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsAnswer {
+    /// Owner domain name of the resource record (for example `"example.com."`).
+    pub name: String,
+    /// DNS resource record type code (for example `1` for `A`, `28` for `AAAA`, `5` for `CNAME`).
+    pub record_type: u16,
+    /// Time-to-live in seconds.
+    pub ttl: u32,
+    /// Record payload string (for example an IP address or CNAME target).
+    pub data: String,
+}
+
+impl DnsAnswer {
+    /// Returns a standard mnemonic for well-known DNS RR type codes, or `"TYPE<n>"`.
+    pub fn record_type_label(&self) -> std::borrow::Cow<'static, str> {
+        match self.record_type {
+            1 => std::borrow::Cow::Borrowed("A"),
+            2 => std::borrow::Cow::Borrowed("NS"),
+            5 => std::borrow::Cow::Borrowed("CNAME"),
+            6 => std::borrow::Cow::Borrowed("SOA"),
+            12 => std::borrow::Cow::Borrowed("PTR"),
+            15 => std::borrow::Cow::Borrowed("MX"),
+            16 => std::borrow::Cow::Borrowed("TXT"),
+            28 => std::borrow::Cow::Borrowed("AAAA"),
+            33 => std::borrow::Cow::Borrowed("SRV"),
+            64 => std::borrow::Cow::Borrowed("SVCB"),
+            65 => std::borrow::Cow::Borrowed("HTTPS"),
+            code => std::borrow::Cow::Owned(format!("TYPE{code}")),
+        }
+    }
+}
+
+/// Structured DNS lookup response returned by [`crate::ProxyKernel::query_dns`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DnsQueryResult {
+    /// DNS response code (`0` = `NOERROR`, `2` = `SERVFAIL`, `3` = `NXDOMAIN`, etc.).
+    pub status: u32,
+    /// Answer resource records returned by the resolver.
+    #[serde(default)]
+    pub answers: Vec<DnsAnswer>,
+    /// Optional resolver comment or diagnostic note.
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+impl DnsQueryResult {
+    /// Returns the standard DNS RCODE name for [`Self::status`].
+    pub fn status_label(&self) -> std::borrow::Cow<'static, str> {
+        match self.status {
+            0 => std::borrow::Cow::Borrowed("NOERROR"),
+            1 => std::borrow::Cow::Borrowed("FORMERR"),
+            2 => std::borrow::Cow::Borrowed("SERVFAIL"),
+            3 => std::borrow::Cow::Borrowed("NXDOMAIN"),
+            4 => std::borrow::Cow::Borrowed("NOTIMP"),
+            5 => std::borrow::Cow::Borrowed("REFUSED"),
+            code => std::borrow::Cow::Owned(format!("RCODE {code}")),
+        }
+    }
+}
+
 /// Errors produced by kernel supervision and control-plane operations.
 #[derive(Debug, Error)]
 pub enum KernelError {

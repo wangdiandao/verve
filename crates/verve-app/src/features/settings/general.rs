@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, Subscription, Window, WindowAppearance, div, prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, Keystroke, ParentElement, SharedString, Styled, Subscription, Window,
+    WindowAppearance, div, prelude::FluentBuilder, px,
 };
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::Argb;
@@ -27,6 +28,175 @@ use verve_ui_kit::{
 use super::SettingsView;
 use super::validators::{normalize_optional_text, sync_single_input};
 use crate::shell::nav::symbol_icon;
+use crate::shell::shortcuts::HOTKEY_RECORDER_KEY_CONTEXT;
+
+/// Ordered list of the 5 configurable global hotkey actions.
+const ALL_HOTKEY_ACTIONS: [HotkeyAction; 5] = [
+    HotkeyAction::ToggleWindow,
+    HotkeyAction::ToggleSystemProxy,
+    HotkeyAction::ToggleTun,
+    HotkeyAction::CycleProxyMode,
+    HotkeyAction::RestartKernel,
+];
+
+/// Formats a captured GPUI [`Keystroke`] into Verve's canonical global hotkey syntax
+/// (`Win+Ctrl+Alt+Shift+<Key>`), matching [`verve_core::sys::HotkeySpec`].
+///
+/// Returns `None` for standalone modifier presses, bare keys without any modifier, `Escape`,
+/// or keys not supported by [`verve_core::sys::HotkeySpec`].
+#[must_use]
+pub fn format_recorded_hotkey(keystroke: &Keystroke) -> Option<String> {
+    let raw_key = keystroke.key.trim();
+    if raw_key.is_empty() {
+        return None;
+    }
+
+    let lower = raw_key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "escape"
+            | "esc"
+            | "control"
+            | "ctrl"
+            | "shift"
+            | "alt"
+            | "option"
+            | "opt"
+            | "platform"
+            | "meta"
+            | "super"
+            | "win"
+            | "cmd"
+            | "command"
+            | "capslock"
+            | "fn"
+    ) {
+        return None;
+    }
+
+    let mods = &keystroke.modifiers;
+    if !(mods.platform || mods.control || mods.alt || mods.shift) {
+        return None;
+    }
+
+    let primary_key = format_primary_hotkey_token(raw_key, &lower)?;
+
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if mods.platform {
+        parts.push("Win");
+    }
+    if mods.control {
+        parts.push("Ctrl");
+    }
+    if mods.alt {
+        parts.push("Alt");
+    }
+    if mods.shift {
+        parts.push("Shift");
+    }
+
+    let mut formatted = parts.join("+");
+    formatted.push('+');
+    formatted.push_str(&primary_key);
+    Some(formatted)
+}
+
+fn format_primary_hotkey_token(raw_key: &str, lower: &str) -> Option<String> {
+    if raw_key.len() == 1 {
+        let byte = raw_key.as_bytes()[0];
+        if byte.is_ascii_alphabetic() {
+            return Some(((byte as char).to_ascii_uppercase()).to_string());
+        }
+        if byte.is_ascii_digit() {
+            return Some((byte as char).to_string());
+        }
+        return match byte {
+            b' ' => Some("Space".to_owned()),
+            b'-' => Some("Minus".to_owned()),
+            b'=' => Some("Equal".to_owned()),
+            b'[' => Some("BracketLeft".to_owned()),
+            b']' => Some("BracketRight".to_owned()),
+            b'\\' => Some("Backslash".to_owned()),
+            b';' => Some("Semicolon".to_owned()),
+            b'\'' => Some("Quote".to_owned()),
+            b',' => Some("Comma".to_owned()),
+            b'.' => Some("Period".to_owned()),
+            b'/' => Some("Slash".to_owned()),
+            b'`' => Some("Backquote".to_owned()),
+            _ => None,
+        };
+    }
+
+    if let Some(rest) = lower.strip_prefix('f')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=12).contains(n))
+            .map(|n| format!("F{n}"));
+    }
+
+    match lower {
+        "space" | "spacebar" => Some("Space".to_owned()),
+        "tab" => Some("Tab".to_owned()),
+        "enter" | "return" => Some("Enter".to_owned()),
+        "backspace" | "bs" => Some("Backspace".to_owned()),
+        "delete" | "del" => Some("Delete".to_owned()),
+        "insert" | "ins" => Some("Insert".to_owned()),
+        "home" => Some("Home".to_owned()),
+        "end" => Some("End".to_owned()),
+        "pageup" | "pgup" => Some("PageUp".to_owned()),
+        "pagedown" | "pgdn" | "pgdown" => Some("PageDown".to_owned()),
+        "up" | "arrowup" => Some("Up".to_owned()),
+        "down" | "arrowdown" => Some("Down".to_owned()),
+        "left" | "arrowleft" => Some("Left".to_owned()),
+        "right" | "arrowright" => Some("Right".to_owned()),
+        "minus" | "hyphen" => Some("Minus".to_owned()),
+        "equal" | "equals" => Some("Equal".to_owned()),
+        "bracketleft" | "lbracket" => Some("BracketLeft".to_owned()),
+        "bracketright" | "rbracket" => Some("BracketRight".to_owned()),
+        "backslash" => Some("Backslash".to_owned()),
+        "semicolon" => Some("Semicolon".to_owned()),
+        "quote" | "apostrophe" => Some("Quote".to_owned()),
+        "comma" => Some("Comma".to_owned()),
+        "period" | "dot" => Some("Period".to_owned()),
+        "slash" => Some("Slash".to_owned()),
+        "backquote" | "grave" | "tilde" => Some("Backquote".to_owned()),
+        _ => None,
+    }
+}
+
+fn hotkey_value_in_config(hotkeys: &HotkeysConfig, action: HotkeyAction) -> &str {
+    match action {
+        HotkeyAction::ToggleWindow => hotkeys.toggle_window.as_deref().unwrap_or(""),
+        HotkeyAction::ToggleSystemProxy => hotkeys.toggle_system_proxy.as_deref().unwrap_or(""),
+        HotkeyAction::ToggleTun => hotkeys.toggle_tun.as_deref().unwrap_or(""),
+        HotkeyAction::CycleProxyMode => hotkeys.cycle_proxy_mode.as_deref().unwrap_or(""),
+        HotkeyAction::RestartKernel => hotkeys.restart_kernel.as_deref().unwrap_or(""),
+    }
+}
+
+fn hotkey_action_label_key(action: HotkeyAction) -> &'static str {
+    match action {
+        HotkeyAction::ToggleWindow => "settings.hotkeys.toggle_window",
+        HotkeyAction::ToggleSystemProxy => "settings.hotkeys.toggle_system_proxy",
+        HotkeyAction::ToggleTun => "settings.hotkeys.toggle_tun",
+        HotkeyAction::CycleProxyMode => "settings.hotkeys.cycle_proxy_mode",
+        HotkeyAction::RestartKernel => "settings.hotkeys.restart_kernel",
+    }
+}
+
+fn hotkey_action_id_slug(action: HotkeyAction) -> &'static str {
+    match action {
+        HotkeyAction::ToggleWindow => "toggle-window",
+        HotkeyAction::ToggleSystemProxy => "toggle-system-proxy",
+        HotkeyAction::ToggleTun => "toggle-tun",
+        HotkeyAction::CycleProxyMode => "cycle-proxy-mode",
+        HotkeyAction::RestartKernel => "restart-kernel",
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct GeneralDirty {
@@ -38,13 +208,39 @@ pub(super) struct GeneralDirty {
     pub(super) hotkey_restart_kernel: bool,
 }
 
+impl GeneralDirty {
+    fn is_hotkey_dirty(&self, action: HotkeyAction) -> bool {
+        match action {
+            HotkeyAction::ToggleWindow => self.hotkey_toggle_window,
+            HotkeyAction::ToggleSystemProxy => self.hotkey_toggle_system_proxy,
+            HotkeyAction::ToggleTun => self.hotkey_toggle_tun,
+            HotkeyAction::CycleProxyMode => self.hotkey_cycle_proxy_mode,
+            HotkeyAction::RestartKernel => self.hotkey_restart_kernel,
+        }
+    }
+
+    fn set_hotkey_dirty(&mut self, action: HotkeyAction, dirty: bool) {
+        match action {
+            HotkeyAction::ToggleWindow => self.hotkey_toggle_window = dirty,
+            HotkeyAction::ToggleSystemProxy => self.hotkey_toggle_system_proxy = dirty,
+            HotkeyAction::ToggleTun => self.hotkey_toggle_tun = dirty,
+            HotkeyAction::CycleProxyMode => self.hotkey_cycle_proxy_mode = dirty,
+            HotkeyAction::RestartKernel => self.hotkey_restart_kernel = dirty,
+        }
+    }
+
+    fn clear_hotkeys(&mut self) {
+        self.hotkey_toggle_window = false;
+        self.hotkey_toggle_system_proxy = false;
+        self.hotkey_toggle_tun = false;
+        self.hotkey_cycle_proxy_mode = false;
+        self.hotkey_restart_kernel = false;
+    }
+}
+
 pub(super) struct GeneralInputs {
     pub(super) custom_seed_hex: Entity<TextFieldState>,
-    pub(super) hotkey_toggle_window: Entity<TextFieldState>,
-    pub(super) hotkey_toggle_system_proxy: Entity<TextFieldState>,
-    pub(super) hotkey_toggle_tun: Entity<TextFieldState>,
-    pub(super) hotkey_cycle_proxy_mode: Entity<TextFieldState>,
-    pub(super) hotkey_restart_kernel: Entity<TextFieldState>,
+    pub(super) recorder_focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -54,6 +250,8 @@ pub(super) struct GeneralSectionState {
     inputs: Option<GeneralInputs>,
     pub(super) dirty: GeneralDirty,
     pub(super) seed_hex_error: Option<String>,
+    pub(super) hotkey_drafts: BTreeMap<HotkeyAction, String>,
+    pub(super) recording_action: Option<HotkeyAction>,
     pub(super) hotkeys_saving: bool,
     pub(super) hotkeys_form_error: Option<String>,
     pub(super) hotkey_sync_report: Option<HotkeySyncReport>,
@@ -84,45 +282,14 @@ impl GeneralSectionState {
                         rust_i18n::t!("settings.accent.custom_hex_placeholder").into_owned(),
                     )
             });
-            let shortcut_placeholder =
-                rust_i18n::t!("settings.hotkeys.shortcut_placeholder").into_owned();
-            let hotkey_toggle_window = cx.new(|cx| {
-                TextFieldState::new(window, cx)
-                    .default_value(syncable.hotkeys.toggle_window.clone().unwrap_or_default())
-                    .placeholder(shortcut_placeholder.clone())
-            });
-            let hotkey_toggle_system_proxy = cx.new(|cx| {
-                TextFieldState::new(window, cx)
-                    .default_value(
-                        syncable
-                            .hotkeys
-                            .toggle_system_proxy
-                            .clone()
-                            .unwrap_or_default(),
-                    )
-                    .placeholder(shortcut_placeholder.clone())
-            });
-            let hotkey_toggle_tun = cx.new(|cx| {
-                TextFieldState::new(window, cx)
-                    .default_value(syncable.hotkeys.toggle_tun.clone().unwrap_or_default())
-                    .placeholder(shortcut_placeholder.clone())
-            });
-            let hotkey_cycle_proxy_mode = cx.new(|cx| {
-                TextFieldState::new(window, cx)
-                    .default_value(
-                        syncable
-                            .hotkeys
-                            .cycle_proxy_mode
-                            .clone()
-                            .unwrap_or_default(),
-                    )
-                    .placeholder(shortcut_placeholder.clone())
-            });
-            let hotkey_restart_kernel = cx.new(|cx| {
-                TextFieldState::new(window, cx)
-                    .default_value(syncable.hotkeys.restart_kernel.clone().unwrap_or_default())
-                    .placeholder(shortcut_placeholder)
-            });
+            let recorder_focus = cx.focus_handle();
+
+            for action in ALL_HOTKEY_ACTIONS {
+                self.hotkey_drafts.insert(
+                    action,
+                    hotkey_value_in_config(&syncable.hotkeys, action).to_owned(),
+                );
+            }
 
             let subs = vec![
                 cx.subscribe(&custom_seed_hex, |this, _, ev: &TextFieldEvent, cx| {
@@ -132,75 +299,12 @@ impl GeneralSectionState {
                         cx.notify();
                     }
                 }),
-                cx.subscribe(&hotkey_toggle_window, |this, _, ev: &TextFieldEvent, cx| {
-                    if matches!(ev, TextFieldEvent::Change) {
-                        this.general.dirty.hotkey_toggle_window = true;
-                        this.general.hotkeys_form_error = None;
-                        this.general
-                            .hotkey_action_errors
-                            .remove(&HotkeyAction::ToggleWindow);
-                        cx.notify();
-                    }
-                }),
-                cx.subscribe(
-                    &hotkey_toggle_system_proxy,
-                    |this, _, ev: &TextFieldEvent, cx| {
-                        if matches!(ev, TextFieldEvent::Change) {
-                            this.general.dirty.hotkey_toggle_system_proxy = true;
-                            this.general.hotkeys_form_error = None;
-                            this.general
-                                .hotkey_action_errors
-                                .remove(&HotkeyAction::ToggleSystemProxy);
-                            cx.notify();
-                        }
-                    },
-                ),
-                cx.subscribe(&hotkey_toggle_tun, |this, _, ev: &TextFieldEvent, cx| {
-                    if matches!(ev, TextFieldEvent::Change) {
-                        this.general.dirty.hotkey_toggle_tun = true;
-                        this.general.hotkeys_form_error = None;
-                        this.general
-                            .hotkey_action_errors
-                            .remove(&HotkeyAction::ToggleTun);
-                        cx.notify();
-                    }
-                }),
-                cx.subscribe(
-                    &hotkey_cycle_proxy_mode,
-                    |this, _, ev: &TextFieldEvent, cx| {
-                        if matches!(ev, TextFieldEvent::Change) {
-                            this.general.dirty.hotkey_cycle_proxy_mode = true;
-                            this.general.hotkeys_form_error = None;
-                            this.general
-                                .hotkey_action_errors
-                                .remove(&HotkeyAction::CycleProxyMode);
-                            cx.notify();
-                        }
-                    },
-                ),
-                cx.subscribe(
-                    &hotkey_restart_kernel,
-                    |this, _, ev: &TextFieldEvent, cx| {
-                        if matches!(ev, TextFieldEvent::Change) {
-                            this.general.dirty.hotkey_restart_kernel = true;
-                            this.general.hotkeys_form_error = None;
-                            this.general
-                                .hotkey_action_errors
-                                .remove(&HotkeyAction::RestartKernel);
-                            cx.notify();
-                        }
-                    },
-                ),
             ];
 
             self.synced_revision = settings.revision;
             return self.inputs.insert(GeneralInputs {
                 custom_seed_hex,
-                hotkey_toggle_window,
-                hotkey_toggle_system_proxy,
-                hotkey_toggle_tun,
-                hotkey_cycle_proxy_mode,
-                hotkey_restart_kernel,
+                recorder_focus,
                 _subs: subs,
             });
         }
@@ -214,45 +318,14 @@ impl GeneralSectionState {
                 window,
                 cx,
             );
-            sync_single_input(
-                &inputs.hotkey_toggle_window,
-                self.dirty.hotkey_toggle_window,
-                syncable.hotkeys.toggle_window.as_deref().unwrap_or(""),
-                window,
-                cx,
-            );
-            sync_single_input(
-                &inputs.hotkey_toggle_system_proxy,
-                self.dirty.hotkey_toggle_system_proxy,
-                syncable
-                    .hotkeys
-                    .toggle_system_proxy
-                    .as_deref()
-                    .unwrap_or(""),
-                window,
-                cx,
-            );
-            sync_single_input(
-                &inputs.hotkey_toggle_tun,
-                self.dirty.hotkey_toggle_tun,
-                syncable.hotkeys.toggle_tun.as_deref().unwrap_or(""),
-                window,
-                cx,
-            );
-            sync_single_input(
-                &inputs.hotkey_cycle_proxy_mode,
-                self.dirty.hotkey_cycle_proxy_mode,
-                syncable.hotkeys.cycle_proxy_mode.as_deref().unwrap_or(""),
-                window,
-                cx,
-            );
-            sync_single_input(
-                &inputs.hotkey_restart_kernel,
-                self.dirty.hotkey_restart_kernel,
-                syncable.hotkeys.restart_kernel.as_deref().unwrap_or(""),
-                window,
-                cx,
-            );
+            for action in ALL_HOTKEY_ACTIONS {
+                if !self.dirty.is_hotkey_dirty(action) {
+                    self.hotkey_drafts.insert(
+                        action,
+                        hotkey_value_in_config(&syncable.hotkeys, action).to_owned(),
+                    );
+                }
+            }
             self.synced_revision = settings.revision;
         }
         inputs
@@ -401,7 +474,94 @@ impl SettingsView {
         self.general.hotkeys_form_error.as_deref()
     }
 
-    /// Programmatically sets the 5 hotkey text fields (for tests or presets).
+    /// Returns the hotkey action currently capturing a live keystroke, if any.
+    #[must_use]
+    pub fn recording_hotkey_action(&self) -> Option<HotkeyAction> {
+        self.general.recording_action
+    }
+
+    /// Returns the current draft shortcut string for `action` (empty when unbound).
+    #[must_use]
+    pub fn hotkey_draft(&self, action: HotkeyAction) -> &str {
+        self.general
+            .hotkey_drafts
+            .get(&action)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Enters live keystroke recording mode for `action` and focuses the recorder pill.
+    pub fn start_hotkey_recording(
+        &mut self,
+        action: HotkeyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.store.read(cx).settings().clone();
+        let focus = self
+            .general
+            .ensure_inputs(&settings, window, cx)
+            .recorder_focus
+            .clone();
+        self.general.recording_action = Some(action);
+        self.general.hotkeys_form_error = None;
+        self.general.hotkey_action_errors.remove(&action);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Cancels any active live keystroke recording without altering the existing draft.
+    pub fn cancel_hotkey_recording(&mut self, cx: &mut Context<Self>) {
+        if self.general.recording_action.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Clears a single hotkey action's draft binding (must be applied to persist).
+    pub fn clear_hotkey_draft(&mut self, action: HotkeyAction, cx: &mut Context<Self>) {
+        if self.general.recording_action == Some(action) {
+            self.general.recording_action = None;
+        }
+        self.general.hotkey_drafts.insert(action, String::new());
+        self.general.dirty.set_hotkey_dirty(action, true);
+        self.general.hotkeys_form_error = None;
+        self.general.hotkey_action_errors.remove(&action);
+        cx.notify();
+    }
+
+    /// Processes a keystroke while live hotkey recording is active.
+    ///
+    /// - `Escape` cancels recording and returns `true`.
+    /// - A valid modifier + primary key combination stores the formatted shortcut, exits
+    ///   recording mode, and returns `true`.
+    /// - Standalone modifiers or unsupported keys keep recording active and return `false`.
+    pub fn record_hotkey_keystroke(
+        &mut self,
+        keystroke: &Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(action) = self.general.recording_action else {
+            return false;
+        };
+        if keystroke.key.eq_ignore_ascii_case("escape") || keystroke.key.eq_ignore_ascii_case("esc")
+        {
+            self.general.recording_action = None;
+            cx.notify();
+            return true;
+        }
+        let Some(formatted) = format_recorded_hotkey(keystroke) else {
+            return false;
+        };
+        self.general.hotkey_drafts.insert(action, formatted);
+        self.general.dirty.set_hotkey_dirty(action, true);
+        self.general.recording_action = None;
+        self.general.hotkeys_form_error = None;
+        self.general.hotkey_action_errors.remove(&action);
+        cx.notify();
+        true
+    }
+
+    /// Programmatically sets the 5 hotkey drafts (for tests or presets).
     #[allow(clippy::too_many_arguments)]
     pub fn set_hotkey_inputs(
         &mut self,
@@ -414,34 +574,27 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let settings = self.store.read(cx).settings().clone();
-        let (f_win, f_sys, f_tun, f_mode, f_rst) = {
-            let inputs = self.general.ensure_inputs(&settings, window, cx);
-            (
-                inputs.hotkey_toggle_window.clone(),
-                inputs.hotkey_toggle_system_proxy.clone(),
-                inputs.hotkey_toggle_tun.clone(),
-                inputs.hotkey_cycle_proxy_mode.clone(),
-                inputs.hotkey_restart_kernel.clone(),
-            )
-        };
-        f_win.update(cx, |s, cx| {
-            s.set_value(toggle_window.to_owned(), window, cx)
-        });
-        f_sys.update(cx, |s, cx| {
-            s.set_value(toggle_system_proxy.to_owned(), window, cx)
-        });
-        f_tun.update(cx, |s, cx| s.set_value(toggle_tun.to_owned(), window, cx));
-        f_mode.update(cx, |s, cx| {
-            s.set_value(cycle_proxy_mode.to_owned(), window, cx)
-        });
-        f_rst.update(cx, |s, cx| {
-            s.set_value(restart_kernel.to_owned(), window, cx)
-        });
-        self.general.dirty.hotkey_toggle_window = true;
-        self.general.dirty.hotkey_toggle_system_proxy = true;
-        self.general.dirty.hotkey_toggle_tun = true;
-        self.general.dirty.hotkey_cycle_proxy_mode = true;
-        self.general.dirty.hotkey_restart_kernel = true;
+        let _ = self.general.ensure_inputs(&settings, window, cx);
+        self.general
+            .hotkey_drafts
+            .insert(HotkeyAction::ToggleWindow, toggle_window.to_owned());
+        self.general.hotkey_drafts.insert(
+            HotkeyAction::ToggleSystemProxy,
+            toggle_system_proxy.to_owned(),
+        );
+        self.general
+            .hotkey_drafts
+            .insert(HotkeyAction::ToggleTun, toggle_tun.to_owned());
+        self.general
+            .hotkey_drafts
+            .insert(HotkeyAction::CycleProxyMode, cycle_proxy_mode.to_owned());
+        self.general
+            .hotkey_drafts
+            .insert(HotkeyAction::RestartKernel, restart_kernel.to_owned());
+        for action in ALL_HOTKEY_ACTIONS {
+            self.general.dirty.set_hotkey_dirty(action, true);
+        }
+        self.general.recording_action = None;
         self.general.hotkeys_form_error = None;
         self.general.hotkey_action_errors.clear();
         cx.notify();
@@ -455,24 +608,22 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> bool {
         let settings = self.store.read(cx).settings().clone();
-        let (f_win, f_sys, f_tun, f_mode, f_rst) = {
-            let inputs = self.general.ensure_inputs(&settings, window, cx);
-            (
-                inputs.hotkey_toggle_window.clone(),
-                inputs.hotkey_toggle_system_proxy.clone(),
-                inputs.hotkey_toggle_tun.clone(),
-                inputs.hotkey_cycle_proxy_mode.clone(),
-                inputs.hotkey_restart_kernel.clone(),
-            )
-        };
+        let _ = self.general.ensure_inputs(&settings, window, cx);
 
+        let draft = |action: HotkeyAction| {
+            self.general
+                .hotkey_drafts
+                .get(&action)
+                .map(String::as_str)
+                .unwrap_or("")
+        };
         let mut cfg = HotkeysConfig {
             enabled,
-            toggle_window: normalize_optional_text(f_win.read(cx).value().as_ref()),
-            toggle_system_proxy: normalize_optional_text(f_sys.read(cx).value().as_ref()),
-            toggle_tun: normalize_optional_text(f_tun.read(cx).value().as_ref()),
-            cycle_proxy_mode: normalize_optional_text(f_mode.read(cx).value().as_ref()),
-            restart_kernel: normalize_optional_text(f_rst.read(cx).value().as_ref()),
+            toggle_window: normalize_optional_text(draft(HotkeyAction::ToggleWindow)),
+            toggle_system_proxy: normalize_optional_text(draft(HotkeyAction::ToggleSystemProxy)),
+            toggle_tun: normalize_optional_text(draft(HotkeyAction::ToggleTun)),
+            cycle_proxy_mode: normalize_optional_text(draft(HotkeyAction::CycleProxyMode)),
+            restart_kernel: normalize_optional_text(draft(HotkeyAction::RestartKernel)),
         };
 
         if let Err(err) = cfg.normalize_and_validate() {
@@ -481,14 +632,11 @@ impl SettingsView {
             return false;
         }
 
+        self.general.recording_action = None;
         self.general.hotkeys_form_error = None;
         self.general.hotkey_action_errors.clear();
         self.general.hotkeys_saving = true;
-        self.general.dirty.hotkey_toggle_window = false;
-        self.general.dirty.hotkey_toggle_system_proxy = false;
-        self.general.dirty.hotkey_toggle_tun = false;
-        self.general.dirty.hotkey_cycle_proxy_mode = false;
-        self.general.dirty.hotkey_restart_kernel = false;
+        self.general.dirty.clear_hotkeys();
         cx.notify();
 
         let commands = self.commands.clone();
@@ -547,24 +695,12 @@ impl SettingsView {
     /// Clears all 5 global hotkey bindings and disables global hotkeys.
     pub fn clear_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.store.read(cx).settings().clone();
-        let fields = {
-            let inputs = self.general.ensure_inputs(&settings, window, cx);
-            [
-                inputs.hotkey_toggle_window.clone(),
-                inputs.hotkey_toggle_system_proxy.clone(),
-                inputs.hotkey_toggle_tun.clone(),
-                inputs.hotkey_cycle_proxy_mode.clone(),
-                inputs.hotkey_restart_kernel.clone(),
-            ]
-        };
-        for field in fields {
-            field.update(cx, |state, cx| state.set_value("", window, cx));
+        let _ = self.general.ensure_inputs(&settings, window, cx);
+        for action in ALL_HOTKEY_ACTIONS {
+            self.general.hotkey_drafts.insert(action, String::new());
         }
-        self.general.dirty.hotkey_toggle_window = false;
-        self.general.dirty.hotkey_toggle_system_proxy = false;
-        self.general.dirty.hotkey_toggle_tun = false;
-        self.general.dirty.hotkey_cycle_proxy_mode = false;
-        self.general.dirty.hotkey_restart_kernel = false;
+        self.general.recording_action = None;
+        self.general.dirty.clear_hotkeys();
         self.general.hotkeys_form_error = None;
         self.general.hotkey_action_errors.clear();
         self.general.hotkeys_saving = true;
@@ -874,10 +1010,12 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let hotkeys = &settings.syncable.hotkeys;
         let Some(inputs) = self.general.inputs.as_ref() else {
             return SectionCard::new();
         };
+        let recorder_focus = inputs.recorder_focus.clone();
 
         let toggle_view = cx.weak_entity();
         let enable_row = SwitchRow::new(
@@ -895,52 +1033,153 @@ impl SettingsView {
             .title(rust_i18n::t!("settings.hotkeys.title").into_owned())
             .child(SwitchGroup::new().row(enable_row));
 
-        // Progressive disclosure: collapse all 5 hotkey inputs when hotkeys are disabled.
+        // Progressive disclosure: collapse all 5 hotkey recorders when hotkeys are disabled.
         if !hotkeys.enabled {
             return card;
         }
 
-        let build_hotkey_field = |id: &'static str,
-                                  label_key: &'static str,
-                                  state: &Entity<TextFieldState>,
-                                  action: HotkeyAction| {
-            let mut field = TextField::outlined(id, rust_i18n::t!(label_key).into_owned(), state);
-            if let Some(err) = self.hotkey_action_error(action) {
-                field = field.error(err.to_owned());
-            }
-            field
-        };
+        let mut rows = div().flex().flex_col().gap(px(8.0)).w_full();
+        for action in ALL_HOTKEY_ACTIONS {
+            let slug = hotkey_action_id_slug(action);
+            let label = rust_i18n::t!(hotkey_action_label_key(action)).into_owned();
+            let draft = self.hotkey_draft(action).trim().to_owned();
+            let is_recording = self.general.recording_action == Some(action);
+            let action_error = self.hotkey_action_error(action).map(str::to_owned);
 
-        let f_toggle_window = build_hotkey_field(
-            "settings-hotkey-toggle-window",
-            "settings.hotkeys.toggle_window",
-            &inputs.hotkey_toggle_window,
-            HotkeyAction::ToggleWindow,
-        );
-        let f_toggle_sysproxy = build_hotkey_field(
-            "settings-hotkey-toggle-system-proxy",
-            "settings.hotkeys.toggle_system_proxy",
-            &inputs.hotkey_toggle_system_proxy,
-            HotkeyAction::ToggleSystemProxy,
-        );
-        let f_toggle_tun = build_hotkey_field(
-            "settings-hotkey-toggle-tun",
-            "settings.hotkeys.toggle_tun",
-            &inputs.hotkey_toggle_tun,
-            HotkeyAction::ToggleTun,
-        );
-        let f_cycle_mode = build_hotkey_field(
-            "settings-hotkey-cycle-proxy-mode",
-            "settings.hotkeys.cycle_proxy_mode",
-            &inputs.hotkey_cycle_proxy_mode,
-            HotkeyAction::CycleProxyMode,
-        );
-        let f_restart_kernel = build_hotkey_field(
-            "settings-hotkey-restart-kernel",
-            "settings.hotkeys.restart_kernel",
-            &inputs.hotkey_restart_kernel,
-            HotkeyAction::RestartKernel,
-        );
+            let mut shortcut_pill = div()
+                .id(SharedString::from(format!("settings-hotkey-pill-{slug}")))
+                .min_w(px(176.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM);
+
+            if is_recording {
+                let key_view = cx.weak_entity();
+                shortcut_pill = shortcut_pill
+                    .track_focus(&recorder_focus)
+                    .key_context(HOTKEY_RECORDER_KEY_CONTEXT)
+                    .bg(tokens.primary_container)
+                    .border_color(tokens.primary)
+                    .text_color(tokens.on_primary_container)
+                    .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
+                        let _ = key_view.update(cx, |this, cx| {
+                            this.record_hotkey_keystroke(&ev.keystroke, cx);
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(rust_i18n::t!("settings.hotkeys.recording_prompt").into_owned());
+            } else if draft.is_empty() {
+                shortcut_pill = shortcut_pill
+                    .bg(tokens.surface_container_low)
+                    .border_color(tokens.outline_variant)
+                    .text_color(tokens.on_surface_variant)
+                    .child(rust_i18n::t!("settings.hotkeys.not_set").into_owned());
+            } else {
+                shortcut_pill = shortcut_pill
+                    .bg(tokens.surface_container_high)
+                    .border_color(tokens.outline_variant)
+                    .text_color(tokens.on_surface)
+                    .child(draft.clone());
+            }
+
+            let record_view = cx.weak_entity();
+            let record_btn = if is_recording {
+                Button::tonal(
+                    SharedString::from(format!("settings-hotkey-record-{slug}")),
+                    rust_i18n::t!("settings.hotkeys.cancel_record").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .leading_icon(symbol_icon(Symbol::CLOSE))
+                .on_activate(move |_, cx| {
+                    let _ = record_view.update(cx, |this, cx| {
+                        this.cancel_hotkey_recording(cx);
+                    });
+                })
+            } else {
+                Button::outlined(
+                    SharedString::from(format!("settings-hotkey-record-{slug}")),
+                    rust_i18n::t!("settings.hotkeys.record").into_owned(),
+                )
+                .size(ControlSize::ExtraSmall)
+                .leading_icon(symbol_icon(Symbol::KEYBOARD))
+                .disabled(self.general.hotkeys_saving)
+                .on_activate(move |window, cx| {
+                    let _ = record_view.update(cx, |this, cx| {
+                        this.start_hotkey_recording(action, window, cx);
+                    });
+                })
+            };
+
+            let clear_one_view = cx.weak_entity();
+            let clear_one_btn = Button::outlined(
+                SharedString::from(format!("settings-hotkey-clear-{slug}")),
+                rust_i18n::t!("settings.hotkeys.clear_one").into_owned(),
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(self.general.hotkeys_saving || (draft.is_empty() && !is_recording))
+            .on_activate(move |_, cx| {
+                let _ = clear_one_view.update(cx, |this, cx| {
+                    this.clear_hotkey_draft(action, cx);
+                });
+            });
+
+            let mut label_col = div()
+                .flex_1()
+                .min_w(px(160.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.on_surface)
+                        .child(label),
+                );
+            if let Some(err) = action_error {
+                label_col = label_col.child(div().text_xs().text_color(tokens.error).child(err));
+            }
+
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("settings-hotkey-row-{slug}")))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(tokens.surface_container_low)
+                    .border_1()
+                    .border_color(if is_recording {
+                        tokens.primary
+                    } else {
+                        tokens.outline_variant
+                    })
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(label_col)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(shortcut_pill)
+                            .child(record_btn)
+                            .child(clear_one_btn),
+                    ),
+            );
+        }
 
         let apply_view = cx.weak_entity();
         let apply_btn = Button::filled(
@@ -970,26 +1209,7 @@ impl SettingsView {
             });
         });
 
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().flex_1().min_w(px(220.0)).child(f_toggle_window))
-                    .child(div().flex_1().min_w(px(220.0)).child(f_toggle_sysproxy)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(12.0))
-                    .child(div().flex_1().min_w(px(220.0)).child(f_toggle_tun))
-                    .child(div().flex_1().min_w(px(220.0)).child(f_cycle_mode)),
-            )
-            .child(div().w(px(300.0)).max_w_full().child(f_restart_kernel));
+        card = card.child(rows);
 
         if let Some(err) = self.general.hotkeys_form_error.as_ref() {
             card = card.child(
@@ -1009,5 +1229,95 @@ impl SettingsView {
                 .child(apply_btn)
                 .child(clear_btn),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Modifiers;
+    use verve_core::sys::HotkeySpec;
+
+    fn ks(key: &str, control: bool, alt: bool, shift: bool, platform: bool) -> Keystroke {
+        Keystroke {
+            modifiers: Modifiers {
+                control,
+                alt,
+                shift,
+                platform,
+                function: false,
+            },
+            key: key.to_owned(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn formats_recorded_hotkeys_in_canonical_spec_order() {
+        let cases = [
+            (ks("v", true, false, true, false), Some("Ctrl+Shift+V")),
+            (ks("p", true, true, false, false), Some("Ctrl+Alt+P")),
+            (ks("f5", false, true, true, true), Some("Win+Alt+Shift+F5")),
+            (ks("1", true, false, false, false), Some("Ctrl+1")),
+            (
+                ks("space", true, true, false, false),
+                Some("Ctrl+Alt+Space"),
+            ),
+            (
+                ks("arrowup", true, false, true, false),
+                Some("Ctrl+Shift+Up"),
+            ),
+            (ks("-", true, true, false, false), Some("Ctrl+Alt+Minus")),
+        ];
+        for (input, expected) in cases {
+            let formatted = format_recorded_hotkey(&input);
+            assert_eq!(formatted.as_deref(), expected);
+            if let Some(ref s) = formatted {
+                assert!(
+                    HotkeySpec::parse(s).is_ok(),
+                    "formatted hotkey `{s}` must be accepted by HotkeySpec::parse"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_escape_standalone_modifiers_and_unmodified_keys() {
+        assert_eq!(
+            format_recorded_hotkey(&ks("escape", false, false, false, false)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("escape", true, false, false, false)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("control", true, false, false, false)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("shift", true, false, true, false)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("alt", false, true, false, false)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("platform", false, false, false, true)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("v", false, false, false, false)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("f1", false, false, false, false)),
+            None
+        );
+        assert_eq!(
+            format_recorded_hotkey(&ks("", true, false, false, false)),
+            None
+        );
     }
 }

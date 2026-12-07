@@ -1173,3 +1173,156 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_context(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(TestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-shortcuts"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let shell_cap = Rc::clone(&shell_ref);
+
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *shell_cap.borrow_mut() = Some(shell.clone());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+
+    let shell = shell_ref.borrow().clone().expect("shell captured");
+
+    // Initial render focuses AppShell.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
+        assert!(!shell.read(cx).is_sidebar_collapsed());
+    })
+    .unwrap();
+
+    // Ctrl+1..5 navigate across all 5 routes; Ctrl+B toggles sidebar collapse.
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.simulate_keystrokes("ctrl-2");
+    vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Proxies));
+
+    vcx.simulate_keystrokes("ctrl-3");
+    vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Profiles));
+
+    vcx.simulate_keystrokes("ctrl-4");
+    vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Activity));
+
+    vcx.simulate_keystrokes("ctrl-5");
+    vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Settings));
+
+    vcx.simulate_keystrokes("ctrl-1");
+    vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Overview));
+
+    vcx.simulate_keystrokes("ctrl-b");
+    vcx.read(|cx| assert!(shell.read(cx).is_sidebar_collapsed()));
+
+    vcx.simulate_keystrokes("ctrl-b");
+    vcx.read(|cx| assert!(!shell.read(cx).is_sidebar_collapsed()));
+
+    // Verify that when focus is inside an `Input` key context (such as a TextField or CodeEditor),
+    // shell shortcuts do NOT fire.
+    struct InputGuardView {
+        focus: gpui::FocusHandle,
+    }
+    impl Render for InputGuardView {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            use gpui::InteractiveElement as _;
+            div().track_focus(&self.focus).key_context("Input")
+        }
+    }
+
+    vcx.update(|window, cx| {
+        let guard_view = cx.new(|cx| InputGuardView {
+            focus: cx.focus_handle(),
+        });
+        let guard_focus = guard_view.read(cx).focus.clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        sheet_host.update(cx, |host, cx| {
+            host.open(
+                SideSheetSpec::new("Input Guard", guard_view.into()),
+                window,
+                cx,
+            );
+        });
+        window.focus(&guard_focus, cx);
+        let _ = window.draw(cx);
+    });
+
+    vcx.simulate_keystrokes("ctrl-2");
+    vcx.simulate_keystrokes("ctrl-b");
+    vcx.read(|cx| {
+        assert_eq!(
+            shell.read(cx).active_route(),
+            RouteId::Overview,
+            "Ctrl+2 must not hijack focus inside Input context"
+        );
+        assert!(
+            !shell.read(cx).is_sidebar_collapsed(),
+            "Ctrl+B must not hijack focus inside Input context"
+        );
+    });
+
+    // Clean shutdown.
+    vcx.update(|window, _| {
+        window.remove_window();
+    });
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

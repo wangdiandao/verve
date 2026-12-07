@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Global, IntoElement,
-    ParentElement, Render, Styled, Subscription, WeakEntity, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, img, px, size,
+    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Global,
+    InteractiveElement, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
+    Window, WindowAppearance, WindowBounds, WindowOptions, div, img, px, size,
 };
 use gpui_material::theme::LogicalEdges;
 use gpui_material::window_chrome::{
@@ -40,6 +40,10 @@ use crate::features::proxies::ProxiesView;
 use crate::features::settings::{SettingsCategory, SettingsView};
 use crate::shell::nav::{RouteId, route_registry, symbol_icon};
 use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::shortcuts::{
+    NavigateActivity, NavigateOverview, NavigateProfiles, NavigateProxies, NavigateSettings,
+    SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
+};
 use crate::shell::update_dialog::{
     AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update, verve_brand_icon,
 };
@@ -172,6 +176,7 @@ pub struct AppShell {
     modal_host: Entity<ModalDialogHost>,
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
+    focus_handle: FocusHandle,
     _telemetry_lease: UiTelemetryLease,
     _store_sub: Subscription,
     _rail_obs: Subscription,
@@ -186,6 +191,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        bind_shell_shortcuts(cx);
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         window.on_window_should_close(cx, |window, cx| {
             // Persist the restore (windowed) size, not the maximized/fullscreen viewport, so the
             // next launch never opens as a giant "windowed" window.
@@ -227,6 +236,7 @@ impl AppShell {
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
+        let weak_shell_proxy = weak_shell.clone();
         cx.set_global(ActiveAppShell(weak_shell.clone()));
         let shell_handle = ShellHandle::new(
             sheet_host.downgrade(),
@@ -235,6 +245,11 @@ impl AppShell {
             move |route, window, cx| {
                 let _ = weak_shell.update(cx, |shell, cx| {
                     shell.navigate(route, window, cx);
+                });
+            },
+            move |group_name, window, cx| {
+                let _ = weak_shell_proxy.update(cx, |shell, cx| {
+                    shell.navigate_to_proxy_group(group_name, window, cx);
                 });
             },
         );
@@ -336,6 +351,7 @@ impl AppShell {
             modal_host,
             snackbar_host,
             shell_handle,
+            focus_handle,
             _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
             _rail_obs: rail_obs,
@@ -428,6 +444,51 @@ impl AppShell {
         self.active_view =
             Self::build_route_view(route, &self.store, &self.commands, &self.shell_handle, cx);
         cx.notify();
+    }
+
+    /// Navigates to [`RouteId::Proxies`] and expands, highlights, and scrolls to `group_name`.
+    pub fn navigate_to_proxy_group(
+        &mut self,
+        group_name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group_name = group_name.into();
+        self.sheet_host.update(cx, |host, cx| {
+            host.close(window, cx);
+        });
+        if self.active_route != RouteId::Proxies {
+            self.active_route = RouteId::Proxies;
+            self.active_view = Self::build_route_view(
+                RouteId::Proxies,
+                &self.store,
+                &self.commands,
+                &self.shell_handle,
+                cx,
+            );
+        }
+        if let ActiveRouteView::Proxies(view) = &self.active_view {
+            view.update(cx, |proxies, cx| {
+                proxies.focus_group(&group_name, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Returns the active [`ProxiesView`] entity when mounted on [`RouteId::Proxies`].
+    pub fn active_proxies_view(&self) -> Option<Entity<ProxiesView>> {
+        match &self.active_view {
+            ActiveRouteView::Proxies(view) => Some(view.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns the active [`ActivityView`] entity when mounted on [`RouteId::Activity`].
+    pub fn active_activity_view(&self) -> Option<Entity<ActivityView>> {
+        match &self.active_view {
+            ActiveRouteView::Activity(view) => Some(view.clone()),
+            _ => None,
+        }
     }
 
     /// Navigates to [`RouteId::Settings`] and selects `category`.
@@ -551,6 +612,11 @@ impl AppShell {
             })
             .detach();
         true
+    }
+
+    /// Returns the root [`FocusHandle`] for this [`AppShell`] window.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     /// Returns the shell capability handle passed to feature slices.
@@ -977,6 +1043,36 @@ pub fn resolve_runtime_alert_message(runtime: &RuntimeSlice) -> Option<String> {
     err.map(str::to_owned)
 }
 
+/// Resolves the tooltip text attached to the `TitleBar` kernel health pill, including any
+/// active runtime error, geo-data failure, previous-revision fallback notice, or kernel version.
+#[must_use]
+pub fn resolve_health_tooltip(runtime: &RuntimeSlice) -> Option<String> {
+    let geo_failure = match &runtime.geo_data {
+        GeoDataState::Failed { message } if !runtime.kernel_running => Some(message.clone()),
+        _ => None,
+    };
+    let previous_revision = runtime
+        .running_previous_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(|reason| {
+            rust_i18n::t!("shell.health.previous_revision_tooltip", reason = reason).into_owned()
+        });
+    let primary = resolve_runtime_alert_message(runtime).or(geo_failure);
+    match (primary, previous_revision) {
+        (Some(msg), Some(prev)) => Some(format!("{msg}\n{prev}")),
+        (Some(msg), None) => Some(msg),
+        (None, Some(prev)) => Some(prev),
+        (None, None) => runtime
+            .kernel_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
+    }
+}
+
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
@@ -1004,20 +1100,7 @@ impl Render for AppShell {
         let (health_state, health_label) = resolve_health_indicator(&runtime);
 
         let health_pill = HealthIndicator::new(health_state).label(health_label);
-        let geo_failure = match &runtime.geo_data {
-            GeoDataState::Failed { message } if !runtime.kernel_running => Some(message.clone()),
-            _ => None,
-        };
-        let health_tooltip = resolve_runtime_alert_message(&runtime)
-            .or(geo_failure)
-            .or_else(|| {
-                runtime
-                    .kernel_version
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-            });
+        let health_tooltip = resolve_health_tooltip(&runtime);
         let health_widget = match health_tooltip {
             Some(tip) => {
                 Tooltip::plain("verve-health-tooltip", health_pill, tip).into_any_element()
@@ -1083,6 +1166,26 @@ impl Render for AppShell {
 
         div()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .key_context(SHELL_KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &NavigateOverview, window, cx| {
+                this.navigate(RouteId::Overview, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateProxies, window, cx| {
+                this.navigate(RouteId::Proxies, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateProfiles, window, cx| {
+                this.navigate(RouteId::Profiles, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateActivity, window, cx| {
+                this.navigate(RouteId::Activity, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateSettings, window, cx| {
+                this.navigate(RouteId::Settings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
             .flex()
             .flex_col()
             .bg(tokens.surface)

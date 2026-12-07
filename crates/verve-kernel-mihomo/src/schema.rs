@@ -5,9 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use verve_kernel::{
-    ConnectionInfo, KernelError, LogEntry, LogLevel, MemorySample, ProxyGroup, ProxyGroupKind,
-    ProxyMode, ProxyNode, ProxyProviderInfo, ProxyTopology, RuleEntry, RuleProviderInfo,
-    RuleSnapshot, TelemetryEvent, TelemetryKind, TrafficSample,
+    ConnectionInfo, DnsAnswer, DnsQueryResult, KernelError, LogEntry, LogLevel, MemorySample,
+    ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode, ProxyProviderInfo, ProxyTopology, RuleEntry,
+    RuleProviderInfo, RuleSnapshot, TelemetryEvent, TelemetryKind, TrafficSample,
 };
 
 fn default_true() -> bool {
@@ -58,6 +58,53 @@ pub(crate) struct SelectProxyRequest<'a> {
 #[derive(Debug, Deserialize)]
 pub(crate) struct DelayResponse {
     pub(crate) delay: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DnsQueryResponse {
+    #[serde(rename = "Status", alias = "status", default)]
+    status: u32,
+    #[serde(rename = "Answer", alias = "answer", default)]
+    answer: Option<Vec<RawDnsAnswer>>,
+    #[serde(rename = "Comment", alias = "comment", default)]
+    comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDnsAnswer {
+    #[serde(default)]
+    name: String,
+    #[serde(rename = "type", default)]
+    record_type: u16,
+    #[serde(rename = "TTL", alias = "ttl", default)]
+    ttl: u32,
+    #[serde(default)]
+    data: String,
+}
+
+impl DnsQueryResponse {
+    pub(crate) fn into_dns_query_result(self) -> DnsQueryResult {
+        let answers = self
+            .answer
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| DnsAnswer {
+                name: entry.name,
+                record_type: entry.record_type,
+                ttl: entry.ttl,
+                data: entry.data,
+            })
+            .collect();
+        let comment = self
+            .comment
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        DnsQueryResult {
+            status: self.status,
+            answers,
+            comment,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1038,5 +1085,40 @@ mod tests {
         assert_eq!(providers[1].subscription_download, Some(200));
         assert_eq!(providers[1].subscription_total, Some(10000));
         assert_eq!(providers[1].subscription_expire, Some(1_900_000_000));
+    }
+
+    #[test]
+    fn parses_dns_query_response_with_answers_and_empty_nxdomain() {
+        let json = r#"{
+            "Status": 0,
+            "TC": false,
+            "RD": true,
+            "RA": true,
+            "Answer": [
+                {"name": "example.com.", "type": 1, "TTL": 300, "data": "93.184.216.34"},
+                {"name": "example.com.", "type": 28, "TTL": 120, "data": "2606:2800:220:1:248:1893:25c8:1946"}
+            ],
+            "Comment": "  resolved via DoH  "
+        }"#;
+        let parsed: DnsQueryResponse = serde_json::from_str(json).expect("valid DNS query JSON");
+        let result = parsed.into_dns_query_result();
+        assert_eq!(result.status, 0);
+        assert_eq!(result.status_label(), "NOERROR");
+        assert_eq!(result.comment.as_deref(), Some("resolved via DoH"));
+        assert_eq!(result.answers.len(), 2);
+        assert_eq!(result.answers[0].name, "example.com.");
+        assert_eq!(result.answers[0].record_type, 1);
+        assert_eq!(result.answers[0].record_type_label(), "A");
+        assert_eq!(result.answers[0].ttl, 300);
+        assert_eq!(result.answers[0].data, "93.184.216.34");
+        assert_eq!(result.answers[1].record_type_label(), "AAAA");
+
+        let nxdomain: DnsQueryResponse = serde_json::from_str(r#"{"Status": 3, "Answer": null}"#)
+            .expect("NXDOMAIN with null Answer must deserialize");
+        let nx = nxdomain.into_dns_query_result();
+        assert_eq!(nx.status, 3);
+        assert_eq!(nx.status_label(), "NXDOMAIN");
+        assert!(nx.answers.is_empty());
+        assert_eq!(nx.comment, None);
     }
 }

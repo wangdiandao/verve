@@ -71,7 +71,7 @@ pub use updater::{
     UpdateInstaller, UpdateProgress, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller,
     is_newer_semver, normalize_version_tag, parse_sha256_manifest, select_windows_nsis_asset,
 };
-pub use verve_kernel::ClosedConnectionInfo;
+pub use verve_kernel::{ClosedConnectionInfo, DnsAnswer, DnsQueryResult};
 pub use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 pub use {
     verve_compiler as compiler, verve_config as config, verve_kernel as kernel,

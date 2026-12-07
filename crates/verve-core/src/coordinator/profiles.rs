@@ -1054,7 +1054,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         &mut self,
         profile_id: &str,
     ) -> Result<CommittedConfig, CoreError> {
-        let (profile, committed) = self.compile_and_commit_profile(profile_id).await?;
+        let (profile, committed) = match self.compile_and_commit_profile(profile_id).await {
+            Ok(res) => res,
+            Err(err) => {
+                if self.supervisor.is_running() {
+                    self.set_running_previous_revision(err.to_string());
+                }
+                return Err(err);
+            }
+        };
 
         if self.supervisor.is_running() {
             self.reload_or_rollback_active(&committed).await?;

@@ -9,7 +9,7 @@ use verve_core::compiler::StageTrial;
 use verve_core::config::{
     DnsConfig, ExternalControllerConfig, HotkeysConfig, ProfileEntry, TunConfig, WebDavConfig,
 };
-use verve_core::kernel::{ProviderKind, ProxyMode};
+use verve_core::kernel::{DnsQueryResult, ProviderKind, ProxyMode};
 use verve_core::sync::BackupMeta;
 use verve_core::sys::HotkeySyncReport;
 use verve_core::{
@@ -750,6 +750,13 @@ impl CommandDispatcher {
             .await
     }
 
+    /// Removes a declarative quick rule on Tokio and awaits completion.
+    pub async fn request_remove_quick_rule(&self, rule: String) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.remove_quick_rule(rule).await })
+            .await
+    }
+
     /// Updates kernel behavior settings (`log_level`, `unified_delay`, `auto_close_connections`,
     /// default delay probe URL and timeout).
     pub fn update_kernel_settings(
@@ -819,6 +826,33 @@ impl CommandDispatcher {
     pub async fn request_update_geodata(&self) -> Result<(), CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.update_geodata().await })
+            .await
+    }
+
+    /// Resolves `name` for DNS record type `record_type` through the running kernel and awaits the result.
+    pub async fn request_query_dns(
+        &self,
+        name: impl Into<String>,
+        record_type: impl Into<String>,
+    ) -> Result<DnsQueryResult, CoreError> {
+        let bus = self.bus.clone();
+        let name = name.into();
+        let record_type = record_type.into();
+        self.call_on_tokio(async move { bus.query_dns(name, record_type).await })
+            .await
+    }
+
+    /// Clears the running kernel's FakeIP address mapping cache and awaits completion.
+    pub async fn request_flush_fakeip_cache(&self) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.flush_fakeip_cache().await })
+            .await
+    }
+
+    /// Clears the running kernel's DNS response cache and awaits completion.
+    pub async fn request_flush_dns_cache(&self) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.flush_dns_cache().await })
             .await
     }
 

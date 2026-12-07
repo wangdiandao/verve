@@ -189,6 +189,11 @@ pub struct RuntimeSlice {
     /// First-start geo database download progress or failure.
     #[serde(default)]
     pub geo_data: GeoDataState,
+    /// Non-`None` when live reload or compilation failed while the kernel was running, so the
+    /// kernel fell back to (or kept) the previous valid configuration (`last_known_good.yaml`).
+    /// Cleared on the next successful config apply, kernel start/restart, or stop.
+    #[serde(default)]
+    pub running_previous_revision: Option<String>,
     /// Most recent runtime/lifecycle error message, if any.
     pub last_error: Option<String>,
 }
@@ -222,6 +227,7 @@ impl Default for RuntimeSlice {
             kernel_recovery: KernelRecoveryState::Idle,
             sysproxy_guard_paused: false,
             geo_data: GeoDataState::Idle,
+            running_previous_revision: None,
             last_error: None,
         }
     }

@@ -14,6 +14,12 @@ use verve_ui_kit::theme_tokens;
 
 use super::nav::RouteId;
 
+/// Callback invoked before a user-initiated close of a [`SideSheetHost`].
+///
+/// Return `true` to allow the sheet to close immediately, or `false` to keep the sheet open
+/// (for example while presenting a confirmation dialog that will later call [`ShellHandle::close_sheet`]).
+pub type BeforeCloseGuard = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
 /// Descriptor submitted by any feature module to present a right-hand slide-over [`Sheet`].
 #[derive(Clone)]
 pub struct SideSheetSpec {
@@ -23,6 +29,8 @@ pub struct SideSheetSpec {
     pub view: AnyView,
     /// Optional width override in logical pixels (defaults to `380px`).
     pub width: Option<Pixels>,
+    /// Optional guard consulted before closing via Close button, scrim click, or `Escape`.
+    pub before_close: Option<BeforeCloseGuard>,
 }
 
 impl SideSheetSpec {
@@ -32,12 +40,19 @@ impl SideSheetSpec {
             title: title.into(),
             view,
             width: None,
+            before_close: None,
         }
     }
 
     /// Sets an explicit sheet width in logical pixels.
     pub fn width(mut self, width: Pixels) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Installs a guard consulted before user-initiated dismissal (Close button, scrim, `Escape`).
+    pub fn before_close(mut self, guard: impl Fn(&mut Window, &mut App) -> bool + 'static) -> Self {
+        self.before_close = Some(Rc::new(guard));
         self
     }
 }
@@ -47,6 +62,9 @@ pub type ConfirmCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Callback invoked when a feature slice requests shell route navigation.
 pub type NavigateCallback = Rc<dyn Fn(RouteId, &mut Window, &mut App)>;
+
+/// Callback invoked when a feature slice requests navigating to Proxies and focusing a group.
+pub type NavigateProxyGroupCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// Descriptor submitted by any feature module to present a lightweight confirmation [`Dialog`].
 #[derive(Clone)]
@@ -127,13 +145,40 @@ impl SideSheetHost {
         cx.notify();
     }
 
-    /// Programmatically closes the active side sheet and drops its view.
+    /// Programmatically closes the active side sheet and drops its view, bypassing any
+    /// [`SideSheetSpec::before_close`] guard.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog_state.update(cx, |state, cx| {
             state.close(window, cx);
         });
         self.active = None;
         cx.notify();
+    }
+
+    /// Requests a user-initiated close (Close button, scrim click, or `Escape`), consulting any
+    /// configured [`SideSheetSpec::before_close`] guard before closing.
+    ///
+    /// Returns `true` if the sheet closed, or `false` if the guard intercepted the dismissal.
+    pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let guard = self
+            .active
+            .as_ref()
+            .and_then(|spec| spec.before_close.clone());
+        if let Some(guard) = guard
+            && !guard(window, cx)
+        {
+            // `gpui_material::Sheet` closes `dialog_state` before invoking `on_closed`;
+            // re-open it so the sheet remains mounted while the guard (e.g. ConfirmDialog) runs.
+            if !self.dialog_state.read(cx).is_open() {
+                self.dialog_state.update(cx, |state, cx| {
+                    state.open(window, cx);
+                });
+            }
+            cx.notify();
+            return false;
+        }
+        self.close(window, cx);
+        true
     }
 
     /// Returns `true` when a side sheet is currently open.
@@ -177,7 +222,7 @@ impl Render for SideSheetHost {
         .close_label(rust_i18n::t!("shell.close_sheet").into_owned())
         .on_closed(move |_, window, cx| {
             let _ = weak_close.update(cx, |host, cx| {
-                host.close(window, cx);
+                host.request_close(window, cx);
             });
         });
 
@@ -186,7 +231,9 @@ impl Render for SideSheetHost {
             .track_focus(&self.focus_handle)
             .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                    let _ = weak_key.update(cx, |host, cx| host.close(window, cx));
+                    let _ = weak_key.update(cx, |host, cx| {
+                        host.request_close(window, cx);
+                    });
                     cx.stop_propagation();
                 }
             })
@@ -202,7 +249,9 @@ impl Render for SideSheetHost {
                     .inset_0()
                     .bg(gpui::black().opacity(if tokens.is_dark { 0.45 } else { 0.28 }))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        let _ = weak_scrim.update(cx, |host, cx| host.close(window, cx));
+                        let _ = weak_scrim.update(cx, |host, cx| {
+                            host.request_close(window, cx);
+                        });
                     }),
             )
             .child(div().relative().h_full().flex_none().occlude().child(sheet))
@@ -382,6 +431,7 @@ pub struct ShellHandle {
     confirm_host: WeakEntity<ConfirmDialogHost>,
     modal_host: WeakEntity<ModalDialogHost>,
     on_navigate: NavigateCallback,
+    on_navigate_proxy_group: NavigateProxyGroupCallback,
 }
 
 impl ShellHandle {
@@ -390,12 +440,14 @@ impl ShellHandle {
         confirm_host: WeakEntity<ConfirmDialogHost>,
         modal_host: WeakEntity<ModalDialogHost>,
         on_navigate: impl Fn(RouteId, &mut Window, &mut App) + 'static,
+        on_navigate_proxy_group: impl Fn(String, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             sheet_host,
             confirm_host,
             modal_host,
             on_navigate: Rc::new(on_navigate),
+            on_navigate_proxy_group: Rc::new(on_navigate_proxy_group),
         }
     }
 
@@ -406,11 +458,38 @@ impl ShellHandle {
         });
     }
 
-    /// Closes the currently open side sheet, if any.
+    /// Closes the currently open side sheet, if any, bypassing any `before_close` guard.
     pub fn close_sheet(&self, window: &mut Window, cx: &mut App) {
         let _ = self.sheet_host.update(cx, |host, cx| {
             host.close(window, cx);
         });
+    }
+
+    /// Requests a guarded close of the currently open side sheet, consulting its `before_close`
+    /// hook if configured. Returns `true` when the sheet closed.
+    pub fn request_close_sheet(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.sheet_host
+            .update(cx, |host, cx| host.request_close(window, cx))
+            .unwrap_or(false)
+    }
+
+    /// Opens the standard destructive "Discard unsaved changes?" confirmation dialog that closes
+    /// the active side sheet when confirmed.
+    pub fn confirm_discard_unsaved_sheet(&self, window: &mut Window, cx: &mut App) {
+        let shell_close = self.clone();
+        self.open_confirm(
+            ConfirmDialogSpec::new(
+                rust_i18n::t!("common.unsaved_changes.title").into_owned(),
+                rust_i18n::t!("common.unsaved_changes.description").into_owned(),
+                rust_i18n::t!("common.unsaved_changes.discard").into_owned(),
+                move |window, cx| {
+                    shell_close.close_sheet(window, cx);
+                },
+            )
+            .destructive(true),
+            window,
+            cx,
+        );
     }
 
     /// Opens a confirmation dialog inside the shell's [`ConfirmDialogHost`].
@@ -444,5 +523,15 @@ impl ShellHandle {
     /// Navigates the main window to `route`.
     pub fn navigate(&self, route: RouteId, window: &mut Window, cx: &mut App) {
         (self.on_navigate)(route, window, cx);
+    }
+
+    /// Navigates the main window to [`RouteId::Proxies`] and focuses/highlights `group_name`.
+    pub fn navigate_to_proxy_group(
+        &self,
+        group_name: impl Into<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        (self.on_navigate_proxy_group)(group_name.into(), window, cx);
     }
 }

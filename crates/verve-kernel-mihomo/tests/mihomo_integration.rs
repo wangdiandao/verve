@@ -80,6 +80,9 @@ struct MockState {
     reloaded_paths: Vec<String>,
     updated_providers: Vec<(String, String)>,
     closed_connections: Vec<Option<String>>,
+    dns_queries: Vec<String>,
+    fakeip_flushes: usize,
+    dns_flushes: usize,
     include_rule_providers: bool,
     requests: Vec<(String, String, Option<String>)>,
 }
@@ -288,6 +291,22 @@ async fn handle_http_request(
                 .expect("lock")
                 .closed_connections
                 .push(Some("conn 1/abc".into()));
+            (StatusCode::NO_CONTENT, String::new())
+        }
+        ("GET", pq) if pq.starts_with("/dns/query?") => {
+            state.lock().expect("lock").dns_queries.push(pq.to_string());
+            (
+                StatusCode::OK,
+                r#"{"Status":0,"Answer":[{"name":"example.com.","type":1,"TTL":300,"data":"93.184.216.34"}]}"#
+                    .into(),
+            )
+        }
+        ("POST", "/cache/fakeip/flush") => {
+            state.lock().expect("lock").fakeip_flushes += 1;
+            (StatusCode::NO_CONTENT, String::new())
+        }
+        ("POST", "/cache/dns/flush") => {
+            state.lock().expect("lock").dns_flushes += 1;
             (StatusCode::NO_CONTENT, String::new())
         }
         _ => (
@@ -603,6 +622,40 @@ async fn mock_ipc_rest_control_plane_round_trip() {
         state.lock().expect("lock").unfixed_groups,
         vec!["Proxy 节点".to_string()]
     );
+
+    let dns_result = kernel
+        .query_dns("example.com", "A")
+        .await
+        .expect("query_dns succeeds");
+    assert_eq!(dns_result.status, 0);
+    assert_eq!(dns_result.answers.len(), 1);
+    assert_eq!(dns_result.answers[0].name, "example.com.");
+    assert_eq!(dns_result.answers[0].record_type, 1);
+    assert_eq!(dns_result.answers[0].ttl, 300);
+    assert_eq!(dns_result.answers[0].data, "93.184.216.34");
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .dns_queries
+            .iter()
+            .any(|pq| pq == "/dns/query?name=example%2Ecom&type=A"
+                || pq == "/dns/query?name=example.com&type=A")
+    );
+
+    kernel
+        .flush_fakeip_cache()
+        .await
+        .expect("flush_fakeip_cache succeeds");
+    kernel
+        .flush_dns_cache()
+        .await
+        .expect("flush_dns_cache succeeds");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.fakeip_flushes, 1);
+        assert_eq!(guard.dns_flushes, 1);
+    }
 
     // Dynamic secret rotation: wrong secret gets 401, restoring matching secret succeeds again.
     kernel.set_secret(Some("wrong-secret".into()));

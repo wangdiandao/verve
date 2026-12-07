@@ -936,6 +936,29 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::General, cx));
         let _ = window.draw(cx);
 
+        // Live hotkey recorder: start -> Escape cancels -> start -> capture Ctrl+Shift+V -> clear
+        settings_view.update(cx, |v, cx| {
+            use verve_core::sys::HotkeyAction;
+            v.start_hotkey_recording(HotkeyAction::ToggleWindow, window, cx);
+            assert_eq!(
+                v.recording_hotkey_action(),
+                Some(HotkeyAction::ToggleWindow)
+            );
+            let esc = gpui::Keystroke::parse("escape").unwrap();
+            assert!(v.record_hotkey_keystroke(&esc, cx));
+            assert_eq!(v.recording_hotkey_action(), None);
+            assert_eq!(v.hotkey_draft(HotkeyAction::ToggleWindow), "");
+
+            v.start_hotkey_recording(HotkeyAction::ToggleWindow, window, cx);
+            let combo = gpui::Keystroke::parse("ctrl-shift-v").unwrap();
+            assert!(v.record_hotkey_keystroke(&combo, cx));
+            assert_eq!(v.recording_hotkey_action(), None);
+            assert_eq!(v.hotkey_draft(HotkeyAction::ToggleWindow), "Ctrl+Shift+V");
+
+            v.clear_hotkey_draft(HotkeyAction::ToggleWindow, cx);
+            assert_eq!(v.hotkey_draft(HotkeyAction::ToggleWindow), "");
+        });
+
         // Duplicate shortcuts rejected before hitting backend
         settings_view.update(cx, |v, cx| {
             v.set_hotkey_inputs("Ctrl+Alt+V", "Ctrl+Alt+V", "", "", "", window, cx);

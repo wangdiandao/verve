@@ -199,6 +199,7 @@ pub struct OverrideWorkbenchSheet {
     pub(super) store: Entity<UiStore>,
     pub(super) commands: CommandDispatcher,
     editor_state: Entity<EditorState>,
+    saved_content: String,
     load_generation: u64,
     pub(super) loading: bool,
     pub(super) busy: bool,
@@ -295,6 +296,7 @@ impl OverrideWorkbenchSheet {
             store,
             commands,
             editor_state,
+            saved_content: String::new(),
             load_generation: 0,
             loading: false,
             busy: false,
@@ -374,6 +376,15 @@ impl OverrideWorkbenchSheet {
         self.editor_state.read(cx).value().to_string()
     }
 
+    /// Returns `true` when the active editable tab has unsaved edits relative to the last loaded
+    /// or saved content.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        if self.loading || self.active_tab.is_readonly() {
+            return false;
+        }
+        self.editor_text(cx) != self.saved_content
+    }
+
     /// Replaces the current editor buffer programmatically (for editable tabs).
     pub fn set_editor_text(
         &mut self,
@@ -403,6 +414,7 @@ impl OverrideWorkbenchSheet {
             return;
         }
         self.active_tab = normalized;
+        self.saved_content.clear();
         self.load_error = None;
         self.large_file_mode = false;
         self.trial = None;
@@ -482,6 +494,7 @@ impl OverrideWorkbenchSheet {
         }
         let target = self.active_tab.override_target(&self.scope);
         let text = self.editor_text(cx);
+        let saved_text = text.clone();
         let generation = self.load_generation;
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
@@ -502,6 +515,7 @@ impl OverrideWorkbenchSheet {
                                 this.warnings = report.warnings.clone();
                                 this.console_logs = report.logs.clone();
                                 if this.load_generation == generation {
+                                    this.saved_content = saved_text;
                                     if report.diagnostics.is_empty() {
                                         clear_diagnostics(&this.editor_state, cx);
                                     } else {
@@ -783,6 +797,7 @@ impl OverrideWorkbenchSheet {
                         this.loading = false;
                         match result {
                             Ok(content) => {
+                                this.saved_content = content.clone();
                                 this.large_file_mode = is_large_document(&content);
                                 if this.large_file_mode {
                                     this.soft_wrap = false;
