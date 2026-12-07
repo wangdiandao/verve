@@ -434,8 +434,13 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     })
     .expect("sort mode transitions must draw cleanly");
 
-    // 6. Test global search filtering (partial match + zero-match empty state + clear search).
+    // 6. Test toggleable pill search bar + global search filtering (partial match + zero-match empty state + clear search).
     cx.update_window(window.into(), |_, window, cx| {
+        assert!(!view.read(cx).is_search_open());
+        view.update(cx, |v, cx| v.toggle_search_open(window, cx));
+        assert!(view.read(cx).is_search_open());
+        let _ = window.draw(cx);
+
         view.update(cx, |v, cx| v.set_search_query("trojan", window, cx));
         assert_eq!(view.read(cx).search_query(), "trojan");
         let _ = window.draw(cx);
@@ -446,11 +451,62 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         });
         let _ = window.draw(cx);
 
-        view.update(cx, |v, cx| v.clear_search(window, cx));
+        view.update(cx, |v, cx| v.toggle_search_open(window, cx));
+        assert!(!view.read(cx).is_search_open());
         assert!(view.read(cx).search_query().is_empty());
         let _ = window.draw(cx);
     })
     .expect("search filtering & empty state must draw cleanly");
+
+    // 6b. Test group-chip jump (`focus_group`), dock-level sort-all, and simultaneous MorphLoader
+    //     rendering across overlapping nodes in multiple groups (zero GPUI element ID collisions).
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(view.update(cx, |v, cx| v.focus_group("Streaming", window, cx)));
+        assert_eq!(view.read(cx).highlighted_group(), Some("Streaming"));
+        view.update(cx, |v, cx| {
+            v.set_all_visible_sort_mode(ProxySortMode::Latency, cx)
+        });
+        assert_eq!(
+            view.read(cx).group_sort_mode("Streaming"),
+            ProxySortMode::Latency
+        );
+        let _ = window.draw(cx);
+
+        view.update(cx, |v, cx| {
+            v.set_all_visible_sort_mode(ProxySortMode::Default, cx)
+        });
+        let _ = window.draw(cx);
+    })
+    .expect("group chip focus and dock sort-all must draw cleanly");
+
+    snapshots.publish_proxies(|p| {
+        p.delay_testing.insert("hk-01".to_owned());
+        if let Some(auto_group) = p.groups.iter_mut().find(|g| g.name == "Auto") {
+            auto_group.fixed = Some("hk-01".to_owned());
+        }
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore reflects delay_testing on overlapping node hk-01",
+        |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.contains("hk-01")),
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .expect("active MorphLoader and pinned badge across multi-group tiles must draw cleanly");
+    snapshots.publish_proxies(|p| {
+        p.delay_testing.remove("hk-01");
+        if let Some(auto_group) = p.groups.iter_mut().find(|g| g.name == "Auto") {
+            auto_group.fixed = None;
+        }
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore clears delay_testing on hk-01",
+        |cx| cx.read(|cx| !store.read(cx).proxies().delay_testing.contains("hk-01")),
+    );
 
     // 7. Test locate-selected: collapses group + hides selected node via search, then locates it.
     cx.update_window(window.into(), |_, window, cx| {
@@ -806,29 +862,29 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
     .expect("expand provider node list draw must succeed");
 
     // 3b. Mark a provider node as currently delay-testing and verify ProxyProvidersSheet draws cleanly
-    // with the pending LatencyBadge testing indicator.
+    // with the MorphLoader indicator on both the provider header and expanded node row.
     snapshots.publish_proxies(|p| {
-        p.delay_testing.insert("HK-01".to_owned());
+        p.delay_testing.insert("hk-01".to_owned());
     });
     wait_until(
         cx,
         Duration::from_secs(2),
-        "UiStore reflects delay_testing for provider node HK-01",
-        |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.contains("HK-01")),
+        "UiStore reflects delay_testing for provider node hk-01",
+        |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.contains("hk-01")),
     );
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
     })
-    .expect("provider sheet with active delay_testing badge must draw cleanly");
+    .expect("provider sheet with active delay_testing MorphLoader must draw cleanly");
 
     snapshots.publish_proxies(|p| {
-        p.delay_testing.remove("HK-01");
+        p.delay_testing.remove("hk-01");
     });
     wait_until(
         cx,
         Duration::from_secs(2),
-        "UiStore clears delay_testing for provider node HK-01",
-        |cx| cx.read(|cx| !store.read(cx).proxies().delay_testing.contains("HK-01")),
+        "UiStore clears delay_testing for provider node hk-01",
+        |cx| cx.read(|cx| !store.read(cx).proxies().delay_testing.contains("hk-01")),
     );
     cx.update_window(window.into(), |_, window, cx| {
         sheet.update(cx, |s, cx| s.toggle_provider_expanded("airport-main", cx));

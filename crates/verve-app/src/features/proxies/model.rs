@@ -223,15 +223,15 @@ pub enum ProxyListRow {
 }
 
 /// Height in pixels of a [`ProxyListRow::Gap`] row.
-pub const PROXY_GAP_ROW_HEIGHT: f32 = 12.0;
+pub const PROXY_GAP_ROW_HEIGHT: f32 = 16.0;
 /// Height in pixels of a [`ProxyListRow::Header`] row.
-pub const PROXY_HEADER_ROW_HEIGHT: f32 = 52.0;
+pub const PROXY_HEADER_ROW_HEIGHT: f32 = 60.0;
 /// Height in pixels of a node card.
-pub const PROXY_NODE_CARD_HEIGHT: f32 = 66.0;
+pub const PROXY_NODE_CARD_HEIGHT: f32 = 82.0;
 /// Height in pixels of a [`ProxyListRow::Nodes`] row (card plus spacing below it).
-pub const PROXY_NODE_ROW_HEIGHT: f32 = PROXY_NODE_CARD_HEIGHT + 8.0;
+pub const PROXY_NODE_ROW_HEIGHT: f32 = PROXY_NODE_CARD_HEIGHT + 10.0;
 /// Extra bottom padding of the row that closes a group card.
-pub const PROXY_CARD_BOTTOM_PADDING: f32 = 6.0;
+pub const PROXY_CARD_BOTTOM_PADDING: f32 = 12.0;
 
 impl ProxyListRow {
     /// Fixed pixel height of this row, required by the virtual list.
