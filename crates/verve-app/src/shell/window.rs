@@ -1,24 +1,29 @@
 //! Main desktop application window root ([`AppShell`]) implementing Concept C's
 //! Zero-Sidebar Top Expressive Navigation Bar shell.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
-    WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, div, img, px, size,
+    SharedString, SpringConfig, SpringState, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, canvas,
+    div, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt as _;
+use gpui_material::foundation::{animate, current_material_theme};
+use gpui_material::theme::{MotionKind, MotionScheme, MotionSpec, MotionSpeed};
 use gpui_material::window_chrome::{
     CaptionButtonLabels, CaptionButtons, ChromePlatform, DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING,
     title_bar_window_options_with_height,
 };
 use gpui_material::{
-    Banner, Button, ButtonVariant, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar,
-    SnackbarHost, SplitButton, Text, Tooltip,
+    Banner, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar, SnackbarHost, Text,
+    Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
@@ -28,8 +33,8 @@ use verve_core::{
     ServiceStatus,
 };
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, SoftBurstEmblem, apply_theme,
-    build_material_theme, theme_tokens,
+    AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState, VerveLogoMark,
+    apply_theme, build_material_theme, theme_tokens,
 };
 
 use crate::bridge::{
@@ -50,7 +55,7 @@ use crate::shell::shortcuts::{
     SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
 };
 use crate::shell::update_dialog::{
-    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update, verve_brand_icon,
+    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update,
 };
 
 const TITLE_BAR_HEIGHT_PX: f32 = 56.0;
@@ -60,9 +65,116 @@ const MIN_WINDOW_WIDTH_PX: f32 = 760.0;
 const MIN_WINDOW_HEIGHT_PX: f32 = 520.0;
 const MAX_WINDOW_WIDTH_PX: f32 = 3840.0;
 const MAX_WINDOW_HEIGHT_PX: f32 = 2160.0;
+const NARROW_CENTER_FALLBACK_PX: f32 = 820.0;
 const COMPACT_NAV_BREAKPOINT_PX: f32 = 840.0;
 const COMPACT_BRAND_BREAKPOINT_PX: f32 = 900.0;
 const COMPACT_SPLIT_BREAKPOINT_PX: f32 = 960.0;
+const PAGE_ENTER_LIFT_PX: f32 = 8.0;
+const SPRING_SETTLE_EPSILON: f32 = 0.002;
+
+#[derive(Default)]
+struct NavPillMetrics {
+    track_origin_x: Option<f32>,
+    tab_bounds: [Option<(f32, f32)>; 5],
+}
+
+impl NavPillMetrics {
+    fn active_rect(&self, index: usize) -> Option<(f32, f32)> {
+        let track_x = self.track_origin_x?;
+        let (tab_x, tab_w) = self.tab_bounds.get(index).copied().flatten()?;
+        if !tab_w.is_finite() || tab_w <= 0.0 {
+            return None;
+        }
+        Some(((tab_x - track_x).max(0.0), tab_w))
+    }
+}
+
+struct PageEnterTransition {
+    opacity: SpringState,
+    offset_y: SpringState,
+    updated_at: std::time::Instant,
+}
+
+impl PageEnterTransition {
+    fn start(now: std::time::Instant) -> Self {
+        Self {
+            opacity: SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            },
+            offset_y: SpringState {
+                position: PAGE_ENTER_LIFT_PX,
+                velocity: 0.0,
+            },
+            updated_at: now,
+        }
+    }
+
+    fn spring_config(spec: MotionSpec) -> Option<SpringConfig> {
+        let MotionSpec::Spring(spring) = spec else {
+            return None;
+        };
+        if !spring.stiffness.is_finite()
+            || spring.stiffness <= 0.0
+            || !spring.damping_ratio.is_finite()
+            || spring.damping_ratio < 0.0
+        {
+            return None;
+        }
+        let freq = spring.stiffness.sqrt();
+        Some(SpringConfig::new(
+            spring.stiffness,
+            2.0 * spring.damping_ratio * freq,
+            1.0,
+        ))
+    }
+
+    /// Steps both opacity (`0 -> 1`) and vertical lift (`8px -> 0px`) springs, returning
+    /// `(opacity, offset_y_px, still_running)`.
+    fn step(&mut self, scheme: MotionScheme, now: std::time::Instant) -> (f32, f32, bool) {
+        let dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .min(0.05);
+        self.updated_at = now;
+
+        let Some(opacity_cfg) =
+            Self::spring_config(scheme.spec(MotionKind::Effects, MotionSpeed::Default, false))
+        else {
+            return (1.0, 0.0, false);
+        };
+        let Some(offset_cfg) =
+            Self::spring_config(scheme.spec(MotionKind::Spatial, MotionSpeed::Fast, false))
+        else {
+            return (1.0, 0.0, false);
+        };
+
+        self.opacity = opacity_cfg.step(self.opacity, 1.0, dt);
+        self.offset_y = offset_cfg.step(self.offset_y, 0.0, dt);
+
+        let opacity_done = opacity_cfg.is_settled(self.opacity, 1.0, SPRING_SETTLE_EPSILON);
+        let offset_done = offset_cfg.is_settled(self.offset_y, 0.0, 0.05);
+        if opacity_done && offset_done {
+            (1.0, 0.0, false)
+        } else {
+            (
+                self.opacity.position.clamp(0.0, 1.0),
+                self.offset_y.position.clamp(0.0, PAGE_ENTER_LIFT_PX * 1.5),
+                true,
+            )
+        }
+    }
+}
+
+const fn route_index(route: RouteId) -> usize {
+    match route {
+        RouteId::Overview => 0,
+        RouteId::Proxies => 1,
+        RouteId::Profiles => 2,
+        RouteId::Activity => 3,
+        RouteId::Settings => 4,
+    }
+}
 
 /// Global storing the application data directory so [`AppShell`] can persist window geometry
 /// into `local.toml` on close without requiring backend command churn.
@@ -173,6 +285,8 @@ pub struct AppShell {
     active_route: RouteId,
     active_view: ActiveRouteView,
     compact_nav: bool,
+    nav_metrics: Rc<RefCell<NavPillMetrics>>,
+    page_transition: Option<PageEnterTransition>,
     dismissed_alert_key: Option<String>,
     alert_action_busy: bool,
     sheet_host: Entity<SideSheetHost>,
@@ -343,6 +457,8 @@ impl AppShell {
             active_route: initial_route,
             active_view,
             compact_nav: false,
+            nav_metrics: Rc::new(RefCell::new(NavPillMetrics::default())),
+            page_transition: None,
             dismissed_alert_key: None,
             alert_action_busy: false,
             sheet_host,
@@ -427,7 +543,16 @@ impl AppShell {
         self.active_route = route;
         self.active_view =
             Self::build_route_view(route, &self.store, &self.commands, &self.shell_handle, cx);
+        self.trigger_page_transition(window, cx);
         cx.notify();
+    }
+
+    fn trigger_page_transition(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if cx.reduce_motion() {
+            self.page_transition = None;
+        } else {
+            self.page_transition = Some(PageEnterTransition::start(cx.background_executor().now()));
+        }
     }
 
     /// Navigates to [`RouteId::Proxies`] and expands, highlights, and scrolls to `group_name`.
@@ -450,6 +575,7 @@ impl AppShell {
                 &self.shell_handle,
                 cx,
             );
+            self.trigger_page_transition(window, cx);
         }
         if let ActiveRouteView::Proxies(view) = &self.active_view {
             view.update(cx, |proxies, cx| {
@@ -497,6 +623,7 @@ impl AppShell {
         self.active_view = ActiveRouteView::Settings(
             cx.new(|cx| SettingsView::with_category(store, commands, shell, category, cx)),
         );
+        self.trigger_page_transition(window, cx);
         cx.notify();
     }
 
@@ -659,7 +786,7 @@ impl AppShell {
     }
 
     fn build_drag_spacer(platform: ChromePlatform, fullscreen: bool) -> AnyElement {
-        let spacer = div().flex_1().min_w(px(12.0)).h_full();
+        let spacer = div().flex_1().min_w_0().h_full();
         if fullscreen {
             return spacer.into_any_element();
         }
@@ -692,12 +819,60 @@ impl AppShell {
         }
     }
 
-    fn render_top_nav_pills(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_top_nav_pills(
+        &self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = theme_tokens(cx);
+        let theme = current_material_theme(window, cx);
+        let pill_motion = theme.motion.spec(
+            MotionKind::Spatial,
+            MotionSpeed::Default,
+            cx.reduce_motion(),
+        );
+        let active_idx = route_index(self.active_route);
+        let measured_active = self.nav_metrics.borrow().active_rect(active_idx);
+
+        let track_metrics = Rc::clone(&self.nav_metrics);
+        let track_measure_canvas = canvas(
+            move |bounds, window, _| {
+                let x = f32::from(bounds.origin.x);
+                let mut m = track_metrics.borrow_mut();
+                let changed = m.track_origin_x.is_none_or(|prev| (prev - x).abs() > 0.5);
+                m.track_origin_x = Some(x);
+                if changed && window.is_visible() {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let sliding_pill = measured_active.map(|(target_x, target_w)| {
+            let anim_x = animate("verve-nav-pill-x", target_x, pill_motion, window, cx).max(0.0);
+            let anim_w = animate("verve-nav-pill-w", target_w, pill_motion, window, cx).max(24.0);
+            let pill = div()
+                .id("verve-nav-active-pill")
+                .absolute()
+                .top(px(4.0))
+                .bottom(px(4.0))
+                .left(px(anim_x))
+                .w(px(anim_w))
+                .rounded_full()
+                .bg(tokens.primary_container);
+            #[cfg(any(test, feature = "test-support"))]
+            let pill = pill.test_support();
+            pill
+        });
+
         let mut track = div()
             .id("verve-primary-nav")
             .role(Role::TabList)
             .aria_label(rust_i18n::t!("shell.primary_nav").into_owned())
+            .relative()
             .flex_none()
             .flex()
             .flex_row()
@@ -705,9 +880,11 @@ impl AppShell {
             .gap(px(2.0))
             .p(px(4.0))
             .rounded_full()
-            .bg(tokens.surface_container_high);
+            .bg(tokens.surface_container_high)
+            .child(track_measure_canvas)
+            .children(sliding_pill);
 
-        for desc in route_registry() {
+        for (idx, desc) in route_registry().iter().enumerate() {
             let route = desc.route;
             let active = route == self.active_route;
             let label: SharedString = route.localized_label().into();
@@ -719,15 +896,16 @@ impl AppShell {
             } else {
                 tokens.on_surface_variant
             };
-            let bg = if active {
+            // Fallback fill only on frame 0 before initial canvas measurement settles.
+            let resting_bg = if active && measured_active.is_none() {
                 tokens.primary_container
             } else {
                 gpui::transparent_black()
             };
             let hover_bg = if active {
-                tokens.primary_container
+                resting_bg
             } else {
-                tokens.surface_container_highest
+                tokens.surface_container_highest.opacity(0.65)
             };
             let hover_fg = if active {
                 tokens.on_primary_container
@@ -735,22 +913,41 @@ impl AppShell {
                 tokens.on_surface
             };
 
+            let item_metrics = Rc::clone(&self.nav_metrics);
+            let item_measure = canvas(
+                move |bounds, window, _| {
+                    let next = (f32::from(bounds.origin.x), f32::from(bounds.size.width));
+                    let mut m = item_metrics.borrow_mut();
+                    let changed = m.tab_bounds[idx].is_none_or(|(px_x, px_w)| {
+                        (px_x - next.0).abs() > 0.5 || (px_w - next.1).abs() > 0.5
+                    });
+                    m.tab_bounds[idx] = Some(next);
+                    if changed && idx == active_idx && window.is_visible() {
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+
             let item = div()
                 .id(SharedString::from(format!("verve-nav-{}", desc.id)))
                 .role(Role::Tab)
                 .aria_label(label.clone())
                 .aria_selected(active)
+                .relative()
                 .h(px(34.0))
-                .px(if compact { px(12.0) } else { px(15.0) })
+                .px(if compact { px(11.0) } else { px(13.0) })
                 .rounded_full()
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(7.0))
+                .gap(px(6.0))
                 .cursor_pointer()
-                .bg(bg)
+                .bg(resting_bg)
                 .text_color(fg)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
                 .on_click(move |_, window, cx| {
@@ -758,6 +955,7 @@ impl AppShell {
                         shell.navigate(route, window, cx);
                     });
                 })
+                .child(item_measure)
                 .child(icon)
                 .when(!compact, |btn| {
                     btn.child(
@@ -788,14 +986,17 @@ impl AppShell {
     ) -> AnyElement {
         let tokens = theme_tokens(cx);
         let (health_state, health_label) = resolve_health_indicator(runtime);
-        let (dot_color, _, _) = health_state.pill_colors(&tokens);
+        // Calm Concept C split button: secondary_container background + small crisp status dot
+        // (primary green when running, outline when stopped, warning when starting, small error
+        // dot ONLY on fault — never a loud red top-bar alarm pill).
+        let dot_color = match health_state {
+            KernelHealthState::Running => tokens.primary,
+            KernelHealthState::Starting => tokens.warning,
+            KernelHealthState::Stopped => tokens.outline,
+            KernelHealthState::Fault => tokens.error,
+        };
         let running = runtime.kernel_running;
         let mixed_port = runtime.mixed_port;
-
-        let tone = match health_state {
-            KernelHealthState::Fault => SemanticTone::Danger,
-            _ => SemanticTone::Default,
-        };
 
         let cmds_primary = self.commands.clone();
         let cmds_toggle = self.commands.clone();
@@ -864,10 +1065,6 @@ impl AppShell {
                 }),
         ];
 
-        let leading_fg = match health_state {
-            KernelHealthState::Fault => tokens.on_error_container,
-            _ => tokens.on_secondary_container,
-        };
         let leading_content = div()
             .flex()
             .flex_row()
@@ -878,21 +1075,16 @@ impl AppShell {
                 row.child(
                     Text::label_large(health_label.clone())
                         .emphasized(true)
-                        .color_override(leading_fg),
+                        .color_override(tokens.on_secondary_container),
                 )
             });
 
-        // UPSTREAM(gpui-material): `SplitButton` builds its internal `Menu::composed` without
-        // exposing `.menu_appearance(...)`, keeping dropdown corners at default `ExtraSmall` (4dp).
-        let split = SplitButton::new(
+        let split = EditorialSplitButton::new(
             "verve-kernel-split-btn",
             health_label,
             rust_i18n::t!("shell.kernel_more_actions").into_owned(),
             menu_items,
         )
-        .size(ControlSize::ExtraSmall)
-        .variant(ButtonVariant::FilledTonal)
-        .tone(tone)
         .leading_content(leading_content)
         .on_activate(move |_, _| {
             if running {
@@ -911,7 +1103,7 @@ impl AppShell {
     fn render_top_nav_bar(
         &self,
         runtime: &RuntimeSlice,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = theme_tokens(cx);
@@ -920,10 +1112,20 @@ impl AppShell {
         let show_traffic_light_inset = platform.uses_traffic_lights() && !fullscreen;
         let viewport_width = f32::from(window.viewport_size().width);
 
+        let narrow_fallback = viewport_width < NARROW_CENTER_FALLBACK_PX;
         let compact_nav = self.compact_nav || viewport_width < COMPACT_NAV_BREAKPOINT_PX;
         let compact_brand = self.compact_nav || viewport_width < COMPACT_BRAND_BREAKPOINT_PX;
-        let compact_split = viewport_width < COMPACT_SPLIT_BREAKPOINT_PX;
-        let (health_state, _) = resolve_health_indicator(runtime);
+        // On Windows/Linux caption buttons occupy ~138px on the right, so collapse the split
+        // button label slightly earlier on wide English nav bars to prevent right-zone crowding
+        // while keeping the nav track mathematically centered.
+        let split_breakpoint = if !platform.uses_traffic_lights()
+            && crate::i18n::current_locale() == crate::i18n::AppLocale::EnUs
+        {
+            1140.0
+        } else {
+            COMPACT_SPLIT_BREAKPOINT_PX
+        };
+        let compact_split = viewport_width < split_breakpoint;
 
         let brand_slot = div()
             .flex_none()
@@ -936,12 +1138,7 @@ impl AppShell {
             } else {
                 px(18.0)
             })
-            .child(
-                SoftBurstEmblem::new("verve-brand-emblem")
-                    .size(px(34.0))
-                    .health(health_state)
-                    .center_content(img(verve_brand_icon()).size(px(18.0)).rounded(px(4.0))),
-            )
+            .child(VerveLogoMark::new().id("verve-brand-emblem").size(px(32.0)))
             .when(!compact_brand, |slot| {
                 slot.child(
                     Text::title_medium("Verve")
@@ -958,10 +1155,25 @@ impl AppShell {
                 close: rust_i18n::t!("shell.window.close").into_owned().into(),
             });
 
-        // UPSTREAM(gpui-material): `window_chrome::TitleBar` has no `center(...)` slot with
-        // symmetric leading/trailing `WindowControlArea::Drag` regions (its single `drag_region`
-        // pushes `.content(...)` to the right). We compose Concept C's centered Top Expressive
-        // Navigation Bar directly with `CaptionButtons` and balanced drag spacers.
+        let nav_pills = self.render_top_nav_pills(compact_nav, window, cx);
+        let split_slot = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .pr(px(10.0))
+            .child(self.render_kernel_split_button(runtime, compact_split, cx));
+        let captions_slot = div()
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_stretch()
+            .child(caption_buttons);
+
+        // UPSTREAM(gpui-material): `window_chrome::TitleBar` has no symmetric `1fr auto 1fr`
+        // centered slot with balanced leading/trailing `WindowControlArea::Drag` regions.
+        // Using equal `flex_1().w_0().min_w_0()` left and right zones pins the center nav pill
+        // mathematically to 50.0% window width (falling back gracefully below 820px).
         let bar = div()
             .id("verve-top-nav")
             .w_full()
@@ -972,8 +1184,10 @@ impl AppShell {
             .text_color(tokens.on_surface)
             .flex()
             .flex_row()
-            .items_center()
-            .when(show_traffic_light_inset, |bar| {
+            .items_center();
+
+        let bar = if narrow_fallback {
+            bar.when(show_traffic_light_inset, |bar| {
                 bar.child(
                     div()
                         .w(DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING)
@@ -983,25 +1197,45 @@ impl AppShell {
             })
             .child(brand_slot)
             .child(Self::build_drag_spacer(platform, fullscreen))
-            .child(self.render_top_nav_pills(compact_nav, cx))
+            .child(nav_pills)
             .child(Self::build_drag_spacer(platform, fullscreen))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .pr(px(10.0))
-                    .child(self.render_kernel_split_button(runtime, compact_split, cx)),
-            )
-            .child(
-                div()
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .items_stretch()
-                    .child(caption_buttons),
-            );
+            .child(split_slot)
+            .child(captions_slot)
+        } else {
+            let left_zone = div()
+                .flex_1()
+                .w_0()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .when(show_traffic_light_inset, |zone| {
+                    zone.child(
+                        div()
+                            .w(DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING)
+                            .h_full()
+                            .flex_none(),
+                    )
+                })
+                .child(brand_slot)
+                .child(Self::build_drag_spacer(platform, fullscreen));
+
+            let right_zone = div()
+                .flex_1()
+                .w_0()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .child(Self::build_drag_spacer(platform, fullscreen))
+                .child(split_slot)
+                .child(captions_slot);
+
+            bar.child(left_zone).child(nav_pills).child(right_zone)
+        };
 
         #[cfg(any(test, feature = "test-support"))]
         return bar.test_support().into_any_element();
@@ -1274,12 +1508,41 @@ impl Render for AppShell {
         if let Some(alert_banner) = self.render_runtime_alert_banner(&runtime, cx) {
             content_outlet = content_outlet.child(alert_banner);
         }
+        let (page_opacity, page_offset_y) = if cx.reduce_motion() {
+            self.page_transition = None;
+            (1.0_f32, 0.0_f32)
+        } else if let Some(transition) = self.page_transition.as_mut() {
+            let scheme = current_material_theme(window, cx).motion;
+            let now = cx.background_executor().now();
+            let (opacity, offset_y, running) = transition.step(scheme, now);
+            if running {
+                if window.is_visible() {
+                    window.request_animation_frame();
+                }
+            } else {
+                self.page_transition = None;
+            }
+            (opacity, offset_y)
+        } else {
+            (1.0_f32, 0.0_f32)
+        };
+
         content_outlet = content_outlet.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .child(ActiveRouteView::into_any_element(&self.active_view)),
+                .flex()
+                .flex_col()
+                .when(page_offset_y > 0.05, |el| el.pt(px(page_offset_y)))
+                .when(page_opacity < 0.999, |el| el.opacity(page_opacity))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(ActiveRouteView::into_any_element(&self.active_view)),
+                ),
         );
 
         let main_scaffold = Scaffold::new("verve-shell-scaffold", content_outlet)

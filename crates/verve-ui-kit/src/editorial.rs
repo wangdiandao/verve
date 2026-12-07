@@ -4,14 +4,15 @@
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Radians, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, px,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
@@ -24,9 +25,9 @@ use gpui_material::theme::{
     TypeRole,
 };
 use gpui_material::{
-    ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, LinearProgress,
-    LoadingIndicator, MenuSurfaceStyle, ProgressShape, SemanticTone, Text, Toolbar, ToolbarAction,
-    ToolbarColor, ToolbarColors, ToolbarOrientation, ToolbarPlacement,
+    ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, Icon, LinearProgress,
+    LoadingIndicator, Menu, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone, Text, Toolbar,
+    ToolbarAction, ToolbarColor, ToolbarColors, ToolbarOrientation, ToolbarPlacement,
 };
 
 use crate::primitives::segmented_group;
@@ -53,6 +54,349 @@ static COMPACT_MORPH_SEQUENCE: LazyLock<ShapeMorphSequence> = LazyLock::new(|| {
 
 static SOFT_BURST_POLYGON: LazyLock<ShapePolygon> =
     LazyLock::new(|| ShapePolygon::material(MaterialShape::SoftBurst));
+
+static VERVE_LOGO_MARK_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
+    Arc::from(
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4.5 6.5L12 19L19.5 6.5" stroke="#000000" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="7.5" r="2.3" fill="#000000"/></svg>"##
+            .as_slice(),
+    )
+});
+
+static SPLIT_CHEVRON_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
+    Arc::from(
+        br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M7 10L12 15L17 10" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>"##
+            .as_slice(),
+    )
+});
+
+// ============================================================================
+// VerveLogoMark (Concept C Rounded-Square Primary Container V + Apex Dot Emblem)
+// ============================================================================
+
+/// Concept C Editorial Sanctuary brand emblem: a rounded-square `primary_container` vessel
+/// (`radius = size * 0.34`, default `32px`) housing a crisp rounded-cap geometric **V** stroke
+/// with centered apex dot rendered in `on_primary_container`.
+///
+/// Always stays calm and brand-true regardless of kernel or service runtime state.
+#[derive(IntoElement)]
+pub struct VerveLogoMark {
+    id: Option<ElementId>,
+    size: Pixels,
+}
+
+impl Default for VerveLogoMark {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VerveLogoMark {
+    /// Creates a `32px` Concept C brand logo mark.
+    pub const fn new() -> Self {
+        Self {
+            id: None,
+            size: px(32.0),
+        }
+    }
+
+    /// Assigns a stable [`ElementId`] for test observability.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Sets the logo mark square side length in logical pixels (defaults to `32px`).
+    pub fn size(mut self, size: Pixels) -> Self {
+        self.size = size;
+        self
+    }
+}
+
+impl RenderOnce for VerveLogoMark {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
+        let side = f32::from(self.size).max(16.0);
+        let radius = px((side * 0.34).round());
+        let glyph_size = px(side * (18.0 / 32.0));
+
+        let mark = div()
+            .size(px(side))
+            .rounded(radius)
+            .flex_none()
+            .bg(tokens.primary_container)
+            .text_color(tokens.on_primary_container)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::svg_data(Arc::clone(&VERVE_LOGO_MARK_SVG))
+                    .size(glyph_size)
+                    .color_override(tokens.on_primary_container),
+            );
+
+        if let Some(id) = self.id {
+            let mark = mark.id(id);
+            #[cfg(any(test, feature = "test-support"))]
+            return mark.test_support().into_any_element();
+            #[cfg(not(any(test, feature = "test-support")))]
+            return mark.into_any_element();
+        }
+        mark.into_any_element()
+    }
+}
+
+// ============================================================================
+// EditorialSplitButton (M3 Split Pill + Spring Chevron + Rounded Menu)
+// ============================================================================
+
+/// Calm Material 3 Expressive split button matching Concept C:
+/// - Leading action pill (`999px 6px 6px 999px`) on `secondary_container` / `on_secondary_container`
+/// - `2px` gap
+/// - Trailing chevron trigger (`6px 999px 999px 6px`) that spring-morphs into a full pill on
+///   `primary` / `on_primary` and smoothly rotates its chevron `180°` when its rounded elevated
+///   [`Menu`] (`editorial_menu_style()`) opens.
+// UPSTREAM(gpui-material): `gpui_material::SplitButton` constructs its internal `Menu::composed`
+// without exposing `.menu_appearance(...)`, leaving dropdown popups at `CornerRole::ExtraSmall`
+// (4dp) and snapping the chevron angle instantaneously. `EditorialSplitButton` composes real
+// `gpui_material::Menu::composed` with `editorial_menu_style()` and `Expressive` Fast Spatial springs.
+#[derive(IntoElement)]
+pub struct EditorialSplitButton {
+    id: ElementId,
+    label: SharedString,
+    menu_label: SharedString,
+    leading_content: Option<AnyElement>,
+    menu_items: Vec<MenuItem>,
+    height: Pixels,
+    disabled: bool,
+    menu_disabled: bool,
+    menu_anchor: Anchor,
+    on_activate: Option<RowClickHandler>,
+}
+
+impl EditorialSplitButton {
+    /// Creates an [`EditorialSplitButton`] with a primary `label`, trailing `menu_label`,
+    /// and dropdown [`MenuItem`] actions.
+    pub fn new(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        menu_label: impl Into<SharedString>,
+        menu_items: impl IntoIterator<Item = MenuItem>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            menu_label: menu_label.into(),
+            leading_content: None,
+            menu_items: menu_items.into_iter().collect(),
+            height: px(36.0),
+            disabled: false,
+            menu_disabled: false,
+            menu_anchor: Anchor::TopRight,
+            on_activate: None,
+        }
+    }
+
+    /// Replaces the leading label presentation while keeping `label` as the accessible button name.
+    pub fn leading_content(mut self, content: impl IntoElement) -> Self {
+        self.leading_content = Some(content.into_any_element());
+        self
+    }
+
+    /// Overrides the split button height (defaults to `36px`).
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = height;
+        self
+    }
+
+    /// Disables the leading primary action when `true`.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Disables the trailing menu trigger when `true`.
+    pub fn menu_disabled(mut self, disabled: bool) -> Self {
+        self.menu_disabled = disabled;
+        self
+    }
+
+    /// Sets the popup [`Anchor`] alignment for the dropdown menu (defaults to [`Anchor::TopRight`]).
+    pub fn menu_anchor(mut self, anchor: Anchor) -> Self {
+        self.menu_anchor = anchor;
+        self
+    }
+
+    /// Registers a callback invoked when the leading primary segment is clicked.
+    pub fn on_activate(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_activate = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for EditorialSplitButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
+        let theme = current_material_theme(window, cx);
+        let motion = theme
+            .motion
+            .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
+
+        let open_state = window.use_keyed_state((self.id.clone(), "split-open"), cx, |_, _| false);
+        let open = *open_state.read(cx);
+        let trail_focus = window
+            .use_keyed_state((self.id.clone(), "split-trail-focus"), cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+
+        let height_f32 = f32::from(self.height).max(28.0);
+        let full_pill_r = height_f32 * 0.5;
+        let inner_r = animate(
+            (self.id.clone(), "split-trail-inner-r"),
+            if open { full_pill_r } else { 6.0 },
+            motion,
+            window,
+            cx,
+        )
+        .clamp(6.0, full_pill_r);
+        let chevron_angle = animate(
+            (self.id.clone(), "split-chevron-angle"),
+            if open { PI } else { 0.0 },
+            motion,
+            window,
+            cx,
+        );
+
+        let container_bg = tokens.secondary_container;
+        let container_fg = tokens.on_secondary_container;
+        let container_hover = container_bg.blend(container_fg.opacity(0.08));
+
+        let leading_inner = self.leading_content.unwrap_or_else(|| {
+            Text::label_large(self.label.clone())
+                .emphasized(true)
+                .color_override(container_fg)
+                .into_any_element()
+        });
+
+        let leading_id = ElementId::from((self.id.clone(), "primary"));
+        let leading_btn = div()
+            .id(leading_id)
+            .role(Role::Button)
+            .aria_label(self.label)
+            .h(px(height_f32))
+            .px(px(14.0))
+            .rounded_tl(px(999.0))
+            .rounded_bl(px(999.0))
+            .rounded_tr(px(6.0))
+            .rounded_br(px(6.0))
+            .bg(container_bg)
+            .text_color(container_fg)
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .when(self.disabled, |s| s.opacity(0.48))
+            .when(!self.disabled, |s| {
+                s.cursor_pointer()
+                    .hover(move |h| h.bg(container_hover))
+                    .active(|a| a.rounded_tl(px(14.0)).rounded_bl(px(14.0)))
+            })
+            .when_some(self.on_activate.filter(|_| !self.disabled), |s, cb| {
+                s.on_click(move |_, window, cx| cb(window, cx))
+            })
+            .child(leading_inner);
+
+        #[cfg(any(test, feature = "test-support"))]
+        let leading_btn = leading_btn.test_support();
+
+        let trail_bg = if open { tokens.primary } else { container_bg };
+        let trail_fg = if open {
+            tokens.on_primary
+        } else {
+            container_fg
+        };
+        let trail_hover = trail_bg.blend(trail_fg.opacity(0.08));
+        let trail_disabled = self.menu_disabled || self.menu_items.is_empty();
+        let trail_id = ElementId::from((self.id.clone(), "secondary"));
+        let menu_label = self.menu_label;
+
+        let build_trail = move |is_open: bool| {
+            let btn = div()
+                .id(trail_id)
+                .role(Role::Button)
+                .aria_label(menu_label)
+                .aria_expanded(is_open)
+                .track_focus(&trail_focus)
+                .w(px(34.0))
+                .h(px(height_f32))
+                .rounded_tl(px(inner_r))
+                .rounded_bl(px(inner_r))
+                .rounded_tr(px(999.0))
+                .rounded_br(px(999.0))
+                .bg(trail_bg)
+                .text_color(trail_fg)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(trail_disabled, |s| s.opacity(0.48))
+                .when(!trail_disabled, |s| {
+                    s.cursor_pointer().hover(move |h| h.bg(trail_hover))
+                })
+                .child(
+                    Icon::svg_data(Arc::clone(&SPLIT_CHEVRON_SVG))
+                        .size(px(16.0))
+                        .color_override(trail_fg)
+                        .rotate(Radians(chevron_angle)),
+                );
+
+            #[cfg(any(test, feature = "test-support"))]
+            return btn.test_support().into_any_element();
+
+            #[cfg(not(any(test, feature = "test-support")))]
+            btn.into_any_element()
+        };
+
+        let trailing = if trail_disabled {
+            build_trail(false)
+        } else {
+            let open_entity = open_state.clone();
+            Menu::composed(
+                (self.id.clone(), "menu"),
+                self.menu_items,
+                move |is_open, _toggle| build_trail(is_open),
+            )
+            .anchor(self.menu_anchor)
+            .offset(px(8.0))
+            .appearance(editorial_menu_style())
+            .open(open)
+            .on_open_change(move |requested, window, cx| {
+                open_entity.update(cx, |slot, _| *slot = requested);
+                window.refresh();
+            })
+            .into_any_element()
+        };
+
+        let root = div()
+            .id(self.id)
+            .role(Role::Group)
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .child(leading_btn)
+            .child(trailing);
+
+        #[cfg(any(test, feature = "test-support"))]
+        return root.test_support().into_any_element();
+
+        #[cfg(not(any(test, feature = "test-support")))]
+        root.into_any_element()
+    }
+}
 
 // ============================================================================
 // PageCanvas & EditorialHeader
@@ -597,14 +941,18 @@ impl RenderOnce for HeroTogglePill {
                     tokens.on_primary_container,
                     tokens.primary,
                     tokens.on_primary,
-                    tokens.primary_container,
+                    tokens
+                        .primary_container
+                        .blend(tokens.on_primary_container.opacity(0.06)),
                 ),
                 HeroToggleTone::Tertiary => (
                     tokens.tertiary_container,
                     tokens.on_tertiary_container,
                     tokens.tertiary,
                     tokens.on_tertiary,
-                    tokens.tertiary_container,
+                    tokens
+                        .tertiary_container
+                        .blend(tokens.on_tertiary_container.opacity(0.06)),
                 ),
             }
         } else {
@@ -685,14 +1033,14 @@ impl RenderOnce for HeroTogglePill {
 }
 
 /// Returns Concept C's Material 3 Expressive rounded elevated [`MenuSurfaceStyle`]
-/// (`16px` corners, `Level3` shadow elevation, `SurfaceContainerHigh` tonal fill)
+/// (`20px` corners, `Level3` shadow elevation, `SurfaceContainerHigh` tonal fill)
 /// for standalone [`gpui_material::Menu`] popups.
 pub fn editorial_menu_style() -> MenuSurfaceStyle {
     MenuSurfaceStyle {
-        shape: Some(CornerShape::uniform(16.0)),
+        shape: Some(CornerShape::uniform(20.0)),
         container: Some(ColorRole::SurfaceContainerHigh),
         shadow_elevation: Some(Elevation::Level3),
-        padding: Some(LogicalEdges::symmetric(4.0, 6.0)),
+        padding: Some(LogicalEdges::symmetric(6.0, 6.0)),
         ..Default::default()
     }
 }
@@ -1340,7 +1688,7 @@ impl RenderOnce for FloatingActionDock {
 
         if self.color == ToolbarColor::Standard {
             toolbar = toolbar.colors(ToolbarColors {
-                container: Some(tokens.surface_container_highest),
+                container: Some(tokens.surface_container_high),
                 content: Some(tokens.on_surface),
                 selected_container: Some(tokens.secondary_container),
                 selected_content: Some(tokens.on_secondary_container),
@@ -1367,7 +1715,15 @@ impl RenderOnce for FloatingActionDock {
             .flex_row()
             .justify_center()
             .px(px(14.0))
-            .child(div().flex_none().occlude().child(toolbar))
+            .child(
+                div()
+                    .flex_none()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(tokens.outline_variant.opacity(0.45))
+                    .occlude()
+                    .child(toolbar),
+            )
     }
 }
 

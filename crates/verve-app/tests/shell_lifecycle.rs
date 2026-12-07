@@ -1323,3 +1323,190 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(TestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-nav-center"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(false);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let shell_cap = Rc::clone(&shell_ref);
+
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *shell_cap.borrow_mut() = Some(shell.clone());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+
+    let shell = shell_ref.borrow().clone().expect("shell captured");
+
+    for locale in ["zh-CN", "en-US"] {
+        verve_app::i18n::apply_locale(locale);
+        // Draw two frames so nav pill canvas measurements settle.
+        for _ in 0..2 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .expect("draw succeeds");
+            cx.run_until_parked();
+        }
+
+        cx.update_window(window.into(), |_, window, _cx| {
+            let viewport_width = f32::from(window.viewport_size().width);
+            let nav = gpui_base::test_support::find(
+                window,
+                &[],
+                &gpui::ElementId::from("verve-primary-nav"),
+            )
+            .expect("verve-primary-nav must be observable");
+            let bounds = nav.bounds();
+            let nav_left = f32::from(bounds.left());
+            let nav_right = f32::from(bounds.right());
+            let nav_center = (nav_left + nav_right) * 0.5;
+            let window_center = viewport_width * 0.5;
+            let offset = (nav_center - window_center).abs();
+            assert!(
+                offset <= 4.0,
+                "expected top nav pill centered within 4px for {locale}: nav=[{nav_left:.1}, {nav_right:.1}] center={nav_center:.1} vs window_center={window_center:.1} (diff={offset:.2}px)"
+            );
+
+            let brand = gpui_base::test_support::find(
+                window,
+                &[],
+                &gpui::ElementId::from("verve-brand-emblem"),
+            )
+            .expect("Concept C VerveLogoMark must be mounted");
+            let split = gpui_base::test_support::find(
+                window,
+                &[],
+                &gpui::ElementId::from("verve-kernel-split-btn"),
+            )
+            .expect("Calm EditorialSplitButton must be mounted");
+            assert!(
+                f32::from(brand.bounds().right()) < nav_left,
+                "brand mark must not overlap centered nav pill in {locale}"
+            );
+            assert!(
+                nav_right < f32::from(split.bounds().left()),
+                "centered nav pill must not overlap top-right split button in {locale} (nav_right={nav_right:.1}, split_left={:.1})",
+                f32::from(split.bounds().left())
+            );
+            assert!(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from("verve-nav-active-pill"),
+                )
+                .is_some(),
+                "spring-animated sliding active pill must be mounted after measurement"
+            );
+        })
+        .unwrap();
+    }
+
+    // Exercise spring sliding indicator and page fade-through across route transitions with motion enabled.
+    let overview_pill_x = cx
+        .update_window(window.into(), |_, window, _| {
+            f32::from(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from("verve-nav-active-pill"),
+                )
+                .expect("overview sliding pill")
+                .bounds()
+                .left(),
+            )
+        })
+        .unwrap();
+
+    for route in [RouteId::Proxies, RouteId::Settings] {
+        cx.update_window(window.into(), |_, window, cx| {
+            shell.update(cx, |s, cx| s.navigate(route, window, cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        })
+        .expect("spring navigation draw must succeed");
+        cx.run_until_parked();
+    }
+
+    // Verify sliding pill advances toward Settings tab once reduced motion snaps it settled.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let settings_pill_x = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+            f32::from(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from("verve-nav-active-pill"),
+                )
+                .expect("settings sliding pill")
+                .bounds()
+                .left(),
+            )
+        })
+        .unwrap();
+    assert!(
+        settings_pill_x > overview_pill_x + 100.0,
+        "sliding active pill must move right from Overview ({overview_pill_x:.1}) to Settings ({settings_pill_x:.1})"
+    );
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

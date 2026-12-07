@@ -340,11 +340,15 @@ impl GeneralSectionState {
 /// Returns the localized display label for a curated [`ThemeSeedPreset`].
 pub(super) fn preset_localized_label(preset: &ThemeSeedPreset) -> String {
     match preset.id {
-        "deep_teal" => rust_i18n::t!("settings.accent.presets.deep_teal").into_owned(),
-        "ocean_blue" => rust_i18n::t!("settings.accent.presets.ocean_blue").into_owned(),
-        "indigo" => rust_i18n::t!("settings.accent.presets.indigo").into_owned(),
-        "forest_green" => rust_i18n::t!("settings.accent.presets.forest_green").into_owned(),
+        "sage" => rust_i18n::t!("settings.accent.presets.sage").into_owned(),
         "terracotta" => rust_i18n::t!("settings.accent.presets.terracotta").into_owned(),
+        "violet" => rust_i18n::t!("settings.accent.presets.violet").into_owned(),
+        "ocean" => rust_i18n::t!("settings.accent.presets.ocean").into_owned(),
+        "rose" => rust_i18n::t!("settings.accent.presets.rose").into_owned(),
+        "deep_teal" => rust_i18n::t!("settings.accent.presets.deep_teal").into_owned(),
+        "indigo" => rust_i18n::t!("settings.accent.presets.indigo").into_owned(),
+        "ocean_blue" => rust_i18n::t!("settings.accent.presets.ocean_blue").into_owned(),
+        "forest_green" => rust_i18n::t!("settings.accent.presets.forest_green").into_owned(),
         "plum" => rust_i18n::t!("settings.accent.presets.plum").into_owned(),
         "amber" => rust_i18n::t!("settings.accent.presets.amber").into_owned(),
         other => other.to_owned(),

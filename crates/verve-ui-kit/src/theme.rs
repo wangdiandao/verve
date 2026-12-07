@@ -11,8 +11,8 @@ use gpui_material::theme::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Default Material 3 Expressive deep-teal seed color (`0xFF006A6A`).
-pub const DEFAULT_SEED_ARGB: u32 = 0xFF00_6A6A;
+/// Default Material 3 Editorial Sanctuary sage seed color (`0xFF386A20`).
+pub const DEFAULT_SEED_ARGB: u32 = 0xFF38_6A20;
 
 /// Curated Material 3 Expressive dynamic-color seed preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,35 +23,35 @@ pub struct ThemeSeedPreset {
     pub argb: u32,
 }
 
-/// Seven curated Material 3 Expressive seed color presets.
+/// Seven curated Material 3 dynamic-color seed presets anchored by Editorial Sanctuary Sage.
 pub const SEED_COLOR_PRESETS: &[ThemeSeedPreset] = &[
+    ThemeSeedPreset {
+        id: "sage",
+        argb: 0xFF38_6A20,
+    },
+    ThemeSeedPreset {
+        id: "terracotta",
+        argb: 0xFF9C_4221,
+    },
+    ThemeSeedPreset {
+        id: "violet",
+        argb: 0xFF67_50A4,
+    },
+    ThemeSeedPreset {
+        id: "ocean",
+        argb: 0xFF00_6493,
+    },
+    ThemeSeedPreset {
+        id: "rose",
+        argb: 0xFF8E_4562,
+    },
     ThemeSeedPreset {
         id: "deep_teal",
         argb: 0xFF00_6A6A,
     },
     ThemeSeedPreset {
-        id: "ocean_blue",
-        argb: 0xFF1A_6585,
-    },
-    ThemeSeedPreset {
         id: "indigo",
         argb: 0xFF4F_5B92,
-    },
-    ThemeSeedPreset {
-        id: "forest_green",
-        argb: 0xFF2E_6B4F,
-    },
-    ThemeSeedPreset {
-        id: "terracotta",
-        argb: 0xFF9C_413D,
-    },
-    ThemeSeedPreset {
-        id: "plum",
-        argb: 0xFF7B_4E7F,
-    },
-    ThemeSeedPreset {
-        id: "amber",
-        argb: 0xFF82_5500,
     },
 ];
 
@@ -138,9 +138,10 @@ impl AppearanceMode {
 /// and current host `system_dark` flag.
 ///
 /// Enables Material 3 Expressive spring physics ([`MotionScheme::Expressive`]) and, when
-/// `seed_argb` is supplied, derives an expressive Spec2025 dynamic color scheme
-/// ([`DynamicVariant::Expressive`], [`SpecVersion::Spec2025`]). When `seed_argb` is `None`,
-/// the Material 3 baseline color scheme is used with Expressive motion.
+/// `seed_argb` is supplied, derives a serene TonalSpot dynamic color scheme
+/// ([`DynamicVariant::TonalSpot`], [`SpecVersion::Spec2021`]) matching Concept C's Editorial
+/// Sanctuary tonal hierarchy. When `seed_argb` is `None`, the Material 3 baseline color scheme is
+/// used with Expressive motion.
 pub fn build_material_theme(
     mode: AppearanceMode,
     seed_argb: Option<u32>,
@@ -152,8 +153,8 @@ pub fn build_material_theme(
             Argb::from_u32(argb),
             appearance,
             0.0,
-            DynamicVariant::Expressive,
-            SpecVersion::Spec2025,
+            DynamicVariant::TonalSpot,
+            SpecVersion::Spec2021,
         ),
         None => ColorScheme::baseline(appearance),
     };
@@ -677,5 +678,43 @@ mod tests {
 
         assert_eq!(format_hex_seed_color(0xFF00_6A6A), "#006A6A");
         assert_eq!(format_hex_seed_color(0x001A_6585), "#1A6585");
+    }
+
+    #[test]
+    fn default_sage_seed_generates_serene_neutral_surfaces_and_harmonious_secondary() {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+        let light_tokens = ThemeTokens::from_theme(&light);
+
+        // Light surface must be a calm warm neutral off-white (tiny RGB chroma, high lightness),
+        // never a saturated cyan wash.
+        let [_, sr, sg, sb] = light.colors.color(ColorRole::Surface).channels();
+        let surface_chroma = sr.max(sg).max(sb) - sr.min(sg).min(sb);
+        assert!(
+            surface_chroma <= 16 && sr >= 240 && sg >= 240 && sb >= 235,
+            "expected serene low-chroma off-white light surface, got #{sr:02X}{sg:02X}{sb:02X} (chroma={surface_chroma})"
+        );
+
+        // Dark surface must be deep calm charcoal-sage (`#11140F`-range), not bright or neon.
+        let [_, dr, dg, db] = dark.colors.color(ColorRole::Surface).channels();
+        assert!(
+            dr <= 28 && dg <= 28 && db <= 28 && dg >= dr && dg >= db,
+            "expected deep calm dark sage surface, got #{dr:02X}{dg:02X}{db:02X}"
+        );
+
+        // Secondary container must stay harmonious with primary sage green (not rotated into yellow/amber).
+        let hue_diff = (light_tokens.secondary_container.h - light_tokens.primary.h).abs();
+        let circular_hue_diff = hue_diff.min(1.0 - hue_diff);
+        assert!(
+            circular_hue_diff < 0.08,
+            "expected secondary_container hue ({}) near primary sage hue ({})",
+            light_tokens.secondary_container.h,
+            light_tokens.primary.h
+        );
+        // Primary on_primary must stay crisp white in Light mode.
+        assert_eq!(
+            light.colors.color(ColorRole::OnPrimary),
+            Argb::from_u32(0xFFFF_FFFF)
+        );
     }
 }

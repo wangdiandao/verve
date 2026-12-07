@@ -857,10 +857,10 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     // 2. General category exposes accessible Role::Group + 7 circular seed swatch controls with localized labels & checked state.
     let swatch_group_id = ElementId::from("settings-seed-swatches");
     let initial_primary = cx.read(|cx| theme_tokens(cx).primary);
-    let ocean_blue = SEED_COLOR_PRESETS
+    let ocean = SEED_COLOR_PRESETS
         .iter()
-        .find(|p| p.id == "ocean_blue")
-        .expect("ocean_blue preset");
+        .find(|p| p.id == "ocean")
+        .expect("ocean preset");
 
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
@@ -875,13 +875,13 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         assert_eq!(group.label(), Some("动态主题色"));
 
         let expected_zh = [
-            ("deep_teal", "深青", true),
-            ("ocean_blue", "海蓝", false),
-            ("indigo", "靛蓝", false),
-            ("forest_green", "森绿", false),
+            ("sage", "鼠尾草", true),
             ("terracotta", "陶红", false),
-            ("plum", "梅紫", false),
-            ("amber", "琥珀", false),
+            ("violet", "紫罗兰", false),
+            ("ocean", "海蓝", false),
+            ("rose", "玫瑰", false),
+            ("deep_teal", "深青", false),
+            ("indigo", "靛蓝", false),
         ];
 
         for (preset_id, expected_label, expected_checked) in expected_zh {
@@ -893,9 +893,9 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
             assert_eq!(swatch.checked(), Some(expected_checked));
         }
 
-        // Click the Ocean Blue circular swatch and verify live selection update.
+        // Click the Ocean circular swatch and verify live selection update.
         let ocean_activate_id = ElementId::from((
-            ElementId::from((swatch_group_id.clone(), SharedString::from("ocean_blue"))),
+            ElementId::from((swatch_group_id.clone(), SharedString::from("ocean"))),
             "activate",
         ));
         click_observed_element(window, ocean_activate_id, cx);
@@ -907,12 +907,8 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     wait_until(
         cx,
         Duration::from_secs(2),
-        "ocean_blue seed color persisted via swatch chip click",
-        |cx| {
-            cx.read(|cx| {
-                store.read(cx).settings().syncable.theme_seed_color == Some(ocean_blue.argb)
-            })
-        },
+        "ocean seed color persisted via swatch chip click",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_seed_color == Some(ocean.argb)),
     );
 
     // 3. Switch to en-US and verify localized English accessible labels & updated checked state
@@ -931,22 +927,22 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         );
 
         let ocean_activate_id = ElementId::from((
-            ElementId::from((swatch_group_id.clone(), SharedString::from("ocean_blue"))),
+            ElementId::from((swatch_group_id.clone(), SharedString::from("ocean"))),
             "activate",
         ));
         let ocean_swatch = gpui_base::test_support::find(window, &[], &ocean_activate_id)
-            .expect("ocean_blue swatch in en-US");
-        assert_eq!(ocean_swatch.label(), Some("Ocean Blue"));
+            .expect("ocean swatch in en-US");
+        assert_eq!(ocean_swatch.label(), Some("Ocean"));
         assert_eq!(ocean_swatch.checked(), Some(true));
 
-        let deep_teal_activate_id = ElementId::from((
-            ElementId::from((swatch_group_id.clone(), SharedString::from("deep_teal"))),
+        let sage_activate_id = ElementId::from((
+            ElementId::from((swatch_group_id.clone(), SharedString::from("sage"))),
             "activate",
         ));
-        let deep_teal_swatch = gpui_base::test_support::find(window, &[], &deep_teal_activate_id)
-            .expect("deep_teal swatch in en-US");
-        assert_eq!(deep_teal_swatch.label(), Some("Deep Teal"));
-        assert_eq!(deep_teal_swatch.checked(), Some(false));
+        let sage_swatch = gpui_base::test_support::find(window, &[], &sage_activate_id)
+            .expect("sage swatch in en-US");
+        assert_eq!(sage_swatch.label(), Some("Sage"));
+        assert_eq!(sage_swatch.checked(), Some(false));
     })
     .unwrap();
 

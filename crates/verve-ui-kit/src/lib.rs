@@ -16,9 +16,10 @@ pub use chart::{
     normalize_series, normalize_series_from_iter,
 };
 pub use editorial::{
-    DockDivider, EditorialHeader, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
-    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
-    SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style,
+    DockDivider, EditorialHeader, EditorialSplitButton, EmptyCanvas, FloatingActionDock,
+    HeroTogglePill, HeroToggleTone, ModeButtonGroup, ModeOption, MorphLoader, PageCanvas,
+    SegmentedGroup, SegmentedPosition, SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone,
+    VerveLogoMark, WavyQuotaBar, editorial_menu_style,
 };
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
@@ -280,7 +281,7 @@ mod tests {
 
     #[gpui::test]
     fn renders_editorial_sanctuary_primitives_in_light_and_dark_themes(cx: &mut TestAppContext) {
-        use gpui_material::{Button, ControlSize, SemanticTone};
+        use gpui_material::{Button, ControlSize, MenuItem, SemanticTone};
 
         cx.update(|cx| {
             let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
@@ -306,19 +307,33 @@ mod tests {
                             .child(
                                 EditorialHeader::new("Editorial Sanctuary")
                                     .leading(
-                                        SoftBurstEmblem::new("hero-emblem")
-                                            .health(KernelHealthState::Running),
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(VerveLogoMark::new().id("brand-logo-mark"))
+                                            .child(
+                                                SoftBurstEmblem::new("hero-emblem")
+                                                    .health(KernelHealthState::Running),
+                                            ),
                                     )
-                                    .trailing(
-                                        TonalPill::new("Active")
-                                            .tone(TonalPillTone::Success)
-                                            .leading_dot(true),
-                                    ),
+                                    .trailing(EditorialSplitButton::new(
+                                        "hero-split",
+                                        "Running",
+                                        "More actions",
+                                        [MenuItem::new("item-restart", "Restart")],
+                                    )),
                             )
                             .child(
                                 TrafficChart::new(self.samples.clone())
                                     .borderless(true)
                                     .height(px(118.0)),
+                            )
+                            .child(
+                                TrafficChart::new(Vec::new())
+                                    .borderless(true)
+                                    .height(px(96.0)),
                             )
                             .child(
                                 div()

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Point, RenderOnce, Styled,
     Window, canvas, div, linear_color_stop, linear_gradient, point, px,
@@ -305,16 +304,23 @@ impl RenderOnce for TrafficChart {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let series = self.source.into_painted(self.window.sample_count());
-        let peak_caption = self
-            .show_peak_label
+        // Concept C borderless Wavy Activity Horizon suppresses the floating peak badge pill
+        // and rests inside a serene `rounded(22px)` `surface_container_low` vessel.
+        let peak_caption = (!self.borderless && self.show_peak_label)
             .then(|| format_throughput_bps_shared(series.as_ref().peak_bps));
 
         let down_color = tokens.primary;
-        let up_color = tokens.tertiary;
-        let baseline_color =
+        let up_color = if self.borderless {
+            tokens.secondary.opacity(0.55)
+        } else {
+            tokens.tertiary
+        };
+        let baseline_color = (!self.borderless).then(|| {
             tokens
                 .outline_variant
-                .opacity(if tokens.is_dark { 0.32 } else { 0.42 });
+                .opacity(if tokens.is_dark { 0.32 } else { 0.42 })
+        });
+        let borderless = self.borderless;
 
         let chart_canvas = canvas(
             |_, _, _| (),
@@ -325,10 +331,17 @@ impl RenderOnce for TrafficChart {
                     TrafficCanvasStyle {
                         down_color,
                         up_color,
-                        baseline_color: Some(baseline_color),
+                        baseline_color,
                         down_stroke_width: px(2.4),
                         up_stroke_width: px(1.8),
-                        fill_alpha: if tokens.is_dark { 0.24 } else { 0.20 },
+                        fill_alpha: if borderless {
+                            if tokens.is_dark { 0.16 } else { 0.13 }
+                        } else if tokens.is_dark {
+                            0.24
+                        } else {
+                            0.20
+                        },
+                        serene_resting_horizon: borderless,
                     },
                     window,
                 );
@@ -340,8 +353,8 @@ impl RenderOnce for TrafficChart {
             .relative()
             .w_full()
             .h(self.height)
-            .rounded(px(20.0))
-            .when(!self.borderless, |el| el.bg(tokens.surface_container_low))
+            .rounded(if self.borderless { px(22.0) } else { px(20.0) })
+            .bg(tokens.surface_container_low)
             .overflow_hidden()
             .child(chart_canvas);
 
@@ -473,6 +486,7 @@ impl RenderOnce for MiniSparkline {
                             down_stroke_width: px(1.8),
                             up_stroke_width: px(1.4),
                             fill_alpha: 0.16,
+                            serene_resting_horizon: false,
                         },
                         window,
                     );
@@ -490,6 +504,20 @@ struct TrafficCanvasStyle {
     down_stroke_width: Pixels,
     up_stroke_width: Pixels,
     fill_alpha: f32,
+    serene_resting_horizon: bool,
+}
+
+fn resting_horizon_series(count: usize, phase_offset: f32, base: f32, amp: f32) -> Vec<f32> {
+    let n = count.max(24);
+    let denom = (n - 1) as f32;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / denom;
+            let wave = (t * std::f32::consts::TAU * 1.6 + phase_offset).sin() * amp
+                + (t * std::f32::consts::TAU * 0.7 - phase_offset * 0.5).cos() * (amp * 0.45);
+            (base + wave).clamp(0.06, 0.36)
+        })
+        .collect()
 }
 
 fn paint_traffic_canvas(
@@ -520,10 +548,6 @@ fn paint_traffic_canvas(
         }
     }
 
-    if series.down.is_empty() || series.up.is_empty() {
-        return;
-    }
-
     let plot = PlotRect {
         left,
         width,
@@ -532,20 +556,50 @@ fn paint_traffic_canvas(
         plot_height,
     };
 
-    paint_smooth_series(
-        &series.down,
-        plot,
-        style.down_color,
-        style.fill_alpha,
-        style.down_stroke_width,
-        window,
-    );
+    let all_zero = series.down.iter().all(|&v| v <= f32::EPSILON)
+        && series.up.iter().all(|&v| v <= f32::EPSILON);
+
+    if style.serene_resting_horizon && all_zero {
+        let resting_down = resting_horizon_series(32, 0.35, 0.22, 0.045);
+        let resting_up = resting_horizon_series(32, 2.15, 0.16, 0.035);
+        paint_smooth_series(
+            &resting_up,
+            plot,
+            style.up_color.opacity(0.65),
+            style.fill_alpha * 0.55,
+            style.up_stroke_width,
+            window,
+        );
+        paint_smooth_series(
+            &resting_down,
+            plot,
+            style.down_color.opacity(0.42),
+            style.fill_alpha * 0.65,
+            style.down_stroke_width,
+            window,
+        );
+        return;
+    }
+
+    if series.down.is_empty() || series.up.is_empty() {
+        return;
+    }
+
+    // Paint secondary upload horizon behind primary download curve for clear figure-ground depth.
     paint_smooth_series(
         &series.up,
         plot,
         style.up_color,
         style.fill_alpha * 0.65,
         style.up_stroke_width,
+        window,
+    );
+    paint_smooth_series(
+        &series.down,
+        plot,
+        style.down_color,
+        style.fill_alpha,
+        style.down_stroke_width,
         window,
     );
 }
