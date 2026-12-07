@@ -1,5 +1,6 @@
-//! Activity feature slice: scoped Connections / Rules / Logs tabs with strict RAII
-//! on-demand [`UiTelemetryLease`] management, virtualized tables/lists, and scoped side sheets.
+//! Activity feature slice: Concept C ("Editorial Sanctuary") Connections / Rules / Logs
+//! views with strict RAII on-demand [`UiTelemetryLease`] management, borderless tonal
+//! virtualized data surfaces, contextual bottom [`FloatingActionDock`], and floating side sheets.
 
 pub mod connections;
 pub mod logs;
@@ -10,16 +11,23 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Subscription, Window, div, px,
+    AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, SharedString, Styled, Subscription, Window, div, px, transparent_black,
 };
-use gpui_material::{ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize};
+use gpui_material::theme::{CornerShape, LogicalEdges};
+use gpui_material::{
+    Chip, ChipColors, ChipStateColors, ControlBorder, ControlShapes, ControlSize, IconButton,
+    IconButtonVariant, SemanticTone, TextField, TextFieldColorOverrides, TextFieldColors,
+    TextFieldState, Tooltip,
+};
+use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ConnectionInfo, LogEntry, RuleEntry, TelemetryKind};
 use verve_core::{ClosedConnectionInfo, DomainKind};
-use verve_ui_kit::{segmented_group, theme_tokens};
+use verve_ui_kit::{ModeButtonGroup, ModeOption, ThemeTokens, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::shell::ShellHandle;
+use crate::shell::nav::{symbol_icon, symbol_icon_state};
 
 pub use connections::{
     ConnectionDetailSheet, ConnectionSortColumn, ConnectionsViewMode, ProtocolFilter,
@@ -85,6 +93,133 @@ pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
     a.chars()
         .flat_map(char::to_lowercase)
         .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Renders a compact borderless pill search input styled for [`verve_ui_kit::FloatingActionDock`].
+pub(crate) fn render_dock_search_pill(
+    id: &'static str,
+    aria_label: String,
+    clear_label: String,
+    state: &Entity<TextFieldState>,
+    width: Pixels,
+    tokens: &ThemeTokens,
+) -> AnyElement {
+    let colors = TextFieldColors {
+        unfocused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_low),
+            ..Default::default()
+        },
+        focused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_lowest),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    div()
+        .w(width)
+        .flex_none()
+        .child(
+            TextField::filled(id, aria_label, state)
+                .show_label(false)
+                .shape(CornerShape::Full)
+                .indicator_width(px(0.0), px(0.0))
+                .colors(colors)
+                .content_padding(LogicalEdges::new(6.0, 12.0, 6.0, 4.0))
+                .leading(symbol_icon(Symbol::SEARCH).size(px(16.0)))
+                .clearable(true)
+                .clear_label(clear_label)
+                .min_height(px(36.0)),
+        )
+        .into_any_element()
+}
+
+/// Renders an icon-only dock button wrapped in a Material 3 Plain [`Tooltip`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_dock_icon_button(
+    id: &'static str,
+    tooltip_id: &'static str,
+    label: String,
+    symbol: Symbol,
+    active: bool,
+    danger: bool,
+    disabled: bool,
+    on_activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut btn = IconButton::new(id, label.clone(), symbol_icon_state(symbol, active))
+        .size(ControlSize::Small)
+        .variant(if active {
+            IconButtonVariant::FilledTonal
+        } else {
+            IconButtonVariant::Standard
+        })
+        .disabled(disabled)
+        .on_activate(on_activate);
+    if danger {
+        btn = btn.tone(SemanticTone::Danger);
+    }
+    Tooltip::plain(tooltip_id, btn, label).into_any_element()
+}
+
+/// Renders a borderless Concept C tonal filter [`Chip`] (`pill` resting -> `14px` selected)
+/// with `surface_container_low` idle fill and `secondary_container` selected fill.
+// UPSTREAM(gpui-material): `Chip::filter(...).tonal(true)` still renders a transparent container
+// with a `1px` outline stroke when unselected and not elevated. We override `border`, `colors`,
+// and `shapes` to achieve pure borderless M3 Expressive tonal chips.
+pub(crate) fn tonal_filter_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    tokens: &ThemeTokens,
+) -> Chip {
+    Chip::filter(id, label)
+        .tonal(true)
+        .selected(selected)
+        .border(ControlBorder {
+            width: px(0.0),
+            color: transparent_black(),
+        })
+        .shapes(ControlShapes {
+            resting: Some(CornerShape::Full),
+            pressed: Some(CornerShape::Radii([12.0; 4])),
+            checked: Some(CornerShape::Radii([14.0; 4])),
+        })
+        .colors(ChipColors {
+            enabled: ChipStateColors {
+                container: Some(tokens.surface_container_low),
+                label: Some(tokens.on_surface),
+                leading: Some(tokens.on_surface_variant),
+                trailing: Some(tokens.on_surface_variant),
+                border: Some(transparent_black()),
+            },
+            selected: ChipStateColors {
+                container: Some(tokens.secondary_container),
+                label: Some(tokens.on_secondary_container),
+                leading: Some(tokens.on_secondary_container),
+                trailing: Some(tokens.on_secondary_container),
+                border: Some(transparent_black()),
+            },
+            ..Default::default()
+        })
+}
+
+/// Renders an icon-only inline row action button wrapped in a Material 3 Plain [`Tooltip`].
+pub(crate) fn render_row_icon_button(
+    id: impl Into<SharedString>,
+    tooltip_id: impl Into<SharedString>,
+    label: String,
+    symbol: Symbol,
+    danger: bool,
+    on_activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut btn = IconButton::new(id.into(), label.clone(), symbol_icon(symbol))
+        .size(ControlSize::ExtraSmall)
+        .variant(IconButtonVariant::Standard)
+        .on_activate(on_activate);
+    if danger {
+        btn = btn.tone(SemanticTone::Danger);
+    }
+    Tooltip::plain(tooltip_id.into(), btn, label).into_any_element()
 }
 
 /// Active sub-view within the Activity Center.
@@ -616,51 +751,54 @@ impl ActivityView {
 impl Render for ActivityView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let (conn_count, rules_count) = {
+            let activity = self.store.read(cx).activity();
+            (activity.connections.len(), activity.rules.len())
+        };
+
+        let active_tab = self.active_tab;
+        let conn_label = if conn_count > 0 {
+            format!(
+                "{} · {}",
+                rust_i18n::t!("activity.tab.connections"),
+                conn_count
+            )
+        } else {
+            rust_i18n::t!("activity.tab.connections").into_owned()
+        };
+        let rules_label = if rules_count > 0 {
+            format!("{} · {}", rust_i18n::t!("activity.tab.rules"), rules_count)
+        } else {
+            rust_i18n::t!("activity.tab.rules").into_owned()
+        };
+        let logs_label = rust_i18n::t!("activity.tab.logs").into_owned();
 
         let view = cx.weak_entity();
-        let switcher = segmented_group(
-            ButtonGroup::connected(
-                "activity-tabs",
-                rust_i18n::t!("activity.tabs_label").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "connections",
-                        rust_i18n::t!("activity.tab.connections").into_owned(),
-                    ),
-                    ButtonGroupItem::new("rules", rust_i18n::t!("activity.tab.rules").into_owned()),
-                    ButtonGroupItem::new("logs", rust_i18n::t!("activity.tab.logs").into_owned()),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(
-                ButtonGroupSelection::SingleRequired,
-                [self.active_tab.id_str().into()],
-            )
-            .on_change(move |selected, _, cx| {
-                if let Some(first) = selected.first() {
-                    let next = ActivityTab::from_id_str(first.as_ref());
-                    let _ = view.update(cx, |this, cx| this.switch_tab(next, cx));
-                }
-            }),
-        );
+        let switcher = ModeButtonGroup::new(
+            "activity-tabs",
+            rust_i18n::t!("activity.tabs_label").into_owned(),
+            [
+                ModeOption::new("connections", conn_label).icon(move || {
+                    symbol_icon_state(Symbol::SWAP_HORIZ, active_tab == ActivityTab::Connections)
+                        .size(px(16.0))
+                }),
+                ModeOption::new("rules", rules_label).icon(move || {
+                    symbol_icon_state(Symbol::RULE, active_tab == ActivityTab::Rules).size(px(16.0))
+                }),
+                ModeOption::new("logs", logs_label).icon(move || {
+                    symbol_icon_state(Symbol::TERMINAL, active_tab == ActivityTab::Logs)
+                        .size(px(16.0))
+                }),
+            ],
+        )
+        .selected(active_tab.id_str())
+        .size(ControlSize::Small)
+        .on_change(move |selected, _, cx| {
+            let next = ActivityTab::from_id_str(selected.as_ref());
+            let _ = view.update(cx, |this, cx| this.switch_tab(next, cx));
+        });
 
-        let header = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.on_surface)
-                    .child(rust_i18n::t!("activity.title").into_owned()),
-            )
-            .child(switcher);
-
-        let body = match self.active_tab {
+        let (body, floating_dock) = match self.active_tab {
             ActivityTab::Connections => {
                 connections::render_connections_tab(self, &tokens, window, cx)
             }
@@ -670,13 +808,32 @@ impl Render for ActivityView {
 
         div()
             .id("activity-page")
+            .relative()
             .size_full()
             .overflow_hidden()
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(header)
-            .child(body)
+            .bg(tokens.surface)
+            .child(
+                div()
+                    .size_full()
+                    .max_w(px(1080.0))
+                    .mx_auto()
+                    .px(px(28.0))
+                    .pt(px(10.0))
+                    .pb(px(88.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .justify_center()
+                            .child(switcher),
+                    )
+                    .child(body),
+            )
+            .child(floating_dock)
     }
 }

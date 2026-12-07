@@ -1,15 +1,18 @@
-//! Scoped `440px` right-hand side sheet displaying full structured metadata for a connection.
+//! Scoped floating `440px` right-hand side sheet displaying full structured metadata for a
+//! connection using Concept C [`SegmentedGroup`] containment and tonal route-chain pills.
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Styled, Window, div, px,
+    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, Styled, Window, div, px,
 };
-use gpui_material::{Button, ButtonVariant};
+use gpui_material::theme::ColorRole;
+use gpui_material::{Button, ButtonVariant, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    SheetBody, SheetFooter, ThemeTokens, format_bytes, format_elapsed_compact,
-    format_throughput_bps, format_unix_time_hms_ms, mono_font_family, theme_tokens,
+    SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone,
+    format_bytes, format_elapsed_compact, format_throughput_bps, format_unix_time_hms_ms,
+    mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, UiStore};
@@ -124,50 +127,47 @@ impl ConnectionDetailSheet {
     }
 }
 
+fn detail_section_label(title: String) -> impl IntoElement {
+    div().px(px(4.0)).child(
+        Text::title_small(title)
+            .emphasized(true)
+            .color(ColorRole::Primary),
+    )
+}
+
 fn detail_kv_row(
     label: String,
     value: String,
     mono: Option<&SharedString>,
     tokens: &ThemeTokens,
-) -> AnyElement {
-    let mut value_div = div()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tokens.on_surface);
-    if let Some(font) = mono {
-        value_div = value_div.font_family(font.clone());
-    }
+) -> SegmentedRow {
+    let value_el = if let Some(font) = mono {
+        div()
+            .w_full()
+            .font_family(font.clone())
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(tokens.on_surface)
+            .child(value)
+            .into_any_element()
+    } else {
+        Text::body_medium(value)
+            .emphasized(true)
+            .color(ColorRole::OnSurface)
+            .into_any_element()
+    };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
+    SegmentedRow::new()
+        .padding_x(px(16.0))
+        .padding_y(px(12.0))
         .child(
             div()
-                .text_xs()
-                .text_color(tokens.on_surface_variant)
-                .child(label),
-        )
-        .child(value_div.child(value))
-        .into_any_element()
-}
-
-fn detail_section_card(title: String, tokens: &ThemeTokens) -> gpui::Div {
-    div()
-        .p(px(14.0))
-        .rounded(px(14.0))
-        .bg(tokens.surface_container_low)
-        .border_1()
-        .border_color(tokens.outline_variant)
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.primary)
-                .child(title),
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(Text::label_medium(label).color(ColorRole::OnSurfaceVariant))
+                .child(value_el),
         )
 }
 
@@ -206,11 +206,7 @@ impl Render for ConnectionDetailSheet {
             format!("{} · {}", conn.network.to_ascii_uppercase(), conn.conn_type)
         };
 
-        let mut identity_card = detail_section_card(
-            rust_i18n::t!("activity.connections.detail_section_identity").into_owned(),
-            &tokens,
-        )
-        .child(detail_kv_row(
+        let mut identity_group = SegmentedGroup::new().row(detail_kv_row(
             rust_i18n::t!("activity.connections.detail_host").into_owned(),
             if conn.host.trim().is_empty() {
                 "--".to_owned()
@@ -222,7 +218,7 @@ impl Render for ConnectionDetailSheet {
         ));
 
         if !conn.sniff_host.trim().is_empty() {
-            identity_card = identity_card.child(detail_kv_row(
+            identity_group = identity_group.row(detail_kv_row(
                 rust_i18n::t!("activity.connections.detail_sniff_host").into_owned(),
                 conn.sniff_host.clone(),
                 Some(&mono_font),
@@ -230,99 +226,123 @@ impl Render for ConnectionDetailSheet {
             ));
         }
 
-        identity_card = identity_card
-            .child(detail_kv_row(
+        identity_group = identity_group
+            .row(detail_kv_row(
                 rust_i18n::t!("activity.connections.detail_network").into_owned(),
                 network_type,
                 None,
                 &tokens,
             ))
-            .child(detail_kv_row(
+            .row(detail_kv_row(
                 rust_i18n::t!("activity.connections.detail_source").into_owned(),
                 source_endpoint,
                 Some(&mono_font),
                 &tokens,
             ))
-            .child(detail_kv_row(
+            .row(detail_kv_row(
                 rust_i18n::t!("activity.connections.detail_destination").into_owned(),
                 dest_endpoint,
                 Some(&mono_font),
                 &tokens,
             ));
 
-        let mut chain_row = div()
+        let identity_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(detail_section_label(
+                rust_i18n::t!("activity.connections.detail_section_identity").into_owned(),
+            ))
+            .child(identity_group);
+
+        let mut chain_pills = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(6.0));
         if conn.chains.is_empty() {
-            chain_row = chain_row.child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.on_surface_variant)
-                    .child("--"),
-            );
+            chain_pills =
+                chain_pills.child(Text::body_medium("--").color(ColorRole::OnSurfaceVariant));
         } else {
+            let last_idx = conn.chains.len().saturating_sub(1);
             for (i, hop) in conn.chains.iter().enumerate() {
                 if i > 0 {
-                    chain_row = chain_row.child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child("→"),
+                    chain_pills = chain_pills.child(
+                        Text::label_medium("→")
+                            .emphasized(true)
+                            .color(ColorRole::OnSurfaceVariant),
                     );
                 }
-                chain_row = chain_row.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(tokens.secondary_container)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_secondary_container)
-                        .child(hop.clone()),
-                );
+                let tone = if i == last_idx {
+                    TonalPillTone::Primary
+                } else {
+                    TonalPillTone::Secondary
+                };
+                chain_pills = chain_pills.child(TonalPill::new(hop.clone()).tone(tone));
             }
         }
 
-        let mut routing_card = detail_section_card(
-            rust_i18n::t!("activity.connections.detail_section_routing").into_owned(),
-            &tokens,
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(tokens.on_surface_variant)
-                        .child(rust_i18n::t!("activity.connections.detail_chain").into_owned()),
-                )
-                .child(chain_row),
-        )
-        .child(detail_kv_row(
-            rust_i18n::t!("activity.connections.detail_rule").into_owned(),
-            format_matched_rule(conn),
-            Some(&mono_font),
-            &tokens,
-        ))
-        .child(detail_kv_row(
-            rust_i18n::t!("activity.connections.detail_process").into_owned(),
-            if conn.process.trim().is_empty() {
-                "--".to_owned()
-            } else {
-                conn.process.clone()
-            },
-            None,
-            &tokens,
-        ));
+        let chain_row = SegmentedRow::new()
+            .padding_x(px(16.0))
+            .padding_y(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("activity.connections.detail_chain").into_owned(),
+                        )
+                        .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .child(chain_pills),
+            );
+
+        let matched_rule = format_matched_rule(conn);
+        let rule_row = SegmentedRow::new()
+            .padding_x(px(16.0))
+            .padding_y(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("activity.connections.detail_rule").into_owned(),
+                        )
+                        .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .child(TonalPill::new(matched_rule).tone(TonalPillTone::Primary)),
+                    ),
+            );
+
+        let mut routing_group =
+            SegmentedGroup::new()
+                .row(chain_row)
+                .row(rule_row)
+                .row(detail_kv_row(
+                    rust_i18n::t!("activity.connections.detail_process").into_owned(),
+                    if conn.process.trim().is_empty() {
+                        "--".to_owned()
+                    } else {
+                        conn.process.clone()
+                    },
+                    None,
+                    &tokens,
+                ));
 
         if !conn.process_path.trim().is_empty() {
-            routing_card = routing_card.child(detail_kv_row(
+            routing_group = routing_group.row(detail_kv_row(
                 rust_i18n::t!("activity.connections.detail_process_path").into_owned(),
                 conn.process_path.clone(),
                 Some(&mono_font),
@@ -330,40 +350,46 @@ impl Render for ConnectionDetailSheet {
             ));
         }
 
+        let routing_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(detail_section_label(
+                rust_i18n::t!("activity.connections.detail_section_routing").into_owned(),
+            ))
+            .child(routing_group);
+
         let end_ms = self.closed_unix_ms.unwrap_or(now_ms);
-        let mut traffic_card = detail_section_card(
-            rust_i18n::t!("activity.connections.detail_section_traffic").into_owned(),
-            &tokens,
-        )
-        .child(detail_kv_row(
-            rust_i18n::t!("activity.connections.detail_rate").into_owned(),
-            format!(
-                "↓ {} · ↑ {}",
-                format_throughput_bps(conn.download_bps),
-                format_throughput_bps(conn.upload_bps)
-            ),
-            Some(&mono_font),
-            &tokens,
-        ))
-        .child(detail_kv_row(
-            rust_i18n::t!("activity.connections.detail_total").into_owned(),
-            format!(
-                "↓ {} · ↑ {}",
-                format_bytes(conn.download_bytes),
-                format_bytes(conn.upload_bytes)
-            ),
-            Some(&mono_font),
-            &tokens,
-        ))
-        .child(detail_kv_row(
-            rust_i18n::t!("activity.connections.detail_started").into_owned(),
-            format_unix_time_hms_ms(conn.start_unix_ms as i64),
-            Some(&mono_font),
-            &tokens,
-        ));
+        let mut traffic_group = SegmentedGroup::new()
+            .row(detail_kv_row(
+                rust_i18n::t!("activity.connections.detail_rate").into_owned(),
+                format!(
+                    "↓ {} · ↑ {}",
+                    format_throughput_bps(conn.download_bps),
+                    format_throughput_bps(conn.upload_bps)
+                ),
+                Some(&mono_font),
+                &tokens,
+            ))
+            .row(detail_kv_row(
+                rust_i18n::t!("activity.connections.detail_total").into_owned(),
+                format!(
+                    "↓ {} · ↑ {}",
+                    format_bytes(conn.download_bytes),
+                    format_bytes(conn.upload_bytes)
+                ),
+                Some(&mono_font),
+                &tokens,
+            ))
+            .row(detail_kv_row(
+                rust_i18n::t!("activity.connections.detail_started").into_owned(),
+                format_unix_time_hms_ms(conn.start_unix_ms as i64),
+                Some(&mono_font),
+                &tokens,
+            ));
 
         if let Some(closed_ms) = self.closed_unix_ms {
-            traffic_card = traffic_card.child(detail_kv_row(
+            traffic_group = traffic_group.row(detail_kv_row(
                 rust_i18n::t!("activity.connections.detail_closed_at").into_owned(),
                 format_unix_time_hms_ms(closed_ms as i64),
                 Some(&mono_font),
@@ -371,19 +397,28 @@ impl Render for ConnectionDetailSheet {
             ));
         }
 
-        traffic_card = traffic_card.child(detail_kv_row(
+        traffic_group = traffic_group.row(detail_kv_row(
             rust_i18n::t!("activity.connections.detail_duration").into_owned(),
             format_elapsed_compact(connection_elapsed_secs(conn, end_ms)),
             Some(&mono_font),
             &tokens,
         ));
 
+        let traffic_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(detail_section_label(
+                rust_i18n::t!("activity.connections.detail_section_traffic").into_owned(),
+            ))
+            .child(traffic_group);
+
         let weak_rule = cx.weak_entity();
         let add_rule_btn = Button::new(
             "activity-detail-add-quick-rule",
             rust_i18n::t!("activity.connections.detail_add_rule").into_owned(),
         )
-        .variant(ButtonVariant::FilledTonal)
+        .variant(ButtonVariant::Filled)
         .leading_icon(symbol_icon(Symbol::ADD_CIRCLE))
         .on_activate(move |window, cx| {
             let _ = weak_rule.update(cx, |this, cx| {
@@ -399,7 +434,8 @@ impl Render for ConnectionDetailSheet {
                     "activity-detail-close-connection",
                     rust_i18n::t!("activity.connections.detail_close").into_owned(),
                 )
-                .variant(ButtonVariant::Outlined)
+                .variant(ButtonVariant::FilledTonal)
+                .tone(SemanticTone::Danger)
                 .leading_icon(symbol_icon(Symbol::CLOSE))
                 .on_activate(move |window, cx| {
                     let _ = weak_close.update(cx, |this, cx| {
@@ -415,12 +451,12 @@ impl Render for ConnectionDetailSheet {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(16.0))
             .child(
                 SheetBody::new()
-                    .child(identity_card)
-                    .child(routing_card)
-                    .child(traffic_card),
+                    .child(identity_section)
+                    .child(routing_section)
+                    .child(traffic_section),
             )
             .child(footer)
     }

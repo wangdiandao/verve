@@ -1,21 +1,29 @@
-//! Scoped `460px` right-hand side sheet for viewing, manually adding, and deleting saved
-//! declarative quick rules (`SettingsSlice::syncable.quick_rules`).
+//! Scoped floating `460px` right-hand side sheet for viewing, manually adding, and deleting
+//! saved declarative quick rules (`SettingsSlice::syncable.quick_rules`) using Concept C
+//! [`SegmentedGroup`] containment.
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder,
     px,
 };
+use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
-    Button, ButtonVariant, Chip, ControlSize, IconButton, TextField, TextFieldEvent, TextFieldState,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, SemanticTone, Text,
+    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
-use verve_ui_kit::{EmptyState, SheetBody, ThemeTokens, mono_font_family, theme_tokens};
+use verve_ui_kit::{
+    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, ThemeTokens, TonalPill,
+    TonalPillTone, mono_font_family, theme_tokens,
+};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
+
+use super::tonal_filter_chip;
 
 const QUICK_RULES_MANAGE_SHEET_WIDTH_PX: f32 = 460.0;
 
@@ -362,49 +370,78 @@ impl QuickRulesManageSheet {
         tokens: &ThemeTokens,
         mono_font: &SharedString,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> SegmentedRow {
         let is_busy = self.is_busy();
-        let weak = cx.weak_entity();
-        let rule_owned = rule.to_owned();
-        let delete_btn = IconButton::new(
-            SharedString::from(format!("quick-rule-delete-{idx}")),
-            rust_i18n::t!("activity.rules.quick_rules_delete_tooltip", rule = rule).into_owned(),
-            symbol_icon(Symbol::DELETE),
-        )
-        .size(ControlSize::ExtraSmall)
-        .disabled(is_busy)
-        .on_activate(move |window, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                this.remove_rule(rule_owned.clone(), window, cx);
-            });
-        });
+        let is_removing_this = self.removing_rule.as_deref() == Some(rule);
+        let delete_tooltip =
+            rust_i18n::t!("activity.rules.quick_rules_delete_tooltip", rule = rule).into_owned();
 
-        div()
+        let trailing: AnyElement = if is_removing_this {
+            div()
+                .flex_none()
+                .size(px(32.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    MorphLoader::new(
+                        SharedString::from(format!("quick-rule-removing-{idx}")),
+                        delete_tooltip,
+                    )
+                    .size(px(18.0))
+                    .color(tokens.error),
+                )
+                .into_any_element()
+        } else {
+            let weak = cx.weak_entity();
+            let rule_owned = rule.to_owned();
+            let delete_btn = IconButton::new(
+                SharedString::from(format!("quick-rule-delete-{idx}")),
+                delete_tooltip.clone(),
+                symbol_icon(Symbol::DELETE),
+            )
+            .size(ControlSize::ExtraSmall)
+            .variant(IconButtonVariant::Standard)
+            .tone(SemanticTone::Danger)
+            .disabled(is_busy)
+            .on_activate(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.remove_rule(rule_owned.clone(), window, cx);
+                });
+            });
+            Tooltip::plain(
+                SharedString::from(format!("quick-rule-delete-{idx}-tip")),
+                delete_btn,
+                delete_tooltip,
+            )
+            .into_any_element()
+        };
+
+        SegmentedRow::new()
             .id(SharedString::from(format!("quick-rule-saved-{idx}")))
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(12.0))
-            .bg(tokens.surface_container_low)
-            .border_1()
-            .border_color(tokens.outline_variant)
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .padding_x(px(16.0))
+            .padding_y(px(12.0))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(mono_font.clone())
-                    .text_xs()
-                    .text_color(tokens.on_surface)
-                    .child(rule.to_owned()),
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font.clone())
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.on_surface)
+                            .child(rule.to_owned()),
+                    )
+                    .child(trailing),
             )
-            .child(div().flex_none().child(delete_btn))
-            .into_any_element()
     }
 }
 
@@ -424,13 +461,17 @@ impl Render for QuickRulesManageSheet {
             let is_selected = self.selected_rule_type == rule_type;
             let weak = cx.weak_entity();
             type_chips = type_chips.child(
-                Chip::filter(("quick-rules-manage-type", idx), rule_type)
-                    .selected(is_selected)
-                    .on_change(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.select_rule_type(rule_type, cx);
-                        });
-                    }),
+                tonal_filter_chip(
+                    ("quick-rules-manage-type", idx),
+                    rule_type,
+                    is_selected,
+                    &tokens,
+                )
+                .on_change(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.select_rule_type(rule_type, cx);
+                    });
+                }),
             );
         }
 
@@ -440,13 +481,17 @@ impl Render for QuickRulesManageSheet {
             let weak = cx.weak_entity();
             let policy_name = policy.clone();
             policy_chips = policy_chips.child(
-                Chip::filter(("quick-rules-manage-policy", idx), policy.clone())
-                    .selected(is_selected)
-                    .on_change(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.select_policy(policy_name.clone(), cx);
-                        });
-                    }),
+                tonal_filter_chip(
+                    ("quick-rules-manage-policy", idx),
+                    policy.clone(),
+                    is_selected,
+                    &tokens,
+                )
+                .on_change(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.select_policy(policy_name.clone(), cx);
+                    });
+                }),
             );
         }
 
@@ -457,7 +502,17 @@ impl Render for QuickRulesManageSheet {
         )
         .size(ControlSize::Small)
         .variant(ButtonVariant::Filled)
-        .leading_icon(symbol_icon(Symbol::ADD_CIRCLE))
+        .leading_icon(if self.adding {
+            MorphLoader::new(
+                "quick-rules-manage-adding",
+                rust_i18n::t!("activity.quick_rule.add_btn").into_owned(),
+            )
+            .size(px(16.0))
+            .color(tokens.on_primary)
+            .into_any_element()
+        } else {
+            symbol_icon(Symbol::ADD_CIRCLE).into_any_element()
+        })
         .disabled(preview.is_err() || is_busy)
         .on_activate(move |window, cx| {
             let _ = weak_add.update(cx, |this, cx| {
@@ -481,132 +536,198 @@ impl Render for QuickRulesManageSheet {
             ),
         };
 
-        let composer = div()
-            .p(px(14.0))
-            .rounded(px(16.0))
-            .bg(tokens.surface_container_low)
-            .border_1()
-            .border_color(tokens.outline_variant)
+        let payload_colors = TextFieldColors {
+            unfocused: TextFieldColorOverrides {
+                container: Some(tokens.surface_container_lowest),
+                ..Default::default()
+            },
+            focused: TextFieldColorOverrides {
+                container: Some(tokens.surface_container_lowest),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut composer_group = SegmentedGroup::new().row(
+            SegmentedRow::new()
+                .padding_x(px(16.0))
+                .padding_y(px(14.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            Text::label_medium(
+                                rust_i18n::t!("activity.rules.quick_rules_type_label").into_owned(),
+                            )
+                            .emphasized(true)
+                            .color(ColorRole::OnSurfaceVariant),
+                        )
+                        .child(type_chips),
+                ),
+        );
+
+        if !is_match_rule {
+            composer_group = composer_group.row(
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(14.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                Text::label_medium(
+                                    rust_i18n::t!("activity.rules.quick_rules_payload_label")
+                                        .into_owned(),
+                                )
+                                .emphasized(true)
+                                .color(ColorRole::OnSurfaceVariant),
+                            )
+                            .child(
+                                TextField::filled(
+                                    "quick-rules-manage-payload",
+                                    rust_i18n::t!("activity.rules.quick_rules_payload_label")
+                                        .into_owned(),
+                                    &payload_state,
+                                )
+                                .show_label(false)
+                                .shape(CornerShape::Radii([14.0; 4]))
+                                .indicator_width(px(0.0), px(0.0))
+                                .colors(payload_colors)
+                                .content_padding(LogicalEdges::new(8.0, 12.0, 8.0, 12.0))
+                                .clearable(true)
+                                .min_height(px(38.0)),
+                            ),
+                    ),
+            );
+        }
+
+        composer_group = composer_group
+            .row(
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(14.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                Text::label_medium(
+                                    rust_i18n::t!("activity.quick_rule.policy_section")
+                                        .into_owned(),
+                                )
+                                .emphasized(true)
+                                .color(ColorRole::OnSurfaceVariant),
+                            )
+                            .child(policy_chips),
+                    ),
+            )
+            .row(
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(14.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(12.0))
+                                    .bg(tokens.surface_container_lowest)
+                                    .font_family(mono_font.clone())
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if preview.is_ok() {
+                                        tokens.on_surface
+                                    } else {
+                                        tokens.on_surface_variant
+                                    })
+                                    .child(preview_text),
+                            )
+                            .child(div().flex_none().child(add_btn)),
+                    ),
+            );
+
+        let composer_section = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.primary)
-                    .child(rust_i18n::t!("activity.rules.quick_rules_add_section").into_owned()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface_variant)
-                            .child(
-                                rust_i18n::t!("activity.rules.quick_rules_type_label").into_owned(),
-                            ),
+                div().px(px(4.0)).child(
+                    Text::title_small(
+                        rust_i18n::t!("activity.rules.quick_rules_add_section").into_owned(),
                     )
-                    .child(type_chips),
+                    .emphasized(true)
+                    .color(ColorRole::Primary),
+                ),
             )
-            .when(!is_match_rule, |el| {
-                el.child(
-                    TextField::outlined(
-                        "quick-rules-manage-payload",
-                        rust_i18n::t!("activity.rules.quick_rules_payload_label").into_owned(),
-                        &payload_state,
-                    )
-                    .clearable(true)
-                    .min_height(px(36.0)),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface_variant)
-                            .child(
-                                rust_i18n::t!("activity.quick_rule.policy_section").into_owned(),
-                            ),
-                    )
-                    .child(policy_chips),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.surface_container)
-                            .border_1()
-                            .border_color(tokens.outline_variant)
-                            .font_family(mono_font.clone())
-                            .text_xs()
-                            .text_color(if preview.is_ok() {
-                                tokens.on_surface
-                            } else {
-                                tokens.on_surface_variant
-                            })
-                            .child(preview_text),
-                    )
-                    .child(div().flex_none().child(add_btn)),
-            )
+            .child(composer_group)
             .when_some(self.error_message.clone(), |el, err| {
                 el.child(
                     div()
-                        .p(px(10.0))
-                        .rounded(px(10.0))
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(16.0))
                         .bg(tokens.error_container)
-                        .text_xs()
-                        .text_color(tokens.on_error_container)
-                        .child(err),
+                        .child(
+                            Text::body_small(err)
+                                .wrap()
+                                .color(ColorRole::OnErrorContainer),
+                        ),
                 )
             });
 
         let saved_header = div()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(tokens.on_surface_variant)
+            .w_full()
+            .px(px(4.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
             .child(
-                rust_i18n::t!(
-                    "activity.rules.quick_rules_saved_count",
-                    count = saved_rules.len()
+                Text::title_small(
+                    rust_i18n::t!(
+                        "activity.rules.quick_rules_saved_count",
+                        count = saved_rules.len()
+                    )
+                    .into_owned(),
                 )
-                .into_owned(),
-            );
+                .emphasized(true)
+                .color(ColorRole::OnSurface),
+            )
+            .child(TonalPill::new(saved_rules.len().to_string()).tone(TonalPillTone::Secondary));
 
-        let mut body = SheetBody::new().child(composer).child(saved_header);
+        let mut body = SheetBody::new().child(composer_section).child(saved_header);
 
         if saved_rules.is_empty() {
             body = body.child(
-                EmptyState::new(
-                    rust_i18n::t!("activity.rules.quick_rules_empty").into_owned(),
-                    "",
-                )
-                .borderless(),
+                EmptyCanvas::new(rust_i18n::t!("activity.rules.quick_rules_empty").into_owned())
+                    .icon(symbol_icon(Symbol::BOLT).size(px(28.0))),
             );
         } else {
+            let mut saved_group = SegmentedGroup::new();
             for (idx, rule) in saved_rules.iter().enumerate() {
-                body = body.child(self.render_saved_rule_row(idx, rule, &tokens, &mono_font, cx));
+                saved_group =
+                    saved_group.row(self.render_saved_rule_row(idx, rule, &tokens, &mono_font, cx));
             }
+            body = body.child(saved_group);
         }
 
         div().id("quick-rules-manage-sheet").w_full().child(body)

@@ -1,5 +1,5 @@
-//! Unified table header and row renderer for both active and closed connections,
-//! with responsive hiding of secondary columns (`Process` / `Duration`) below 900px width.
+//! Borderless Material 3 Expressive table header and row renderer for active and closed
+//! connections, with responsive hiding of secondary columns (`Process` / `Duration`) below 900px.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -8,20 +8,21 @@ use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px,
 };
-use gpui_material::{ControlSize, IconButton};
+use gpui_material::Text;
+use gpui_material::theme::ColorRole;
 use gpui_material_symbols::Symbol;
 use verve_core::ClosedConnectionInfo;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    ThemeTokens, format_bytes, format_elapsed_compact, format_throughput_bps,
-    format_unix_time_hms_ms,
+    ThemeTokens, TonalPill, TonalPillTone, format_bytes, format_elapsed_compact,
+    format_throughput_bps, format_unix_time_hms_ms,
 };
 
 use crate::bridge::{CommandDispatcher, UiStore};
 use crate::shell::ShellHandle;
 use crate::shell::nav::symbol_icon;
 
-use super::super::ActivityView;
+use super::super::{ActivityView, render_row_icon_button};
 use super::detail_sheet::open_connection_detail_sheet;
 use super::model::{
     ConnectionSortColumn, ConnectionsViewMode, SortDirection, connection_elapsed_secs,
@@ -29,7 +30,7 @@ use super::model::{
 };
 use super::quick_rule_sheet::open_quick_rule_sheet;
 
-const CONNECTION_ROW_HEIGHT_PX: f32 = 40.0;
+const CONNECTION_ROW_HEIGHT_PX: f32 = 48.0;
 
 #[derive(Clone)]
 pub(crate) enum ConnectionRowSource {
@@ -83,12 +84,6 @@ fn render_sort_header_cell(
         .items_center()
         .gap(px(4.0))
         .cursor_pointer()
-        .text_xs()
-        .font_weight(if is_active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
         .text_color(if is_active {
             tokens.primary
         } else {
@@ -99,8 +94,16 @@ fn render_sort_header_cell(
                 this.toggle_connection_sort(column, cx);
             });
         })
-        .child(label)
-        .when_some(chevron, |el, sym| el.child(symbol_icon(sym).size(px(14.0))))
+        .child(
+            Text::label_medium(label)
+                .emphasized(is_active)
+                .color(if is_active {
+                    ColorRole::Primary
+                } else {
+                    ColorRole::OnSurfaceVariant
+                }),
+        )
+        .when_some(chevron, |el, sym| el.child(symbol_icon(sym).size(px(15.0))))
 }
 
 pub(crate) fn render_table_header(
@@ -120,16 +123,13 @@ pub(crate) fn render_table_header(
 
     div()
         .w_full()
-        .h(px(34.0))
-        .px(px(12.0))
-        .rounded_t(px(12.0))
-        .bg(tokens.surface_container)
-        .border_b_1()
-        .border_color(tokens.outline_variant)
+        .h(px(42.0))
+        .px(px(20.0))
+        .bg(tokens.surface_container_low)
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(10.0))
         .child(
             render_sort_header_cell(
                 "activity-sort-host",
@@ -141,35 +141,28 @@ pub(crate) fn render_table_header(
                 view.clone(),
             )
             .flex_1()
-            .min_w(px(124.0)),
+            .min_w(px(132.0)),
         )
         .child(
-            div()
-                .w(px(92.0))
-                .flex_none()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.on_surface_variant)
-                .child(rust_i18n::t!("activity.connections.col_chain").into_owned()),
+            div().w(px(104.0)).flex_none().child(
+                Text::label_medium(rust_i18n::t!("activity.connections.col_chain").into_owned())
+                    .color(ColorRole::OnSurfaceVariant),
+            ),
         )
         .child(
-            div()
-                .w(px(104.0))
-                .flex_none()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.on_surface_variant)
-                .child(rust_i18n::t!("activity.connections.col_rule").into_owned()),
+            div().w(px(112.0)).flex_none().child(
+                Text::label_medium(rust_i18n::t!("activity.connections.col_rule").into_owned())
+                    .color(ColorRole::OnSurfaceVariant),
+            ),
         )
         .when(show_secondary_cols, |row| {
             row.child(
-                div()
-                    .w(px(84.0))
-                    .flex_none()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_surface_variant)
-                    .child(rust_i18n::t!("activity.connections.col_process").into_owned()),
+                div().w(px(88.0)).flex_none().child(
+                    Text::label_medium(
+                        rust_i18n::t!("activity.connections.col_process").into_owned(),
+                    )
+                    .color(ColorRole::OnSurfaceVariant),
+                ),
             )
         })
         .child(
@@ -182,7 +175,7 @@ pub(crate) fn render_table_header(
                 tokens,
                 view.clone(),
             )
-            .w(px(108.0))
+            .w(px(120.0))
             .flex_none(),
         )
         .child(
@@ -195,7 +188,7 @@ pub(crate) fn render_table_header(
                 tokens,
                 view.clone(),
             )
-            .w(px(76.0))
+            .w(px(80.0))
             .flex_none(),
         )
         .when(show_secondary_cols, |row| {
@@ -209,18 +202,15 @@ pub(crate) fn render_table_header(
                     tokens,
                     view,
                 )
-                .w(px(56.0))
+                .w(px(60.0))
                 .flex_none(),
             )
         })
         .child(
-            div()
-                .w(px(64.0))
-                .flex_none()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.on_surface_variant)
-                .child(rust_i18n::t!("activity.connections.col_actions").into_owned()),
+            div().w(px(64.0)).flex_none().flex().justify_end().child(
+                Text::label_medium(rust_i18n::t!("activity.connections.col_actions").into_owned())
+                    .color(ColorRole::OnSurfaceVariant),
+            ),
         )
         .into_any_element()
 }
@@ -302,42 +292,45 @@ pub(crate) fn render_connection_row(
     } else {
         format!("activity-closed-conn-quick-rule-{ix}")
     };
-    let quick_rule_btn = IconButton::new(
-        SharedString::from(qr_id),
+    let qr_tip_id = format!("{qr_id}-tip");
+    let quick_rule_btn = render_row_icon_button(
+        qr_id,
+        qr_tip_id,
         rust_i18n::t!("activity.connections.quick_rule_tooltip").into_owned(),
-        symbol_icon(Symbol::ADD_CIRCLE),
-    )
-    .size(ControlSize::ExtraSmall)
-    .on_activate(move |window, cx| {
-        if let Some((conn, _)) = qr_source.get(src_idx) {
-            let _ = open_quick_rule_sheet(
-                conn.clone(),
-                qr_store.clone(),
-                qr_commands.clone(),
-                qr_shell.clone(),
-                window,
-                cx,
-            );
-        }
-    });
+        Symbol::ADD_CIRCLE,
+        false,
+        move |window, cx| {
+            if let Some((conn, _)) = qr_source.get(src_idx) {
+                let _ = open_quick_rule_sheet(
+                    conn.clone(),
+                    qr_store.clone(),
+                    qr_commands.clone(),
+                    qr_shell.clone(),
+                    window,
+                    cx,
+                );
+            }
+        },
+    );
 
     let close_btn = is_active.then(|| {
         let close_source = source.clone();
         let close_commands = commands.clone();
-        IconButton::new(
-            SharedString::from(format!("activity-conn-close-{ix}")),
+        render_row_icon_button(
+            format!("activity-conn-close-{ix}"),
+            format!("activity-conn-close-{ix}-tip"),
             rust_i18n::t!("activity.connections.close_tooltip").into_owned(),
-            symbol_icon(Symbol::CLOSE),
+            Symbol::CLOSE,
+            true,
+            move |_, _| {
+                if let Some((conn, _)) = close_source.get(src_idx) {
+                    close_commands.close_connection(Some(conn.id.clone()));
+                }
+            },
         )
-        .size(ControlSize::ExtraSmall)
-        .on_activate(move |_, _| {
-            if let Some((conn, _)) = close_source.get(src_idx) {
-                close_commands.close_connection(Some(conn.id.clone()));
-            }
-        })
     });
 
-    let hover_bg = tokens.surface_container;
+    let hover_bg = tokens.surface_container_low;
     let row_id = if is_active {
         ("activity-conn-row", ix)
     } else {
@@ -349,162 +342,162 @@ pub(crate) fn render_connection_row(
         ("activity-closed-conn-actions", ix)
     };
 
+    // UPSTREAM(gpui-material): `gpui_material::Text` lacks monospace font-family selection and
+    // flex-parent width truncation (`Text::truncate` requires a fixed `Pixels` bound). Dense
+    // virtualized table cells use GPUI divs with `>= 12px` explicit sizing and `truncate()`.
     div()
-        .id(row_id)
         .w_full()
         .h(px(CONNECTION_ROW_HEIGHT_PX))
-        .px(px(12.0))
-        .border_b_1()
-        .border_color(tokens.outline_variant)
-        .hover(move |style| style.bg(hover_bg))
-        .cursor_pointer()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .on_click(move |_, window, cx| {
-            if let Some((conn, closed_ms)) = detail_source.get(src_idx) {
-                let _ = open_connection_detail_sheet(
-                    conn.clone(),
-                    closed_ms,
-                    detail_store.clone(),
-                    detail_commands.clone(),
-                    detail_shell.clone(),
-                    window,
-                    cx,
-                );
-            }
-        })
-        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            cx.stop_propagation();
-            if let Some((conn, _)) = rclick_source.get(src_idx) {
-                let _ = open_quick_rule_sheet(
-                    conn.clone(),
-                    rclick_store.clone(),
-                    rclick_commands.clone(),
-                    rclick_shell.clone(),
-                    window,
-                    cx,
-                );
-            }
-        })
+        .px(px(8.0))
+        .py(px(2.0))
         .child(
             div()
-                .flex_1()
-                .min_w(px(124.0))
+                .id(row_id)
+                .size_full()
+                .px(px(12.0))
+                .rounded(px(14.0))
+                .hover(move |style| style.bg(hover_bg))
+                .cursor_pointer()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(if is_udp {
-                            tokens.tertiary_container
-                        } else {
-                            tokens.secondary_container
-                        })
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_udp {
-                            tokens.on_tertiary_container
-                        } else {
-                            tokens.on_secondary_container
-                        })
-                        .child(proto_label),
-                )
+                .gap(px(10.0))
+                .on_click(move |_, window, cx| {
+                    if let Some((conn, closed_ms)) = detail_source.get(src_idx) {
+                        let _ = open_connection_detail_sheet(
+                            conn.clone(),
+                            closed_ms,
+                            detail_store.clone(),
+                            detail_commands.clone(),
+                            detail_shell.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some((conn, _)) = rclick_source.get(src_idx) {
+                        let _ = open_quick_rule_sheet(
+                            conn.clone(),
+                            rclick_store.clone(),
+                            rclick_commands.clone(),
+                            rclick_shell.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                })
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(132.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(TonalPill::new(proto_label).tone(if is_udp {
+                            TonalPillTone::Tertiary
+                        } else {
+                            TonalPillTone::Primary
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono_font.clone())
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.on_surface)
+                                .child(host_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(104.0))
+                        .flex_none()
                         .truncate()
-                        .text_xs()
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.on_surface)
-                        .child(host_label),
-                ),
-        )
-        .child(
-            div()
-                .w(px(92.0))
-                .flex_none()
-                .truncate()
-                .text_xs()
-                .text_color(tokens.on_surface_variant)
-                .child(chain_label),
-        )
-        .child(
-            div()
-                .w(px(104.0))
-                .flex_none()
-                .truncate()
-                .text_xs()
-                .text_color(tokens.on_surface_variant)
-                .child(rule_label),
-        )
-        .when(show_secondary_cols, |row| {
-            row.child(
-                div()
-                    .w(px(84.0))
-                    .flex_none()
-                    .truncate()
-                    .text_xs()
-                    .text_color(tokens.on_surface_variant)
-                    .child(process_label),
-            )
-        })
-        .child(
-            div()
-                .w(px(108.0))
-                .flex_none()
-                .truncate()
-                .font_family(mono_font.clone())
-                .text_xs()
-                .text_color(if is_active {
-                    tokens.on_surface
-                } else {
-                    tokens.on_surface_variant
+                        .child(chain_label),
+                )
+                .child(
+                    div()
+                        .w(px(112.0))
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(tokens.on_surface_variant)
+                        .child(rule_label),
+                )
+                .when(show_secondary_cols, |row| {
+                    row.child(
+                        div()
+                            .w(px(88.0))
+                            .flex_none()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(tokens.on_surface_variant)
+                            .child(process_label),
+                    )
                 })
-                .child(rate_or_closed_label),
-        )
-        .child(
-            div()
-                .w(px(76.0))
-                .flex_none()
-                .truncate()
-                .font_family(mono_font.clone())
-                .text_xs()
-                .text_color(tokens.on_surface_variant)
-                .child(total_label),
-        )
-        .when(show_secondary_cols, |row| {
-            row.child(
-                div()
-                    .w(px(56.0))
-                    .flex_none()
-                    .truncate()
-                    .font_family(mono_font.clone())
-                    .text_xs()
-                    .text_color(tokens.on_surface_variant)
-                    .child(duration_label),
-            )
-        })
-        .child(
-            div()
-                .id(actions_id)
-                .w(px(64.0))
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(2.0))
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(quick_rule_btn)
-                .when_some(close_btn, |el, btn| el.child(btn)),
+                .child(
+                    div()
+                        .w(px(120.0))
+                        .flex_none()
+                        .truncate()
+                        .font_family(mono_font.clone())
+                        .text_size(px(12.5))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_active {
+                            tokens.on_surface
+                        } else {
+                            tokens.on_surface_variant
+                        })
+                        .child(rate_or_closed_label),
+                )
+                .child(
+                    div()
+                        .w(px(80.0))
+                        .flex_none()
+                        .truncate()
+                        .font_family(mono_font.clone())
+                        .text_size(px(12.5))
+                        .text_color(tokens.on_surface_variant)
+                        .child(total_label),
+                )
+                .when(show_secondary_cols, |row| {
+                    row.child(
+                        div()
+                            .w(px(60.0))
+                            .flex_none()
+                            .truncate()
+                            .font_family(mono_font.clone())
+                            .text_size(px(12.5))
+                            .text_color(tokens.on_surface_variant)
+                            .child(duration_label),
+                    )
+                })
+                .child(
+                    div()
+                        .id(actions_id)
+                        .w(px(64.0))
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(2.0))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(quick_rule_btn)
+                        .when_some(close_btn, |el, btn| el.child(btn)),
+                ),
         )
         .into_any_element()
 }
