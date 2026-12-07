@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Core & Kernel
 
+- Windows installers and portable builds now bundle default GeoIP, GeoSite, and ASN databases (`geodata/Country.mmdb`, `GeoIP.dat`, `GeoSite.dat`, `ASN.mmdb`) and seed any missing runtime files from them automatically (never overwriting existing files), so first-time offline starts work without downloading from GitHub or jsDelivr.
 - Latency tests show each node's result as soon as it arrives instead of after the whole group finishes, and run up to 32 tests at a time instead of 8.
 - A proxy group is tested with the test URL set in its config (`url`); groups without one use the default test URL from settings.
 

@@ -460,6 +460,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             });
         }
 
+        self.seed_bundled_geo_files(&crate::geo::ALL_GEO_FILES)
+            .await;
+
         if self.config.auto_start_on_boot {
             self.start_with_geo_gate(recovery::DeferredStart::Bootstrap(None))
                 .await;

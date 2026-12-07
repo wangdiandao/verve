@@ -36,9 +36,10 @@ pub use exit_ip::{
     parse_exit_ip_json,
 };
 pub use geo::{
-    DEFAULT_GEO_DATA_SOURCES, GEO_ASN_MMDB, GEO_COUNTRY_MMDB, GEO_GEOIP_DAT, GEO_GEOSITE_DAT,
-    GeoDataDownloader, GeoDataState, GeoFile, MAX_GEO_FILE_BYTES, all_geo_files_present,
-    geo_file_present, missing_geo_files, parse_sha256sum, required_geo_files,
+    ALL_GEO_FILES, BUNDLED_GEO_DATA_DIR_NAME, DEFAULT_GEO_DATA_SOURCES, GEO_ASN_MMDB,
+    GEO_COUNTRY_MMDB, GEO_GEOIP_DAT, GEO_GEOSITE_DAT, GeoDataDownloader, GeoDataState, GeoFile,
+    MAX_GEO_FILE_BYTES, all_geo_files_present, default_bundled_geo_data_dir, geo_file_present,
+    missing_geo_files, parse_sha256sum, required_geo_files, seed_missing_geo_files,
 };
 pub use service_ipc::{
     DEFAULT_IPC_CONNECT_TIMEOUT, DEFAULT_IPC_FAST_READ_TIMEOUT, DEFAULT_IPC_MUTATION_READ_TIMEOUT,

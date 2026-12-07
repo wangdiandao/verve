@@ -97,8 +97,8 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "GPL-3.0-or-later"
 ; Localized strings
 LangString SEC_CORE_NAME ${LANG_SIMPCHINESE} "Verve 核心程序（必需）"
 LangString SEC_CORE_NAME ${LANG_ENGLISH} "Verve Core Application (Required)"
-LangString SEC_CORE_DESC ${LANG_SIMPCHINESE} "安装 Verve 桌面客户端、内置 Mihomo 侧车内核与特权服务二进制，并注册 clash:// 协议。"
-LangString SEC_CORE_DESC ${LANG_ENGLISH} "Install the Verve desktop client, bundled Mihomo sidecar, privileged service binary, and register clash:// deep links."
+LangString SEC_CORE_DESC ${LANG_SIMPCHINESE} "安装 Verve 桌面客户端、内置 Mihomo 侧车内核、默认 GeoData 数据库与特权服务二进制，并注册 clash:// 协议。"
+LangString SEC_CORE_DESC ${LANG_ENGLISH} "Install the Verve desktop client, bundled Mihomo sidecar, default GeoData databases, privileged service binary, and register clash:// deep links."
 
 LangString SEC_DESKTOP_NAME ${LANG_SIMPCHINESE} "创建桌面快捷方式"
 LangString SEC_DESKTOP_NAME ${LANG_ENGLISH} "Create Desktop Shortcut"
@@ -299,6 +299,13 @@ Section "$(SEC_CORE_NAME)" SecCore
   File "${STAGING_DIR}\LICENSE"
   File "${STAGING_DIR}\THIRD-PARTY-LICENSES.txt"
 
+  SetOutPath "$INSTDIR\geodata"
+  File "${STAGING_DIR}\geodata\Country.mmdb"
+  File "${STAGING_DIR}\geodata\GeoIP.dat"
+  File "${STAGING_DIR}\geodata\GeoSite.dat"
+  File "${STAGING_DIR}\geodata\ASN.mmdb"
+  SetOutPath "$INSTDIR"
+
   ; Write uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -367,6 +374,11 @@ SectionEnd
 Section "Uninstall"
   Call un.StopRunningInstances
 
+  Delete "$INSTDIR\geodata\Country.mmdb"
+  Delete "$INSTDIR\geodata\GeoIP.dat"
+  Delete "$INSTDIR\geodata\GeoSite.dat"
+  Delete "$INSTDIR\geodata\ASN.mmdb"
+  RMDir "$INSTDIR\geodata"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${SERVICE_EXE}"
   Delete "$INSTDIR\${KERNEL_EXE}"
