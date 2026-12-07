@@ -14,6 +14,10 @@ common:
   create: "Create"
   never: "Never"
   expired: "Expired"
+  unsaved_changes:
+    title: "Discard unsaved changes?"
+    description: "You have unsaved edits in this editor. Closing now will discard them."
+    discard: "Discard"
 
 mode:
   rule: "Rule"
@@ -44,6 +48,7 @@ shell:
     restarting: "Restarting (%{attempt}/%{max})"
     geo_downloading: "Downloading geo data %{percent}%"
     geo_failed: "Geo data download failed"
+    previous_revision_tooltip: "Running previous valid configuration (reload refused: %{reason})"
   runtime_alert:
     kernel_error_title: "Kernel / Runtime Error"
     kernel_restarting_title: "Kernel exited unexpectedly, restarting automatically"
@@ -66,6 +71,16 @@ shell:
   telemetry:
     ram: "RAM %{value}"
   close_sheet: "Close panel"
+
+safety:
+  global_direct:
+    title: "Global mode is routing all traffic to DIRECT"
+    message: "The GLOBAL group is currently set to DIRECT, so traffic is bypassing all proxy nodes. Choose a proxy node or switch back to Rule mode."
+    choose_proxy: "Choose Proxy"
+    switch_rule: "Switch to Rule Mode"
+  previous_revision:
+    title: "Running previous valid configuration"
+    message: "The latest reload failed, so the kernel is still running the previous working revision: %{reason}"
 
 editor:
   find: "Find"

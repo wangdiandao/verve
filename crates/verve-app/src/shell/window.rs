@@ -1028,6 +1028,36 @@ pub fn resolve_runtime_alert_message(runtime: &RuntimeSlice) -> Option<String> {
     err.map(str::to_owned)
 }
 
+/// Resolves the tooltip text attached to the `TitleBar` kernel health pill, including any
+/// active runtime error, geo-data failure, previous-revision fallback notice, or kernel version.
+#[must_use]
+pub fn resolve_health_tooltip(runtime: &RuntimeSlice) -> Option<String> {
+    let geo_failure = match &runtime.geo_data {
+        GeoDataState::Failed { message } if !runtime.kernel_running => Some(message.clone()),
+        _ => None,
+    };
+    let previous_revision = runtime
+        .running_previous_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(|reason| {
+            rust_i18n::t!("shell.health.previous_revision_tooltip", reason = reason).into_owned()
+        });
+    let primary = resolve_runtime_alert_message(runtime).or(geo_failure);
+    match (primary, previous_revision) {
+        (Some(msg), Some(prev)) => Some(format!("{msg}\n{prev}")),
+        (Some(msg), None) => Some(msg),
+        (None, Some(prev)) => Some(prev),
+        (None, None) => runtime
+            .kernel_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
+    }
+}
+
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
@@ -1055,20 +1085,7 @@ impl Render for AppShell {
         let (health_state, health_label) = resolve_health_indicator(&runtime);
 
         let health_pill = HealthIndicator::new(health_state).label(health_label);
-        let geo_failure = match &runtime.geo_data {
-            GeoDataState::Failed { message } if !runtime.kernel_running => Some(message.clone()),
-            _ => None,
-        };
-        let health_tooltip = resolve_runtime_alert_message(&runtime)
-            .or(geo_failure)
-            .or_else(|| {
-                runtime
-                    .kernel_version
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-            });
+        let health_tooltip = resolve_health_tooltip(&runtime);
         let health_widget = match health_tooltip {
             Some(tip) => {
                 Tooltip::plain("verve-health-tooltip", health_pill, tip).into_any_element()

@@ -28,6 +28,7 @@ pub struct DnsYamlEditorSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     editor_state: Entity<EditorState>,
+    saved_content: String,
     saving: bool,
     soft_wrap: bool,
     error_message: Option<String>,
@@ -58,6 +59,7 @@ impl DnsYamlEditorSheet {
             store,
             commands,
             editor_state,
+            saved_content: initial_yaml,
             saving: false,
             soft_wrap: false,
             error_message: None,
@@ -79,6 +81,11 @@ impl DnsYamlEditorSheet {
         self.editor_state.read(cx).value().to_string()
     }
 
+    /// Returns `true` when the editor buffer differs from the last saved DNS YAML content.
+    pub fn is_dirty(&self, cx: &gpui::App) -> bool {
+        self.current_content(cx) != self.saved_content
+    }
+
     /// Returns the current inline error message, if any.
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()
@@ -91,6 +98,7 @@ impl DnsYamlEditorSheet {
             return;
         }
         let raw_yaml = self.editor_state.read(cx).value().to_string();
+        let saved_yaml = raw_yaml.clone();
         let mut next_dns = self.store.read(cx).settings().syncable.dns.clone();
         next_dns.enabled = true;
         next_dns.mode = "yaml".into();
@@ -111,6 +119,7 @@ impl DnsYamlEditorSheet {
                         this.saving = false;
                         match res {
                             Ok(()) => {
+                                this.saved_content = saved_yaml;
                                 clear_diagnostics(&this.editor_state, cx);
                                 this.error_message = None;
                                 this.commands.notify_info(

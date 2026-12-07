@@ -1602,3 +1602,123 @@ async fn service_mode_adopts_preexisting_live_kernel_and_watchdog_detects_remote
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn running_previous_revision_tracks_rollback_and_clears_on_apply_or_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let cm = ConfigManager::open(temp.path()).unwrap();
+    let mut local = cm.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cm.save_local(&local).unwrap();
+
+    let dummy_bin = create_dummy_file(temp.path(), "mihomo-fake.exe", b"fake");
+
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    let (fetch_started_tx, _fetch_started_rx) = watch::channel(false);
+    let (_fetch_gate_tx, fetch_gate_rx) = watch::channel(true);
+    let fetcher = Arc::new(GatedDetailedFetcher {
+        started: fetch_started_tx,
+        release: fetch_gate_rx,
+        response: Mutex::new(Ok(FetchedSubscriptionDetails {
+            subscription: FetchedSubscription {
+                raw_yaml: "mixed-port: 7897\nproxies:\n  - { name: good-v1, type: ss, server: a.example, port: 443 }\nrules:\n  - MATCH,DIRECT\n".into(),
+                suggested_name: Some("Sub".into()),
+                usage: None,
+            },
+            update_interval_mins: None,
+            web_page_url: None,
+        })),
+    });
+
+    let mut handle = AppCoordinator::spawn(
+        cm,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://prev-rev-test",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("prev-rev-test"),
+            kernel_binary_path: Some(dummy_bin),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            subscription_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn SubscriptionFetcher>),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let entry = handle
+        .bus()
+        .import_remote_profile("https://sub.example.com/v1.yaml", Some("Sub".into()))
+        .await
+        .expect("import v1");
+    handle.bus().activate_profile(&entry.id).await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+
+    assert_eq!(handle.snapshot().runtime.running_previous_revision, None);
+
+    // 1. Live reload failure rolls back to last_known_good.yaml and populates running_previous_revision.
+    *fetcher.response.lock().unwrap() = Ok(FetchedSubscriptionDetails {
+        subscription: FetchedSubscription {
+            raw_yaml: "mixed-port: 7897\nproxies:\n  - { name: v2-node, type: ss, server: b.example, port: 443 }\nrules:\n  - MATCH,DIRECT\n".into(),
+            suggested_name: Some("Sub".into()),
+            usage: None,
+        },
+        update_interval_mins: None,
+        web_page_url: None,
+    });
+    kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
+    let err = handle
+        .bus()
+        .refresh_profile(entry.id.clone())
+        .await
+        .expect_err("failed refresh reload must return Err");
+    assert!(matches!(err, CoreError::Kernel(_)));
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .running_previous_revision
+            .as_deref()
+            .is_some_and(|msg| msg.contains("simulated kernel reload failure")),
+        "expected reload failure reason in running_previous_revision, got: {:?}",
+        handle.snapshot().runtime.running_previous_revision
+    );
+
+    // 2. Next successful apply clears running_previous_revision.
+    handle
+        .bus()
+        .refresh_profile(entry.id.clone())
+        .await
+        .expect("subsequent refresh should succeed");
+    assert_eq!(handle.snapshot().runtime.running_previous_revision, None);
+
+    // 3. Failed compile during live override save populates running_previous_revision.
+    let report = handle
+        .bus()
+        .save_override_content(
+            verve_core::OverrideTarget::ProfileMerge(entry.id.clone()),
+            "proxies: [broken: yaml: :\n",
+        )
+        .await
+        .expect("save_override_content returns diagnostic report");
+    assert!(!report.diagnostics.is_empty());
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .running_previous_revision
+            .is_some(),
+        "expected compile failure while running to set running_previous_revision"
+    );
+
+    // 4. Stopping the kernel clears running_previous_revision.
+    handle.bus().stop_kernel().await.unwrap();
+    assert_eq!(handle.snapshot().runtime.running_previous_revision, None);
+
+    handle.shutdown().await.unwrap();
+}

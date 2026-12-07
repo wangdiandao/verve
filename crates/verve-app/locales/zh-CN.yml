@@ -14,6 +14,10 @@ common:
   create: "创建"
   never: "永不过期"
   expired: "已过期"
+  unsaved_changes:
+    title: "放弃未保存的更改？"
+    description: "当前编辑器中还有未保存的修改，直接关闭将会丢失这些更改。"
+    discard: "放弃更改"
 
 mode:
   rule: "规则"
@@ -44,6 +48,7 @@ shell:
     restarting: "自动重启中 (%{attempt}/%{max})"
     geo_downloading: "正在下载地理数据 %{percent}%"
     geo_failed: "地理数据下载失败"
+    previous_revision_tooltip: "正在运行上一份有效配置（重载被拒绝：%{reason}）"
   runtime_alert:
     kernel_error_title: "内核 / 运行时错误"
     kernel_restarting_title: "内核意外退出，正在自动重启"
@@ -66,6 +71,16 @@ shell:
   telemetry:
     ram: "内存 %{value}"
   close_sheet: "关闭侧边栏"
+
+safety:
+  global_direct:
+    title: "全局模式当前正在全部直连（DIRECT）"
+    message: "GLOBAL 代理组当前选择了 DIRECT，所有流量均绕过代理节点。请选择一个代理节点或切换回规则模式。"
+    choose_proxy: "选择代理"
+    switch_rule: "切换为规则模式"
+  previous_revision:
+    title: "正在运行上一份有效配置"
+    message: "最新一次配置重载失败，内核仍在使用上一份可用配置运行：%{reason}"
 
 editor:
   find: "查找"

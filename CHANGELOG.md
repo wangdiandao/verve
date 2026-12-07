@@ -15,6 +15,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Nodes being tested show a pending latency badge, and a group sorted by latency keeps its order until its test finishes.
 - Added a DNS Query & Cache Flush side sheet under **Settings → Kernel & Overrides → DNS Override** to resolve `A`/`AAAA`/`CNAME`/`TXT`/`MX`/`HTTPS` records through the running kernel and flush FakeIP or DNS caches.
 - **Activity → Rules** now includes a **Quick Rules** management sheet (view, manually add, and delete saved quick rules), target-policy filter chips, and one-click jump to matching proxy groups.
+- Added UX safety guards: a Global-mode-on-`DIRECT` warning banner (with one-click **Choose Proxy** and **Switch to Rule Mode** actions) in Overview and Proxies, a previous-revision fallback banner in Overview and the TitleBar health tooltip when a live reload fails, and an unsaved-changes confirmation guard when closing the Override Workbench or DNS YAML editor.
 
 ## 0.2.0 - 2026-12-05
 

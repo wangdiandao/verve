@@ -977,11 +977,23 @@ impl SettingsView {
         let store = self.store.clone();
         let commands = self.commands.clone();
         let sheet = cx.new(|cx| DnsYamlEditorSheet::new(store, commands, window, cx));
+        let sheet_weak = sheet.downgrade();
+        let shell_guard = self.shell.clone();
         let spec = SideSheetSpec::new(
             rust_i18n::t!("settings.dns.yaml_sheet_title").into_owned(),
             sheet.into(),
         )
-        .width(px(680.0));
+        .width(px(680.0))
+        .before_close(move |window, cx| {
+            let dirty = sheet_weak
+                .read_with(cx, |sheet, cx| sheet.is_dirty(cx))
+                .unwrap_or(false);
+            if !dirty {
+                return true;
+            }
+            shell_guard.confirm_discard_unsaved_sheet(window, cx);
+            false
+        });
         self.shell.open_sheet(spec, window, cx);
     }
 

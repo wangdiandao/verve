@@ -180,6 +180,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 &outcome.warnings,
                 &outcome.logs,
             );
+            if affects_active_runtime && self.supervisor.is_running() {
+                let reason = outcome
+                    .diagnostics
+                    .first()
+                    .map(|d| d.message.clone())
+                    .unwrap_or_else(|| "configuration compilation failed".into());
+                self.set_running_previous_revision(reason);
+            }
             return Ok(outcome.into_report());
         }
 
@@ -219,12 +227,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     Ok(outcome.into_report())
                 }
                 Err(diag) => {
+                    let reason = diag.message.clone();
                     outcome.diagnostics = vec![diag];
                     self.publish_compile_report_to_profiles(
                         &outcome.diagnostics,
                         &outcome.warnings,
                         &outcome.logs,
                     );
+                    if self.supervisor.is_running() {
+                        self.set_running_previous_revision(reason);
+                    }
                     Ok(outcome.into_report())
                 }
             }

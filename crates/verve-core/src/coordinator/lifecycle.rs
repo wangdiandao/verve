@@ -49,6 +49,30 @@ pub(super) const TUN_UNAVAILABLE_PREFIX: &str =
 const SESSION_ENDING_HARD_DEADLINE: Duration = Duration::from_secs(2);
 
 impl<K: ProxyKernel> AppCoordinator<K> {
+    /// Records that the running kernel fell back to (or kept) its previous valid configuration
+    /// because compiling or reloading the new configuration failed.
+    pub(super) fn set_running_previous_revision(&self, reason: String) {
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.running_previous_revision = Some(reason);
+        });
+    }
+
+    /// Clears the previous-revision fallback notice once a new configuration is applied or the
+    /// kernel starts/stops cleanly.
+    pub(super) fn clear_running_previous_revision(&self) {
+        if self
+            .snapshots
+            .snapshot()
+            .runtime
+            .running_previous_revision
+            .is_some()
+        {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.running_previous_revision = None;
+            });
+        }
+    }
+
     /// Returns the expected Mihomo controller Bearer secret derived from current `syncable` settings.
     pub(super) fn expected_controller_secret(&self) -> Option<String> {
         (self.syncable.external_controller.enabled
@@ -146,6 +170,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             error = %err,
                             "failed to compile active.yaml during kernel adoption reconciliation"
                         );
+                        self.set_running_previous_revision(err.to_string());
                     }
                 }
             }
@@ -330,11 +355,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 runtime.kernel_version = None;
                 runtime.kernel_started_at_unix_secs = None;
                 runtime.tun_enabled = false;
+                runtime.running_previous_revision = None;
                 runtime.last_error = Some(err.to_string());
             });
             return Err(err);
         }
 
+        self.clear_running_previous_revision();
         self.publish_kernel_running_and_sync(pid).await;
         Ok(pid)
     }
@@ -360,6 +387,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.kernel_started_at_unix_secs = None;
             runtime.system_proxy_enabled = false;
             runtime.tun_enabled = false;
+            runtime.running_previous_revision = None;
             if is_service && matches!(runtime.service_status, ServiceStatus::Available { .. }) {
                 runtime.service_status = ServiceStatus::Available { running_pid: None };
             }
@@ -488,6 +516,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.kernel_started_at_unix_secs = None;
             runtime.system_proxy_enabled = false;
             runtime.tun_enabled = false;
+            runtime.running_previous_revision = None;
             if let Some((kind, reason)) = service_failure {
                 runtime.service_status = ServiceStatus::Unavailable {
                     reason: Some(reason),
@@ -536,7 +565,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         } else {
             None
         };
-        let (_profile, committed) = self.compile_and_commit_profile(profile_id).await?;
+        let (_profile, committed) = match self.compile_and_commit_profile(profile_id).await {
+            Ok(res) => res,
+            Err(err) => {
+                if self.supervisor.is_running() {
+                    self.set_running_previous_revision(err.to_string());
+                }
+                return Err(err);
+            }
+        };
         if self.supervisor.is_running() {
             let plan = previous_yaml.as_deref().map_or(ApplyPlan::Reload, |old| {
                 plan_config_apply(old, &committed.yaml)
@@ -573,6 +610,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         match plan {
             ApplyPlan::Noop => {
                 tracing::debug!("runtime config unchanged; skipping kernel reload");
+                self.clear_running_previous_revision();
                 Ok(false)
             }
             ApplyPlan::Patch(body) => match self.kernel.patch_config(&body).await {
@@ -582,6 +620,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .map(|map| map.keys().map(String::as_str).collect())
                         .unwrap_or_default();
                     tracing::info!(?keys, "applied runtime config change via PATCH /configs");
+                    self.clear_running_previous_revision();
                     Ok(patch_touches_tun(&body))
                 }
                 Err(KernelError::Unsupported(_)) => {
@@ -624,7 +663,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .await
             {
                 Ok(Some(staged)) => match self.kernel.reload_config(&staged.config_path).await {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        self.clear_running_previous_revision();
+                        return Ok(());
+                    }
                     Err(reload_err) => {
                         tracing::warn!(
                             error = %reload_err,
@@ -636,6 +678,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             .await
                             .is_ok()
                         {
+                            self.clear_running_previous_revision();
                             return Ok(());
                         }
                         self.restore_and_reapply_last_known_good(committed, &reload_err)
@@ -656,6 +699,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .await
                         .is_ok()
                     {
+                        self.clear_running_previous_revision();
                         return Ok(());
                     }
                     self.restore_and_reapply_last_known_good(committed, &stage_err)
@@ -666,7 +710,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         match self.kernel.reload_config(&committed.active_path).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.clear_running_previous_revision();
+                Ok(())
+            }
             Err(reload_err) => {
                 self.restore_and_reapply_last_known_good(committed, &reload_err)
                     .await;
@@ -820,10 +867,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 runtime.kernel_started_at_unix_secs = None;
                 runtime.system_proxy_enabled = false;
                 runtime.tun_enabled = false;
+                runtime.running_previous_revision = None;
                 if is_service && matches!(runtime.service_status, ServiceStatus::Available { .. }) {
                     runtime.service_status = ServiceStatus::Available { running_pid: None };
                 }
             });
+        } else {
+            self.set_running_previous_revision(original_err.to_string());
         }
     }
 
@@ -852,6 +902,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.kernel_started_at_unix_secs = None;
             runtime.system_proxy_enabled = false;
             runtime.tun_enabled = false;
+            runtime.running_previous_revision = None;
         });
 
         if was_tun_active {
@@ -905,6 +956,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.kernel_started_at_unix_secs = None;
             runtime.system_proxy_enabled = false;
             runtime.tun_enabled = false;
+            runtime.running_previous_revision = None;
         });
         stop_res
     }

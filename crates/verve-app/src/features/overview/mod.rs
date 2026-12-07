@@ -16,7 +16,10 @@ use gpui::{
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
     prelude::FluentBuilder, px,
 };
-use gpui_material::ExposedDropdownState;
+use gpui_material::{
+    Banner, Button, ButtonVariant, ControlSize, ExposedDropdownState, SemanticTone,
+};
+use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
     DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, RuntimeSlice, SettingsSlice,
@@ -29,8 +32,10 @@ pub use crate::features::profile_metrics::{
 };
 pub use terminal_proxy::{TerminalShell, format_terminal_proxy_command};
 
+use crate::bridge::proxy_groups::is_global_mode_on_direct;
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::features::profile_metrics::current_unix_secs;
+use crate::shell::nav::{RouteId, symbol_icon};
 use crate::shell::sheet_host::ShellHandle;
 
 /// Viewport width threshold (in logical pixels) at which Overview switches to a two-column layout.
@@ -572,6 +577,64 @@ impl Render for OverviewView {
                 .child(profile_outbound_card)
         };
 
+        let global_direct_banner = is_global_mode_on_direct(runtime.proxy_mode, &proxies.groups)
+            .then(|| {
+                let shell = self.shell.clone();
+                let commands = self.commands.clone();
+                let choose_btn = Button::new(
+                    "overview-global-direct-choose",
+                    rust_i18n::t!("safety.global_direct.choose_proxy").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .variant(ButtonVariant::FilledTonal)
+                .tone(SemanticTone::Warning)
+                .on_activate(move |window, cx| {
+                    shell.navigate(RouteId::Proxies, window, cx);
+                });
+                let rule_btn = Button::new(
+                    "overview-global-direct-rule",
+                    rust_i18n::t!("safety.global_direct.switch_rule").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .variant(ButtonVariant::Outlined)
+                .tone(SemanticTone::Warning)
+                .on_activate(move |_, _| {
+                    commands.set_proxy_mode(ProxyMode::Rule);
+                });
+                Banner::new(
+                    "overview-global-direct-banner",
+                    rust_i18n::t!("safety.global_direct.message").into_owned(),
+                )
+                .title(rust_i18n::t!("safety.global_direct.title").into_owned())
+                .tone(SemanticTone::Warning)
+                .icon(symbol_icon(Symbol::WARNING))
+                .actions_content(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(choose_btn)
+                        .child(rule_btn),
+                )
+            });
+
+        let previous_revision_banner = runtime
+            .running_previous_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| {
+                Banner::new(
+                    "overview-previous-revision-banner",
+                    rust_i18n::t!("safety.previous_revision.message", reason = reason).into_owned(),
+                )
+                .title(rust_i18n::t!("safety.previous_revision.title").into_owned())
+                .tone(SemanticTone::Warning)
+                .icon(symbol_icon(Symbol::HISTORY))
+            });
+
         div()
             .id("overview-page")
             .size_full()
@@ -603,6 +666,8 @@ impl Render for OverviewView {
                         )
                     }),
             )
+            .when_some(previous_revision_banner, |page, banner| page.child(banner))
+            .when_some(global_direct_banner, |page, banner| page.child(banner))
             .child(top_grid)
             .child(traffic_card)
             .child(status_bar)

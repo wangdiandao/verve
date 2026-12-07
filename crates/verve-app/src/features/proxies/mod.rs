@@ -24,14 +24,15 @@ use gpui::{
 };
 use gpui_base::{VirtualListScrollHandle, v_virtual_list};
 use gpui_material::{
-    Badge, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
-    TextField, TextFieldEvent, TextFieldState,
+    Badge, Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant,
+    ControlSize, SemanticTone, TextField, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyMode};
 use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{EmptyState, segmented_group, theme_tokens};
 
+use crate::bridge::proxy_groups::{find_global_proxy_group, is_global_mode_on_direct};
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
@@ -472,6 +473,57 @@ impl Render for ProxiesView {
                     )
                     .child(mode_bar),
             );
+
+        if is_global_mode_on_direct(runtime.proxy_mode, &proxies.groups) {
+            let global_group_name = find_global_proxy_group(&proxies.groups)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| GLOBAL_PROXY_GROUP.to_owned());
+            let locate_view = cx.weak_entity();
+            let switch_cmd = self.commands.clone();
+            let choose_btn = Button::new(
+                "proxies-global-direct-choose",
+                rust_i18n::t!("safety.global_direct.choose_proxy").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonVariant::FilledTonal)
+            .tone(SemanticTone::Warning)
+            .on_activate(move |window, cx| {
+                let _ = locate_view.update(cx, |this, cx| {
+                    this.locate_selected_node(&global_group_name, window, cx);
+                });
+            });
+            let rule_btn = Button::new(
+                "proxies-global-direct-rule",
+                rust_i18n::t!("safety.global_direct.switch_rule").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonVariant::Outlined)
+            .tone(SemanticTone::Warning)
+            .on_activate(move |_, _| {
+                switch_cmd.set_proxy_mode(ProxyMode::Rule);
+            });
+            root = root.child(
+                div().w_full().px(px(16.0)).child(
+                    Banner::new(
+                        "proxies-global-direct-banner",
+                        rust_i18n::t!("safety.global_direct.message").into_owned(),
+                    )
+                    .title(rust_i18n::t!("safety.global_direct.title").into_owned())
+                    .tone(SemanticTone::Warning)
+                    .icon(symbol_icon(Symbol::WARNING))
+                    .actions_content(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(choose_btn)
+                            .child(rule_btn),
+                    ),
+                ),
+            );
+        }
 
         if runtime.proxy_mode == ProxyMode::Direct {
             let switch_cmd = self.commands.clone();
