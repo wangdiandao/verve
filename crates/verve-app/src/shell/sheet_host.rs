@@ -7,6 +7,8 @@ use gpui::{
     KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, SharedString, Styled as _,
     WeakEntity, Window, div, px,
 };
+use gpui_material::foundation::{animate, current_material_theme};
+use gpui_material::theme::{CornerShape, Elevation, LogicalEdges, MotionKind, MotionSpeed};
 use gpui_material::{
     Dialog, DialogState, SemanticTone, Sheet, SheetColors, SheetEdge, SheetMode, SheetPlacement,
 };
@@ -197,11 +199,32 @@ impl Render for SideSheetHost {
         };
 
         let tokens = theme_tokens(cx);
+        let theme = current_material_theme(_window, cx);
+        let scrim_motion =
+            theme
+                .motion
+                .spec(MotionKind::Effects, MotionSpeed::Slow, cx.reduce_motion());
+        let scrim_progress = animate(
+            "verve-side-sheet-scrim-alpha",
+            1.0,
+            scrim_motion,
+            _window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let scrim_alpha = (if tokens.is_dark { 0.52 } else { 0.28 }) * scrim_progress;
+
         let weak_close = cx.weak_entity();
         let weak_scrim = cx.weak_entity();
         let weak_key = cx.weak_entity();
-        let width = spec.width.unwrap_or(px(400.0));
+        let width = spec.width.unwrap_or(px(460.0));
 
+        // UPSTREAM(gpui-material): `SheetMode::Modal` mounts a full-viewport deferred overlay over
+        // `inset_0()` with no top-inset / title-bar exclusion, which would obscure Verve's
+        // client-drawn top navigation bar and native window caption controls. We pair
+        // `SheetMode::Standard` with `SheetPlacement::Detached` (28px rounded floating card with
+        // Level3 elevation and 14px margins) inside the content overlay below the title bar, plus
+        // our own Slow-Effects animated scrim, `Escape` handler, and `before_close` guard.
         let sheet = Sheet::new(
             "verve-side-sheet",
             &self.dialog_state,
@@ -210,12 +233,16 @@ impl Render for SideSheetHost {
         )
         .edge(SheetEdge::End)
         .mode(SheetMode::Standard)
-        .placement(SheetPlacement::Docked)
-        .edge_divider(true)
+        .placement(SheetPlacement::Detached)
+        .margins(LogicalEdges::all(14.0))
+        .shape(CornerShape::Radii([28.0; 4]))
+        .shadow_elevation(Elevation::Level3)
+        .edge_divider(false)
         .extent(width)
         .max_width(width)
         .colors(SheetColors {
-            container: Some(tokens.surface_container_low),
+            container: Some(tokens.surface_container_high),
+            header: Some(tokens.on_surface),
             divider: Some(tokens.outline_variant),
             ..Default::default()
         })
@@ -247,7 +274,7 @@ impl Render for SideSheetHost {
                     .id("verve-side-sheet-scrim")
                     .absolute()
                     .inset_0()
-                    .bg(gpui::black().opacity(if tokens.is_dark { 0.45 } else { 0.28 }))
+                    .bg(tokens.scrim.opacity(scrim_alpha))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = weak_scrim.update(cx, |host, cx| {
                             host.request_close(window, cx);

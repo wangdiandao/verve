@@ -9,9 +9,14 @@ use gpui::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
-use gpui_material::Switch;
 use gpui_material::theme::ColorRole;
+use gpui_material::{Switch, Text};
 
+pub use crate::editorial::{
+    DockDivider, EditorialHeader, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
+    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
+    SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar,
+};
 use crate::format::push_u64;
 use crate::theme::{KernelHealthState, LatencyBand, role_color, theme_tokens, with_theme_tokens};
 
@@ -432,14 +437,15 @@ impl RenderOnce for LatencyBadge {
             .flex_none()
             .items_center()
             .justify_center()
-            .px(px(8.0))
-            .py(px(2.0))
+            .px(px(10.0))
+            .py(px(3.0))
             .rounded_full()
             .bg(bg_color)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(text_color)
-            .child(self.formatted_shared_text())
+            .child(
+                Text::label_medium(self.formatted_shared_text())
+                    .emphasized(true)
+                    .color_override(text_color),
+            )
     }
 }
 

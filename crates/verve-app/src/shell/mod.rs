@@ -11,7 +11,10 @@ pub mod update_dialog;
 pub mod window;
 
 pub use crash_notice::{PendingCrashNotice, dismiss_crash_notice, pending_crash_notice};
-pub use nav::{RouteDescriptor, RouteId, route_registry};
+pub use nav::{
+    RouteDescriptor, RouteId, route_registry, symbol_icon, symbol_icon_filled, symbol_icon_state,
+    symbol_icon_styled,
+};
 pub use sheet_host::{
     ConfirmCallback, ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ModalDialogSpec,
     NavigateCallback, NavigateProxyGroupCallback, ShellHandle, SideSheetHost, SideSheetSpec,

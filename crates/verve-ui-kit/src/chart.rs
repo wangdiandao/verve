@@ -1,18 +1,21 @@
-//! GPU-accelerated Canvas traffic chart and compact sidebar sparkline.
+//! GPU-accelerated Canvas Wavy Activity Horizon traffic chart and smooth mini sparkline.
 
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, RenderOnce, Styled, Window,
-    canvas, div, point, px,
+    App, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Point, RenderOnce, Styled,
+    Window, canvas, div, linear_color_stop, linear_gradient, point, px,
 };
+use gpui_material::Text;
+use gpui_material::theme::ColorRole;
 use serde::{Deserialize, Serialize};
 
 use crate::format::format_throughput_bps_shared;
 use crate::theme::theme_tokens;
 
 const MIN_SCALE_PEAK_BPS: u64 = 1024;
-const CHART_VERTICAL_PADDING_PX: f32 = 4.0;
+const CHART_VERTICAL_PADDING_PX: f32 = 8.0;
 
 /// Single throughput sample in bytes per second for upload and download streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,13 +196,15 @@ impl TrafficSeriesSource {
     }
 }
 
-/// Full-size Material 3 GPU Canvas traffic chart with download/upload curves and optional peak caption.
+/// Full-width Material 3 Expressive Wavy Activity Horizon chart with smooth dual cubic curves,
+/// vertical tonal area gradients, and zero heavy box borders.
 #[derive(IntoElement)]
 pub struct TrafficChart {
     source: TrafficSeriesSource,
     window: ChartWindow,
     height: Pixels,
     show_peak_label: bool,
+    borderless: bool,
 }
 
 impl TrafficChart {
@@ -228,8 +233,9 @@ impl TrafficChart {
         Self {
             source: TrafficSeriesSource::Normalized(Arc::new(series)),
             window,
-            height: px(140.0),
+            height: px(124.0),
             show_peak_label: true,
+            borderless: false,
         }
     }
 
@@ -247,8 +253,9 @@ impl TrafficChart {
         Self {
             source: TrafficSeriesSource::Normalized(Arc::new(series)),
             window,
-            height: px(140.0),
+            height: px(124.0),
             show_peak_label: true,
+            borderless: false,
         }
     }
 
@@ -263,8 +270,9 @@ impl TrafficChart {
         Self {
             source,
             window: ChartWindow::OneMinute,
-            height: px(140.0),
+            height: px(124.0),
             show_peak_label: true,
+            borderless: false,
         }
     }
 
@@ -274,7 +282,7 @@ impl TrafficChart {
         self
     }
 
-    /// Overrides the chart canvas height (defaults to `140px`).
+    /// Overrides the chart canvas height (defaults to `124px`).
     pub fn height(mut self, height: Pixels) -> Self {
         self.height = height;
         self
@@ -283,6 +291,12 @@ impl TrafficChart {
     /// Toggles the top-right peak scale caption (enabled by default).
     pub fn show_peak_label(mut self, show: bool) -> Self {
         self.show_peak_label = show;
+        self
+    }
+
+    /// Renders directly on the parent surface without a tonal container backdrop (Editorial Sanctuary horizon style).
+    pub fn borderless(mut self, borderless: bool) -> Self {
+        self.borderless = borderless;
         self
     }
 }
@@ -297,7 +311,10 @@ impl RenderOnce for TrafficChart {
 
         let down_color = tokens.primary;
         let up_color = tokens.tertiary;
-        let grid_color = tokens.outline_variant.opacity(0.45);
+        let baseline_color =
+            tokens
+                .outline_variant
+                .opacity(if tokens.is_dark { 0.32 } else { 0.42 });
 
         let chart_canvas = canvas(
             |_, _, _| (),
@@ -308,9 +325,10 @@ impl RenderOnce for TrafficChart {
                     TrafficCanvasStyle {
                         down_color,
                         up_color,
-                        grid_color: Some(grid_color),
-                        stroke_width: px(2.0),
-                        fill_alpha: 0.14,
+                        baseline_color: Some(baseline_color),
+                        down_stroke_width: px(2.4),
+                        up_stroke_width: px(1.8),
+                        fill_alpha: if tokens.is_dark { 0.24 } else { 0.20 },
                     },
                     window,
                 );
@@ -322,10 +340,8 @@ impl RenderOnce for TrafficChart {
             .relative()
             .w_full()
             .h(self.height)
-            .rounded(px(12.0))
-            .bg(tokens.surface_container_lowest)
-            .border_1()
-            .border_color(tokens.outline_variant)
+            .rounded(px(20.0))
+            .when(!self.borderless, |el| el.bg(tokens.surface_container_low))
             .overflow_hidden()
             .child(chart_canvas);
 
@@ -333,15 +349,17 @@ impl RenderOnce for TrafficChart {
             root = root.child(
                 div()
                     .absolute()
-                    .top(px(6.0))
-                    .right(px(8.0))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(tokens.surface_container.opacity(0.85))
-                    .text_xs()
-                    .text_color(tokens.on_surface_variant)
-                    .child(peak_caption),
+                    .top(px(8.0))
+                    .right(px(10.0))
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(tokens.surface_container_high.opacity(0.88))
+                    .child(
+                        Text::label_medium(peak_caption)
+                            .color(ColorRole::OnSurfaceVariant)
+                            .emphasized(true),
+                    ),
             );
         }
 
@@ -451,9 +469,10 @@ impl RenderOnce for MiniSparkline {
                         TrafficCanvasStyle {
                             down_color,
                             up_color,
-                            grid_color: None,
-                            stroke_width: px(1.5),
-                            fill_alpha: 0.12,
+                            baseline_color: None,
+                            down_stroke_width: px(1.8),
+                            up_stroke_width: px(1.4),
+                            fill_alpha: 0.16,
                         },
                         window,
                     );
@@ -467,8 +486,9 @@ impl RenderOnce for MiniSparkline {
 struct TrafficCanvasStyle {
     down_color: Hsla,
     up_color: Hsla,
-    grid_color: Option<Hsla>,
-    stroke_width: Pixels,
+    baseline_color: Option<Hsla>,
+    down_stroke_width: Pixels,
+    up_stroke_width: Pixels,
     fill_alpha: f32,
 }
 
@@ -484,20 +504,19 @@ fn paint_traffic_canvas(
         return;
     }
 
-    let pad_y = CHART_VERTICAL_PADDING_PX.min(height * 0.25);
+    let pad_y = CHART_VERTICAL_PADDING_PX.min(height * 0.2);
     let plot_height = (height - pad_y * 2.0).max(1.0);
     let left = f32::from(bounds.origin.x);
+    let top = f32::from(bounds.origin.y) + pad_y;
     let bottom = f32::from(bounds.origin.y) + height - pad_y;
 
-    if let Some(grid_color) = style.grid_color {
-        for fraction in [0.25_f32, 0.5, 0.75] {
-            let y = bottom - plot_height * fraction;
-            let mut grid = PathBuilder::stroke(px(1.0));
-            grid.move_to(point(px(left), px(y)));
-            grid.line_to(point(px(left + width), px(y)));
-            if let Ok(path) = grid.build() {
-                window.paint_path(path, grid_color);
-            }
+    // Subtle Editorial Sanctuary horizon baseline (no noisy grid cage).
+    if let Some(baseline_color) = style.baseline_color {
+        let mut baseline = PathBuilder::stroke(px(1.0));
+        baseline.move_to(point(px(left), px(bottom)));
+        baseline.line_to(point(px(left + width), px(bottom)));
+        if let Ok(path) = baseline.build() {
+            window.paint_path(path, baseline_color);
         }
     }
 
@@ -508,24 +527,25 @@ fn paint_traffic_canvas(
     let plot = PlotRect {
         left,
         width,
+        top,
         bottom,
         plot_height,
     };
 
-    paint_series_area_and_stroke(
+    paint_smooth_series(
         &series.down,
         plot,
         style.down_color,
         style.fill_alpha,
-        style.stroke_width,
+        style.down_stroke_width,
         window,
     );
-    paint_series_area_and_stroke(
+    paint_smooth_series(
         &series.up,
         plot,
         style.up_color,
-        style.fill_alpha * 0.7,
-        style.stroke_width,
+        style.fill_alpha * 0.65,
+        style.up_stroke_width,
         window,
     );
 }
@@ -534,11 +554,30 @@ fn paint_traffic_canvas(
 struct PlotRect {
     left: f32,
     width: f32,
+    top: f32,
     bottom: f32,
     plot_height: f32,
 }
 
-fn paint_series_area_and_stroke(
+/// Computes clamped Catmull-Rom cubic Bezier control points for segment `(p1 -> p2)`
+/// so curves flow organically like a waveform without overshooting `[top, bottom]`.
+fn smooth_segment_controls(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    top: f32,
+    bottom: f32,
+) -> (Point<Pixels>, Point<Pixels>) {
+    let tension = 6.0_f32;
+    let c1x = p1.0 + (p2.0 - p0.0) / tension;
+    let c1y = (p1.1 + (p2.1 - p0.1) / tension).clamp(top, bottom);
+    let c2x = p2.0 - (p3.0 - p1.0) / tension;
+    let c2y = (p2.1 - (p3.1 - p1.1) / tension).clamp(top, bottom);
+    (point(px(c1x), px(c1y)), point(px(c2x), px(c2y)))
+}
+
+fn paint_smooth_series(
     values: &[f32],
     plot: PlotRect,
     color: Hsla,
@@ -563,7 +602,14 @@ fn paint_series_area_and_stroke(
             fill.line_to(point(p1.x, px(plot.bottom)));
             fill.close();
             if let Ok(path) = fill.build() {
-                window.paint_path(path, color.opacity(fill_alpha));
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(color.opacity(fill_alpha), 0.0),
+                        linear_color_stop(color.opacity(0.0), 1.0),
+                    ),
+                );
             }
         }
 
@@ -576,30 +622,53 @@ fn paint_series_area_and_stroke(
         return;
     }
 
-    let denom = (values.len() - 1) as f32;
-    let point_at = |index: usize, value: f32| {
-        let x = plot.left + plot.width * (index as f32 / denom);
-        let y = plot.bottom - value.clamp(0.0, 1.0) * plot.plot_height;
-        point(px(x), px(y))
-    };
+    let count = values.len();
+    let denom = (count - 1) as f32;
+    let coords: Vec<(f32, f32)> = values
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            let x = plot.left + plot.width * (index as f32 / denom);
+            let y = plot.bottom - value.clamp(0.0, 1.0) * plot.plot_height;
+            (x, y)
+        })
+        .collect();
 
     if fill_alpha > 0.0 {
         let mut fill = PathBuilder::fill();
         fill.move_to(point(px(plot.left), px(plot.bottom)));
-        for (index, &value) in values.iter().enumerate() {
-            fill.line_to(point_at(index, value));
+        fill.line_to(point(px(coords[0].0), px(coords[0].1)));
+        for i in 0..count - 1 {
+            let p0 = coords[i.saturating_sub(1)];
+            let p1 = coords[i];
+            let p2 = coords[i + 1];
+            let p3 = coords[(i + 2).min(count - 1)];
+            let (c1, c2) = smooth_segment_controls(p0, p1, p2, p3, plot.top, plot.bottom);
+            fill.cubic_bezier_to(point(px(p2.0), px(p2.1)), c1, c2);
         }
         fill.line_to(point(px(plot.left + plot.width), px(plot.bottom)));
         fill.close();
         if let Ok(path) = fill.build() {
-            window.paint_path(path, color.opacity(fill_alpha));
+            window.paint_path(
+                path,
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(color.opacity(fill_alpha), 0.0),
+                    linear_color_stop(color.opacity(0.0), 1.0),
+                ),
+            );
         }
     }
 
     let mut stroke = PathBuilder::stroke(stroke_width);
-    stroke.move_to(point_at(0, values[0]));
-    for (index, &value) in values.iter().enumerate().skip(1) {
-        stroke.line_to(point_at(index, value));
+    stroke.move_to(point(px(coords[0].0), px(coords[0].1)));
+    for i in 0..count - 1 {
+        let p0 = coords[i.saturating_sub(1)];
+        let p1 = coords[i];
+        let p2 = coords[i + 1];
+        let p3 = coords[(i + 2).min(count - 1)];
+        let (c1, c2) = smooth_segment_controls(p0, p1, p2, p3, plot.top, plot.bottom);
+        stroke.cubic_bezier_to(point(px(p2.0), px(p2.1)), c1, c2);
     }
     if let Ok(path) = stroke.build() {
         window.paint_path(path, color);

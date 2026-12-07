@@ -1,10 +1,11 @@
-//! Declarative 5-route navigation registry for [`crate::shell::AppShell`].
+//! Declarative 5-route navigation registry and variable-axis Material Symbols icon helpers
+//! for [`crate::shell::AppShell`] and vertical feature slices.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_material::Icon;
-use gpui_material_symbols::Symbol;
+use gpui_material_symbols::{Style as SymbolStyle, Symbol};
 
 /// Top-level route identifiers corresponding to the 5 vertical feature slices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -22,7 +23,7 @@ pub enum RouteId {
     Settings,
 }
 
-/// Static metadata entry describing a navigation route in the sidebar.
+/// Static metadata entry describing a navigation route in the top navigation bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteDescriptor {
     /// Strongly typed route identifier.
@@ -66,33 +67,56 @@ pub const fn route_registry() -> &'static [RouteDescriptor] {
     &ROUTES
 }
 
-fn cached_symbol_svg_bytes(symbol: Symbol) -> Arc<[u8]> {
-    static CACHE: OnceLock<Mutex<HashMap<Symbol, Arc<[u8]>>>> = OnceLock::new();
+type SymbolCacheKey = (Symbol, SymbolStyle, bool);
+
+fn cached_symbol_svg_bytes(symbol: Symbol, style: SymbolStyle, filled: bool) -> Arc<[u8]> {
+    static CACHE: OnceLock<Mutex<HashMap<SymbolCacheKey, Arc<[u8]>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (symbol, style, filled);
     if let Ok(guard) = cache.lock()
-        && let Some(bytes) = guard.get(&symbol)
+        && let Some(bytes) = guard.get(&key)
     {
         return Arc::clone(bytes);
     }
 
     let rendered: Arc<[u8]> = symbol
         .icon()
+        .style(style)
+        .filled(filled)
         .to_svg()
+        .or_else(|_| symbol.icon().filled(filled).to_svg())
+        .or_else(|_| symbol.icon().to_svg())
         .expect("embedded Material Symbol must render SVG")
         .into_bytes()
         .into();
 
     if let Ok(mut guard) = cache.lock() {
-        Arc::clone(guard.entry(symbol).or_insert_with(|| Arc::clone(&rendered)))
+        Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&rendered)))
     } else {
         rendered
     }
 }
 
-/// Converts a Material Symbol into a theme-tinted [`gpui_material::Icon`], caching rendered SVG
-/// bytes once per symbol for the lifetime of the process.
-pub(crate) fn symbol_icon(symbol: Symbol) -> Icon {
-    Icon::svg_data(cached_symbol_svg_bytes(symbol))
+/// Converts a Material Symbol into a theme-tinted rounded outlined [`gpui_material::Icon`],
+/// caching rendered SVG bytes once per `(symbol, style, filled)` combination for the process lifetime.
+pub fn symbol_icon(symbol: Symbol) -> Icon {
+    symbol_icon_styled(symbol, SymbolStyle::Rounded, false)
+}
+
+/// Converts a Material Symbol into a theme-tinted rounded filled (`FILL=1`) [`gpui_material::Icon`].
+pub fn symbol_icon_filled(symbol: Symbol) -> Icon {
+    symbol_icon_styled(symbol, SymbolStyle::Rounded, true)
+}
+
+/// Converts a Material Symbol into a theme-tinted rounded [`gpui_material::Icon`] that switches
+/// between filled (`active == true`) and outlined (`active == false`) variable axes.
+pub fn symbol_icon_state(symbol: Symbol, filled: bool) -> Icon {
+    symbol_icon_styled(symbol, SymbolStyle::Rounded, filled)
+}
+
+/// Converts a Material Symbol into a theme-tinted [`gpui_material::Icon`] with explicit style and fill axis.
+pub fn symbol_icon_styled(symbol: Symbol, style: SymbolStyle, filled: bool) -> Icon {
+    Icon::svg_data(cached_symbol_svg_bytes(symbol, style, filled))
 }
 
 impl RouteId {
@@ -155,16 +179,25 @@ impl RouteId {
         rust_i18n::t!(self.label_key()).into_owned()
     }
 
-    /// Material Symbol icon for this navigation destination.
-    pub fn icon(self) -> Icon {
-        let symbol = match self {
+    /// Underlying Material Symbol for this navigation destination.
+    pub const fn symbol(self) -> Symbol {
+        match self {
             Self::Overview => Symbol::DASHBOARD,
             Self::Proxies => Symbol::PUBLIC,
             Self::Profiles => Symbol::DESCRIPTION,
             Self::Activity => Symbol::MONITORING,
             Self::Settings => Symbol::SETTINGS,
-        };
-        symbol_icon(symbol)
+        }
+    }
+
+    /// Outlined Material Symbol icon for this navigation destination.
+    pub fn icon(self) -> Icon {
+        symbol_icon(self.symbol())
+    }
+
+    /// State-aware Material Symbol icon: filled (`FILL=1`) when `active`, outlined when resting.
+    pub fn icon_for_state(self, active: bool) -> Icon {
+        symbol_icon_state(self.symbol(), active)
     }
 }
 
@@ -173,13 +206,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn symbol_icon_cache_reuses_same_arc_allocation() {
-        let first = cached_symbol_svg_bytes(Symbol::DASHBOARD);
-        let second = cached_symbol_svg_bytes(Symbol::DASHBOARD);
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(!first.is_empty());
+    fn symbol_icon_cache_reuses_same_arc_allocation_and_distinguishes_filled_axis() {
+        let outlined_first =
+            cached_symbol_svg_bytes(Symbol::DASHBOARD, SymbolStyle::Rounded, false);
+        let outlined_second =
+            cached_symbol_svg_bytes(Symbol::DASHBOARD, SymbolStyle::Rounded, false);
+        assert!(Arc::ptr_eq(&outlined_first, &outlined_second));
+        assert!(!outlined_first.is_empty());
 
-        let other = cached_symbol_svg_bytes(Symbol::SETTINGS);
-        assert!(!Arc::ptr_eq(&first, &other));
+        let filled = cached_symbol_svg_bytes(Symbol::DASHBOARD, SymbolStyle::Rounded, true);
+        assert!(!Arc::ptr_eq(&outlined_first, &filled));
+        assert_ne!(outlined_first.as_ref(), filled.as_ref());
+
+        let other = cached_symbol_svg_bytes(Symbol::SETTINGS, SymbolStyle::Rounded, false);
+        assert!(!Arc::ptr_eq(&outlined_first, &other));
     }
 }

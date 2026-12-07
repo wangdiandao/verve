@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod chart;
+pub mod editorial;
 pub mod format;
 pub mod primitives;
 pub mod theme;
@@ -13,6 +14,11 @@ pub mod theme;
 pub use chart::{
     ChartWindow, MiniSparkline, NormalizedTrafficSeries, TrafficChart, TrafficDataPoint,
     normalize_series, normalize_series_from_iter,
+};
+pub use editorial::{
+    DockDivider, EditorialHeader, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
+    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
+    SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar,
 };
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
@@ -279,5 +285,168 @@ mod tests {
             w > 80.0 && w < 400.0,
             "expected shrink-wrapped ButtonGroup width in (80, 400), got {w}px"
         );
+    }
+
+    #[gpui::test]
+    fn renders_editorial_sanctuary_primitives_in_light_and_dark_themes(cx: &mut TestAppContext) {
+        use gpui_material::{Button, ControlSize, SemanticTone};
+
+        cx.update(|cx| {
+            let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+            init_ui_kit(light, cx);
+            cx.set_reduce_motion(true);
+        });
+
+        struct EditorialShowcase {
+            samples: Vec<TrafficDataPoint>,
+        }
+
+        impl Render for EditorialShowcase {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        PageCanvas::new()
+                            .child(
+                                EditorialHeader::new("Editorial Sanctuary")
+                                    .leading(
+                                        SoftBurstEmblem::new("hero-emblem")
+                                            .health(KernelHealthState::Running),
+                                    )
+                                    .trailing(
+                                        TonalPill::new("Active")
+                                            .tone(TonalPillTone::Success)
+                                            .leading_dot(true),
+                                    ),
+                            )
+                            .child(
+                                TrafficChart::new(self.samples.clone())
+                                    .borderless(true)
+                                    .height(px(118.0)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(14.0))
+                                    .child(
+                                        HeroTogglePill::new("sys-proxy", "System Proxy", true)
+                                            .status_label("Active")
+                                            .tone(HeroToggleTone::Primary),
+                                    )
+                                    .child(
+                                        HeroTogglePill::new("tun-mode", "TUN", false)
+                                            .status_label("Off")
+                                            .tone(HeroToggleTone::Tertiary),
+                                    ),
+                            )
+                            .child(
+                                ModeButtonGroup::new(
+                                    "routing-mode",
+                                    "Routing Mode",
+                                    [
+                                        ModeOption::new("rule", "Rule"),
+                                        ModeOption::new("global", "Global"),
+                                        ModeOption::new("direct", "Direct"),
+                                    ],
+                                )
+                                .selected("rule"),
+                            )
+                            .child(
+                                SegmentedGroup::new()
+                                    .row(
+                                        SegmentedRow::new().id("row-quota").child(
+                                            WavyQuotaBar::new("quota-bar", "Quota")
+                                                .value(0.37)
+                                                .tone(SemanticTone::Default),
+                                        ),
+                                    )
+                                    .row(
+                                        SegmentedRow::new()
+                                            .id("row-node")
+                                            .clickable(true)
+                                            .selected(true)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        MorphLoader::new(
+                                                            "compact-loader",
+                                                            "Probing",
+                                                        )
+                                                        .size(px(20.0)),
+                                                    )
+                                                    .child(
+                                                        MorphLoader::new("full-loader", "Syncing")
+                                                            .size(px(48.0))
+                                                            .contained(true),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                EmptyCanvas::new("Direct mode active").action(
+                                    Button::filled("switch-rule", "Switch to Rule")
+                                        .size(ControlSize::Small),
+                                ),
+                            ),
+                    )
+                    .child(
+                        FloatingActionDock::new("overview-dock", "Quick Actions")
+                            .child(Button::tonal("dock-mode", "Rule").size(ControlSize::Small))
+                            .child(DockDivider::new())
+                            .child(Button::filled("dock-probe", "Probe").size(ControlSize::Small)),
+                    )
+            }
+        }
+
+        let samples = vec![
+            TrafficDataPoint {
+                up_bps: 1_024,
+                down_bps: 16_384,
+            },
+            TrafficDataPoint {
+                up_bps: 4_096,
+                down_bps: 32_768,
+            },
+            TrafficDataPoint {
+                up_bps: 2_048,
+                down_bps: 24_576,
+            },
+        ];
+
+        let window = cx.add_window(|_window, _cx| EditorialShowcase { samples });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("Editorial Sanctuary light draw must succeed");
+
+        cx.update(|cx| {
+            let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+            apply_theme(dark, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("Editorial Sanctuary dark draw must succeed");
+
+        assert_eq!(SegmentedPosition::for_index(0, 1), SegmentedPosition::Only);
+        assert_eq!(SegmentedPosition::for_index(0, 3), SegmentedPosition::First);
+        assert_eq!(
+            SegmentedPosition::for_index(1, 3),
+            SegmentedPosition::Middle
+        );
+        assert_eq!(SegmentedPosition::for_index(2, 3), SegmentedPosition::Last);
     }
 }

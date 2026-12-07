@@ -312,35 +312,32 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
         assert_eq!(cx.read(|cx| shell.read(cx).active_route()), route);
     }
 
-    // Verify sidebar collapse and re-expand toggle through retained NavigationRailState,
-    // including active width animation when reduced motion is disabled.
+    // Verify Concept C top navigation bar, compact-nav toggle, and zero-sidebar chrome.
     cx.update(|cx| cx.set_reduce_motion(false));
     cx.update_window(window.into(), |_, window, cx| {
-        shell.update(cx, |s, cx| s.toggle_sidebar(cx));
+        shell.update(cx, |s, cx| s.toggle_compact_nav(cx));
         let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &gpui::ElementId::from("verve-top-nav"))
+                .is_some(),
+            "Concept C top navigation bar must be mounted"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &gpui::ElementId::from("verve-primary-nav"))
+                .is_some(),
+            "Centered pill destination switcher must be mounted"
+        );
     })
     .unwrap();
-    assert!(cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
-    assert_eq!(
-        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
-        gpui_material::RailMode::Collapsed
-    );
-    assert!(
-        cx.read(|cx| shell.read(cx).rail_state().read(cx).is_animating()),
-        "collapsing sidebar must trigger NavigationRailState width transition"
-    );
+    assert!(cx.read(|cx| shell.read(cx).is_compact_nav()));
 
     cx.update(|cx| cx.set_reduce_motion(true));
     cx.update_window(window.into(), |_, window, cx| {
-        shell.update(cx, |s, cx| s.toggle_sidebar(cx));
+        shell.update(cx, |s, cx| s.toggle_compact_nav(cx));
         let _ = window.draw(cx);
     })
     .unwrap();
-    assert!(!cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
-    assert_eq!(
-        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
-        gpui_material::RailMode::Expanded
-    );
+    assert!(!cx.read(|cx| shell.read(cx).is_compact_nav()));
 
     // Toggle Light -> Dark theme and verify surface tokens flip.
     let light_surface = cx.read(|cx| theme_tokens(cx).surface);
@@ -1242,11 +1239,11 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
-        assert!(!shell.read(cx).is_sidebar_collapsed());
+        assert!(!shell.read(cx).is_compact_nav());
     })
     .unwrap();
 
-    // Ctrl+1..5 navigate across all 5 routes; Ctrl+B toggles sidebar collapse.
+    // Ctrl+1..5 navigate across all 5 routes; Ctrl+B toggles compact top navigation bar mode.
     let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
     vcx.simulate_keystrokes("ctrl-2");
     vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Proxies));
@@ -1264,10 +1261,10 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Overview));
 
     vcx.simulate_keystrokes("ctrl-b");
-    vcx.read(|cx| assert!(shell.read(cx).is_sidebar_collapsed()));
+    vcx.read(|cx| assert!(shell.read(cx).is_compact_nav()));
 
     vcx.simulate_keystrokes("ctrl-b");
-    vcx.read(|cx| assert!(!shell.read(cx).is_sidebar_collapsed()));
+    vcx.read(|cx| assert!(!shell.read(cx).is_compact_nav()));
 
     // Verify that when focus is inside an `Input` key context (such as a TextField or CodeEditor),
     // shell shortcuts do NOT fire.
@@ -1311,7 +1308,7 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
             "Ctrl+2 must not hijack focus inside Input context"
         );
         assert!(
-            !shell.read(cx).is_sidebar_collapsed(),
+            !shell.read(cx).is_compact_nav(),
             "Ctrl+B must not hijack focus inside Input context"
         );
     });

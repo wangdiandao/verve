@@ -1,7 +1,7 @@
 //! In-app GPUI keyboard actions and keybindings for [`crate::shell::AppShell`].
 //!
-//! Binds `Ctrl+1`..`Ctrl+5` for top-level route navigation and `Ctrl+B` for toggling the
-//! navigation rail collapse state. All bindings are scoped to
+//! Binds `Ctrl+1`..`Ctrl+5` for top-level route navigation and `Ctrl+B` for toggling compact
+//! top navigation bar mode. All bindings are scoped to
 //! `VerveShell && !Input && !HotkeyRecorder` so they never interfere with text inputs,
 //! the YAML/JS code editor, or the live global hotkey recorder.
 
