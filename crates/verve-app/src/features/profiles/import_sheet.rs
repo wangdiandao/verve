@@ -1,22 +1,27 @@
-//! Scoped right-hand side sheet for creating a new local YAML profile or importing one from disk.
+//! Scoped right-hand side sheet for creating a new local YAML profile or importing one from disk,
+//! styled with Concept C ("Editorial Sanctuary") `ModeButtonGroup` and tonal `SegmentedGroup` fields.
 
 use std::path::PathBuf;
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, Render, Styled, Subscription, Window, div, px,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
+    Render, Styled, Subscription, Window, div, px,
 };
+use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
-    SemanticTone, TextField, TextFieldEvent, TextFieldState,
+    Button, ButtonVariant, ControlSize, Text, TextField, TextFieldColorOverrides, TextFieldColors,
+    TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::{generate_profile_id, validate_profile_yaml};
 use verve_editor::{CodeEditor, EditorLanguage, EditorState, InputEvent, create_editor_state};
-use verve_ui_kit::{SheetBody, SheetFooter, segmented_group, theme_tokens};
+use verve_ui_kit::{
+    ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter,
+    ThemeTokens, theme_tokens,
+};
 
 use crate::bridge::{CommandDispatcher, UiStore};
-use crate::shell::nav::symbol_icon;
+use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::ShellHandle;
 
 /// Maximum local YAML file size allowed when importing from disk (`16 MiB`).
@@ -65,6 +70,32 @@ fn read_and_validate_yaml_file(path: &std::path::Path) -> Result<String, FileImp
         return Err(FileImportError::InvalidYaml(err.to_string()));
     }
     Ok(content)
+}
+
+fn tonal_field_colors(tokens: &ThemeTokens) -> TextFieldColors {
+    TextFieldColors {
+        unfocused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_high),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        focused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_highest),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        invalid: TextFieldColorOverrides {
+            container: Some(tokens.error_container),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        disabled: TextFieldColorOverrides {
+            container: Some(tokens.surface_container),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        hovered_indicator: Some(gpui::transparent_black()),
+    }
 }
 
 /// Scoped side-sheet view handling both "Create New YAML" and "Import Local File" workflows.
@@ -397,133 +428,209 @@ impl NewLocalProfileSheet {
 impl Render for NewLocalProfileSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let field_colors = tonal_field_colors(&tokens);
         let selected_mode = match self.mode {
             LocalImportMode::CreateNew => "create",
             LocalImportMode::ImportFile => "file",
         };
 
         let weak_mode = cx.weak_entity();
-        let mode_switcher = segmented_group(
-            ButtonGroup::connected(
-                "local-profile-mode-group",
-                rust_i18n::t!("profiles.local_sheet.mode_label").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "create",
-                        rust_i18n::t!("profiles.local_sheet.mode_create").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "file",
-                        rust_i18n::t!("profiles.local_sheet.mode_file").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(ButtonGroupSelection::SingleRequired, [selected_mode.into()])
-            .on_change(move |selected, _, cx| {
-                if let Some(first) = selected.first() {
-                    let next = match first.as_ref() {
-                        "file" => LocalImportMode::ImportFile,
-                        _ => LocalImportMode::CreateNew,
-                    };
-                    let _ = weak_mode.update(cx, |this, cx| {
-                        this.set_mode(next, cx);
-                    });
-                }
-            }),
-        );
+        let mode_switcher = ModeButtonGroup::new(
+            "local-profile-mode-group",
+            rust_i18n::t!("profiles.local_sheet.mode_label").into_owned(),
+            [
+                ModeOption::new(
+                    "create",
+                    rust_i18n::t!("profiles.local_sheet.mode_create").into_owned(),
+                )
+                .icon(|| symbol_icon(Symbol::EDIT_NOTE)),
+                ModeOption::new(
+                    "file",
+                    rust_i18n::t!("profiles.local_sheet.mode_file").into_owned(),
+                )
+                .icon(|| symbol_icon(Symbol::UPLOAD_FILE)),
+            ],
+        )
+        .selected(selected_mode)
+        .size(ControlSize::Small)
+        .on_change(move |selected, _, cx| {
+            let next = match selected.as_ref() {
+                "file" => LocalImportMode::ImportFile,
+                _ => LocalImportMode::CreateNew,
+            };
+            let _ = weak_mode.update(cx, |this, cx| {
+                this.set_mode(next, cx);
+            });
+        });
 
         let mut body = SheetBody::new().child(mode_switcher);
 
         if let Some(err) = self.error_message.as_ref() {
-            body = body
-                .child(Banner::new("local-profile-error", err.clone()).tone(SemanticTone::Danger));
+            body = body.child(
+                div()
+                    .id("local-profile-error")
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(16.0))
+                    .bg(tokens.error_container)
+                    .text_color(tokens.on_error_container)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(1.0))
+                            .text_color(tokens.error)
+                            .child(symbol_icon_filled(Symbol::ERROR).size(px(18.0))),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Text::body_small(err.clone())
+                                .wrap()
+                                .color_override(tokens.on_error_container),
+                        ),
+                    ),
+            );
         }
 
-        let mut name_field = TextField::outlined(
+        let mut name_field = TextField::filled(
             "local-profile-name",
             rust_i18n::t!("profiles.local_sheet.name_label").into_owned(),
             &self.name_input,
         )
+        .show_label(false)
+        .shape(CornerShape::Radii([14.0; 4]))
+        .indicator_width(px(0.0), px(0.0))
+        .min_height(px(42.0))
+        .colors(field_colors)
         .clearable(true);
 
         if self.mode == LocalImportMode::CreateNew {
             name_field = name_field.required(true);
         }
 
-        body = body.child(name_field);
-
-        match self.mode {
-            LocalImportMode::CreateNew => {
-                let yaml_label = rust_i18n::t!("profiles.local_sheet.yaml_label").into_owned();
-                let yaml_section = div()
+        let name_row = SegmentedRow::new()
+            .padding_x(px(16.0))
+            .padding_y(px(12.0))
+            .child(
+                div()
                     .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface_variant)
-                            .child(yaml_label.clone()),
+                        Text::label_medium(
+                            rust_i18n::t!("profiles.local_sheet.name_label").into_owned(),
+                        )
+                        .emphasized(true)
+                        .color(ColorRole::OnSurfaceVariant),
                     )
+                    .child(name_field),
+            );
+
+        let second_row = match self.mode {
+            LocalImportMode::CreateNew => {
+                let yaml_label = rust_i18n::t!("profiles.local_sheet.yaml_label").into_owned();
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(14.0))
                     .child(
-                        CodeEditor::new("local-profile-yaml", &self.yaml_editor)
-                            .aria_label(yaml_label)
-                            .h(px(260.0)),
-                    );
-                body = body.child(yaml_section);
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                Text::label_medium(yaml_label.clone())
+                                    .emphasized(true)
+                                    .color(ColorRole::OnSurfaceVariant),
+                            )
+                            .child(
+                                div().w_full().rounded(px(14.0)).overflow_hidden().child(
+                                    CodeEditor::new("local-profile-yaml", &self.yaml_editor)
+                                        .aria_label(yaml_label)
+                                        .h(px(260.0)),
+                                ),
+                            ),
+                    )
             }
             LocalImportMode::ImportFile => {
                 let weak_browse = cx.weak_entity();
-                let path_row = div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.0))
+                let path_field = TextField::filled(
+                    "local-profile-path",
+                    rust_i18n::t!("profiles.local_sheet.file_path_label").into_owned(),
+                    &self.file_path_input,
+                )
+                .show_label(false)
+                .shape(CornerShape::Radii([14.0; 4]))
+                .indicator_width(px(0.0), px(0.0))
+                .min_height(px(42.0))
+                .colors(field_colors)
+                .clearable(true)
+                .required(true);
+
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(14.0))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            TextField::outlined(
-                                "local-profile-path",
-                                rust_i18n::t!("profiles.local_sheet.file_path_label").into_owned(),
-                                &self.file_path_input,
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                Text::label_medium(
+                                    rust_i18n::t!("profiles.local_sheet.file_path_label")
+                                        .into_owned(),
+                                )
+                                .emphasized(true)
+                                .color(ColorRole::OnSurfaceVariant),
                             )
-                            .clearable(true)
-                            .required(true),
-                        ),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().min_w_0().child(path_field))
+                                    .child(
+                                        div().flex_none().child(
+                                            Button::new(
+                                                "local-profile-browse-btn",
+                                                rust_i18n::t!("profiles.local_sheet.browse_btn")
+                                                    .into_owned(),
+                                            )
+                                            .size(ControlSize::Small)
+                                            .variant(ButtonVariant::FilledTonal)
+                                            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
+                                            .disabled(self.importing)
+                                            .on_activate(move |window, cx| {
+                                                let _ = weak_browse.update(cx, |this, cx| {
+                                                    this.browse_local_file(window, cx);
+                                                });
+                                            }),
+                                        ),
+                                    ),
+                            ),
                     )
-                    .child(
-                        div().pt(px(8.0)).flex_none().child(
-                            Button::new(
-                                "local-profile-browse-btn",
-                                rust_i18n::t!("profiles.local_sheet.browse_btn").into_owned(),
-                            )
-                            .variant(ButtonVariant::Outlined)
-                            .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
-                            .disabled(self.importing)
-                            .on_activate(move |window, cx| {
-                                let _ = weak_browse.update(cx, |this, cx| {
-                                    this.browse_local_file(window, cx);
-                                });
-                            }),
-                        ),
-                    );
-                body = body.child(path_row);
             }
-        }
+        };
+
+        body = body.child(SegmentedGroup::new().row(name_row).row(second_row));
 
         let cancel_shell = self.shell.clone();
         let weak_submit = cx.weak_entity();
-        let (submit_label, submit_icon) = match self.mode {
-            LocalImportMode::CreateNew => (
-                rust_i18n::t!("common.create").into_owned(),
-                symbol_icon(Symbol::ADD),
-            ),
+        let (submit_label, submit_symbol) = match self.mode {
+            LocalImportMode::CreateNew => {
+                (rust_i18n::t!("common.create").into_owned(), Symbol::ADD)
+            }
             LocalImportMode::ImportFile => (
                 rust_i18n::t!("common.import").into_owned(),
-                symbol_icon(Symbol::UPLOAD_FILE),
+                Symbol::UPLOAD_FILE,
             ),
         };
 
@@ -533,17 +640,24 @@ impl Render for NewLocalProfileSheet {
                     "local-profile-cancel-btn",
                     rust_i18n::t!("common.cancel").into_owned(),
                 )
-                .variant(ButtonVariant::Outlined)
+                .variant(ButtonVariant::Text)
                 .disabled(self.importing)
                 .on_activate(move |window, cx| {
                     cancel_shell.close_sheet(window, cx);
                 }),
             )
             .child(
-                Button::new("local-profile-submit-btn", submit_label)
+                Button::new("local-profile-submit-btn", submit_label.clone())
                     .variant(ButtonVariant::Filled)
-                    .leading_icon(submit_icon)
-                    .loading(self.importing)
+                    .leading_icon(if self.importing {
+                        MorphLoader::new("local-profile-submit-loader", submit_label)
+                            .size(px(16.0))
+                            .color(tokens.on_primary)
+                            .into_any_element()
+                    } else {
+                        symbol_icon(submit_symbol).into_any_element()
+                    })
+                    .disabled(self.importing)
                     .on_activate(move |window, cx| {
                         let _ = weak_submit.update(cx, |this, cx| {
                             this.submit(window, cx);

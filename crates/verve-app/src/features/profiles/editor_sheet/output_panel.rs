@@ -1,23 +1,25 @@
 //! Workbench bottom output panel: collapsible Diagnostics list with jump-to-line,
-//! QuickJS Script Console output, and the per-key change summary of a trial run.
+//! recessed `StageLog` colored Script Console, and tonal Trial Run diff summary with
+//! zero explanatory paragraphs (Concept C "Editorial Sanctuary").
 
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use gpui_material::{
-    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
-    Divider, IconButton,
-};
+use gpui_material::theme::ColorRole;
+use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::{
     CompileDiagnostic, ItemDelta, KeyChange, KeyChangeKind, StageLogLevel, StageTrial, ValueShape,
 };
-use verve_ui_kit::{ThemeTokens, mono_font_family, segmented_group, theme_tokens};
+use verve_ui_kit::{
+    EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow,
+    ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+};
 
-use crate::shell::nav::symbol_icon;
+use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 
-use super::{OverrideWorkbenchSheet, WorkbenchPanelTab};
+use super::{OverrideWorkbenchSheet, WorkbenchBusyAction, WorkbenchPanelTab};
 
 /// Renders a [`ValueShape`] for the trial-run summary (`list of 3`, `map of 2`, `rule`).
 pub fn describe_shape(shape: &ValueShape) -> String {
@@ -75,25 +77,14 @@ fn line_badge(diag: &CompileDiagnostic) -> String {
     }
 }
 
-fn chip(text: String, bg: Hsla, fg: Hsla) -> impl IntoElement {
+fn quiet_state(text: String) -> AnyElement {
     div()
-        .flex_none()
-        .px(px(6.0))
-        .py(px(2.0))
-        .rounded(px(6.0))
-        .bg(bg)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(text)
-}
-
-fn empty_hint(tokens: &ThemeTokens, text: String) -> AnyElement {
-    div()
-        .py(px(6.0))
-        .text_xs()
-        .text_color(tokens.on_surface_variant)
-        .child(text)
+        .w_full()
+        .py(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Text::label_large(text).color(ColorRole::OnSurfaceVariant))
         .into_any_element()
 }
 
@@ -105,8 +96,8 @@ impl OverrideWorkbenchSheet {
             WorkbenchPanelTab::Console => "console",
             WorkbenchPanelTab::TestRun => "test_run",
         };
-        let mut panel_items = vec![
-            ButtonGroupItem::new(
+        let mut panel_options = vec![
+            ModeOption::new(
                 "diagnostics",
                 rust_i18n::t!(
                     "profiles.workbench.diagnostics_tab",
@@ -114,7 +105,7 @@ impl OverrideWorkbenchSheet {
                 )
                 .into_owned(),
             ),
-            ButtonGroupItem::new(
+            ModeOption::new(
                 "console",
                 rust_i18n::t!(
                     "profiles.workbench.console_tab",
@@ -124,7 +115,7 @@ impl OverrideWorkbenchSheet {
             ),
         ];
         if self.active_tab.supports_trial() {
-            panel_items.push(ButtonGroupItem::new(
+            panel_options.push(ModeOption::new(
                 "test_run",
                 rust_i18n::t!(
                     "profiles.workbench.test_run_tab",
@@ -133,31 +124,25 @@ impl OverrideWorkbenchSheet {
                 .into_owned(),
             ));
         }
+
         let weak_panel = cx.weak_entity();
-        let panel_switcher = segmented_group(
-            ButtonGroup::connected(
-                "workbench-panel-tabs",
-                rust_i18n::t!("profiles.workbench.panel_tabs_label").into_owned(),
-                panel_items,
-            )
-            .size(ControlSize::ExtraSmall)
-            .selection(
-                ButtonGroupSelection::SingleRequired,
-                [selected_panel.into()],
-            )
-            .on_change(move |selected, _, cx| {
-                if let Some(first) = selected.first() {
-                    let next = match first.as_ref() {
-                        "console" => WorkbenchPanelTab::Console,
-                        "test_run" => WorkbenchPanelTab::TestRun,
-                        _ => WorkbenchPanelTab::Diagnostics,
-                    };
-                    let _ = weak_panel.update(cx, |this, cx| {
-                        this.set_panel_tab(next, cx);
-                    });
-                }
-            }),
-        );
+        let panel_switcher = ModeButtonGroup::new(
+            "workbench-panel-tabs",
+            rust_i18n::t!("profiles.workbench.panel_tabs_label").into_owned(),
+            panel_options,
+        )
+        .selected(selected_panel)
+        .size(ControlSize::ExtraSmall)
+        .on_change(move |selected, _, cx| {
+            let next = match selected.as_ref() {
+                "console" => WorkbenchPanelTab::Console,
+                "test_run" => WorkbenchPanelTab::TestRun,
+                _ => WorkbenchPanelTab::Diagnostics,
+            };
+            let _ = weak_panel.update(cx, |this, cx| {
+                this.set_panel_tab(next, cx);
+            });
+        });
 
         let weak_toggle = cx.weak_entity();
         let mut right_controls = div()
@@ -218,271 +203,339 @@ impl OverrideWorkbenchSheet {
             .child(panel_switcher)
             .child(right_controls);
 
-        let mut container = div()
+        let container = div()
             .id("workbench-output-panel")
             .w_full()
             .flex_none()
-            .rounded(px(12.0))
+            .rounded(px(20.0))
             .bg(tokens.surface_container)
-            .border_1()
-            .border_color(tokens.outline_variant)
-            .p(px(8.0))
+            .p(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(header);
 
         if !self.panel_open {
             return container;
         }
 
-        container = container.child(Divider::horizontal());
-
-        let rows: Vec<AnyElement> = match self.panel_tab {
-            WorkbenchPanelTab::Diagnostics => self.diagnostic_rows(&tokens, cx),
-            WorkbenchPanelTab::Console => self.console_rows(&tokens, cx),
-            WorkbenchPanelTab::TestRun => self.trial_rows(&tokens, cx),
+        let body: AnyElement = match self.panel_tab {
+            WorkbenchPanelTab::Diagnostics => self.diagnostic_content(cx),
+            WorkbenchPanelTab::Console => self.console_content(&tokens, cx),
+            WorkbenchPanelTab::TestRun => self.trial_content(&tokens, cx),
         };
 
         container.child(
             div()
                 .id("workbench-output-scroll")
                 .w_full()
-                .max_h(px(200.0))
+                .max_h(px(220.0))
                 .overflow_y_scroll()
                 .track_scroll(&self.panel_scroll)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .children(rows),
+                .gap(px(8.0))
+                .child(body),
         )
     }
 
-    fn diagnostic_rows(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn diagnostic_content(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.diagnostics.is_empty() && self.warnings.is_empty() {
-            return vec![empty_hint(
-                tokens,
-                rust_i18n::t!("profiles.workbench.no_diagnostics").into_owned(),
-            )];
+            return quiet_state(rust_i18n::t!("profiles.workbench.no_diagnostics").into_owned());
         }
-        let mut rows = Vec::new();
+        let mut group = SegmentedGroup::new();
         for (idx, diag) in self.diagnostics.iter().enumerate() {
             let weak_jump = cx.weak_entity();
-            rows.push(
-                div()
+            group = group.row(
+                SegmentedRow::new()
                     .id(("workbench-diagnostic-row", idx))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.surface_container_low)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
+                    .padding_x(px(14.0))
+                    .padding_y(px(10.0))
+                    .on_click(move |window, cx| {
                         let _ = weak_jump.update(cx, |this, cx| {
                             this.jump_to_diagnostic(idx, window, cx);
                         });
                     })
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when(!diag.stage.is_empty(), |el| {
-                        el.child(chip(
-                            diag.stage.clone(),
-                            tokens.error_container,
-                            tokens.on_error_container,
-                        ))
-                    })
-                    .child(chip(
-                        line_badge(diag),
-                        tokens.surface_container_high,
-                        tokens.on_surface_variant,
-                    ))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(tokens.on_surface)
-                            .child(diag.message.clone()),
-                    )
-                    .into_any_element(),
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(!diag.stage.is_empty(), |el| {
+                                el.child(
+                                    TonalPill::new(diag.stage.clone()).tone(TonalPillTone::Error),
+                                )
+                            })
+                            .child(TonalPill::new(line_badge(diag)).tone(TonalPillTone::Neutral))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::body_small(diag.message.clone())
+                                        .wrap()
+                                        .color(ColorRole::OnSurface),
+                                ),
+                            ),
+                    ),
             );
         }
+
         // Other overrides that failed and were skipped: informative only (no jump target in
         // this document).
         for (idx, diag) in self.warnings.iter().enumerate() {
-            rows.push(
-                div()
+            group = group.row(
+                SegmentedRow::new()
                     .id(("workbench-skipped-row", idx))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.surface_container_low)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(chip(
-                        rust_i18n::t!(
-                            "profiles.workbench.skipped_badge",
-                            stage = diag.stage.clone()
-                        )
-                        .into_owned(),
-                        tokens.warning_container,
-                        tokens.on_warning_container,
-                    ))
+                    .padding_x(px(14.0))
+                    .padding_y(px(10.0))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(tokens.on_surface)
-                            .child(diag.to_string()),
-                    )
-                    .into_any_element(),
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                TonalPill::new(
+                                    rust_i18n::t!(
+                                        "profiles.workbench.skipped_badge",
+                                        stage = diag.stage.clone()
+                                    )
+                                    .into_owned(),
+                                )
+                                .tone(TonalPillTone::Warning),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::body_small(diag.to_string())
+                                        .wrap()
+                                        .color(ColorRole::OnSurface),
+                                ),
+                            ),
+                    ),
             );
         }
-        rows
+        group.into_any_element()
     }
 
-    fn console_rows(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn console_content(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         if self.console_logs.is_empty() {
-            return vec![empty_hint(
-                tokens,
-                rust_i18n::t!("profiles.workbench.no_console_logs").into_owned(),
-            )];
+            return quiet_state(rust_i18n::t!("profiles.workbench.no_console_logs").into_owned());
         }
         let mono_font = mono_font_family(cx);
-        self.console_logs
-            .iter()
-            .enumerate()
-            .map(|(idx, log)| {
-                let (bg, fg) = match log.level {
-                    StageLogLevel::Info => (tokens.surface_container_lowest, tokens.on_surface),
-                    StageLogLevel::Warning => {
-                        (tokens.warning_container, tokens.on_warning_container)
-                    }
-                    StageLogLevel::Error => (tokens.error_container, tokens.on_error_container),
-                };
-                div()
-                    .id(("workbench-console-row", idx))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(bg)
-                    .font_family(mono_font.clone())
-                    .text_xs()
-                    .text_color(fg)
-                    .child(format!("[{}] {}", log.stage, log.message))
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    fn trial_rows(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(trial) = self.trial.as_ref() else {
-            return vec![empty_hint(
-                tokens,
-                rust_i18n::t!("profiles.workbench.no_test_run").into_owned(),
-            )];
-        };
-        let mut rows = Vec::new();
-        if !trial.skipped_before.is_empty() {
-            rows.push(empty_hint(
-                tokens,
-                rust_i18n::t!(
-                    "profiles.workbench.test_run_skipped_before",
-                    count = trial.skipped_before.len()
-                )
-                .into_owned(),
-            ));
-        }
-        if let Some(err) = trial.error.as_ref() {
-            rows.push(
-                div()
-                    .id("workbench-test-run-error")
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.error_container)
-                    .text_xs()
-                    .text_color(tokens.on_error_container)
-                    .child(err.to_string())
-                    .into_any_element(),
-            );
-            return rows;
-        }
-        rows.extend(trial_warning_rows(trial, tokens));
-        if trial.changes.is_empty() {
-            rows.push(empty_hint(
-                tokens,
-                rust_i18n::t!("profiles.workbench.test_run_no_changes").into_owned(),
-            ));
-            return rows;
-        }
-        let mono_font = mono_font_family(cx);
-        for (idx, change) in trial.changes.iter().enumerate() {
-            let (label, bg, fg) = match change.kind {
-                KeyChangeKind::Added => (
-                    rust_i18n::t!("profiles.workbench.change_added"),
-                    tokens.success_container,
-                    tokens.on_success_container,
+        let rows = self.console_logs.iter().enumerate().map(|(idx, log)| {
+            let (row_bg, fg, stage_tone) = match log.level {
+                StageLogLevel::Info => (
+                    tokens.surface_container_low,
+                    tokens.on_surface,
+                    TonalPillTone::Primary,
                 ),
-                KeyChangeKind::Removed => (
-                    rust_i18n::t!("profiles.workbench.change_removed"),
+                StageLogLevel::Warning => (
+                    tokens.warning_container,
+                    tokens.on_warning_container,
+                    TonalPillTone::Warning,
+                ),
+                StageLogLevel::Error => (
                     tokens.error_container,
                     tokens.on_error_container,
-                ),
-                KeyChangeKind::Changed => (
-                    rust_i18n::t!("profiles.workbench.change_changed"),
-                    tokens.secondary_container,
-                    tokens.on_secondary_container,
+                    TonalPillTone::Error,
                 ),
             };
-            rows.push(
+            div()
+                .id(("workbench-console-row", idx))
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(12.0))
+                .bg(row_bg)
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(TonalPill::new(log.stage.clone()).tone(stage_tone))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(mono_font.clone())
+                        .text_sm()
+                        .text_color(fg)
+                        .child(log.message.clone()),
+                )
+        });
+
+        div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(16.0))
+            .bg(tokens.surface_container_lowest)
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn trial_content(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(trial) = self.trial.as_ref() else {
+            let weak_trial = cx.weak_entity();
+            let trial_label = rust_i18n::t!("profiles.workbench.test_run_btn").into_owned();
+            let running = self.busy_action == WorkbenchBusyAction::TrialRunning;
+            let disabled = self.busy || self.loading;
+            return EmptyCanvas::new(trial_label.clone())
+                .icon(symbol_icon(Symbol::SCIENCE).size(px(28.0)))
+                .action(
+                    Button::new("workbench-empty-test-run-btn", trial_label.clone())
+                        .size(ControlSize::Small)
+                        .variant(ButtonVariant::FilledTonal)
+                        .leading_icon(if running {
+                            MorphLoader::new("workbench-empty-trial-loader", trial_label)
+                                .size(px(16.0))
+                                .color(tokens.on_secondary_container)
+                                .into_any_element()
+                        } else {
+                            symbol_icon(Symbol::SCIENCE).into_any_element()
+                        })
+                        .disabled(disabled)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_trial.update(cx, |this, cx| {
+                                this.run_trial(window, cx);
+                            });
+                        }),
+                )
+                .into_any_element();
+        };
+
+        let mut col = div().w_full().flex().flex_col().gap(px(8.0));
+
+        if !trial.skipped_before.is_empty() {
+            col = col.child(
                 div()
-                    .id(("workbench-test-run-row", idx))
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.surface_container_low)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(14.0))
+                    .bg(tokens.warning_container)
+                    .text_color(tokens.on_warning_container)
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(chip(label.into_owned(), bg, fg))
                     .child(
                         div()
                             .flex_none()
-                            .font_family(mono_font.clone())
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface)
-                            .child(change.key.clone()),
+                            .text_color(tokens.warning)
+                            .child(symbol_icon_filled(Symbol::WARNING).size(px(16.0))),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(describe_change(change)),
-                    )
-                    .into_any_element(),
+                        Text::label_medium(
+                            rust_i18n::t!(
+                                "profiles.workbench.test_run_skipped_before",
+                                count = trial.skipped_before.len()
+                            )
+                            .into_owned(),
+                        )
+                        .emphasized(true)
+                        .color_override(tokens.on_warning_container),
+                    ),
             );
         }
-        rows
+
+        if let Some(err) = trial.error.as_ref() {
+            return col
+                .child(
+                    div()
+                        .id("workbench-test-run-error")
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(16.0))
+                        .bg(tokens.error_container)
+                        .text_color(tokens.on_error_container)
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_none()
+                                .pt(px(1.0))
+                                .text_color(tokens.error)
+                                .child(symbol_icon_filled(Symbol::ERROR).size(px(16.0))),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Text::body_small(err.to_string())
+                                    .wrap()
+                                    .color_override(tokens.on_error_container),
+                            ),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let warning_rows = trial_warning_rows(trial, tokens);
+        if !warning_rows.is_empty() {
+            col = col.children(warning_rows);
+        }
+
+        if trial.changes.is_empty() {
+            return col
+                .child(quiet_state(
+                    rust_i18n::t!("profiles.workbench.test_run_no_changes").into_owned(),
+                ))
+                .into_any_element();
+        }
+
+        let mono_font = mono_font_family(cx);
+        let mut group = SegmentedGroup::new();
+        for (idx, change) in trial.changes.iter().enumerate() {
+            let (label, tone) = match change.kind {
+                KeyChangeKind::Added => (
+                    rust_i18n::t!("profiles.workbench.change_added"),
+                    TonalPillTone::Success,
+                ),
+                KeyChangeKind::Removed => (
+                    rust_i18n::t!("profiles.workbench.change_removed"),
+                    TonalPillTone::Error,
+                ),
+                KeyChangeKind::Changed => (
+                    rust_i18n::t!("profiles.workbench.change_changed"),
+                    TonalPillTone::Secondary,
+                ),
+            };
+            group = group.row(
+                SegmentedRow::new()
+                    .id(("workbench-test-run-row", idx))
+                    .padding_x(px(14.0))
+                    .padding_y(px(10.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(TonalPill::new(label.into_owned()).tone(tone))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono_font.clone())
+                                    .text_sm()
+                                    .text_color(tokens.on_surface)
+                                    .child(change.key.clone()),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::body_small(describe_change(change))
+                                        .color(ColorRole::OnSurfaceVariant),
+                                ),
+                            ),
+                    ),
+            );
+        }
+
+        col.child(group).into_any_element()
     }
 }
 
@@ -497,13 +550,29 @@ fn trial_warning_rows(trial: &StageTrial, tokens: &ThemeTokens) -> Vec<AnyElemen
             div()
                 .id(("workbench-test-run-warning", idx))
                 .w_full()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(14.0))
                 .bg(tokens.warning_container)
-                .text_xs()
                 .text_color(tokens.on_warning_container)
-                .child(log.message.clone())
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(px(1.0))
+                        .text_color(tokens.warning)
+                        .child(symbol_icon_filled(Symbol::WARNING).size(px(16.0))),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Text::label_medium(log.message.clone())
+                            .wrap()
+                            .color_override(tokens.on_warning_container),
+                    ),
+                )
                 .into_any_element()
         })
         .collect()

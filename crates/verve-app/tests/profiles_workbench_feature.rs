@@ -453,6 +453,20 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         },
     );
 
+    // Open the Test run panel before running a trial to verify the EmptyCanvas state renders cleanly.
+    cx.update_window(window.into(), |_, window, cx| {
+        sheet.update(cx, |s, cx| {
+            s.set_panel_tab(WorkbenchPanelTab::TestRun, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"workbench-empty-test-run-btn".into())
+                .is_some(),
+            "empty trial-run panel must render its EmptyCanvas action button"
+        );
+    })
+    .unwrap();
+
     // Test run of an unsaved draft: per-key change summary in the Test run panel, nothing saved.
     let trial_js = r#"function main(config) {
   console.log("trial-run");

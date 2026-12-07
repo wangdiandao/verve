@@ -1,13 +1,16 @@
-//! Scoped read-only detail sheet for inspecting a registered profile's metadata and usage.
+//! Scoped read-only detail sheet for inspecting a registered profile's metadata and usage,
+//! styled with Concept C ("Editorial Sanctuary") `SegmentedGroup` / `SegmentedRow` containment
+//! and animated `WavyQuotaBar` progress.
 
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window,
-    div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div, px,
 };
-use gpui_material::LinearProgress;
+use gpui_material::Text;
+use gpui_material::theme::ColorRole;
 use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
 use verve_ui_kit::{
-    MetricTile, SheetBody, format_bytes, format_unix_date, format_unix_datetime, theme_tokens,
+    SegmentedGroup, SegmentedRow, SheetBody, TonalPill, TonalPillTone, WavyQuotaBar, format_bytes,
+    format_unix_date, format_unix_datetime, theme_tokens,
 };
 
 use crate::features::profile_metrics::current_unix_secs;
@@ -18,6 +21,21 @@ pub(super) struct ProfileDetailSheet {
     pub(super) entry: ProfileEntry,
     pub(super) usage: Option<ProfileUsage>,
     pub(super) active: bool,
+}
+
+fn detail_row(label: String, value: impl IntoElement) -> SegmentedRow {
+    SegmentedRow::new()
+        .padding_x(px(16.0))
+        .padding_y(px(12.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(Text::label_medium(label).color(ColorRole::OnSurfaceVariant))
+                .child(div().min_w_0().w_full().child(value)),
+        )
 }
 
 impl Render for ProfileDetailSheet {
@@ -40,63 +58,73 @@ impl Render for ProfileDetailSheet {
         };
 
         let none_label = rust_i18n::t!("common.none").into_owned();
-        let status_label = if self.active {
-            rust_i18n::t!("profiles.status.active").into_owned()
+        let status_pill = if self.active {
+            TonalPill::new(rust_i18n::t!("profiles.status.active").into_owned())
+                .tone(TonalPillTone::Success)
+                .leading_dot(true)
         } else {
-            rust_i18n::t!("profiles.status.inactive").into_owned()
+            TonalPill::new(rust_i18n::t!("profiles.status.inactive").into_owned())
+                .tone(TonalPillTone::Neutral)
         };
 
-        let mut content = SheetBody::new()
-            .child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.profile_id").into_owned(),
-                self.entry.id.clone(),
-            ))
-            .child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.status").into_owned(),
-                status_label,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(12.0))
-                    .bg(tokens.surface_container)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
+        let info_group = SegmentedGroup::new()
+            .row(
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(12.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(rust_i18n::t!("profiles.sheet.source").into_owned()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface)
-                            .child(source_label),
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                Text::label_medium(
+                                    rust_i18n::t!("profiles.sheet.status").into_owned(),
+                                )
+                                .color(ColorRole::OnSurfaceVariant),
+                            )
+                            .child(status_pill),
                     ),
             )
-            .child(MetricTile::new(
+            .row(detail_row(
+                rust_i18n::t!("profiles.sheet.profile_id").into_owned(),
+                Text::title_small(self.entry.id.clone())
+                    .emphasized(true)
+                    .color(ColorRole::OnSurface),
+            ))
+            .row(detail_row(
+                rust_i18n::t!("profiles.sheet.source").into_owned(),
+                Text::body_medium(source_label)
+                    .wrap()
+                    .max_lines(2)
+                    .color(ColorRole::OnSurface),
+            ))
+            .row(detail_row(
                 rust_i18n::t!("profiles.sheet.yaml_file").into_owned(),
-                self.entry.file_name.clone(),
+                Text::title_small(self.entry.file_name.clone())
+                    .emphasized(true)
+                    .color(ColorRole::OnSurface),
             ))
-            .child(MetricTile::new(
+            .row(detail_row(
                 rust_i18n::t!("profiles.sheet.merge_override").into_owned(),
-                self.entry
-                    .merge_file_name
-                    .clone()
-                    .unwrap_or_else(|| none_label.clone()),
+                Text::body_medium(
+                    self.entry
+                        .merge_file_name
+                        .clone()
+                        .unwrap_or_else(|| none_label.clone()),
+                )
+                .color(ColorRole::OnSurface),
             ))
-            .child(MetricTile::new(
+            .row(detail_row(
                 rust_i18n::t!("profiles.sheet.script_override").into_owned(),
-                self.entry.script_file_name.clone().unwrap_or(none_label),
+                Text::body_medium(self.entry.script_file_name.clone().unwrap_or(none_label))
+                    .color(ColorRole::OnSurface),
             ));
+
+        let mut content = SheetBody::new().child(info_group);
 
         if let Some(u) = self.usage.as_ref() {
             let used_bytes = u.upload_bytes.saturating_add(u.download_bytes);
@@ -110,54 +138,121 @@ impl Render for ProfileDetailSheet {
             };
 
             let expiry_status = classify_expiration(u.expire_unix_secs, now_unix);
-            let expiry_value = match (expiry_status, u.expire_unix_secs) {
-                (ExpirationStatus::Never, _) | (_, None) => {
-                    rust_i18n::t!("common.never").into_owned()
-                }
-                (ExpirationStatus::Expired, Some(expire)) => {
+            let (expiry_value, expiry_tone) = match (expiry_status, u.expire_unix_secs) {
+                (ExpirationStatus::Never, _) | (_, None) => (
+                    rust_i18n::t!("common.never").into_owned(),
+                    TonalPillTone::Neutral,
+                ),
+                (ExpirationStatus::Expired, Some(expire)) => (
                     rust_i18n::t!("profiles.expired_label", date = format_unix_date(expire))
-                        .into_owned()
+                        .into_owned(),
+                    TonalPillTone::Error,
+                ),
+                (ExpirationStatus::ExpiringSoon, Some(expire)) => {
+                    (format_unix_date(expire), TonalPillTone::Warning)
                 }
-                (_, Some(expire)) => format_unix_date(expire),
+                (_, Some(expire)) => (format_unix_date(expire), TonalPillTone::Primary),
             };
 
-            let usage_tile = MetricTile::new(
-                rust_i18n::t!("profiles.sheet.traffic_quota").into_owned(),
-                quota_value,
-            )
-            .sublabel(
-                rust_i18n::t!(
-                    "profiles.sheet.recorded_usage",
-                    down = format_bytes(u.download_bytes),
-                    up = format_bytes(u.upload_bytes)
-                )
-                .into_owned(),
+            let mut quota_inner = div().w_full().flex().flex_col().gap(px(8.0)).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("profiles.sheet.traffic_quota").into_owned(),
+                        )
+                        .color(ColorRole::OnSurfaceVariant),
+                    )
+                    .child(
+                        Text::title_small(quota_value)
+                            .emphasized(true)
+                            .color(ColorRole::OnSurface),
+                    ),
             );
+
             if let Some(fraction) = compute_quota_fraction(u) {
-                content = content.child(usage_tile).child(
-                    LinearProgress::new(
+                quota_inner = quota_inner.child(
+                    WavyQuotaBar::new(
                         "profile-detail-quota-progress",
                         rust_i18n::t!("profiles.quota_label").into_owned(),
                     )
                     .value(fraction)
                     .tone(quota_tone(fraction)),
                 );
-            } else {
-                content = content.child(usage_tile);
             }
 
-            let mut expires_tile = MetricTile::new(
-                rust_i18n::t!("profiles.sheet.expires").into_owned(),
-                expiry_value,
+            quota_inner = quota_inner.child(
+                Text::label_medium(
+                    rust_i18n::t!(
+                        "profiles.sheet.recorded_usage",
+                        down = format_bytes(u.download_bytes),
+                        up = format_bytes(u.upload_bytes)
+                    )
+                    .into_owned(),
+                )
+                .color_override(tokens.on_surface_variant),
             );
-            if expiry_status == ExpirationStatus::Expired {
-                expires_tile = expires_tile.value_role(gpui_material::theme::ColorRole::Error);
-            }
 
-            content = content.child(expires_tile).child(MetricTile::new(
-                rust_i18n::t!("profiles.sheet.last_updated").into_owned(),
-                format_unix_datetime(u.updated_at_unix_secs),
-            ));
+            let usage_group = SegmentedGroup::new()
+                .row(
+                    SegmentedRow::new()
+                        .padding_x(px(16.0))
+                        .padding_y(px(14.0))
+                        .child(quota_inner),
+                )
+                .row(
+                    SegmentedRow::new()
+                        .padding_x(px(16.0))
+                        .padding_y(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    Text::label_medium(
+                                        rust_i18n::t!("profiles.sheet.expires").into_owned(),
+                                    )
+                                    .color(ColorRole::OnSurfaceVariant),
+                                )
+                                .child(TonalPill::new(expiry_value).tone(expiry_tone)),
+                        ),
+                )
+                .row(
+                    SegmentedRow::new()
+                        .padding_x(px(16.0))
+                        .padding_y(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    Text::label_medium(
+                                        rust_i18n::t!("profiles.sheet.last_updated").into_owned(),
+                                    )
+                                    .color(ColorRole::OnSurfaceVariant),
+                                )
+                                .child(
+                                    Text::label_large(format_unix_datetime(u.updated_at_unix_secs))
+                                        .emphasized(true)
+                                        .color(ColorRole::OnSurface),
+                                ),
+                        ),
+                );
+
+            content = content.child(usage_group);
         }
 
         div().id("profile-detail-sheet").w_full().child(content)

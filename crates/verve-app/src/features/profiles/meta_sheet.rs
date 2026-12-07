@@ -1,19 +1,25 @@
-//! Scoped right-hand side sheet for editing profile metadata and remote subscription options.
+//! Scoped right-hand side sheet for editing profile metadata and remote subscription options,
+//! styled with Concept C ("Editorial Sanctuary") tonal `SegmentedGroup` fields and progressive
+//! disclosure for advanced network options.
 
 use gpui::{
-    AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
+use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
-    Banner, Button, ButtonVariant, Divider, SemanticTone, TextField, TextFieldEvent, TextFieldState,
+    Button, ButtonVariant, Switch, Text, TextField, TextFieldColorOverrides, TextFieldColors,
+    TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileEntry, ProfileSource};
-use verve_ui_kit::{SheetBody, SheetFooter, SwitchGroup, SwitchRow, theme_tokens};
+use verve_ui_kit::{
+    MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, theme_tokens,
+};
 
 use super::is_valid_subscription_url;
 use crate::bridge::CommandDispatcher;
-use crate::shell::nav::symbol_icon;
+use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::ShellHandle;
 
 /// Minimum allowed remote subscription HTTP request timeout in seconds.
@@ -135,6 +141,67 @@ pub fn parse_profile_meta_form(
         user_agent: parsed_ua,
         timeout_secs: parsed_timeout,
     })
+}
+
+fn tonal_field_colors(tokens: &ThemeTokens) -> TextFieldColors {
+    TextFieldColors {
+        unfocused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_high),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        focused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_highest),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        invalid: TextFieldColorOverrides {
+            container: Some(tokens.error_container),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        disabled: TextFieldColorOverrides {
+            container: Some(tokens.surface_container),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        hovered_indicator: Some(gpui::transparent_black()),
+    }
+}
+
+fn labeled_field_row(
+    id: &'static str,
+    label: String,
+    state: &Entity<TextFieldState>,
+    required: bool,
+    colors: TextFieldColors,
+) -> SegmentedRow {
+    let mut field = TextField::filled(id, label.clone(), state)
+        .show_label(false)
+        .shape(CornerShape::Radii([14.0; 4]))
+        .indicator_width(px(0.0), px(0.0))
+        .min_height(px(42.0))
+        .colors(colors)
+        .clearable(true);
+    if required {
+        field = field.required(true);
+    }
+    SegmentedRow::new()
+        .padding_x(px(16.0))
+        .padding_y(px(12.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    Text::label_medium(label)
+                        .emphasized(true)
+                        .color(ColorRole::OnSurfaceVariant),
+                )
+                .child(field),
+        )
 }
 
 /// Scoped right-hand side sheet for editing a registered profile's metadata and HTTP options.
@@ -431,23 +498,68 @@ impl ProfileMetaSheet {
 impl Render for ProfileMetaSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let field_colors = tonal_field_colors(&tokens);
 
         let mut body = SheetBody::new();
 
         if let Some(err) = self.error_message.as_ref() {
-            body = body
-                .child(Banner::new("profile-meta-error", err.clone()).tone(SemanticTone::Danger));
+            body = body.child(
+                div()
+                    .id("profile-meta-error")
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(16.0))
+                    .bg(tokens.error_container)
+                    .text_color(tokens.on_error_container)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(1.0))
+                            .text_color(tokens.error)
+                            .child(symbol_icon_filled(Symbol::ERROR).size(px(18.0))),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Text::body_small(err.clone())
+                                .wrap()
+                                .color_override(tokens.on_error_container),
+                        ),
+                    ),
+            );
         }
 
-        body = body.child(
-            TextField::outlined(
-                "profile-meta-name",
-                rust_i18n::t!("profiles.meta_sheet.name_label").into_owned(),
-                &self.name_input,
-            )
-            .clearable(true)
-            .required(true),
-        );
+        let mut primary_group = SegmentedGroup::new().row(labeled_field_row(
+            "profile-meta-name",
+            rust_i18n::t!("profiles.meta_sheet.name_label").into_owned(),
+            &self.name_input,
+            true,
+            field_colors,
+        ));
+
+        if self.is_remote {
+            primary_group = primary_group
+                .row(labeled_field_row(
+                    "profile-meta-url",
+                    rust_i18n::t!("profiles.meta_sheet.url_label").into_owned(),
+                    &self.url_input,
+                    true,
+                    field_colors,
+                ))
+                .row(labeled_field_row(
+                    "profile-meta-interval",
+                    rust_i18n::t!("profiles.meta_sheet.interval_label").into_owned(),
+                    &self.interval_input,
+                    false,
+                    field_colors,
+                ));
+        }
+
+        body = body.child(primary_group);
 
         if self.is_remote {
             let weak_proxy = cx.weak_entity();
@@ -458,118 +570,182 @@ impl Render for ProfileMetaSheet {
             } else {
                 Symbol::CHEVRON_RIGHT
             };
+            let use_proxy_label = rust_i18n::t!("profiles.meta_sheet.use_proxy_label").into_owned();
 
-            body = body
-                .child(
-                    TextField::outlined(
-                        "profile-meta-url",
-                        rust_i18n::t!("profiles.meta_sheet.url_label").into_owned(),
-                        &self.url_input,
-                    )
-                    .clearable(true)
-                    .required(true),
-                )
-                .child(
-                    TextField::outlined(
-                        "profile-meta-interval",
-                        rust_i18n::t!("profiles.meta_sheet.interval_label").into_owned(),
-                        &self.interval_input,
-                    )
-                    .clearable(true),
-                )
-                .child(
-                    SwitchGroup::new().row(
-                        SwitchRow::new(
-                            "profile-meta-use-proxy",
-                            rust_i18n::t!("profiles.meta_sheet.use_proxy_label").into_owned(),
-                            self.use_proxy,
-                        )
-                        .on_change(move |enabled, _, cx| {
-                            let _ = weak_proxy.update(cx, |this, cx| {
-                                this.set_use_proxy(enabled, cx);
-                            });
-                        }),
-                    ),
-                )
-                .child(Divider::horizontal())
-                .child(
-                    div()
-                        .id("profile-meta-advanced-toggle")
-                        .w_full()
-                        .px(px(4.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_adv.update(cx, |this, cx| {
-                                this.set_advanced_expanded(!this.advanced_expanded, cx);
-                            });
-                        })
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(symbol_icon(chevron))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.on_surface)
-                                .child(
+            let mut adv_content = div().w_full().flex().flex_col().gap(px(12.0)).child(
+                div()
+                    .id("profile-meta-advanced-toggle")
+                    .w_full()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_adv.update(cx, |this, cx| {
+                            this.set_advanced_expanded(!this.advanced_expanded, cx);
+                        });
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .text_color(tokens.on_surface)
+                            .child(symbol_icon(Symbol::TUNE).size(px(18.0)))
+                            .child(
+                                Text::title_small(
                                     rust_i18n::t!("profiles.meta_sheet.advanced_toggle")
                                         .into_owned(),
+                                )
+                                .emphasized(true)
+                                .color(ColorRole::OnSurface),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(tokens.on_surface_variant)
+                            .child(symbol_icon(chevron).size(px(20.0))),
+                    ),
+            );
+
+            if expanded {
+                let ua_label = rust_i18n::t!("profiles.meta_sheet.user_agent_label").into_owned();
+                let timeout_label = rust_i18n::t!("profiles.meta_sheet.timeout_label").into_owned();
+
+                adv_content = adv_content.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    Text::body_medium(use_proxy_label.clone())
+                                        .color(ColorRole::OnSurface),
+                                )
+                                .child(
+                                    Switch::new(
+                                        "profile-meta-use-proxy",
+                                        use_proxy_label,
+                                        self.use_proxy,
+                                    )
+                                    .show_label(false)
+                                    .on_change(
+                                        move |enabled, _, cx| {
+                                            let _ = weak_proxy.update(cx, |this, cx| {
+                                                this.set_use_proxy(enabled, cx);
+                                            });
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    Text::label_medium(ua_label.clone())
+                                        .emphasized(true)
+                                        .color(ColorRole::OnSurfaceVariant),
+                                )
+                                .child(
+                                    TextField::filled(
+                                        "profile-meta-user-agent",
+                                        ua_label,
+                                        &self.user_agent_input,
+                                    )
+                                    .show_label(false)
+                                    .shape(CornerShape::Radii([14.0; 4]))
+                                    .indicator_width(px(0.0), px(0.0))
+                                    .min_height(px(42.0))
+                                    .colors(field_colors)
+                                    .clearable(true),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    Text::label_medium(timeout_label.clone())
+                                        .emphasized(true)
+                                        .color(ColorRole::OnSurfaceVariant),
+                                )
+                                .child(
+                                    TextField::filled(
+                                        "profile-meta-timeout",
+                                        timeout_label,
+                                        &self.timeout_input,
+                                    )
+                                    .show_label(false)
+                                    .shape(CornerShape::Radii([14.0; 4]))
+                                    .indicator_width(px(0.0), px(0.0))
+                                    .min_height(px(42.0))
+                                    .colors(field_colors)
+                                    .clearable(true),
                                 ),
                         ),
                 );
-
-            if expanded {
-                body = body
-                    .child(
-                        TextField::outlined(
-                            "profile-meta-user-agent",
-                            rust_i18n::t!("profiles.meta_sheet.user_agent_label").into_owned(),
-                            &self.user_agent_input,
-                        )
-                        .clearable(true),
-                    )
-                    .child(
-                        TextField::outlined(
-                            "profile-meta-timeout",
-                            rust_i18n::t!("profiles.meta_sheet.timeout_label").into_owned(),
-                            &self.timeout_input,
-                        )
-                        .clearable(true),
-                    );
             }
+
+            body = body.child(
+                SegmentedGroup::new().row(
+                    SegmentedRow::new()
+                        .expanded(expanded)
+                        .padding_x(px(16.0))
+                        .padding_y(px(14.0))
+                        .child(adv_content),
+                ),
+            );
         }
 
         let cancel_shell = self.shell.clone();
         let weak_submit = cx.weak_entity();
+        let save_label = rust_i18n::t!("common.save").into_owned();
         let footer = SheetFooter::new()
             .child(
                 Button::new(
                     "profile-meta-cancel-btn",
                     rust_i18n::t!("common.cancel").into_owned(),
                 )
-                .variant(ButtonVariant::Outlined)
+                .variant(ButtonVariant::Text)
                 .disabled(self.saving)
                 .on_activate(move |window, cx| {
                     cancel_shell.close_sheet(window, cx);
                 }),
             )
             .child(
-                Button::new(
-                    "profile-meta-save-btn",
-                    rust_i18n::t!("common.save").into_owned(),
-                )
-                .variant(ButtonVariant::Filled)
-                .leading_icon(symbol_icon(Symbol::SAVE))
-                .disabled(self.saving)
-                .on_activate(move |window, cx| {
-                    let _ = weak_submit.update(cx, |this, cx| {
-                        this.submit(window, cx);
-                    });
-                }),
+                Button::new("profile-meta-save-btn", save_label.clone())
+                    .variant(ButtonVariant::Filled)
+                    .leading_icon(if self.saving {
+                        MorphLoader::new("profile-meta-save-loader", save_label)
+                            .size(px(16.0))
+                            .color(tokens.on_primary)
+                            .into_any_element()
+                    } else {
+                        symbol_icon(Symbol::SAVE).into_any_element()
+                    })
+                    .disabled(self.saving)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_submit.update(cx, |this, cx| {
+                            this.submit(window, cx);
+                        });
+                    }),
             );
 
         div()

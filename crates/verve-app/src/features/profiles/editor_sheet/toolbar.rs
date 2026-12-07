@@ -1,84 +1,87 @@
-//! Workbench tab bar and editor toolbar rendering.
+//! Workbench tab bar and editor toolbar rendering styled with Concept C ("Editorial Sanctuary")
+//! `ModeButtonGroup`, `MorphLoader` busy feedback, `TonalPill`, and plain tooltips.
 
-use gpui::{Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use gpui_base::TestSupportExt as _;
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
-    IconButton, IconToggleButton, Switch,
+    Button, ButtonVariant, ControlSize, IconButton, IconToggleButton, Switch, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_ui_kit::{segmented_group, theme_tokens};
+use verve_ui_kit::{
+    ModeButtonGroup, ModeOption, MorphLoader, TonalPill, TonalPillTone, theme_tokens,
+};
 
 use crate::shell::nav::symbol_icon;
 
-use super::{OverrideWorkbenchScope, OverrideWorkbenchSheet, OverrideWorkbenchTab};
+use super::{
+    OverrideWorkbenchScope, OverrideWorkbenchSheet, OverrideWorkbenchTab, WorkbenchBusyAction,
+};
 
 impl OverrideWorkbenchSheet {
     pub(super) fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let profiles = self.store.read(cx).profiles().clone();
         let selected_id = self.active_tab.id_str();
         let scope_for_cb = self.scope.clone();
         let weak_tab = cx.weak_entity();
 
-        let items: Vec<ButtonGroupItem> = match &self.scope {
+        let options: Vec<ModeOption> = match &self.scope {
             OverrideWorkbenchScope::Profile { .. } => vec![
-                ButtonGroupItem::new(
+                ModeOption::new(
                     OverrideWorkbenchTab::RawYaml.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_raw").into_owned(),
                 ),
-                ButtonGroupItem::new(
+                ModeOption::new(
                     OverrideWorkbenchTab::Merge.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_merge").into_owned(),
                 ),
-                ButtonGroupItem::new(
+                ModeOption::new(
                     OverrideWorkbenchTab::Script.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_script").into_owned(),
                 ),
-                ButtonGroupItem::new(
+                ModeOption::new(
                     OverrideWorkbenchTab::RuntimePreview.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_runtime").into_owned(),
                 ),
             ],
             OverrideWorkbenchScope::Global => vec![
-                ButtonGroupItem::new(
+                ModeOption::new(
                     OverrideWorkbenchTab::GlobalMerge.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_global_merge").into_owned(),
                 ),
-                ButtonGroupItem::new(
+                ModeOption::new(
                     OverrideWorkbenchTab::GlobalScript.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_global_script").into_owned(),
                 ),
-                ButtonGroupItem::new(
+                ModeOption::new(
                     OverrideWorkbenchTab::RuntimePreview.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_runtime").into_owned(),
                 ),
             ],
         };
 
-        let switcher = segmented_group(
-            ButtonGroup::connected(
-                "workbench-tab-group",
-                rust_i18n::t!("profiles.workbench.tabs_label").into_owned(),
-                items,
-            )
-            .size(ControlSize::Small)
-            .selection(ButtonGroupSelection::SingleRequired, [selected_id.into()])
-            .on_change(move |selected, window, cx| {
-                if let Some(first) = selected.first()
-                    && let Some(next) =
-                        OverrideWorkbenchTab::from_id_str(first.as_ref(), &scope_for_cb)
-                {
-                    let _ = weak_tab.update(cx, |this, cx| {
-                        this.select_tab(next, window, cx);
-                    });
-                }
-            }),
-        );
+        let switcher = ModeButtonGroup::new(
+            "workbench-tab-group",
+            rust_i18n::t!("profiles.workbench.tabs_label").into_owned(),
+            options,
+        )
+        .selected(selected_id)
+        .size(ControlSize::Small)
+        .on_change(move |selected, window, cx| {
+            if let Some(next) = OverrideWorkbenchTab::from_id_str(selected.as_ref(), &scope_for_cb)
+            {
+                let _ = weak_tab.update(cx, |this, cx| {
+                    this.select_tab(next, window, cx);
+                });
+            }
+        });
 
         let mut row = div()
             .w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
@@ -87,32 +90,68 @@ impl OverrideWorkbenchSheet {
         match (&self.scope, self.active_tab) {
             (OverrideWorkbenchScope::Global, OverrideWorkbenchTab::GlobalMerge) => {
                 let cmds = self.commands.clone();
+                let label = rust_i18n::t!("profiles.workbench.global_merge_toggle").into_owned();
                 row = row.child(
-                    div().flex_none().child(
-                        Switch::new(
-                            "workbench-global-merge-switch",
-                            rust_i18n::t!("profiles.workbench.global_merge_toggle").into_owned(),
-                            profiles.global_merge_enabled,
+                    div()
+                        .flex_none()
+                        .pl(px(14.0))
+                        .pr(px(8.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(tokens.surface_container_low)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            Text::label_large(label.clone())
+                                .emphasized(true)
+                                .color(ColorRole::OnSurface),
                         )
-                        .on_change(move |enabled, _, _| {
-                            cmds.set_global_overrides_enabled(Some(enabled), None);
-                        }),
-                    ),
+                        .child(
+                            Switch::new(
+                                "workbench-global-merge-switch",
+                                label,
+                                profiles.global_merge_enabled,
+                            )
+                            .show_label(false)
+                            .on_change(move |enabled, _, _| {
+                                cmds.set_global_overrides_enabled(Some(enabled), None);
+                            }),
+                        ),
                 );
             }
             (OverrideWorkbenchScope::Global, OverrideWorkbenchTab::GlobalScript) => {
                 let cmds = self.commands.clone();
+                let label = rust_i18n::t!("profiles.workbench.global_script_toggle").into_owned();
                 row = row.child(
-                    div().flex_none().child(
-                        Switch::new(
-                            "workbench-global-script-switch",
-                            rust_i18n::t!("profiles.workbench.global_script_toggle").into_owned(),
-                            profiles.global_script_enabled,
+                    div()
+                        .flex_none()
+                        .pl(px(14.0))
+                        .pr(px(8.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(tokens.surface_container_low)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            Text::label_large(label.clone())
+                                .emphasized(true)
+                                .color(ColorRole::OnSurface),
                         )
-                        .on_change(move |enabled, _, _| {
-                            cmds.set_global_overrides_enabled(None, Some(enabled));
-                        }),
-                    ),
+                        .child(
+                            Switch::new(
+                                "workbench-global-script-switch",
+                                label,
+                                profiles.global_script_enabled,
+                            )
+                            .show_label(false)
+                            .on_change(move |enabled, _, _| {
+                                cmds.set_global_overrides_enabled(None, Some(enabled));
+                            }),
+                        ),
                 );
             }
             _ => {}
@@ -140,66 +179,81 @@ impl OverrideWorkbenchSheet {
                 div()
                     .id("workbench-readonly-badge")
                     .test_support()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded_full()
-                    .bg(tokens.surface_container_high)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_surface_variant)
-                    .child(rust_i18n::t!("profiles.workbench.readonly_badge").into_owned()),
+                    .flex_none()
+                    .child(
+                        TonalPill::new(
+                            rust_i18n::t!("profiles.workbench.readonly_badge").into_owned(),
+                        )
+                        .tone(TonalPillTone::Secondary)
+                        .leading_icon(symbol_icon(Symbol::LOCK).size(px(14.0))),
+                    ),
             );
         } else {
             let weak_save = cx.weak_entity();
+            let save_label = rust_i18n::t!("profiles.workbench.save_apply_btn").into_owned();
             left = left.child(
-                Button::new(
-                    "workbench-save-btn",
-                    rust_i18n::t!("profiles.workbench.save_apply_btn").into_owned(),
-                )
-                .size(ControlSize::Small)
-                .variant(ButtonVariant::Filled)
-                .leading_icon(symbol_icon(Symbol::SAVE))
-                .disabled(controls_disabled)
-                .on_activate(move |window, cx| {
-                    let _ = weak_save.update(cx, |this, cx| {
-                        this.save_and_apply(window, cx);
-                    });
-                }),
+                Button::new("workbench-save-btn", save_label.clone())
+                    .size(ControlSize::Small)
+                    .variant(ButtonVariant::Filled)
+                    .leading_icon(if self.busy_action == WorkbenchBusyAction::Saving {
+                        MorphLoader::new("workbench-save-loader", save_label)
+                            .size(px(16.0))
+                            .color(tokens.on_primary)
+                            .into_any_element()
+                    } else {
+                        symbol_icon(Symbol::SAVE).into_any_element()
+                    })
+                    .disabled(controls_disabled)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_save.update(cx, |this, cx| {
+                            this.save_and_apply(window, cx);
+                        });
+                    }),
             );
 
             let weak_validate = cx.weak_entity();
+            let validate_label = rust_i18n::t!("profiles.workbench.validate_btn").into_owned();
             left = left.child(
-                Button::new(
-                    "workbench-validate-btn",
-                    rust_i18n::t!("profiles.workbench.validate_btn").into_owned(),
-                )
-                .size(ControlSize::Small)
-                .variant(ButtonVariant::FilledTonal)
-                .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
-                .disabled(controls_disabled)
-                .on_activate(move |window, cx| {
-                    let _ = weak_validate.update(cx, |this, cx| {
-                        this.validate_draft(window, cx);
-                    });
-                }),
+                Button::new("workbench-validate-btn", validate_label.clone())
+                    .size(ControlSize::Small)
+                    .variant(ButtonVariant::FilledTonal)
+                    .leading_icon(if self.busy_action == WorkbenchBusyAction::Validating {
+                        MorphLoader::new("workbench-validate-loader", validate_label)
+                            .size(px(16.0))
+                            .color(tokens.on_secondary_container)
+                            .into_any_element()
+                    } else {
+                        symbol_icon(Symbol::PLAY_ARROW).into_any_element()
+                    })
+                    .disabled(controls_disabled)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_validate.update(cx, |this, cx| {
+                            this.validate_draft(window, cx);
+                        });
+                    }),
             );
 
             if self.active_tab.supports_trial() {
                 let weak_trial = cx.weak_entity();
+                let trial_label = rust_i18n::t!("profiles.workbench.test_run_btn").into_owned();
                 left = left.child(
-                    Button::new(
-                        "workbench-test-run-btn",
-                        rust_i18n::t!("profiles.workbench.test_run_btn").into_owned(),
-                    )
-                    .size(ControlSize::Small)
-                    .variant(ButtonVariant::Outlined)
-                    .leading_icon(symbol_icon(Symbol::SCIENCE))
-                    .disabled(controls_disabled)
-                    .on_activate(move |window, cx| {
-                        let _ = weak_trial.update(cx, |this, cx| {
-                            this.run_trial(window, cx);
-                        });
-                    }),
+                    Button::new("workbench-test-run-btn", trial_label.clone())
+                        .size(ControlSize::Small)
+                        .variant(ButtonVariant::FilledTonal)
+                        .leading_icon(if self.busy_action == WorkbenchBusyAction::TrialRunning {
+                            MorphLoader::new("workbench-trial-loader", trial_label)
+                                .size(px(16.0))
+                                .color(tokens.on_secondary_container)
+                                .into_any_element()
+                        } else {
+                            symbol_icon(Symbol::SCIENCE).into_any_element()
+                        })
+                        .disabled(controls_disabled)
+                        .on_activate(move |window, cx| {
+                            let _ = weak_trial.update(cx, |this, cx| {
+                                this.run_trial(window, cx);
+                            });
+                        }),
                 );
             }
 
@@ -211,7 +265,7 @@ impl OverrideWorkbenchSheet {
                         rust_i18n::t!("profiles.workbench.template_btn").into_owned(),
                     )
                     .size(ControlSize::Small)
-                    .variant(ButtonVariant::Outlined)
+                    .variant(ButtonVariant::Text)
                     .leading_icon(symbol_icon(Symbol::CODE))
                     .disabled(controls_disabled)
                     .on_activate(move |window, cx| {
@@ -228,16 +282,22 @@ impl OverrideWorkbenchSheet {
         let weak_open = cx.weak_entity();
         let weak_wrap = cx.weak_entity();
 
+        let wrap_label = rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned();
+        let search_label = rust_i18n::t!("profiles.workbench.search_btn").into_owned();
+        let copy_label = rust_i18n::t!("profiles.workbench.copy_btn").into_owned();
+        let external_label = rust_i18n::t!("profiles.workbench.open_external_btn").into_owned();
+
         let right = div()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(2.0))
-            .child(
+            .child(Tooltip::plain(
+                "workbench-word-wrap-tip",
                 IconToggleButton::standard(
                     "workbench-word-wrap-btn",
-                    rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned(),
+                    wrap_label.clone(),
                     symbol_icon(Symbol::WRAP_TEXT),
                     self.soft_wrap,
                 )
@@ -247,11 +307,13 @@ impl OverrideWorkbenchSheet {
                         this.toggle_soft_wrap(window, cx);
                     });
                 }),
-            )
-            .child(
+                wrap_label,
+            ))
+            .child(Tooltip::plain(
+                "workbench-search-tip",
                 IconButton::new(
                     "workbench-search-btn",
-                    rust_i18n::t!("profiles.workbench.search_btn").into_owned(),
+                    search_label.clone(),
                     symbol_icon(Symbol::SEARCH),
                 )
                 .size(ControlSize::Small)
@@ -260,11 +322,13 @@ impl OverrideWorkbenchSheet {
                         this.open_search(cx);
                     });
                 }),
-            )
-            .child(
+                search_label,
+            ))
+            .child(Tooltip::plain(
+                "workbench-copy-tip",
                 IconButton::new(
                     "workbench-copy-btn",
-                    rust_i18n::t!("profiles.workbench.copy_btn").into_owned(),
+                    copy_label.clone(),
                     symbol_icon(Symbol::CONTENT_COPY),
                 )
                 .size(ControlSize::Small)
@@ -273,11 +337,13 @@ impl OverrideWorkbenchSheet {
                         this.copy_content(cx);
                     });
                 }),
-            )
-            .child(
+                copy_label,
+            ))
+            .child(Tooltip::plain(
+                "workbench-open-external-tip",
                 IconButton::new(
                     "workbench-open-external-btn",
-                    rust_i18n::t!("profiles.workbench.open_external_btn").into_owned(),
+                    external_label.clone(),
                     symbol_icon(Symbol::OPEN_IN_NEW),
                 )
                 .size(ControlSize::Small)
@@ -286,7 +352,8 @@ impl OverrideWorkbenchSheet {
                         this.open_externally(window, cx);
                     });
                 }),
-            );
+                external_label,
+            ));
 
         div()
             .w_full()
