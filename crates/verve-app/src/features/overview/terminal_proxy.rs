@@ -143,11 +143,11 @@ pub fn detect_primary_lan_ipv4() -> Option<String> {
 /// and `use_lan_ip` are both enabled and `lan_ip` is non-empty; otherwise falls back to
 /// [`LOOPBACK_PROXY_HOST`] (`127.0.0.1`).
 #[must_use]
-pub fn resolve_terminal_proxy_host<'a>(
+pub fn resolve_terminal_proxy_host(
     allow_lan: bool,
     use_lan_ip: bool,
-    lan_ip: Option<&'a str>,
-) -> &'a str {
+    lan_ip: Option<&str>,
+) -> &str {
     if allow_lan
         && use_lan_ip
         && let Some(ip) = lan_ip.map(str::trim).filter(|ip| !ip.is_empty())
