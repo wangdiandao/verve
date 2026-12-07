@@ -121,10 +121,12 @@ impl OverviewView {
         let copy_commands = self.commands.clone();
         let terminal_split = Tooltip::plain(
             "overview-terminal-proxy-tooltip",
+            // UPSTREAM(gpui-material): `SplitButton` builds its internal `Menu::composed` without
+            // exposing `.menu_appearance(...)`, keeping dropdown corners at default `ExtraSmall` (4dp).
             SplitButton::new(
                 "overview-terminal-proxy-split",
                 copy_label,
-                rust_i18n::t!("tray.more").into_owned(),
+                rust_i18n::t!("overview.terminal_proxy.select_shell").into_owned(),
                 shell_menu_items,
             )
             .size(ControlSize::Small)

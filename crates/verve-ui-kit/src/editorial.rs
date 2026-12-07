@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
@@ -20,12 +20,13 @@ use gpui_material::foundation::{
     is_bounds_visible,
 };
 use gpui_material::theme::{
-    ColorRole, LogicalEdges, MaterialShape, MotionKind, MotionSpeed, TypeRole,
+    ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpeed,
+    TypeRole,
 };
 use gpui_material::{
     ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, LinearProgress,
-    LoadingIndicator, ProgressShape, SemanticTone, Text, Toolbar, ToolbarAction, ToolbarColor,
-    ToolbarColors, ToolbarOrientation, ToolbarPlacement,
+    LoadingIndicator, MenuSurfaceStyle, ProgressShape, SemanticTone, Text, Toolbar, ToolbarAction,
+    ToolbarColor, ToolbarColors, ToolbarOrientation, ToolbarPlacement,
 };
 
 use crate::primitives::segmented_group;
@@ -63,6 +64,7 @@ static SOFT_BURST_POLYGON: LazyLock<ShapePolygon> =
 pub struct PageCanvas {
     max_width: Pixels,
     gap: Pixels,
+    padding_top: Pixels,
     bottom_clearance: Pixels,
     children: Vec<AnyElement>,
 }
@@ -75,11 +77,12 @@ impl Default for PageCanvas {
 
 impl PageCanvas {
     /// Creates a standard Editorial Sanctuary canvas (`max-width: 840px`, `24px` vertical rhythm,
-    /// `108px` bottom clearance for a floating action dock).
+    /// `12px` top padding, `108px` bottom clearance for a floating action dock).
     pub fn new() -> Self {
         Self {
             max_width: px(840.0),
             gap: px(24.0),
+            padding_top: px(12.0),
             bottom_clearance: px(108.0),
             children: Vec::new(),
         }
@@ -103,6 +106,12 @@ impl PageCanvas {
         self
     }
 
+    /// Overrides top padding inside the editorial canvas (defaults to `12px`).
+    pub fn padding_top(mut self, padding_top: Pixels) -> Self {
+        self.padding_top = padding_top;
+        self
+    }
+
     /// Overrides bottom clearance padding (defaults to `108px` to clear [`FloatingActionDock`]).
     pub fn bottom_clearance(mut self, clearance: Pixels) -> Self {
         self.bottom_clearance = clearance;
@@ -123,7 +132,7 @@ impl RenderOnce for PageCanvas {
             .max_w(self.max_width)
             .mx_auto()
             .px(px(28.0))
-            .pt(px(12.0))
+            .pt(self.padding_top)
             .pb(self.bottom_clearance)
             .flex()
             .flex_col()
@@ -496,13 +505,16 @@ pub enum HeroToggleTone {
 
 type HeroToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 
-/// Sculptural `68px`-tall oversized Material 3 Expressive toggle pill that spring-morphs
-/// between full pill (`34px` radius) when inactive and rounded-rectangle (`20px` radius)
-/// when active, pairing a bold label + icon on the left with a crisp tonal status pill on the right.
+/// Sculptural `58px`-tall oversized Material 3 Expressive toggle pill backed directly by
+/// [`gpui_base::Switch`], spring-morphing between full pill (`29px` radius) when inactive
+/// and rounded-rectangle (`18px` radius) when active, pairing a bold label + icon on the left
+/// with a crisp tonal status pill on the right.
 // UPSTREAM(gpui-material): `gpui_material::ToggleButton` is locked to discrete `ControlSize`
 // heights (56dp Medium / 96dp Large) and centers intrinsic content with no `full_width` or
-// split left/right (`justify_between`) slot support. We use `gpui_material::foundation::animate`
-// with `MotionScheme::Expressive` Fast Spatial springs directly for authentic 34px <-> 20px morphing.
+// split left/right (`justify_between`) slot support. We back `HeroTogglePill` directly with
+// `gpui_base::Switch` (single truthful AccessKit `Role::Switch` + keyboard/disabled semantics)
+// and `gpui_material::foundation::animate` (`MotionScheme::Expressive` Fast Spatial springs)
+// for authentic 29px <-> 18px corner morphing.
 #[derive(IntoElement)]
 pub struct HeroTogglePill {
     id: ElementId,
@@ -568,7 +580,7 @@ impl RenderOnce for HeroTogglePill {
         let motion = theme
             .motion
             .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
-        let target_radius = if self.checked { 20.0 } else { 34.0 };
+        let target_radius = if self.checked { 18.0 } else { 29.0 };
         let radius = animate(
             (self.id.clone(), "hero-toggle-radius"),
             target_radius,
@@ -576,7 +588,7 @@ impl RenderOnce for HeroTogglePill {
             window,
             cx,
         )
-        .clamp(14.0, 34.0);
+        .clamp(14.0, 29.0);
 
         let (bg, fg, badge_bg, badge_fg, hover_bg) = if self.checked {
             match self.tone {
@@ -605,7 +617,6 @@ impl RenderOnce for HeroTogglePill {
             )
         };
 
-        let next_state = !self.checked;
         let disabled = self.disabled;
         let on_change = self.on_change;
 
@@ -614,7 +625,7 @@ impl RenderOnce for HeroTogglePill {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .text_color(fg);
         if let Some(icon) = self.icon {
             leading = leading.child(div().flex_none().child(icon));
@@ -625,19 +636,15 @@ impl RenderOnce for HeroTogglePill {
                 .color_override(fg),
         );
 
-        let mut el = div()
-            .id(self.id)
-            .role(Role::Switch)
-            .aria_label(self.label)
-            .aria_toggled(if self.checked {
-                gpui::accesskit::Toggled::True
-            } else {
-                gpui::accesskit::Toggled::False
-            })
+        let mut el = gpui_base::Switch::new(self.id)
+            .checked(self.checked)
+            .disabled(disabled)
+            .accessibility_label(self.label)
+            .w_full()
             .flex_1()
             .min_w(px(200.0))
-            .h(px(68.0))
-            .px(px(22.0))
+            .h(px(58.0))
+            .px(px(20.0))
             .rounded(px(radius))
             .bg(bg)
             .text_color(fg)
@@ -648,13 +655,12 @@ impl RenderOnce for HeroTogglePill {
             .gap(px(12.0))
             .when(disabled, |s| s.opacity(0.48))
             .when(!disabled, |s| {
-                s.cursor_pointer()
-                    .hover(move |h| h.bg(hover_bg))
-                    .on_click(move |_, window, cx| {
-                        if let Some(cb) = &on_change {
-                            cb(next_state, window, cx);
-                        }
-                    })
+                s.cursor_pointer().hover(move |h| h.bg(hover_bg))
+            })
+            .when_some(on_change, |s, cb| {
+                s.on_change(move |next_state, _, window, cx| {
+                    cb(next_state, window, cx);
+                })
             })
             .child(leading);
 
@@ -674,11 +680,20 @@ impl RenderOnce for HeroTogglePill {
             );
         }
 
-        #[cfg(any(test, feature = "test-support"))]
-        return el.test_support().into_any_element();
-
-        #[cfg(not(any(test, feature = "test-support")))]
         el.into_any_element()
+    }
+}
+
+/// Returns Concept C's Material 3 Expressive rounded elevated [`MenuSurfaceStyle`]
+/// (`16px` corners, `Level3` shadow elevation, `SurfaceContainerHigh` tonal fill)
+/// for standalone [`gpui_material::Menu`] popups.
+pub fn editorial_menu_style() -> MenuSurfaceStyle {
+    MenuSurfaceStyle {
+        shape: Some(CornerShape::uniform(16.0)),
+        container: Some(ColorRole::SurfaceContainerHigh),
+        shadow_elevation: Some(Elevation::Level3),
+        padding: Some(LogicalEdges::symmetric(4.0, 6.0)),
+        ..Default::default()
     }
 }
 

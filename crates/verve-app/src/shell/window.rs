@@ -882,10 +882,12 @@ impl AppShell {
                 )
             });
 
+        // UPSTREAM(gpui-material): `SplitButton` builds its internal `Menu::composed` without
+        // exposing `.menu_appearance(...)`, keeping dropdown corners at default `ExtraSmall` (4dp).
         let split = SplitButton::new(
             "verve-kernel-split-btn",
             health_label,
-            rust_i18n::t!("tray.more").into_owned(),
+            rust_i18n::t!("shell.kernel_more_actions").into_owned(),
             menu_items,
         )
         .size(ControlSize::ExtraSmall)

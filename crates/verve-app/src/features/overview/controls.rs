@@ -2,7 +2,6 @@
 //! and centered Material 3 Expressive connected `ModeButtonGroup` (`Rule` / `Global` / `Direct`).
 
 use gpui::{Context, IntoElement, ParentElement, Styled, div, px};
-use gpui_base::Switch as BaseSwitch;
 use gpui_material::Tooltip;
 use gpui_material_symbols::Symbol;
 use verve_core::RuntimeSlice;
@@ -46,33 +45,20 @@ impl OverviewView {
         };
 
         let sysproxy_view = cx.weak_entity();
-        // UPSTREAM(gpui-base): `A11yDisabledExt` is crate-private in `gpui-base`, and GPUI has no
-        // `aria_disabled` setter on raw `Div`. Wrapping `HeroTogglePill` in `gpui_base::Switch`
-        // preserves full AccessKit disabled/toggled semantics and keyboard focus while retaining
-        // `HeroTogglePill`'s Expressive Fast Spatial spring corner morphing.
-        let sysproxy_pill = HeroTogglePill::new(
-            "overview-system-proxy-pill",
-            sysproxy_label.clone(),
+        let sysproxy_switch = HeroTogglePill::new(
+            "overview-system-proxy",
+            sysproxy_label,
             runtime.system_proxy_enabled,
         )
         .tone(HeroToggleTone::Primary)
-        .icon(symbol_icon_state(Symbol::SHIELD, runtime.system_proxy_enabled).size(px(24.0)))
+        .icon(symbol_icon_state(Symbol::SHIELD, runtime.system_proxy_enabled).size(px(22.0)))
         .status_label(sysproxy_status)
-        .disabled(sysproxy_disabled);
-
-        let sysproxy_switch = BaseSwitch::new("overview-system-proxy")
-            .w_full()
-            .flex()
-            .flex_row()
-            .checked(runtime.system_proxy_enabled)
-            .disabled(sysproxy_disabled)
-            .accessibility_label(sysproxy_label)
-            .on_change(move |enabled, _, window, cx| {
-                let _ = sysproxy_view.update(cx, |this, cx| {
-                    this.set_system_proxy(enabled, window, cx);
-                });
-            })
-            .child(sysproxy_pill);
+        .disabled(sysproxy_disabled)
+        .on_change(move |enabled, window, cx| {
+            let _ = sysproxy_view.update(cx, |this, cx| {
+                this.set_system_proxy(enabled, window, cx);
+            });
+        });
 
         let sysproxy_tooltip = if sysproxy_requires_kernel {
             Some(rust_i18n::t!("overview.system_proxy.requires_kernel").into_owned())
@@ -104,29 +90,16 @@ impl OverviewView {
         };
 
         let tun_view = cx.weak_entity();
-        let tun_pill = HeroTogglePill::new(
-            "overview-tun-mode-pill",
-            tun_label.clone(),
-            runtime.tun_enabled,
-        )
-        .tone(HeroToggleTone::Tertiary)
-        .icon(symbol_icon_state(Symbol::ROUTER, runtime.tun_enabled).size(px(24.0)))
-        .status_label(tun_status)
-        .disabled(tun_disabled);
-
-        let tun_switch = BaseSwitch::new("overview-tun-mode")
-            .w_full()
-            .flex()
-            .flex_row()
-            .checked(runtime.tun_enabled)
+        let tun_switch = HeroTogglePill::new("overview-tun-mode", tun_label, runtime.tun_enabled)
+            .tone(HeroToggleTone::Tertiary)
+            .icon(symbol_icon_state(Symbol::ROUTER, runtime.tun_enabled).size(px(22.0)))
+            .status_label(tun_status)
             .disabled(tun_disabled)
-            .accessibility_label(tun_label)
-            .on_change(move |enabled, _, window, cx| {
+            .on_change(move |enabled, window, cx| {
                 let _ = tun_view.update(cx, |this, cx| {
                     this.set_tun_enabled(enabled, window, cx);
                 });
-            })
-            .child(tun_pill);
+            });
 
         let tun_slot = div()
             .flex_1()

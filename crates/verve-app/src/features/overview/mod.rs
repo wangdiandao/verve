@@ -671,7 +671,8 @@ impl Render for OverviewView {
         let floating_dock = self.render_floating_dock(&snapshot, window, cx);
 
         let canvas = PageCanvas::new()
-            .gap(px(18.0))
+            .padding_top(px(8.0))
+            .gap(px(12.0))
             .when_some(previous_revision_banner, |page, banner| page.child(banner))
             .when_some(global_direct_banner, |page, banner| page.child(banner))
             .child(hero_section)

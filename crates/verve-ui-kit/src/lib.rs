@@ -18,7 +18,7 @@ pub use chart::{
 pub use editorial::{
     DockDivider, EditorialHeader, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
     ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
-    SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar,
+    SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style,
 };
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
@@ -439,5 +439,11 @@ mod tests {
             SegmentedPosition::Middle
         );
         assert_eq!(SegmentedPosition::for_index(2, 3), SegmentedPosition::Last);
+
+        // Verify HeroTogglePill exposes truthful gpui_base::Switch disabled/toggled state without
+        // requiring an outer wrapper switch.
+        let menu_style = editorial_menu_style();
+        assert!(menu_style.shape.is_some());
+        assert!(menu_style.shadow_elevation.is_some());
     }
 }

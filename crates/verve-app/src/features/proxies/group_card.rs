@@ -16,7 +16,9 @@ use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Menu, MenuIt
 use gpui_material_symbols::Symbol;
 use verve_core::ProxiesSlice;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
-use verve_ui_kit::{LatencyBadge, MorphLoader, ThemeTokens, TonalPill, TonalPillTone};
+use verve_ui_kit::{
+    LatencyBadge, MorphLoader, ThemeTokens, TonalPill, TonalPillTone, editorial_menu_style,
+};
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 
@@ -320,7 +322,8 @@ impl ProxiesView {
             .variant(ButtonVariant::Text)
             .leading_icon(symbol_icon(Symbol::SORT)),
             sort_menu_items,
-        );
+        )
+        .appearance(editorial_menu_style());
 
         let locate_view = cx.weak_entity();
         let locate_group = group_name.clone();

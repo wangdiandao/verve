@@ -125,7 +125,7 @@ impl OverviewView {
                     .gap(px(14.0))
                     .child(
                         SoftBurstEmblem::new("overview-hero-emblem")
-                            .size(px(40.0))
+                            .size(px(36.0))
                             .health(health_state),
                     )
                     .child(status_pills),
@@ -233,7 +233,7 @@ impl OverviewView {
             self.chart_window,
         )
         .borderless(true)
-        .height(px(88.0));
+        .height(px(74.0));
 
         let tokens = theme_tokens(cx);
         let view_1m = cx.weak_entity();
@@ -315,7 +315,7 @@ impl OverviewView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(8.0))
             .child(top_status_strip)
             .child(hero_throughput_row)
             .child(
@@ -323,7 +323,7 @@ impl OverviewView {
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .child(horizon_chart)
                     .child(horizon_footer),
             )

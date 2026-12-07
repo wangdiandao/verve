@@ -36,7 +36,7 @@ use verve_core::kernel::{ProxyGroup, ProxyMode};
 use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, MorphLoader,
-    PageCanvas, theme_tokens,
+    PageCanvas, editorial_menu_style, theme_tokens,
 };
 
 use crate::bridge::proxy_groups::{find_global_proxy_group, is_global_mode_on_direct};
@@ -831,7 +831,8 @@ impl Render for ProxiesView {
             })
             .leading_icon(symbol_icon(Symbol::SORT));
         let dock_sort_menu =
-            Menu::new("proxies-dock-sort-menu", dock_sort_trigger, dock_sort_items);
+            Menu::new("proxies-dock-sort-menu", dock_sort_trigger, dock_sort_items)
+                .appearance(editorial_menu_style());
 
         let locate_target = active_group_name
             .as_deref()

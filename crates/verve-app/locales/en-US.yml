@@ -70,6 +70,7 @@ shell:
     dismiss: "Dismiss notice"
   telemetry:
     ram: "RAM %{value}"
+  kernel_more_actions: "More kernel actions"
   close_sheet: "Close panel"
 
 safety:
@@ -136,6 +137,7 @@ overview:
   terminal_proxy:
     copy: "Copy"
     copied: "Copied %{shell} proxy command to clipboard"
+    select_shell: "Select terminal shell"
     host_loopback: "Loopback"
     host_lan: "LAN"
     switch_to_lan: "Switch proxy host to LAN IP (%{host})"
@@ -543,6 +545,7 @@ settings:
     maintenance: "Data & Maintenance"
   appearance:
     title: "Appearance & Theme"
+    theme_mode: "Theme Mode"
   theme:
     light: "Light"
     dark: "Dark"
@@ -564,6 +567,7 @@ settings:
       amber: "Amber"
   general:
     title: "Language & Startup"
+    language: "Language"
   locale:
     zh_cn: "简体中文"
     en_us: "English"

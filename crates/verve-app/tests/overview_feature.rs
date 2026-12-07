@@ -1080,3 +1080,153 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn overview_default_1080x720_clears_floating_dock_and_deduplicates_switches(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(OverviewTestKernel);
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("overview-1080x720-layout"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+
+    cx.update(|cx| {
+        let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+        init_ui_kit(dark, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| {
+            UiStore::new(
+                Arc::clone(&snapshots),
+                telemetry_source,
+                rt.handle().clone(),
+                cx,
+            )
+        })
+    });
+
+    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let capture = shell_ref.clone();
+    let window_handle = cx
+        .update(|cx| {
+            let opts = sized_window_options(1080.0, 720.0, cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *capture.borrow_mut() = Some(shell.downgrade());
+                shell
+            })
+        })
+        .expect("open default 1080x720 AppShell window");
+    let shell = shell_ref
+        .borrow()
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .expect("shell entity");
+
+    let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+    let assert_rows_clear_dock = |window: &mut gpui::Window, phase: &str| {
+        let profile_row =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-profile-row"))
+                .unwrap_or_else(|| panic!("[{phase}] overview-profile-row must render"));
+        let outbound_row =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-outbound-row"))
+                .unwrap_or_else(|| panic!("[{phase}] overview-outbound-row must render"));
+        let dock_kernel =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-kernel"))
+                .unwrap_or_else(|| panic!("[{phase}] overview-dock-kernel must render"));
+        let dock_top_edge = dock_kernel.bounds().top() - px(6.0);
+
+        assert!(
+            profile_row.bounds().bottom() <= outbound_row.bounds().top(),
+            "[{phase}] profile row ({:?}) must sit above outbound row ({:?})",
+            profile_row.bounds(),
+            outbound_row.bounds()
+        );
+        assert!(
+            outbound_row.bounds().bottom() <= dock_top_edge,
+            "[{phase}] 2nd containment row bottom ({:?}) must clear FloatingActionDock top ({:?}, dock btn {:?}) at 1080x720",
+            outbound_row.bounds().bottom(),
+            dock_top_edge,
+            dock_kernel.bounds()
+        );
+    };
+
+    // 1. Default stopped/empty state at 1080x720.
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_rows_clear_dock(window, "empty-stopped");
+
+        // Verify HeroTogglePill has exactly one Role::Switch per control (no nested twin pill).
+        let sysproxy =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-system-proxy"))
+                .expect("overview-system-proxy switch must render");
+        assert_eq!(sysproxy.disabled(), Some(true));
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-system-proxy-pill")
+            )
+            .is_none(),
+            "duplicate nested overview-system-proxy-pill must not exist"
+        );
+
+        let tun = gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode"))
+            .expect("overview-tun-mode switch must render");
+        assert_ne!(tun.disabled(), Some(true));
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode-pill"))
+                .is_none(),
+            "duplicate nested overview-tun-mode-pill must not exist"
+        );
+    });
+
+    // 2. Populated running state with active remote profile + WavyQuotaBar + active proxy group.
+    seed_rich_overview_snapshot(&snapshots);
+    visual_cx.run_until_parked();
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_rows_clear_dock(window, "populated-running");
+    });
+
+    drop(shell);
+    visual_cx.update(|window, _| {
+        window.remove_window();
+    });
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

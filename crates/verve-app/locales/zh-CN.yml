@@ -70,6 +70,7 @@ shell:
     dismiss: "关闭提示"
   telemetry:
     ram: "内存 %{value}"
+  kernel_more_actions: "内核更多操作"
   close_sheet: "关闭侧边栏"
 
 safety:
@@ -136,6 +137,7 @@ overview:
   terminal_proxy:
     copy: "复制"
     copied: "已复制 %{shell} 代理命令到剪贴板"
+    select_shell: "选择终端 Shell"
     host_loopback: "本机"
     host_lan: "局域网"
     switch_to_lan: "切换代理地址为局域网 IP（%{host}）"
@@ -364,7 +366,7 @@ profiles:
     line_col: "第 %{line} 行第 %{col} 列"
     line_only: "第 %{line} 行"
     test_run_btn: "试运行"
-    test_run_tab: "试运行 (%{count})"
+    test_run_tab: "试运行（%{count}）"
     test_run_ok_toast: "试运行完成：%{count} 个顶层键有变化"
     test_run_error_toast: "试运行失败：%{error}"
     test_run_no_changes: "没有顶层键发生变化"
@@ -543,6 +545,7 @@ settings:
     maintenance: "数据与维护"
   appearance:
     title: "主题与外观"
+    theme_mode: "主题模式"
   theme:
     light: "浅色"
     dark: "深色"
@@ -564,6 +567,7 @@ settings:
       amber: "琥珀"
   general:
     title: "语言与启动"
+    language: "界面语言"
   locale:
     zh_cn: "简体中文"
     en_us: "English"

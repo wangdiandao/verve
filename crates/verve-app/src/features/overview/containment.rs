@@ -20,7 +20,7 @@ use verve_core::config::{DEFAULT_DELAY_TEST_URL, ProfileSource};
 use verve_core::kernel::{ProxyGroupKind, ProxyMode};
 use verve_ui_kit::{
     LatencyBadge, MorphLoader, SegmentedGroup, SegmentedRow, TonalPill, TonalPillTone,
-    WavyQuotaBar, format_bytes, theme_tokens,
+    WavyQuotaBar, editorial_menu_style, format_bytes, theme_tokens,
 };
 
 use crate::features::profile_metrics::{
@@ -59,42 +59,47 @@ impl OverviewView {
 
         if profiles.profiles.is_empty() {
             let empty_shell = self.shell.clone();
-            return SegmentedRow::new().child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .text_color(tokens.on_surface_variant)
-                            .child(symbol_icon(Symbol::DESCRIPTION).size(px(20.0)))
-                            .child(
-                                Text::title_medium(
-                                    rust_i18n::t!("overview.profile_card.empty_title").into_owned(),
-                                )
-                                .emphasized(true)
-                                .color(ColorRole::OnSurface),
-                            ),
-                    )
-                    .child(
-                        Button::tonal(
-                            "overview-go-profiles",
-                            rust_i18n::t!("overview.profile_card.open_profiles").into_owned(),
+            return SegmentedRow::new()
+                .id("overview-profile-row")
+                .padding_x(px(18.0))
+                .padding_y(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .text_color(tokens.on_surface_variant)
+                                .child(symbol_icon(Symbol::DESCRIPTION).size(px(20.0)))
+                                .child(
+                                    Text::title_medium(
+                                        rust_i18n::t!("overview.profile_card.empty_title")
+                                            .into_owned(),
+                                    )
+                                    .emphasized(true)
+                                    .color(ColorRole::OnSurface),
+                                ),
                         )
-                        .size(ControlSize::Small)
-                        .on_activate(move |window, cx| {
-                            empty_shell.navigate(RouteId::Profiles, window, cx);
-                        }),
-                    ),
-            );
+                        .child(
+                            Button::tonal(
+                                "overview-go-profiles",
+                                rust_i18n::t!("overview.profile_card.open_profiles").into_owned(),
+                            )
+                            .size(ControlSize::ExtraSmall)
+                            .on_activate(move |window, cx| {
+                                empty_shell.navigate(RouteId::Profiles, window, cx);
+                            }),
+                        ),
+                );
         }
 
         let active_id = runtime
@@ -143,10 +148,11 @@ impl OverviewView {
         let profile_switcher = Menu::new(
             "overview-profile-switcher",
             Button::text("overview-profile-switcher-trigger", current_profile_label)
-                .size(ControlSize::Small)
+                .size(ControlSize::ExtraSmall)
                 .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
             profile_menu_items,
-        );
+        )
+        .appearance(editorial_menu_style());
 
         let remote_refresh_btn = active_entry.and_then(|entry| {
             matches!(entry.source, ProfileSource::Remote { .. }).then(|| {
@@ -160,13 +166,13 @@ impl OverviewView {
                 };
                 let icon = if is_refreshing {
                     MorphLoader::new("overview-profile-refresh-loader", label.clone())
-                        .size(px(18.0))
+                        .size(px(16.0))
                         .into_any_element()
                 } else {
                     symbol_icon(Symbol::REFRESH).into_any_element()
                 };
                 let btn = IconButton::tonal("overview-profile-refresh", label.clone(), icon)
-                    .size(ControlSize::Small)
+                    .size(ControlSize::ExtraSmall)
                     .disabled(is_refreshing)
                     .on_activate(move |window, cx| {
                         let _ = weak_refresh.update(cx, |this, cx| {
@@ -186,7 +192,7 @@ impl OverviewView {
                 manage_label.clone(),
                 symbol_icon(Symbol::OPEN_IN_NEW),
             )
-            .size(ControlSize::Small)
+            .size(ControlSize::ExtraSmall)
             .on_activate(move |window, cx| {
                 manage_shell.navigate(RouteId::Profiles, window, cx);
             }),
@@ -245,52 +251,69 @@ impl OverviewView {
                 )
             });
 
-        let mut right_actions = div()
+        let right_actions = div()
+            .flex_none()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
-            .gap(px(8.0));
-
-        let mut wavy_bar = None;
-        if let Some((quota_label, expiry_label, expiry_tone, progress, progress_tone)) = usage_info
-        {
-            right_actions = right_actions
-                .child(
-                    Text::label_large(quota_label)
-                        .emphasized(true)
-                        .color(ColorRole::OnSurface),
-                )
-                .child(TonalPill::new(expiry_label).tone(expiry_tone));
-            wavy_bar = progress.map(|value| {
-                WavyQuotaBar::new(
-                    "overview-profile-quota-progress",
-                    rust_i18n::t!("overview.profile_card.quota_progress_label").into_owned(),
-                )
-                .value(value)
-                .tone(progress_tone)
-            });
-        }
-
-        right_actions = right_actions
+            .gap(px(4.0))
             .when_some(remote_refresh_btn, |row, btn| row.child(btn))
             .child(manage_btn);
+
+        let quota_footer = usage_info.map(
+            |(quota_label, expiry_label, expiry_tone, progress, progress_tone)| {
+                let wavy_bar = progress.map(|value| {
+                    WavyQuotaBar::new(
+                        "overview-profile-quota-progress",
+                        rust_i18n::t!("overview.profile_card.quota_progress_label").into_owned(),
+                    )
+                    .value(value)
+                    .tone(progress_tone)
+                });
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .when_some(wavy_bar, |row, bar| {
+                        row.child(div().flex_1().min_w(px(160.0)).child(bar))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Text::label_medium(quota_label)
+                                    .emphasized(true)
+                                    .color(ColorRole::OnSurfaceVariant),
+                            )
+                            .child(TonalPill::new(expiry_label).tone(expiry_tone)),
+                    )
+            },
+        );
 
         let header = div()
             .w_full()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex_none()
@@ -302,15 +325,19 @@ impl OverviewView {
             )
             .child(right_actions);
 
-        SegmentedRow::new().padding_y(px(12.0)).child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(header)
-                .when_some(wavy_bar, |col, bar| col.child(bar)),
-        )
+        SegmentedRow::new()
+            .id("overview-profile-row")
+            .padding_x(px(18.0))
+            .padding_y(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(header)
+                    .when_some(quota_footer, |col, footer| col.child(footer)),
+            )
     }
 
     fn render_outbound_row(
@@ -325,129 +352,141 @@ impl OverviewView {
 
         if runtime.proxy_mode == ProxyMode::Direct {
             let rule_commands = self.commands.clone();
-            return SegmentedRow::new().child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .text_color(tokens.on_surface_variant)
-                            .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
-                            .child(
-                                Text::title_medium(
-                                    rust_i18n::t!("overview.outbound.direct_mode").into_owned(),
-                                )
-                                .emphasized(true)
-                                .color(ColorRole::OnSurface),
-                            ),
-                    )
-                    .child(
-                        Button::tonal(
-                            "overview-direct-switch-rule",
-                            rust_i18n::t!("safety.global_direct.switch_rule").into_owned(),
+            return SegmentedRow::new()
+                .id("overview-outbound-row")
+                .padding_x(px(18.0))
+                .padding_y(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .text_color(tokens.on_surface_variant)
+                                .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
+                                .child(
+                                    Text::title_medium(
+                                        rust_i18n::t!("overview.outbound.direct_mode").into_owned(),
+                                    )
+                                    .emphasized(true)
+                                    .color(ColorRole::OnSurface),
+                                ),
                         )
-                        .size(ControlSize::Small)
-                        .on_activate(move |_, _| {
-                            rule_commands.set_proxy_mode(ProxyMode::Rule);
-                        }),
-                    ),
-            );
+                        .child(
+                            Button::tonal(
+                                "overview-direct-switch-rule",
+                                rust_i18n::t!("safety.global_direct.switch_rule").into_owned(),
+                            )
+                            .size(ControlSize::ExtraSmall)
+                            .on_activate(move |_, _| {
+                                rule_commands.set_proxy_mode(ProxyMode::Rule);
+                            }),
+                        ),
+                );
         }
 
         let primary_group = select_primary_proxy_group(&proxies.groups, runtime.proxy_mode);
         let Some(group) = primary_group else {
             return if runtime.kernel_running {
                 let proxies_shell = self.shell.clone();
-                SegmentedRow::new().child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(12.0))
-                                .text_color(tokens.on_surface_variant)
-                                .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
-                                .child(
-                                    Text::title_medium(
-                                        rust_i18n::t!("overview.outbound.empty_running")
-                                            .into_owned(),
-                                    )
-                                    .emphasized(true)
-                                    .color(ColorRole::OnSurface),
-                                ),
-                        )
-                        .child(
-                            Button::text(
-                                "overview-open-proxies",
-                                rust_i18n::t!("overview.outbound.all_proxies").into_owned(),
+                SegmentedRow::new()
+                    .id("overview-outbound-row")
+                    .padding_x(px(18.0))
+                    .padding_y(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .text_color(tokens.on_surface_variant)
+                                    .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
+                                    .child(
+                                        Text::title_medium(
+                                            rust_i18n::t!("overview.outbound.empty_running")
+                                                .into_owned(),
+                                        )
+                                        .emphasized(true)
+                                        .color(ColorRole::OnSurface),
+                                    ),
                             )
-                            .size(ControlSize::Small)
-                            .on_activate(move |window, cx| {
-                                proxies_shell.navigate(RouteId::Proxies, window, cx);
-                            }),
-                        ),
-                )
+                            .child(
+                                Button::text(
+                                    "overview-open-proxies",
+                                    rust_i18n::t!("overview.outbound.all_proxies").into_owned(),
+                                )
+                                .size(ControlSize::ExtraSmall)
+                                .on_activate(move |window, cx| {
+                                    proxies_shell.navigate(RouteId::Proxies, window, cx);
+                                }),
+                            ),
+                    )
             } else {
                 let start_view = cx.weak_entity();
-                SegmentedRow::new().child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(12.0))
-                                .text_color(tokens.on_surface_variant)
-                                .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
-                                .child(
-                                    Text::title_medium(
-                                        rust_i18n::t!("overview.outbound.empty_running")
-                                            .into_owned(),
-                                    )
-                                    .emphasized(true)
-                                    .color(ColorRole::OnSurface),
-                                ),
-                        )
-                        .child(
-                            Button::new(
-                                "overview-outbound-start-kernel",
-                                rust_i18n::t!("overview.start_kernel").into_owned(),
+                SegmentedRow::new()
+                    .id("overview-outbound-row")
+                    .padding_x(px(18.0))
+                    .padding_y(px(8.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .text_color(tokens.on_surface_variant)
+                                    .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
+                                    .child(
+                                        Text::title_medium(
+                                            rust_i18n::t!("overview.outbound.empty_running")
+                                                .into_owned(),
+                                        )
+                                        .emphasized(true)
+                                        .color(ColorRole::OnSurface),
+                                    ),
                             )
-                            .size(ControlSize::Small)
-                            .variant(ButtonVariant::FilledTonal)
-                            .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
-                            .disabled(self.is_kernel_lifecycle_busy())
-                            .on_activate(move |window, cx| {
-                                let _ = start_view.update(cx, |this, cx| {
-                                    this.toggle_kernel_power(window, cx);
-                                });
-                            }),
-                        ),
-                )
+                            .child(
+                                Button::new(
+                                    "overview-outbound-start-kernel",
+                                    rust_i18n::t!("overview.start_kernel").into_owned(),
+                                )
+                                .size(ControlSize::ExtraSmall)
+                                .variant(ButtonVariant::FilledTonal)
+                                .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
+                                .disabled(self.is_kernel_lifecycle_busy())
+                                .on_activate(move |window, cx| {
+                                    let _ = start_view.update(cx, |this, cx| {
+                                        this.toggle_kernel_power(window, cx);
+                                    });
+                                }),
+                            ),
+                    )
             };
         };
 
@@ -498,7 +537,7 @@ impl OverviewView {
         let probe_btn = Tooltip::plain(
             "overview-outbound-probe-tooltip",
             IconButton::tonal("overview-outbound-probe", probe_tooltip.clone(), probe_icon)
-                .size(ControlSize::Small)
+                .size(ControlSize::ExtraSmall)
                 .disabled(probe_target.is_none() || !runtime.kernel_running || current_testing)
                 .on_activate(move |_, _| {
                     if let Some(node) = probe_target.as_ref() {
@@ -525,7 +564,7 @@ impl OverviewView {
                     Symbol::EXPAND_MORE
                 }),
             )
-            .size(ControlSize::Small)
+            .size(ControlSize::ExtraSmall)
             .disabled(!can_select)
             .on_activate(move |_, cx| {
                 let _ = expand_view.update(cx, |this, cx| {
@@ -544,7 +583,7 @@ impl OverviewView {
                 all_proxies_label.clone(),
                 symbol_icon(Symbol::OPEN_IN_NEW),
             )
-            .size(ControlSize::Small)
+            .size(ControlSize::ExtraSmall)
             .on_activate(move |window, cx| {
                 proxies_shell.navigate(RouteId::Proxies, window, cx);
             }),
@@ -658,7 +697,8 @@ impl OverviewView {
 
         SegmentedRow::new()
             .id("overview-outbound-row")
-            .padding_y(px(12.0))
+            .padding_x(px(18.0))
+            .padding_y(px(8.0))
             .clickable(can_select)
             .expanded(is_expanded)
             .child(header)

@@ -13,8 +13,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::ProfilesSlice;
 use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
 use verve_ui_kit::{
-    MorphLoader, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar, format_bytes,
-    format_unix_date, format_unix_datetime,
+    MorphLoader, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar,
+    editorial_menu_style, format_bytes, format_unix_date, format_unix_datetime,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -476,7 +476,8 @@ impl ProfilesView {
             )
             .size(ControlSize::ExtraSmall),
             overflow_items,
-        );
+        )
+        .appearance(editorial_menu_style());
         actions = actions.child(overflow_menu);
 
         let top_row = div()

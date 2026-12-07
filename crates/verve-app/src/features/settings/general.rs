@@ -776,7 +776,7 @@ impl SettingsView {
         let mode_view = cx.weak_entity();
         let appearance_selector = ModeButtonGroup::new(
             locale_group_id("settings-theme-mode"),
-            rust_i18n::t!("settings.appearance.title").into_owned(),
+            rust_i18n::t!("settings.appearance.theme_mode").into_owned(),
             [
                 ModeOption::new("light", rust_i18n::t!("settings.theme.light").into_owned()).icon(
                     move || {
@@ -1029,7 +1029,7 @@ impl SettingsView {
 
         let group = SegmentedGroup::new()
             .row(setting_choice_row(
-                rust_i18n::t!("settings.appearance.title").into_owned(),
+                rust_i18n::t!("settings.appearance.theme_mode").into_owned(),
                 appearance_selector,
             ))
             .row(swatches_row)
@@ -1056,7 +1056,7 @@ impl SettingsView {
         let locale_commands = self.commands.clone();
         let locale_selector = ModeButtonGroup::new(
             locale_group_id("settings-locale"),
-            rust_i18n::t!("settings.general.title").into_owned(),
+            rust_i18n::t!("settings.general.language").into_owned(),
             [
                 ModeOption::new("zh-CN", rust_i18n::t!("settings.locale.zh_cn").into_owned()),
                 ModeOption::new("en-US", rust_i18n::t!("settings.locale.en_us").into_owned()),
@@ -1109,7 +1109,7 @@ impl SettingsView {
 
         let group = SegmentedGroup::new()
             .row(setting_choice_row(
-                rust_i18n::t!("settings.general.title").into_owned(),
+                rust_i18n::t!("settings.general.language").into_owned(),
                 locale_selector,
             ))
             .row(auto_launch_row)
