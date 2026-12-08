@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Clash Verge Rev import no longer reports CVR's default `enable_builtin_enhanced: true` or an inactive `pac_file_content` (when `proxy_auto_config` is off) as ignored settings.
+
 ## 0.3.0 - 2026-12-07
 
 ### Core & Kernel

@@ -1118,14 +1118,22 @@ fn ignored_verge_keys(verge: &Mapping) -> Vec<String> {
         "web_ui_list",
         "enable_builtin_enhanced",
     ];
+    let pac_enabled = get_bool(verge, "proxy_auto_config") == Some(true);
     IGNORED
         .into_iter()
-        .filter(|key| match get(verge, key) {
-            Some(Value::Bool(on)) => *on,
-            Some(Value::String(text)) => !text.trim().is_empty() && text != "verge-mihomo",
-            Some(Value::Sequence(list)) => !list.is_empty(),
-            Some(_) => true,
-            None => false,
+        .filter(|&key| match (key, get(verge, key)) {
+            // CVR enables builtin enhanced scripts by default; only flag explicit opt-out.
+            ("enable_builtin_enhanced", Some(Value::Bool(on))) => !on,
+            // CVR stores a default PAC template even when PAC mode is off; only report it when active.
+            ("pac_file_content", Some(Value::String(text))) => {
+                pac_enabled && !text.trim().is_empty()
+            }
+            ("pac_file_content", _) => false,
+            (_, Some(Value::Bool(on))) => *on,
+            (_, Some(Value::String(text))) => !text.trim().is_empty() && text != "verge-mihomo",
+            (_, Some(Value::Sequence(list))) => !list.is_empty(),
+            (_, Some(_)) => true,
+            (_, None) => false,
         })
         .map(str::to_owned)
         .collect::<BTreeSet<_>>()
@@ -1197,6 +1205,39 @@ mod tests {
         assert!(dns_override_enabled(&map(
             "profile_dns_settings:\n  a: { enabled: true }\n"
         )));
+    }
+
+    #[test]
+    fn ignored_verge_keys_skips_cvr_defaults_and_inactive_pac() {
+        let map = |text: &str| parse_mapping(text).unwrap();
+
+        // CVR's default `enable_builtin_enhanced: true` and inactive `pac_file_content` stay silent.
+        let defaults = map("enable_builtin_enhanced: true\n\
+             proxy_auto_config: false\n\
+             pac_file_content: \"function FindProxyForURL(u, h) { return 'DIRECT'; }\"\n\
+             clash_core: verge-mihomo\n");
+        assert!(ignored_verge_keys(&defaults).is_empty());
+
+        // Inactive `pac_file_content` is also skipped when `proxy_auto_config` is omitted.
+        let omitted_pac_switch = map("pac_file_content: \"function FindProxyForURL() {}\"\n");
+        assert!(ignored_verge_keys(&omitted_pac_switch).is_empty());
+
+        // Explicit `enable_builtin_enhanced: false` and active PAC script are reported.
+        let active_non_defaults = map("enable_builtin_enhanced: false\n\
+             proxy_auto_config: true\n\
+             pac_file_content: \"function FindProxyForURL(u, h) { return 'DIRECT'; }\"\n");
+        assert_eq!(
+            ignored_verge_keys(&active_non_defaults),
+            [
+                "enable_builtin_enhanced",
+                "pac_file_content",
+                "proxy_auto_config"
+            ]
+        );
+
+        // Active PAC mode with blank content only flags `proxy_auto_config`.
+        let blank_pac = map("proxy_auto_config: true\npac_file_content: \"   \"\n");
+        assert_eq!(ignored_verge_keys(&blank_pac), ["proxy_auto_config"]);
     }
 
     #[test]
