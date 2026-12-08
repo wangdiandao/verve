@@ -9,17 +9,16 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AccessibleAction, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity,
-    FocusHandle, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, WeakEntity, Window, WindowAppearance, WindowBounds, WindowControlArea,
-    WindowOptions, canvas, div, px, size,
+    FocusHandle, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    Role, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    WindowAppearance, WindowBounds, WindowOptions, canvas, div, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt as _;
 use gpui_material::foundation::{animate, current_material_theme};
 use gpui_material::theme::{CornerShape, MotionKind, MotionSpeed};
 use gpui_material::window_chrome::{
-    CaptionButtonLabels, CaptionButtons, ChromePlatform, DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING,
+    CaptionButtonLabels, ChromePlatform, TitleBar, TitleBarColors,
     title_bar_window_options_with_height,
 };
 use gpui_material::{
@@ -64,7 +63,6 @@ const MIN_WINDOW_WIDTH_PX: f32 = 760.0;
 const MIN_WINDOW_HEIGHT_PX: f32 = 520.0;
 const MAX_WINDOW_WIDTH_PX: f32 = 3840.0;
 const MAX_WINDOW_HEIGHT_PX: f32 = 2160.0;
-const NARROW_CENTER_FALLBACK_PX: f32 = 820.0;
 const COMPACT_NAV_BREAKPOINT_PX: f32 = 840.0;
 const COMPACT_BRAND_BREAKPOINT_PX: f32 = 900.0;
 const COMPACT_SPLIT_BREAKPOINT_PX: f32 = 960.0;
@@ -735,40 +733,6 @@ impl AppShell {
         }
     }
 
-    fn build_drag_spacer(platform: ChromePlatform, fullscreen: bool) -> AnyElement {
-        let spacer = div().flex_1().min_w_0().h_full();
-        if fullscreen {
-            return spacer.into_any_element();
-        }
-        let spacer = spacer.window_control_area(WindowControlArea::Drag);
-        match platform {
-            ChromePlatform::MacOs => spacer
-                .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
-                    if event.click_count == 2 {
-                        window.titlebar_double_click();
-                    }
-                })
-                .into_any_element(),
-            ChromePlatform::Linux => spacer
-                .on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
-                    if event.click_count == 2 {
-                        if window.is_resizable() && window.window_controls().maximize {
-                            window.zoom_window();
-                        }
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-                .on_mouse_down(MouseButton::Right, |event: &MouseDownEvent, window, _| {
-                    if window.window_controls().window_menu {
-                        window.show_window_menu(event.position);
-                    }
-                })
-                .into_any_element(),
-            ChromePlatform::Windows => spacer.into_any_element(),
-        }
-    }
-
     fn render_top_nav_pills(
         &self,
         compact: bool,
@@ -907,7 +871,7 @@ impl AppShell {
                 .track_focus(&tab_focus)
                 .relative()
                 .h(px(34.0))
-                .px(if compact { px(11.0) } else { px(13.0) })
+                .px(if compact { px(11.0) } else { px(12.0) })
                 .rounded_full()
                 .flex_none()
                 .flex()
@@ -1067,6 +1031,8 @@ impl AppShell {
             .flex()
             .flex_row()
             .items_center()
+            .justify_center()
+            .when(compact, |row| row.min_w(px(20.0)))
             .gap(px(8.0))
             .child(div().size(px(8.0)).rounded_full().flex_none().bg(dot_color))
             .when(!compact, |row| {
@@ -1108,7 +1074,6 @@ impl AppShell {
         let show_traffic_light_inset = platform.uses_traffic_lights() && !fullscreen;
         let viewport_width = f32::from(window.viewport_size().width);
 
-        let narrow_fallback = viewport_width < NARROW_CENTER_FALLBACK_PX;
         let compact_nav = self.compact_nav || viewport_width < COMPACT_NAV_BREAKPOINT_PX;
         let compact_brand = self.compact_nav || viewport_width < COMPACT_BRAND_BREAKPOINT_PX;
         // On Windows/Linux caption buttons occupy ~138px on the right, so collapse the split
@@ -1123,6 +1088,8 @@ impl AppShell {
         };
         let compact_split = viewport_width < split_breakpoint;
 
+        // `TitleBar::leading` adds 8px leading padding when no macOS traffic-light inset is shown,
+        // so 10px here preserves the 18px editorial brand margin on Windows/Linux.
         let brand_slot = div()
             .flex_none()
             .flex()
@@ -1132,7 +1099,7 @@ impl AppShell {
             .pl(if show_traffic_light_inset {
                 px(8.0)
             } else {
-                px(18.0)
+                px(10.0)
             })
             .child(VerveLogoMark::new().id("verve-brand-emblem").size(px(32.0)))
             .when(!compact_brand, |slot| {
@@ -1143,103 +1110,34 @@ impl AppShell {
                 )
             });
 
-        let caption_buttons =
-            CaptionButtons::new("verve-caption-buttons").labels(CaptionButtonLabels {
-                minimize: rust_i18n::t!("shell.window.minimize").into_owned().into(),
-                maximize: rust_i18n::t!("shell.window.maximize").into_owned().into(),
-                restore: rust_i18n::t!("shell.window.restore").into_owned().into(),
-                close: rust_i18n::t!("shell.window.close").into_owned().into(),
-            });
-
         let nav_pills = self.render_top_nav_pills(compact_nav, window, cx);
         let split_slot = div()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .pr(px(10.0))
+            .pr(px(6.0))
             .child(self.render_kernel_split_button(runtime, compact_split, cx));
-        let captions_slot = div()
-            .h_full()
-            .flex_none()
-            .flex()
-            .items_stretch()
-            .child(caption_buttons);
 
-        // UPSTREAM(gpui-material): `window_chrome::TitleBar` 0.5.0 added `.center(...)` and
-        // `.show_title(false)`, but lays out `[leading][flex_1][center][flex_1][trailing][captions]`
-        // rather than symmetric `1fr auto 1fr` outer zones; because `trailing + captions` is wider
-        // than `leading`, `TitleBar::center` shifts off 50.0% window midpoint. Equal
-        // `flex_1().w_0().min_w_0()` left and right zones pin the center nav pill mathematically
-        // to 50.0% window width (falling back gracefully below 820px).
-        let bar = div()
-            .id("verve-top-nav")
-            .w_full()
-            .h(px(TITLE_BAR_HEIGHT_PX))
-            .min_h(px(TITLE_BAR_HEIGHT_PX))
-            .flex_none()
-            .bg(tokens.surface)
-            .text_color(tokens.on_surface)
-            .flex()
-            .flex_row()
-            .items_center();
-
-        let bar = if narrow_fallback {
-            bar.when(show_traffic_light_inset, |bar| {
-                bar.child(
-                    div()
-                        .w(DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING)
-                        .h_full()
-                        .flex_none(),
-                )
+        TitleBar::new("verve-top-nav")
+            .show_title(false)
+            .height(px(TITLE_BAR_HEIGHT_PX))
+            .colors(TitleBarColors {
+                background: Some(tokens.surface),
+                active_foreground: Some(tokens.on_surface),
+                inactive_foreground: Some(tokens.on_surface),
+                border: None,
             })
-            .child(brand_slot)
-            .child(Self::build_drag_spacer(platform, fullscreen))
-            .child(nav_pills)
-            .child(Self::build_drag_spacer(platform, fullscreen))
-            .child(split_slot)
-            .child(captions_slot)
-        } else {
-            let left_zone = div()
-                .flex_1()
-                .w_0()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .when(show_traffic_light_inset, |zone| {
-                    zone.child(
-                        div()
-                            .w(DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING)
-                            .h_full()
-                            .flex_none(),
-                    )
-                })
-                .child(brand_slot)
-                .child(Self::build_drag_spacer(platform, fullscreen));
-
-            let right_zone = div()
-                .flex_1()
-                .w_0()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .child(Self::build_drag_spacer(platform, fullscreen))
-                .child(split_slot)
-                .child(captions_slot);
-
-            bar.child(left_zone).child(nav_pills).child(right_zone)
-        };
-
-        #[cfg(any(test, feature = "test-support"))]
-        return bar.test_support().into_any_element();
-
-        #[cfg(not(any(test, feature = "test-support")))]
-        bar.into_any_element()
+            .caption_labels(CaptionButtonLabels {
+                minimize: rust_i18n::t!("shell.window.minimize").into_owned().into(),
+                maximize: rust_i18n::t!("shell.window.maximize").into_owned().into(),
+                restore: rust_i18n::t!("shell.window.restore").into_owned().into(),
+                close: rust_i18n::t!("shell.window.close").into_owned().into(),
+            })
+            .leading(brand_slot)
+            .center(nav_pills)
+            .trailing(split_slot)
+            .into_any_element()
     }
 
     fn render_runtime_alert_banner(

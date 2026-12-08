@@ -1,6 +1,6 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive UI primitives for Verve.
 //!
-//! Built on top of real `gpui-material 0.5.0` widgets, spring motion, and shape views,
+//! Built on top of real `gpui-material 0.5.1` widgets, spring motion, and shape views,
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
@@ -15,7 +15,6 @@ use gpui::{
     KeyDownEvent, ParentElement, Pixels, Radians, RenderOnce, Rgba, Role, SharedString,
     SpringConfig, SpringState, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_base::A11yDisabledExt as _;
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
 use gpui_material::foundation::{animate, current_material_theme};
@@ -24,10 +23,11 @@ use gpui_material::theme::{
     MotionSpeed, TypeRole,
 };
 use gpui_material::{
-    ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlShapes, ControlSize,
-    Icon, LinearProgress, LoadingIndicator, MaterialShapeView, Menu, MenuItem, MenuSurfaceStyle,
-    ProgressShape, SemanticTone, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor,
-    ToolbarColors, ToolbarOrientation, ToolbarPlacement, Tooltip,
+    ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonSegmentStyle,
+    ButtonVariant, ControlShapes, ControlSize, Icon, LinearProgress, LoadingIndicator,
+    MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone, SplitButton, Text,
+    ToggleButton, Toolbar, ToolbarAction, ToolbarColor, ToolbarColors, ToolbarOrientation,
+    ToolbarPlacement, Tooltip,
 };
 
 use crate::primitives::segmented_group;
@@ -315,17 +315,14 @@ impl RenderOnce for VerveLogoMark {
 // EditorialSplitButton (M3 Split Pill + Spring Chevron + Rounded Menu)
 // ============================================================================
 
-/// Calm Material 3 Expressive split button matching Concept C:
-/// - Leading action pill (`999px 6px 6px 999px`) on `secondary_container` / `on_secondary_container`
-/// - `2px` gap
-/// - Trailing chevron trigger (`6px 999px 999px 6px`) that spring-morphs into a full pill on
-///   `primary` / `on_primary` and smoothly rotates its chevron `180°` when its rounded elevated
-///   [`Menu`] (`editorial_menu_style()`) opens.
-// UPSTREAM(gpui-material): `gpui_material::SplitButton` 0.5.0 added `.menu_appearance(...)` and
-// `.menu_color(...)`, but still snaps the trailing chevron `0 <-> PI` without a spring transition,
-// lacks `.menu_anchor(...)` (needed for top-right header menus), and locks height to discrete
-// `ControlSize` tiers rather than `36px`. `EditorialSplitButton` composes real `Menu::composed`
-// with `editorial_menu_style()` and `Expressive` Fast Spatial springs.
+/// Calm Material 3 Expressive split button matching Concept C, backed by native
+/// [`gpui_material::SplitButton`]:
+/// - Leading tonal pill (`secondary_container` / `on_secondary_container`) with `2px` gap
+/// - Trailing chevron trigger that transitions to `primary` / `on_primary` and spring-rotates its
+///   chevron `180°` (`Fast Spatial`) when its rounded elevated [`gpui_material::Menu`]
+///   (`editorial_menu_style()`) opens
+/// - Optional plain [`Tooltip`] automatically suppressed via `TooltipSuppressionScope` while the
+///   dropdown menu is open.
 #[derive(IntoElement)]
 pub struct EditorialSplitButton {
     id: ElementId,
@@ -410,244 +407,56 @@ impl EditorialSplitButton {
 }
 
 impl RenderOnce for EditorialSplitButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let theme = current_material_theme(window, cx);
-        let reduced = cx.reduce_motion();
-        let motion = theme
-            .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
-        let color_motion = theme
-            .motion
-            .spec(MotionKind::Effects, MotionSpeed::Fast, reduced);
+        let trailing_style = ButtonSegmentStyle {
+            colors: ButtonColors {
+                checked_container: Some(tokens.primary),
+                checked_content: Some(tokens.on_primary),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
-        let open_state = window.use_keyed_state((self.id.clone(), "split-open"), cx, |_, _| false);
-        let open = *open_state.read(cx);
-        let lead_focus = window
-            .use_keyed_state((self.id.clone(), "split-lead-focus"), cx, |_, cx| {
-                cx.focus_handle()
-            })
-            .read(cx)
-            .clone();
-        let trail_focus = window
-            .use_keyed_state((self.id.clone(), "split-trail-focus"), cx, |_, cx| {
-                cx.focus_handle()
-            })
-            .read(cx)
-            .clone();
-
-        let height_f32 = f32::from(self.height).max(28.0);
-        let full_pill_r = height_f32 * 0.5;
-        let inner_r = animate(
-            (self.id.clone(), "split-trail-inner-r"),
-            if open { full_pill_r } else { 6.0 },
-            motion,
-            window,
-            cx,
+        let mut split = SplitButton::new(
+            self.id.clone(),
+            self.label,
+            self.menu_label,
+            self.menu_items,
         )
-        .clamp(6.0, full_pill_r);
-        let chevron_angle = animate(
-            (self.id.clone(), "split-chevron-angle"),
-            if open { PI } else { 0.0 },
-            motion,
-            window,
-            cx,
-        );
-        let open_color_t = animate(
-            (self.id.clone(), "split-open-color"),
-            if open { 1.0 } else { 0.0 },
-            color_motion,
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
+        .variant(ButtonVariant::FilledTonal)
+        .size(ControlSize::Small)
+        .height(px(f32::from(self.height).max(28.0)))
+        .menu_anchor(self.menu_anchor)
+        .menu_appearance(editorial_menu_style())
+        .trailing_style(trailing_style)
+        .disabled(self.disabled)
+        .menu_disabled(self.menu_disabled);
 
-        let container_bg = tokens.secondary_container;
-        let container_fg = tokens.on_secondary_container;
-        let container_hover = container_bg.blend(container_fg.opacity(0.08));
+        if let Some(content) = self.leading_content {
+            split = split.leading_content(content);
+        }
+        if let Some(handler) = self.on_activate {
+            split = split.on_activate(move |window, cx| handler(window, cx));
+        }
 
-        let leading_inner = self.leading_content.unwrap_or_else(|| {
-            Text::label_large(self.label.clone())
-                .emphasized(true)
-                .color_override(container_fg)
-                .into_any_element()
-        });
-
-        let leading_id = ElementId::from((self.id.clone(), "primary"));
-        let active_handler = self.on_activate.filter(|_| !self.disabled);
-        let lead_focus_a11y = lead_focus.clone();
-        let leading_btn = div()
-            .id(leading_id)
-            .role(Role::Button)
-            .aria_label(self.label)
-            .when(!self.disabled, |s| s.track_focus(&lead_focus))
-            .h(px(height_f32))
-            .px(px(14.0))
-            .rounded_tl(px(999.0))
-            .rounded_bl(px(999.0))
-            .rounded_tr(px(6.0))
-            .rounded_br(px(6.0))
-            .bg(container_bg)
-            .text_color(container_fg)
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .when(self.disabled, |s| s.opacity(0.48))
-            .when(!self.disabled, |s| {
-                s.cursor_pointer()
-                    .hover(move |h| h.bg(container_hover))
-                    .active(|a| a.rounded_tl(px(14.0)).rounded_bl(px(14.0)))
-            })
-            .when_some(active_handler, |s, cb| {
-                let cb_key = Rc::clone(&cb);
-                let cb_a11y = Rc::clone(&cb);
-                s.on_click(move |_, window, cx| cb(window, cx))
-                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                        if is_activate_key(ev) {
-                            cb_key(window, cx);
-                            cx.stop_propagation();
-                        }
-                    })
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        lead_focus_a11y.focus(window, cx);
-                        cb_a11y(window, cx);
-                    })
-            })
-            .child(leading_inner);
+        let element = match self.tooltip {
+            Some(tip) => {
+                Tooltip::plain((self.id.clone(), "tooltip"), split, tip).into_any_element()
+            }
+            None => split.into_any_element(),
+        };
 
         #[cfg(any(test, feature = "test-support"))]
-        let leading_btn = leading_btn.test_support().a11y_disabled(self.disabled);
-        #[cfg(not(any(test, feature = "test-support")))]
-        let leading_btn = leading_btn.a11y_disabled(self.disabled);
-
-        let leading_slot = match self.tooltip {
-            Some(tip) => Tooltip::plain((self.id.clone(), "tooltip"), leading_btn, tip)
-                .enable_user_input(!open)
-                .into_any_element(),
-            None => leading_btn.into_any_element(),
-        };
-
-        let trail_bg = lerp_hsla(container_bg, tokens.primary, open_color_t);
-        let trail_fg = lerp_hsla(container_fg, tokens.on_primary, open_color_t);
-        let trail_hover = trail_bg.blend(trail_fg.opacity(0.08));
-        let trail_disabled = self.menu_disabled || self.menu_items.is_empty();
-        let trail_id = ElementId::from((self.id.clone(), "secondary"));
-        let menu_label = self.menu_label;
-
-        let build_trail = move |is_open: bool, toggle: Option<RowClickHandler>| {
-            let focus_click = trail_focus.clone();
-            let focus_expand = trail_focus.clone();
-            let focus_collapse = trail_focus.clone();
-            let btn = div()
-                .id(trail_id)
-                .role(Role::Button)
-                .aria_label(menu_label)
-                .aria_expanded(is_open)
-                .when(!trail_disabled, |s| s.track_focus(&trail_focus))
-                .w(px(34.0))
-                .h(px(height_f32))
-                .rounded_tl(px(inner_r))
-                .rounded_bl(px(inner_r))
-                .rounded_tr(px(999.0))
-                .rounded_br(px(999.0))
-                .bg(trail_bg)
-                .text_color(trail_fg)
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(trail_disabled, |s| s.opacity(0.48))
-                .when(!trail_disabled, |s| {
-                    s.cursor_pointer()
-                        .hover(move |h| h.bg(trail_hover))
-                        .active(|a| a.rounded(px(10.0)))
-                })
-                .when_some(toggle.filter(|_| !trail_disabled), |s, toggle_fn| {
-                    let toggle_key = Rc::clone(&toggle_fn);
-                    let toggle_click = Rc::clone(&toggle_fn);
-                    let toggle_expand = Rc::clone(&toggle_fn);
-                    let toggle_collapse = toggle_fn;
-                    s.on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                        if is_activate_key(ev) {
-                            toggle_key(window, cx);
-                            cx.stop_propagation();
-                        }
-                    })
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        focus_click.focus(window, cx);
-                        toggle_click(window, cx);
-                    })
-                    .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
-                        if !is_open {
-                            focus_expand.focus(window, cx);
-                            toggle_expand(window, cx);
-                        }
-                    })
-                    .on_a11y_action(
-                        AccessibleAction::Collapse,
-                        move |_, window, cx| {
-                            if is_open {
-                                focus_collapse.focus(window, cx);
-                                toggle_collapse(window, cx);
-                            }
-                        },
-                    )
-                })
-                .child(
-                    Icon::svg_data(Arc::clone(&SPLIT_CHEVRON_SVG))
-                        .size(px(16.0))
-                        .color_override(trail_fg)
-                        .rotate(Radians(chevron_angle)),
-                );
-
-            #[cfg(any(test, feature = "test-support"))]
-            return btn
-                .test_support()
-                .a11y_disabled(trail_disabled)
-                .into_any_element();
-
-            #[cfg(not(any(test, feature = "test-support")))]
-            btn.a11y_disabled(trail_disabled).into_any_element()
-        };
-
-        let trailing = if trail_disabled {
-            build_trail(false, None)
-        } else {
-            let open_entity = open_state.clone();
-            Menu::composed(
-                (self.id.clone(), "menu"),
-                self.menu_items,
-                move |is_open, toggle| build_trail(is_open, Some(toggle)),
-            )
-            .anchor(self.menu_anchor)
-            .offset(px(8.0))
-            .appearance(editorial_menu_style())
-            .open(open)
-            .on_open_change(move |requested, window, cx| {
-                open_entity.update(cx, |slot, _| *slot = requested);
-                window.refresh();
-            })
-            .into_any_element()
-        };
-
-        let root = div()
+        return div()
             .id(self.id)
-            .role(Role::Group)
             .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .child(leading_slot)
-            .child(trailing);
-
-        #[cfg(any(test, feature = "test-support"))]
-        return root.test_support().into_any_element();
+            .test_support()
+            .child(element)
+            .into_any_element();
 
         #[cfg(not(any(test, feature = "test-support")))]
-        root.into_any_element()
+        element
     }
 }
 
