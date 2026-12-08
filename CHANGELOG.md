@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-08
+
 ### Core & Kernel
 
 - Clash Verge Rev import no longer reports CVR's default `enable_builtin_enhanced: true` or an inactive `pac_file_content` (when `proxy_auto_config` is off) as ignored settings.
@@ -12,6 +14,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 - Redesigned the desktop interface around the **Editorial Sanctuary** Material 3 Expressive design system: replaced the collapsible left sidebar with a centered top floating pill navigation bar and compact Kernel `SplitButton` pill, freeing full horizontal canvas width, paired with a contextual bottom floating action dock (`ToolbarPlacement::Floating`) that adapts per page and floating modal `SideSheet` drawers.
 - Replaced nested bordered cards with M3 tonal surface hierarchy (`SurfaceContainerLowest`..`Highest`) and segmented containment lists (`24dp` outer / `4dp` inner corners), enabling `MotionScheme::Expressive` spring animations, shape-morphing hero toggles for System Proxy and TUN, connected button groups, a full-width wavy activity horizon, animated wavy quota progress bars, 7-shape morphing loading indicators, filled active Material Symbols, and strict zero-explanatory-copy typography (`>= 12px`).
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.3.0...v0.4.0
 
 ## 0.3.0 - 2026-12-07
 
