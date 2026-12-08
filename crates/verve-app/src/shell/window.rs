@@ -1291,7 +1291,7 @@ pub fn resolve_health_indicator(runtime: &RuntimeSlice) -> (KernelHealthState, S
     if runtime.kernel_running {
         return (
             KernelHealthState::Running,
-            rust_i18n::t!("shell.health.running", port = runtime.mixed_port).into_owned(),
+            rust_i18n::t!("shell.health.running").into_owned(),
         );
     }
     if let KernelRecoveryState::Restarting {

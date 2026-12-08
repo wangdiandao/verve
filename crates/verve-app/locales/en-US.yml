@@ -41,7 +41,7 @@ shell:
     restore: "Restore"
     close: "Close"
   health:
-    running: "Running · :%{port}"
+    running: "Running"
     stopped: "Stopped"
     fault: "Fault"
     repair_needed: "Service Needs Repair"

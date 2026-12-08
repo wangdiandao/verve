@@ -1,4 +1,4 @@
-//! Overview Hero Moment: breathing `SoftBurstEmblem`, crisp `TonalPill` runtime strip,
+//! Overview Hero Moment: crisp `TonalPill` runtime strip,
 //! on-demand interactive Exit IP chip with `MorphLoader`, giant emphasized Display/Headline
 //! live throughput directly on `surface`, and borderless Wavy Activity Horizon.
 
@@ -11,12 +11,11 @@ use gpui_material_symbols::Symbol;
 use verve_core::ServiceStatus;
 use verve_core::kernel::ProxyMode;
 use verve_ui_kit::{
-    ChartWindow, KernelHealthState, LatencyBadge, MorphLoader, SoftBurstEmblem, TonalPill,
-    TonalPillTone, TrafficChart, TrafficDataPoint, format_bytes, theme_tokens,
+    ChartWindow, LatencyBadge, MorphLoader, TonalPill, TonalPillTone, TrafficChart,
+    TrafficDataPoint, format_bytes, theme_tokens,
 };
 
 use crate::shell::nav::symbol_icon;
-use crate::shell::window::resolve_health_indicator;
 
 use super::{
     OverviewSnapshot, OverviewView, format_exit_ip_summary, format_kernel_uptime,
@@ -34,16 +33,6 @@ impl OverviewView {
         let telemetry = snapshot.telemetry;
         let settings = snapshot.settings;
         let now_unix_secs = snapshot.now_unix_secs;
-
-        let (health_state, _) = resolve_health_indicator(runtime);
-        // Keep the hero SoftBurst serene: Sage primary when running, calm neutral when stopped
-        // or when service needs repair (service-repair stays as a clean tonal pill, never a loud
-        // red SoftBurst).
-        let emblem_health = match health_state {
-            KernelHealthState::Running => KernelHealthState::Running,
-            KernelHealthState::Starting => KernelHealthState::Starting,
-            KernelHealthState::Stopped | KernelHealthState::Fault => KernelHealthState::Stopped,
-        };
 
         let kernel_version = runtime
             .kernel_version
@@ -124,20 +113,7 @@ impl OverviewView {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(
-                        SoftBurstEmblem::new("overview-hero-emblem")
-                            .size(px(36.0))
-                            .health(emblem_health),
-                    )
-                    .child(status_pills),
-            )
+            .child(status_pills)
             .child(exit_ip_chip);
 
         let (down_val, down_unit) = split_throughput_value_unit(telemetry.download_bps);
@@ -240,6 +216,7 @@ impl OverviewView {
             }),
             self.chart_window,
         )
+        .id("overview-traffic-chart")
         .borderless(true)
         .height(px(74.0));
 

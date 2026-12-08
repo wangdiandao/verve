@@ -28,7 +28,8 @@ use verve_core::{
     TelemetrySlice,
 };
 use verve_ui_kit::{
-    ChartWindow, PageCanvas, ThemeTokens, format_duration_hms, format_throughput_bps,
+    ChartWindow, OverlayScrollbar, PageCanvas, ThemeTokens, format_duration_hms,
+    format_throughput_bps,
 };
 
 pub use crate::features::profile_metrics::{
@@ -696,6 +697,7 @@ impl Render for OverviewView {
                     .track_scroll(&self.scroll)
                     .child(canvas),
             )
+            .child(OverlayScrollbar::vertical(&self.scroll).id("overview-scrollbar"))
             .child(floating_dock)
     }
 }

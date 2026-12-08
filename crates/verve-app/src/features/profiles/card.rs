@@ -680,7 +680,8 @@ fn render_usage_section(
                     rust_i18n::t!("profiles.quota_label").into_owned(),
                 )
                 .value(fraction)
-                .tone(quota_tone(fraction)),
+                .tone(quota_tone(fraction))
+                .animate_wave(is_active),
             )
         })
 }

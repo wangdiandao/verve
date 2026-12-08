@@ -13,8 +13,8 @@ use verve_core::compiler::{
     CompileDiagnostic, ItemDelta, KeyChange, KeyChangeKind, StageLogLevel, StageTrial, ValueShape,
 };
 use verve_ui_kit::{
-    EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow,
-    ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+    EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, OverlayScrollbar, SegmentedGroup,
+    SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -227,15 +227,23 @@ impl OverrideWorkbenchSheet {
 
         container.child(
             div()
-                .id("workbench-output-scroll")
+                .relative()
                 .w_full()
-                .max_h(px(220.0))
-                .overflow_y_scroll()
-                .track_scroll(&self.panel_scroll)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(body),
+                .child(
+                    div()
+                        .id("workbench-output-scroll")
+                        .w_full()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.panel_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(body),
+                )
+                .child(
+                    OverlayScrollbar::vertical(&self.panel_scroll).id("workbench-output-scrollbar"),
+                ),
         )
     }
 

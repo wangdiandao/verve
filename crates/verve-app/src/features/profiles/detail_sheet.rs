@@ -182,7 +182,8 @@ impl Render for ProfileDetailSheet {
                         rust_i18n::t!("profiles.quota_label").into_owned(),
                     )
                     .value(fraction)
-                    .tone(quota_tone(fraction)),
+                    .tone(quota_tone(fraction))
+                    .animate_wave(self.active),
                 );
             }
 

@@ -18,7 +18,8 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::{DomainKind, UpdateCheckResult, UpdateStage};
 use verve_ui_kit::{
-    TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar, format_bytes, theme_tokens,
+    OverlayScrollbar, TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar, format_bytes,
+    theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -298,16 +299,26 @@ impl UpdateDialogView {
             )
             .child(
                 div()
-                    .id("verve-update-changelog-scroll")
+                    .relative()
                     .w_full()
-                    .min_h(px(120.0))
-                    .max_h(px(260.0))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.changelog_scroll)
-                    .p(px(14.0))
                     .rounded(px(18.0))
                     .bg(tokens.surface_container_lowest)
-                    .child(list),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("verve-update-changelog-scroll")
+                            .w_full()
+                            .min_h(px(120.0))
+                            .max_h(px(260.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.changelog_scroll)
+                            .p(px(14.0))
+                            .child(list),
+                    )
+                    .child(
+                        OverlayScrollbar::vertical(&self.changelog_scroll)
+                            .id("verve-update-changelog-scrollbar"),
+                    ),
             )
     }
 

@@ -268,6 +268,7 @@ impl OverviewView {
                     )
                     .value(value)
                     .tone(progress_tone)
+                    .animate_wave(true)
                 });
                 div()
                     .w_full()

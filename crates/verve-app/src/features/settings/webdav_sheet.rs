@@ -10,8 +10,8 @@ use gpui_material::{Button, ButtonVariant, ControlSize, SemanticTone, Text, Text
 use gpui_material_symbols::Symbol;
 use verve_core::sync::BackupMeta;
 use verve_ui_kit::{
-    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, TonalPill, TonalPillTone, format_bytes,
-    format_unix_datetime, theme_tokens,
+    EmptyCanvas, MorphLoader, OverlayScrollbar, SegmentedGroup, SegmentedRow, TonalPill,
+    TonalPillTone, format_bytes, format_unix_datetime, theme_tokens,
 };
 
 use super::{editorial_secure_field, tonal_banner};
@@ -397,12 +397,19 @@ impl Render for WebDavHistorySheet {
             }
 
             div()
-                .id("webdav-history-list")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(group)
+                .w_full()
+                .child(
+                    div()
+                        .id("webdav-history-list")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .child(group),
+                )
+                .child(OverlayScrollbar::vertical(&self.scroll).id("webdav-history-scrollbar"))
                 .into_any_element()
         };
 

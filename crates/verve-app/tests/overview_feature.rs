@@ -989,6 +989,11 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
             );
         }
         assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-hero-emblem"))
+                .is_none(),
+            "SoftBurstEmblem must not render in Overview status strip"
+        );
+        assert!(
             gpui_base::test_support::find(
                 window,
                 &[],

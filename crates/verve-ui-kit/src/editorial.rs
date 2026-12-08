@@ -17,6 +17,7 @@ use gpui::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
+use gpui_base::{Scrollbar, ScrollbarHandle, ScrollbarMode, ScrollbarPlacement};
 use gpui_material::foundation::{animate, current_material_theme};
 use gpui_material::theme::{
     ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpec,
@@ -1315,6 +1316,7 @@ pub struct WavyQuotaBar {
     tone: SemanticTone,
     wavelength: Pixels,
     wave_speed: Option<Pixels>,
+    animate_wave: bool,
 }
 
 impl WavyQuotaBar {
@@ -1327,13 +1329,14 @@ impl WavyQuotaBar {
             tone: SemanticTone::Default,
             wavelength: px(28.0),
             wave_speed: None,
+            animate_wave: false,
         }
     }
 
     /// Switches to determinate mode with progress fraction in `0.0..=1.0`.
     ///
-    /// Determinate bars default to a static wavy crest (`0px/s`, zero idle repaints) unless
-    /// [`Self::wave_speed`] is explicitly set for an active transfer.
+    /// Determinate bars default to a static wavy crest (`0fps`, zero idle repaints) unless
+    /// [`Self::animate_wave`] or [`Self::wave_speed`] is explicitly enabled.
     pub fn value(mut self, value: f32) -> Self {
         self.value = Some(if value.is_nan() {
             0.0
@@ -1355,10 +1358,22 @@ impl WavyQuotaBar {
         self
     }
 
+    /// Opts determinate wavy bars into gentle continuous wave travel (`12px/s` when
+    /// [`Self::wave_speed`] is not explicitly set).
+    ///
+    /// Defaults to `false` so inactive items remain static at `0fps`. `gpui-material`
+    /// automatically pauses wave motion when the window is inactive/hidden or
+    /// `cx.reduce_motion()` is enabled.
+    pub fn animate_wave(mut self, animate: bool) -> Self {
+        self.animate_wave = animate;
+        self
+    }
+
     /// Explicitly overrides the wave travel speed in logical pixels per second.
     ///
-    /// Defaults to `0px/s` when determinate ([`Self::value`] set) to maintain `0fps` idle
-    /// hygiene, and `18px/s` when indeterminate.
+    /// Defaults to static (`0fps`) when determinate ([`Self::value`] set and [`Self::animate_wave`]
+    /// is `false`), `12px/s` when determinate with [`Self::animate_wave`] enabled, and `18px/s`
+    /// when indeterminate.
     pub fn wave_speed(mut self, speed: Pixels) -> Self {
         self.wave_speed = Some(speed);
         self
@@ -1374,8 +1389,10 @@ impl RenderOnce for WavyQuotaBar {
             .wave_amplitude_by(|p| if p > 0.03 && p < 0.98 { 1.0 } else { 0.0 });
         if let Some(speed) = self.wave_speed {
             progress = progress.wave_speed(speed);
+        } else if self.animate_wave {
+            progress = progress.wave_speed(px(12.0)).animate_determinate_wave(true);
         } else {
-            // Native 0.5.0 determinate wavy progress stays static (0fps) at rest while
+            // Native determinate wavy progress stays static (0fps) at rest while
             // indeterminate mode travels smoothly at 18px/s.
             progress = progress
                 .wave_speed(px(18.0))
@@ -2381,5 +2398,121 @@ impl RenderOnce for AnimatedChevron {
                     .color_override(color)
                     .rotate(Radians(angle)),
             )
+    }
+}
+
+// ============================================================================
+// OverlayScrollbar (M3 Expressive Interactive Thin Pill Overlay Scrollbar)
+// ============================================================================
+
+/// Material 3 Expressive overlay scrollbar wrapping interactive, draggable
+/// [`gpui_base::Scrollbar`] with zero layout width impact, thin rounded-pill styling,
+/// auto-hide on idle ([`ScrollbarMode::Scrolling`]), and smooth hover/drag width expansion.
+///
+/// Mount as a sibling after the scrollable viewport inside the same `relative()` parent.
+/// Works with [`gpui::ScrollHandle`], [`gpui::UniformListScrollHandle`],
+/// [`gpui_base::VirtualListScrollHandle`], and [`gpui::ListState`].
+#[derive(IntoElement)]
+pub struct OverlayScrollbar {
+    inner: Scrollbar,
+    mode: ScrollbarMode,
+}
+
+impl OverlayScrollbar {
+    /// Creates a vertical right-edge Material 3 Expressive overlay scrollbar bound to `scroll_handle`.
+    #[track_caller]
+    pub fn vertical<H: ScrollbarHandle + Clone>(scroll_handle: &H) -> Self {
+        Self {
+            inner: Scrollbar::vertical(scroll_handle),
+            mode: ScrollbarMode::Scrolling,
+        }
+    }
+
+    /// Creates a horizontal bottom-edge Material 3 Expressive overlay scrollbar bound to `scroll_handle`.
+    #[track_caller]
+    pub fn horizontal<H: ScrollbarHandle + Clone>(scroll_handle: &H) -> Self {
+        Self {
+            inner: Scrollbar::horizontal(scroll_handle),
+            mode: ScrollbarMode::Scrolling,
+        }
+    }
+
+    /// Creates a dual-axis Material 3 Expressive overlay scrollbar bound to `scroll_handle`.
+    #[track_caller]
+    pub fn both<H: ScrollbarHandle + Clone>(scroll_handle: &H) -> Self {
+        Self {
+            inner: Scrollbar::new(scroll_handle),
+            mode: ScrollbarMode::Scrolling,
+        }
+    }
+
+    /// Assigns a stable [`ElementId`] (defaults to `Location::caller()`).
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.inner = self.inner.id(id);
+        self
+    }
+
+    /// Overrides the visibility mode (defaults to [`ScrollbarMode::Scrolling`]).
+    pub fn mode(mut self, mode: ScrollbarMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Overrides edge placement (defaults to [`ScrollbarPlacement::BottomRight`]).
+    pub fn placement(mut self, placement: ScrollbarPlacement) -> Self {
+        self.inner = self.inner.placement(placement);
+        self
+    }
+
+    /// Uses the scrollbar element's own layout bounds as its viewport instead of the
+    /// underlying scroll handle's bounds.
+    pub fn viewport_from_layout(mut self) -> Self {
+        self.inner = self.inner.viewport_from_layout();
+        self
+    }
+}
+
+impl RenderOnce for OverlayScrollbar {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
+        let thumb_rest =
+            tokens
+                .on_surface_variant
+                .opacity(if tokens.is_dark { 0.44 } else { 0.36 });
+        let thumb_hover =
+            tokens
+                .on_surface_variant
+                .opacity(if tokens.is_dark { 0.70 } else { 0.62 });
+        let thumb_active = tokens
+            .primary
+            .opacity(if tokens.is_dark { 0.88 } else { 0.80 });
+
+        self.inner.mode(self.mode).styles(move |styles| {
+            styles
+                .track(|t| t.bg(gpui::transparent_black()).width(px(12.0)))
+                .track_hover(|t| t.bg(gpui::transparent_black()).width(px(12.0)))
+                .track_active(|t| t.bg(gpui::transparent_black()).width(px(12.0)))
+                .thumb(|t| {
+                    t.bg(thumb_rest)
+                        .width(px(5.0))
+                        .inset(px(3.0))
+                        .radius(px(999.0))
+                        .min_length(px(32.0))
+                })
+                .thumb_hover(|t| {
+                    t.bg(thumb_hover)
+                        .width(px(7.0))
+                        .inset(px(2.5))
+                        .radius(px(999.0))
+                        .min_length(px(32.0))
+                })
+                .thumb_active(|t| {
+                    t.bg(thumb_active)
+                        .width(px(8.0))
+                        .inset(px(2.0))
+                        .radius(px(999.0))
+                        .min_length(px(32.0))
+                })
+        })
     }
 }

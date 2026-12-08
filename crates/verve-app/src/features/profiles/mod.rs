@@ -26,7 +26,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileSource, ProfileUsage};
 use verve_core::{DomainKind, OverrideTarget, ProfilesSlice, parse_deep_link_import_url};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, PageCanvas, SegmentedGroup, theme_tokens,
+    DockDivider, EmptyCanvas, FloatingActionDock, OverlayScrollbar, PageCanvas, SegmentedGroup,
+    theme_tokens,
 };
 
 pub use editor_sheet::{
@@ -1077,6 +1078,7 @@ impl Render for ProfilesView {
                     .track_scroll(&self.scroll)
                     .child(canvas),
             )
+            .child(OverlayScrollbar::vertical(&self.scroll).id("profiles-scrollbar"))
             .child(floating_dock)
     }
 }

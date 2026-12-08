@@ -63,12 +63,21 @@ fn health_indicator_reflects_recovery_and_geo_download() {
 
     let running = RuntimeSlice {
         kernel_running: true,
+        mixed_port: 7897,
         ..RuntimeSlice::default()
     };
-    assert_eq!(
-        resolve_health_indicator(&running).0,
-        KernelHealthState::Running
-    );
+    let (state, label) = resolve_health_indicator(&running);
+    assert_eq!(state, KernelHealthState::Running);
+    assert_eq!(label, "Running");
+    assert!(!label.contains("7897"));
+
+    apply_locale("zh-CN");
+    let (zh_state, zh_label) = resolve_health_indicator(&running);
+    assert_eq!(zh_state, KernelHealthState::Running);
+    assert_eq!(zh_label, "内核运行中");
+    assert!(!zh_label.contains("7897"));
+
+    apply_locale("en-US");
     assert_eq!(
         resolve_health_indicator(&RuntimeSlice::default()).0,
         KernelHealthState::Stopped

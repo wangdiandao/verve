@@ -41,7 +41,7 @@ shell:
     restore: "还原"
     close: "关闭"
   health:
-    running: "内核运行中 · :%{port}"
+    running: "内核运行中"
     stopped: "内核未运行"
     fault: "内核异常"
     repair_needed: "服务需修复"

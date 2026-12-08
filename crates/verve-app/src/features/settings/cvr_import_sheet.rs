@@ -16,8 +16,8 @@ use verve_core::{
     CvrImportNote, CvrImportPart, CvrImportPlan, CvrImportReport, default_cvr_data_dir,
 };
 use verve_ui_kit::{
-    EditorialHeader, EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
-    SheetFooter, TonalPill, TonalPillTone, theme_tokens,
+    EditorialHeader, EmptyCanvas, MorphLoader, OverlayScrollbar, SegmentedGroup, SegmentedRow,
+    SheetBody, SheetFooter, TonalPill, TonalPillTone, theme_tokens,
 };
 
 use super::validators::open_path_or_url_in_os;
@@ -502,12 +502,19 @@ impl Render for CvrImportSheet {
             .gap(px(12.0))
             .child(
                 div()
-                    .id("cvr-import-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(body),
+                    .w_full()
+                    .child(
+                        div()
+                            .id("cvr-import-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(body),
+                    )
+                    .child(OverlayScrollbar::vertical(&self.scroll).id("cvr-import-scrollbar")),
             )
             .child(SheetFooter::new().child(apply_btn))
     }
