@@ -271,7 +271,7 @@ flowchart LR
 
 - **默认本地管道控制面**：优先使用 Mihomo `external-controller-pipe`（Windows Named Pipe）或 `external-controller-unix`（Unix Domain Socket）进行 REST 与 WebSocket 通信，解耦重载超时（`DEFAULT_RELOAD_TIMEOUT`）并内置瞬态重试退避，避免本地端口冲突与未授权访问；仅在用户显式启用外部控制时监听 TCP 并强制高熵 Secret。
 - **单一遥测中枢 (`TelemetryHub`)**：全局仅维持一套内核流连接，具备 WebSocket 空闲读超时与 `reconnect_all()` 唤醒/切网重连能力，按 `TelemetryLease` 引用计数按需启停 `Traffic`、`Memory`、`Connections`、`Logs` 四类流；后台完成速率差分、固定容量 `VecDeque` 环形缓冲管理、过滤与排序，UI 线程零重计算。`Logs` 流按配置的 `log_level` 订阅（`/logs?level=<level>`，经 `ProxyKernel::set_log_level` 下发，设置变更时通过 `TelemetryHub::reconnect(Logs)` 重连），不再固定订阅 `debug`；无法解析的遥测帧会被跳过，不会中断整条流。
-- **流式延迟测试**：单节点、整组与全部分组测速均在协调器主循环之外执行，最多同时进行 32 个探测。策略组使用自身的 `testUrl`（Mihomo 策略组 `url` 选项，映射为 `ProxyGroup::test_url`；与 Mihomo 自带面板的约定一致，Mihomo 内置默认值 `https://www.gstatic.com/generate_204` 视为未设置），未设置时使用设置中的默认测速 URL；全部测速时每个节点只测一次，使用包含该节点的第一个可见策略组的 URL。探测结果完成即回传协调器，按 250 ms 合并，写入 `state.db` 并发布到 `ProxiesSlice::nodes`；`ProxiesSlice::delay_testing` 列出正在探测的节点。清空代理切片（内核停止、崩溃、删除配置）会丢弃进行中的批次，其失败结果不会覆盖已缓存的延迟。批次结束后重新拉取拓扑，使自动策略组显示其新选中的节点。
+- **流式延迟测试**：单节点、整组与全部分组测速均在协调器主循环之外执行，最多同时进行 12 个探测；批量测速的首批并发槽位按每槽 25 ms 轻量错峰启动，以减少本地上行与 NAT 瞬时拥塞，并在探测超时时短退避重试一次。策略组使用自身的 `testUrl`（Mihomo 策略组 `url` 选项，映射为 `ProxyGroup::test_url`；与 Mihomo 自带面板的约定一致，Mihomo 内置默认值 `https://www.gstatic.com/generate_204` 视为未设置），未设置时使用设置中的默认测速 URL；全部测速时每个节点只测一次，使用包含该节点的第一个可见策略组的 URL。探测结果完成即回传协调器，按 250 ms 合并，写入 `state.db` 并发布到 `ProxiesSlice::nodes`；`ProxiesSlice::delay_testing` 列出正在探测的节点。清空代理切片（内核停止、崩溃、删除配置）会丢弃进行中的批次，其失败结果不会覆盖已缓存的延迟。批次结束后重新拉取拓扑，使自动策略组显示其新选中的节点。
 
 ### 5.4 特权守护进程与安全 IPC (`verve-service` & `verve-protocol`)
 

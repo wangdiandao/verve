@@ -1,8 +1,9 @@
 //! Headless tests for streaming latency tests: per-node progress while a batch runs, group
 //! test URLs, one probe per node in test-all runs, and discarding batches when the kernel stops.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,10 @@ const AUTO_URL: &str = "https://cp.cloudflare.com/generate_204";
 struct MockState {
     topology: ProxyTopology,
     delays: Mutex<BTreeMap<String, Result<u16, String>>>,
+    scripted: Mutex<BTreeMap<String, VecDeque<Result<u16, KernelError>>>>,
+    probe_sleep: Mutex<Option<Duration>>,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
     probes: Mutex<Vec<(String, String)>>,
     gated: Mutex<HashSet<String>>,
     release: Semaphore,
@@ -87,11 +92,73 @@ impl MockKernel {
             state: Arc::new(MockState {
                 topology: ProxyTopology { groups, nodes },
                 delays: Mutex::new(delays),
+                scripted: Mutex::new(BTreeMap::new()),
+                probe_sleep: Mutex::new(None),
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
                 probes: Mutex::new(Vec::new()),
                 gated: Mutex::new(HashSet::new()),
                 release: Semaphore::new(0),
             }),
         }
+    }
+
+    fn with_many_nodes(count: usize, probe_sleep: Duration) -> Self {
+        let names: Vec<String> = (0..count).map(|i| format!("node-{i:02}")).collect();
+        let groups = vec![ProxyGroup {
+            name: "Large".into(),
+            kind: ProxyGroupKind::Select,
+            now: names.first().cloned(),
+            fixed: None,
+            all: names.clone(),
+            hidden: false,
+            test_url: None,
+        }];
+        let nodes = names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    ProxyNode {
+                        name: name.clone(),
+                        protocol: "vless".into(),
+                        udp: true,
+                        latest_delay_ms: None,
+                        alive: true,
+                    },
+                )
+            })
+            .collect();
+        let delays = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), Ok(20 + u16::try_from(i).unwrap_or(0))))
+            .collect();
+        Self {
+            state: Arc::new(MockState {
+                topology: ProxyTopology { groups, nodes },
+                delays: Mutex::new(delays),
+                scripted: Mutex::new(BTreeMap::new()),
+                probe_sleep: Mutex::new(Some(probe_sleep)),
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
+                probes: Mutex::new(Vec::new()),
+                gated: Mutex::new(HashSet::new()),
+                release: Semaphore::new(0),
+            }),
+        }
+    }
+
+    fn script_outcomes(&self, node: &str, outcomes: Vec<Result<u16, KernelError>>) {
+        self.state
+            .scripted
+            .lock()
+            .unwrap()
+            .insert(node.to_owned(), outcomes.into());
+    }
+
+    fn peak_in_flight(&self) -> usize {
+        self.state.peak_in_flight.load(Ordering::SeqCst)
     }
 
     /// Holds probes of `node` until [`Self::release`] is called.
@@ -143,11 +210,27 @@ impl ProxyKernel for MockKernel {
         url: &str,
         _timeout: Duration,
     ) -> Result<u16, KernelError> {
+        let active = self.state.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.state
+            .peak_in_flight
+            .fetch_max(active, Ordering::SeqCst);
+        struct InFlightGuard<'a>(&'a AtomicUsize);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _guard = InFlightGuard(&self.state.in_flight);
+
         self.state
             .probes
             .lock()
             .unwrap()
             .push((name.to_owned(), url.to_owned()));
+        let probe_sleep = *self.state.probe_sleep.lock().unwrap();
+        if let Some(sleep) = probe_sleep {
+            tokio::time::sleep(sleep).await;
+        }
         let gated = self.state.gated.lock().unwrap().contains(name);
         if gated {
             self.state
@@ -156,6 +239,16 @@ impl ProxyKernel for MockKernel {
                 .await
                 .expect("release semaphore open")
                 .forget();
+        }
+        if let Some(next) = self
+            .state
+            .scripted
+            .lock()
+            .unwrap()
+            .get_mut(name)
+            .and_then(VecDeque::pop_front)
+        {
+            return next;
         }
         match self.state.delays.lock().unwrap().get(name) {
             Some(Ok(ms)) => Ok(*ms),
@@ -375,6 +468,87 @@ async fn stopping_the_kernel_discards_results_of_running_tests() {
 
     handle.bus().refresh_proxies().await.expect("refresh");
     assert_eq!(delay_of(&handle.snapshot(), "jp"), Some(72));
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn timeout_probe_retries_once_and_non_timeout_errors_do_not_retry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = MockKernel::new();
+    kernel.script_outcomes("hk", vec![Err(KernelError::Timeout), Ok(41)]);
+    kernel.script_outcomes(
+        "jp",
+        vec![
+            Err(KernelError::Protocol(
+                "mihomo API GET /proxies/jp/delay failed with 504 Gateway Timeout: timeout".into(),
+            )),
+            Ok(63),
+        ],
+    );
+    kernel.script_outcomes(
+        "sg",
+        vec![
+            Err(KernelError::Protocol(
+                "mihomo API GET /proxies/sg/delay failed with 503 Service Unavailable: refused"
+                    .into(),
+            )),
+            Ok(99),
+        ],
+    );
+    let mut handle = spawn(dir.path(), &kernel, "delay-timeout-retry");
+    handle.bus().refresh_proxies().await.expect("refresh");
+
+    let hk = handle
+        .bus()
+        .test_delay("hk", DEFAULT_URL, Duration::from_secs(5))
+        .await
+        .expect("timed-out probe recovers on retry");
+    assert_eq!(hk, 41);
+
+    let jp = handle
+        .bus()
+        .test_delay("jp", DEFAULT_URL, Duration::from_secs(5))
+        .await
+        .expect("504 gateway timeout recovers on retry");
+    assert_eq!(jp, 63);
+
+    let sg_err = handle
+        .bus()
+        .test_delay("sg", DEFAULT_URL, Duration::from_secs(5))
+        .await
+        .expect_err("non-timeout 503 error must not retry");
+    assert!(sg_err.to_string().contains("503"), "{sg_err}");
+
+    let probes = kernel.take_probes();
+    let count_of = |name: &str| probes.iter().filter(|(n, _)| n == name).count();
+    assert_eq!(count_of("hk"), 2);
+    assert_eq!(count_of("jp"), 2);
+    assert_eq!(count_of("sg"), 1);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_delay_test_respects_concurrency_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = MockKernel::with_many_nodes(24, Duration::from_millis(80));
+    let mut handle = spawn(dir.path(), &kernel, "delay-concurrency-cap");
+    handle.bus().refresh_proxies().await.expect("refresh");
+
+    let results = handle
+        .bus()
+        .test_group_delay("Large", DEFAULT_URL, Duration::from_secs(5))
+        .await
+        .expect("large batch succeeds");
+    assert_eq!(results.len(), 24);
+    assert!(results.values().all(Option::is_some));
+
+    let peak = kernel.peak_in_flight();
+    assert!(
+        (2..=12).contains(&peak),
+        "expected concurrent probes capped at 12, saw peak {peak}"
+    );
 
     handle.shutdown().await.unwrap();
 }

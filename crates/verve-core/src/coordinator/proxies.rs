@@ -15,7 +15,21 @@ use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs, send_repl
 use crate::error::CoreError;
 
 /// Latency probes in flight per test batch.
-const MAX_CONCURRENT_DELAY_TESTS: usize = 32;
+///
+/// Kept moderate (12 instead of 32) to prevent burst congestion on weak links,
+/// NAT tables, and local IPC pipes while keeping large-group tests snappy.
+const MAX_CONCURRENT_DELAY_TESTS: usize = 12;
+
+/// Per-slot launch stagger applied across the opening wave of a multi-node batch
+/// (`idx * 25 ms` for the first `MAX_CONCURRENT_DELAY_TESTS` targets) so probes do
+/// not hit the kernel and uplink in a single millisecond burst.
+const BATCH_PROBE_STAGGER_STEP: Duration = Duration::from_millis(25);
+
+/// Maximum retries for a single probe when it fails with a timeout error.
+const MAX_DELAY_TIMEOUT_RETRIES: usize = 1;
+
+/// Short pause before retrying a timed-out probe.
+const DELAY_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// How often a running latency test publishes the results that arrived since the last update.
 const DELAY_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -662,6 +676,58 @@ fn probe_delay(outcome: &Result<u16, KernelError>) -> Option<u16> {
     }
 }
 
+/// Returns `true` when `err` indicates a probe timeout (either local IPC/request timeout or
+/// Mihomo's `504 Gateway Timeout` / timeout message) that warrants a single retry.
+fn is_timeout_delay_error(err: &KernelError) -> bool {
+    match err {
+        KernelError::Timeout => true,
+        KernelError::Protocol(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("504") || lower.contains("timeout") || lower.contains("timed out")
+        }
+        _ => false,
+    }
+}
+
+/// Runs a single node probe with optional opening-wave stagger and one retry on timeout.
+async fn probe_node_with_retry<K: ProxyKernel>(
+    kernel: &K,
+    cancel: &tokio_util::sync::CancellationToken,
+    node: &str,
+    url: &str,
+    timeout: Duration,
+    stagger: Duration,
+) -> Result<u16, KernelError> {
+    if !stagger.is_zero() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(KernelError::Timeout),
+            () = tokio::time::sleep(stagger) => {}
+        }
+    }
+
+    let mut attempt = 0usize;
+    loop {
+        let outcome = kernel.test_delay(node, url, timeout).await;
+        match outcome {
+            Ok(delay) => return Ok(delay),
+            Err(err)
+                if attempt < MAX_DELAY_TIMEOUT_RETRIES
+                    && is_timeout_delay_error(&err)
+                    && !cancel.is_cancelled() =>
+            {
+                attempt += 1;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(err),
+                    () = tokio::time::sleep(DELAY_RETRY_BACKOFF) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 async fn run_delay_test<K: ProxyKernel>(
     kernel: Arc<K>,
     tx: tokio::sync::mpsc::UnboundedSender<InternalEvent>,
@@ -688,11 +754,19 @@ async fn run_delay_test<K: ProxyKernel>(
     let nodes = targets.iter().map(|(node, _)| node.clone()).collect();
     let _ = tx.send(InternalEvent::DelayStarted { batch, nodes });
 
-    let mut probes = stream::iter(targets)
-        .map(|(node, url)| {
+    let is_batch = targets.len() > 1;
+    let mut probes = stream::iter(targets.into_iter().enumerate())
+        .map(|(idx, (node, url))| {
             let kernel = Arc::clone(&kernel);
+            let cancel = cancel.clone();
+            let stagger = if is_batch && idx < MAX_CONCURRENT_DELAY_TESTS {
+                BATCH_PROBE_STAGGER_STEP.saturating_mul(u32::try_from(idx).unwrap_or(u32::MAX))
+            } else {
+                Duration::ZERO
+            };
             async move {
-                let outcome = kernel.test_delay(&node, &url, timeout).await;
+                let outcome =
+                    probe_node_with_retry(&*kernel, &cancel, &node, &url, timeout, stagger).await;
                 (node, outcome)
             }
         })
