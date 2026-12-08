@@ -9,17 +9,16 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::ServiceStatus;
-use verve_core::kernel::ProxyMode;
 use verve_ui_kit::{
-    ChartWindow, LatencyBadge, MorphLoader, TonalPill, TonalPillTone, TrafficChart,
-    TrafficDataPoint, format_bytes, theme_tokens,
+    ChartWindow, MorphLoader, TonalPill, TonalPillTone, TrafficChart, TrafficDataPoint,
+    format_bytes, theme_tokens,
 };
 
 use crate::shell::nav::symbol_icon;
 
 use super::{
     OverviewSnapshot, OverviewView, format_exit_ip_summary, format_kernel_uptime,
-    select_primary_proxy_group, split_throughput_value_unit, style_editorial_chip,
+    split_throughput_value_unit, style_editorial_chip,
 };
 
 impl OverviewView {
@@ -29,7 +28,6 @@ impl OverviewView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let runtime = snapshot.runtime;
-        let proxies = snapshot.proxies;
         let telemetry = snapshot.telemetry;
         let settings = snapshot.settings;
         let now_unix_secs = snapshot.now_unix_secs;
@@ -119,24 +117,6 @@ impl OverviewView {
         let (down_val, down_unit) = split_throughput_value_unit(telemetry.download_bps);
         let (up_val, up_unit) = split_throughput_value_unit(telemetry.upload_bps);
 
-        let primary_group = select_primary_proxy_group(&proxies.groups, runtime.proxy_mode);
-        let active_node_latency = if runtime.proxy_mode != ProxyMode::Direct {
-            primary_group.map(|group| {
-                let delay = group
-                    .now
-                    .as_ref()
-                    .and_then(|node| proxies.nodes.get(node))
-                    .and_then(|meta| meta.latest_delay_ms);
-                let testing = group
-                    .now
-                    .as_ref()
-                    .is_some_and(|node| proxies.delay_testing.contains(node));
-                LatencyBadge::new(delay).testing(testing)
-            })
-        } else {
-            None
-        };
-
         let ram_pill = TonalPill::new(
             rust_i18n::t!(
                 "shell.telemetry.ram",
@@ -145,17 +125,14 @@ impl OverviewView {
             .into_owned(),
         );
 
-        let mut right_hero_pills = div()
+        let right_hero_pills = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .pb(px(6.0));
-        if let Some(badge) = active_node_latency {
-            right_hero_pills = right_hero_pills.child(badge);
-        }
-        right_hero_pills = right_hero_pills.child(ram_pill);
+            .pb(px(6.0))
+            .child(ram_pill);
 
         let hero_throughput_row = div()
             .w_full()

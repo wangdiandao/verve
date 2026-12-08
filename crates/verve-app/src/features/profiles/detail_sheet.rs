@@ -3,24 +3,56 @@
 //! and animated `WavyQuotaBar` progress.
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div, px,
+    ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+    Subscription, Window, div, px,
 };
-use gpui_material::Text;
 use gpui_material::theme::ColorRole;
-use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
+use gpui_material::{ControlSize, IconButton, Text, Tooltip};
+use gpui_material_symbols::Symbol;
+use verve_core::DomainKind;
+use verve_core::config::{ProfileEntry, ProfileSource};
 use verve_ui_kit::{
     SegmentedGroup, SegmentedRow, SheetBody, TonalPill, TonalPillTone, WavyQuotaBar, format_bytes,
     format_unix_date, format_unix_datetime, theme_tokens,
 };
 
+use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::features::profile_metrics::current_unix_secs;
+use crate::shell::nav::symbol_icon;
 
-use super::{ExpirationStatus, classify_expiration, compute_quota_fraction, quota_tone};
+use super::{
+    ExpirationStatus, classify_expiration, compute_quota_fraction, quota_tone,
+    redact_subscription_url,
+};
 
 pub(super) struct ProfileDetailSheet {
-    pub(super) entry: ProfileEntry,
-    pub(super) usage: Option<ProfileUsage>,
-    pub(super) active: bool,
+    profile_id: String,
+    fallback_entry: ProfileEntry,
+    store: Entity<UiStore>,
+    commands: CommandDispatcher,
+    _store_sub: Subscription,
+}
+
+impl ProfileDetailSheet {
+    pub(super) fn new(
+        entry: ProfileEntry,
+        store: Entity<UiStore>,
+        commands: CommandDispatcher,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+            if matches!(ev.0, DomainKind::Profiles) {
+                cx.notify();
+            }
+        });
+        Self {
+            profile_id: entry.id.clone(),
+            fallback_entry: entry,
+            store,
+            commands,
+            _store_sub: store_sub,
+        }
+    }
 }
 
 fn detail_row(label: String, value: impl IntoElement) -> SegmentedRow {
@@ -43,28 +75,96 @@ impl Render for ProfileDetailSheet {
         let tokens = theme_tokens(cx);
         let now_unix = current_unix_secs();
 
-        let source_label = match &self.entry.source {
-            ProfileSource::Local => rust_i18n::t!("profiles.sheet.source_local").into_owned(),
+        let (entry, usage, active) = {
+            let profiles = self.store.read(cx).profiles();
+            let entry = profiles
+                .profiles
+                .iter()
+                .find(|p| p.id == self.profile_id)
+                .cloned()
+                .unwrap_or_else(|| self.fallback_entry.clone());
+            let usage = profiles.usages.get(&entry.id).cloned();
+            let active = profiles.active_profile_id.as_deref() == Some(entry.id.as_str());
+            (entry, usage, active)
+        };
+
+        let (source_label, raw_remote_url) = match &entry.source {
+            ProfileSource::Local => (
+                rust_i18n::t!("profiles.sheet.source_local").into_owned(),
+                None,
+            ),
             ProfileSource::Remote {
                 url,
                 update_interval_mins,
                 ..
-            } => rust_i18n::t!(
-                "profiles.sheet.source_remote",
-                url = url,
-                mins = update_interval_mins.unwrap_or(0)
-            )
-            .into_owned(),
+            } => {
+                let redacted_url = redact_subscription_url(url);
+                let label = match update_interval_mins.filter(|&m| m > 0) {
+                    Some(mins) => rust_i18n::t!(
+                        "profiles.sheet.source_remote",
+                        url = redacted_url,
+                        mins = mins
+                    )
+                    .into_owned(),
+                    None => {
+                        rust_i18n::t!("profiles.sheet.source_remote_manual", url = redacted_url)
+                            .into_owned()
+                    }
+                };
+                (label, Some(url.clone()))
+            }
         };
 
         let none_label = rust_i18n::t!("common.none").into_owned();
-        let status_pill = if self.active {
+        let status_pill = if active {
             TonalPill::new(rust_i18n::t!("profiles.status.active").into_owned())
                 .tone(TonalPillTone::Success)
                 .leading_dot(true)
         } else {
             TonalPill::new(rust_i18n::t!("profiles.status.inactive").into_owned())
                 .tone(TonalPillTone::Neutral)
+        };
+
+        let source_value = if let Some(remote_url) = raw_remote_url {
+            let copy_cmds = self.commands.clone();
+            let copy_label = rust_i18n::t!("profiles.copy_url_btn").into_owned();
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Text::body_medium(source_label)
+                            .wrap()
+                            .max_lines(2)
+                            .color(ColorRole::OnSurface),
+                    ),
+                )
+                .child(Tooltip::plain(
+                    "profile-detail-copy-url-tip",
+                    IconButton::new(
+                        "profile-detail-copy-url",
+                        copy_label.clone(),
+                        symbol_icon(Symbol::CONTENT_COPY),
+                    )
+                    .size(ControlSize::ExtraSmall)
+                    .on_activate(move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(remote_url.clone()));
+                        copy_cmds
+                            .notify_info(rust_i18n::t!("profiles.copy_url_toast").into_owned());
+                    }),
+                    copy_label,
+                ))
+                .into_any_element()
+        } else {
+            Text::body_medium(source_label)
+                .wrap()
+                .max_lines(2)
+                .color(ColorRole::OnSurface)
+                .into_any_element()
         };
 
         let info_group = SegmentedGroup::new()
@@ -91,27 +191,24 @@ impl Render for ProfileDetailSheet {
             )
             .row(detail_row(
                 rust_i18n::t!("profiles.sheet.profile_id").into_owned(),
-                Text::title_small(self.entry.id.clone())
+                Text::title_small(entry.id.clone())
                     .emphasized(true)
                     .color(ColorRole::OnSurface),
             ))
             .row(detail_row(
                 rust_i18n::t!("profiles.sheet.source").into_owned(),
-                Text::body_medium(source_label)
-                    .wrap()
-                    .max_lines(2)
-                    .color(ColorRole::OnSurface),
+                source_value,
             ))
             .row(detail_row(
                 rust_i18n::t!("profiles.sheet.yaml_file").into_owned(),
-                Text::title_small(self.entry.file_name.clone())
+                Text::title_small(entry.file_name.clone())
                     .emphasized(true)
                     .color(ColorRole::OnSurface),
             ))
             .row(detail_row(
                 rust_i18n::t!("profiles.sheet.merge_override").into_owned(),
                 Text::body_medium(
-                    self.entry
+                    entry
                         .merge_file_name
                         .clone()
                         .unwrap_or_else(|| none_label.clone()),
@@ -120,13 +217,13 @@ impl Render for ProfileDetailSheet {
             ))
             .row(detail_row(
                 rust_i18n::t!("profiles.sheet.script_override").into_owned(),
-                Text::body_medium(self.entry.script_file_name.clone().unwrap_or(none_label))
+                Text::body_medium(entry.script_file_name.clone().unwrap_or(none_label))
                     .color(ColorRole::OnSurface),
             ));
 
         let mut content = SheetBody::new().child(info_group);
 
-        if let Some(u) = self.usage.as_ref() {
+        if let Some(u) = usage.as_ref() {
             let used_bytes = u.upload_bytes.saturating_add(u.download_bytes);
             let quota_value = match u.total_bytes.filter(|&b| b > 0) {
                 Some(total) => format!("{} / {}", format_bytes(used_bytes), format_bytes(total)),
@@ -183,7 +280,7 @@ impl Render for ProfileDetailSheet {
                     )
                     .value(fraction)
                     .tone(quota_tone(fraction))
-                    .animate_wave(self.active),
+                    .animate_wave(active),
                 );
             }
 

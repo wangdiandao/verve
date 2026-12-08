@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    Render, Styled, Subscription, Window, div, px,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
@@ -198,6 +198,13 @@ impl NewLocalProfileSheet {
     /// Returns the current inline validation/IO error message, if any.
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()
+    }
+
+    /// Returns `true` when the user has entered unsaved profile details or modified the template.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        !self.name_input.read(cx).value().trim().is_empty()
+            || !self.file_path_input.read(cx).value().trim().is_empty()
+            || self.yaml_editor.read(cx).value().as_ref() != DEFAULT_LOCAL_YAML_TEMPLATE
     }
 
     /// Sets the profile name input text programmatically.
@@ -640,14 +647,16 @@ impl Render for NewLocalProfileSheet {
                     "local-profile-cancel-btn",
                     rust_i18n::t!("common.cancel").into_owned(),
                 )
+                .size(ControlSize::Small)
                 .variant(ButtonVariant::Text)
                 .disabled(self.importing)
                 .on_activate(move |window, cx| {
-                    cancel_shell.close_sheet(window, cx);
+                    cancel_shell.request_close_sheet(window, cx);
                 }),
             )
             .child(
                 Button::new("local-profile-submit-btn", submit_label.clone())
+                    .size(ControlSize::Small)
                     .variant(ButtonVariant::Filled)
                     .leading_icon(if self.importing {
                         MorphLoader::new("local-profile-submit-loader", submit_label)

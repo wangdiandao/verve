@@ -26,38 +26,46 @@ impl OverrideWorkbenchSheet {
         let scope_for_cb = self.scope.clone();
         let weak_tab = cx.weak_entity();
 
+        let tabs_disabled = self.busy;
         let options: Vec<ModeOption> = match &self.scope {
             OverrideWorkbenchScope::Profile { .. } => vec![
                 ModeOption::new(
                     OverrideWorkbenchTab::RawYaml.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_raw").into_owned(),
-                ),
+                )
+                .disabled(tabs_disabled),
                 ModeOption::new(
                     OverrideWorkbenchTab::Merge.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_merge").into_owned(),
-                ),
+                )
+                .disabled(tabs_disabled),
                 ModeOption::new(
                     OverrideWorkbenchTab::Script.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_script").into_owned(),
-                ),
+                )
+                .disabled(tabs_disabled),
                 ModeOption::new(
                     OverrideWorkbenchTab::RuntimePreview.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_runtime").into_owned(),
-                ),
+                )
+                .disabled(tabs_disabled),
             ],
             OverrideWorkbenchScope::Global => vec![
                 ModeOption::new(
                     OverrideWorkbenchTab::GlobalMerge.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_global_merge").into_owned(),
-                ),
+                )
+                .disabled(tabs_disabled),
                 ModeOption::new(
                     OverrideWorkbenchTab::GlobalScript.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_global_script").into_owned(),
-                ),
+                )
+                .disabled(tabs_disabled),
                 ModeOption::new(
                     OverrideWorkbenchTab::RuntimePreview.id_str(),
                     rust_i18n::t!("profiles.workbench.tab_runtime").into_owned(),
-                ),
+                )
+                .disabled(tabs_disabled),
             ],
         };
 

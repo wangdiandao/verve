@@ -481,6 +481,7 @@ impl Render for CvrImportSheet {
         let apply_label = rust_i18n::t!("settings.maintenance.cvr_import.apply_btn").into_owned();
         let apply_busy = self.applying;
         let apply_btn = Button::filled("cvr-import-apply", apply_label.clone())
+            .size(ControlSize::Small)
             .leading_icon(if apply_busy {
                 MorphLoader::new("cvr-import-apply-loader", apply_label)
                     .size(px(16.0))
@@ -598,10 +599,16 @@ pub fn part_summary(plan: &CvrImportPlan, part: CvrImportPart) -> String {
         CvrImportPart::GlobalOverrides => {
             let mut items = Vec::new();
             if plan.global_merge.is_some() {
-                items.push("Merge");
+                items.push(
+                    rust_i18n::t!("settings.maintenance.cvr_import.summary.global_merge")
+                        .into_owned(),
+                );
             }
             if plan.global_script.is_some() {
-                items.push("Script");
+                items.push(
+                    rust_i18n::t!("settings.maintenance.cvr_import.summary.global_script")
+                        .into_owned(),
+                );
             }
             items.join(" + ")
         }

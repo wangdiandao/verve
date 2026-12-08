@@ -6,7 +6,7 @@ use gpui_material::Tooltip;
 use gpui_material_symbols::Symbol;
 use verve_core::RuntimeSlice;
 use verve_core::kernel::ProxyMode;
-use verve_ui_kit::{HeroTogglePill, HeroToggleTone, ModeButtonGroup, ModeOption};
+use verve_ui_kit::{HeroTogglePill, HeroToggleTone, ModeButtonGroup, ModeOption, MorphLoader};
 
 use crate::shell::nav::symbol_icon_state;
 
@@ -33,7 +33,7 @@ impl OverviewView {
         let sysproxy_disabled = self.sysproxy_toggling || sysproxy_requires_kernel;
         let sysproxy_label = rust_i18n::t!("overview.system_proxy.title").into_owned();
         let sysproxy_status = if self.sysproxy_toggling {
-            "…".to_owned()
+            rust_i18n::t!("overview.toggle_switching").into_owned()
         } else if runtime.system_proxy_enabled && runtime.sysproxy_guard_paused {
             rust_i18n::t!("activity.paused_badge").into_owned()
         } else if runtime.system_proxy_enabled {
@@ -44,6 +44,16 @@ impl OverviewView {
             rust_i18n::t!("settings.external_controller.status_disabled").into_owned()
         };
 
+        let sysproxy_icon = if self.sysproxy_toggling {
+            MorphLoader::new("overview-sysproxy-loader", sysproxy_label.clone())
+                .size(px(20.0))
+                .into_any_element()
+        } else {
+            symbol_icon_state(Symbol::SHIELD, runtime.system_proxy_enabled)
+                .size(px(22.0))
+                .into_any_element()
+        };
+
         let sysproxy_view = cx.weak_entity();
         let sysproxy_switch = HeroTogglePill::new(
             "overview-system-proxy",
@@ -51,7 +61,7 @@ impl OverviewView {
             runtime.system_proxy_enabled,
         )
         .tone(HeroToggleTone::Primary)
-        .icon(symbol_icon_state(Symbol::SHIELD, runtime.system_proxy_enabled).size(px(22.0)))
+        .icon(sysproxy_icon)
         .status_label(sysproxy_status)
         .disabled(sysproxy_disabled)
         .on_change(move |enabled, window, cx| {
@@ -80,7 +90,7 @@ impl OverviewView {
         let tun_disabled = self.tun_toggling;
         let tun_label = rust_i18n::t!("overview.tun.title").into_owned();
         let tun_status = if self.tun_toggling {
-            "…".to_owned()
+            rust_i18n::t!("overview.toggle_switching").into_owned()
         } else if runtime.tun_enabled {
             format_tun_stack_badge(&settings.syncable.tun.stack)
         } else if runtime.service_needs_repair {
@@ -89,10 +99,20 @@ impl OverviewView {
             rust_i18n::t!("settings.external_controller.status_disabled").into_owned()
         };
 
+        let tun_icon = if self.tun_toggling {
+            MorphLoader::new("overview-tun-loader", tun_label.clone())
+                .size(px(20.0))
+                .into_any_element()
+        } else {
+            symbol_icon_state(Symbol::ROUTER, runtime.tun_enabled)
+                .size(px(22.0))
+                .into_any_element()
+        };
+
         let tun_view = cx.weak_entity();
         let tun_switch = HeroTogglePill::new("overview-tun-mode", tun_label, runtime.tun_enabled)
             .tone(HeroToggleTone::Primary)
-            .icon(symbol_icon_state(Symbol::ROUTER, runtime.tun_enabled).size(px(22.0)))
+            .icon(tun_icon)
             .status_label(tun_status)
             .disabled(tun_disabled)
             .on_change(move |enabled, window, cx| {

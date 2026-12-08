@@ -3,18 +3,19 @@
 //! disclosure for advanced network options.
 
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
-    Button, ButtonVariant, Switch, Text, TextField, TextFieldColorOverrides, TextFieldColors,
-    TextFieldEvent, TextFieldState,
+    Button, ButtonVariant, ControlSize, Switch, Text, TextField, TextFieldColorOverrides,
+    TextFieldColors, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileEntry, ProfileSource};
 use verve_ui_kit::{
-    MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, theme_tokens,
+    AnimatedChevron, DisclosureReveal, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
+    SheetFooter, ThemeTokens, theme_tokens,
 };
 
 use super::is_valid_subscription_url;
@@ -217,6 +218,12 @@ pub struct ProfileMetaSheet {
     advanced_expanded: bool,
     user_agent_input: Entity<TextFieldState>,
     timeout_input: Entity<TextFieldState>,
+    initial_name: String,
+    initial_url: String,
+    initial_interval: String,
+    initial_use_proxy: bool,
+    initial_user_agent: String,
+    initial_timeout: String,
     saving: bool,
     error_message: Option<String>,
     _subs: Vec<Subscription>,
@@ -269,6 +276,7 @@ impl ProfileMetaSheet {
         let timeout_placeholder =
             rust_i18n::t!("profiles.meta_sheet.timeout_placeholder").into_owned();
 
+        let initial_name = entry.name.clone();
         let name_input = cx.new(|cx| {
             TextFieldState::new(window, cx)
                 .placeholder(name_placeholder)
@@ -277,22 +285,22 @@ impl ProfileMetaSheet {
         let url_input = cx.new(|cx| {
             TextFieldState::new(window, cx)
                 .placeholder(url_placeholder)
-                .default_value(init_url)
+                .default_value(init_url.clone())
         });
         let interval_input = cx.new(|cx| {
             TextFieldState::new(window, cx)
                 .placeholder(interval_placeholder)
-                .default_value(init_interval)
+                .default_value(init_interval.clone())
         });
         let user_agent_input = cx.new(|cx| {
             TextFieldState::new(window, cx)
                 .placeholder(ua_placeholder)
-                .default_value(init_ua)
+                .default_value(init_ua.clone())
         });
         let timeout_input = cx.new(|cx| {
             TextFieldState::new(window, cx)
                 .placeholder(timeout_placeholder)
-                .default_value(init_timeout)
+                .default_value(init_timeout.clone())
         });
 
         let mut subs = Vec::new();
@@ -334,6 +342,12 @@ impl ProfileMetaSheet {
             advanced_expanded: false,
             user_agent_input,
             timeout_input,
+            initial_name,
+            initial_url: init_url,
+            initial_interval: init_interval,
+            initial_use_proxy: init_use_proxy,
+            initial_user_agent: init_ua,
+            initial_timeout: init_timeout,
             saving: false,
             error_message: None,
             _subs: subs,
@@ -348,6 +362,21 @@ impl ProfileMetaSheet {
     /// Returns `true` while the async save request is in flight.
     pub const fn is_saving(&self) -> bool {
         self.saving
+    }
+
+    /// Returns `true` when the user has unsaved edits compared to the initial metadata values.
+    pub fn is_dirty(&self, cx: &App) -> bool {
+        if self.name_input.read(cx).value().as_ref() != self.initial_name.as_str() {
+            return true;
+        }
+        if !self.is_remote {
+            return false;
+        }
+        self.url_input.read(cx).value().as_ref() != self.initial_url.as_str()
+            || self.interval_input.read(cx).value().as_ref() != self.initial_interval.as_str()
+            || self.use_proxy != self.initial_use_proxy
+            || self.user_agent_input.read(cx).value().as_ref() != self.initial_user_agent.as_str()
+            || self.timeout_input.read(cx).value().as_ref() != self.initial_timeout.as_str()
     }
 
     /// Returns `true` when the collapsible Advanced section is expanded.
@@ -565,11 +594,6 @@ impl Render for ProfileMetaSheet {
             let weak_proxy = cx.weak_entity();
             let weak_adv = cx.weak_entity();
             let expanded = self.advanced_expanded;
-            let chevron = if expanded {
-                Symbol::EXPAND_MORE
-            } else {
-                Symbol::CHEVRON_RIGHT
-            };
             let use_proxy_label = rust_i18n::t!("profiles.meta_sheet.use_proxy_label").into_owned();
 
             let mut adv_content = div().w_full().flex().flex_col().gap(px(12.0)).child(
@@ -605,10 +629,9 @@ impl Render for ProfileMetaSheet {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .text_color(tokens.on_surface_variant)
-                            .child(symbol_icon(chevron).size(px(20.0))),
+                        AnimatedChevron::new("profile-meta-advanced-chevron", expanded)
+                            .size(px(20.0))
+                            .color(tokens.on_surface_variant),
                     ),
             );
 
@@ -616,7 +639,8 @@ impl Render for ProfileMetaSheet {
                 let ua_label = rust_i18n::t!("profiles.meta_sheet.user_agent_label").into_owned();
                 let timeout_label = rust_i18n::t!("profiles.meta_sheet.timeout_label").into_owned();
 
-                adv_content = adv_content.child(
+                adv_content = adv_content.child(DisclosureReveal::new(
+                    "profile-meta-advanced-reveal",
                     div()
                         .w_full()
                         .flex()
@@ -700,7 +724,7 @@ impl Render for ProfileMetaSheet {
                                     .clearable(true),
                                 ),
                         ),
-                );
+                ));
             }
 
             body = body.child(
@@ -723,14 +747,16 @@ impl Render for ProfileMetaSheet {
                     "profile-meta-cancel-btn",
                     rust_i18n::t!("common.cancel").into_owned(),
                 )
+                .size(ControlSize::Small)
                 .variant(ButtonVariant::Text)
                 .disabled(self.saving)
                 .on_activate(move |window, cx| {
-                    cancel_shell.close_sheet(window, cx);
+                    cancel_shell.request_close_sheet(window, cx);
                 }),
             )
             .child(
                 Button::new("profile-meta-save-btn", save_label.clone())
+                    .size(ControlSize::Small)
                     .variant(ButtonVariant::Filled)
                     .leading_icon(if self.saving {
                         MorphLoader::new("profile-meta-save-loader", save_label)
