@@ -8,15 +8,18 @@ use std::sync::{Arc, OnceLock};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, Global, Image, ImageFormat,
     InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
+use gpui_material::theme::CornerShape;
 use gpui_material::{
-    Banner, Button, Checkbox, CheckboxState, ControlSize, Icon, IconButton, IconName,
-    LinearProgress, SemanticTone, Text,
+    Banner, BannerColors, Button, Checkbox, CheckboxState, ControlSize, Icon, IconButton, IconName,
+    SemanticTone, Text,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::{DomainKind, UpdateCheckResult, UpdateStage};
-use verve_ui_kit::{TonalPill, TonalPillTone, format_bytes, theme_tokens};
+use verve_ui_kit::{
+    TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar, format_bytes, theme_tokens,
+};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
@@ -328,8 +331,9 @@ impl UpdateDialogView {
                         let frac = (*downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32;
                         let pct = (frac * 100.0).round() as u32;
                         (
-                            LinearProgress::new("verve-update-progress", "Download progress")
-                                .value(frac),
+                            WavyQuotaBar::new("verve-update-progress", "Download progress")
+                                .value(frac)
+                                .wave_speed(px(18.0)),
                             format!(
                                 "{} / {} ({pct}%)",
                                 format_bytes(*downloaded_bytes),
@@ -338,8 +342,8 @@ impl UpdateDialogView {
                         )
                     }
                     None => (
-                        LinearProgress::new("verve-update-progress", "Download progress")
-                            .indeterminate(),
+                        WavyQuotaBar::new("verve-update-progress", "Download progress")
+                            .wave_speed(px(18.0)),
                         format_bytes(*downloaded_bytes),
                     ),
                 };
@@ -382,7 +386,7 @@ impl UpdateDialogView {
                                     ),
                                 ),
                         )
-                        .child(div().w_full().h(px(6.0)).child(progress_bar))
+                        .child(div().w_full().child(progress_bar))
                         .into_any_element(),
                 )
             }
@@ -402,9 +406,12 @@ impl UpdateDialogView {
                         .emphasized(true)
                         .color_override(tokens.on_surface),
                     )
-                    .child(div().w_full().h(px(6.0)).child(
-                        LinearProgress::new("verve-update-verifying", "Verifying").indeterminate(),
-                    ))
+                    .child(
+                        div().w_full().child(
+                            WavyQuotaBar::new("verve-update-verifying", "Verifying")
+                                .wave_speed(px(18.0)),
+                        ),
+                    )
                     .into_any_element(),
             ),
             UpdateStage::ReadyToInstall { .. } => Some(
@@ -413,6 +420,15 @@ impl UpdateDialogView {
                     rust_i18n::t!("update_dialog.ready_banner").into_owned(),
                 )
                 .tone(SemanticTone::Success)
+                .shape(CornerShape::Radii([20.0; 4]))
+                .colors(BannerColors {
+                    container: Some(tokens.success_container),
+                    title: Some(tokens.on_success_container),
+                    message: Some(tokens.on_success_container),
+                    icon: Some(tokens.success),
+                    border: Some(gpui::transparent_black()),
+                    dismiss: Some(tokens.on_success_container),
+                })
                 .into_any_element(),
             ),
             UpdateStage::Installing => Some(
@@ -421,6 +437,15 @@ impl UpdateDialogView {
                     rust_i18n::t!("update_dialog.installing_banner").into_owned(),
                 )
                 .tone(SemanticTone::Info)
+                .shape(CornerShape::Radii([20.0; 4]))
+                .colors(BannerColors {
+                    container: Some(tokens.info_container),
+                    title: Some(tokens.on_info_container),
+                    message: Some(tokens.on_info_container),
+                    icon: Some(tokens.info),
+                    border: Some(gpui::transparent_black()),
+                    dismiss: Some(tokens.on_info_container),
+                })
                 .into_any_element(),
             ),
             UpdateStage::Failed { message } => {
@@ -436,7 +461,16 @@ impl UpdateDialogView {
                         .gap(px(8.0))
                         .child(
                             Banner::new("verve-update-error-banner", message.clone())
-                                .tone(SemanticTone::Danger),
+                                .tone(SemanticTone::Danger)
+                                .shape(CornerShape::Radii([20.0; 4]))
+                                .colors(BannerColors {
+                                    container: Some(tokens.error_container),
+                                    title: Some(tokens.on_error_container),
+                                    message: Some(tokens.on_error_container),
+                                    icon: Some(tokens.error),
+                                    border: Some(gpui::transparent_black()),
+                                    dismiss: Some(tokens.on_error_container),
+                                }),
                         )
                         .child(
                             div().flex().justify_end().child(
@@ -536,12 +570,7 @@ impl Render for UpdateDialogView {
                     .items_center()
                     .gap(px(12.0))
                     .min_w_0()
-                    .child(
-                        img(verve_brand_icon())
-                            .size(px(40.0))
-                            .rounded(px(10.0))
-                            .flex_none(),
-                    )
+                    .child(VerveLogoMark::new().size(px(40.0)))
                     .child(
                         div()
                             .flex()

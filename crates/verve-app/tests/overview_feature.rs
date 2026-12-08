@@ -451,8 +451,8 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     .expect("wide zh-CN draw must succeed");
     cx.run_until_parked();
 
-    // AppShell (1) + OverviewView (1) = 2 active Traffic telemetry leases.
-    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 2);
+    // OverviewView holds the single active Traffic telemetry lease (AppShell does not hold one).
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
 
     // Switch locale to en-US and redraw wide Overview.
     verve_app::i18n::apply_locale("en-US");
@@ -472,10 +472,10 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         cx,
         Duration::from_secs(2),
         "navigating away drops OverviewView Traffic lease",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 1,
+        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 0,
     );
 
-    // Navigate back to Overview: lease increments back to 2.
+    // Navigate back to Overview: lease increments back to 1.
     cx.update_window(wide_window.into(), |_, window, cx| {
         wide_shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
         let _ = window.draw(cx);
@@ -485,7 +485,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         cx,
         Duration::from_secs(2),
         "navigating back re-acquires OverviewView Traffic lease",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 2,
+        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 1,
     );
 
     // Release strong handle before closing window so GPUI drops AppShell + OverviewView cleanly.

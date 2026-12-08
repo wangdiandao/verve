@@ -469,7 +469,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         })
     });
 
-    // Open initial AppShell on Overview: Traffic stream must be active (AppShell + OverviewView = 2 leases).
+    // Open initial AppShell on Overview: Traffic stream must be active (OverviewView = 1 lease).
     let win1 = cx.update(|cx| {
         tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx))
             .expect("open first window")
@@ -481,7 +481,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 2);
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
     assert!(cx.read(|cx| tray.read(cx).menu_state().window_visible));
 
     // Close the window: AppShell + OverviewView must drop, releasing all TelemetryLeases (`ref_count == 0`),
@@ -584,7 +584,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         verve_core::kernel::ProxyMode::Global
     );
     drop(reopened_shell);
-    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 2);
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
 
     // Cleanly close and shut down coordinator.
     cx.update_window(win2.into(), |_, window, _| {
@@ -1499,6 +1499,49 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
         settings_pill_x > overview_pill_x + 100.0,
         "sliding active pill must move right from Overview ({overview_pill_x:.1}) to Settings ({settings_pill_x:.1})"
     );
+
+    // Exercise real SideSheetHost enter & exit spring presence with motion enabled, plus
+    // immediate settlement under reduce_motion.
+    cx.update(|cx| cx.set_reduce_motion(false));
+    cx.update_window(window.into(), |_, window, cx| {
+        let sheet_body = cx.new(|_| DummySheetBody);
+        let handle = shell.read(cx).shell_handle().clone();
+        handle.open_sheet(
+            SideSheetSpec::new("Spring Presence", sheet_body.into()),
+            window,
+            cx,
+        );
+        assert!(shell.read(cx).sheet_host().read(cx).is_open(cx));
+        assert!(
+            shell.read(cx).sheet_host().read(cx).is_animating(),
+            "opening SideSheetHost with motion enabled must start enter spring"
+        );
+        let _ = window.draw(cx);
+
+        handle.close_sheet(window, cx);
+        assert!(
+            !shell.read(cx).sheet_host().read(cx).is_open(cx),
+            "is_open() must immediately become false on close"
+        );
+        assert!(
+            shell.read(cx).sheet_host().read(cx).is_animating(),
+            "closing SideSheetHost with motion enabled must retain closing_spec during exit spring"
+        );
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    // Switching reduce_motion on snaps any active exit animation cleanly and drops closing_spec.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+        assert!(
+            !shell.read(cx).sheet_host().read(cx).is_animating(),
+            "reduce_motion must immediately settle and unmount closing SideSheetHost"
+        );
+    })
+    .unwrap();
 
     cx.update_window(window.into(), |_, window, _| {
         window.remove_window();

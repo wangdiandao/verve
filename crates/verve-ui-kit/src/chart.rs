@@ -1,6 +1,6 @@
 //! GPU-accelerated Canvas Wavy Activity Horizon traffic chart and smooth mini sparkline.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use gpui::{
     App, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Point, RenderOnce, Styled,
@@ -507,6 +507,11 @@ struct TrafficCanvasStyle {
     serene_resting_horizon: bool,
 }
 
+static RESTING_HORIZON_DOWN: LazyLock<Vec<f32>> =
+    LazyLock::new(|| resting_horizon_series(32, 0.35, 0.22, 0.045));
+static RESTING_HORIZON_UP: LazyLock<Vec<f32>> =
+    LazyLock::new(|| resting_horizon_series(32, 2.15, 0.16, 0.035));
+
 fn resting_horizon_series(count: usize, phase_offset: f32, base: f32, amp: f32) -> Vec<f32> {
     let n = count.max(24);
     let denom = (n - 1) as f32;
@@ -560,10 +565,8 @@ fn paint_traffic_canvas(
         && series.up.iter().all(|&v| v <= f32::EPSILON);
 
     if style.serene_resting_horizon && all_zero {
-        let resting_down = resting_horizon_series(32, 0.35, 0.22, 0.045);
-        let resting_up = resting_horizon_series(32, 2.15, 0.16, 0.035);
         paint_smooth_series(
-            &resting_up,
+            &RESTING_HORIZON_UP,
             plot,
             style.up_color.opacity(0.65),
             style.fill_alpha * 0.55,
@@ -571,7 +574,7 @@ fn paint_traffic_canvas(
             window,
         );
         paint_smooth_series(
-            &resting_down,
+            &RESTING_HORIZON_DOWN,
             plot,
             style.down_color.opacity(0.42),
             style.fill_alpha * 0.65,

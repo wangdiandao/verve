@@ -16,10 +16,11 @@ pub use chart::{
     normalize_series, normalize_series_from_iter,
 };
 pub use editorial::{
-    DockDivider, EditorialHeader, EditorialSplitButton, EmptyCanvas, FloatingActionDock,
-    HeroTogglePill, HeroToggleTone, ModeButtonGroup, ModeOption, MorphLoader, PageCanvas,
-    SegmentedGroup, SegmentedPosition, SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone,
-    VerveLogoMark, WavyQuotaBar, editorial_menu_style,
+    AnimatedChevron, AnimatedDisclosure, DisclosureReveal, DockDivider, EditorialHeader,
+    EditorialSplitButton, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
+    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
+    SegmentedRow, SharedAxisTransition, SoftBurstEmblem, TonalPill, TonalPillTone, VerveLogoMark,
+    WavyQuotaBar, editorial_menu_style,
 };
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
@@ -318,17 +319,22 @@ mod tests {
                                                     .health(KernelHealthState::Running),
                                             ),
                                     )
-                                    .trailing(EditorialSplitButton::new(
-                                        "hero-split",
-                                        "Running",
-                                        "More actions",
-                                        [MenuItem::new("item-restart", "Restart")],
-                                    )),
+                                    .trailing(
+                                        EditorialSplitButton::new(
+                                            "hero-split",
+                                            "Running",
+                                            "More actions",
+                                            [MenuItem::new("item-restart", "Restart")],
+                                        )
+                                        .tooltip("Kernel healthy"),
+                                    ),
                             )
                             .child(
-                                TrafficChart::new(self.samples.clone())
-                                    .borderless(true)
-                                    .height(px(118.0)),
+                                SharedAxisTransition::new("showcase-axis", 1).child(
+                                    TrafficChart::new(self.samples.clone())
+                                        .borderless(true)
+                                        .height(px(118.0)),
+                                ),
                             )
                             .child(
                                 TrafficChart::new(Vec::new())
@@ -361,8 +367,15 @@ mod tests {
                                         ModeOption::new("direct", "Direct"),
                                     ],
                                 )
-                                .selected("rule"),
+                                .selected("rule")
+                                .track(true),
                             )
+                            .child(AnimatedDisclosure::new("showcase-disclosure", true).child(
+                                DisclosureReveal::new(
+                                    "showcase-reveal",
+                                    AnimatedChevron::new("showcase-chevron", true),
+                                ),
+                            ))
                             .child(
                                 SegmentedGroup::new()
                                     .row(
@@ -460,5 +473,153 @@ mod tests {
         let menu_style = editorial_menu_style();
         assert!(menu_style.shape.is_some());
         assert!(menu_style.shadow_elevation.is_some());
+    }
+
+    #[gpui::test]
+    fn expressive_motion_primitives_render_with_motion_and_reduced_motion(cx: &mut TestAppContext) {
+        use gpui_material::MenuItem;
+
+        cx.update(|cx| {
+            let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+            init_ui_kit(dark, cx);
+            cx.set_reduce_motion(false);
+        });
+
+        struct MotionShowcase {
+            direction: i8,
+            step: usize,
+            open: bool,
+            health: KernelHealthState,
+            selected: bool,
+        }
+
+        impl Render for MotionShowcase {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let tokens = theme_tokens(cx);
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        SharedAxisTransition::new(("motion-axis", self.step), self.direction)
+                            .fill_parent(true)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .child(
+                                        SoftBurstEmblem::new("motion-emblem").health(self.health),
+                                    )
+                                    .child(
+                                        EditorialSplitButton::new(
+                                            "motion-split",
+                                            "Primary",
+                                            "More",
+                                            [MenuItem::new("act", "Action")],
+                                        )
+                                        .tooltip("Split tip"),
+                                    )
+                                    .child(
+                                        ModeButtonGroup::new(
+                                            "motion-mode",
+                                            "Mode",
+                                            [
+                                                ModeOption::new("a", "Alpha"),
+                                                ModeOption::new("b", "Beta"),
+                                            ],
+                                        )
+                                        .selected("a")
+                                        .track(false),
+                                    )
+                                    .child(
+                                        ModeButtonGroup::new(
+                                            "motion-mode-tinted",
+                                            "Tinted",
+                                            [
+                                                ModeOption::new("x", "One"),
+                                                ModeOption::new("y", "Two"),
+                                            ],
+                                        )
+                                        .selected("x")
+                                        .track_color(Some(tokens.surface_container_high)),
+                                    )
+                                    .child(
+                                        SegmentedGroup::new().row(
+                                            SegmentedRow::new()
+                                                .id("motion-seg-row")
+                                                .selected(self.selected)
+                                                .expanded(self.open)
+                                                .on_click(|_, _| {})
+                                                .child(AnimatedChevron::new(
+                                                    "motion-chev",
+                                                    self.open,
+                                                )),
+                                        ),
+                                    )
+                                    .child(AnimatedDisclosure::new("motion-disc", self.open).child(
+                                        DisclosureReveal::new(
+                                            "motion-reveal",
+                                            WavyQuotaBar::new("motion-quota", "Quota").value(0.5),
+                                        ),
+                                    ))
+                                    .child(HeroTogglePill::new(
+                                        "motion-hero-pill",
+                                        "TUN",
+                                        self.selected,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        FloatingActionDock::new(("motion-dock", self.step), "Actions")
+                            .child(TonalPill::new("Ready")),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_window, _cx| MotionShowcase {
+            direction: 1,
+            step: 0,
+            open: false,
+            health: KernelHealthState::Stopped,
+            selected: false,
+        });
+
+        // Draw initial frame, then transition states with Expressive springs active.
+        for (direction, step, open, health, selected) in [
+            (1, 0, false, KernelHealthState::Stopped, false),
+            (1, 1, true, KernelHealthState::Starting, true),
+            (-1, 2, true, KernelHealthState::Running, true),
+            (0, 3, false, KernelHealthState::Running, false),
+        ] {
+            window
+                .update(cx, |view, window, _cx| {
+                    view.direction = direction;
+                    view.step = step;
+                    view.open = open;
+                    view.health = health;
+                    view.selected = selected;
+                    window.refresh();
+                })
+                .expect("motion showcase update must succeed");
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                let _ = window.draw(cx);
+            })
+            .expect("expressive motion draw must succeed");
+        }
+
+        // Verify reduce_motion snaps cleanly without panicking.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        window
+            .update(cx, |view, window, _cx| {
+                view.step = 4;
+                view.open = true;
+                window.refresh();
+            })
+            .expect("reduced motion update must succeed");
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("reduced motion draw must succeed");
     }
 }

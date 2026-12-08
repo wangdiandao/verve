@@ -2,44 +2,43 @@
 //! Zero-Sidebar Top Expressive Navigation Bar shell.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Global,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render, Role,
-    SharedString, SpringConfig, SpringState, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, canvas,
-    div, px, size,
+    AccessibleAction, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity,
+    FocusHandle, Global, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, WeakEntity, Window, WindowAppearance, WindowBounds, WindowControlArea,
+    WindowOptions, canvas, div, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt as _;
 use gpui_material::foundation::{animate, current_material_theme};
-use gpui_material::theme::{CornerShape, MotionKind, MotionScheme, MotionSpec, MotionSpeed};
+use gpui_material::theme::{CornerShape, MotionKind, MotionSpeed};
 use gpui_material::window_chrome::{
     CaptionButtonLabels, CaptionButtons, ChromePlatform, DEFAULT_MACOS_TRAFFIC_LIGHT_PADDING,
     title_bar_window_options_with_height,
 };
 use gpui_material::{
     Banner, BannerColors, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar,
-    SnackbarHost, Text, Tooltip,
+    SnackbarHost, Text,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
-use verve_core::kernel::TelemetryKind;
 use verve_core::{
     DomainKind, GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceControlAction,
     ServiceStatus,
 };
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState, VerveLogoMark,
-    apply_theme, build_material_theme, theme_tokens,
+    AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState,
+    SharedAxisTransition, VerveLogoMark, apply_theme, build_material_theme, theme_tokens,
 };
 
 use crate::bridge::{
-    CommandDispatcher, DomainChanged, ToastNotification, UiStore, UiTelemetryLease,
-    coalesce_toast_backlog,
+    CommandDispatcher, DomainChanged, ToastNotification, UiStore, coalesce_toast_backlog,
 };
 use crate::features::activity::ActivityView;
 use crate::features::overview::{
@@ -69,16 +68,27 @@ const NARROW_CENTER_FALLBACK_PX: f32 = 820.0;
 const COMPACT_NAV_BREAKPOINT_PX: f32 = 840.0;
 const COMPACT_BRAND_BREAKPOINT_PX: f32 = 900.0;
 const COMPACT_SPLIT_BREAKPOINT_PX: f32 = 960.0;
-const PAGE_ENTER_LIFT_PX: f32 = 8.0;
-const SPRING_SETTLE_EPSILON: f32 = 0.002;
 
 #[derive(Default)]
 struct NavPillMetrics {
+    locale: Option<crate::i18n::AppLocale>,
+    compact: Option<bool>,
     track_origin_x: Option<f32>,
     tab_bounds: [Option<(f32, f32)>; 5],
+    last_active_rect: Option<(f32, f32)>,
 }
 
 impl NavPillMetrics {
+    fn sync_layout_key(&mut self, locale: crate::i18n::AppLocale, compact: bool) {
+        if self.locale != Some(locale) || self.compact != Some(compact) {
+            self.locale = Some(locale);
+            self.compact = Some(compact);
+            self.track_origin_x = None;
+            self.tab_bounds = [None; 5];
+            self.last_active_rect = None;
+        }
+    }
+
     fn active_rect(&self, index: usize) -> Option<(f32, f32)> {
         let track_x = self.track_origin_x?;
         let (tab_x, tab_w) = self.tab_bounds.get(index).copied().flatten()?;
@@ -89,83 +99,6 @@ impl NavPillMetrics {
     }
 }
 
-struct PageEnterTransition {
-    opacity: SpringState,
-    offset_y: SpringState,
-    updated_at: std::time::Instant,
-}
-
-impl PageEnterTransition {
-    fn start(now: std::time::Instant) -> Self {
-        Self {
-            opacity: SpringState {
-                position: 0.0,
-                velocity: 0.0,
-            },
-            offset_y: SpringState {
-                position: PAGE_ENTER_LIFT_PX,
-                velocity: 0.0,
-            },
-            updated_at: now,
-        }
-    }
-
-    fn spring_config(spec: MotionSpec) -> Option<SpringConfig> {
-        let MotionSpec::Spring(spring) = spec else {
-            return None;
-        };
-        if !spring.stiffness.is_finite()
-            || spring.stiffness <= 0.0
-            || !spring.damping_ratio.is_finite()
-            || spring.damping_ratio < 0.0
-        {
-            return None;
-        }
-        let freq = spring.stiffness.sqrt();
-        Some(SpringConfig::new(
-            spring.stiffness,
-            2.0 * spring.damping_ratio * freq,
-            1.0,
-        ))
-    }
-
-    /// Steps both opacity (`0 -> 1`) and vertical lift (`8px -> 0px`) springs, returning
-    /// `(opacity, offset_y_px, still_running)`.
-    fn step(&mut self, scheme: MotionScheme, now: std::time::Instant) -> (f32, f32, bool) {
-        let dt = now
-            .saturating_duration_since(self.updated_at)
-            .as_secs_f32()
-            .min(0.05);
-        self.updated_at = now;
-
-        let Some(opacity_cfg) =
-            Self::spring_config(scheme.spec(MotionKind::Effects, MotionSpeed::Default, false))
-        else {
-            return (1.0, 0.0, false);
-        };
-        let Some(offset_cfg) =
-            Self::spring_config(scheme.spec(MotionKind::Spatial, MotionSpeed::Fast, false))
-        else {
-            return (1.0, 0.0, false);
-        };
-
-        self.opacity = opacity_cfg.step(self.opacity, 1.0, dt);
-        self.offset_y = offset_cfg.step(self.offset_y, 0.0, dt);
-
-        let opacity_done = opacity_cfg.is_settled(self.opacity, 1.0, SPRING_SETTLE_EPSILON);
-        let offset_done = offset_cfg.is_settled(self.offset_y, 0.0, 0.05);
-        if opacity_done && offset_done {
-            (1.0, 0.0, false)
-        } else {
-            (
-                self.opacity.position.clamp(0.0, 1.0),
-                self.offset_y.position.clamp(0.0, PAGE_ENTER_LIFT_PX * 1.5),
-                true,
-            )
-        }
-    }
-}
-
 const fn route_index(route: RouteId) -> usize {
     match route {
         RouteId::Overview => 0,
@@ -173,6 +106,16 @@ const fn route_index(route: RouteId) -> usize {
         RouteId::Profiles => 2,
         RouteId::Activity => 3,
         RouteId::Settings => 4,
+    }
+}
+
+const fn route_for_index(index: usize) -> RouteId {
+    match index % 5 {
+        0 => RouteId::Overview,
+        1 => RouteId::Proxies,
+        2 => RouteId::Profiles,
+        3 => RouteId::Activity,
+        _ => RouteId::Settings,
     }
 }
 
@@ -286,7 +229,9 @@ pub struct AppShell {
     active_view: ActiveRouteView,
     compact_nav: bool,
     nav_metrics: Rc<RefCell<NavPillMetrics>>,
-    page_transition: Option<PageEnterTransition>,
+    nav_tab_focus: [FocusHandle; 5],
+    nav_transition_direction: i8,
+    nav_transition_seq: u64,
     dismissed_alert_key: Option<String>,
     alert_action_busy: bool,
     sheet_host: Entity<SideSheetHost>,
@@ -295,13 +240,12 @@ pub struct AppShell {
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
     focus_handle: FocusHandle,
-    _telemetry_lease: UiTelemetryLease,
     _store_sub: Subscription,
     _error_task: gpui::Task<()>,
 }
 
 impl AppShell {
-    /// Mounts a fresh [`AppShell`] for a window, acquiring a scoped shell `Traffic` lease.
+    /// Mounts a fresh [`AppShell`] for a window.
     pub fn new(
         store: Entity<UiStore>,
         commands: CommandDispatcher,
@@ -371,7 +315,7 @@ impl AppShell {
         let initial_route = RouteId::Overview;
         let active_view =
             Self::build_route_view(initial_route, &store, &commands, &shell_handle, cx);
-        let telemetry_lease = store.read(cx).acquire_telemetry(TelemetryKind::Traffic);
+        let nav_tab_focus = std::array::from_fn(|_| cx.focus_handle());
 
         let store_sub = cx.subscribe_in(
             &store,
@@ -383,9 +327,6 @@ impl AppShell {
                         this.dismissed_alert_key = None;
                     }
                     this.maybe_auto_prompt_update(window, cx);
-                    cx.notify();
-                }
-                DomainKind::Telemetry => {
                     cx.notify();
                 }
                 DomainKind::Settings => {
@@ -412,7 +353,10 @@ impl AppShell {
                     this.modal_host.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 }
-                DomainKind::Activity | DomainKind::Proxies | DomainKind::Profiles => {}
+                DomainKind::Telemetry
+                | DomainKind::Activity
+                | DomainKind::Proxies
+                | DomainKind::Profiles => {}
             },
         );
 
@@ -458,7 +402,9 @@ impl AppShell {
             active_view,
             compact_nav: false,
             nav_metrics: Rc::new(RefCell::new(NavPillMetrics::default())),
-            page_transition: None,
+            nav_tab_focus,
+            nav_transition_direction: 0,
+            nav_transition_seq: 0,
             dismissed_alert_key: None,
             alert_action_busy: false,
             sheet_host,
@@ -467,7 +413,6 @@ impl AppShell {
             snackbar_host,
             shell_handle,
             focus_handle,
-            _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
             _error_task: error_task,
         };
@@ -537,22 +482,24 @@ impl AppShell {
         if self.active_route == route {
             return;
         }
+        let prev_route = self.active_route;
         self.sheet_host.update(cx, |host, cx| {
             host.close(window, cx);
         });
         self.active_route = route;
         self.active_view =
             Self::build_route_view(route, &self.store, &self.commands, &self.shell_handle, cx);
-        self.trigger_page_transition(window, cx);
+        self.record_route_transition(prev_route, route);
         cx.notify();
     }
 
-    fn trigger_page_transition(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if cx.reduce_motion() {
-            self.page_transition = None;
-        } else {
-            self.page_transition = Some(PageEnterTransition::start(cx.background_executor().now()));
-        }
+    fn record_route_transition(&mut self, from: RouteId, to: RouteId) {
+        self.nav_transition_direction = match route_index(to).cmp(&route_index(from)) {
+            Ordering::Greater => 1,
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+        };
+        self.nav_transition_seq = self.nav_transition_seq.wrapping_add(1).max(1);
     }
 
     /// Navigates to [`RouteId::Proxies`] and expands, highlights, and scrolls to `group_name`.
@@ -567,6 +514,7 @@ impl AppShell {
             host.close(window, cx);
         });
         if self.active_route != RouteId::Proxies {
+            let prev_route = self.active_route;
             self.active_route = RouteId::Proxies;
             self.active_view = Self::build_route_view(
                 RouteId::Proxies,
@@ -575,7 +523,7 @@ impl AppShell {
                 &self.shell_handle,
                 cx,
             );
-            self.trigger_page_transition(window, cx);
+            self.record_route_transition(prev_route, RouteId::Proxies);
         }
         if let ActiveRouteView::Proxies(view) = &self.active_view {
             view.update(cx, |proxies, cx| {
@@ -616,6 +564,7 @@ impl AppShell {
             cx.notify();
             return;
         }
+        let prev_route = self.active_route;
         self.active_route = RouteId::Settings;
         let store = self.store.clone();
         let commands = self.commands.clone();
@@ -623,7 +572,7 @@ impl AppShell {
         self.active_view = ActiveRouteView::Settings(
             cx.new(|cx| SettingsView::with_category(store, commands, shell, category, cx)),
         );
-        self.trigger_page_transition(window, cx);
+        self.record_route_transition(prev_route, RouteId::Settings);
         cx.notify();
     }
 
@@ -833,18 +782,17 @@ impl AppShell {
             cx.reduce_motion(),
         );
         let active_idx = route_index(self.active_route);
+        {
+            let mut metrics = self.nav_metrics.borrow_mut();
+            metrics.sync_layout_key(crate::i18n::current_locale(), compact);
+        }
         let measured_active = self.nav_metrics.borrow().active_rect(active_idx);
 
         let track_metrics = Rc::clone(&self.nav_metrics);
         let track_measure_canvas = canvas(
-            move |bounds, window, _| {
+            move |bounds, _, _| {
                 let x = f32::from(bounds.origin.x);
-                let mut m = track_metrics.borrow_mut();
-                let changed = m.track_origin_x.is_none_or(|prev| (prev - x).abs() > 0.5);
-                m.track_origin_x = Some(x);
-                if changed && window.is_visible() {
-                    window.request_animation_frame();
-                }
+                track_metrics.borrow_mut().track_origin_x = Some(x);
             },
             |_, _, _, _| {},
         )
@@ -873,6 +821,7 @@ impl AppShell {
             .role(Role::TabList)
             .aria_label(rust_i18n::t!("shell.primary_nav").into_owned())
             .relative()
+            .overflow_hidden()
             .flex_none()
             .flex()
             .flex_row()
@@ -888,7 +837,15 @@ impl AppShell {
             let route = desc.route;
             let active = route == self.active_route;
             let label: SharedString = route.localized_label().into();
-            let weak_shell = cx.weak_entity();
+            let weak_click = cx.weak_entity();
+            let weak_a11y = cx.weak_entity();
+            let weak_key = cx.weak_entity();
+            let tab_focus = self.nav_tab_focus[idx].clone();
+            let prev_focus = self.nav_tab_focus[(idx + 4) % 5].clone();
+            let next_focus = self.nav_tab_focus[(idx + 1) % 5].clone();
+            let first_focus = self.nav_tab_focus[0].clone();
+            let last_focus = self.nav_tab_focus[4].clone();
+            let a11y_focus = tab_focus.clone();
             let icon = route.icon_for_state(active).size(px(18.0));
 
             let fg = if active {
@@ -918,12 +875,22 @@ impl AppShell {
                 move |bounds, window, _| {
                     let next = (f32::from(bounds.origin.x), f32::from(bounds.size.width));
                     let mut m = item_metrics.borrow_mut();
-                    let changed = m.tab_bounds[idx].is_none_or(|(px_x, px_w)| {
-                        (px_x - next.0).abs() > 0.5 || (px_w - next.1).abs() > 0.5
-                    });
                     m.tab_bounds[idx] = Some(next);
-                    if changed && idx == active_idx && window.is_visible() {
-                        window.request_animation_frame();
+                    if idx == active_idx {
+                        let current_rect = m.active_rect(active_idx);
+                        let rect_changed = match (m.last_active_rect, current_rect) {
+                            (Some((px_x, px_w)), Some((nx_x, nx_w))) => {
+                                (px_x - nx_x).abs() > 0.5 || (px_w - nx_w).abs() > 0.5
+                            }
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if rect_changed {
+                            m.last_active_rect = current_rect;
+                            if window.is_visible() {
+                                window.request_animation_frame();
+                            }
+                        }
                     }
                 },
                 |_, _, _, _| {},
@@ -936,6 +903,7 @@ impl AppShell {
                 .role(Role::Tab)
                 .aria_label(label.clone())
                 .aria_selected(active)
+                .track_focus(&tab_focus)
                 .relative()
                 .h(px(34.0))
                 .px(if compact { px(11.0) } else { px(13.0) })
@@ -950,10 +918,39 @@ impl AppShell {
                 .bg(resting_bg)
                 .text_color(fg)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .active(|a| a.rounded(px(12.0)))
                 .on_click(move |_, window, cx| {
-                    let _ = weak_shell.update(cx, |shell, cx| {
+                    let _ = weak_click.update(cx, |shell, cx| {
                         shell.navigate(route, window, cx);
                     });
+                })
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    a11y_focus.focus(window, cx);
+                    let _ = weak_a11y.update(cx, |shell, cx| {
+                        shell.navigate(route, window, cx);
+                    });
+                })
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    let target = match ev.keystroke.key.as_str() {
+                        "enter" | "space" => Some((route, None)),
+                        "left" => Some((route_for_index((idx + 4) % 5), Some(&prev_focus))),
+                        "right" => Some((route_for_index((idx + 1) % 5), Some(&next_focus))),
+                        "home" => Some((route_for_index(0), Some(&first_focus))),
+                        "end" => Some((route_for_index(4), Some(&last_focus))),
+                        _ => None,
+                    };
+                    if let Some((next_route, next_focus_handle)) = target {
+                        if let Some(handle) = next_focus_handle {
+                            handle.focus(window, cx);
+                        }
+                        let _ = weak_key.update(cx, |shell, cx| {
+                            shell.navigate(next_route, window, cx);
+                        });
+                        cx.stop_propagation();
+                    }
                 })
                 .child(item_measure)
                 .child(icon)
@@ -1086,6 +1083,7 @@ impl AppShell {
             menu_items,
         )
         .leading_content(leading_content)
+        .when_some(resolve_health_tooltip(runtime), |btn, tip| btn.tooltip(tip))
         .on_activate(move |_, _| {
             if running {
                 cmds_primary.restart_kernel();
@@ -1094,10 +1092,7 @@ impl AppShell {
             }
         });
 
-        match resolve_health_tooltip(runtime) {
-            Some(tip) => Tooltip::plain("verve-health-tooltip", split, tip).into_any_element(),
-            None => split.into_any_element(),
-        }
+        split.into_any_element()
     }
 
     fn render_top_nav_bar(
@@ -1520,41 +1515,14 @@ impl Render for AppShell {
         if let Some(alert_banner) = self.render_runtime_alert_banner(&runtime, cx) {
             content_outlet = content_outlet.child(alert_banner);
         }
-        let (page_opacity, page_offset_y) = if cx.reduce_motion() {
-            self.page_transition = None;
-            (1.0_f32, 0.0_f32)
-        } else if let Some(transition) = self.page_transition.as_mut() {
-            let scheme = current_material_theme(window, cx).motion;
-            let now = cx.background_executor().now();
-            let (opacity, offset_y, running) = transition.step(scheme, now);
-            if running {
-                if window.is_visible() {
-                    window.request_animation_frame();
-                }
-            } else {
-                self.page_transition = None;
-            }
-            (opacity, offset_y)
-        } else {
-            (1.0_f32, 0.0_f32)
-        };
-
         content_outlet = content_outlet.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .when(page_offset_y > 0.05, |el| el.pt(px(page_offset_y)))
-                .when(page_opacity < 0.999, |el| el.opacity(page_opacity))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(ActiveRouteView::into_any_element(&self.active_view)),
-                ),
+            SharedAxisTransition::new(
+                ("verve-shell-route-axis", self.nav_transition_seq as usize),
+                self.nav_transition_direction,
+            )
+            .fill_parent(true)
+            .animate_on_mount(self.nav_transition_seq > 0)
+            .child(ActiveRouteView::into_any_element(&self.active_view)),
         );
 
         let main_scaffold = Scaffold::new("verve-shell-scaffold", content_outlet)

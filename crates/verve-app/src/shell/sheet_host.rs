@@ -1,18 +1,143 @@
 //! Generic [`SideSheetHost`], [`ConfirmDialogHost`], and [`ShellHandle`] avoiding monolithic modal enums.
 
 use std::rc::Rc;
+use std::time::Instant;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, SharedString, Styled as _,
-    WeakEntity, Window, div, px,
+    KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, SharedString, SpringConfig,
+    SpringState, Styled as _, WeakEntity, Window, div, px,
 };
-use gpui_material::foundation::{animate, current_material_theme};
-use gpui_material::theme::{CornerShape, Elevation, LogicalEdges, MotionKind, MotionSpeed};
+use gpui_material::foundation::current_material_theme;
+use gpui_material::theme::{
+    CornerShape, Elevation, LogicalEdges, MotionKind, MotionScheme, MotionSpec, MotionSpeed,
+};
 use gpui_material::{
     Dialog, DialogState, SemanticTone, Sheet, SheetColors, SheetEdge, SheetMode, SheetPlacement,
 };
 use verve_ui_kit::theme_tokens;
+
+const SHEET_SPRING_EPSILON: f32 = 0.002;
+
+#[derive(Default)]
+struct SheetPresenceSpring {
+    scrim: SpringState,
+    slide: SpringState,
+    updated_at: Option<Instant>,
+    running: bool,
+}
+
+impl SheetPresenceSpring {
+    fn spring_config(spec: MotionSpec) -> Option<SpringConfig> {
+        let MotionSpec::Spring(spring) = spec else {
+            return None;
+        };
+        if !spring.stiffness.is_finite()
+            || spring.stiffness <= 0.0
+            || !spring.damping_ratio.is_finite()
+            || spring.damping_ratio < 0.0
+        {
+            return None;
+        }
+        let freq = spring.stiffness.sqrt();
+        Some(SpringConfig::new(
+            spring.stiffness,
+            2.0 * spring.damping_ratio * freq,
+            1.0,
+        ))
+    }
+
+    fn begin_open(&mut self, already_mounted: bool, reduced_motion: bool) {
+        if reduced_motion {
+            self.snap(1.0);
+            return;
+        }
+        if !already_mounted {
+            self.scrim = SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            };
+            self.slide = SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            };
+            self.updated_at = None;
+        }
+        self.running = true;
+    }
+
+    fn begin_close(&mut self, reduced_motion: bool) {
+        if reduced_motion {
+            self.snap(0.0);
+            return;
+        }
+        self.running = true;
+    }
+
+    fn snap(&mut self, target: f32) {
+        self.scrim = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        self.slide = SpringState {
+            position: target,
+            velocity: 0.0,
+        };
+        self.updated_at = None;
+        self.running = false;
+    }
+
+    /// Steps both scrim (`Effects/Default`) and slide (`Spatial/Default`) springs toward `target`,
+    /// returning `(scrim_progress, slide_progress, still_running)`.
+    fn step(
+        &mut self,
+        target: f32,
+        scheme: MotionScheme,
+        now: Instant,
+        reduced_motion: bool,
+    ) -> (f32, f32, bool) {
+        if reduced_motion {
+            self.snap(target);
+            return (target, target, false);
+        }
+        if !self.running {
+            return (self.scrim.position, self.slide.position, false);
+        }
+
+        let Some(scrim_cfg) =
+            Self::spring_config(scheme.spec(MotionKind::Effects, MotionSpeed::Default, false))
+        else {
+            self.snap(target);
+            return (target, target, false);
+        };
+        let Some(slide_cfg) =
+            Self::spring_config(scheme.spec(MotionKind::Spatial, MotionSpeed::Default, false))
+        else {
+            self.snap(target);
+            return (target, target, false);
+        };
+
+        let dt = match self.updated_at {
+            Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
+            None => 0.0,
+        };
+        self.updated_at = Some(now);
+
+        if dt > 0.0 {
+            self.scrim = scrim_cfg.step(self.scrim, target, dt);
+            self.slide = slide_cfg.step(self.slide, target, dt);
+            let scrim_done = scrim_cfg.is_settled(self.scrim, target, SHEET_SPRING_EPSILON);
+            let slide_done = slide_cfg.is_settled(self.slide, target, SHEET_SPRING_EPSILON);
+            if scrim_done && slide_done {
+                self.snap(target);
+                return (target, target, false);
+            }
+        }
+
+        (self.scrim.position, self.slide.position, true)
+    }
+}
 
 use super::nav::RouteId;
 
@@ -124,6 +249,8 @@ pub struct SideSheetHost {
     dialog_state: Entity<DialogState>,
     focus_handle: FocusHandle,
     active: Option<SideSheetSpec>,
+    closing_spec: Option<SideSheetSpec>,
+    presence: SheetPresenceSpring,
 }
 
 impl SideSheetHost {
@@ -135,25 +262,43 @@ impl SideSheetHost {
             dialog_state,
             focus_handle,
             active: None,
+            closing_spec: None,
+            presence: SheetPresenceSpring::default(),
         }
     }
 
-    /// Opens the side sheet displaying `spec`.
+    /// Opens the side sheet displaying `spec`, running the Material 3 Expressive spring enter
+    /// animation (or snapping immediately when `cx.reduce_motion()` is active).
     pub fn open(&mut self, spec: SideSheetSpec, window: &mut Window, cx: &mut Context<Self>) {
+        let already_mounted = self.active.is_some() || self.closing_spec.is_some();
         self.active = Some(spec);
+        self.closing_spec = None;
         self.dialog_state.update(cx, |state, cx| {
             state.open(window, cx);
         });
+        self.presence
+            .begin_open(already_mounted, cx.reduce_motion());
         cx.notify();
     }
 
-    /// Programmatically closes the active side sheet and drops its view, bypassing any
-    /// [`SideSheetSpec::before_close`] guard.
+    /// Programmatically closes the active side sheet, bypassing any [`SideSheetSpec::before_close`]
+    /// guard. Retains the exiting sheet briefly while its spring slide-out + scrim fade complete
+    /// (or drops immediately when `cx.reduce_motion()` is active).
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = self.active.take();
         self.dialog_state.update(cx, |state, cx| {
             state.close(window, cx);
         });
-        self.active = None;
+        let reduced = cx.reduce_motion();
+        if reduced {
+            self.closing_spec = None;
+            self.presence.begin_close(true);
+        } else if let Some(spec) = closing {
+            self.closing_spec = Some(spec);
+            self.presence.begin_close(false);
+        } else if self.closing_spec.is_none() {
+            self.presence.snap(0.0);
+        }
         cx.notify();
     }
 
@@ -187,44 +332,62 @@ impl SideSheetHost {
     pub fn is_open(&self, cx: &App) -> bool {
         self.active.is_some() && self.dialog_state.read(cx).is_open()
     }
+
+    /// Returns `true` while an enter or exit presence animation is actively running or retaining
+    /// a closing sheet.
+    pub fn is_animating(&self) -> bool {
+        self.presence.running || self.closing_spec.is_some()
+    }
 }
 
 impl Render for SideSheetHost {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.is_open(cx) {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let opening = self.is_open(cx);
+        if !opening && self.closing_spec.is_none() {
             return div().into_any_element();
         }
-        let Some(spec) = self.active.as_ref() else {
+
+        let reduced = cx.reduce_motion();
+        let theme = current_material_theme(window, cx);
+        let now = cx.background_executor().now();
+        let target = if opening { 1.0 } else { 0.0 };
+        let (scrim_progress, slide_progress, running) =
+            self.presence.step(target, theme.motion, now, reduced);
+
+        if !opening && !running {
+            self.closing_spec = None;
+            return div().into_any_element();
+        }
+        if running && window.is_visible() {
+            window.request_animation_frame();
+        }
+
+        let Some(spec) = (if opening {
+            self.active.as_ref()
+        } else {
+            self.closing_spec.as_ref()
+        }) else {
             return div().into_any_element();
         };
 
         let tokens = theme_tokens(cx);
-        let theme = current_material_theme(_window, cx);
-        let scrim_motion =
-            theme
-                .motion
-                .spec(MotionKind::Effects, MotionSpeed::Slow, cx.reduce_motion());
-        let scrim_progress = animate(
-            "verve-side-sheet-scrim-alpha",
-            1.0,
-            scrim_motion,
-            _window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
-        let scrim_alpha = (if tokens.is_dark { 0.52 } else { 0.28 }) * scrim_progress;
+        let scrim_alpha =
+            (if tokens.is_dark { 0.52 } else { 0.28 }) * scrim_progress.clamp(0.0, 1.0);
 
         let weak_close = cx.weak_entity();
         let weak_scrim = cx.weak_entity();
         let weak_key = cx.weak_entity();
         let width = spec.width.unwrap_or(px(460.0));
+        let total_slide_width = f32::from(width) + 28.0;
+        let slide_margin_right = -total_slide_width * (1.0 - slide_progress);
 
         // UPSTREAM(gpui-material): `SheetMode::Modal` mounts a full-viewport deferred overlay over
         // `inset_0()` with no top-inset / title-bar exclusion, which would obscure Verve's
         // client-drawn top navigation bar and native window caption controls. We pair
         // `SheetMode::Standard` with `SheetPlacement::Detached` (28px rounded floating card with
         // Level3 elevation and 14px margins) inside the content overlay below the title bar, plus
-        // our own Slow-Effects animated scrim, `Escape` handler, and `before_close` guard.
+        // our own `Effects/Default` animated scrim, `Spatial/Default` horizontal spring glide on
+        // both enter and exit, `Escape` handler, and `before_close` guard.
         let sheet = Sheet::new(
             "verve-side-sheet",
             &self.dialog_state,
@@ -248,24 +411,30 @@ impl Render for SideSheetHost {
         })
         .close_label(rust_i18n::t!("shell.close_sheet").into_owned())
         .on_closed(move |_, window, cx| {
-            let _ = weak_close.update(cx, |host, cx| {
-                host.request_close(window, cx);
-            });
+            if opening {
+                let _ = weak_close.update(cx, |host, cx| {
+                    host.request_close(window, cx);
+                });
+            }
         });
 
         div()
             .id("verve-side-sheet-layer")
-            .track_focus(&self.focus_handle)
-            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                    let _ = weak_key.update(cx, |host, cx| {
-                        host.request_close(window, cx);
-                    });
-                    cx.stop_propagation();
-                }
+            .when(opening, |el| {
+                el.track_focus(&self.focus_handle).on_key_down(
+                    move |ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                            let _ = weak_key.update(cx, |host, cx| {
+                                host.request_close(window, cx);
+                            });
+                            cx.stop_propagation();
+                        }
+                    },
+                )
             })
             .absolute()
             .inset_0()
+            .overflow_hidden()
             .flex()
             .flex_row()
             .justify_end()
@@ -275,13 +444,25 @@ impl Render for SideSheetHost {
                     .absolute()
                     .inset_0()
                     .bg(tokens.scrim.opacity(scrim_alpha))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        let _ = weak_scrim.update(cx, |host, cx| {
-                            host.request_close(window, cx);
-                        });
+                    .when(opening, |el| {
+                        el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = weak_scrim.update(cx, |host, cx| {
+                                host.request_close(window, cx);
+                            });
+                        })
                     }),
             )
-            .child(div().relative().h_full().flex_none().occlude().child(sheet))
+            .child(
+                div()
+                    .relative()
+                    .h_full()
+                    .flex_none()
+                    .when(slide_margin_right.abs() >= 0.05, |el| {
+                        el.mr(px(slide_margin_right))
+                    })
+                    .occlude()
+                    .child(sheet),
+            )
             .into_any_element()
     }
 }

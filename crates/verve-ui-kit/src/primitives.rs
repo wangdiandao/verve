@@ -7,9 +7,10 @@ use gpui::{
 use gpui_material::Text;
 
 pub use crate::editorial::{
-    DockDivider, EditorialHeader, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
-    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
-    SegmentedRow, SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar,
+    AnimatedChevron, AnimatedDisclosure, DisclosureReveal, DockDivider, EditorialHeader,
+    EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone, ModeButtonGroup, ModeOption,
+    MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition, SegmentedRow, SharedAxisTransition,
+    SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar,
 };
 use crate::format::push_u64;
 use crate::theme::{LatencyBand, with_theme_tokens};

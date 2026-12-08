@@ -7,13 +7,15 @@
 use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Radians, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window,
-    canvas, div, px,
+    AccessibleAction, Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Pixels, Radians, RenderOnce, Rgba, Role, SharedString,
+    SpringConfig, SpringState, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
+use gpui_base::A11yDisabledExt as _;
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
 use gpui_material::foundation::{
@@ -21,13 +23,13 @@ use gpui_material::foundation::{
     is_bounds_visible,
 };
 use gpui_material::theme::{
-    ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpeed,
-    TypeRole,
+    ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpec,
+    MotionSpeed, TypeRole,
 };
 use gpui_material::{
     ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, Icon, LinearProgress,
     LoadingIndicator, Menu, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone, Text, Toolbar,
-    ToolbarAction, ToolbarColor, ToolbarColors, ToolbarOrientation, ToolbarPlacement,
+    ToolbarAction, ToolbarColor, ToolbarColors, ToolbarOrientation, ToolbarPlacement, Tooltip,
 };
 
 use crate::primitives::segmented_group;
@@ -68,6 +70,221 @@ static SPLIT_CHEVRON_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
             .as_slice(),
     )
 });
+
+/// Linearly interpolates two [`Hsla`] colors in sRGB space to avoid hue-wheel sweep artifacts
+/// when crossfading between neutral surfaces and chromatic M3 tonal containers.
+fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return from;
+    }
+    if t >= 1.0 {
+        return to;
+    }
+    let a: Rgba = from.into();
+    let b: Rgba = to.into();
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+    .into()
+}
+
+fn motion_spring_config(spec: MotionSpec) -> Option<SpringConfig> {
+    let MotionSpec::Spring(spring) = spec else {
+        return None;
+    };
+    if !spring.stiffness.is_finite()
+        || spring.stiffness <= 0.0
+        || !spring.damping_ratio.is_finite()
+        || spring.damping_ratio < 0.0
+    {
+        return None;
+    }
+    let freq = spring.stiffness.sqrt();
+    Some(SpringConfig::new(
+        spring.stiffness,
+        2.0 * spring.damping_ratio * freq,
+        1.0,
+    ))
+}
+
+struct MountSpringChannel {
+    state: SpringState,
+    target: f32,
+    settled: bool,
+    updated_at: Option<Instant>,
+    tween_from: f32,
+    tween_started_at: Option<Instant>,
+}
+
+impl MountSpringChannel {
+    fn new(initial: f32) -> Self {
+        Self {
+            state: SpringState {
+                position: initial,
+                velocity: 0.0,
+            },
+            target: initial,
+            settled: false,
+            updated_at: None,
+            tween_from: initial,
+            tween_started_at: None,
+        }
+    }
+
+    fn settle(&mut self, value: f32) -> (f32, bool) {
+        self.state = SpringState {
+            position: value,
+            velocity: 0.0,
+        };
+        self.target = value;
+        self.settled = true;
+        self.updated_at = None;
+        self.tween_started_at = None;
+        (value, false)
+    }
+
+    fn step(
+        &mut self,
+        target: f32,
+        spec: MotionSpec,
+        epsilon: f32,
+        now: Instant,
+        reduced_motion: bool,
+    ) -> (f32, bool) {
+        if !target.is_finite() || reduced_motion || matches!(spec, MotionSpec::Instant) {
+            return self.settle(if target.is_finite() {
+                target
+            } else {
+                self.state.position
+            });
+        }
+
+        if self.settled && (self.target - target).abs() <= 1e-5 {
+            return (target, false);
+        }
+
+        if let Some(cfg) = motion_spring_config(spec) {
+            let dt = match self.updated_at {
+                Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
+                None => 0.0,
+            };
+            let prev_target = if self.settled { target } else { self.target };
+            self.settled = false;
+            self.target = target;
+            self.updated_at = Some(now);
+            let next = if dt > 0.0 {
+                cfg.step(self.state, prev_target, dt)
+            } else {
+                self.state
+            };
+            if dt > 0.0 && cfg.is_settled(next, target, epsilon) {
+                return self.settle(target);
+            }
+            self.state = next;
+            return (next.position, true);
+        }
+
+        match spec {
+            MotionSpec::Tween { duration_ms, .. } => {
+                let duration_secs = f32::from(duration_ms) / 1000.0;
+                if duration_secs <= 0.0 {
+                    return self.settle(target);
+                }
+                if (self.target - target).abs() > 1e-5 || self.tween_started_at.is_none() {
+                    self.tween_from = self.state.position;
+                    self.tween_started_at = Some(now);
+                    self.target = target;
+                    self.settled = false;
+                }
+                let elapsed = self.tween_started_at.map_or(0.0, |start| {
+                    now.saturating_duration_since(start).as_secs_f32()
+                });
+                let raw = (elapsed / duration_secs).clamp(0.0, 1.0);
+                if raw >= 1.0 {
+                    return self.settle(target);
+                }
+                // Smooth ease-out cubic fallback for tween themes.
+                let eased = 1.0 - (1.0 - raw).powi(3);
+                let value = self.tween_from + (target - self.tween_from) * eased;
+                self.state.position = value;
+                (value, true)
+            }
+            MotionSpec::Instant | MotionSpec::Spring(_) => self.settle(target),
+        }
+    }
+}
+
+/// Samples a keyed spring channel that initializes at `initial` on first mount and springs to
+/// `target`, returning `(current_value, still_running)`.
+///
+/// Snaps immediately under `cx.reduce_motion()` and performs zero state mutations or frame
+/// requests once settled (`0fps` idle).
+fn animate_from(
+    id: impl Into<ElementId>,
+    initial: f32,
+    target: f32,
+    spec: MotionSpec,
+    epsilon: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> (f32, bool) {
+    let reduced = cx.reduce_motion();
+    if reduced || matches!(spec, MotionSpec::Instant) {
+        return (target, false);
+    }
+    let state = window.use_keyed_state((id.into(), "__verve-mount-spring"), cx, |_, _| {
+        MountSpringChannel::new(initial)
+    });
+    {
+        let current = state.read(cx);
+        if current.settled && (current.target - target).abs() <= 1e-5 {
+            return (target, false);
+        }
+    }
+    let now = cx.background_executor().now();
+    let (value, running) = state.update(cx, |channel, _| {
+        channel.step(target, spec, epsilon, now, reduced)
+    });
+    if running && window.is_visible() {
+        window.request_animation_frame();
+    }
+    (value, running)
+}
+
+fn is_activate_key(ev: &KeyDownEvent) -> bool {
+    !ev.keystroke.modifiers.modified() && matches!(ev.keystroke.key.as_str(), "enter" | "space")
+}
+
+fn mode_options_width_fingerprint(options: &[ModeOption]) -> u64 {
+    // Cheap deterministic FNV-1a 64-bit hash over option IDs and weighted character widths
+    // so upstream `ButtonGroup`'s shrink-wrapped width cache resets cleanly whenever live
+    // locale switches or dynamic badge counts widen labels.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, byte: u8| {
+        *h ^= u64::from(byte);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for opt in options {
+        for &b in opt.id.as_bytes() {
+            mix(&mut hash, b);
+        }
+        mix(&mut hash, 0xff);
+        let weighted_width: usize = opt
+            .label
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum();
+        for b in (weighted_width as u32).to_le_bytes() {
+            mix(&mut hash, b);
+        }
+        mix(&mut hash, u8::from(opt.icon.is_some()));
+    }
+    hash
+}
 
 // ============================================================================
 // VerveLogoMark (Concept C Rounded-Square Primary Container V + Apex Dot Emblem)
@@ -164,6 +381,7 @@ pub struct EditorialSplitButton {
     id: ElementId,
     label: SharedString,
     menu_label: SharedString,
+    tooltip: Option<SharedString>,
     leading_content: Option<AnyElement>,
     menu_items: Vec<MenuItem>,
     height: Pixels,
@@ -186,6 +404,7 @@ impl EditorialSplitButton {
             id: id.into(),
             label: label.into(),
             menu_label: menu_label.into(),
+            tooltip: None,
             leading_content: None,
             menu_items: menu_items.into_iter().collect(),
             height: px(36.0),
@@ -194,6 +413,13 @@ impl EditorialSplitButton {
             menu_anchor: Anchor::TopRight,
             on_activate: None,
         }
+    }
+
+    /// Attaches a plain tooltip scoped strictly to the leading primary segment and automatically
+    /// suppressed while the trailing dropdown menu is open so it never collides over menu items.
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
     }
 
     /// Replaces the leading label presentation while keeping `label` as the accessible button name.
@@ -237,12 +463,22 @@ impl RenderOnce for EditorialSplitButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let theme = current_material_theme(window, cx);
+        let reduced = cx.reduce_motion();
         let motion = theme
             .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
+            .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
+        let color_motion = theme
+            .motion
+            .spec(MotionKind::Effects, MotionSpeed::Fast, reduced);
 
         let open_state = window.use_keyed_state((self.id.clone(), "split-open"), cx, |_, _| false);
         let open = *open_state.read(cx);
+        let lead_focus = window
+            .use_keyed_state((self.id.clone(), "split-lead-focus"), cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
         let trail_focus = window
             .use_keyed_state((self.id.clone(), "split-trail-focus"), cx, |_, cx| {
                 cx.focus_handle()
@@ -267,6 +503,14 @@ impl RenderOnce for EditorialSplitButton {
             window,
             cx,
         );
+        let open_color_t = animate(
+            (self.id.clone(), "split-open-color"),
+            if open { 1.0 } else { 0.0 },
+            color_motion,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
 
         let container_bg = tokens.secondary_container;
         let container_fg = tokens.on_secondary_container;
@@ -280,10 +524,13 @@ impl RenderOnce for EditorialSplitButton {
         });
 
         let leading_id = ElementId::from((self.id.clone(), "primary"));
+        let active_handler = self.on_activate.filter(|_| !self.disabled);
+        let lead_focus_a11y = lead_focus.clone();
         let leading_btn = div()
             .id(leading_id)
             .role(Role::Button)
             .aria_label(self.label)
+            .when(!self.disabled, |s| s.track_focus(&lead_focus))
             .h(px(height_f32))
             .px(px(14.0))
             .rounded_tl(px(999.0))
@@ -303,32 +550,52 @@ impl RenderOnce for EditorialSplitButton {
                     .hover(move |h| h.bg(container_hover))
                     .active(|a| a.rounded_tl(px(14.0)).rounded_bl(px(14.0)))
             })
-            .when_some(self.on_activate.filter(|_| !self.disabled), |s, cb| {
+            .when_some(active_handler, |s, cb| {
+                let cb_key = Rc::clone(&cb);
+                let cb_a11y = Rc::clone(&cb);
                 s.on_click(move |_, window, cx| cb(window, cx))
+                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                        if is_activate_key(ev) {
+                            cb_key(window, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        lead_focus_a11y.focus(window, cx);
+                        cb_a11y(window, cx);
+                    })
             })
             .child(leading_inner);
 
         #[cfg(any(test, feature = "test-support"))]
-        let leading_btn = leading_btn.test_support();
+        let leading_btn = leading_btn.test_support().a11y_disabled(self.disabled);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let leading_btn = leading_btn.a11y_disabled(self.disabled);
 
-        let trail_bg = if open { tokens.primary } else { container_bg };
-        let trail_fg = if open {
-            tokens.on_primary
-        } else {
-            container_fg
+        let leading_slot = match self.tooltip {
+            Some(tip) => Tooltip::plain((self.id.clone(), "tooltip"), leading_btn, tip)
+                .enable_user_input(!open)
+                .into_any_element(),
+            None => leading_btn.into_any_element(),
         };
+
+        let trail_bg = lerp_hsla(container_bg, tokens.primary, open_color_t);
+        let trail_fg = lerp_hsla(container_fg, tokens.on_primary, open_color_t);
         let trail_hover = trail_bg.blend(trail_fg.opacity(0.08));
         let trail_disabled = self.menu_disabled || self.menu_items.is_empty();
         let trail_id = ElementId::from((self.id.clone(), "secondary"));
         let menu_label = self.menu_label;
 
-        let build_trail = move |is_open: bool| {
+        let build_trail = move |is_open: bool, toggle: Option<RowClickHandler>| {
+            let focus_click = trail_focus.clone();
+            let focus_expand = trail_focus.clone();
+            let focus_collapse = trail_focus.clone();
             let btn = div()
                 .id(trail_id)
                 .role(Role::Button)
                 .aria_label(menu_label)
                 .aria_expanded(is_open)
-                .track_focus(&trail_focus)
+                .when(!trail_disabled, |s| s.track_focus(&trail_focus))
                 .w(px(34.0))
                 .h(px(height_f32))
                 .rounded_tl(px(inner_r))
@@ -343,7 +610,40 @@ impl RenderOnce for EditorialSplitButton {
                 .justify_center()
                 .when(trail_disabled, |s| s.opacity(0.48))
                 .when(!trail_disabled, |s| {
-                    s.cursor_pointer().hover(move |h| h.bg(trail_hover))
+                    s.cursor_pointer()
+                        .hover(move |h| h.bg(trail_hover))
+                        .active(|a| a.rounded(px(10.0)))
+                })
+                .when_some(toggle.filter(|_| !trail_disabled), |s, toggle_fn| {
+                    let toggle_key = Rc::clone(&toggle_fn);
+                    let toggle_click = Rc::clone(&toggle_fn);
+                    let toggle_expand = Rc::clone(&toggle_fn);
+                    let toggle_collapse = toggle_fn;
+                    s.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                        if is_activate_key(ev) {
+                            toggle_key(window, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                        focus_click.focus(window, cx);
+                        toggle_click(window, cx);
+                    })
+                    .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
+                        if !is_open {
+                            focus_expand.focus(window, cx);
+                            toggle_expand(window, cx);
+                        }
+                    })
+                    .on_a11y_action(
+                        AccessibleAction::Collapse,
+                        move |_, window, cx| {
+                            if is_open {
+                                focus_collapse.focus(window, cx);
+                                toggle_collapse(window, cx);
+                            }
+                        },
+                    )
                 })
                 .child(
                     Icon::svg_data(Arc::clone(&SPLIT_CHEVRON_SVG))
@@ -353,20 +653,23 @@ impl RenderOnce for EditorialSplitButton {
                 );
 
             #[cfg(any(test, feature = "test-support"))]
-            return btn.test_support().into_any_element();
+            return btn
+                .test_support()
+                .a11y_disabled(trail_disabled)
+                .into_any_element();
 
             #[cfg(not(any(test, feature = "test-support")))]
-            btn.into_any_element()
+            btn.a11y_disabled(trail_disabled).into_any_element()
         };
 
         let trailing = if trail_disabled {
-            build_trail(false)
+            build_trail(false, None)
         } else {
             let open_entity = open_state.clone();
             Menu::composed(
                 (self.id.clone(), "menu"),
                 self.menu_items,
-                move |is_open, _toggle| build_trail(is_open),
+                move |is_open, toggle| build_trail(is_open, Some(toggle)),
             )
             .anchor(self.menu_anchor)
             .offset(px(8.0))
@@ -387,7 +690,7 @@ impl RenderOnce for EditorialSplitButton {
             .flex_row()
             .items_center()
             .gap(px(2.0))
-            .child(leading_btn)
+            .child(leading_slot)
             .child(trailing);
 
         #[cfg(any(test, feature = "test-support"))]
@@ -706,27 +1009,87 @@ impl ParentElement for SegmentedRow {
 }
 
 impl RenderOnce for SegmentedRow {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let (bg, fg) = if self.selected {
-            (tokens.primary_container, tokens.on_primary_container)
+        let (target_top_r, target_bottom_r) = if self.selected {
+            (18.0_f32, 18.0_f32)
         } else if self.expanded {
-            (tokens.surface_container, tokens.on_surface)
-        } else {
-            (tokens.surface_container_low, tokens.on_surface)
-        };
-
-        let (top_r, bottom_r) = if self.selected {
-            (px(18.0), px(18.0))
-        } else if self.expanded {
-            (px(22.0), px(22.0))
+            (22.0_f32, 22.0_f32)
         } else {
             match self.position {
-                SegmentedPosition::First => (px(24.0), px(4.0)),
-                SegmentedPosition::Middle => (px(4.0), px(4.0)),
-                SegmentedPosition::Last => (px(4.0), px(24.0)),
-                SegmentedPosition::Only => (px(24.0), px(24.0)),
+                SegmentedPosition::First => (24.0_f32, 4.0_f32),
+                SegmentedPosition::Middle => (4.0_f32, 4.0_f32),
+                SegmentedPosition::Last => (4.0_f32, 24.0_f32),
+                SegmentedPosition::Only => (24.0_f32, 24.0_f32),
             }
+        };
+
+        let (top_r, bottom_r, bg, fg) = if let Some(id) = self.id.as_ref() {
+            let theme = current_material_theme(window, cx);
+            let reduced = cx.reduce_motion();
+            let radius_motion = theme
+                .motion
+                .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
+            let tone_motion = theme
+                .motion
+                .spec(MotionKind::Effects, MotionSpeed::Fast, reduced);
+
+            // Preserve subtle M3 Expressive elastic spring overshoot within [4px, 26px].
+            let top_r = animate(
+                (id.clone(), "seg-top-r"),
+                target_top_r,
+                radius_motion,
+                window,
+                cx,
+            )
+            .clamp(4.0, 26.0);
+            let bottom_r = animate(
+                (id.clone(), "seg-bot-r"),
+                target_bottom_r,
+                radius_motion,
+                window,
+                cx,
+            )
+            .clamp(4.0, 26.0);
+
+            let exp_t = animate(
+                (id.clone(), "seg-exp-t"),
+                if self.expanded && !self.selected {
+                    1.0
+                } else {
+                    0.0
+                },
+                tone_motion,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+            let sel_t = animate(
+                (id.clone(), "seg-sel-t"),
+                if self.selected { 1.0 } else { 0.0 },
+                tone_motion,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
+
+            let resting_bg = lerp_hsla(
+                tokens.surface_container_low,
+                tokens.surface_container,
+                exp_t,
+            );
+            let bg = lerp_hsla(resting_bg, tokens.primary_container, sel_t);
+            let fg = lerp_hsla(tokens.on_surface, tokens.on_primary_container, sel_t);
+            (px(top_r), px(bottom_r), bg, fg)
+        } else {
+            let (bg, fg) = if self.selected {
+                (tokens.primary_container, tokens.on_primary_container)
+            } else if self.expanded {
+                (tokens.surface_container, tokens.on_surface)
+            } else {
+                (tokens.surface_container_low, tokens.on_surface)
+            };
+            (px(target_top_r), px(target_bottom_r), bg, fg)
         };
 
         let base = div()
@@ -745,21 +1108,48 @@ impl RenderOnce for SegmentedRow {
 
         if let Some(id) = self.id {
             let hover_bg = if self.selected {
-                tokens.primary_container
+                tokens
+                    .primary_container
+                    .blend(tokens.on_primary_container.opacity(0.06))
             } else {
                 tokens.surface_container
             };
             let clickable = self.clickable || self.on_click.is_some();
+            let row_focus = self.on_click.is_some().then(|| {
+                window
+                    .use_keyed_state((id.clone(), "seg-focus"), cx, |_, cx| cx.focus_handle())
+                    .read(cx)
+                    .clone()
+            });
             let row = base
                 .id(id)
                 .when_some(self.aria_label, |el, label| el.aria_label(label))
                 .when(self.selected, |el| el.aria_selected(true))
+                .when_some(row_focus.clone(), |el, focus| {
+                    el.role(Role::Button).track_focus(&focus)
+                })
                 .when(clickable, |el| {
                     el.cursor_pointer()
                         .hover(move |s| s.bg(hover_bg).rounded(px(18.0)))
+                        .active(|a| a.rounded(px(16.0)))
                 })
                 .when_some(self.on_click, |el, handler| {
+                    let handler_key = Rc::clone(&handler);
+                    let handler_a11y = Rc::clone(&handler);
+                    let focus_a11y = row_focus.clone();
                     el.on_click(move |_, window, cx| handler(window, cx))
+                        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                            if is_activate_key(ev) {
+                                handler_key(window, cx);
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            if let Some(focus) = focus_a11y.as_ref() {
+                                focus.focus(window, cx);
+                            }
+                            handler_a11y(window, cx);
+                        })
                 });
 
             #[cfg(any(test, feature = "test-support"))]
@@ -921,20 +1311,34 @@ impl RenderOnce for HeroTogglePill {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let theme = current_material_theme(window, cx);
-        let motion = theme
+        let reduced = cx.reduce_motion();
+        let shape_motion = theme
             .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
-        let target_radius = if self.checked { 18.0 } else { 29.0 };
+            .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
+        let color_motion = theme
+            .motion
+            .spec(MotionKind::Effects, MotionSpeed::Default, reduced);
+
+        // Preserve subtle M3 Expressive elastic spring overshoot in [12px, 30px].
+        let target_radius = if self.checked { 16.0 } else { 29.0 };
         let radius = animate(
             (self.id.clone(), "hero-toggle-radius"),
             target_radius,
-            motion,
+            shape_motion,
             window,
             cx,
         )
-        .clamp(14.0, 29.0);
+        .clamp(12.0, 30.0);
+        let color_t = animate(
+            (self.id.clone(), "hero-toggle-color"),
+            if self.checked { 1.0 } else { 0.0 },
+            color_motion,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
 
-        let (bg, fg, badge_bg, badge_fg, hover_bg) = if self.checked {
+        let (active_bg, active_fg, active_badge_bg, active_badge_fg, active_hover_bg) =
             match self.tone {
                 HeroToggleTone::Primary => (
                     tokens.primary_container,
@@ -954,16 +1358,13 @@ impl RenderOnce for HeroTogglePill {
                         .tertiary_container
                         .blend(tokens.on_tertiary_container.opacity(0.06)),
                 ),
-            }
-        } else {
-            (
-                tokens.surface_container_high,
-                tokens.on_surface,
-                tokens.surface_container_low,
-                tokens.on_surface_variant,
-                tokens.surface_container_highest,
-            )
-        };
+            };
+
+        let bg = lerp_hsla(tokens.surface_container_high, active_bg, color_t);
+        let fg = lerp_hsla(tokens.on_surface, active_fg, color_t);
+        let badge_bg = lerp_hsla(tokens.surface_container_low, active_badge_bg, color_t);
+        let badge_fg = lerp_hsla(tokens.on_surface_variant, active_badge_fg, color_t);
+        let hover_bg = lerp_hsla(tokens.surface_container_highest, active_hover_bg, color_t);
 
         let disabled = self.disabled;
         let on_change = self.on_change;
@@ -1001,9 +1402,11 @@ impl RenderOnce for HeroTogglePill {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .when(disabled, |s| s.opacity(0.48))
+            .when(disabled, |s| s.opacity(0.62))
             .when(!disabled, |s| {
-                s.cursor_pointer().hover(move |h| h.bg(hover_bg))
+                s.cursor_pointer()
+                    .hover(move |h| h.bg(hover_bg))
+                    .active(|a| a.rounded(px(14.0)))
             })
             .when_some(on_change, |s, cb| {
                 s.on_change(move |next_state, _, window, cx| {
@@ -1096,6 +1499,8 @@ pub struct ModeButtonGroup {
     options: Vec<ModeOption>,
     selected: SharedString,
     size: ControlSize,
+    track: bool,
+    track_color: Option<Hsla>,
     on_change: Option<ModeSelectHandler>,
 }
 
@@ -1112,6 +1517,8 @@ impl ModeButtonGroup {
             options: options.into_iter().collect(),
             selected: SharedString::default(),
             size: ControlSize::Small,
+            track: true,
+            track_color: None,
             on_change: None,
         }
     }
@@ -1128,6 +1535,19 @@ impl ModeButtonGroup {
         self
     }
 
+    /// Controls whether the connected group is wrapped in an outer tonal pill track
+    /// (defaults to `true`; set to `false` inside [`FloatingActionDock`] to avoid pill-in-pill nesting).
+    pub fn track(mut self, track: bool) -> Self {
+        self.track = track;
+        self
+    }
+
+    /// Overrides the outer tonal pill track color (defaults to `surface_container_high` when `None`).
+    pub fn track_color(mut self, color: Option<Hsla>) -> Self {
+        self.track_color = color;
+        self
+    }
+
     /// Invoked with the newly selected option `id` when the user chooses a segment.
     pub fn on_change(
         mut self,
@@ -1141,6 +1561,12 @@ impl ModeButtonGroup {
 impl RenderOnce for ModeButtonGroup {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let width_fingerprint = mode_options_width_fingerprint(&self.options);
+        let scope_id = ElementId::from((
+            self.id.clone(),
+            SharedString::from(format!("w-{width_fingerprint:016x}")),
+        ));
+
         let items = self.options.into_iter().map(|opt| {
             let mut item = ButtonGroupItem::new(opt.id, opt.label).disabled(opt.disabled);
             if let Some(factory) = opt.icon {
@@ -1161,11 +1587,13 @@ impl RenderOnce for ModeButtonGroup {
             });
         }
 
-        div()
-            .flex_none()
-            .p(px(4.0))
-            .rounded_full()
-            .bg(tokens.surface_container_low)
+        // Scoping the outer container's GPUI element ID by the options width fingerprint resets
+        // upstream `ButtonGroup`'s internal width cache whenever live locale switches or dynamic
+        // count badges change widths, while preserving each child segment's exact leaf `ElementId`.
+        let wrapper = div().id(scope_id).flex_none();
+        let track_bg = self.track_color.unwrap_or(tokens.surface_container_high);
+        wrapper
+            .when(self.track, |el| el.p(px(4.0)).rounded_full().bg(track_bg))
             .child(segmented_group(group))
     }
 }
@@ -1183,7 +1611,7 @@ pub struct WavyQuotaBar {
     value: Option<f32>,
     tone: SemanticTone,
     wavelength: Pixels,
-    wave_speed: Pixels,
+    wave_speed: Option<Pixels>,
 }
 
 impl WavyQuotaBar {
@@ -1195,11 +1623,14 @@ impl WavyQuotaBar {
             value: None,
             tone: SemanticTone::Default,
             wavelength: px(28.0),
-            wave_speed: px(18.0),
+            wave_speed: None,
         }
     }
 
     /// Switches to determinate mode with progress fraction in `0.0..=1.0`.
+    ///
+    /// Determinate bars default to a static wavy crest (`0px/s`, zero idle repaints) unless
+    /// [`Self::wave_speed`] is explicitly set for an active transfer.
     pub fn value(mut self, value: f32) -> Self {
         self.value = Some(if value.is_nan() {
             0.0
@@ -1221,20 +1652,30 @@ impl WavyQuotaBar {
         self
     }
 
-    /// Sets the wave travel speed in logical pixels per second (defaults to `18px/s`).
+    /// Explicitly overrides the wave travel speed in logical pixels per second.
+    ///
+    /// Defaults to `0px/s` when determinate ([`Self::value`] set) to maintain `0fps` idle
+    /// hygiene, and `18px/s` when indeterminate.
     pub fn wave_speed(mut self, speed: Pixels) -> Self {
-        self.wave_speed = speed;
+        self.wave_speed = Some(speed);
         self
     }
 }
 
 impl RenderOnce for WavyQuotaBar {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let resolved_speed = self.wave_speed.unwrap_or_else(|| {
+            if self.value.is_some() {
+                px(0.0)
+            } else {
+                px(18.0)
+            }
+        });
         let mut progress = LinearProgress::new(self.id, self.aria_label)
             .shape(ProgressShape::Wavy)
             .tone(self.tone)
             .wavelength(self.wavelength)
-            .wave_speed(self.wave_speed)
+            .wave_speed(resolved_speed)
             .wave_amplitude_by(|p| if p > 0.03 && p < 0.98 { 1.0 } else { 0.0 });
         if let Some(value) = self.value {
             progress = progress.value(value);
@@ -1411,6 +1852,8 @@ impl RenderOnce for MorphLoader {
 struct SoftBurstClock {
     clock: LoopClock,
     visible: bool,
+    last_health: Option<KernelHealthState>,
+    spin_target: f32,
 }
 
 impl Default for SoftBurstClock {
@@ -1418,12 +1861,19 @@ impl Default for SoftBurstClock {
         Self {
             clock: LoopClock::default(),
             visible: true,
+            last_health: None,
+            spin_target: 0.0,
         }
     }
 }
 
-/// Expressive 10-lobe [`MaterialShape::SoftBurst`] emblem with gentle breathing rotation when active,
-/// used for Verve's hero kernel/connection status badge and brand crest.
+/// Expressive 10-lobe [`MaterialShape::SoftBurst`] emblem used for Verve's hero kernel/connection
+/// status badge and brand crest.
+///
+/// Continuous gentle breathing rotation runs strictly during transient [`KernelHealthState::Starting`]
+/// (or when explicitly requested via [`Self::breathing`]). Resting states (`Running`, `Stopped`,
+/// `Fault`) settle via a lively one-shot Material 3 Expressive spring spin/bloom and hold at `0fps`
+/// idle once settled.
 // UPSTREAM(gpui-material): `gpui_material_foundation` exposes `Shape` and 35 `MaterialShape`
 // polygons, but does not ship a declarative `IntoElement` shape widget with optional child overlay.
 #[derive(IntoElement)]
@@ -1431,6 +1881,7 @@ pub struct SoftBurstEmblem {
     id: ElementId,
     size: Pixels,
     active: bool,
+    breathing: Option<bool>,
     health: Option<KernelHealthState>,
     container_color: Option<Hsla>,
     core_color: Option<Hsla>,
@@ -1444,6 +1895,7 @@ impl SoftBurstEmblem {
             id: id.into(),
             size: px(44.0),
             active: true,
+            breathing: None,
             health: None,
             container_color: None,
             core_color: None,
@@ -1457,9 +1909,18 @@ impl SoftBurstEmblem {
         self
     }
 
-    /// Enables gentle breathing rotation when `true`, or renders calm & dimmed when `false`.
+    /// Controls whether the emblem renders at full prominence (`true`) or dimmed (`false`).
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    /// Explicitly enables or disables continuous gentle breathing oscillation.
+    ///
+    /// When unset, continuous breathing runs only while [`Self::health`] is
+    /// [`KernelHealthState::Starting`] so resting states incur zero idle repaint cost.
+    pub fn breathing(mut self, breathing: bool) -> Self {
+        self.breathing = Some(breathing);
         self
     }
 
@@ -1496,6 +1957,7 @@ impl SoftBurstEmblem {
 impl RenderOnce for SoftBurstEmblem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let theme = current_material_theme(window, cx);
         let (default_bg, default_core) = match self.health {
             Some(KernelHealthState::Running) => (tokens.primary_container, tokens.primary),
             Some(KernelHealthState::Starting) => (tokens.warning_container, tokens.warning),
@@ -1509,22 +1971,72 @@ impl RenderOnce for SoftBurstEmblem {
         let core = self.core_color.unwrap_or(default_core);
 
         let reduced = cx.reduce_motion();
-        let running = self.active && !reduced && window.is_window_active() && window.is_visible();
+        let continuous_breathing = self
+            .breathing
+            .unwrap_or(matches!(self.health, Some(KernelHealthState::Starting)));
+        let running =
+            continuous_breathing && !reduced && window.is_window_active() && window.is_visible();
+
         let state = window.use_keyed_state((self.id.clone(), "soft-burst-clock"), cx, |_, _| {
-            SoftBurstClock::default()
+            SoftBurstClock {
+                last_health: self.health,
+                ..SoftBurstClock::default()
+            }
         });
+
         let now = cx.background_executor().now();
-        let elapsed = state.update(cx, |s, _| {
-            s.clock
+        let (elapsed, spin_target) = state.update(cx, |s, _| {
+            if s.last_health != self.health {
+                if matches!(self.health, Some(KernelHealthState::Running)) {
+                    // Celebratory 72° (2-lobe symmetric) spin impulse when kernel comes online.
+                    s.spin_target += TAU / 5.0;
+                } else if s.last_health.is_some() && self.health.is_some() {
+                    // Subtle 36° (1-lobe symmetric) settle on other health transitions.
+                    s.spin_target += TAU / 10.0;
+                }
+                s.last_health = self.health;
+            }
+            let elapsed = s
+                .clock
                 .advance(now, running && s.visible, reduced)
-                .as_secs_f32()
+                .as_secs_f32();
+            (elapsed, s.spin_target)
         });
-        // Calm 14-second breathing oscillation (+/- 12 degrees) mirroring Concept C.
-        let angle = if running {
+
+        let spin_motion = theme
+            .motion
+            .spec(MotionKind::Spatial, MotionSpeed::Slow, reduced);
+        let bloom_motion = theme
+            .motion
+            .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
+        let spin_angle = animate(
+            (self.id.clone(), "soft-burst-spin"),
+            spin_target,
+            spin_motion,
+            window,
+            cx,
+        );
+        let breath_angle = if running {
             (elapsed * (TAU / 14.0)).sin() * 0.21
         } else {
             0.0
         };
+        let angle = spin_angle + breath_angle;
+
+        let target_core_ratio = match self.health {
+            Some(KernelHealthState::Running) => 0.30,
+            Some(KernelHealthState::Starting) => 0.27,
+            Some(KernelHealthState::Stopped | KernelHealthState::Fault) => 0.23,
+            None => 0.27,
+        };
+        let core_ratio = animate(
+            (self.id.clone(), "soft-burst-core-bloom"),
+            target_core_ratio,
+            bloom_motion,
+            window,
+            cx,
+        )
+        .clamp(0.18, 0.36);
 
         let paint_state = state.clone();
         let bg_canvas = canvas(
@@ -1556,7 +2068,7 @@ impl RenderOnce for SoftBurstEmblem {
         .absolute()
         .inset_0();
 
-        let core_size = (f32::from(self.size) * 0.27).clamp(6.0, 16.0);
+        let core_size = (f32::from(self.size) * core_ratio).clamp(6.0, 18.0);
         let center = self.center_content.unwrap_or_else(|| {
             div()
                 .size(px(core_size))
@@ -1677,8 +2189,37 @@ impl ParentElement for FloatingActionDock {
 }
 
 impl RenderOnce for FloatingActionDock {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let theme = current_material_theme(window, cx);
+        let reduced = cx.reduce_motion();
+        let lift_motion = theme
+            .motion
+            .spec(MotionKind::Spatial, MotionSpeed::Default, reduced);
+        let alpha_motion = theme
+            .motion
+            .spec(MotionKind::Effects, MotionSpeed::Fast, reduced);
+        let (lift, _) = animate_from(
+            (self.id.clone(), "dock-enter-lift"),
+            0.0,
+            1.0,
+            lift_motion,
+            0.002,
+            window,
+            cx,
+        );
+        let (alpha, _) = animate_from(
+            (self.id.clone(), "dock-enter-alpha"),
+            0.0,
+            1.0,
+            alpha_motion,
+            0.004,
+            window,
+            cx,
+        );
+        let bottom_px = f32::from(self.bottom_offset) - 18.0 * (1.0 - lift);
+        let opacity = alpha.clamp(0.0, 1.0);
+
         let mut toolbar = Toolbar::new(self.id, self.aria_label, self.actions)
             .placement(ToolbarPlacement::Floating)
             .orientation(ToolbarOrientation::Horizontal)
@@ -1706,11 +2247,15 @@ impl RenderOnce for FloatingActionDock {
             );
         }
 
+        let border_rest = tokens.outline_variant.opacity(0.45);
+        let border_hover = tokens.outline.opacity(0.55);
+
         div()
             .absolute()
             .left_0()
             .right_0()
-            .bottom(self.bottom_offset)
+            .bottom(px(bottom_px))
+            .when(opacity < 0.999, |el| el.opacity(opacity))
             .flex()
             .flex_row()
             .justify_center()
@@ -1720,7 +2265,8 @@ impl RenderOnce for FloatingActionDock {
                     .flex_none()
                     .rounded_full()
                     .border_1()
-                    .border_color(tokens.outline_variant.opacity(0.45))
+                    .border_color(border_rest)
+                    .hover(move |h| h.border_color(border_hover))
                     .occlude()
                     .child(toolbar),
             )
@@ -1930,5 +2476,360 @@ impl RenderOnce for EmptyCanvas {
         }
 
         root
+    }
+}
+
+// ============================================================================
+// Lively Material 3 Expressive Motion Primitives (Zero-Idle-Cost Springs)
+// ============================================================================
+
+/// Material 3 Expressive directional Shared-Axis X (or vertical fade-through when `direction == 0`)
+/// transition wrapper with elastic spring overshoot and `0fps` idle rest once settled.
+///
+/// - `direction > 0`: slides forward from `+distance -> 0px` (`Spatial/Default`) + `Effects/Fast` opacity.
+/// - `direction < 0`: slides backward from `-distance -> 0px` (`Spatial/Default`) + `Effects/Fast` opacity.
+/// - `direction == 0`: vertical fade-through lift from `+distance -> 0px` (`Spatial/Fast`, default `10px`) + `Effects/Fast` opacity.
+/// - Respects `cx.reduce_motion()` by snapping immediately to settled state.
+#[derive(IntoElement)]
+pub struct SharedAxisTransition {
+    id: ElementId,
+    direction: i8,
+    distance: Option<Pixels>,
+    fill_parent: bool,
+    animate_on_mount: bool,
+    children: Vec<AnyElement>,
+}
+
+impl SharedAxisTransition {
+    /// Creates a directional [`SharedAxisTransition`] (`direction` in `-1 | 0 | 1`).
+    pub fn new(id: impl Into<ElementId>, direction: i8) -> Self {
+        Self {
+            id: id.into(),
+            direction: direction.signum(),
+            distance: None,
+            fill_parent: false,
+            animate_on_mount: true,
+            children: Vec::new(),
+        }
+    }
+
+    /// Creates a non-directional vertical fade-through transition (`direction == 0`).
+    pub fn fade_through(id: impl Into<ElementId>) -> Self {
+        Self::new(id, 0)
+    }
+
+    /// Overrides the starting travel distance (defaults to `28px` horizontal or `10px` vertical).
+    pub fn distance(mut self, distance: Pixels) -> Self {
+        self.distance = Some(distance);
+        self
+    }
+
+    /// Stretches the transition container with `.flex_1().min_h_0()` when `true` (ideal for
+    /// full-viewport route outlets and split panes; keep `false` inside scrollable columns).
+    pub fn fill_parent(mut self, fill: bool) -> Self {
+        self.fill_parent = fill;
+        self
+    }
+
+    /// Controls whether this mount triggers the entrance spring (defaults to `true`).
+    pub fn animate_on_mount(mut self, animate: bool) -> Self {
+        self.animate_on_mount = animate;
+        self
+    }
+}
+
+impl ParentElement for SharedAxisTransition {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for SharedAxisTransition {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let reduced = cx.reduce_motion() || !self.animate_on_mount;
+        let (dx, dy, opacity) = if reduced {
+            (0.0_f32, 0.0_f32, 1.0_f32)
+        } else {
+            let theme = current_material_theme(window, cx);
+            let alpha_spec = theme
+                .motion
+                .spec(MotionKind::Effects, MotionSpeed::Fast, false);
+            let (alpha, _) = animate_from(
+                (self.id.clone(), "axis-alpha"),
+                0.0,
+                1.0,
+                alpha_spec,
+                0.004,
+                window,
+                cx,
+            );
+            if self.direction == 0 {
+                let start_y = self.distance.map(f32::from).unwrap_or(10.0).abs();
+                let y_spec = theme
+                    .motion
+                    .spec(MotionKind::Spatial, MotionSpeed::Fast, false);
+                let (dy, _) = animate_from(
+                    (self.id.clone(), "axis-y"),
+                    start_y,
+                    0.0,
+                    y_spec,
+                    0.05,
+                    window,
+                    cx,
+                );
+                (0.0, dy, alpha.clamp(0.0, 1.0))
+            } else {
+                let start_x =
+                    f32::from(self.direction) * self.distance.map(f32::from).unwrap_or(28.0).abs();
+                let x_spec = theme
+                    .motion
+                    .spec(MotionKind::Spatial, MotionSpeed::Default, false);
+                let (dx, _) = animate_from(
+                    (self.id.clone(), "axis-x"),
+                    start_x,
+                    0.0,
+                    x_spec,
+                    0.05,
+                    window,
+                    cx,
+                );
+                (dx, 0.0, alpha.clamp(0.0, 1.0))
+            }
+        };
+
+        let inner = div()
+            .w_full()
+            .min_w_0()
+            .when(self.fill_parent, |el| el.flex_1().min_h_0())
+            .flex()
+            .flex_col()
+            .when(dx.abs() >= 0.05, |el| el.ml(px(dx)).mr(px(-dx)))
+            .when(dy.abs() >= 0.05, |el| el.mt(px(dy)).mb(px(-dy)))
+            .when(opacity < 0.999, |el| el.opacity(opacity))
+            .children(self.children);
+
+        div()
+            .id(self.id)
+            .w_full()
+            .min_w_0()
+            .when(self.fill_parent, |el| el.flex_1().min_h_0())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(inner)
+    }
+}
+
+/// Reusable Material 3 Expressive progressive-disclosure container that smoothly reveals its
+/// children with a `Fast Spatial` vertical spring slide (`-8px -> 0px`) and `Fast Effects`
+/// opacity fade whenever `open` transitions from `false` to `true`.
+///
+/// Unmounts cleanly when `open` is `false`, respects `cx.reduce_motion()`, and sits at `0fps`
+/// idle once settled.
+#[derive(IntoElement)]
+pub struct AnimatedDisclosure {
+    id: ElementId,
+    open: bool,
+    offset: Pixels,
+    children: Vec<AnyElement>,
+}
+
+impl AnimatedDisclosure {
+    /// Creates an [`AnimatedDisclosure`] gated by `open`.
+    pub fn new(id: impl Into<ElementId>, open: bool) -> Self {
+        Self {
+            id: id.into(),
+            open,
+            offset: px(-8.0),
+            children: Vec::new(),
+        }
+    }
+
+    /// Overrides the starting vertical slide offset on reveal (defaults to `-8px`).
+    pub fn offset(mut self, offset: Pixels) -> Self {
+        self.offset = offset;
+        self
+    }
+}
+
+impl ParentElement for AnimatedDisclosure {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for AnimatedDisclosure {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        render_disclosure_reveal(self.id, f32::from(self.offset), self.children, window, cx)
+    }
+}
+
+/// One-shot Material 3 Expressive mount reveal wrapper (`-10px -> 0px` `Spatial/Fast` spring +
+/// `0 -> 1` `Effects/Fast` opacity fade) for conditionally mounted disclosure sections such as
+/// expanded proxy node grids, connection metadata drawers, and advanced settings panels.
+///
+/// Snaps immediately on `cx.reduce_motion()` and consumes `0fps` once settled.
+#[derive(IntoElement)]
+pub struct DisclosureReveal {
+    id: ElementId,
+    offset: Pixels,
+    content: AnyElement,
+}
+
+impl DisclosureReveal {
+    /// Creates a [`DisclosureReveal`] wrapping `content`.
+    pub fn new(id: impl Into<ElementId>, content: impl IntoElement) -> Self {
+        Self {
+            id: id.into(),
+            offset: px(-10.0),
+            content: content.into_any_element(),
+        }
+    }
+
+    /// Overrides the starting vertical slide offset on mount (defaults to `-10px`).
+    pub fn offset(mut self, offset: Pixels) -> Self {
+        self.offset = offset;
+        self
+    }
+}
+
+impl RenderOnce for DisclosureReveal {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        render_disclosure_reveal(
+            self.id,
+            f32::from(self.offset),
+            vec![self.content],
+            window,
+            cx,
+        )
+    }
+}
+
+fn render_disclosure_reveal(
+    id: ElementId,
+    start_offset_y: f32,
+    children: Vec<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let reduced = cx.reduce_motion();
+    let (dy, opacity) = if reduced {
+        (0.0_f32, 1.0_f32)
+    } else {
+        let theme = current_material_theme(window, cx);
+        let y_spec = theme
+            .motion
+            .spec(MotionKind::Spatial, MotionSpeed::Fast, false);
+        let alpha_spec = theme
+            .motion
+            .spec(MotionKind::Effects, MotionSpeed::Fast, false);
+        let (dy, _) = animate_from(
+            (id.clone(), "disclosure-y"),
+            start_offset_y,
+            0.0,
+            y_spec,
+            0.05,
+            window,
+            cx,
+        );
+        let (alpha, _) = animate_from(
+            (id.clone(), "disclosure-alpha"),
+            0.0,
+            1.0,
+            alpha_spec,
+            0.004,
+            window,
+            cx,
+        );
+        (dy, alpha.clamp(0.0, 1.0))
+    };
+
+    let animating = dy.abs() >= 0.05 || opacity < 0.999;
+    div()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .when(animating, |el| el.overflow_hidden())
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .when(dy.abs() >= 0.05, |el| el.mt(px(dy)).mb(px(-dy)))
+                .when(opacity < 0.999, |el| el.opacity(opacity))
+                .children(children),
+        )
+        .into_any_element()
+}
+
+/// Spring-rotating Material 3 Expressive disclosure chevron (`0 <-> PI` via `Spatial/Fast`),
+/// replacing abrupt two-symbol expand/collapse swaps with fluid elastic rotation at `0fps` idle.
+#[derive(IntoElement)]
+pub struct AnimatedChevron {
+    id: ElementId,
+    expanded: bool,
+    size: Pixels,
+    color: Option<Hsla>,
+}
+
+impl AnimatedChevron {
+    /// Creates an [`AnimatedChevron`] pointing down when `expanded` is `false` and rotating
+    /// smoothly `180°` upward when `expanded` is `true`.
+    pub fn new(id: impl Into<ElementId>, expanded: bool) -> Self {
+        Self {
+            id: id.into(),
+            expanded,
+            size: px(18.0),
+            color: None,
+        }
+    }
+
+    /// Sets the chevron icon size in logical pixels (defaults to `18px`).
+    pub fn size(mut self, size: Pixels) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Overrides the chevron icon color (defaults to `on_surface_variant`).
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+impl RenderOnce for AnimatedChevron {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
+        let theme = current_material_theme(window, cx);
+        let motion = theme
+            .motion
+            .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
+        let angle = animate(
+            (self.id.clone(), "chevron-angle"),
+            if self.expanded { PI } else { 0.0 },
+            motion,
+            window,
+            cx,
+        );
+        let color = self.color.unwrap_or(tokens.on_surface_variant);
+
+        div()
+            .id(self.id)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::svg_data(Arc::clone(&SPLIT_CHEVRON_SVG))
+                    .size(self.size)
+                    .color_override(color)
+                    .rotate(Radians(angle)),
+            )
     }
 }
