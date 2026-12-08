@@ -20,16 +20,16 @@ use gpui::{
 };
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
-    Banner, BannerColors, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextField,
-    TextFieldColorOverrides, TextFieldColors, TextFieldState,
+    Banner, BannerColors, ControlSize, Scrollbar, SemanticTone, Switch, Text, TextAreaState,
+    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::config::StoreNoticeKind;
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption,
-    OverlayScrollbar, PageCanvas, SegmentedGroup, SegmentedRow, SharedAxisTransition, ThemeTokens,
-    TonalPill, TonalPillTone, apply_theme, build_material_theme, theme_tokens,
+    AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption, PageCanvas,
+    SegmentedGroup, SegmentedRow, SharedAxisTransition, ThemeTokens, TonalPill, TonalPillTone,
+    apply_theme, build_material_theme, theme_tokens,
 };
 
 pub use cvr_import_sheet::{CvrImportSheet, note_text as cvr_import_note_text};
@@ -538,6 +538,6 @@ impl Render for SettingsView {
                     .track_scroll(&self.scroll)
                     .child(canvas),
             )
-            .child(OverlayScrollbar::vertical(&self.scroll).id("settings-scrollbar"))
+            .child(Scrollbar::vertical("settings-scrollbar", &self.scroll))
     }
 }

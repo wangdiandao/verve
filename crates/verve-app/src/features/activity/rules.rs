@@ -14,15 +14,15 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Text, TextFieldEvent,
-    TextFieldState, Tooltip,
+    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Scrollbar, Text,
+    TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProviderKind, ProxyGroup, RuleEntry, RuleProviderInfo};
 use verve_core::{CoreError, DomainKind, Revision};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, OverlayScrollbar, SegmentedGroup,
-    SegmentedRow, SheetBody, ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+    DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, SegmentedGroup, SegmentedRow,
+    SheetBody, ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -595,10 +595,10 @@ pub(crate) fn render_rules_tab(
                 .track_scroll(&view.rules_state.list_scroll)
                 .size_full(),
             )
-            .child(
-                OverlayScrollbar::vertical(&view.rules_state.list_scroll)
-                    .id("activity-rules-scrollbar"),
-            )
+            .child(Scrollbar::vertical(
+                "activity-rules-scrollbar",
+                &view.rules_state.list_scroll,
+            ))
             .into_any_element()
     };
 
@@ -1151,7 +1151,10 @@ impl Render for RuleProvidersSheet {
                             .track_scroll(&self.scroll)
                             .child(body),
                     )
-                    .child(OverlayScrollbar::vertical(&self.scroll).id("rule-providers-scrollbar")),
+                    .child(Scrollbar::vertical(
+                        "rule-providers-scrollbar",
+                        &self.scroll,
+                    )),
             )
     }
 }

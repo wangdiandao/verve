@@ -1537,7 +1537,6 @@ impl Render for AppShell {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use gpui_material::MaterialRoot;
     use verve_ui_kit::init_ui_kit;
 
     fn toast(message: &str, is_error: bool) -> ToastNotification {
@@ -1558,18 +1557,11 @@ mod tests {
             cx.set_reduce_motion(true);
         });
 
-        let host_ref: Rc<RefCell<Option<Entity<SnackbarHost>>>> = Rc::new(RefCell::new(None));
-        let host_cap = Rc::clone(&host_ref);
-        let window = cx
-            .update(|cx| {
-                MaterialRoot::open_window(WindowOptions::default(), cx, move |_window, cx| {
-                    let host = cx.new(|_| SnackbarHost::default());
-                    *host_cap.borrow_mut() = Some(host.clone());
-                    host
-                })
-            })
-            .expect("open snackbar test window");
-        let host = host_ref.borrow().clone().expect("host captured");
+        use gpui_material::test::TestAppContextExt as _;
+
+        let (window, host) = cx.open_material_window(WindowOptions::default(), |_window, cx| {
+            cx.new(|_| SnackbarHost::default())
+        });
 
         let mut active_error_id: Option<SnackbarId> = None;
 

@@ -1,20 +1,17 @@
 //! Headless `#[gpui::test]` integration suite for the 0.0.3 Overview dashboard feature slice.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Bounds, ElementId, Entity, Modifiers, TestAppContext, VisualTestContext,
-    WeakEntity, WindowBounds, WindowOptions, px, size,
+    WindowBounds, WindowOptions, px, size,
 };
-use gpui_material::MaterialRoot;
 use gpui_material::window_chrome::title_bar_window_options_with_height;
 use verve_app::features::overview::{
     ProfileExpiryStatus, TerminalShell, compute_quota_summary, format_kernel_uptime,
@@ -436,25 +433,15 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     });
 
     // 1. Open wide (1080x720) window hosting AppShell on RouteId::Overview.
-    let wide_shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let wide_capture = Rc::clone(&wide_shell_ref);
-    let wide_window = cx
-        .update(|cx| {
-            let opts = sized_window_options(1080.0, 720.0, cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *wide_capture.borrow_mut() = Some(shell.downgrade());
-                shell
-            })
-        })
-        .expect("open wide AppShell window");
-    let wide_shell = wide_shell_ref
-        .borrow()
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-        .expect("wide shell");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.update(|cx| sized_window_options(1080.0, 720.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (wide_window, wide_shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+    let wide_shell_weak = wide_shell.downgrade();
 
     // Draw Overview in zh-CN at wide (1080x720) viewport -> two-column layout.
     cx.update_window(wide_window.into(), |_, window, cx| {
@@ -541,35 +528,18 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         },
     );
     assert!(
-        wide_shell_ref
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .upgrade()
-            .is_none(),
+        wide_shell_weak.upgrade().is_none(),
         "wide AppShell entity must be dropped on window close"
     );
 
     // 2. Open narrow (760x520) window -> single-column stacked layout in both en-US and zh-CN.
-    let narrow_shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let narrow_capture = Rc::clone(&narrow_shell_ref);
-    let narrow_window = cx
-        .update(|cx| {
-            let opts = sized_window_options(760.0, 520.0, cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *narrow_capture.borrow_mut() = Some(shell.downgrade());
-                shell
-            })
-        })
-        .expect("open narrow AppShell window");
-    let narrow_shell = narrow_shell_ref
-        .borrow()
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-        .expect("narrow shell");
+    let opts = cx.update(|cx| sized_window_options(760.0, 520.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (narrow_window, narrow_shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+    let narrow_shell_weak = narrow_shell.downgrade();
 
     cx.update_window(narrow_window.into(), |_, window, cx| {
         assert!(!uses_two_column_layout(f32::from(
@@ -626,12 +596,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         },
     );
     assert!(
-        narrow_shell_ref
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .upgrade()
-            .is_none(),
+        narrow_shell_weak.upgrade().is_none(),
         "narrow AppShell entity must be dropped on window close"
     );
 
@@ -769,25 +734,14 @@ fn overview_profile_refresh_shows_spinner_and_blocks_duplicate_clicks(cx: &mut T
     let commands = CommandDispatcher::new(bus, rt_handle);
     let error_rx = commands.subscribe_errors();
 
-    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let capture = Rc::clone(&shell_ref);
-    let window_handle = cx
-        .update(|cx| {
-            let opts = sized_window_options(1180.0, 760.0, cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *capture.borrow_mut() = Some(shell.downgrade());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-    let shell = shell_ref
-        .borrow()
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-        .expect("shell entity");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.update(|cx| sized_window_options(1180.0, 760.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window_handle, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     let refresh_btn_id = ElementId::from("overview-profile-refresh");
     let spinner_id = ElementId::from("overview-profile-refresh-loader");
@@ -986,25 +940,14 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
         })
     });
 
-    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let capture = Rc::clone(&shell_ref);
-    let window_handle = cx
-        .update(|cx| {
-            let opts = sized_window_options(1180.0, 820.0, cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *capture.borrow_mut() = Some(shell.downgrade());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-    let shell = shell_ref
-        .borrow()
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-        .expect("shell entity");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.update(|cx| sized_window_options(1180.0, 820.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window_handle, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
     let expand_bounds = visual_cx.update(|window, cx| {
@@ -1183,25 +1126,14 @@ fn overview_default_1080x720_clears_floating_dock_and_deduplicates_switches(
         })
     });
 
-    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let capture = shell_ref.clone();
-    let window_handle = cx
-        .update(|cx| {
-            let opts = sized_window_options(1080.0, 720.0, cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *capture.borrow_mut() = Some(shell.downgrade());
-                shell
-            })
-        })
-        .expect("open default 1080x720 AppShell window");
-    let shell = shell_ref
-        .borrow()
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-        .expect("shell entity");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.update(|cx| sized_window_options(1080.0, 720.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window_handle, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
 

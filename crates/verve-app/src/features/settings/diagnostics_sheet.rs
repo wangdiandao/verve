@@ -9,13 +9,13 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, SemanticTone, Text};
+use gpui_material::{Button, ControlSize, Scrollbar, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::DiagnosticPreview;
 use verve_ui_kit::{
-    EditorialHeader, EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, OverlayScrollbar,
-    SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone,
-    mono_font_family, theme_tokens,
+    EditorialHeader, EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup,
+    SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone, mono_font_family,
+    theme_tokens,
 };
 
 use super::tonal_banner;
@@ -562,10 +562,10 @@ impl Render for DiagnosticPreviewSheet {
                             .track_scroll(&self.scroll)
                             .child(SheetBody::new().child(body)),
                     )
-                    .child(
-                        OverlayScrollbar::vertical(&self.scroll)
-                            .id("diagnostics-preview-scrollbar"),
-                    ),
+                    .child(Scrollbar::vertical(
+                        "diagnostics-preview-scrollbar",
+                        &self.scroll,
+                    )),
             )
             .child(
                 SheetFooter::new()

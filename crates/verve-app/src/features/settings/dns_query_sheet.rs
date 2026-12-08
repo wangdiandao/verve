@@ -8,12 +8,14 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, SemanticTone, Text, TextFieldEvent, TextFieldState};
+use gpui_material::{
+    Button, ControlSize, Scrollbar, SemanticTone, Text, TextFieldEvent, TextFieldState,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::DnsQueryResult;
 use verve_ui_kit::{
-    EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, OverlayScrollbar, SegmentedGroup,
-    SegmentedRow, SheetBody, SheetFooter, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+    EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
+    SheetFooter, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
 };
 
 use super::{editorial_text_field, tonal_banner};
@@ -583,7 +585,7 @@ impl Render for DnsQuerySheet {
                                     .child(self.render_results(cx)),
                             ),
                     )
-                    .child(OverlayScrollbar::vertical(&self.scroll).id("dns-query-scrollbar")),
+                    .child(Scrollbar::vertical("dns-query-scrollbar", &self.scroll)),
             )
             .child(
                 SheetFooter::new()

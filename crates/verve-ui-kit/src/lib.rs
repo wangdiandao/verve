@@ -18,9 +18,9 @@ pub use chart::{
 pub use editorial::{
     AnimatedChevron, AnimatedDisclosure, DisclosureReveal, DockDivider, EditorialHeader,
     EditorialSplitButton, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
-    ModeButtonGroup, ModeOption, MorphLoader, OverlayScrollbar, PageCanvas, SegmentedGroup,
-    SegmentedPosition, SegmentedRow, SharedAxisTransition, SoftBurstEmblem, TonalPill,
-    TonalPillTone, VerveLogoMark, WavyQuotaBar, editorial_menu_style,
+    ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
+    SegmentedRow, SharedAxisTransition, SoftBurstEmblem, TonalPill, TonalPillTone, VerveLogoMark,
+    WavyQuotaBar, editorial_menu_style,
 };
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
@@ -28,7 +28,10 @@ pub use format::{
     format_unix_date, format_unix_datetime, format_unix_time_hms_ms, write_bytes,
     write_elapsed_compact, write_throughput_bps,
 };
-pub use gpui_base::{ScrollbarHandle, ScrollbarMode, ScrollbarPlacement};
+pub use gpui_base::ScrollbarHandle;
+pub use gpui_material::{
+    Scrollbar, ScrollbarAxis, ScrollbarColors, ScrollbarMode, ScrollbarPlacement, ScrollbarStyle,
+};
 pub use primitives::{LatencyBadge, SheetBody, SheetFooter, segmented_group};
 pub use theme::{
     AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, LatencyBand, SEED_COLOR_PRESETS,
@@ -628,7 +631,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn overlay_scrollbar_renders_for_scroll_uniform_and_virtual_handles(cx: &mut TestAppContext) {
+    fn material_scrollbar_renders_for_scroll_uniform_and_virtual_handles(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
         use gpui::{
             InteractiveElement, ScrollHandle, StatefulInteractiveElement, UniformListScrollHandle,
         };
@@ -637,7 +642,21 @@ mod tests {
         cx.update(|cx| {
             let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
             init_ui_kit(light, cx);
+            cx.set_reduce_motion(false);
+            let motion = gpui_material::project_base_theme(gpui_material::material_theme(cx), cx)
+                .scrollbar
+                .motion();
+            assert!(motion.enter() > Duration::ZERO);
+            assert!(motion.exit() > Duration::ZERO);
+            assert!(motion.expand() > Duration::ZERO);
+
             cx.set_reduce_motion(true);
+            let reduced = gpui_material::project_base_theme(gpui_material::material_theme(cx), cx)
+                .scrollbar
+                .motion();
+            assert_eq!(reduced.enter(), Duration::ZERO);
+            assert_eq!(reduced.exit(), Duration::ZERO);
+            assert_eq!(reduced.expand(), Duration::ZERO);
         });
 
         struct ScrollbarShowcase {
@@ -665,14 +684,14 @@ mod tests {
                             .child(div().w_full().h(px(900.0))),
                     )
                     .child(
-                        OverlayScrollbar::vertical(&self.scroll)
-                            .id("showcase-scroll-bar")
+                        Scrollbar::vertical("showcase-scroll-bar", &self.scroll)
                             .mode(ScrollbarMode::Always),
                     )
-                    .child(OverlayScrollbar::vertical(&self.uniform).id("showcase-uniform-bar"))
-                    .child(
-                        OverlayScrollbar::vertical(&self.virtual_list).id("showcase-virtual-bar"),
-                    )
+                    .child(Scrollbar::vertical("showcase-uniform-bar", &self.uniform))
+                    .child(Scrollbar::vertical(
+                        "showcase-virtual-bar",
+                        &self.virtual_list,
+                    ))
             }
         }
 
@@ -685,7 +704,7 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             let _ = window.draw(cx);
         })
-        .expect("light overlay scrollbar draw must succeed");
+        .expect("light Material scrollbar draw must succeed");
 
         cx.update(|cx| {
             let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
@@ -696,6 +715,6 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             let _ = window.draw(cx);
         })
-        .expect("dark overlay scrollbar draw must succeed");
+        .expect("dark Material scrollbar draw must succeed");
     }
 }

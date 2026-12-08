@@ -3,12 +3,10 @@
 //! profile cards with quota/expiry/compile diagnostics, detail sheet, and destructive delete dialog
 //! across both `zh-CN` and `en-US` locales.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +14,6 @@ use gpui::{
     AppContext, ElementId, Entity, InputEvent, IntoElement, Modifiers, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, TestAppContext, Window, div,
 };
-use gpui_material::MaterialRoot;
 use verve_app::features::profiles::{
     DEFAULT_LOCAL_YAML_TEMPLATE, LocalImportMode, NewLocalProfileSheet, ProfilesView,
 };
@@ -261,32 +258,26 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let view_ref: Rc<RefCell<Option<Entity<ProfilesView>>>> = Rc::new(RefCell::new(None));
-    let view_cap = Rc::clone(&view_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell_handle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
-                *view_cap.borrow_mut() = Some(view.clone());
-                cx.new(|_| ProfilesHarnessRoot {
-                    _shell: shell,
-                    view,
-                    sheet_host,
-                    confirm_host,
-                })
-            })
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, root) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
+        cx.new(|_| ProfilesHarnessRoot {
+            _shell: shell,
+            view,
+            sheet_host,
+            confirm_host,
         })
-        .expect("open Profiles harness window");
+    });
 
-    let view = view_ref.borrow().clone().expect("view captured");
+    let view = cx.read(|cx| root.read(cx).view.clone());
 
     // 1. Render empty state in zh-CN and en-US.
     for locale in ["zh-CN", "en-US"] {
@@ -545,36 +536,29 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let view_ref: Rc<RefCell<Option<Entity<ProfilesView>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
-    let view_cap = Rc::clone(&view_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell_handle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                *view_cap.borrow_mut() = Some(view.clone());
-                cx.new(|_| ProfilesHarnessRoot {
-                    _shell: shell,
-                    view,
-                    sheet_host,
-                    confirm_host,
-                })
-            })
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, root) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
+        cx.new(|_| ProfilesHarnessRoot {
+            _shell: shell,
+            view,
+            sheet_host,
+            confirm_host,
         })
-        .expect("open Profiles full harness window");
+    });
 
-    let shell = shell_ref.borrow().clone().expect("shell captured");
-    let view = view_ref.borrow().clone().expect("view captured");
+    let (shell, view) = cx.read(|cx| {
+        let r = root.read(cx);
+        (r._shell.clone(), r.view.clone())
+    });
 
     // 1. Render all cards in Light/Dark themes and zh-CN/en-US locales.
     for (locale, mode) in [
@@ -878,23 +862,14 @@ fn profiles_renders_compile_diagnostic_banner_when_activation_fails(cx: &mut Tes
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // Navigate AppShell to RouteId::Profiles and draw with diagnostic banner in both locales.
     for locale in ["en-US", "zh-CN"] {
@@ -973,23 +948,14 @@ fn profile_detail_sheet_trigger_opens_and_renders_in_both_locales(cx: &mut TestA
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
     let sheet_host = cx.read(|cx| shell.read(cx).sheet_host().clone());
     let profiles_view = cx.update(|cx| {
         let shell_handle = shell.read(cx).shell_handle().clone();

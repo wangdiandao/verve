@@ -1,6 +1,6 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive UI primitives for Verve.
 //!
-//! Built on top of real `gpui-material 0.5.1` widgets, spring motion, and shape views,
+//! Built on top of real `gpui-material 0.5.2` widgets, spring motion, and shape views,
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
@@ -17,7 +17,6 @@ use gpui::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
-use gpui_base::{Scrollbar, ScrollbarHandle, ScrollbarMode, ScrollbarPlacement};
 use gpui_material::foundation::{animate, current_material_theme};
 use gpui_material::theme::{
     ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpec,
@@ -2504,129 +2503,5 @@ impl RenderOnce for AnimatedChevron {
                     .color_override(color)
                     .rotate(Radians(angle)),
             )
-    }
-}
-
-// ============================================================================
-// OverlayScrollbar (M3 Expressive Interactive Thin Pill Overlay Scrollbar)
-// ============================================================================
-
-/// Material 3 Expressive overlay scrollbar wrapping interactive, draggable
-/// [`gpui_base::Scrollbar`] with zero layout width impact, thin rounded-pill styling,
-/// auto-hide on idle ([`ScrollbarMode::Scrolling`]), and smooth hover/drag width expansion.
-///
-/// Mount as a sibling after the scrollable viewport inside the same `relative()` parent.
-/// Works with [`gpui::ScrollHandle`], [`gpui::UniformListScrollHandle`],
-/// [`gpui_base::VirtualListScrollHandle`], and [`gpui::ListState`].
-#[derive(IntoElement)]
-pub struct OverlayScrollbar {
-    inner: Scrollbar,
-    mode: ScrollbarMode,
-}
-
-impl OverlayScrollbar {
-    /// Creates a vertical right-edge Material 3 Expressive overlay scrollbar bound to `scroll_handle`.
-    #[track_caller]
-    pub fn vertical<H: ScrollbarHandle + Clone>(scroll_handle: &H) -> Self {
-        Self {
-            inner: Scrollbar::vertical(scroll_handle),
-            mode: ScrollbarMode::Scrolling,
-        }
-    }
-
-    /// Creates a horizontal bottom-edge Material 3 Expressive overlay scrollbar bound to `scroll_handle`.
-    #[track_caller]
-    pub fn horizontal<H: ScrollbarHandle + Clone>(scroll_handle: &H) -> Self {
-        Self {
-            inner: Scrollbar::horizontal(scroll_handle),
-            mode: ScrollbarMode::Scrolling,
-        }
-    }
-
-    /// Creates a dual-axis Material 3 Expressive overlay scrollbar bound to `scroll_handle`.
-    #[track_caller]
-    pub fn both<H: ScrollbarHandle + Clone>(scroll_handle: &H) -> Self {
-        Self {
-            inner: Scrollbar::new(scroll_handle),
-            mode: ScrollbarMode::Scrolling,
-        }
-    }
-
-    /// Assigns a stable [`ElementId`] (defaults to `Location::caller()`).
-    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
-        self.inner = self.inner.id(id);
-        self
-    }
-
-    /// Overrides the visibility mode (defaults to [`ScrollbarMode::Scrolling`]).
-    pub fn mode(mut self, mode: ScrollbarMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
-    /// Overrides edge placement (defaults to [`ScrollbarPlacement::BottomRight`]).
-    pub fn placement(mut self, placement: ScrollbarPlacement) -> Self {
-        self.inner = self.inner.placement(placement);
-        self
-    }
-
-    /// Uses the scrollbar element's own layout bounds as its viewport instead of the
-    /// underlying scroll handle's bounds.
-    pub fn viewport_from_layout(mut self) -> Self {
-        self.inner = self.inner.viewport_from_layout();
-        self
-    }
-}
-
-impl RenderOnce for OverlayScrollbar {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Guard hidden/minimized windows so `gpui_base::Scrollbar` never schedules fade/width
-        // animation frames or idle timers while invisible (strict 0fps hidden hygiene).
-        if !window.is_visible() {
-            return div().into_any_element();
-        }
-        let (thumb_rest, thumb_hover, thumb_active) = with_theme_tokens(cx, |tokens| {
-            let rest = tokens
-                .on_surface_variant
-                .opacity(if tokens.is_dark { 0.44 } else { 0.36 });
-            let hover = tokens
-                .on_surface_variant
-                .opacity(if tokens.is_dark { 0.70 } else { 0.62 });
-            let active = tokens
-                .primary
-                .opacity(if tokens.is_dark { 0.88 } else { 0.80 });
-            (rest, hover, active)
-        });
-
-        self.inner
-            .mode(self.mode)
-            .styles(move |styles| {
-                styles
-                    .track(|t| t.bg(gpui::transparent_black()).width(px(12.0)))
-                    .track_hover(|t| t.bg(gpui::transparent_black()).width(px(12.0)))
-                    .track_active(|t| t.bg(gpui::transparent_black()).width(px(12.0)))
-                    .thumb(|t| {
-                        t.bg(thumb_rest)
-                            .width(px(5.0))
-                            .inset(px(3.0))
-                            .radius(px(999.0))
-                            .min_length(px(32.0))
-                    })
-                    .thumb_hover(|t| {
-                        t.bg(thumb_hover)
-                            .width(px(7.0))
-                            .inset(px(2.5))
-                            .radius(px(999.0))
-                            .min_length(px(32.0))
-                    })
-                    .thumb_active(|t| {
-                        t.bg(thumb_active)
-                            .width(px(8.0))
-                            .inset(px(2.0))
-                            .radius(px(999.0))
-                            .min_length(px(32.0))
-                    })
-            })
-            .into_any_element()
     }
 }

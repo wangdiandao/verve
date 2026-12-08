@@ -9,14 +9,15 @@ use gpui::{
 };
 use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, SemanticTone, Text,
-    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Scrollbar, SemanticTone,
+    Text, TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
+    Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_ui_kit::{
-    EmptyCanvas, MorphLoader, OverlayScrollbar, SegmentedGroup, SegmentedRow, SheetBody,
-    ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, ThemeTokens, TonalPill,
+    TonalPillTone, mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -751,9 +752,10 @@ impl Render for QuickRulesManageSheet {
                             .track_scroll(&self.scroll)
                             .child(body),
                     )
-                    .child(
-                        OverlayScrollbar::vertical(&self.scroll).id("quick-rules-manage-scrollbar"),
-                    ),
+                    .child(Scrollbar::vertical(
+                        "quick-rules-manage-scrollbar",
+                        &self.scroll,
+                    )),
             )
     }
 }

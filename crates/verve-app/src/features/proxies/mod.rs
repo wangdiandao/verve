@@ -33,15 +33,15 @@ use gpui_material::foundation::current_material_theme;
 use gpui_material::theme::{CornerShape, MotionKind, MotionSpeed};
 use gpui_material::{
     Badge, Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors,
-    ControlShapes, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, TextField,
-    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
+    ControlShapes, ControlSize, IconButton, Menu, MenuItem, Scrollbar, SemanticTone, Text,
+    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyMode};
 use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{
     DisclosureReveal, DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption,
-    MorphLoader, OverlayScrollbar, PageCanvas, editorial_menu_style, theme_tokens,
+    MorphLoader, PageCanvas, editorial_menu_style, theme_tokens,
 };
 
 use crate::bridge::proxy_groups::{
@@ -1280,7 +1280,10 @@ impl Render for ProxiesView {
                     }
                 })
                 .child(list)
-                .child(OverlayScrollbar::vertical(&self.list_scroll).id("proxies-list-scrollbar"))
+                .child(Scrollbar::vertical(
+                    "proxies-list-scrollbar",
+                    &self.list_scroll,
+                ))
                 .child(list_spy_canvas)
                 .into_any_element()
         };

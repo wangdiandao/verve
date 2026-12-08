@@ -1,14 +1,11 @@
 //! Headless `#[gpui::test]` coverage for the one-time "Verve closed unexpectedly" crash notice.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{AppContext, ElementId, Entity, TestAppContext};
-use gpui_material::MaterialRoot;
+use gpui::{AppContext, ElementId, TestAppContext};
 use verve_app::crash::{take_unreported_crash, write_crash_record};
 use verve_app::{
     AppShell, CommandDispatcher, PendingCrashNotice, TelemetrySource, UiStore,
@@ -131,19 +128,12 @@ fn crash_notice_banner_is_offered_once_and_dismissable(cx: &mut TestAppContext) 
     let store =
         cx.update(|cx| cx.new(|cx| UiStore::new(snapshots, telemetry, rt.handle().clone(), cx)));
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store, commands, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell");
-    let shell = shell_ref.borrow().clone().expect("shell");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store, commands, window, cx))
+    });
 
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);

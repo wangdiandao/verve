@@ -284,23 +284,14 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
     let store: Entity<UiStore> = cx.update(|cx| {
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_capture = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_capture.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // Verify all 5 routes render cleanly without panicking.
     for route in RouteId::ALL {
@@ -470,10 +461,13 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     });
 
     // Open initial AppShell on Overview: Traffic stream must be active (OverviewView = 1 lease).
-    let win1 = cx.update(|cx| {
-        tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx))
-            .expect("open first window")
+    let (foreground, open_task) = cx.update(|cx| {
+        (
+            cx.foreground_executor().clone(),
+            tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx)),
+        )
     });
+    let win1 = foreground.block_test(open_task).expect("open first window");
 
     cx.update_window(win1.into(), |_, window, cx| {
         let _ = window.draw(cx);
@@ -701,10 +695,13 @@ fn bilingual_locale_switching_updates_ui_tray_and_persists(cx: &mut TestAppConte
         })
     });
 
-    let win = cx.update(|cx| {
-        tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx))
-            .expect("open window")
+    let (foreground, open_task) = cx.update(|cx| {
+        (
+            cx.foreground_executor().clone(),
+            tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx)),
+        )
     });
+    let win = foreground.block_test(open_task).expect("open window");
     let shell = shell_ref.borrow().clone().expect("shell captured");
 
     // 1. Default startup locale is zh-CN.
@@ -1223,23 +1220,14 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // Initial render focuses AppShell.
     cx.update_window(window.into(), |_, window, cx| {
@@ -1374,23 +1362,14 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     for locale in ["zh-CN", "en-US"] {
         verve_app::i18n::apply_locale(locale);
@@ -1604,21 +1583,14 @@ fn app_shell_snackbar_priority_replacement_and_error_protection(cx: &mut TestApp
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
     let snackbar_host = cx.read(|cx| shell.read(cx).snackbar_host().clone());
     let toast_observer = commands.subscribe_toasts();
 

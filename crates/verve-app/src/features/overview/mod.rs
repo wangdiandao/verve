@@ -20,7 +20,7 @@ use gpui::{
 use gpui_material::theme::CornerShape;
 use gpui_material::{
     Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors, ControlShapes,
-    ControlSize, SemanticTone,
+    ControlSize, Scrollbar, SemanticTone,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
@@ -29,9 +29,8 @@ use verve_core::{
     TelemetrySlice,
 };
 use verve_ui_kit::{
-    ChartWindow, NormalizedTrafficSeries, OverlayScrollbar, PageCanvas, ThemeTokens,
-    TrafficDataPoint, format_duration_hms, format_throughput_bps, normalize_series_from_iter,
-    theme_tokens,
+    ChartWindow, NormalizedTrafficSeries, PageCanvas, ThemeTokens, TrafficDataPoint,
+    format_duration_hms, format_throughput_bps, normalize_series_from_iter, theme_tokens,
 };
 
 pub use crate::features::profile_metrics::{
@@ -736,7 +735,7 @@ impl Render for OverviewView {
                     .track_scroll(&self.scroll)
                     .child(canvas),
             )
-            .child(OverlayScrollbar::vertical(&self.scroll).id("overview-scrollbar"))
+            .child(Scrollbar::vertical("overview-scrollbar", &self.scroll))
             .child(floating_dock)
     }
 }

@@ -1,13 +1,9 @@
 //! Material 3 theme initialization, appearance modes, and semantic status/latency tokens.
 
 use std::sync::{LazyLock, OnceLock};
-use std::time::Duration;
 
 use gpui::{App, Global, Hsla, SharedString};
-use gpui_base::{
-    ScrollbarEntrance, ScrollbarMode, ScrollbarMotion, ScrollbarTheme, Theme as BaseTheme,
-    TypographyTokens,
-};
+use gpui_base::TypographyTokens;
 use gpui_material::MaterialTheme;
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::{
@@ -167,29 +163,12 @@ pub fn build_material_theme(
         .motion(MotionScheme::Expressive)
 }
 
-fn apply_scrollbar_motion_theme(cx: &mut App) {
-    let scrollbar = &mut BaseTheme::global_mut(cx).scrollbar;
-    let styles = scrollbar.styles().clone();
-    *scrollbar = ScrollbarTheme::new()
-        .with_mode(ScrollbarMode::Scrolling)
-        .with_motion(
-            ScrollbarMotion::default()
-                .with_idle(Duration::from_millis(1200))
-                .with_enter(Duration::from_millis(140))
-                .with_exit(Duration::from_millis(280))
-                .with_expand(Duration::from_millis(140))
-                .with_entrance(ScrollbarEntrance::Fade),
-        )
-        .with_styles(styles);
-}
-
 /// Initializes `gpui-material` and `gpui-base` with the initial [`MaterialTheme`].
 ///
 /// Must be called once at application startup before opening windows.
 pub fn init_ui_kit(theme: MaterialTheme, cx: &mut App) {
     let cached = CachedThemeTokens::from_theme(&theme);
     gpui_material::init(theme, cx);
-    apply_scrollbar_motion_theme(cx);
     cx.set_global(cached);
 }
 
@@ -197,7 +176,6 @@ pub fn init_ui_kit(theme: MaterialTheme, cx: &mut App) {
 pub fn apply_theme(theme: MaterialTheme, cx: &mut App) {
     let cached = CachedThemeTokens::from_theme(&theme);
     gpui_material::set_material_theme(theme, cx);
-    apply_scrollbar_motion_theme(cx);
     cx.set_global(cached);
 }
 

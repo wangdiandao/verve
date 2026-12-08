@@ -9,15 +9,15 @@ use gpui::{
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, SemanticTone, Switch, Text, TextFieldState};
+use gpui_material::{Button, ControlSize, Scrollbar, SemanticTone, Switch, Text, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
 use verve_core::{
     CvrImportNote, CvrImportPart, CvrImportPlan, CvrImportReport, default_cvr_data_dir,
 };
 use verve_ui_kit::{
-    EditorialHeader, EmptyCanvas, MorphLoader, OverlayScrollbar, SegmentedGroup, SegmentedRow,
-    SheetBody, SheetFooter, TonalPill, TonalPillTone, theme_tokens,
+    EditorialHeader, EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
+    SheetFooter, TonalPill, TonalPillTone, theme_tokens,
 };
 
 use super::validators::open_path_or_url_in_os;
@@ -515,7 +515,7 @@ impl Render for CvrImportSheet {
                             .track_scroll(&self.scroll)
                             .child(body),
                     )
-                    .child(OverlayScrollbar::vertical(&self.scroll).id("cvr-import-scrollbar")),
+                    .child(Scrollbar::vertical("cvr-import-scrollbar", &self.scroll)),
             )
             .child(SheetFooter::new().child(apply_btn))
     }

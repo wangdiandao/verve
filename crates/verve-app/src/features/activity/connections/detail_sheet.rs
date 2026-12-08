@@ -6,13 +6,13 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, ControlSize, SemanticTone, Text};
+use gpui_material::{Button, ButtonVariant, ControlSize, Scrollbar, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    OverlayScrollbar, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill,
-    TonalPillTone, format_bytes, format_elapsed_compact, format_throughput_bps,
-    format_unix_time_hms_ms, mono_font_family, theme_tokens,
+    SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone,
+    format_bytes, format_elapsed_compact, format_throughput_bps, format_unix_time_hms_ms,
+    mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, UiStore};
@@ -487,9 +487,10 @@ impl Render for ConnectionDetailSheet {
                                     .child(traffic_section),
                             ),
                     )
-                    .child(
-                        OverlayScrollbar::vertical(&self.scroll).id("connection-detail-scrollbar"),
-                    ),
+                    .child(Scrollbar::vertical(
+                        "connection-detail-scrollbar",
+                        &self.scroll,
+                    )),
             )
             .child(footer)
     }

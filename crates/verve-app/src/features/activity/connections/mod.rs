@@ -14,13 +14,13 @@ use gpui::{
     AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
     Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use gpui_material::{Button, ControlSize, TextFieldEvent, TextFieldState};
+use gpui_material::{Button, ControlSize, Scrollbar, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
 use verve_core::{ClosedConnectionInfo, Revision};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, OverlayScrollbar,
-    ThemeTokens, TonalPill, TonalPillTone, mono_font_family, write_bytes, write_throughput_bps,
+    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
+    TonalPill, TonalPillTone, mono_font_family, write_bytes, write_throughput_bps,
 };
 
 use crate::bridge::CommandDispatcher;
@@ -635,10 +635,10 @@ pub(crate) fn render_connections_tab(
                 .track_scroll(&view.connections_state.list_scroll)
                 .size_full(),
             )
-            .child(
-                OverlayScrollbar::vertical(&view.connections_state.list_scroll)
-                    .id("activity-connections-scrollbar"),
-            )
+            .child(Scrollbar::vertical(
+                "activity-connections-scrollbar",
+                &view.connections_state.list_scroll,
+            ))
             .into_any_element()
     };
 

@@ -7,15 +7,15 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Text, Tooltip};
+use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Scrollbar, Text, Tooltip};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::{
     CompileDiagnostic, ItemDelta, KeyChange, KeyChangeKind, StageLogLevel, StageTrial, ValueShape,
 };
 use verve_ui_kit::{
     AnimatedChevron, DisclosureReveal, EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader,
-    OverlayScrollbar, SegmentedGroup, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone,
-    mono_font_family, theme_tokens,
+    SegmentedGroup, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, mono_font_family,
+    theme_tokens,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -240,9 +240,10 @@ impl OverrideWorkbenchSheet {
                         .gap(px(8.0))
                         .child(body),
                 )
-                .child(
-                    OverlayScrollbar::vertical(&self.panel_scroll).id("workbench-output-scrollbar"),
-                ),
+                .child(Scrollbar::vertical(
+                    "workbench-output-scrollbar",
+                    &self.panel_scroll,
+                )),
         ))
     }
 

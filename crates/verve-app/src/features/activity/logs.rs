@@ -10,13 +10,13 @@ use gpui::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use gpui_material::{Button, ControlSize, Text, TextFieldEvent, TextFieldState};
+use gpui_material::{Button, ControlSize, Scrollbar, Text, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::Revision;
 use verve_core::kernel::{LogEntry, LogLevel};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, OverlayScrollbar,
-    ThemeTokens, TonalPill, TonalPillTone, format_unix_time_hms_ms, mono_font_family,
+    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
+    TonalPill, TonalPillTone, format_unix_time_hms_ms, mono_font_family,
 };
 
 use crate::bridge::CommandDispatcher;
@@ -512,10 +512,10 @@ pub(crate) fn render_logs_tab(
                 .track_scroll(&view.logs_state.list_scroll)
                 .size_full(),
             )
-            .child(
-                OverlayScrollbar::vertical(&view.logs_state.list_scroll)
-                    .id("activity-logs-scrollbar"),
-            )
+            .child(Scrollbar::vertical(
+                "activity-logs-scrollbar",
+                &view.logs_state.list_scroll,
+            ))
             .into_any_element()
     };
 

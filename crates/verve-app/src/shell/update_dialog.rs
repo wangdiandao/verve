@@ -13,13 +13,12 @@ use gpui::{
 use gpui_material::theme::CornerShape;
 use gpui_material::{
     Banner, BannerColors, Button, Checkbox, CheckboxState, ControlSize, Icon, IconButton, IconName,
-    SemanticTone, Text, Tooltip,
+    Scrollbar, SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::{DomainKind, UpdateCheckResult, UpdateStage};
 use verve_ui_kit::{
-    OverlayScrollbar, TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar, format_bytes,
-    theme_tokens,
+    TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar, format_bytes, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -315,10 +314,10 @@ impl UpdateDialogView {
                             .p(px(14.0))
                             .child(list),
                     )
-                    .child(
-                        OverlayScrollbar::vertical(&self.changelog_scroll)
-                            .id("verve-update-changelog-scrollbar"),
-                    ),
+                    .child(Scrollbar::vertical(
+                        "verve-update-changelog-scrollbar",
+                        &self.changelog_scroll,
+                    )),
             )
     }
 

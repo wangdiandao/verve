@@ -1,10 +1,8 @@
 //! Headless `#[gpui::test]` coverage for Proxies scroll-spy synchronization and
 //! horizontal group chip strip scroll UX.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +10,6 @@ use gpui::{
     AppContext, Entity, InputEvent, Modifiers, ScrollDelta, ScrollEvent, ScrollSource,
     TestAppContext, TouchPhase, point, px,
 };
-use gpui_material::MaterialRoot;
 use verve_core::compiler::CompilerPipeline;
 use verve_core::config::ConfigManager;
 use verve_core::kernel::{
@@ -214,26 +211,18 @@ impl ProxiesHarness {
             },
         );
 
-        let view_ref: Rc<RefCell<Option<Entity<ProxiesView>>>> = Rc::new(RefCell::new(None));
-        let view_cap = Rc::clone(&view_ref);
-        let window: gpui::AnyWindowHandle = cx
-            .update(|cx| {
-                let opts = default_main_window_options(cx);
-                let store_c = store.clone();
-                let cmds_c = commands.clone();
-                MaterialRoot::open_window(opts, cx, move |window, cx| {
-                    let shell_entity =
-                        cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                    let shell = shell_entity.read(cx).shell_handle().clone();
-                    let view = cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx));
-                    *view_cap.borrow_mut() = Some(view.clone());
-                    view
-                })
-            })
-            .expect("open ProxiesView window")
-            .into();
+        use gpui_material::test::TestAppContextExt as _;
 
-        let view = view_ref.borrow().clone().expect("ProxiesView captured");
+        let opts = cx.read(default_main_window_options);
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let (window, view) = cx.open_material_window(opts, move |window, cx| {
+            let shell_entity =
+                cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let shell = shell_entity.read(cx).shell_handle().clone();
+            cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx))
+        });
+        let window: gpui::AnyWindowHandle = window.into();
         Self {
             _dir: dir,
             rt,

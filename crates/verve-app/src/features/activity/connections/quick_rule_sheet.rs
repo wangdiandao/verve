@@ -7,13 +7,13 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, ControlSize, Text};
+use gpui_material::{Button, ButtonVariant, ControlSize, Scrollbar, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    EmptyCanvas, MorphLoader, OverlayScrollbar, SegmentedGroup, SegmentedRow, SheetBody,
-    SheetFooter, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, TonalPill,
+    TonalPillTone, mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -385,7 +385,7 @@ impl Render for QuickRuleSheet {
                             .track_scroll(&self.scroll)
                             .child(body),
                     )
-                    .child(OverlayScrollbar::vertical(&self.scroll).id("quick-rule-scrollbar")),
+                    .child(Scrollbar::vertical("quick-rule-scrollbar", &self.scroll)),
             )
             .child(SheetFooter::new().child(cancel_btn).child(submit_btn))
     }

@@ -10,14 +10,14 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, IconButton, SemanticTone, Text, Tooltip};
+use gpui_material::{Button, ControlSize, IconButton, Scrollbar, SemanticTone, Text, Tooltip};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProviderKind, ProxyNode, ProxyProviderInfo};
 use verve_core::{CoreError, DomainKind};
 use verve_ui_kit::{
-    AnimatedChevron, DisclosureReveal, EmptyCanvas, LatencyBadge, MorphLoader, OverlayScrollbar,
-    SegmentedGroup, SegmentedPosition, SegmentedRow, SheetBody, ThemeTokens, TonalPill,
-    TonalPillTone, WavyQuotaBar, format_bytes, format_unix_date, theme_tokens,
+    AnimatedChevron, DisclosureReveal, EmptyCanvas, LatencyBadge, MorphLoader, SegmentedGroup,
+    SegmentedPosition, SegmentedRow, SheetBody, ThemeTokens, TonalPill, TonalPillTone,
+    WavyQuotaBar, format_bytes, format_unix_date, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -685,9 +685,10 @@ impl Render for ProxyProvidersSheet {
                             .track_scroll(&self.scroll)
                             .child(scroll_content),
                     )
-                    .child(
-                        OverlayScrollbar::vertical(&self.scroll).id("proxy-providers-scrollbar"),
-                    ),
+                    .child(Scrollbar::vertical(
+                        "proxy-providers-scrollbar",
+                        &self.scroll,
+                    )),
             )
     }
 }

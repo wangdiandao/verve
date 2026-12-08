@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Entity, Global, QuitMode, WindowAppearance};
+use gpui::{App, AppContext, Entity, Global, QuitMode, TaskExt as _, WindowAppearance};
 use gpui_material::MaterialRoot;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -313,11 +313,13 @@ pub fn run_desktop_app() {
             if start_silently {
                 tracing::info!("silent start active; staying resident in system tray");
             } else {
-                tray.update(cx, |ctrl, cx| {
-                    if let Err(err) = ctrl.show_or_focus_window(cx) {
+                let open_task = tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx));
+                cx.spawn(async move |_| {
+                    if let Err(err) = open_task.await {
                         tracing::error!(error = %err, "failed to open initial AppShell window");
                     }
-                });
+                })
+                .detach();
             }
 
             if let Some(url) = initial_deep_link {
@@ -333,7 +335,7 @@ pub fn run_desktop_app() {
                         Ok(OsEvent::ActivatePrimaryInstance) => {
                             if weak_tray
                                 .update(cx, |ctrl, cx| {
-                                    let _ = ctrl.show_or_focus_window(cx);
+                                    ctrl.show_or_focus_window(cx).detach_and_log_err(cx);
                                 })
                                 .is_err()
                             {
@@ -389,7 +391,7 @@ pub fn run_desktop_app() {
                         Ok(url) => {
                             if weak_tray_dl
                                 .update(cx, |ctrl, cx| {
-                                    let _ = ctrl.show_or_focus_window(cx);
+                                    ctrl.show_or_focus_window(cx).detach_and_log_err(cx);
                                 })
                                 .is_err()
                             {

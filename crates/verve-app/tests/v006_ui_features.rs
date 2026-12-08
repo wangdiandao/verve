@@ -89,33 +89,26 @@ fn open_feature_host<V: Render + 'static>(
     commands: CommandDispatcher,
     build: impl FnOnce(ShellHandle, &mut Window, &mut Context<V>) -> V + 'static,
 ) -> (Entity<V>, Entity<SideSheetHost>, WindowHandle<Root>) {
-    let view_slot: Rc<RefCell<Option<Entity<V>>>> = Rc::new(RefCell::new(None));
-    let sheet_slot: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
-    let view_capture = Rc::clone(&view_slot);
-    let sheet_capture = Rc::clone(&sheet_slot);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store, commands, window, cx));
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let shell_handle = shell.read(cx).shell_handle().clone();
-                let body = cx.new(|cx| build(shell_handle, window, cx));
-                *view_capture.borrow_mut() = Some(body.clone());
-                *sheet_capture.borrow_mut() = Some(sheet_host.clone());
-                cx.new(|_| FeatureTestHost {
-                    body,
-                    sheet_host,
-                    confirm_host,
-                })
-            })
+    let opts = cx.read(default_main_window_options);
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store, commands, window, cx));
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let body = cx.new(|cx| build(shell_handle, window, cx));
+        cx.new(|_| FeatureTestHost {
+            body,
+            sheet_host,
+            confirm_host,
         })
-        .expect("open feature test window");
+    });
 
-    let view = view_slot.borrow().clone().expect("view captured");
-    let sheet_host = sheet_slot.borrow().clone().expect("sheet_host captured");
+    let (view, sheet_host) = cx.read(|cx| {
+        let h = host.read(cx);
+        (h.body.clone(), h.sheet_host.clone())
+    });
     (view, sheet_host, window)
 }
 
