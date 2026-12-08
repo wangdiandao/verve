@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
+    Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use gpui_material::{Button, ControlSize, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
@@ -20,7 +20,7 @@ use verve_core::kernel::ConnectionInfo;
 use verve_core::{ClosedConnectionInfo, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, OverlayScrollbar,
-    ThemeTokens, TonalPill, TonalPillTone, format_bytes, format_throughput_bps, mono_font_family,
+    ThemeTokens, TonalPill, TonalPillTone, mono_font_family, write_bytes, write_throughput_bps,
 };
 
 use crate::bridge::CommandDispatcher;
@@ -495,29 +495,24 @@ pub(crate) fn render_connections_tab(
         .gap(px(8.0));
 
     if view_mode == ConnectionsViewMode::Active {
+        let mut down_rate = String::with_capacity(18);
+        down_rate.push_str("↓ ");
+        write_throughput_bps(&mut down_rate, metrics.total_down_bps);
+        let mut up_rate = String::with_capacity(18);
+        up_rate.push_str("↑ ");
+        write_throughput_bps(&mut up_rate, metrics.total_up_bps);
         right_pills = right_pills
-            .child(
-                TonalPill::new(format!(
-                    "↓ {}",
-                    format_throughput_bps(metrics.total_down_bps)
-                ))
-                .tone(TonalPillTone::Primary),
-            )
-            .child(
-                TonalPill::new(format!("↑ {}", format_throughput_bps(metrics.total_up_bps)))
-                    .tone(TonalPillTone::Secondary),
-            );
+            .child(TonalPill::new(down_rate).tone(TonalPillTone::Primary))
+            .child(TonalPill::new(up_rate).tone(TonalPillTone::Secondary));
     }
 
     if visible_count > 0 || metrics.total_down_bytes > 0 || metrics.total_up_bytes > 0 {
-        right_pills = right_pills.child(
-            TonalPill::new(format!(
-                "↓ {} · ↑ {}",
-                format_bytes(metrics.total_down_bytes),
-                format_bytes(metrics.total_up_bytes)
-            ))
-            .tone(TonalPillTone::Neutral),
-        );
+        let mut totals = String::with_capacity(32);
+        totals.push_str("↓ ");
+        write_bytes(&mut totals, metrics.total_down_bytes);
+        totals.push_str(" · ↑ ");
+        write_bytes(&mut totals, metrics.total_up_bytes);
+        right_pills = right_pills.child(TonalPill::new(totals).tone(TonalPillTone::Neutral));
     }
 
     let metrics_strip = div()
@@ -598,6 +593,13 @@ pub(crate) fn render_connections_tab(
         let row_store = view.store.clone();
         let row_commands = view.commands.clone();
         let row_shell = view.shell.clone();
+        let quick_rule_tooltip: SharedString =
+            rust_i18n::t!("activity.connections.quick_rule_tooltip")
+                .into_owned()
+                .into();
+        let close_tooltip: SharedString = rust_i18n::t!("activity.connections.close_tooltip")
+            .into_owned()
+            .into();
         let list_id = match view_mode {
             ConnectionsViewMode::Active => "activity-connections-list",
             ConnectionsViewMode::Closed => "activity-closed-connections-list",
@@ -624,6 +626,8 @@ pub(crate) fn render_connections_tab(
                                 &row_store,
                                 &row_commands,
                                 &row_shell,
+                                &quick_rule_tooltip,
+                                &close_tooltip,
                             )
                         })
                         .collect::<Vec<AnyElement>>()

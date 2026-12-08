@@ -2,6 +2,8 @@
 //! on-demand interactive Exit IP chip with `MorphLoader`, giant emphasized Display/Headline
 //! live throughput directly on `surface`, and borderless Wavy Activity Horizon.
 
+use std::sync::Arc;
+
 use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
@@ -10,8 +12,8 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::ServiceStatus;
 use verve_ui_kit::{
-    ChartWindow, MorphLoader, TonalPill, TonalPillTone, TrafficChart, TrafficDataPoint,
-    format_bytes, theme_tokens,
+    ChartWindow, MorphLoader, NormalizedTrafficSeries, ThemeTokens, TonalPill, TonalPillTone,
+    TrafficChart, format_bytes, write_bytes,
 };
 
 use crate::shell::nav::symbol_icon;
@@ -21,15 +23,24 @@ use super::{
     split_throughput_value_unit, style_editorial_chip,
 };
 
+fn format_prefixed_bytes(prefix: &str, bytes: u64) -> String {
+    let mut out = String::with_capacity(prefix.len() + 12);
+    out.push_str(prefix);
+    write_bytes(&mut out, bytes);
+    out
+}
+
 impl OverviewView {
     pub(super) fn render_hero_moment(
         &self,
         snapshot: &OverviewSnapshot<'_>,
+        chart_series: Arc<NormalizedTrafficSeries>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let runtime = snapshot.runtime;
         let telemetry = snapshot.telemetry;
         let settings = snapshot.settings;
+        let tokens = snapshot.tokens;
         let now_unix_secs = snapshot.now_unix_secs;
 
         let kernel_version = runtime
@@ -100,7 +111,7 @@ impl OverviewView {
                     .leading_dot(true),
             );
 
-        let exit_ip_chip = self.render_exit_ip_chip(cx);
+        let exit_ip_chip = self.render_exit_ip_chip(tokens, cx);
 
         let top_status_strip = div()
             .id("overview-status-bar")
@@ -186,18 +197,11 @@ impl OverviewView {
             )
             .child(right_hero_pills);
 
-        let horizon_chart = TrafficChart::from_iter_window(
-            telemetry.traffic_history.iter().map(|s| TrafficDataPoint {
-                up_bps: s.up_bps,
-                down_bps: s.down_bps,
-            }),
-            self.chart_window,
-        )
-        .id("overview-traffic-chart")
-        .borderless(true)
-        .height(px(74.0));
+        let horizon_chart = TrafficChart::from_normalized(chart_series)
+            .id("overview-traffic-chart")
+            .borderless(true)
+            .height(px(74.0));
 
-        let tokens = theme_tokens(cx);
         let view_1m = cx.weak_entity();
         let view_5m = cx.weak_entity();
         let chip_1m = style_editorial_chip(
@@ -205,7 +209,7 @@ impl OverviewView {
                 "overview-chart-window-1m",
                 rust_i18n::t!("overview.traffic_card.window_1m").into_owned(),
             ),
-            &tokens,
+            tokens,
             tokens.surface_container_high,
         )
         .selected(self.chart_window == ChartWindow::OneMinute)
@@ -221,7 +225,7 @@ impl OverviewView {
                 "overview-chart-window-5m",
                 rust_i18n::t!("overview.traffic_card.window_5m").into_owned(),
             ),
-            &tokens,
+            tokens,
             tokens.surface_container_high,
         )
         .selected(self.chart_window == ChartWindow::FiveMinutes)
@@ -257,16 +261,16 @@ impl OverviewView {
                     .items_center()
                     .gap(px(16.0))
                     .child(
-                        Text::label_large(format!(
-                            "↓ {}",
-                            format_bytes(telemetry.total_download_bytes)
+                        Text::label_large(format_prefixed_bytes(
+                            "↓ ",
+                            telemetry.total_download_bytes,
                         ))
                         .color(ColorRole::OnSurfaceVariant),
                     )
                     .child(
-                        Text::label_large(format!(
-                            "↑ {}",
-                            format_bytes(telemetry.total_upload_bytes)
+                        Text::label_large(format_prefixed_bytes(
+                            "↑ ",
+                            telemetry.total_upload_bytes,
                         ))
                         .color(ColorRole::OnSurfaceVariant),
                     ),
@@ -291,7 +295,11 @@ impl OverviewView {
             )
     }
 
-    fn render_exit_ip_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_exit_ip_chip(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let exit_view = cx.weak_entity();
         let refresh_tip = rust_i18n::t!("overview.status_bar.exit_ip_refresh").into_owned();
 
@@ -326,7 +334,6 @@ impl OverviewView {
             )
         };
 
-        let tokens = theme_tokens(cx);
         let mut chip = if tone == SemanticTone::Danger {
             Chip::assist("overview-exit-ip-refresh", label)
                 .tonal(true)
@@ -353,7 +360,7 @@ impl OverviewView {
         } else {
             style_editorial_chip(
                 Chip::assist("overview-exit-ip-refresh", label),
-                &tokens,
+                tokens,
                 tokens.surface_container_high,
             )
         }

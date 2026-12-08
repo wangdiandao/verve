@@ -18,7 +18,7 @@ use gpui_material::{
     TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::kernel::{ProviderKind, RuleEntry, RuleProviderInfo};
+use verve_core::kernel::{ProviderKind, ProxyGroup, RuleEntry, RuleProviderInfo};
 use verve_core::{CoreError, DomainKind, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, OverlayScrollbar, SegmentedGroup,
@@ -172,6 +172,8 @@ struct RulesFilterCache {
     filtered_indices: Arc<Vec<usize>>,
 }
 
+type RuleTargetBuckets = Arc<Vec<(String, usize)>>;
+
 /// Scoped UI state owned by [`ActivityView`] for the Rules tab.
 pub(crate) struct RulesTabState {
     search_state: Option<Entity<TextFieldState>>,
@@ -180,6 +182,8 @@ pub(crate) struct RulesTabState {
     target_filter: Option<String>,
     cache: Option<RulesFilterCache>,
     cache_rebuilds: usize,
+    target_buckets_cache: Option<(Revision, RuleTargetBuckets)>,
+    jumpable_groups_cache: Option<(Revision, Arc<HashSet<String>>)>,
     list_scroll: UniformListScrollHandle,
 }
 
@@ -192,8 +196,49 @@ impl RulesTabState {
             target_filter: None,
             cache: None,
             cache_rebuilds: 0,
+            target_buckets_cache: None,
+            jumpable_groups_cache: None,
             list_scroll: UniformListScrollHandle::new(),
         }
+    }
+
+    /// Returns cached target-policy filter buckets keyed by `rules_rev`, avoiding O(R) full-table
+    /// aggregation scans on every search keystroke or chip toggle.
+    pub(crate) fn cached_target_buckets(
+        &mut self,
+        rules: &[RuleEntry],
+        rules_rev: Revision,
+    ) -> RuleTargetBuckets {
+        if let Some((rev, buckets)) = &self.target_buckets_cache
+            && *rev == rules_rev
+        {
+            return Arc::clone(buckets);
+        }
+        let buckets = Arc::new(collect_rule_target_buckets(rules, MAX_TARGET_FILTER_CHIPS));
+        self.target_buckets_cache = Some((rules_rev, Arc::clone(&buckets)));
+        buckets
+    }
+
+    /// Returns cached visible proxy group names keyed by `proxies_rev`.
+    pub(crate) fn cached_jumpable_groups(
+        &mut self,
+        groups: &[ProxyGroup],
+        proxies_rev: Revision,
+    ) -> Arc<HashSet<String>> {
+        if let Some((rev, set)) = &self.jumpable_groups_cache
+            && *rev == proxies_rev
+        {
+            return Arc::clone(set);
+        }
+        let set: Arc<HashSet<String>> = Arc::new(
+            groups
+                .iter()
+                .filter(|g| !g.hidden)
+                .map(|g| g.name.clone())
+                .collect(),
+        );
+        self.jumpable_groups_cache = Some((proxies_rev, Arc::clone(&set)));
+        set
     }
 
     pub(crate) fn query(&self) -> &str {
@@ -351,24 +396,25 @@ pub(crate) fn render_rules_tab(
 ) -> (AnyElement, AnyElement) {
     let search_state = view.rules_state.ensure_search_state(window, cx);
     let mono_font = mono_font_family(cx);
-    let store = view.store.read(cx);
-    let kernel_running = store.runtime().kernel_running;
-    let activity = store.activity().clone();
-    let quick_rules_count = store.settings().syncable.quick_rules.len();
-    let jumpable_groups: Arc<HashSet<String>> = Arc::new(
-        store
-            .proxies()
-            .groups
-            .iter()
-            .filter(|g| !g.hidden)
-            .map(|g| g.name.clone())
-            .collect(),
-    );
+    let (kernel_running, activity, proxies, quick_rules_count) = {
+        let store = view.store.read(cx);
+        (
+            store.runtime().kernel_running,
+            store.activity().clone(),
+            store.proxies().clone(),
+            store.settings().syncable.quick_rules.len(),
+        )
+    };
+    let jumpable_groups = view
+        .rules_state
+        .cached_jumpable_groups(&proxies.groups, proxies.revision);
     let total_count = activity.rules.len();
     let provider_count = activity.rule_providers.len();
     let active_target = view.rules_state.target_filter().map(str::to_owned);
     let has_filters = !view.rules_state.query().trim().is_empty() || active_target.is_some();
-    let target_buckets = collect_rule_target_buckets(&activity.rules, MAX_TARGET_FILTER_CHIPS);
+    let target_buckets = view
+        .rules_state
+        .cached_target_buckets(&activity.rules, activity.rules_rev);
     let filtered_indices = view
         .rules_state
         .filtered_indices(&activity.rules, activity.rules_rev);
@@ -517,6 +563,9 @@ pub(crate) fn render_rules_tab(
         let row_commands = view.commands.clone();
         let row_shell = view.shell.clone();
         let row_groups = jumpable_groups;
+        let copy_tooltip: SharedString = rust_i18n::t!("activity.rules.copy_tooltip")
+            .into_owned()
+            .into();
 
         div()
             .relative()
@@ -538,6 +587,7 @@ pub(crate) fn render_rules_tab(
                                 &row_mono,
                                 &row_commands,
                                 &row_shell,
+                                &copy_tooltip,
                             )
                         })
                         .collect::<Vec<AnyElement>>()
@@ -655,6 +705,7 @@ fn render_rule_row(
     mono_font: &SharedString,
     commands: &CommandDispatcher,
     shell: &ShellHandle,
+    copy_tooltip: &SharedString,
 ) -> AnyElement {
     let rule = &rules[src_idx];
     let rule_num = src_idx + 1;
@@ -683,7 +734,7 @@ fn render_rule_row(
     let copy_btn = render_row_icon_button(
         format!("activity-rule-copy-{ix}"),
         format!("activity-rule-copy-{ix}-tip"),
-        rust_i18n::t!("activity.rules.copy_tooltip").into_owned(),
+        copy_tooltip.clone(),
         Symbol::CONTENT_COPY,
         false,
         move |_, cx| {
@@ -747,9 +798,9 @@ fn render_rule_row(
                             tokens.on_surface
                         })
                         .child(if payload_is_empty {
-                            "--".to_owned()
+                            SharedString::new_static("--")
                         } else {
-                            rule.payload.clone()
+                            SharedString::from(rule.payload.clone())
                         }),
                 )
                 .child(TonalPill::new(rule.proxy.clone()).tone(target_tone))

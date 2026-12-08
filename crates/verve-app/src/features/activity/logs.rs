@@ -479,6 +479,9 @@ pub(crate) fn render_logs_tab(
         let row_tokens = *tokens;
         let row_mono = mono_font;
         let row_commands = view.commands.clone();
+        let copy_tooltip: SharedString = rust_i18n::t!("activity.logs.copy_tooltip")
+            .into_owned()
+            .into();
 
         div()
             .relative()
@@ -501,6 +504,7 @@ pub(crate) fn render_logs_tab(
                                 &row_tokens,
                                 &row_mono,
                                 &row_commands,
+                                &copy_tooltip,
                             )
                         })
                         .collect::<Vec<AnyElement>>()
@@ -684,6 +688,7 @@ fn render_log_row(
     tokens: &ThemeTokens,
     mono_font: &SharedString,
     commands: &CommandDispatcher,
+    copy_tooltip: &SharedString,
 ) -> AnyElement {
     let entry = &source[src_idx];
     let (pill_bg, pill_fg) = level_pill_colors(entry.level, tokens);
@@ -699,7 +704,7 @@ fn render_log_row(
     let copy_btn = render_row_icon_button(
         format!("activity-log-copy-{ix}"),
         format!("activity-log-copy-{ix}-tip"),
-        rust_i18n::t!("activity.logs.copy_tooltip").into_owned(),
+        copy_tooltip.clone(),
         Symbol::CONTENT_COPY,
         false,
         move |_, cx| {

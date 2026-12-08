@@ -33,7 +33,8 @@ use verve_core::{
 };
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState,
-    SharedAxisTransition, VerveLogoMark, apply_theme, build_material_theme, theme_tokens,
+    SharedAxisTransition, ThemeTokens, VerveLogoMark, apply_theme, build_material_theme,
+    theme_tokens,
 };
 
 use crate::bridge::{
@@ -736,16 +737,11 @@ impl AppShell {
     fn render_top_nav_pills(
         &self,
         compact: bool,
+        tokens: &ThemeTokens,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tokens = theme_tokens(cx);
-        let theme = current_material_theme(window, cx);
-        let pill_motion = theme.motion.spec(
-            MotionKind::Spatial,
-            MotionSpeed::Default,
-            cx.reduce_motion(),
-        );
+        let reduced = cx.reduce_motion();
         let active_idx = route_index(self.active_route);
         {
             let mut metrics = self.nav_metrics.borrow_mut();
@@ -765,8 +761,19 @@ impl AppShell {
         .inset_0();
 
         let sliding_pill = measured_active.map(|(target_x, target_w)| {
-            let anim_x = animate("verve-nav-pill-x", target_x, pill_motion, window, cx).max(0.0);
-            let anim_w = animate("verve-nav-pill-w", target_w, pill_motion, window, cx).max(24.0);
+            let (anim_x, anim_w) = if reduced {
+                (target_x.max(0.0), target_w.max(24.0))
+            } else {
+                let theme = current_material_theme(window, cx);
+                let pill_motion =
+                    theme
+                        .motion
+                        .spec(MotionKind::Spatial, MotionSpeed::Default, false);
+                (
+                    animate("verve-nav-pill-x", target_x, pill_motion, window, cx).max(0.0),
+                    animate("verve-nav-pill-w", target_w, pill_motion, window, cx).max(24.0),
+                )
+            };
             let pill = div()
                 .id("verve-nav-active-pill")
                 .absolute()
@@ -955,9 +962,8 @@ impl AppShell {
         &self,
         runtime: &RuntimeSlice,
         compact: bool,
-        cx: &mut Context<Self>,
+        tokens: &ThemeTokens,
     ) -> AnyElement {
-        let tokens = theme_tokens(cx);
         let (health_state, health_label) = resolve_health_indicator(runtime);
         // Calm Concept C split button: secondary_container background + small crisp status dot
         // (primary green when running, outline when stopped, warning when starting, small error
@@ -1095,10 +1101,10 @@ impl AppShell {
     fn render_top_nav_bar(
         &self,
         runtime: &RuntimeSlice,
+        tokens: &ThemeTokens,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tokens = theme_tokens(cx);
         let platform = ChromePlatform::current();
         let fullscreen = window.is_fullscreen();
         let show_traffic_light_inset = platform.uses_traffic_lights() && !fullscreen;
@@ -1130,13 +1136,13 @@ impl AppShell {
                 )
             });
 
-        let nav_pills = self.render_top_nav_pills(compact_nav, window, cx);
+        let nav_pills = self.render_top_nav_pills(compact_nav, tokens, window, cx);
         let split_slot = div()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .child(self.render_kernel_split_button(runtime, compact_split, cx));
+            .child(self.render_kernel_split_button(runtime, compact_split, tokens));
 
         TitleBar::new("verve-top-nav")
             .show_title(false)
@@ -1162,6 +1168,7 @@ impl AppShell {
     fn render_runtime_alert_banner(
         &self,
         runtime: &RuntimeSlice,
+        tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let key = runtime_alert_key(runtime)?;
@@ -1224,7 +1231,6 @@ impl AppShell {
         } else {
             SettingsCategory::Kernel
         };
-        let tokens = theme_tokens(cx);
         let settings_btn = Button::text(
             "shell-alert-open-settings",
             if needs_repair {
@@ -1418,7 +1424,7 @@ impl Render for AppShell {
         let tokens = theme_tokens(cx);
         let runtime = self.store.read(cx).runtime().clone();
 
-        let top_bar = self.render_top_nav_bar(&runtime, window, cx);
+        let top_bar = self.render_top_nav_bar(&runtime, &tokens, window, cx);
 
         let mut content_outlet = div()
             .flex_1()
@@ -1432,7 +1438,7 @@ impl Render for AppShell {
         {
             content_outlet = content_outlet.child(crash_banner);
         }
-        if let Some(alert_banner) = self.render_runtime_alert_banner(&runtime, cx) {
+        if let Some(alert_banner) = self.render_runtime_alert_banner(&runtime, &tokens, cx) {
             content_outlet = content_outlet.child(alert_banner);
         }
         content_outlet = content_outlet.child(

@@ -125,6 +125,23 @@ pub fn filter_group_members<'a>(
         .collect()
 }
 
+/// Zero-allocation case-insensitive string comparator with an ASCII fast path.
+#[inline]
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 /// Sorts filtered proxy group members according to `mode`.
 pub fn sort_group_members<'a>(
     mut members: Vec<&'a String>,
@@ -145,17 +162,13 @@ pub fn sort_group_members<'a>(
                             .unwrap_or(u16::MAX)
                             .cmp(&delay_b.unwrap_or(u16::MAX))
                     })
-                    .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+                    .then_with(|| cmp_ignore_case(a, b))
                     .then_with(|| a.cmp(b))
             });
             members
         }
         ProxySortMode::Name => {
-            members.sort_by(|a, b| {
-                a.to_lowercase()
-                    .cmp(&b.to_lowercase())
-                    .then_with(|| a.cmp(b))
-            });
+            members.sort_by(|a, b| cmp_ignore_case(a, b).then_with(|| a.cmp(b)));
             members
         }
     }
@@ -294,6 +307,12 @@ pub struct ProxyListLayout {
     pub groups: Vec<ArrangedGroup>,
     /// Flattened rows.
     pub rows: Vec<ProxyListRow>,
+    /// Precomputed total pixel height (`f32::to_bits`) for O(1) scroll bounds queries.
+    total_height_bits: u32,
+    /// Precomputed cumulative vertical offset (`f32::to_bits`) of each row for O(1) lookup.
+    row_offsets_bits: Vec<u32>,
+    /// Precomputed `(group_ix, bottom_y_bits)` in ascending Y order for O(log G) scroll-spy.
+    group_end_ys_bits: Vec<(usize, u32)>,
 }
 
 impl ProxyListLayout {
@@ -303,16 +322,18 @@ impl ProxyListLayout {
     }
 
     /// Total pixel height of all rows in this layout (excluding list container padding).
+    #[inline]
     pub fn total_height(&self) -> f32 {
-        self.rows.iter().map(|row| row.height()).sum()
+        f32::from_bits(self.total_height_bits)
     }
 
     /// Cumulative vertical pixel offset of `row_ix` from the top of the list.
+    #[inline]
     pub fn row_offset_y(&self, row_ix: usize) -> Option<f32> {
-        if row_ix >= self.rows.len() {
-            return None;
-        }
-        Some(self.rows[..row_ix].iter().map(|row| row.height()).sum())
+        self.row_offsets_bits
+            .get(row_ix)
+            .copied()
+            .map(f32::from_bits)
     }
 
     /// Maximum positive vertical scroll distance for the given viewport height and bottom padding.
@@ -392,38 +413,13 @@ impl ProxyListLayout {
         }
 
         let probe_y = scroll_top + SCROLL_SPY_ANCHOR_OFFSET_PX;
-        let mut cursor_y = 0.0_f32;
-        let mut group_end: Option<(usize, f32)> = None;
-        for &row in &self.rows {
-            let next_y = cursor_y + row.height();
-            match row {
-                ProxyListRow::Header { group, .. } | ProxyListRow::Nodes { group, .. } => {
-                    match group_end {
-                        Some((prev_group, prev_end)) if prev_group != group => {
-                            if prev_end > probe_y {
-                                return self.groups.get(prev_group).map(|g| g.name.as_str());
-                            }
-                            group_end = Some((group, next_y));
-                        }
-                        _ => {
-                            group_end = Some((group, next_y));
-                        }
-                    }
-                }
-                ProxyListRow::Gap => {
-                    if let Some((prev_group, prev_end)) = group_end {
-                        if prev_end > probe_y {
-                            return self.groups.get(prev_group).map(|g| g.name.as_str());
-                        }
-                        group_end = None;
-                    }
-                }
-            }
-            cursor_y = next_y;
-        }
-
-        if let Some((last_group, _)) = group_end {
-            return self.groups.get(last_group).map(|g| g.name.as_str());
+        // O(log G) binary search over precomputed ascending group bottom offsets: find the first
+        // group whose bottom edge extends strictly below `probe_y`.
+        let span_ix = self
+            .group_end_ys_bits
+            .partition_point(|&(_, end_y_bits)| f32::from_bits(end_y_bits) <= probe_y);
+        if let Some(&(group_ix, _)) = self.group_end_ys_bits.get(span_ix) {
+            return self.groups.get(group_ix).map(|g| g.name.as_str());
         }
         self.groups.last().map(|g| g.name.as_str())
     }
@@ -496,36 +492,54 @@ pub fn proxy_layout_key(
     collapsed: &HashSet<String>,
     columns: usize,
 ) -> ProxyLayoutKey {
-    let sorts: Vec<(&str, &str)> = groups
-        .iter()
-        .map(|(_, g)| (g.name.as_str(), sort_of(&g.name).id_str()))
-        .collect();
-    let latency_groups: Vec<(&str, Option<Vec<Option<u16>>>)> = groups
-        .iter()
-        .filter(|(_, g)| sort_of(&g.name) == ProxySortMode::Latency)
-        .map(|(_, g)| {
-            let under_test = g.all.iter().any(|m| testing.contains(m));
-            let delays = (!under_test).then(|| {
-                g.all
-                    .iter()
-                    .map(|m| nodes.get(m).and_then(|n| n.latest_delay_ms))
-                    .collect()
-            });
-            (g.name.as_str(), delays)
-        })
-        .collect();
-    let mut collapsed_names: Vec<&String> = collapsed.iter().collect();
-    collapsed_names.sort();
+    use std::hash::{Hash, Hasher};
+
+    let mut sorts_hasher = std::hash::DefaultHasher::new();
+    let mut latency_hasher = std::hash::DefaultHasher::new();
+    let mut any_latency_sorted = false;
+    let any_testing = !testing.is_empty();
+
+    groups.len().hash(&mut sorts_hasher);
+    for (_, g) in groups {
+        let mode = sort_of(&g.name);
+        g.name.hash(&mut sorts_hasher);
+        mode.id_str().hash(&mut sorts_hasher);
+
+        if mode == ProxySortMode::Latency {
+            any_latency_sorted = true;
+            g.name.hash(&mut latency_hasher);
+            let under_test = any_testing && g.all.iter().any(|m| testing.contains(m));
+            under_test.hash(&mut latency_hasher);
+            if !under_test {
+                g.all.len().hash(&mut latency_hasher);
+                for m in &g.all {
+                    nodes
+                        .get(m)
+                        .and_then(|n| n.latest_delay_ms)
+                        .hash(&mut latency_hasher);
+                }
+            }
+        }
+    }
+
+    let collapsed_hash = if collapsed.is_empty() {
+        0
+    } else {
+        let mut collapsed_names: Vec<&str> = collapsed.iter().map(String::as_str).collect();
+        collapsed_names.sort_unstable();
+        hash_of(&collapsed_names)
+    };
+
     ProxyLayoutKey {
         topology,
-        latency: if latency_groups.is_empty() {
-            0
+        latency: if any_latency_sorted {
+            latency_hasher.finish()
         } else {
-            hash_of(&latency_groups)
+            0
         },
         query: query.trim().to_owned(),
-        sorts: hash_of(&sorts),
-        collapsed: hash_of(&collapsed_names),
+        sorts: sorts_hasher.finish(),
+        collapsed: collapsed_hash,
         columns: columns.max(1),
     }
 }
@@ -544,6 +558,19 @@ pub fn build_proxy_list_layout(
     let searching = !key.query.is_empty();
     let mut arranged = Vec::with_capacity(groups.len());
     let mut rows = Vec::new();
+    let mut row_offsets_bits = Vec::new();
+    let mut group_end_ys_bits = Vec::with_capacity(groups.len());
+    let mut cursor_y = 0.0_f32;
+
+    let push_row = |rows: &mut Vec<ProxyListRow>,
+                    row_offsets_bits: &mut Vec<u32>,
+                    cursor_y: &mut f32,
+                    row: ProxyListRow| {
+        row_offsets_bits.push(cursor_y.to_bits());
+        *cursor_y += row.height();
+        rows.push(row);
+    };
+
     for (display_index, (source_index, group)) in groups.iter().enumerate() {
         let filtered = filter_group_members(&group.all, nodes, &key.query);
         if searching && filtered.is_empty() {
@@ -555,26 +582,42 @@ pub fn build_proxy_list_layout(
             .collect();
         let group_ix = arranged.len();
         if group_ix > 0 {
-            rows.push(ProxyListRow::Gap);
+            push_row(
+                &mut rows,
+                &mut row_offsets_bits,
+                &mut cursor_y,
+                ProxyListRow::Gap,
+            );
         }
         let expanded = !collapsed.contains(&group.name) && !members.is_empty();
-        rows.push(ProxyListRow::Header {
-            group: group_ix,
-            last: !expanded,
-        });
+        push_row(
+            &mut rows,
+            &mut row_offsets_bits,
+            &mut cursor_y,
+            ProxyListRow::Header {
+                group: group_ix,
+                last: !expanded,
+            },
+        );
         if expanded {
             let mut start = 0;
             while start < members.len() {
                 let end = (start + columns).min(members.len());
-                rows.push(ProxyListRow::Nodes {
-                    group: group_ix,
-                    start,
-                    end,
-                    last: end == members.len(),
-                });
+                push_row(
+                    &mut rows,
+                    &mut row_offsets_bits,
+                    &mut cursor_y,
+                    ProxyListRow::Nodes {
+                        group: group_ix,
+                        start,
+                        end,
+                        last: end == members.len(),
+                    },
+                );
                 start = end;
             }
         }
+        group_end_ys_bits.push((group_ix, cursor_y.to_bits()));
         arranged.push(ArrangedGroup {
             source_index: *source_index,
             display_index,
@@ -587,6 +630,9 @@ pub fn build_proxy_list_layout(
         key,
         groups: arranged,
         rows,
+        total_height_bits: cursor_y.to_bits(),
+        row_offsets_bits,
+        group_end_ys_bits,
     }
 }
 

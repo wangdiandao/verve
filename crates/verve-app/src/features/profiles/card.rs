@@ -10,8 +10,8 @@ use gpui_material::{
     Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::ProfilesSlice;
 use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
+use verve_core::{ProfilesSlice, SettingsSlice};
 use verve_ui_kit::{
     MorphLoader, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar,
     editorial_menu_style, format_bytes, format_unix_date, format_unix_datetime,
@@ -32,6 +32,7 @@ impl ProfilesView {
         idx: usize,
         entry: &ProfileEntry,
         profiles: &ProfilesSlice,
+        settings: &SettingsSlice,
         now_unix: i64,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -311,10 +312,7 @@ impl ProfilesView {
             ));
         }
 
-        let homepage_url = self
-            .store
-            .read(cx)
-            .settings()
+        let homepage_url = settings
             .syncable
             .profile_web_page_url(&entry.id)
             .map(ToOwned::to_owned);

@@ -821,8 +821,10 @@ impl Render for ProfilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let url_input = self.ensure_url_input(window, cx);
-        let store = self.store.read(cx);
-        let profiles = store.profiles().clone();
+        let (profiles, settings) = {
+            let store = self.store.read(cx);
+            (store.profiles().clone(), store.settings().clone())
+        };
         let now_unix = current_unix_secs();
 
         let has_remote_profiles = profiles
@@ -1067,7 +1069,7 @@ impl Render for ProfilesView {
             );
         } else {
             let rows = profiles.profiles.iter().enumerate().map(|(idx, entry)| {
-                self.render_profile_row(idx, entry, &profiles, now_unix, &tokens, cx)
+                self.render_profile_row(idx, entry, &profiles, &settings, now_unix, &tokens, cx)
             });
             canvas = canvas.child(SegmentedGroup::new().rows(rows));
         }

@@ -19,7 +19,7 @@ use verve_core::config::{DEFAULT_DELAY_TEST_URL, ProfileSource};
 use verve_core::kernel::{ProxyGroupKind, ProxyMode};
 use verve_ui_kit::{
     AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, SegmentedGroup, SegmentedRow,
-    TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style, format_bytes, theme_tokens,
+    TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style, format_bytes,
 };
 
 use crate::features::profile_metrics::{
@@ -65,7 +65,7 @@ impl OverviewView {
         let runtime = snapshot.runtime;
         let profiles = snapshot.profiles;
         let now_unix_secs = snapshot.now_unix_secs;
-        let tokens = theme_tokens(cx);
+        let tokens = snapshot.tokens;
 
         if profiles.profiles.is_empty() {
             let empty_shell = self.shell.clone();
@@ -363,7 +363,7 @@ impl OverviewView {
         let runtime = snapshot.runtime;
         let proxies = snapshot.proxies;
         let settings = snapshot.settings;
-        let tokens = theme_tokens(cx);
+        let tokens = snapshot.tokens;
 
         if runtime.proxy_mode == ProxyMode::Direct {
             let rule_commands = self.commands.clone();
@@ -626,7 +626,7 @@ impl OverviewView {
                 chips = chips.child(
                     style_editorial_chip(
                         Chip::filter(format!("overview-outbound-opt-{idx}"), chip_label),
-                        &tokens,
+                        tokens,
                         tokens.surface_container_high,
                     )
                     .selected(is_selected)

@@ -10,6 +10,7 @@ mod hero;
 pub mod terminal_proxy;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -24,12 +25,13 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
-    DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, RuntimeSlice, SettingsSlice,
+    DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, Revision, RuntimeSlice, SettingsSlice,
     TelemetrySlice,
 };
 use verve_ui_kit::{
-    ChartWindow, OverlayScrollbar, PageCanvas, ThemeTokens, format_duration_hms,
-    format_throughput_bps,
+    ChartWindow, NormalizedTrafficSeries, OverlayScrollbar, PageCanvas, ThemeTokens,
+    TrafficDataPoint, format_duration_hms, format_throughput_bps, normalize_series_from_iter,
+    theme_tokens,
 };
 
 pub use crate::features::profile_metrics::{
@@ -149,6 +151,7 @@ pub(super) struct OverviewSnapshot<'a> {
     pub(super) proxies: &'a ProxiesSlice,
     pub(super) telemetry: &'a TelemetrySlice,
     pub(super) settings: &'a SettingsSlice,
+    pub(super) tokens: &'a ThemeTokens,
     pub(super) now_unix_secs: i64,
 }
 
@@ -192,6 +195,7 @@ pub struct OverviewView {
     pub(super) commands: CommandDispatcher,
     pub(super) shell: ShellHandle,
     pub(super) chart_window: ChartWindow,
+    normalized_chart_cache: Option<(Revision, ChartWindow, Arc<NormalizedTrafficSeries>)>,
     pub(super) terminal_shell: TerminalShell,
     pub(super) terminal_use_lan: bool,
     pub(super) detected_lan_ip: Option<String>,
@@ -236,6 +240,7 @@ impl OverviewView {
             commands,
             shell,
             chart_window: ChartWindow::OneMinute,
+            normalized_chart_cache: None,
             terminal_shell: TerminalShell::default_for_platform(),
             terminal_use_lan: false,
             detected_lan_ip: detect_primary_lan_ipv4(),
@@ -576,10 +581,34 @@ impl OverviewView {
         self.outbound_expanded = !self.outbound_expanded;
         cx.notify();
     }
+    /// Returns a cached normalized series for `(telemetry.revision, self.chart_window)`,
+    /// avoiding repeated history normalization on hover/toggle/sibling repaints between 1Hz ticks.
+    fn normalized_traffic_series(
+        &mut self,
+        telemetry: &TelemetrySlice,
+    ) -> Arc<NormalizedTrafficSeries> {
+        if let Some((rev, window, cached)) = &self.normalized_chart_cache
+            && *rev == telemetry.revision
+            && *window == self.chart_window
+        {
+            return Arc::clone(cached);
+        }
+        let series = Arc::new(normalize_series_from_iter(
+            telemetry.traffic_history.iter().map(|s| TrafficDataPoint {
+                up_bps: s.up_bps,
+                down_bps: s.down_bps,
+            }),
+            self.chart_window.sample_count(),
+        ));
+        self.normalized_chart_cache =
+            Some((telemetry.revision, self.chart_window, Arc::clone(&series)));
+        series
+    }
 }
 
 impl Render for OverviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let (runtime, profiles, proxies, telemetry, settings) = {
             let store = self.store.read(cx);
             (
@@ -591,6 +620,7 @@ impl Render for OverviewView {
             )
         };
 
+        let chart_series = self.normalized_traffic_series(&telemetry);
         let now_unix_secs = current_unix_secs();
         let snapshot = OverviewSnapshot {
             runtime: &runtime,
@@ -598,6 +628,7 @@ impl Render for OverviewView {
             proxies: &proxies,
             telemetry: &telemetry,
             settings: &settings,
+            tokens: &tokens,
             now_unix_secs,
         };
 
@@ -669,7 +700,7 @@ impl Render for OverviewView {
                 .icon(symbol_icon(Symbol::HISTORY))
             });
 
-        let hero_section = self.render_hero_moment(&snapshot, cx);
+        let hero_section = self.render_hero_moment(&snapshot, chart_series, cx);
         let takeover_controls = self.render_takeover_controls(&snapshot, cx);
         let mode_switcher = self.render_mode_switcher(snapshot.runtime);
         let containment_list = self.render_containment_list(&snapshot, cx);

@@ -199,11 +199,12 @@ pub(crate) fn tonal_filter_chip(
 pub(crate) fn render_row_icon_button(
     id: impl Into<SharedString>,
     tooltip_id: impl Into<SharedString>,
-    label: String,
+    label: impl Into<SharedString>,
     symbol: Symbol,
     danger: bool,
     on_activate: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let label = label.into();
     let mut btn = IconButton::new(id.into(), label.clone(), symbol_icon(symbol))
         .size(ControlSize::ExtraSmall)
         .variant(IconButtonVariant::Standard)

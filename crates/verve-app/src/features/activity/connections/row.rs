@@ -14,8 +14,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::ClosedConnectionInfo;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    ThemeTokens, TonalPill, TonalPillTone, format_bytes, format_elapsed_compact,
-    format_throughput_bps, format_unix_time_hms_ms,
+    ThemeTokens, TonalPill, TonalPillTone, format_bytes_shared, format_elapsed_compact_shared,
+    format_unix_time_hms_ms, write_throughput_bps,
 };
 
 use crate::bridge::{CommandDispatcher, UiStore};
@@ -226,52 +226,79 @@ pub(crate) fn render_connection_row(
     store: &Entity<UiStore>,
     commands: &CommandDispatcher,
     shell: &ShellHandle,
+    quick_rule_tooltip: &SharedString,
+    close_tooltip: &SharedString,
 ) -> AnyElement {
     let Some((conn, closed_unix_ms)) = source.get(src_idx) else {
         return div().into_any_element();
     };
     let is_active = source.is_active();
-    let host_label = effective_host(conn).to_owned();
-    let proto_label = conn.network.to_ascii_uppercase();
+    let host_label: SharedString = match effective_host(conn) {
+        "--" => SharedString::new_static("--"),
+        host => SharedString::from(host.to_owned()),
+    };
     let is_udp = conn.network.eq_ignore_ascii_case("udp");
-    let chain_label = if conn.chains.is_empty() {
-        "--".to_owned()
+    let proto_label: SharedString = if is_udp {
+        SharedString::new_static("UDP")
+    } else if conn.network.eq_ignore_ascii_case("tcp") {
+        SharedString::new_static("TCP")
     } else {
-        conn.chains.join(" → ")
+        SharedString::from(conn.network.to_ascii_uppercase())
     };
-    let rule_label = format_matched_rule(conn);
-    let process_label = if conn.process.trim().is_empty() {
-        "--".to_owned()
-    } else {
-        conn.process.clone()
+    let chain_label: SharedString = match conn.chains.as_slice() {
+        [] => SharedString::new_static("--"),
+        [only] => SharedString::from(only.clone()),
+        many => SharedString::from(many.join(" → ")),
     };
-    let rate_or_closed_label = match source {
-        ConnectionRowSource::Active { .. } => format!(
-            "↓{} / ↑{}",
-            format_throughput_bps(conn.download_bps),
-            format_throughput_bps(conn.upload_bps)
-        ),
-        ConnectionRowSource::Closed { .. } => {
-            format_unix_time_hms_ms(closed_unix_ms.unwrap_or(0) as i64)
+    let rule_label: SharedString =
+        if conn.rule.trim().is_empty() && conn.rule_payload.trim().is_empty() {
+            SharedString::new_static("--")
+        } else {
+            SharedString::from(format_matched_rule(conn))
+        };
+    let process_label: Option<SharedString> = show_secondary_cols.then(|| {
+        if conn.process.trim().is_empty() {
+            SharedString::new_static("--")
+        } else {
+            SharedString::from(conn.process.clone())
         }
-    };
-    let total_label = format_bytes(conn.download_bytes.saturating_add(conn.upload_bytes));
-    let duration_secs = match source {
-        ConnectionRowSource::Active { now_unix_ms, .. } => {
-            connection_elapsed_secs(conn, *now_unix_ms)
-        }
-        ConnectionRowSource::Closed { .. } => {
-            if conn.start_unix_ms == 0 {
-                0
+    });
+    let rate_or_closed_label: SharedString = match source {
+        ConnectionRowSource::Active { .. } => {
+            if conn.download_bps == 0 && conn.upload_bps == 0 {
+                SharedString::new_static("↓0 B/s / ↑0 B/s")
             } else {
-                closed_unix_ms
-                    .unwrap_or(0)
-                    .saturating_sub(conn.start_unix_ms)
-                    / 1_000
+                let mut out = String::with_capacity(28);
+                out.push('↓');
+                write_throughput_bps(&mut out, conn.download_bps);
+                out.push_str(" / ↑");
+                write_throughput_bps(&mut out, conn.upload_bps);
+                SharedString::from(out)
             }
         }
+        ConnectionRowSource::Closed { .. } => {
+            SharedString::from(format_unix_time_hms_ms(closed_unix_ms.unwrap_or(0) as i64))
+        }
     };
-    let duration_label = format_elapsed_compact(duration_secs);
+    let total_label = format_bytes_shared(conn.download_bytes.saturating_add(conn.upload_bytes));
+    let duration_label: Option<SharedString> = show_secondary_cols.then(|| {
+        let duration_secs = match source {
+            ConnectionRowSource::Active { now_unix_ms, .. } => {
+                connection_elapsed_secs(conn, *now_unix_ms)
+            }
+            ConnectionRowSource::Closed { .. } => {
+                if conn.start_unix_ms == 0 {
+                    0
+                } else {
+                    closed_unix_ms
+                        .unwrap_or(0)
+                        .saturating_sub(conn.start_unix_ms)
+                        / 1_000
+                }
+            }
+        };
+        format_elapsed_compact_shared(duration_secs)
+    });
 
     let detail_source = source.clone();
     let detail_store = store.clone();
@@ -296,7 +323,7 @@ pub(crate) fn render_connection_row(
     let quick_rule_btn = render_row_icon_button(
         qr_id,
         qr_tip_id,
-        rust_i18n::t!("activity.connections.quick_rule_tooltip").into_owned(),
+        quick_rule_tooltip.clone(),
         Symbol::ADD_CIRCLE,
         false,
         move |window, cx| {
@@ -319,7 +346,7 @@ pub(crate) fn render_connection_row(
         render_row_icon_button(
             format!("activity-conn-close-{ix}"),
             format!("activity-conn-close-{ix}-tip"),
-            rust_i18n::t!("activity.connections.close_tooltip").into_owned(),
+            close_tooltip.clone(),
             Symbol::CLOSE,
             true,
             move |_, _| {
@@ -423,10 +450,10 @@ pub(crate) fn render_connection_row(
                             .color_override(tokens.on_surface_variant),
                     ),
                 )
-                .when(show_secondary_cols, |row| {
+                .when_some(process_label, |row, label| {
                     row.child(
                         div().w(px(88.0)).flex_none().child(
-                            Text::body_small(process_label)
+                            Text::body_small(label)
                                 .truncate_to_container()
                                 .color_override(tokens.on_surface_variant),
                         ),
@@ -453,10 +480,10 @@ pub(crate) fn render_connection_row(
                             .color_override(tokens.on_surface_variant),
                     ),
                 )
-                .when(show_secondary_cols, |row| {
+                .when_some(duration_label, |row, label| {
                     row.child(
                         div().w(px(60.0)).flex_none().child(
-                            Text::body_small(duration_label)
+                            Text::body_small(label)
                                 .font_family(mono_font.clone())
                                 .truncate_to_container()
                                 .color_override(tokens.on_surface_variant),
