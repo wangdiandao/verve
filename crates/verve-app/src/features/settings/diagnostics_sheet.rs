@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, prelude::FluentBuilder, px,
+    SharedString, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{Button, ControlSize, SemanticTone, Text};
@@ -482,33 +482,46 @@ impl Render for DiagnosticPreviewSheet {
             }
         });
 
+        let tokens = theme_tokens(cx);
         let refresh_view = cx.weak_entity();
-        let refresh_btn = Button::tonal(
-            "diagnostics-preview-refresh",
-            rust_i18n::t!("common.refresh").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::REFRESH))
-        .loading(self.loading)
-        .on_activate(move |window, cx| {
-            let _ = refresh_view.update(cx, |this, cx| {
-                this.reload_preview(window, cx);
+        let refresh_label = rust_i18n::t!("common.refresh").into_owned();
+        let refresh_busy = self.loading;
+        let refresh_btn = Button::tonal("diagnostics-preview-refresh", refresh_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if refresh_busy {
+                MorphLoader::new("diagnostics-preview-refresh-loader", refresh_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::REFRESH).into_any_element()
+            })
+            .disabled(refresh_busy)
+            .on_activate(move |window, cx| {
+                let _ = refresh_view.update(cx, |this, cx| {
+                    this.reload_preview(window, cx);
+                });
             });
-        });
 
         let export_view = cx.weak_entity();
-        let export_btn = Button::filled(
-            "diagnostics-preview-export",
-            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-        .loading(self.exporting)
-        .on_activate(move |window, cx| {
-            let _ = export_view.update(cx, |this, cx| {
-                this.export_bundle(window, cx);
+        let export_label =
+            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned();
+        let export_busy = self.exporting;
+        let export_btn = Button::filled("diagnostics-preview-export", export_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if export_busy {
+                MorphLoader::new("diagnostics-preview-export-loader", export_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::DOWNLOAD).into_any_element()
+            })
+            .disabled(export_busy)
+            .on_activate(move |window, cx| {
+                let _ = export_view.update(cx, |this, cx| {
+                    this.export_bundle(window, cx);
+                });
             });
-        });
 
         div()
             .id("diagnostics-preview-sheet")
@@ -519,16 +532,6 @@ impl Render for DiagnosticPreviewSheet {
             .child(SheetBody::new().child(section_switcher).child(body))
             .child(
                 SheetFooter::new()
-                    .when(self.loading || self.exporting, |footer| {
-                        footer.child(
-                            MorphLoader::new(
-                                "diagnostics-preview-footer-loader",
-                                rust_i18n::t!("settings.maintenance.diagnostics.export_btn")
-                                    .into_owned(),
-                            )
-                            .size(px(18.0)),
-                        )
-                    })
                     .child(refresh_btn)
                     .child(copy_btn)
                     .child(export_btn),

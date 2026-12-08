@@ -21,14 +21,17 @@ use gpui::{
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
 use gpui_material::theme::{ColorRole, CornerShape};
-use gpui_material::{Banner, BannerColors, ControlSize, SemanticTone, Switch, Text};
+use gpui_material::{
+    Banner, BannerColors, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextField,
+    TextFieldColorOverrides, TextFieldColors, TextFieldState,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::config::StoreNoticeKind;
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption, PageCanvas,
-    SegmentedGroup, SegmentedRow, TonalPill, TonalPillTone, apply_theme, build_material_theme,
-    theme_tokens,
+    SegmentedGroup, SegmentedRow, SharedAxisTransition, ThemeTokens, TonalPill, TonalPillTone,
+    apply_theme, build_material_theme, theme_tokens,
 };
 
 pub use cvr_import_sheet::{CvrImportSheet, note_text as cvr_import_note_text};
@@ -185,6 +188,76 @@ pub(super) fn setting_action_row(
     )
 }
 
+/// Shared borderless tonal [`TextFieldColors`] for Concept C Settings inputs
+/// (`surface_container_high` resting, `surface_container_highest` focused, zero underline).
+pub(super) fn editorial_text_field_colors(tokens: &ThemeTokens) -> TextFieldColors {
+    TextFieldColors {
+        unfocused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_high),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        focused: TextFieldColorOverrides {
+            container: Some(tokens.surface_container_highest),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        invalid: TextFieldColorOverrides {
+            container: Some(tokens.error_container),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        disabled: TextFieldColorOverrides {
+            container: Some(tokens.surface_container),
+            indicator: Some(gpui::transparent_black()),
+            ..Default::default()
+        },
+        hovered_indicator: Some(gpui::transparent_black()),
+    }
+}
+
+/// Shared borderless rounded [`TextField::filled`] (`14px` corners, `0px` indicator, `40px`
+/// minimum height, tonal `surface_container_high`/`highest`) for all Settings single-line inputs.
+pub(super) fn editorial_text_field(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<TextFieldState>,
+    tokens: &ThemeTokens,
+) -> TextField {
+    TextField::filled(id, label, state)
+        .shape(CornerShape::uniform(14.0))
+        .indicator_width(px(0.0), px(0.0))
+        .min_height(px(40.0))
+        .colors(editorial_text_field_colors(tokens))
+}
+
+/// Shared borderless rounded multiline [`TextField::multiline`] matching [`editorial_text_field`].
+pub(super) fn editorial_multiline_field(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<TextAreaState>,
+    tokens: &ThemeTokens,
+) -> TextField {
+    TextField::multiline(id, label, state)
+        .shape(CornerShape::uniform(14.0))
+        .indicator_width(px(0.0), px(0.0))
+        .colors(editorial_text_field_colors(tokens))
+}
+
+/// Shared borderless rounded password [`TextField::secure`] matching [`editorial_text_field`].
+pub(super) fn editorial_secure_field(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<TextFieldState>,
+    tokens: &ThemeTokens,
+) -> TextField {
+    TextField::secure(id, label, state)
+        .shape(CornerShape::uniform(14.0))
+        .indicator_width(px(0.0), px(0.0))
+        .min_height(px(40.0))
+        .colors(editorial_text_field_colors(tokens))
+}
+
 /// Crisp inline validation error pill rendered ONLY when an input fails validation.
 pub(super) fn validation_error_pill(message: impl Into<SharedString>) -> TonalPill {
     TonalPill::new(message)
@@ -214,6 +287,8 @@ pub struct SettingsView {
     commands: CommandDispatcher,
     shell: ShellHandle,
     active_category: SettingsCategory,
+    category_transition_dir: i8,
+    category_transition_gen: u64,
     scroll: ScrollHandle,
     network: network::NetworkSectionState,
     kernel: kernel::KernelSectionState,
@@ -258,6 +333,8 @@ impl SettingsView {
             commands,
             shell,
             active_category: initial_category,
+            category_transition_dir: 0,
+            category_transition_gen: 0,
             scroll: ScrollHandle::new(),
             network: network::NetworkSectionState::default(),
             kernel: kernel::KernelSectionState::new(&initial_ext_ctrl),
@@ -277,6 +354,9 @@ impl SettingsView {
         if self.active_category == category {
             return;
         }
+        self.category_transition_dir =
+            (category.category_index() - self.active_category.category_index()).signum();
+        self.category_transition_gen = self.category_transition_gen.wrapping_add(1);
         self.active_category = category;
         self.scroll.set_offset(gpui::Point::default());
         cx.notify();
@@ -461,7 +541,15 @@ impl Render for SettingsView {
                     .children(notices),
             );
         }
-        canvas = canvas.child(switcher).child(form_body);
+        canvas = canvas.child(switcher).child(
+            SharedAxisTransition::new(
+                ("settings-category-transition", self.category_transition_gen),
+                self.category_transition_dir,
+            )
+            .distance(px(24.0))
+            .animate_on_mount(self.category_transition_gen > 0)
+            .child(form_body),
+        );
 
         div()
             .id("settings-page")

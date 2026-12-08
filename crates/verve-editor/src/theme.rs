@@ -1,7 +1,8 @@
 //! Material Design 3 syntax highlighting theme, monospace font probing, and icon helpers.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{App, FontStyle, FontWeight, HighlightStyle, Hsla};
 use gpui_base::input::HighlightStyleResolver;
@@ -183,13 +184,32 @@ impl HighlightStyleResolver for MaterialHighlightTheme {
     }
 }
 
-/// Converts a Material Symbol into a theme-tinted [`gpui_material::Icon`].
-pub(crate) fn symbol_icon(symbol: Symbol) -> Icon {
-    let svg = symbol
+fn cached_symbol_svg_bytes(symbol: Symbol) -> Arc<[u8]> {
+    static CACHE: OnceLock<Mutex<HashMap<Symbol, Arc<[u8]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(bytes) = guard.get(&symbol)
+    {
+        return Arc::clone(bytes);
+    }
+
+    let rendered: Arc<[u8]> = symbol
         .icon()
         .to_svg()
-        .expect("embedded Material Symbol must render SVG");
-    Icon::svg_data(svg.into_bytes())
+        .expect("embedded Material Symbol must render SVG")
+        .into_bytes()
+        .into();
+
+    if let Ok(mut guard) = cache.lock() {
+        Arc::clone(guard.entry(symbol).or_insert_with(|| Arc::clone(&rendered)))
+    } else {
+        rendered
+    }
+}
+
+/// Converts a Material Symbol into a theme-tinted [`gpui_material::Icon`], reusing cached SVG bytes.
+pub(crate) fn symbol_icon(symbol: Symbol) -> Icon {
+    Icon::svg_data(cached_symbol_svg_bytes(symbol))
 }
 
 #[cfg(test)]

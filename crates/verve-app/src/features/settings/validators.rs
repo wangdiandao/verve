@@ -42,6 +42,16 @@ impl SettingsCategory {
         Self::Maintenance,
     ];
 
+    /// Returns the ordered index (`0..=3`) for directional Shared-Axis X transitions.
+    pub const fn category_index(self) -> i8 {
+        match self {
+            Self::Network => 0,
+            Self::Kernel => 1,
+            Self::General => 2,
+            Self::Maintenance => 3,
+        }
+    }
+
     /// Stable string identifier for element keys and segmented controls.
     pub const fn id_str(self) -> &'static str {
         match self {

@@ -633,7 +633,7 @@ pub(crate) fn render_connections_tab(
         .min_h(px(240.0))
         .w_full()
         .rounded(px(24.0))
-        .bg(tokens.surface_container_lowest)
+        .bg(tokens.surface_container_low)
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -680,6 +680,7 @@ pub(crate) fn render_connections_tab(
         ],
     )
     .size(ControlSize::ExtraSmall)
+    .track(false)
     .selected(protocol_filter.id_str())
     .on_change(move |selected, _, cx| {
         let next = ProtocolFilter::from_id_str(selected.as_ref());
@@ -705,6 +706,7 @@ pub(crate) fn render_connections_tab(
         ],
     )
     .size(ControlSize::ExtraSmall)
+    .track(false)
     .selected(view_mode.id_str())
     .on_change(move |selected, _, cx| {
         let next = ConnectionsViewMode::from_id_str(selected.as_ref());

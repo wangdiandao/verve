@@ -549,7 +549,7 @@ impl Render for NewLocalProfileSheet {
                                     .color(ColorRole::OnSurfaceVariant),
                             )
                             .child(
-                                div().w_full().rounded(px(14.0)).overflow_hidden().child(
+                                div().w_full().rounded(px(16.0)).overflow_hidden().child(
                                     CodeEditor::new("local-profile-yaml", &self.yaml_editor)
                                         .aria_label(yaml_label)
                                         .h(px(260.0)),

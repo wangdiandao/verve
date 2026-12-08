@@ -5,23 +5,24 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    App, AppContext, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, Keystroke, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowAppearance, div, prelude::FluentBuilder, px,
+    AccessibleAction, App, AppContext, Context, ElementId, Entity, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Role, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance, div,
+    prelude::FluentBuilder, px,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::{Argb, ColorRole};
 use gpui_material::{
-    Button, ControlSize, SemanticTone, Text, TextField, TextFieldEvent, TextFieldState, Tooltip,
+    Button, ControlSize, SemanticTone, Text, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::HotkeysConfig;
 use verve_core::sys::{HotkeyAction, HotkeySyncReport};
 use verve_core::{Revision, SettingsSlice};
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, ModeButtonGroup, ModeOption, MorphLoader,
+    AppearanceMode, DEFAULT_SEED_ARGB, DisclosureReveal, ModeButtonGroup, ModeOption, MorphLoader,
     SEED_COLOR_PRESETS, SegmentedGroup, SegmentedRow, ThemeSeedPreset, apply_theme,
     build_material_theme, format_hex_seed_color, mono_font_family, parse_hex_seed_color,
     theme_tokens,
@@ -29,8 +30,8 @@ use verve_ui_kit::{
 
 use super::validators::{normalize_optional_text, sync_single_input};
 use super::{
-    SettingsView, locale_group_id, setting_choice_row, setting_switch_row, settings_section,
-    tonal_banner, validation_error_pill,
+    SettingsView, editorial_text_field, locale_group_id, setting_choice_row, setting_switch_row,
+    settings_section, tonal_banner, validation_error_pill,
 };
 use crate::shell::nav::{symbol_icon, symbol_icon_state};
 use crate::shell::shortcuts::HOTKEY_RECORDER_KEY_CONTEXT;
@@ -246,7 +247,14 @@ impl GeneralDirty {
 pub(super) struct GeneralInputs {
     pub(super) custom_seed_hex: Entity<TextFieldState>,
     pub(super) recorder_focus: FocusHandle,
+    pub(super) swatch_focuses: Vec<FocusHandle>,
     _subs: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+struct PreviewSwatchCache {
+    key: (u32, AppearanceMode, bool),
+    colors: (Hsla, Hsla, Hsla),
 }
 
 /// Scoped form state for the General & Appearance settings category.
@@ -261,6 +269,7 @@ pub(super) struct GeneralSectionState {
     pub(super) hotkeys_form_error: Option<String>,
     pub(super) hotkey_sync_report: Option<HotkeySyncReport>,
     pub(super) hotkey_action_errors: BTreeMap<HotkeyAction, String>,
+    preview_swatch_cache: Option<PreviewSwatchCache>,
     synced_revision: Revision,
 }
 
@@ -288,6 +297,9 @@ impl GeneralSectionState {
                     )
             });
             let recorder_focus = cx.focus_handle();
+            let swatch_focuses = (0..SEED_COLOR_PRESETS.len())
+                .map(|_| cx.focus_handle())
+                .collect();
 
             for action in ALL_HOTKEY_ACTIONS {
                 self.hotkey_drafts.insert(
@@ -310,6 +322,7 @@ impl GeneralSectionState {
             return self.inputs.insert(GeneralInputs {
                 custom_seed_hex,
                 recorder_focus,
+                swatch_focuses,
                 _subs: subs,
             });
         }
@@ -763,13 +776,18 @@ impl SettingsView {
     }
 
     fn render_appearance_card(
-        &self,
+        &mut self,
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let syncable = &settings.syncable;
-        let Some(inputs) = self.general.inputs.as_ref() else {
+        let Some((custom_seed_hex, swatch_focuses)) = self
+            .general
+            .inputs
+            .as_ref()
+            .map(|i| (i.custom_seed_hex.clone(), i.swatch_focuses.clone()))
+        else {
             return div().into_any_element();
         };
 
@@ -808,6 +826,7 @@ impl SettingsView {
             ],
         )
         .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
         .selected(current_mode.as_config_str())
         .on_change(move |selected, _, cx| {
             if let Some(mode) = AppearanceMode::from_config_str(selected.as_ref()) {
@@ -828,13 +847,17 @@ impl SettingsView {
             .items_center()
             .gap(px(10.0));
 
-        for preset in SEED_COLOR_PRESETS {
+        for (idx, preset) in SEED_COLOR_PRESETS.iter().enumerate() {
             let is_selected = preset.argb == active_seed;
             let swatch_color = argb_to_hsla(Argb::from_u32(preset.argb));
             let localized_name = preset_localized_label(preset);
             let chip_id = ElementId::from((swatch_group_id.clone(), SharedString::from(preset.id)));
             let activate_id = ElementId::from((chip_id, "activate"));
             let swatch_view = cx.weak_entity();
+            let swatch_view_key = swatch_view.clone();
+            let swatch_view_a11y = swatch_view.clone();
+            let swatch_focus = swatch_focuses.get(idx).cloned();
+            let swatch_focus_a11y = swatch_focus.clone();
             let preset_argb = preset.argb;
             let ring_color = tokens.on_surface;
 
@@ -847,6 +870,7 @@ impl SettingsView {
                 } else {
                     gpui::accesskit::Toggled::False
                 })
+                .when_some(swatch_focus, |el, focus| el.track_focus(&focus))
                 .size(px(30.0))
                 .rounded_full()
                 .cursor_pointer()
@@ -869,6 +893,22 @@ impl SettingsView {
                 .justify_center()
                 .on_click(move |_, window, cx| {
                     let _ = swatch_view.update(cx, |this, cx| {
+                        this.apply_seed_color(Some(preset_argb), window, cx);
+                    });
+                })
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        let _ = swatch_view_key.update(cx, |this, cx| {
+                            this.apply_seed_color(Some(preset_argb), window, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    if let Some(focus) = swatch_focus_a11y.as_ref() {
+                        focus.focus(window, cx);
+                    }
+                    let _ = swatch_view_a11y.update(cx, |this, cx| {
                         this.apply_seed_color(Some(preset_argb), window, cx);
                     });
                 })
@@ -922,10 +962,37 @@ impl SettingsView {
                 .child(swatch_buttons),
         );
 
-        let draft_hex = inputs.custom_seed_hex.read(cx).value();
+        let draft_hex = custom_seed_hex.read(cx).value();
         let preview_argb = parse_hex_seed_color(draft_hex.as_ref()).unwrap_or(active_seed);
-        let preview_theme = build_material_theme(current_mode, Some(preview_argb), tokens.is_dark);
-        let preview_tokens = verve_ui_kit::ThemeTokens::from_theme(&preview_theme);
+        let (preview_primary, preview_primary_container, preview_secondary_container) =
+            if preview_argb == active_seed {
+                (
+                    tokens.primary,
+                    tokens.primary_container,
+                    tokens.secondary_container,
+                )
+            } else {
+                let cache_key = (preview_argb, current_mode, tokens.is_dark);
+                if let Some(cached) = self.general.preview_swatch_cache
+                    && cached.key == cache_key
+                {
+                    cached.colors
+                } else {
+                    let preview_theme =
+                        build_material_theme(current_mode, Some(preview_argb), tokens.is_dark);
+                    let preview_tokens = verve_ui_kit::ThemeTokens::from_theme(&preview_theme);
+                    let colors = (
+                        preview_tokens.primary,
+                        preview_tokens.primary_container,
+                        preview_tokens.secondary_container,
+                    );
+                    self.general.preview_swatch_cache = Some(PreviewSwatchCache {
+                        key: cache_key,
+                        colors,
+                    });
+                    colors
+                }
+            };
 
         let tonal_preview = div()
             .flex_none()
@@ -937,29 +1004,25 @@ impl SettingsView {
             .py(px(6.0))
             .rounded_full()
             .bg(tokens.surface_container_high)
+            .child(div().size(px(14.0)).rounded_full().bg(preview_primary))
             .child(
                 div()
                     .size(px(14.0))
                     .rounded_full()
-                    .bg(preview_tokens.primary),
+                    .bg(preview_primary_container),
             )
             .child(
                 div()
                     .size(px(14.0))
                     .rounded_full()
-                    .bg(preview_tokens.primary_container),
-            )
-            .child(
-                div()
-                    .size(px(14.0))
-                    .rounded_full()
-                    .bg(preview_tokens.secondary_container),
+                    .bg(preview_secondary_container),
             );
 
-        let hex_field = TextField::filled(
+        let hex_field = editorial_text_field(
             "settings-custom-seed-hex",
             rust_i18n::t!("settings.accent.custom_hex_label").into_owned(),
-            &inputs.custom_seed_hex,
+            &custom_seed_hex,
+            &tokens,
         )
         .show_label(false)
         .invalid(self.general.seed_hex_error.is_some());
@@ -1050,8 +1113,9 @@ impl SettingsView {
     fn render_language_startup_card(
         &self,
         settings: &SettingsSlice,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let syncable = &settings.syncable;
         let local = &settings.local;
 
@@ -1067,6 +1131,7 @@ impl SettingsView {
             ],
         )
         .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
         .selected(current_locale.as_config_str())
         .on_change(move |selected, _, cx| {
             if let Some(locale) = crate::i18n::AppLocale::from_config_str(selected.as_ref()) {
@@ -1151,19 +1216,23 @@ impl SettingsView {
                     this.apply_hotkeys_with_enabled(enabled, window, cx);
                 });
             },
-        );
+        )
+        .id("settings-hotkeys-enable-row")
+        .expanded(hotkeys.enabled);
 
-        let mut group = SegmentedGroup::new().row(enable_row);
+        let enable_group = SegmentedGroup::new().row(enable_row);
 
         // Progressive disclosure: collapse all 5 hotkey recorders when global hotkeys are disabled.
         if !hotkeys.enabled {
             return settings_section(
                 rust_i18n::t!("settings.hotkeys.title").into_owned(),
                 None,
-                group,
+                enable_group,
             )
             .into_any_element();
         }
+
+        let mut revealed_group = SegmentedGroup::new();
 
         for action in ALL_HOTKEY_ACTIONS {
             let slug = hotkey_action_id_slug(action);
@@ -1271,7 +1340,7 @@ impl SettingsView {
                 label_col = label_col.child(validation_error_pill(err));
             }
 
-            group = group.row(
+            revealed_group = revealed_group.row(
                 SegmentedRow::new()
                     .id(SharedString::from(format!("settings-hotkey-row-{slug}")))
                     .selected(is_recording)
@@ -1301,18 +1370,24 @@ impl SettingsView {
         }
 
         let apply_view = cx.weak_entity();
-        let apply_btn = Button::filled(
-            "settings-hotkeys-apply",
-            rust_i18n::t!("settings.hotkeys.apply").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::CHECK))
-        .loading(self.general.hotkeys_saving)
-        .on_activate(move |window, cx| {
-            let _ = apply_view.update(cx, |this, cx| {
-                this.apply_hotkeys_form(window, cx);
+        let apply_label = rust_i18n::t!("settings.hotkeys.apply").into_owned();
+        let apply_busy = self.general.hotkeys_saving;
+        let apply_btn = Button::filled("settings-hotkeys-apply", apply_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if apply_busy {
+                MorphLoader::new("settings-hotkeys-saving-loader", apply_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::CHECK).into_any_element()
+            })
+            .disabled(apply_busy)
+            .on_activate(move |window, cx| {
+                let _ = apply_view.update(cx, |this, cx| {
+                    this.apply_hotkeys_form(window, cx);
+                });
             });
-        });
 
         let clear_view = cx.weak_entity();
         let clear_btn = Button::tonal(
@@ -1346,27 +1421,27 @@ impl SettingsView {
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
-                .when(self.general.hotkeys_saving, |el| {
-                    el.child(
-                        MorphLoader::new(
-                            "settings-hotkeys-saving-loader",
-                            rust_i18n::t!("settings.hotkeys.apply").into_owned(),
-                        )
-                        .size(px(20.0)),
-                    )
-                })
                 .child(clear_btn)
                 .child(apply_btn),
         );
 
-        group = group.row(action_row);
+        revealed_group = revealed_group.row(action_row);
 
-        settings_section(
-            rust_i18n::t!("settings.hotkeys.title").into_owned(),
-            None,
-            group,
-        )
-        .into_any_element()
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(settings_section(
+                rust_i18n::t!("settings.hotkeys.title").into_owned(),
+                None,
+                enable_group,
+            ))
+            .child(DisclosureReveal::new(
+                "settings-hotkeys-reveal",
+                revealed_group,
+            ))
+            .into_any_element()
     }
 }
 

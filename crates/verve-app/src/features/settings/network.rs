@@ -3,12 +3,11 @@
 
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Button, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextField, TextFieldEvent,
-    TextFieldState, TextFieldVariant,
+    Button, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::TunConfig;
@@ -16,8 +15,8 @@ use verve_core::{
     Revision, RuntimeSlice, ServiceControlAction, ServiceErrorKind, ServiceStatus, SettingsSlice,
 };
 use verve_ui_kit::{
-    KernelHealthState, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow,
-    TonalPill, TonalPillTone,
+    DisclosureReveal, KernelHealthState, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup,
+    SegmentedRow, TonalPill, TonalPillTone, theme_tokens,
 };
 
 use super::validators::{
@@ -26,8 +25,8 @@ use super::validators::{
     validate_sysproxy_guard_interval_secs, validate_tun_mtu,
 };
 use super::{
-    SettingsView, locale_group_id, setting_choice_row, setting_switch_row, settings_section,
-    tonal_banner, validation_error_pill,
+    SettingsView, editorial_multiline_field, editorial_text_field, locale_group_id,
+    setting_choice_row, setting_switch_row, settings_section, tonal_banner, validation_error_pill,
 };
 use crate::shell::ConfirmDialogSpec;
 use crate::shell::nav::symbol_icon;
@@ -1054,15 +1053,17 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let syncable = &settings.syncable;
         let Some(inputs) = self.network.inputs.as_ref() else {
             return div().into_any_element();
         };
 
-        let port_field = TextField::filled(
+        let port_field = editorial_text_field(
             "settings-mixed-port",
             rust_i18n::t!("common.mixed_port").into_owned(),
             &inputs.mixed_port,
+            &tokens,
         )
         .show_label(false)
         .invalid(self.network.mixed_port_error.is_some());
@@ -1162,6 +1163,7 @@ impl SettingsView {
         });
 
         let mut guard_row = SegmentedRow::new()
+            .id("settings-sysproxy-guard-row")
             .expanded(syncable.sysproxy_guard_enabled)
             .child(
                 div()
@@ -1180,10 +1182,11 @@ impl SettingsView {
             );
 
         if syncable.sysproxy_guard_enabled {
-            let interval_field = TextField::filled(
+            let interval_field = editorial_text_field(
                 "settings-sysproxy-guard-interval",
                 rust_i18n::t!("settings.network.sysproxy_guard_interval").into_owned(),
                 &inputs.sysproxy_guard_interval,
+                &tokens,
             )
             .show_label(false)
             .invalid(self.network.sysproxy_guard_interval_error.is_some());
@@ -1224,15 +1227,18 @@ impl SettingsView {
             if let Some(err) = self.network.sysproxy_guard_interval_error.as_ref() {
                 disclosure = disclosure.child(validation_error_pill(err.clone()));
             }
-            guard_row = guard_row.child(disclosure);
+            guard_row = guard_row.child(DisclosureReveal::new(
+                "settings-sysproxy-guard-reveal",
+                disclosure,
+            ));
         }
 
-        let bypass_field = TextField::multiline(
+        let bypass_field = editorial_multiline_field(
             "settings-system-proxy-bypass",
             rust_i18n::t!("settings.network.bypass").into_owned(),
             &inputs.bypass,
-        )
-        .variant(TextFieldVariant::Filled);
+            &tokens,
+        );
         let dropped_bypass = self
             .store
             .read(cx)
@@ -1255,18 +1261,24 @@ impl SettingsView {
         }
 
         let apply_view = cx.weak_entity();
-        let apply_btn = Button::filled(
-            "settings-network-apply",
-            rust_i18n::t!("common.apply").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::CHECK))
-        .loading(self.network.network_saving)
-        .on_activate(move |window, cx| {
-            let _ = apply_view.update(cx, |this, cx| {
-                this.apply_network_form(window, cx);
+        let apply_label = rust_i18n::t!("common.apply").into_owned();
+        let apply_busy = self.network.network_saving;
+        let apply_btn = Button::filled("settings-network-apply", apply_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if apply_busy {
+                MorphLoader::new("settings-network-saving-loader", apply_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::CHECK).into_any_element()
+            })
+            .disabled(apply_busy)
+            .on_activate(move |window, cx| {
+                let _ = apply_view.update(cx, |this, cx| {
+                    this.apply_network_form(window, cx);
+                });
             });
-        });
 
         let reset_view = cx.weak_entity();
         let reset_bypass_btn = Button::tonal(
@@ -1304,15 +1316,6 @@ impl SettingsView {
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
-                .when(self.network.network_saving, |el| {
-                    el.child(
-                        MorphLoader::new(
-                            "settings-network-saving-loader",
-                            rust_i18n::t!("common.apply").into_owned(),
-                        )
-                        .size(px(20.0)),
-                    )
-                })
                 .child(reset_bypass_btn)
                 .child(apply_btn),
         );
@@ -1339,6 +1342,7 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let tun = &settings.syncable.tun;
         let local_iface = settings.local.tun_interface_name.clone();
         let Some(inputs) = self.network.inputs.as_ref() else {
@@ -1368,6 +1372,7 @@ impl SettingsView {
             ],
         )
         .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
         .selected(current_stack)
         .on_change(move |selected, _, _| {
             if let Some(stack) = normalize_tun_stack(selected.as_ref()) {
@@ -1418,17 +1423,19 @@ impl SettingsView {
             },
         );
 
-        let mtu_field = TextField::filled(
+        let mtu_field = editorial_text_field(
             "settings-tun-mtu",
             rust_i18n::t!("settings.tun.mtu_label").into_owned(),
             &inputs.tun_mtu,
+            &tokens,
         )
         .invalid(self.network.tun_mtu_error.is_some());
 
-        let interface_field = TextField::filled(
+        let interface_field = editorial_text_field(
             "settings-tun-interface",
             rust_i18n::t!("settings.tun.interface_label").into_owned(),
             &inputs.tun_interface,
+            &tokens,
         );
 
         let mut mtu_iface_row = SegmentedRow::new().child(
@@ -1446,15 +1453,17 @@ impl SettingsView {
                 mtu_iface_row.child(div().pt(px(8.0)).child(validation_error_pill(err.clone())));
         }
 
-        let dns_hijack_field = TextField::filled(
+        let dns_hijack_field = editorial_text_field(
             "settings-tun-dns-hijack",
             rust_i18n::t!("settings.tun.dns_hijack_label").into_owned(),
             &inputs.tun_dns_hijack,
+            &tokens,
         );
-        let exclude_routes_field = TextField::filled(
+        let exclude_routes_field = editorial_text_field(
             "settings-tun-exclude-routes",
             rust_i18n::t!("settings.tun.exclude_routes_label").into_owned(),
             &inputs.tun_exclude_routes,
+            &tokens,
         );
         let routes_row = SegmentedRow::new().child(
             div()
@@ -1468,18 +1477,24 @@ impl SettingsView {
         );
 
         let apply_view = cx.weak_entity();
-        let apply_btn = Button::filled(
-            "settings-tun-apply",
-            rust_i18n::t!("settings.tun.apply").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::CHECK))
-        .loading(self.network.tun_saving)
-        .on_activate(move |window, cx| {
-            let _ = apply_view.update(cx, |this, cx| {
-                this.apply_tun_form(window, cx);
+        let tun_apply_label = rust_i18n::t!("settings.tun.apply").into_owned();
+        let tun_busy = self.network.tun_saving;
+        let apply_btn = Button::filled("settings-tun-apply", tun_apply_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if tun_busy {
+                MorphLoader::new("settings-tun-saving-loader", tun_apply_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::CHECK).into_any_element()
+            })
+            .disabled(tun_busy)
+            .on_activate(move |window, cx| {
+                let _ = apply_view.update(cx, |this, cx| {
+                    this.apply_tun_form(window, cx);
+                });
             });
-        });
 
         let defaults_view = cx.weak_entity();
         let defaults_btn = Button::tonal(
@@ -1517,15 +1532,6 @@ impl SettingsView {
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
-                .when(self.network.tun_saving, |el| {
-                    el.child(
-                        MorphLoader::new(
-                            "settings-tun-saving-loader",
-                            rust_i18n::t!("settings.tun.apply").into_owned(),
-                        )
-                        .size(px(20.0)),
-                    )
-                })
                 .child(defaults_btn)
                 .child(apply_btn),
         );
@@ -1555,6 +1561,7 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let local = &settings.local;
         let runtime = self.store.read(cx).runtime().clone();
         let service_status = &runtime.service_status;
@@ -1595,19 +1602,23 @@ impl SettingsView {
         );
 
         let check_view = cx.weak_entity();
-        let check_btn = Button::tonal(
-            "settings-service-check",
-            rust_i18n::t!("settings.service.check_status").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::REFRESH))
-        .loading(self.network.service_checking)
-        .disabled(service_busy && !self.network.service_checking)
-        .on_activate(move |window, cx| {
-            let _ = check_view.update(cx, |this, cx| {
-                this.trigger_service_check(window, cx);
+        let check_label = rust_i18n::t!("settings.service.check_status").into_owned();
+        let check_busy = self.network.service_checking;
+        let check_btn = Button::tonal("settings-service-check", check_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if check_busy {
+                MorphLoader::new("settings-service-check-loader", check_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::REFRESH).into_any_element()
+            })
+            .disabled(service_busy)
+            .on_activate(move |window, cx| {
+                let _ = check_view.update(cx, |this, cx| {
+                    this.trigger_service_check(window, cx);
+                });
             });
-        });
 
         let install_view = cx.weak_entity();
         let install_label = if needs_repair {
@@ -1615,17 +1626,29 @@ impl SettingsView {
         } else {
             rust_i18n::t!("settings.service.install").into_owned()
         };
+        let install_busy = self.network.service_installing;
+        let install_icon = if install_busy {
+            MorphLoader::new("settings-service-install-loader", install_label.clone())
+                .size(px(16.0))
+                .color(if needs_repair {
+                    tokens.on_error
+                } else {
+                    tokens.on_primary
+                })
+                .into_any_element()
+        } else if needs_repair {
+            symbol_icon(Symbol::BUILD).into_any_element()
+        } else {
+            symbol_icon(Symbol::DOWNLOAD).into_any_element()
+        };
         let install_btn = if needs_repair {
-            Button::filled("settings-service-install", install_label)
-                .tone(SemanticTone::Danger)
-                .leading_icon(symbol_icon(Symbol::BUILD))
+            Button::filled("settings-service-install", install_label).tone(SemanticTone::Danger)
         } else {
             Button::filled("settings-service-install", install_label)
-                .leading_icon(symbol_icon(Symbol::DOWNLOAD))
         }
         .size(ControlSize::Small)
-        .loading(self.network.service_installing)
-        .disabled(service_busy && !self.network.service_installing)
+        .leading_icon(install_icon)
+        .disabled(service_busy)
         .on_activate(move |window, cx| {
             let _ = install_view.update(cx, |this, cx| {
                 this.trigger_service_install(window, cx);
@@ -1633,20 +1656,25 @@ impl SettingsView {
         });
 
         let uninstall_view = cx.weak_entity();
-        let uninstall_btn = Button::tonal(
-            "settings-service-uninstall",
-            rust_i18n::t!("settings.service.uninstall").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .tone(SemanticTone::Danger)
-        .leading_icon(symbol_icon(Symbol::DELETE))
-        .loading(self.network.service_uninstalling)
-        .disabled(service_busy && !self.network.service_uninstalling)
-        .on_activate(move |window, cx| {
-            let _ = uninstall_view.update(cx, |this, cx| {
-                this.request_service_uninstall(window, cx);
+        let uninstall_label = rust_i18n::t!("settings.service.uninstall").into_owned();
+        let uninstall_busy = self.network.service_uninstalling;
+        let uninstall_btn = Button::tonal("settings-service-uninstall", uninstall_label.clone())
+            .size(ControlSize::Small)
+            .tone(SemanticTone::Danger)
+            .leading_icon(if uninstall_busy {
+                MorphLoader::new("settings-service-uninstall-loader", uninstall_label)
+                    .size(px(16.0))
+                    .color(tokens.error)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::DELETE).into_any_element()
+            })
+            .disabled(service_busy)
+            .on_activate(move |window, cx| {
+                let _ = uninstall_view.update(cx, |this, cx| {
+                    this.request_service_uninstall(window, cx);
+                });
             });
-        });
 
         let mut group = SegmentedGroup::new().row(service_mode_row);
 
@@ -1752,15 +1780,6 @@ impl SettingsView {
                     .items_center()
                     .justify_end()
                     .gap(px(8.0))
-                    .when(service_busy, |el| {
-                        el.child(
-                            MorphLoader::new(
-                                "settings-service-busy-loader",
-                                rust_i18n::t!("settings.service.title").into_owned(),
-                            )
-                            .size(px(20.0)),
-                        )
-                    })
                     .child(check_btn)
                     .child(install_btn)
                     .child(uninstall_btn),

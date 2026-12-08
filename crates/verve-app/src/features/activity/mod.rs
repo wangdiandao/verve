@@ -23,7 +23,7 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ConnectionInfo, LogEntry, RuleEntry, TelemetryKind};
 use verve_core::{ClosedConnectionInfo, DomainKind};
-use verve_ui_kit::{ModeButtonGroup, ModeOption, ThemeTokens, theme_tokens};
+use verve_ui_kit::{ModeButtonGroup, ModeOption, SharedAxisTransition, ThemeTokens, theme_tokens};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::shell::ShellHandle;
@@ -244,6 +244,15 @@ impl ActivityTab {
         }
     }
 
+    /// Returns the ordered index (`0..=2`) for directional Shared-Axis X transitions.
+    pub const fn tab_index(self) -> i8 {
+        match self {
+            Self::Connections => 0,
+            Self::Rules => 1,
+            Self::Logs => 2,
+        }
+    }
+
     /// Parses an [`ActivityTab`] from its stable string identifier.
     pub fn from_id_str(id: &str) -> Self {
         match id {
@@ -260,6 +269,8 @@ pub struct ActivityView {
     pub(crate) commands: CommandDispatcher,
     pub(crate) shell: ShellHandle,
     active_tab: ActivityTab,
+    tab_transition_dir: i8,
+    tab_transition_gen: u64,
     active_lease: Option<UiTelemetryLease>,
     pub(crate) connections_state: connections::ConnectionsTabState,
     pub(crate) rules_state: rules::RulesTabState,
@@ -294,6 +305,8 @@ impl ActivityView {
             commands,
             shell,
             active_tab: ActivityTab::Connections,
+            tab_transition_dir: 0,
+            tab_transition_gen: 0,
             active_lease: initial_lease,
             connections_state: connections::ConnectionsTabState::new(),
             rules_state: rules::RulesTabState::new(),
@@ -312,6 +325,8 @@ impl ActivityView {
         if self.active_tab == next {
             return;
         }
+        self.tab_transition_dir = (next.tab_index() - self.active_tab.tab_index()).signum();
+        self.tab_transition_gen = self.tab_transition_gen.wrapping_add(1);
         self.active_tab = next;
         // Drop previous lease before acquiring the new tab's lease.
         self.active_lease = None;
@@ -832,7 +847,16 @@ impl Render for ActivityView {
                             .justify_center()
                             .child(switcher),
                     )
-                    .child(body),
+                    .child(
+                        SharedAxisTransition::new(
+                            ("activity-tab-transition", self.tab_transition_gen),
+                            self.tab_transition_dir,
+                        )
+                        .distance(px(24.0))
+                        .fill_parent(true)
+                        .animate_on_mount(self.tab_transition_gen > 0)
+                        .child(body),
+                    ),
             )
             .child(floating_dock)
     }

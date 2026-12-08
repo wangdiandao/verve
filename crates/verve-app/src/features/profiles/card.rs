@@ -550,7 +550,7 @@ impl ProfilesView {
         }
 
         SegmentedRow::new()
-            .id(("profile-card", idx))
+            .id(SharedString::from(format!("profile-card-{}", entry.id)))
             .aria_label(entry.name.clone())
             .selected(is_active)
             .clickable(!is_active)

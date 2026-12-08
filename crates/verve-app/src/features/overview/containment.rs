@@ -12,15 +12,14 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Button, ButtonVariant, Chip, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text,
-    Tooltip,
+    Button, Chip, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{DEFAULT_DELAY_TEST_URL, ProfileSource};
 use verve_core::kernel::{ProxyGroupKind, ProxyMode};
 use verve_ui_kit::{
-    LatencyBadge, MorphLoader, SegmentedGroup, SegmentedRow, TonalPill, TonalPillTone,
-    WavyQuotaBar, editorial_menu_style, format_bytes, theme_tokens,
+    AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, SegmentedGroup, SegmentedRow,
+    TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style, format_bytes, theme_tokens,
 };
 
 use crate::features::profile_metrics::{
@@ -396,98 +395,48 @@ impl OverviewView {
 
         let primary_group = select_primary_proxy_group(&proxies.groups, runtime.proxy_mode);
         let Some(group) = primary_group else {
-            return if runtime.kernel_running {
-                let proxies_shell = self.shell.clone();
-                SegmentedRow::new()
-                    .id("overview-outbound-row")
-                    .padding_x(px(18.0))
-                    .padding_y(px(8.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .text_color(tokens.on_surface_variant)
-                                    .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
-                                    .child(
-                                        Text::title_medium(
-                                            rust_i18n::t!("overview.outbound.empty_running")
-                                                .into_owned(),
-                                        )
-                                        .emphasized(true)
-                                        .color(ColorRole::OnSurface),
-                                    ),
+            let proxies_shell = self.shell.clone();
+            return SegmentedRow::new()
+                .id("overview-outbound-row")
+                .padding_x(px(18.0))
+                .padding_y(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .text_color(tokens.on_surface_variant)
+                                .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
+                                .child(
+                                    Text::title_medium(
+                                        rust_i18n::t!("overview.outbound.empty_running")
+                                            .into_owned(),
+                                    )
+                                    .emphasized(true)
+                                    .color(ColorRole::OnSurface),
+                                ),
+                        )
+                        .child(
+                            Button::tonal(
+                                "overview-open-proxies",
+                                rust_i18n::t!("overview.outbound.all_proxies").into_owned(),
                             )
-                            .child(
-                                Button::tonal(
-                                    "overview-open-proxies",
-                                    rust_i18n::t!("overview.outbound.all_proxies").into_owned(),
-                                )
-                                .size(ControlSize::ExtraSmall)
-                                .on_activate(move |window, cx| {
-                                    proxies_shell.navigate(RouteId::Proxies, window, cx);
-                                }),
-                            ),
-                    )
-            } else {
-                let start_view = cx.weak_entity();
-                SegmentedRow::new()
-                    .id("overview-outbound-row")
-                    .padding_x(px(18.0))
-                    .padding_y(px(8.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(12.0))
-                                    .text_color(tokens.on_surface_variant)
-                                    .child(symbol_icon(Symbol::PUBLIC).size(px(20.0)))
-                                    .child(
-                                        Text::title_medium(
-                                            rust_i18n::t!("overview.outbound.empty_running")
-                                                .into_owned(),
-                                        )
-                                        .emphasized(true)
-                                        .color(ColorRole::OnSurface),
-                                    ),
-                            )
-                            .child(
-                                Button::new(
-                                    "overview-outbound-start-kernel",
-                                    rust_i18n::t!("overview.start_kernel").into_owned(),
-                                )
-                                .size(ControlSize::ExtraSmall)
-                                .variant(ButtonVariant::FilledTonal)
-                                .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
-                                .disabled(self.is_kernel_lifecycle_busy())
-                                .on_activate(move |window, cx| {
-                                    let _ = start_view.update(cx, |this, cx| {
-                                        this.toggle_kernel_power(window, cx);
-                                    });
-                                }),
-                            ),
-                    )
-            };
+                            .size(ControlSize::ExtraSmall)
+                            .on_activate(move |window, cx| {
+                                proxies_shell.navigate(RouteId::Proxies, window, cx);
+                            }),
+                        ),
+                );
         };
 
         let group_name = group.name.clone();
@@ -558,11 +507,7 @@ impl OverviewView {
             IconButton::standard(
                 "overview-outbound-expand",
                 expand_label.clone(),
-                symbol_icon(if is_expanded {
-                    Symbol::EXPAND_LESS
-                } else {
-                    Symbol::EXPAND_MORE
-                }),
+                AnimatedChevron::new("overview-outbound-chevron", is_expanded),
             )
             .size(ControlSize::ExtraSmall)
             .disabled(!can_select)
@@ -692,7 +637,7 @@ impl OverviewView {
                 );
             }
 
-            chips
+            DisclosureReveal::new("overview-outbound-quick-switch", chips)
         });
 
         SegmentedRow::new()

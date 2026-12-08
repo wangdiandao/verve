@@ -553,7 +553,7 @@ pub(crate) fn render_rules_tab(
         .min_h(px(240.0))
         .w_full()
         .rounded(px(24.0))
-        .bg(tokens.surface_container_lowest)
+        .bg(tokens.surface_container_low)
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -689,7 +689,7 @@ fn render_rule_row(
         },
     );
 
-    let hover_bg = tokens.surface_container_low;
+    let hover_bg = tokens.surface_container;
     let payload_is_empty = rule.payload.trim().is_empty();
     let target_tone = rule_target_tone(&rule.proxy);
 

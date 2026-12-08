@@ -125,7 +125,7 @@ pub(crate) fn render_table_header(
         .w_full()
         .h(px(42.0))
         .px(px(20.0))
-        .bg(tokens.surface_container_low)
+        .bg(tokens.surface_container)
         .flex()
         .flex_row()
         .items_center()
@@ -330,7 +330,7 @@ pub(crate) fn render_connection_row(
         )
     });
 
-    let hover_bg = tokens.surface_container_low;
+    let hover_bg = tokens.surface_container;
     let row_id = if is_active {
         ("activity-conn-row", ix)
     } else {

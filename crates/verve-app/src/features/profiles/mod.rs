@@ -1067,28 +1067,30 @@ impl Render for ProfilesView {
             canvas = canvas.child(SegmentedGroup::new().rows(rows));
         }
 
-        let weak_new = cx.weak_entity();
+        let is_empty = profiles.profiles.is_empty();
         let weak_global_overrides = cx.weak_entity();
-        let weak_update_all = cx.weak_entity();
-        let floating_dock = FloatingActionDock::new(
+        let mut floating_dock = FloatingActionDock::new(
             "profiles-floating-dock",
             rust_i18n::t!("profiles.title").into_owned(),
-        )
-        .child(
-            Button::new(
-                "profiles-new-local-btn",
-                rust_i18n::t!("profiles.new_local_btn").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .variant(ButtonVariant::Text)
-            .leading_icon(symbol_icon(Symbol::ADD))
-            .on_activate(move |window, cx| {
-                let _ = weak_new.update(cx, |this, cx| {
-                    this.open_new_local_sheet(window, cx);
-                });
-            }),
-        )
-        .child(
+        );
+        if !is_empty {
+            let weak_new = cx.weak_entity();
+            floating_dock = floating_dock.child(
+                Button::new(
+                    "profiles-new-local-btn",
+                    rust_i18n::t!("profiles.new_local_btn").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .variant(ButtonVariant::Text)
+                .leading_icon(symbol_icon(Symbol::ADD))
+                .on_activate(move |window, cx| {
+                    let _ = weak_new.update(cx, |this, cx| {
+                        this.open_new_local_sheet(window, cx);
+                    });
+                }),
+            );
+        }
+        floating_dock = floating_dock.child(
             Button::new(
                 "profiles-global-overrides-btn",
                 rust_i18n::t!("profiles.global_overrides_btn").into_owned(),
@@ -1101,33 +1103,35 @@ impl Render for ProfilesView {
                     this.open_global_overrides_sheet(OverrideWorkbenchTab::GlobalMerge, window, cx);
                 });
             }),
-        )
-        .child(DockDivider::new())
-        .child(
-            Button::new(
-                "profiles-update-all-btn",
-                rust_i18n::t!("profiles.update_all_btn").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .variant(ButtonVariant::Filled)
-            .leading_icon(if self.refreshing_all {
-                MorphLoader::new(
-                    "profiles-update-all-loader",
+        );
+        if !is_empty {
+            let weak_update_all = cx.weak_entity();
+            floating_dock = floating_dock.child(DockDivider::new()).child(
+                Button::new(
+                    "profiles-update-all-btn",
                     rust_i18n::t!("profiles.update_all_btn").into_owned(),
                 )
-                .size(px(16.0))
-                .color(tokens.on_primary)
-                .into_any_element()
-            } else {
-                symbol_icon(Symbol::SYNC).into_any_element()
-            })
-            .disabled(!has_remote_profiles || self.refreshing_all)
-            .on_activate(move |window, cx| {
-                let _ = weak_update_all.update(cx, |this, cx| {
-                    this.refresh_all_remote_profiles(window, cx);
-                });
-            }),
-        );
+                .size(ControlSize::Small)
+                .variant(ButtonVariant::Filled)
+                .leading_icon(if self.refreshing_all {
+                    MorphLoader::new(
+                        "profiles-update-all-loader",
+                        rust_i18n::t!("profiles.update_all_btn").into_owned(),
+                    )
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+                } else {
+                    symbol_icon(Symbol::SYNC).into_any_element()
+                })
+                .disabled(!has_remote_profiles || self.refreshing_all)
+                .on_activate(move |window, cx| {
+                    let _ = weak_update_all.update(cx, |this, cx| {
+                        this.refresh_all_remote_profiles(window, cx);
+                    });
+                }),
+            );
+        }
 
         div()
             .id("profiles-page")

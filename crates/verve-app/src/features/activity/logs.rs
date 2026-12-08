@@ -513,7 +513,7 @@ pub(crate) fn render_logs_tab(
         .min_h(px(240.0))
         .w_full()
         .rounded(px(24.0))
-        .bg(tokens.surface_container_lowest)
+        .bg(tokens.surface_container_low)
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -564,6 +564,7 @@ pub(crate) fn render_logs_tab(
         ],
     )
     .size(ControlSize::ExtraSmall)
+    .track(false)
     .selected(level_filter.id_str())
     .on_change(move |selected, _, cx| {
         let next = LogLevelFilter::from_id_str(selected.as_ref());
@@ -673,7 +674,7 @@ fn render_log_row(
     let (pill_bg, pill_fg) = level_pill_colors(entry.level, tokens);
     let ts_text = format_unix_time_hms_ms(entry.timestamp_unix_ms as i64);
     let level_tag = log_level_tag(entry.level);
-    let hover_bg = tokens.surface_container_low;
+    let hover_bg = tokens.surface_container;
 
     let row_source = Arc::clone(source);
     let row_cmd = commands.clone();

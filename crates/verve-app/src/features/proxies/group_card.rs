@@ -10,14 +10,17 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_material::foundation::{animate, current_material_theme};
+use gpui_material::theme::{MotionKind, MotionSpeed};
 use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::ProxiesSlice;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
 use verve_ui_kit::{
-    LatencyBadge, MorphLoader, ThemeTokens, TonalPill, TonalPillTone, editorial_menu_style,
+    AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, ThemeTokens, TonalPill,
+    TonalPillTone, editorial_menu_style,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -56,6 +59,7 @@ fn kind_pill_tone(kind: &ProxyGroupKind) -> TonalPillTone {
 
 impl ProxiesView {
     /// Renders row `ix` of `layout`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_list_row(
         &self,
         layout: &ProxyListLayout,
@@ -63,6 +67,7 @@ impl ProxiesView {
         proxies: &ProxiesSlice,
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(row) = layout.rows.get(ix).copied() else {
@@ -89,6 +94,24 @@ impl ProxiesView {
         } else {
             tokens.surface_container_low
         };
+        let header_bottom_r = if is_header {
+            let theme = current_material_theme(window, cx);
+            let motion =
+                theme
+                    .motion
+                    .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
+            let target_r = if last { GROUP_OUTER_RADIUS } else { 0.0 };
+            animate(
+                SharedString::from(format!("proxy-group-hdr-bot-r-{}", group.name)),
+                target_r,
+                motion,
+                window,
+                cx,
+            )
+            .clamp(0.0, 26.0)
+        } else {
+            0.0
+        };
         let frame = div()
             .size_full()
             .px(px(GROUP_PADDING_X))
@@ -96,7 +119,7 @@ impl ProxiesView {
             .when(is_header, |f| {
                 f.rounded_t(px(GROUP_OUTER_RADIUS))
                     .py(px(10.0))
-                    .when(last, |f| f.rounded_b(px(GROUP_OUTER_RADIUS)))
+                    .when(header_bottom_r > 0.05, |f| f.rounded_b(px(header_bottom_r)))
             })
             .when(!is_header && last, |f| {
                 f.rounded_b(px(GROUP_OUTER_RADIUS))
@@ -113,6 +136,7 @@ impl ProxiesView {
                 probe,
                 tokens,
                 frame,
+                window,
                 cx,
             ),
             _ => self.render_group_header(
@@ -186,11 +210,6 @@ impl ProxiesView {
             )
             .into_owned()
         };
-        let chevron_symbol = if is_collapsed {
-            Symbol::CHEVRON_RIGHT
-        } else {
-            Symbol::EXPAND_MORE
-        };
         let title_fg = if is_highlighted {
             tokens.on_secondary_container
         } else {
@@ -224,10 +243,12 @@ impl ProxiesView {
                 });
             })
             .child(
-                div()
-                    .flex_none()
-                    .text_color(active_fg)
-                    .child(symbol_icon(chevron_symbol).size(px(20.0))),
+                AnimatedChevron::new(
+                    SharedString::from(format!("proxy-group-chevron-{group_name}")),
+                    !is_collapsed,
+                )
+                .size(px(20.0))
+                .color(active_fg),
             )
             .child(
                 div()
@@ -437,15 +458,22 @@ impl ProxiesView {
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
         frame: Div,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group_idx = arranged.display_index;
         let group_name = &group.name;
+        let row_start = range.start;
         let active_now = group.now.as_deref();
         let is_selectable = is_group_selectable(&group.kind);
         let highlighted = self.highlighted_target();
         let delay_timeout = probe.timeout;
         let group_test_url = group.effective_test_url(&probe.url).to_owned();
+        let theme = current_material_theme(window, cx);
+        let tile_motion =
+            theme
+                .motion
+                .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
 
         let mut row = div().w_full().flex().flex_row().gap(px(10.0));
         let shown = range.len();
@@ -494,11 +522,19 @@ impl ProxiesView {
                 )
             };
 
-            let tile_radius = if is_selected || is_highlighted {
-                px(20.0)
+            let target_radius = if is_selected || is_highlighted {
+                20.0_f32
             } else {
-                px(16.0)
+                16.0_f32
             };
+            let tile_radius = px(animate(
+                SharedString::from(format!("proxy-node-r-{group_name}-{member}")),
+                target_radius,
+                tile_motion,
+                window,
+                cx,
+            )
+            .clamp(12.0, 24.0));
 
             let select_cmd = self.commands.clone();
             let select_view = cx.weak_entity();
@@ -578,6 +614,7 @@ impl ProxiesView {
                 .when(is_selectable, |c| {
                     c.cursor_pointer()
                         .hover(move |s| s.bg(hover_bg).rounded(px(20.0)))
+                        .active(|a| a.rounded(px(14.0)))
                         .on_click(move |_, _, cx| {
                             let _ = select_view.update(cx, |this, cx| {
                                 this.clear_highlight(cx);
@@ -661,6 +698,14 @@ impl ProxiesView {
         for _ in shown..cols {
             row = row.child(div().flex_1().min_w_0());
         }
-        frame.child(row).into_any_element()
+        frame
+            .child(
+                DisclosureReveal::new(
+                    SharedString::from(format!("proxy-nodes-reveal-{group_name}-{row_start}")),
+                    row,
+                )
+                .offset(px(-8.0)),
+            )
+            .into_any_element()
     }
 }

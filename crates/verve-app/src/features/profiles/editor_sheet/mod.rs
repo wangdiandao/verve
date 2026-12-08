@@ -901,7 +901,7 @@ impl Render for OverrideWorkbenchSheet {
                     .flex_1()
                     .min_h(px(300.0))
                     .w_full()
-                    .rounded(px(18.0))
+                    .rounded(px(16.0))
                     .overflow_hidden()
                     .child(
                         CodeEditor::new("verve-workbench-editor", &self.editor_state)

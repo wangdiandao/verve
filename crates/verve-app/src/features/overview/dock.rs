@@ -3,7 +3,7 @@
 //! on-demand Exit IP probe button, and Start/Restart Kernel primary quick action.
 
 use gpui::{Anchor, ClipboardItem, Context, IntoElement, ParentElement, Styled, Window, div, px};
-use gpui_material::{Button, ControlSize, MenuItem, Text, Tooltip};
+use gpui_material::{Button, ControlSize, MenuItem, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ProxyMode;
 use verve_ui_kit::{
@@ -134,29 +134,26 @@ impl OverviewView {
                     .emphasized(true)
                     .color_override(tokens.on_secondary_container),
             );
-        let terminal_split = Tooltip::plain(
-            "overview-terminal-proxy-tooltip",
-            EditorialSplitButton::new(
-                "overview-terminal-proxy-split",
-                copy_label,
-                rust_i18n::t!("overview.terminal_proxy.select_shell").into_owned(),
-                shell_menu_items,
-            )
-            .height(px(40.0))
-            .menu_anchor(Anchor::BottomRight)
-            .leading_content(split_leading)
-            .on_activate(move |_, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
-                copy_commands.notify_info(
-                    rust_i18n::t!(
-                        "overview.terminal_proxy.copied",
-                        shell = active_shell.label()
-                    )
-                    .into_owned(),
-                );
-            }),
-            terminal_cmd,
-        );
+        let terminal_split = EditorialSplitButton::new(
+            "overview-terminal-proxy-split",
+            copy_label,
+            rust_i18n::t!("overview.terminal_proxy.select_shell").into_owned(),
+            shell_menu_items,
+        )
+        .height(px(40.0))
+        .menu_anchor(Anchor::BottomRight)
+        .tooltip(terminal_cmd)
+        .leading_content(split_leading)
+        .on_activate(move |_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
+            copy_commands.notify_info(
+                rust_i18n::t!(
+                    "overview.terminal_proxy.copied",
+                    shell = active_shell.label()
+                )
+                .into_owned(),
+            );
+        });
 
         let exit_view = cx.weak_entity();
         let exit_label = if compact {

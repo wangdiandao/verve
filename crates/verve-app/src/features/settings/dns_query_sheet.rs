@@ -7,17 +7,15 @@ use gpui::{
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{
-    Button, ControlSize, SemanticTone, Text, TextField, TextFieldEvent, TextFieldState,
-};
+use gpui_material::{Button, ControlSize, SemanticTone, Text, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::DnsQueryResult;
 use verve_ui_kit::{
     EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
-    SheetFooter, TonalPill, TonalPillTone, mono_font_family,
+    SheetFooter, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
 };
 
-use super::tonal_banner;
+use super::{editorial_text_field, tonal_banner};
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
@@ -437,25 +435,33 @@ impl DnsQuerySheet {
 
 impl Render for DnsQuerySheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let domain_field = TextField::filled(
+        let tokens = theme_tokens(cx);
+        let domain_field = editorial_text_field(
             "dns-query-domain-input",
             rust_i18n::t!("settings.dns.query.domain_label").into_owned(),
             &self.domain_input,
+            &tokens,
         );
 
         let query_view = cx.weak_entity();
-        let query_btn = Button::filled(
-            "dns-query-submit",
-            rust_i18n::t!("settings.dns.query.query_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::SEARCH))
-        .loading(self.querying)
-        .on_activate(move |window, cx| {
-            let _ = query_view.update(cx, |this, cx| {
-                this.query_now(window, cx);
+        let query_label = rust_i18n::t!("settings.dns.query.query_btn").into_owned();
+        let query_busy = self.querying;
+        let query_btn = Button::filled("dns-query-submit", query_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if query_busy {
+                MorphLoader::new("dns-query-inline-loader", query_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::SEARCH).into_any_element()
+            })
+            .disabled(query_busy)
+            .on_activate(move |window, cx| {
+                let _ = query_view.update(cx, |this, cx| {
+                    this.query_now(window, cx);
+                });
             });
-        });
 
         let type_view = cx.weak_entity();
         let type_selector = ModeButtonGroup::new(
@@ -464,6 +470,7 @@ impl Render for DnsQuerySheet {
             DNS_RECORD_TYPES.iter().map(|rr| ModeOption::new(*rr, *rr)),
         )
         .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
         .selected(self.record_type.clone())
         .on_change(move |selected, _, cx| {
             let _ = type_view.update(cx, |this, cx| {
@@ -472,32 +479,42 @@ impl Render for DnsQuerySheet {
         });
 
         let flush_fakeip_view = cx.weak_entity();
-        let flush_fakeip_btn = Button::tonal(
-            "dns-query-flush-fakeip",
-            rust_i18n::t!("settings.dns.query.flush_fakeip_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::DELETE))
-        .loading(self.flushing_fakeip)
-        .on_activate(move |window, cx| {
-            let _ = flush_fakeip_view.update(cx, |this, cx| {
-                this.flush_fakeip_cache(window, cx);
+        let flush_fakeip_label = rust_i18n::t!("settings.dns.query.flush_fakeip_btn").into_owned();
+        let flush_fakeip_busy = self.flushing_fakeip;
+        let flush_fakeip_btn = Button::tonal("dns-query-flush-fakeip", flush_fakeip_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if flush_fakeip_busy {
+                MorphLoader::new("dns-query-flush-fakeip-loader", flush_fakeip_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::DELETE).into_any_element()
+            })
+            .disabled(flush_fakeip_busy)
+            .on_activate(move |window, cx| {
+                let _ = flush_fakeip_view.update(cx, |this, cx| {
+                    this.flush_fakeip_cache(window, cx);
+                });
             });
-        });
 
         let flush_dns_view = cx.weak_entity();
-        let flush_dns_btn = Button::tonal(
-            "dns-query-flush-dns",
-            rust_i18n::t!("settings.dns.query.flush_dns_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::DELETE))
-        .loading(self.flushing_dns)
-        .on_activate(move |window, cx| {
-            let _ = flush_dns_view.update(cx, |this, cx| {
-                this.flush_dns_cache(window, cx);
+        let flush_dns_label = rust_i18n::t!("settings.dns.query.flush_dns_btn").into_owned();
+        let flush_dns_busy = self.flushing_dns;
+        let flush_dns_btn = Button::tonal("dns-query-flush-dns", flush_dns_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if flush_dns_busy {
+                MorphLoader::new("dns-query-flush-dns-loader", flush_dns_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::DELETE).into_any_element()
+            })
+            .disabled(flush_dns_busy)
+            .on_activate(move |window, cx| {
+                let _ = flush_dns_view.update(cx, |this, cx| {
+                    this.flush_dns_cache(window, cx);
+                });
             });
-        });
 
         let error_banner = self.error_message.as_ref().map(|msg| {
             tonal_banner("dns-query-error", msg.clone(), SemanticTone::Danger)
@@ -514,15 +531,6 @@ impl Render for DnsQuerySheet {
                         .items_center()
                         .gap(px(10.0))
                         .child(div().flex_1().min_w_0().child(domain_field))
-                        .when(self.querying, |el| {
-                            el.child(
-                                MorphLoader::new(
-                                    "dns-query-inline-loader",
-                                    rust_i18n::t!("settings.dns.query.query_btn").into_owned(),
-                                )
-                                .size(px(20.0)),
-                            )
-                        })
                         .child(query_btn),
                 ),
             )
@@ -561,15 +569,6 @@ impl Render for DnsQuerySheet {
             )
             .child(
                 SheetFooter::new()
-                    .when(self.flushing_fakeip || self.flushing_dns, |footer| {
-                        footer.child(
-                            MorphLoader::new(
-                                "dns-query-flush-loader",
-                                rust_i18n::t!("settings.dns.query.flush_dns_btn").into_owned(),
-                            )
-                            .size(px(18.0)),
-                        )
-                    })
                     .child(flush_fakeip_btn)
                     .child(flush_dns_btn),
             )

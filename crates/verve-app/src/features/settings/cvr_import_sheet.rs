@@ -6,13 +6,10 @@ use std::path::PathBuf;
 
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
-    px,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{
-    Button, ControlSize, SemanticTone, Switch, Text, TextField, TextFieldState, TextFieldVariant,
-};
+use gpui_material::{Button, ControlSize, SemanticTone, Switch, Text, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
 use verve_core::{
@@ -20,11 +17,13 @@ use verve_core::{
 };
 use verve_ui_kit::{
     EditorialHeader, EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
-    SheetFooter, TonalPill, TonalPillTone,
+    SheetFooter, TonalPill, TonalPillTone, theme_tokens,
 };
 
 use super::validators::open_path_or_url_in_os;
-use super::{SettingsView, setting_action_row, settings_section, tonal_banner};
+use super::{
+    SettingsView, editorial_text_field, setting_action_row, settings_section, tonal_banner,
+};
 use crate::bridge::CommandDispatcher;
 use crate::shell::SideSheetSpec;
 use crate::shell::nav::symbol_icon;
@@ -382,12 +381,13 @@ impl CvrImportSheet {
 
 impl Render for CvrImportSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dir_field = TextField::filled(
+        let tokens = theme_tokens(cx);
+        let dir_field = editorial_text_field(
             "cvr-import-dir",
             rust_i18n::t!("settings.maintenance.cvr_import.dir_label").into_owned(),
             &self.dir_input,
-        )
-        .variant(TextFieldVariant::Filled);
+            &tokens,
+        );
 
         let browse_view = cx.weak_entity();
         let browse_btn = Button::tonal(
@@ -402,17 +402,22 @@ impl Render for CvrImportSheet {
         });
 
         let scan_view = cx.weak_entity();
-        let scan_btn = Button::filled(
-            "cvr-import-scan",
-            rust_i18n::t!("settings.maintenance.cvr_import.scan_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::SEARCH))
-        .loading(self.scanning)
-        .disabled(self.applying)
-        .on_activate(move |window, cx| {
-            let _ = scan_view.update(cx, |this, cx| this.scan(window, cx));
-        });
+        let scan_label = rust_i18n::t!("settings.maintenance.cvr_import.scan_btn").into_owned();
+        let scan_busy = self.scanning;
+        let scan_btn = Button::filled("cvr-import-scan", scan_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if scan_busy {
+                MorphLoader::new("cvr-import-scan-loader", scan_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::SEARCH).into_any_element()
+            })
+            .disabled(scan_busy || self.applying)
+            .on_activate(move |window, cx| {
+                let _ = scan_view.update(cx, |this, cx| this.scan(window, cx));
+            });
 
         let dir_group = SegmentedGroup::new()
             .row(SegmentedRow::new().child(dir_field))
@@ -426,16 +431,6 @@ impl Render for CvrImportSheet {
                         .items_center()
                         .justify_end()
                         .gap(px(8.0))
-                        .when(self.scanning, |el| {
-                            el.child(
-                                MorphLoader::new(
-                                    "cvr-import-scan-loader",
-                                    rust_i18n::t!("settings.maintenance.cvr_import.scan_btn")
-                                        .into_owned(),
-                                )
-                                .size(px(20.0)),
-                            )
-                        })
                         .child(browse_btn)
                         .child(scan_btn),
                 ),
@@ -483,16 +478,21 @@ impl Render for CvrImportSheet {
         }
 
         let apply_view = cx.weak_entity();
-        let apply_btn = Button::filled(
-            "cvr-import-apply",
-            rust_i18n::t!("settings.maintenance.cvr_import.apply_btn").into_owned(),
-        )
-        .leading_icon(symbol_icon(Symbol::MOVE_TO_INBOX))
-        .loading(self.applying)
-        .disabled(self.plan.is_none() || self.selected.is_empty())
-        .on_activate(move |window, cx| {
-            let _ = apply_view.update(cx, |this, cx| this.apply(window, cx));
-        });
+        let apply_label = rust_i18n::t!("settings.maintenance.cvr_import.apply_btn").into_owned();
+        let apply_busy = self.applying;
+        let apply_btn = Button::filled("cvr-import-apply", apply_label.clone())
+            .leading_icon(if apply_busy {
+                MorphLoader::new("cvr-import-apply-loader", apply_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::MOVE_TO_INBOX).into_any_element()
+            })
+            .disabled(apply_busy || self.plan.is_none() || self.selected.is_empty())
+            .on_activate(move |window, cx| {
+                let _ = apply_view.update(cx, |this, cx| this.apply(window, cx));
+            });
 
         div()
             .id("settings-cvr-import-sheet")
@@ -509,20 +509,7 @@ impl Render for CvrImportSheet {
                     .track_scroll(&self.scroll)
                     .child(body),
             )
-            .child(
-                SheetFooter::new()
-                    .when(self.applying, |footer| {
-                        footer.child(
-                            MorphLoader::new(
-                                "cvr-import-apply-loader",
-                                rust_i18n::t!("settings.maintenance.cvr_import.apply_btn")
-                                    .into_owned(),
-                            )
-                            .size(px(20.0)),
-                        )
-                    })
-                    .child(apply_btn),
-            )
+            .child(SheetFooter::new().child(apply_btn))
     }
 }
 

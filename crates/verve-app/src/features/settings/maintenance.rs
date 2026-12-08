@@ -7,13 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    Render, SharedString, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{
-    Button, ControlSize, SemanticTone, Text, TextField, TextFieldEvent, TextFieldState,
-    TextFieldVariant,
-};
+use gpui_material::{Button, ControlSize, SemanticTone, Text, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::config::{DEFAULT_WEBDAV_REMOTE_DIR, WebDavConfig};
 use verve_core::{
@@ -21,7 +18,7 @@ use verve_core::{
 };
 use verve_ui_kit::{
     ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter,
-    TonalPill, TonalPillTone, VerveLogoMark, format_bytes,
+    TonalPill, TonalPillTone, VerveLogoMark, format_bytes, theme_tokens,
 };
 
 use super::diagnostics_sheet::DiagnosticPreviewSheet;
@@ -31,8 +28,9 @@ use super::validators::{
 };
 use super::webdav_sheet::WebDavHistorySheet;
 use super::{
-    SettingsView, locale_group_id, setting_action_row, setting_choice_row, setting_switch_row,
-    settings_section, tonal_banner, validation_error_pill,
+    SettingsView, editorial_secure_field, editorial_text_field, locale_group_id,
+    setting_action_row, setting_choice_row, setting_switch_row, settings_section, tonal_banner,
+    validation_error_pill,
 };
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ConfirmDialogSpec, SideSheetSpec, open_update_dialog};
@@ -299,6 +297,7 @@ impl LocalBackupSheet {
 
 impl Render for LocalBackupSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let (pass_ent, path_ent, pass_err, path_err, busy) =
             self.settings_view.update(cx, |v, cx| {
                 let settings = v.store.read(cx).settings().clone();
@@ -312,18 +311,19 @@ impl Render for LocalBackupSheet {
                 )
             });
 
-        let pass_field = TextField::secure(
+        let pass_field = editorial_secure_field(
             "settings-local-backup-passphrase",
             rust_i18n::t!("settings.maintenance.local_backup.passphrase_label").into_owned(),
             &pass_ent,
+            &tokens,
         )
-        .variant(TextFieldVariant::Filled)
         .invalid(pass_err.is_some());
 
-        let path_field = TextField::filled(
+        let path_field = editorial_text_field(
             "settings-local-backup-path",
             rust_i18n::t!("settings.maintenance.local_backup.path_label").into_owned(),
             &path_ent,
+            &tokens,
         )
         .invalid(path_err.is_some());
 
@@ -341,17 +341,23 @@ impl Render for LocalBackupSheet {
         });
 
         let export_view = self.settings_view.clone();
-        let export_btn = Button::filled(
-            "settings-local-backup-export",
-            rust_i18n::t!("settings.maintenance.local_backup.export_btn").into_owned(),
-        )
-        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-        .loading(busy)
-        .on_activate(move |window, cx| {
-            export_view.update(cx, |this, cx| {
-                this.export_local_backup(window, cx);
+        let export_label =
+            rust_i18n::t!("settings.maintenance.local_backup.export_btn").into_owned();
+        let export_btn = Button::filled("settings-local-backup-export", export_label.clone())
+            .leading_icon(if busy {
+                MorphLoader::new("settings-local-backup-loader", export_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::DOWNLOAD).into_any_element()
+            })
+            .disabled(busy)
+            .on_activate(move |window, cx| {
+                export_view.update(cx, |this, cx| {
+                    this.export_local_backup(window, cx);
+                });
             });
-        });
 
         let restore_view = self.settings_view.clone();
         let restore_btn = Button::tonal(
@@ -394,21 +400,7 @@ impl Render for LocalBackupSheet {
             .flex_col()
             .gap(px(16.0))
             .child(SheetBody::new().child(form_group))
-            .child(
-                SheetFooter::new()
-                    .when(busy, |footer| {
-                        footer.child(
-                            MorphLoader::new(
-                                "settings-local-backup-loader",
-                                rust_i18n::t!("settings.maintenance.local_backup.title")
-                                    .into_owned(),
-                            )
-                            .size(px(20.0)),
-                        )
-                    })
-                    .child(restore_btn)
-                    .child(export_btn),
-            )
+            .child(SheetFooter::new().child(restore_btn).child(export_btn))
     }
 }
 
@@ -430,6 +422,7 @@ impl WebDavConfigSheet {
 
 impl Render for WebDavConfigSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let (
             webdav_enabled,
             url_e,
@@ -475,68 +468,80 @@ impl Render for WebDavConfigSheet {
             },
         );
 
-        let url_field = TextField::filled(
+        let url_field = editorial_text_field(
             "settings-webdav-url",
             rust_i18n::t!("settings.maintenance.webdav.url_label").into_owned(),
             &url_e,
+            &tokens,
         )
         .invalid(url_err.is_some());
 
-        let user_field = TextField::filled(
+        let user_field = editorial_text_field(
             "settings-webdav-username",
             rust_i18n::t!("settings.maintenance.webdav.username_label").into_owned(),
             &user_e,
+            &tokens,
         );
-        let password_field = TextField::secure(
+        let password_field = editorial_secure_field(
             "settings-webdav-password",
             rust_i18n::t!("settings.maintenance.webdav.password_label").into_owned(),
             &pass_e,
-        )
-        .variant(TextFieldVariant::Filled);
-        let remote_dir_field = TextField::filled(
+            &tokens,
+        );
+        let remote_dir_field = editorial_text_field(
             "settings-webdav-remote-dir",
             rust_i18n::t!("settings.maintenance.webdav.remote_dir_label").into_owned(),
             &dir_e,
+            &tokens,
         );
-        let passphrase_field = TextField::secure(
+        let passphrase_field = editorial_secure_field(
             "settings-webdav-passphrase",
             rust_i18n::t!("settings.maintenance.webdav.passphrase_label").into_owned(),
             &phrase_e,
-        )
-        .variant(TextFieldVariant::Filled);
+            &tokens,
+        );
 
-        let interval_field = TextField::filled(
+        let interval_field = editorial_text_field(
             "settings-webdav-interval",
             rust_i18n::t!("settings.maintenance.webdav.interval_label").into_owned(),
             &int_e,
+            &tokens,
         )
         .invalid(int_err.is_some());
 
         let test_view = self.settings_view.clone();
-        let test_btn = Button::tonal(
-            "settings-webdav-test",
-            rust_i18n::t!("settings.maintenance.webdav.test_btn").into_owned(),
-        )
-        .leading_icon(symbol_icon(Symbol::SYNC))
-        .loading(testing)
-        .on_activate(move |window, cx| {
-            test_view.update(cx, |this, cx| {
-                this.test_webdav_connection(window, cx);
+        let test_label = rust_i18n::t!("settings.maintenance.webdav.test_btn").into_owned();
+        let test_btn = Button::tonal("settings-webdav-test", test_label.clone())
+            .leading_icon(if testing {
+                MorphLoader::new("settings-webdav-test-loader", test_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::SYNC).into_any_element()
+            })
+            .disabled(testing)
+            .on_activate(move |window, cx| {
+                test_view.update(cx, |this, cx| {
+                    this.test_webdav_connection(window, cx);
+                });
             });
-        });
 
         let backup_view = self.settings_view.clone();
-        let backup_btn = Button::tonal(
-            "settings-webdav-backup-now",
-            rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned(),
-        )
-        .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
-        .loading(backing_up)
-        .on_activate(move |window, cx| {
-            backup_view.update(cx, |this, cx| {
-                this.backup_webdav_now(window, cx);
+        let backup_label = rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned();
+        let backup_btn = Button::tonal("settings-webdav-backup-now", backup_label.clone())
+            .leading_icon(if backing_up {
+                MorphLoader::new("settings-webdav-backup-loader", backup_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::UPLOAD_FILE).into_any_element()
+            })
+            .disabled(backing_up)
+            .on_activate(move |window, cx| {
+                backup_view.update(cx, |this, cx| {
+                    this.backup_webdav_now(window, cx);
+                });
             });
-        });
 
         let save_view = self.settings_view.clone();
         let save_btn = Button::filled(
@@ -616,15 +621,6 @@ impl Render for WebDavConfigSheet {
             .child(body)
             .child(
                 SheetFooter::new()
-                    .when(testing || backing_up, |footer| {
-                        footer.child(
-                            MorphLoader::new(
-                                "settings-webdav-sheet-loader",
-                                rust_i18n::t!("settings.maintenance.webdav.title").into_owned(),
-                            )
-                            .size(px(20.0)),
-                        )
-                    })
                     .child(test_btn)
                     .child(backup_btn)
                     .child(save_btn),
@@ -1560,19 +1556,23 @@ impl SettingsView {
         });
 
         let backup_view = cx.weak_entity();
-        let backup_btn = Button::tonal(
-            "settings-webdav-backup-now",
-            rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
-        .loading(self.maintenance.webdav_backing_up)
-        .disabled(webdav.url.trim().is_empty())
-        .on_activate(move |window, cx| {
-            let _ = backup_view.update(cx, |this, cx| {
-                this.backup_webdav_now(window, cx);
+        let backup_label = rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned();
+        let backup_busy = self.maintenance.webdav_backing_up;
+        let backup_btn = Button::tonal("settings-webdav-backup-now", backup_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if backup_busy {
+                MorphLoader::new("settings-webdav-row-loader", backup_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::UPLOAD_FILE).into_any_element()
+            })
+            .disabled(webdav.url.trim().is_empty() || backup_busy)
+            .on_activate(move |window, cx| {
+                let _ = backup_view.update(cx, |this, cx| {
+                    this.backup_webdav_now(window, cx);
+                });
             });
-        });
 
         let history_view = cx.weak_entity();
         let history_btn = Button::text(
@@ -1596,16 +1596,6 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .when(self.maintenance.webdav_backing_up, |el| {
-                    el.child(
-                        MorphLoader::new(
-                            "settings-webdav-row-loader",
-                            rust_i18n::t!("settings.maintenance.webdav.backup_now_btn")
-                                .into_owned(),
-                        )
-                        .size(px(18.0)),
-                    )
-                })
                 .child(config_btn)
                 .child(backup_btn)
                 .child(history_btn),
@@ -1631,6 +1621,7 @@ impl SettingsView {
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let retention_days = settings.syncable.log_retention_days;
         let selected_preset = LOG_RETENTION_PRESETS
             .iter()
@@ -1654,6 +1645,7 @@ impl SettingsView {
             }),
         )
         .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
         .selected(selected_preset)
         .on_change(move |selected, window, cx| {
             if let Ok(days) = selected.parse::<u32>() {
@@ -1729,18 +1721,24 @@ impl SettingsView {
         });
 
         let export_view = cx.weak_entity();
-        let export_btn = Button::tonal(
-            "settings-diagnostics-export",
-            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-        .loading(self.maintenance.diagnostics_exporting)
-        .on_activate(move |window, cx| {
-            let _ = export_view.update(cx, |this, cx| {
-                this.export_diagnostic_bundle(window, cx);
+        let export_label =
+            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned();
+        let export_busy = self.maintenance.diagnostics_exporting;
+        let export_btn = Button::tonal("settings-diagnostics-export", export_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if export_busy {
+                MorphLoader::new("settings-diagnostics-export-loader", export_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::DOWNLOAD).into_any_element()
+            })
+            .disabled(export_busy)
+            .on_activate(move |window, cx| {
+                let _ = export_view.update(cx, |this, cx| {
+                    this.export_diagnostic_bundle(window, cx);
+                });
             });
-        });
 
         let diagnostics_row = setting_action_row(
             rust_i18n::t!("settings.maintenance.diagnostics.title").into_owned(),
@@ -1751,16 +1749,6 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .when(self.maintenance.diagnostics_exporting, |el| {
-                    el.child(
-                        MorphLoader::new(
-                            "settings-diagnostics-export-loader",
-                            rust_i18n::t!("settings.maintenance.diagnostics.export_btn")
-                                .into_owned(),
-                        )
-                        .size(px(18.0)),
-                    )
-                })
                 .child(preview_btn)
                 .child(export_btn),
         );
@@ -1910,18 +1898,23 @@ impl SettingsView {
         });
 
         let check_view = cx.weak_entity();
-        let check_btn = Button::tonal(
-            "settings-check-updates",
-            rust_i18n::t!("settings.maintenance.about.check_updates_btn").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::REFRESH))
-        .loading(is_checking)
-        .on_activate(move |window, cx| {
-            let _ = check_view.update(cx, |this, cx| {
-                this.check_for_updates(window, cx);
+        let check_label =
+            rust_i18n::t!("settings.maintenance.about.check_updates_btn").into_owned();
+        let check_btn = Button::tonal("settings-check-updates", check_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if is_checking {
+                MorphLoader::new("settings-check-updates-loader", check_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::REFRESH).into_any_element()
+            })
+            .disabled(is_checking)
+            .on_activate(move |window, cx| {
+                let _ = check_view.update(cx, |this, cx| {
+                    this.check_for_updates(window, cx);
+                });
             });
-        });
 
         let mut trailing_actions = div()
             .flex()
@@ -1929,15 +1922,6 @@ impl SettingsView {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .when(is_checking, |el| {
-                el.child(
-                    MorphLoader::new(
-                        "settings-check-updates-loader",
-                        rust_i18n::t!("settings.maintenance.about.check_updates_btn").into_owned(),
-                    )
-                    .size(px(18.0)),
-                )
-            })
             .child(check_btn);
 
         if let Some(result) = latest_result

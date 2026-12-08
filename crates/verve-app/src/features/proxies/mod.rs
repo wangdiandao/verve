@@ -936,12 +936,14 @@ impl Render for ProxiesView {
                 cx.entity(),
                 "proxies-list",
                 Rc::clone(&self.row_sizes),
-                move |this, range, _window, cx| {
+                move |this, range, window, cx| {
                     let layout = Rc::clone(&this.layout);
                     let proxies = Arc::clone(this.store.read(cx).proxies());
                     let tokens = theme_tokens(cx);
                     range
-                        .map(|ix| this.render_list_row(&layout, ix, &proxies, &probe, &tokens, cx))
+                        .map(|ix| {
+                            this.render_list_row(&layout, ix, &proxies, &probe, &tokens, window, cx)
+                        })
                         .collect::<Vec<_>>()
                 },
             )
