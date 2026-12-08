@@ -4,6 +4,15 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### UI & UX
+
+- **Proxies scroll-spy & group strip**: the horizontal group chip strip now tracks the group currently scrolled into view, auto-scrolls the active chip into view, supports vertical mouse-wheel scrolling and subtle left/right overflow chevron buttons, aligns clicked groups to the top of the viewport without scroll-spy snap-back, and removes per-row reveal jitter when scrolling virtualized node grids.
+- **Overlay scrollbars & pinned sheets**: mounted thin, auto-hiding Material 3 overlay scrollbars across Overview, Proxies, Profiles, Activity (Connections, Rules, Logs), Settings, and modal sheets/dialogs, with scrollable bodies and pinned headers/footers on long sheets (`Proxy Providers`, `Rule Providers`, `Quick Rules`, `Connection Details`, `Diagnostics`, `DNS Query`).
+- **Top-right health pill & shell polish**: removed the `:port` suffix from the top-right kernel status pill (keeping `:port` in Overview) so default-width English windows display the full status label instead of collapsing to a dot, disabled accidental clicks while starting with explicit restart/start tooltips, and added hover tooltips to compact navigation tabs and icon-only buttons across the app.
+- **Overview hero & smoothed traffic chart**: removed the decorative `SoftBurstEmblem` from the Overview status strip, smoothed the Overview `TrafficChart` with monotone cubic splines, calm Y-axis easing, and seamless right-edge live gliding, replaced the toggling ellipsis on System Proxy / TUN hero pills with a morphing loader, removed the duplicate latency badge, and made the full Primary Outbound row clickable.
+- **Active-profile-only quota wave & 0fps idle hygiene**: wavy quota progress bars now animate only for the active profile (remaining static on inactive cards), and continuous animations pause automatically when reduced motion is enabled or the window is hidden/unfocused, alongside cached chart paths and lower hot-path allocations during live telemetry and list scrolling.
+- **Profiles, Activity & Settings UX fixes**: redacted subscription URL tokens in **Profile Details** (with a Copy URL button and `Manual` interval display), preserved remote-import URL input on fetch failure, added unsaved-changes confirmation guards when switching Override Workbench tabs or closing Local Profile / Profile Metadata / WebDAV sheets, prevented unrelated refresh ticks from clearing provider update spinners early, disabled duplicate Test All / Update All / Cancel-while-verifying clicks, fixed narrow-window truncation and column/dock overflow in Proxies and Connections/Logs, and showed **Clear filters** in Connections when only a protocol filter is active.
+
 ## 0.4.0 - 2026-12-08
 
 ### Core & Kernel
