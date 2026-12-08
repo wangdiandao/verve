@@ -518,9 +518,14 @@ fn apply_telemetry_event<K: ProxyKernel>(
             });
         }
         TelemetryEvent::Memory(sample) => {
-            inner.snapshots.publish_telemetry(|telemetry| {
-                telemetry.memory_bytes = sample.inuse_bytes;
-            });
+            // Mihomo's `/memory` stream intentionally emits `inuse: 0` on its first tick
+            // ("make chart.js begin with zero"); ignore zero frames so reconnecting never
+            // flashes `0 B` over a live reading.
+            if sample.inuse_bytes > 0 {
+                inner.snapshots.publish_telemetry(|telemetry| {
+                    telemetry.memory_bytes = sample.inuse_bytes;
+                });
+            }
         }
         TelemetryEvent::Connections {
             upload_total,

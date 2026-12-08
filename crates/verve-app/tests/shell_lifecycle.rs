@@ -482,6 +482,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     cx.run_until_parked();
 
     assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Memory), 1);
     assert!(cx.read(|cx| tray.read(cx).menu_state().window_visible));
 
     // Close the window: AppShell + OverviewView must drop, releasing all TelemetryLeases (`ref_count == 0`),
@@ -496,6 +497,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         "window close drops leases",
         |cx| {
             telemetry_hub.ref_count(TelemetryKind::Traffic) == 0
+                && telemetry_hub.ref_count(TelemetryKind::Memory) == 0
                 && !cx.read(|cx| tray.read(cx).menu_state().window_visible)
         },
     );
@@ -585,6 +587,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     );
     drop(reopened_shell);
     assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Memory), 1);
 
     // Cleanly close and shut down coordinator.
     cx.update_window(win2.into(), |_, window, _| {
@@ -595,7 +598,10 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         cx,
         Duration::from_secs(2),
         "final window close drops leases",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 0,
+        |_| {
+            telemetry_hub.ref_count(TelemetryKind::Traffic) == 0
+                && telemetry_hub.ref_count(TelemetryKind::Memory) == 0
+        },
     );
 
     rt.block_on(async {

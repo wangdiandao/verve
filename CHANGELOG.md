@@ -4,8 +4,14 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Enabled Mihomo `unified-delay` by default for new configurations (`SyncableConfig::default().unified_delay = true`) so measured latencies match Clash Verge Rev, Clash Party, and FlClash out of the box.
+- Lowered batch latency test concurrency from 32 to 12, added light launch staggering (25 ms per slot) across the opening wave, and added one automatic retry on timeout errors to reduce queue inflation and transient false timeouts on congested links.
+
 ### UI & UX
 
+- Fixed the Overview memory pill always displaying `0 B` by acquiring a scoped `TelemetryKind::Memory` lease alongside `Traffic` in `OverviewView`, ignoring Mihomo's initial `0`-byte `/memory` warm-up frame, and showing `--` while the kernel is stopped or awaiting its first reading.
 - **Proxies scroll-spy & group strip**: the horizontal group chip strip now tracks the group currently scrolled into view, auto-scrolls the active chip into view, supports vertical mouse-wheel scrolling and subtle left/right overflow chevron buttons, aligns clicked groups to the top of the viewport without scroll-spy snap-back, and removes per-row reveal jitter when scrolling virtualized node grids.
 - **Overlay scrollbars & pinned sheets**: mounted thin, auto-hiding Material 3 overlay scrollbars across Overview, Proxies, Profiles, Activity (Connections, Rules, Logs), Settings, and modal sheets/dialogs, with scrollable bodies and pinned headers/footers on long sheets (`Proxy Providers`, `Rule Providers`, `Quick Rules`, `Connection Details`, `Diagnostics`, `DNS Query`).
 - **Top-right health pill & shell polish**: removed the `:port` suffix from the top-right kernel status pill (keeping `:port` in Overview) so default-width English windows display the full status label instead of collapsing to a dot, disabled accidental clicks while starting with explicit restart/start tooltips, and added hover tooltips to compact navigation tabs and icon-only buttons across the app.
