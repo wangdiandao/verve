@@ -48,6 +48,7 @@ fn generate_controller_secret_is_strong_alphanumeric_and_unique() {
 #[test]
 fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     let defaults = SyncableConfig::default();
+    assert!(defaults.unified_delay);
     assert!(defaults.use_default_bypass);
     assert!(defaults.sysproxy_guard_enabled);
     assert_eq!(
@@ -60,11 +61,19 @@ fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     // Legacy TOML omitting the new CVR fields deserializes cleanly with safe defaults.
     let legacy = SyncableConfig::from_toml_str("schema_version = 1\nproxy_mode = \"rule\"\n")
         .expect("legacy TOML must load");
+    assert!(legacy.unified_delay);
     assert!(legacy.use_default_bypass);
     assert!(legacy.sysproxy_guard_enabled);
     assert_eq!(legacy.sysproxy_guard_interval_secs, 30);
     assert!(!legacy.auto_disable_sysproxy_on_tun);
     assert!(legacy.profile_web_page_urls.is_empty());
+
+    // Explicit `unified_delay = false` in an existing config is preserved.
+    let explicit_off = SyncableConfig::from_toml_str(
+        "schema_version = 1\nproxy_mode = \"rule\"\nunified_delay = false\n",
+    )
+    .expect("explicit unified_delay=false must load");
+    assert!(!explicit_off.unified_delay);
 
     // Out-of-range sysproxy_guard_interval_secs is rejected.
     for bad_interval in [0u64, 4, 3601] {

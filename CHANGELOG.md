@@ -4,6 +4,11 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Enabled Mihomo `unified-delay` by default for new configurations (`SyncableConfig::default().unified_delay = true`) so measured latencies match Clash Verge Rev, Clash Party, and FlClash out of the box.
+- Lowered batch latency test concurrency from 32 to 12, added light launch staggering (25 ms per slot) across the opening wave, and added one automatic retry on timeout errors to reduce queue inflation and transient false timeouts on congested links.
+
 ## 0.4.0 - 2026-12-08
 
 ### Core & Kernel

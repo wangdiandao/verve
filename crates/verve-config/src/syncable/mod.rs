@@ -202,7 +202,7 @@ impl Default for SyncableConfig {
             locale: "zh-CN".into(),
             default_delay_test_url: DEFAULT_DELAY_TEST_URL.into(),
             default_delay_test_timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
-            unified_delay: false,
+            unified_delay: true,
             auto_close_connections: false,
             dns: DnsConfig::default(),
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
