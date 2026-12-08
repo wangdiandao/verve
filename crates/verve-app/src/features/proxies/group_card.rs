@@ -19,8 +19,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::ProxiesSlice;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
 use verve_ui_kit::{
-    AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, ThemeTokens, TonalPill,
-    TonalPillTone, editorial_menu_style,
+    AnimatedChevron, LatencyBadge, MorphLoader, ThemeTokens, TonalPill, TonalPillTone,
+    editorial_menu_style,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -463,7 +463,6 @@ impl ProxiesView {
     ) -> AnyElement {
         let group_idx = arranged.display_index;
         let group_name = &group.name;
-        let row_start = range.start;
         let active_now = group.now.as_deref();
         let is_selectable = is_group_selectable(&group.kind);
         let highlighted = self.highlighted_target();
@@ -698,14 +697,6 @@ impl ProxiesView {
         for _ in shown..cols {
             row = row.child(div().flex_1().min_w_0());
         }
-        frame
-            .child(
-                DisclosureReveal::new(
-                    SharedString::from(format!("proxy-nodes-reveal-{group_name}-{row_start}")),
-                    row,
-                )
-                .offset(px(-8.0)),
-            )
-            .into_any_element()
+        frame.child(row).into_any_element()
     }
 }

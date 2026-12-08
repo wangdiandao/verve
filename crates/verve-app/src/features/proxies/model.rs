@@ -232,6 +232,12 @@ pub const PROXY_NODE_CARD_HEIGHT: f32 = 82.0;
 pub const PROXY_NODE_ROW_HEIGHT: f32 = PROXY_NODE_CARD_HEIGHT + 10.0;
 /// Extra bottom padding of the row that closes a group card.
 pub const PROXY_CARD_BOTTOM_PADDING: f32 = 12.0;
+/// Distance below the top of the viewport used by scroll-spy to decide which group owns the
+/// viewport. Keeping this smaller than [`PROXY_HEADER_ROW_HEIGHT`] preserves accuracy for
+/// collapsed groups while advancing cleanly once only a previous group's bottom edge peeks in.
+pub const SCROLL_SPY_ANCHOR_OFFSET_PX: f32 = 24.0;
+/// Tolerance in pixels for treating the virtualized list as scrolled to its bottom edge.
+pub const SCROLL_SPY_BOTTOM_EPSILON_PX: f32 = 2.0;
 
 impl ProxyListRow {
     /// Fixed pixel height of this row, required by the virtual list.
@@ -294,6 +300,132 @@ impl ProxyListLayout {
     /// Pixel heights of every row, in order.
     pub fn row_heights(&self) -> Vec<f32> {
         self.rows.iter().map(|row| row.height()).collect()
+    }
+
+    /// Total pixel height of all rows in this layout (excluding list container padding).
+    pub fn total_height(&self) -> f32 {
+        self.rows.iter().map(|row| row.height()).sum()
+    }
+
+    /// Cumulative vertical pixel offset of `row_ix` from the top of the list.
+    pub fn row_offset_y(&self, row_ix: usize) -> Option<f32> {
+        if row_ix >= self.rows.len() {
+            return None;
+        }
+        Some(self.rows[..row_ix].iter().map(|row| row.height()).sum())
+    }
+
+    /// Maximum positive vertical scroll distance for the given viewport height and bottom padding.
+    pub fn max_scroll_y(&self, viewport_height_px: f32, bottom_padding_px: f32) -> f32 {
+        let viewport = if viewport_height_px.is_finite() {
+            viewport_height_px.max(0.0)
+        } else {
+            0.0
+        };
+        let padding = if bottom_padding_px.is_finite() {
+            bottom_padding_px.max(0.0)
+        } else {
+            0.0
+        };
+        (self.total_height() + padding - viewport).max(0.0)
+    }
+
+    /// Converts a GPUI scroll handle `offset().y` (`<= 0.0` as the user scrolls down) into a
+    /// clamped positive scroll-top distance in pixels.
+    pub fn clamped_scroll_top(
+        &self,
+        raw_offset_y: f32,
+        viewport_height_px: f32,
+        bottom_padding_px: f32,
+    ) -> f32 {
+        let raw_top = if raw_offset_y.is_finite() {
+            (-raw_offset_y).max(0.0)
+        } else {
+            0.0
+        };
+        if viewport_height_px.is_finite() && viewport_height_px > 0.0 {
+            raw_top.min(self.max_scroll_y(viewport_height_px, bottom_padding_px))
+        } else {
+            raw_top
+        }
+    }
+
+    /// Resolves which arranged proxy group should be highlighted by scroll-spy for a positive
+    /// `scroll_top_px` offset, viewport height, and list bottom padding.
+    pub fn active_group_at_scroll(
+        &self,
+        scroll_top_px: f32,
+        viewport_height_px: f32,
+        bottom_padding_px: f32,
+    ) -> Option<&str> {
+        if self.groups.is_empty() || self.rows.is_empty() {
+            return None;
+        }
+        if self.groups.len() == 1 {
+            return Some(self.groups[0].name.as_str());
+        }
+
+        let viewport = if viewport_height_px.is_finite() {
+            viewport_height_px.max(0.0)
+        } else {
+            0.0
+        };
+        let max_scroll = self.max_scroll_y(viewport, bottom_padding_px);
+        let scroll_top = if scroll_top_px.is_finite() {
+            let top = scroll_top_px.max(0.0);
+            if viewport > 0.0 {
+                top.min(max_scroll)
+            } else {
+                top
+            }
+        } else {
+            0.0
+        };
+
+        // Highlight the final group when the list can scroll and has reached its bottom edge,
+        // even if that group is shorter than the viewport.
+        if viewport > 0.0
+            && max_scroll > SCROLL_SPY_BOTTOM_EPSILON_PX
+            && scroll_top >= max_scroll - SCROLL_SPY_BOTTOM_EPSILON_PX
+        {
+            return self.groups.last().map(|g| g.name.as_str());
+        }
+
+        let probe_y = scroll_top + SCROLL_SPY_ANCHOR_OFFSET_PX;
+        let mut cursor_y = 0.0_f32;
+        let mut group_end: Option<(usize, f32)> = None;
+        for &row in &self.rows {
+            let next_y = cursor_y + row.height();
+            match row {
+                ProxyListRow::Header { group, .. } | ProxyListRow::Nodes { group, .. } => {
+                    match group_end {
+                        Some((prev_group, prev_end)) if prev_group != group => {
+                            if prev_end > probe_y {
+                                return self.groups.get(prev_group).map(|g| g.name.as_str());
+                            }
+                            group_end = Some((group, next_y));
+                        }
+                        _ => {
+                            group_end = Some((group, next_y));
+                        }
+                    }
+                }
+                ProxyListRow::Gap => {
+                    if let Some((prev_group, prev_end)) = group_end {
+                        if prev_end > probe_y {
+                            return self.groups.get(prev_group).map(|g| g.name.as_str());
+                        }
+                        group_end = None;
+                    }
+                }
+            }
+            cursor_y = next_y;
+        }
+
+        if let Some((last_group, _)) = group_end {
+            return self.groups.get(last_group).map(|g| g.name.as_str());
+        }
+        self.groups.last().map(|g| g.name.as_str())
     }
 
     /// Row index showing `member` of the group named `group`, or the group header when the
@@ -897,5 +1029,161 @@ mod tests {
                 .map(|g| g.name.as_str())
                 .collect();
         assert_eq!(fallback_global, vec!["♻️ 自动选择", "🚀 节点选择"]);
+    }
+
+    fn scroll_spy_groups() -> Vec<ProxyGroup> {
+        let make_group = |name: &str, count: usize| ProxyGroup {
+            name: name.into(),
+            kind: ProxyGroupKind::Select,
+            now: Some("N-0".into()),
+            fixed: None,
+            all: (0..count).map(|i| format!("N-{i}")).collect(),
+            hidden: false,
+            test_url: None,
+        };
+        vec![
+            make_group("Proxy", 6),     // 2 cols -> 3 rows: 60 + 92 + 92 + 104 = 348
+            make_group("Auto", 4),      // 2 cols -> 2 rows: 60 + 92 + 104 = 256
+            make_group("Streaming", 2), // 2 cols -> 1 row:  60 + 104 = 164
+            make_group("Tail", 1),      // 2 cols -> 1 row:  60 + 104 = 164
+        ]
+    }
+
+    #[test]
+    fn scroll_spy_resolves_top_middle_gaps_collapsed_and_bottom_groups() {
+        let nodes = BTreeMap::new();
+        let groups = scroll_spy_groups();
+        let layout = build(&groups, &nodes, "", &HashMap::new(), &HashSet::new(), 2);
+
+        let proxy_top = layout
+            .row_offset_y(layout.row_of("Proxy", None).unwrap())
+            .unwrap();
+        let auto_top = layout
+            .row_offset_y(layout.row_of("Auto", None).unwrap())
+            .unwrap();
+        let streaming_top = layout
+            .row_offset_y(layout.row_of("Streaming", None).unwrap())
+            .unwrap();
+        let tail_top = layout
+            .row_offset_y(layout.row_of("Tail", None).unwrap())
+            .unwrap();
+
+        assert_eq!(proxy_top, 0.0);
+        assert_eq!(auto_top, 348.0 + PROXY_GAP_ROW_HEIGHT);
+        assert_eq!(streaming_top, auto_top + 256.0 + PROXY_GAP_ROW_HEIGHT);
+        assert_eq!(tail_top, streaming_top + 164.0 + PROXY_GAP_ROW_HEIGHT);
+        assert_eq!(layout.row_offset_y(layout.rows.len()), None);
+
+        let viewport = 420.0;
+        let bottom_padding = 108.0;
+        let max_scroll = layout.max_scroll_y(viewport, bottom_padding);
+        assert!(max_scroll > 0.0);
+
+        // Top of list and mid-first-group resolve to Proxy.
+        assert_eq!(
+            layout.active_group_at_scroll(0.0, viewport, bottom_padding),
+            Some("Proxy")
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(200.0, viewport, bottom_padding),
+            Some("Proxy")
+        );
+
+        // Crossing into the gap before Auto advances to Auto.
+        assert_eq!(
+            layout.active_group_at_scroll(
+                348.0 - SCROLL_SPY_ANCHOR_OFFSET_PX + 2.0,
+                viewport,
+                bottom_padding
+            ),
+            Some("Auto")
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(auto_top, viewport, bottom_padding),
+            Some("Auto")
+        );
+
+        // Middle of Auto -> Auto; reaching Streaming -> Streaming.
+        assert_eq!(
+            layout.active_group_at_scroll(auto_top + 120.0, viewport, bottom_padding),
+            Some("Auto")
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(streaming_top, viewport, bottom_padding),
+            Some("Streaming")
+        );
+
+        // Scrolled to bottom resolves to the last group ("Tail") even though Tail is shorter
+        // than the viewport and cannot reach the top edge.
+        assert!(
+            max_scroll < tail_top,
+            "Tail should be shorter than viewport so bottom-of-list fallback is exercised"
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(max_scroll, viewport, bottom_padding),
+            Some("Tail")
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(max_scroll - 1.0, viewport, bottom_padding),
+            Some("Tail")
+        );
+
+        // Negative or NaN scroll offsets sanitize cleanly to top.
+        assert_eq!(
+            layout.active_group_at_scroll(-50.0, viewport, bottom_padding),
+            Some("Proxy")
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(f32::NAN, viewport, bottom_padding),
+            Some("Proxy")
+        );
+    }
+
+    #[test]
+    fn scroll_spy_handles_collapsed_groups_and_non_scrollable_short_lists() {
+        let nodes = BTreeMap::new();
+        let groups = scroll_spy_groups();
+        let collapsed: HashSet<String> = ["Proxy".into(), "Auto".into()].into_iter().collect();
+        let layout = build(&groups, &nodes, "", &HashMap::new(), &collapsed, 2);
+
+        let auto_top = layout
+            .row_offset_y(layout.row_of("Auto", None).unwrap())
+            .unwrap();
+        let streaming_top = layout
+            .row_offset_y(layout.row_of("Streaming", None).unwrap())
+            .unwrap();
+        assert_eq!(auto_top, PROXY_HEADER_ROW_HEIGHT + PROXY_GAP_ROW_HEIGHT);
+        assert_eq!(
+            streaming_top,
+            2.0 * (PROXY_HEADER_ROW_HEIGHT + PROXY_GAP_ROW_HEIGHT)
+        );
+
+        // Tall viewport where everything fits (not scrollable): must stay on first group,
+        // NOT jump to the last group via bottom-of-list fallback!
+        let tall_viewport = 1200.0;
+        assert_eq!(layout.max_scroll_y(tall_viewport, 108.0), 0.0);
+        assert_eq!(
+            layout.active_group_at_scroll(0.0, tall_viewport, 108.0),
+            Some("Proxy")
+        );
+
+        // Tight viewport where collapsed groups scroll past the top edge one by one.
+        let tight_viewport = 220.0;
+        assert_eq!(
+            layout.active_group_at_scroll(0.0, tight_viewport, 0.0),
+            Some("Proxy")
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(auto_top, tight_viewport, 0.0),
+            Some("Auto")
+        );
+        assert_eq!(
+            layout.active_group_at_scroll(streaming_top, tight_viewport, 0.0),
+            Some("Streaming")
+        );
+
+        // Empty layout returns None.
+        let empty = ProxyListLayout::default();
+        assert_eq!(empty.active_group_at_scroll(0.0, 400.0, 108.0), None);
     }
 }
