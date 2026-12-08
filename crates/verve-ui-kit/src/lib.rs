@@ -468,8 +468,7 @@ mod tests {
         );
         assert_eq!(SegmentedPosition::for_index(2, 3), SegmentedPosition::Last);
 
-        // Verify HeroTogglePill exposes truthful gpui_base::Switch disabled/toggled state without
-        // requiring an outer wrapper switch.
+        // Verify editorial menu style carries expressive shape and elevation tokens.
         let menu_style = editorial_menu_style();
         assert!(menu_style.shape.is_some());
         assert!(menu_style.shadow_elevation.is_some());

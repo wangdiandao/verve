@@ -982,7 +982,7 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
                 gpui_base::test_support::find(
                     window,
                     &[],
-                    &ElementId::from((ElementId::from("overview-proxy-mode-en-US"), mode_id))
+                    &ElementId::from((ElementId::from("overview-proxy-mode"), mode_id))
                 )
                 .is_some(),
                 "ModeButtonGroup segment '{mode_id}' must render"

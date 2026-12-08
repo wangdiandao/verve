@@ -182,14 +182,10 @@ impl ProfilesView {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                // UPSTREAM(gpui-material): `Text::truncate(max_width: Pixels)`
-                                // requires a hardcoded pixel width and shadows `Styled::truncate`;
-                                // `.wrap().max_lines(1)` is needed for flex-aware single-line ellipsis.
-                                div().min_w_0().child(
+                                div().flex_1().min_w_0().child(
                                     Text::title_medium(entry.name.clone())
                                         .emphasized(true)
-                                        .wrap()
-                                        .max_lines(1)
+                                        .truncate_to_container()
                                         .color_override(primary_fg),
                                 ),
                             )

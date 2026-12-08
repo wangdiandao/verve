@@ -2862,9 +2862,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a446f9ec5468e5969f0855db154ea6647685831833098e76f241b677587a409"
+checksum = "5bff462776627b8bd4c0c5cb265722cb5b0b7644182b6c86a67bfc9b104e0dac"
 dependencies = [
  "gpui-material-components",
  "gpui-material-extras",
@@ -2875,9 +2875,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material-components"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d42826c02610880ba020689398c16862a9a357a88fdb90356e1e216ce6ef01e"
+checksum = "aad8ae085cc3136ea11a95b928e55afcdc9f8c224362d43b1c7c1466b9854131"
 dependencies = [
  "gpui-base",
  "gpui-material-foundation",
@@ -2888,9 +2888,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material-extras"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fce655fdd5a96ea5d765dafe0fe2f71ff48e0b4e70b76ec801631d5fe40cdd90"
+checksum = "6c83785f8ab862e5a866b1b4e4c8e3303710315962ad96536f7e496f382288fd"
 dependencies = [
  "gpui-base",
  "gpui-material-components",
@@ -2903,9 +2903,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material-foundation"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55d6136e80dce874d79f25ca5a1f213c88409b3fabc6d60d567aa413034a4d58"
+checksum = "db7deada2e59b3657f94b18326c3b2d7555ece1c3cc58376590b958a1cbe2a48"
 dependencies = [
  "gpui-base",
  "gpui-material-theme",
@@ -2954,9 +2954,9 @@ checksum = "d384c2022f21c457cdbd07e5c73bc9924d39ec8572d0f060dec035291f5e1513"
 
 [[package]]
 name = "gpui-material-theme"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28be41d0a1965d7de2f15145f541de8c5669accccb01e0ac2465f0392843ee"
+checksum = "6414ef326abee062faca2da62fac9b98a21a0818a1957ec626ec93be7b1b23e1"
 dependencies = [
  "material-color-utils",
 ]
@@ -7743,7 +7743,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

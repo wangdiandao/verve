@@ -1,61 +1,37 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive UI primitives for Verve.
 //!
-//! Built on top of real `gpui-material 0.4.3` widgets, spring motion, and shape polygons,
+//! Built on top of real `gpui-material 0.5.0` widgets, spring motion, and shape views,
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
 use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AccessibleAction, Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Pixels, Radians, RenderOnce, Rgba, Role, SharedString,
-    SpringConfig, SpringState, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    SpringConfig, SpringState, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_base::A11yDisabledExt as _;
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
-use gpui_material::foundation::{
-    LoopClock, ShapeFit, ShapeMorphSequence, ShapePolygon, animate, current_material_theme,
-    is_bounds_visible,
-};
+use gpui_material::foundation::{animate, current_material_theme};
 use gpui_material::theme::{
     ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpec,
     MotionSpeed, TypeRole,
 };
 use gpui_material::{
-    ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, Icon, LinearProgress,
-    LoadingIndicator, Menu, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone, Text, Toolbar,
-    ToolbarAction, ToolbarColor, ToolbarColors, ToolbarOrientation, ToolbarPlacement, Tooltip,
+    ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlShapes, ControlSize,
+    Icon, LinearProgress, LoadingIndicator, MaterialShapeView, Menu, MenuItem, MenuSurfaceStyle,
+    ProgressShape, SemanticTone, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor,
+    ToolbarColors, ToolbarOrientation, ToolbarPlacement, Tooltip,
 };
 
 use crate::primitives::segmented_group;
 use crate::theme::{KernelHealthState, theme_tokens};
-
-const MORPH_INTERVAL_SECS: f32 = 0.65;
-const COMPACT_MORPH_THRESHOLD_PX: f32 = 44.0;
-
-static COMPACT_MORPH_SEQUENCE: LazyLock<ShapeMorphSequence> = LazyLock::new(|| {
-    ShapeMorphSequence::new(
-        [
-            MaterialShape::SoftBurst,
-            MaterialShape::Cookie9Sided,
-            MaterialShape::Pentagon,
-            MaterialShape::Pill,
-            MaterialShape::Sunny,
-            MaterialShape::Cookie4Sided,
-            MaterialShape::Oval,
-        ],
-        true,
-    )
-    .expect("default 7-shape M3 Expressive loading sequence must construct")
-});
-
-static SOFT_BURST_POLYGON: LazyLock<ShapePolygon> =
-    LazyLock::new(|| ShapePolygon::material(MaterialShape::SoftBurst));
 
 static VERVE_LOGO_MARK_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
     Arc::from(
@@ -259,33 +235,6 @@ fn is_activate_key(ev: &KeyDownEvent) -> bool {
     !ev.keystroke.modifiers.modified() && matches!(ev.keystroke.key.as_str(), "enter" | "space")
 }
 
-fn mode_options_width_fingerprint(options: &[ModeOption]) -> u64 {
-    // Cheap deterministic FNV-1a 64-bit hash over option IDs and weighted character widths
-    // so upstream `ButtonGroup`'s shrink-wrapped width cache resets cleanly whenever live
-    // locale switches or dynamic badge counts widen labels.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, byte: u8| {
-        *h ^= u64::from(byte);
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    };
-    for opt in options {
-        for &b in opt.id.as_bytes() {
-            mix(&mut hash, b);
-        }
-        mix(&mut hash, 0xff);
-        let weighted_width: usize = opt
-            .label
-            .chars()
-            .map(|c| if c.is_ascii() { 1 } else { 2 })
-            .sum();
-        for b in (weighted_width as u32).to_le_bytes() {
-            mix(&mut hash, b);
-        }
-        mix(&mut hash, u8::from(opt.icon.is_some()));
-    }
-    hash
-}
-
 // ============================================================================
 // VerveLogoMark (Concept C Rounded-Square Primary Container V + Apex Dot Emblem)
 // ============================================================================
@@ -372,10 +321,11 @@ impl RenderOnce for VerveLogoMark {
 /// - Trailing chevron trigger (`6px 999px 999px 6px`) that spring-morphs into a full pill on
 ///   `primary` / `on_primary` and smoothly rotates its chevron `180°` when its rounded elevated
 ///   [`Menu`] (`editorial_menu_style()`) opens.
-// UPSTREAM(gpui-material): `gpui_material::SplitButton` constructs its internal `Menu::composed`
-// without exposing `.menu_appearance(...)`, leaving dropdown popups at `CornerRole::ExtraSmall`
-// (4dp) and snapping the chevron angle instantaneously. `EditorialSplitButton` composes real
-// `gpui_material::Menu::composed` with `editorial_menu_style()` and `Expressive` Fast Spatial springs.
+// UPSTREAM(gpui-material): `gpui_material::SplitButton` 0.5.0 added `.menu_appearance(...)` and
+// `.menu_color(...)`, but still snaps the trailing chevron `0 <-> PI` without a spring transition,
+// lacks `.menu_anchor(...)` (needed for top-right header menus), and locks height to discrete
+// `ControlSize` tiers rather than `36px`. `EditorialSplitButton` composes real `Menu::composed`
+// with `editorial_menu_style()` and `Expressive` Fast Spatial springs.
 #[derive(IntoElement)]
 pub struct EditorialSplitButton {
     id: ElementId,
@@ -1240,15 +1190,10 @@ pub enum HeroToggleTone {
 type HeroToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 
 /// Sculptural `58px`-tall oversized Material 3 Expressive toggle pill backed directly by
-/// [`gpui_base::Switch`], spring-morphing between full pill (`29px` radius) when inactive
-/// and rounded-rectangle (`18px` radius) when active, pairing a bold label + icon on the left
+/// [`gpui_material::ToggleButton`] (`.full_width(true)`, `.height(px(58.0))`,
+/// `.trailing_content(...)`), spring-morphing between full pill (`Full`) when inactive and
+/// rounded-rectangle (`16px` radius) when active, pairing a bold label + icon on the left
 /// with a crisp tonal status pill on the right.
-// UPSTREAM(gpui-material): `gpui_material::ToggleButton` is locked to discrete `ControlSize`
-// heights (56dp Medium / 96dp Large) and centers intrinsic content with no `full_width` or
-// split left/right (`justify_between`) slot support. We back `HeroTogglePill` directly with
-// `gpui_base::Switch` (single truthful AccessKit `Role::Switch` + keyboard/disabled semantics)
-// and `gpui_material::foundation::animate` (`MotionScheme::Expressive` Fast Spatial springs)
-// for authentic 29px <-> 18px corner morphing.
 #[derive(IntoElement)]
 pub struct HeroTogglePill {
     id: ElementId,
@@ -1312,25 +1257,12 @@ impl RenderOnce for HeroTogglePill {
         let tokens = theme_tokens(cx);
         let theme = current_material_theme(window, cx);
         let reduced = cx.reduce_motion();
-        let shape_motion = theme
-            .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
         let color_motion = theme
             .motion
             .spec(MotionKind::Effects, MotionSpeed::Default, reduced);
 
-        // Preserve subtle M3 Expressive elastic spring overshoot in [12px, 30px].
-        let target_radius = if self.checked { 16.0 } else { 29.0 };
-        let radius = animate(
-            (self.id.clone(), "hero-toggle-radius"),
-            target_radius,
-            shape_motion,
-            window,
-            cx,
-        )
-        .clamp(12.0, 30.0);
         let color_t = animate(
-            (self.id.clone(), "hero-toggle-color"),
+            (self.id.clone(), "hero-toggle-badge-color"),
             if self.checked { 1.0 } else { 0.0 },
             color_motion,
             window,
@@ -1338,100 +1270,70 @@ impl RenderOnce for HeroTogglePill {
         )
         .clamp(0.0, 1.0);
 
-        let (active_bg, active_fg, active_badge_bg, active_badge_fg, active_hover_bg) =
-            match self.tone {
-                HeroToggleTone::Primary => (
-                    tokens.primary_container,
-                    tokens.on_primary_container,
-                    tokens.primary,
-                    tokens.on_primary,
-                    tokens
-                        .primary_container
-                        .blend(tokens.on_primary_container.opacity(0.06)),
-                ),
-                HeroToggleTone::Tertiary => (
-                    tokens.tertiary_container,
-                    tokens.on_tertiary_container,
-                    tokens.tertiary,
-                    tokens.on_tertiary,
-                    tokens
-                        .tertiary_container
-                        .blend(tokens.on_tertiary_container.opacity(0.06)),
-                ),
-            };
+        let (active_bg, active_fg, active_badge_bg, active_badge_fg) = match self.tone {
+            HeroToggleTone::Primary => (
+                tokens.primary_container,
+                tokens.on_primary_container,
+                tokens.primary,
+                tokens.on_primary,
+            ),
+            HeroToggleTone::Tertiary => (
+                tokens.tertiary_container,
+                tokens.on_tertiary_container,
+                tokens.tertiary,
+                tokens.on_tertiary,
+            ),
+        };
 
-        let bg = lerp_hsla(tokens.surface_container_high, active_bg, color_t);
-        let fg = lerp_hsla(tokens.on_surface, active_fg, color_t);
         let badge_bg = lerp_hsla(tokens.surface_container_low, active_badge_bg, color_t);
         let badge_fg = lerp_hsla(tokens.on_surface_variant, active_badge_fg, color_t);
-        let hover_bg = lerp_hsla(tokens.surface_container_highest, active_hover_bg, color_t);
 
-        let disabled = self.disabled;
-        let on_change = self.on_change;
+        let status_badge = self.status_label.map(|status| {
+            div()
+                .flex_none()
+                .px(px(12.0))
+                .py(px(4.0))
+                .rounded_full()
+                .bg(badge_bg)
+                .child(
+                    Text::label_medium(status)
+                        .emphasized(true)
+                        .color_override(badge_fg),
+                )
+        });
 
-        let mut leading = div()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
-            .text_color(fg);
+        let mut toggle = ToggleButton::tonal(self.id, self.label, self.checked)
+            .size(ControlSize::Medium)
+            .full_width(true)
+            .height(px(58.0))
+            .content_padding(LogicalEdges::symmetric(20.0, 4.0))
+            .disabled(self.disabled)
+            .shapes(ControlShapes {
+                resting: Some(CornerShape::Full),
+                pressed: Some(CornerShape::uniform(14.0)),
+                checked: Some(CornerShape::uniform(16.0)),
+            })
+            .colors(ButtonColors {
+                container: Some(tokens.surface_container_high),
+                content: Some(tokens.on_surface),
+                checked_container: Some(active_bg),
+                checked_content: Some(active_fg),
+                ..Default::default()
+            });
+
         if let Some(icon) = self.icon {
-            leading = leading.child(div().flex_none().child(icon));
+            toggle = toggle.leading_icon(icon);
         }
-        leading = leading.child(
-            Text::title_medium(self.label.clone())
-                .emphasized(true)
-                .color_override(fg),
-        );
-
-        let mut el = gpui_base::Switch::new(self.id)
-            .checked(self.checked)
-            .disabled(disabled)
-            .accessibility_label(self.label)
-            .w_full()
-            .flex_1()
-            .min_w(px(200.0))
-            .h(px(58.0))
-            .px(px(20.0))
-            .rounded(px(radius))
-            .bg(bg)
-            .text_color(fg)
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .when(disabled, |s| s.opacity(0.62))
-            .when(!disabled, |s| {
-                s.cursor_pointer()
-                    .hover(move |h| h.bg(hover_bg))
-                    .active(|a| a.rounded(px(14.0)))
-            })
-            .when_some(on_change, |s, cb| {
-                s.on_change(move |next_state, _, window, cx| {
-                    cb(next_state, window, cx);
-                })
-            })
-            .child(leading);
-
-        if let Some(status) = self.status_label {
-            el = el.child(
-                div()
-                    .flex_none()
-                    .px(px(12.0))
-                    .py(px(4.0))
-                    .rounded_full()
-                    .bg(badge_bg)
-                    .child(
-                        Text::label_medium(status)
-                            .emphasized(true)
-                            .color_override(badge_fg),
-                    ),
-            );
+        if let Some(badge) = status_badge {
+            toggle = toggle.trailing_content(badge);
+        }
+        if let Some(cb) = self.on_change {
+            toggle = toggle.on_change(move |next_state, window, cx| {
+                cb(next_state, window, cx);
+            });
         }
 
-        el.into_any_element()
+        div().flex_1().min_w(px(200.0)).child(toggle)
     }
 }
 
@@ -1561,11 +1463,6 @@ impl ModeButtonGroup {
 impl RenderOnce for ModeButtonGroup {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let width_fingerprint = mode_options_width_fingerprint(&self.options);
-        let scope_id = ElementId::from((
-            self.id.clone(),
-            SharedString::from(format!("w-{width_fingerprint:016x}")),
-        ));
 
         let items = self.options.into_iter().map(|opt| {
             let mut item = ButtonGroupItem::new(opt.id, opt.label).disabled(opt.disabled);
@@ -1587,12 +1484,9 @@ impl RenderOnce for ModeButtonGroup {
             });
         }
 
-        // Scoping the outer container's GPUI element ID by the options width fingerprint resets
-        // upstream `ButtonGroup`'s internal width cache whenever live locale switches or dynamic
-        // count badges change widths, while preserving each child segment's exact leaf `ElementId`.
-        let wrapper = div().id(scope_id).flex_none();
         let track_bg = self.track_color.unwrap_or(tokens.surface_container_high);
-        wrapper
+        div()
+            .flex_none()
             .when(self.track, |el| el.p(px(4.0)).rounded_full().bg(track_bg))
             .child(segmented_group(group))
     }
@@ -1664,19 +1558,20 @@ impl WavyQuotaBar {
 
 impl RenderOnce for WavyQuotaBar {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let resolved_speed = self.wave_speed.unwrap_or_else(|| {
-            if self.value.is_some() {
-                px(0.0)
-            } else {
-                px(18.0)
-            }
-        });
         let mut progress = LinearProgress::new(self.id, self.aria_label)
             .shape(ProgressShape::Wavy)
             .tone(self.tone)
             .wavelength(self.wavelength)
-            .wave_speed(resolved_speed)
             .wave_amplitude_by(|p| if p > 0.03 && p < 0.98 { 1.0 } else { 0.0 });
+        if let Some(speed) = self.wave_speed {
+            progress = progress.wave_speed(speed);
+        } else {
+            // Native 0.5.0 determinate wavy progress stays static (0fps) at rest while
+            // indeterminate mode travels smoothly at 18px/s.
+            progress = progress
+                .wave_speed(px(18.0))
+                .animate_determinate_wave(false);
+        }
         if let Some(value) = self.value {
             progress = progress.value(value);
         }
@@ -1688,28 +1583,9 @@ impl RenderOnce for WavyQuotaBar {
 // MorphLoader (M3 Expressive 7-Shape Polygon Morphing Loader)
 // ============================================================================
 
-struct CompactMorphClock {
-    clock: LoopClock,
-    visible: bool,
-}
-
-impl Default for CompactMorphClock {
-    fn default() -> Self {
-        Self {
-            clock: LoopClock::default(),
-            visible: true,
-        }
-    }
-}
-
 /// Material 3 Expressive 7-shape polygon morphing loader (`SoftBurst -> Cookie9Sided -> Pentagon
-/// -> Pill -> Sunny -> Cookie4Sided -> Oval`).
-///
-/// Delegates to real [`gpui_material::LoadingIndicator`] at standard sizes (`>= 44px`), and uses
-/// `gpui_material`'s own [`ShapeMorphSequence`] + [`LoopClock`] directly when a compact inline
-/// size (`16px..44px`) is requested for chips, buttons, and table rows.
-// UPSTREAM(gpui-material): `gpui_material::LoadingIndicator` hardcodes `CONTAINER_SIZE = 48.` and
-// `ACTIVE_SIZE = 38.` with no `.size(Pixels)` builder, preventing compact inline (16px–28px) use.
+/// -> Pill -> Sunny -> Cookie4Sided -> Oval`), backed directly by
+/// [`gpui_material::LoadingIndicator`] with custom `.size(Pixels)` scaling.
 #[derive(IntoElement)]
 pub struct MorphLoader {
     id: ElementId,
@@ -1751,131 +1627,43 @@ impl MorphLoader {
 }
 
 impl RenderOnce for MorphLoader {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let size_f32 = f32::from(self.size).max(12.0);
-        if size_f32 >= COMPACT_MORPH_THRESHOLD_PX {
-            let mut indicator =
-                LoadingIndicator::new(self.id, self.aria_label).contained(self.contained);
-            if let Some(fill) = self.color {
-                indicator = indicator.indicator_color(fill);
-            }
-            return indicator.into_any_element();
-        }
-
-        let tokens = theme_tokens(cx);
-        let fill = self.color.unwrap_or(if self.contained {
-            tokens.on_primary_container
-        } else {
-            tokens.primary
-        });
-        let container_size = if self.contained {
+        let container_size = if self.contained && size_f32 < 44.0 {
             px(size_f32 + 10.0)
         } else {
             px(size_f32)
         };
-        let active_extent = px(size_f32 * 0.84);
-        let reduced = cx.reduce_motion();
-        let running = !reduced && window.is_window_active() && window.is_visible();
-        let state = window.use_keyed_state((self.id.clone(), "compact-morph"), cx, |_, _| {
-            CompactMorphClock::default()
-        });
-        let now = cx.background_executor().now();
-        let phase = state.update(cx, |s, _| {
-            s.clock
-                .advance(now, running && s.visible, reduced)
-                .as_secs_f32()
-                / MORPH_INTERVAL_SECS
-        });
-
-        let paint_state = state.clone();
-        let morph_canvas = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| {
-                let visible = is_bounds_visible(bounds, window);
-                let now = cx.background_executor().now();
-                paint_state.update(cx, |s, _| {
-                    if s.visible != visible {
-                        s.visible = visible;
-                        if !visible {
-                            s.clock.pause(now);
-                        }
-                    }
-                });
-                if !visible {
-                    return;
-                }
-                let seq = &*COMPACT_MORPH_SEQUENCE;
-                let count = seq.step_count();
-                let step_floor = phase.floor();
-                let step = (step_floor as usize) % count;
-                let time = phase.fract() * MORPH_INTERVAL_SECS;
-                let freq = 200.0_f32.sqrt();
-                let damped = freq * 0.8 * time;
-                let progress = (1.0
-                    - (-0.6 * freq * time).exp() * (damped.cos() + 0.75 * damped.sin()))
-                .clamp(0.0, 1.0);
-                let angle = (phase * MORPH_INTERVAL_SECS / 4.666
-                    + (1.0 + step_floor + progress) / 4.0)
-                    * TAU;
-                if let Some(shape) =
-                    seq.sample_step_in_envelope(step, progress, bounds, active_extent, angle)
-                {
-                    window.paint_path(shape.fill_path().clone(), fill);
-                }
-                if running {
-                    window.request_animation_frame();
-                }
-            },
-        )
-        .size_full();
-
-        gpui_base::Progress::new(self.id)
-            .indeterminate(true)
-            .accessibility_label(self.aria_label)
+        let mut indicator = LoadingIndicator::new(self.id, self.aria_label)
             .size(container_size)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(self.contained, |el| {
-                el.rounded_full().bg(tokens.primary_container)
-            })
-            .child(morph_canvas)
-            .into_any_element()
+            .contained(self.contained);
+        if size_f32 < 44.0 {
+            indicator = indicator.active_size(px(size_f32 * 0.84));
+        }
+        if let Some(fill) = self.color {
+            indicator = indicator.indicator_color(fill);
+        }
+        indicator
     }
 }
 
 // ============================================================================
-// SoftBurstEmblem (Real MaterialShape::SoftBurst Breathing Emblem)
+// SoftBurstEmblem (Real MaterialShapeView with MaterialShape::SoftBurst)
 // ============================================================================
 
-struct SoftBurstClock {
-    clock: LoopClock,
-    visible: bool,
+#[derive(Default)]
+struct SoftBurstSpinState {
     last_health: Option<KernelHealthState>,
     spin_target: f32,
 }
 
-impl Default for SoftBurstClock {
-    fn default() -> Self {
-        Self {
-            clock: LoopClock::default(),
-            visible: true,
-            last_health: None,
-            spin_target: 0.0,
-        }
-    }
-}
-
-/// Expressive 10-lobe [`MaterialShape::SoftBurst`] emblem used for Verve's hero kernel/connection
-/// status badge and brand crest.
+/// Expressive 10-lobe [`MaterialShape::SoftBurst`] emblem backed by
+/// [`gpui_material::MaterialShapeView`], used for Verve's hero kernel/connection status badge.
 ///
-/// Continuous gentle breathing rotation runs strictly during transient [`KernelHealthState::Starting`]
+/// Continuous gentle breathing runs strictly during transient [`KernelHealthState::Starting`]
 /// (or when explicitly requested via [`Self::breathing`]). Resting states (`Running`, `Stopped`,
 /// `Fault`) settle via a lively one-shot Material 3 Expressive spring spin/bloom and hold at `0fps`
 /// idle once settled.
-// UPSTREAM(gpui-material): `gpui_material_foundation` exposes `Shape` and 35 `MaterialShape`
-// polygons, but does not ship a declarative `IntoElement` shape widget with optional child overlay.
 #[derive(IntoElement)]
 pub struct SoftBurstEmblem {
     id: ElementId,
@@ -1974,18 +1762,16 @@ impl RenderOnce for SoftBurstEmblem {
         let continuous_breathing = self
             .breathing
             .unwrap_or(matches!(self.health, Some(KernelHealthState::Starting)));
-        let running =
-            continuous_breathing && !reduced && window.is_window_active() && window.is_visible();
 
-        let state = window.use_keyed_state((self.id.clone(), "soft-burst-clock"), cx, |_, _| {
-            SoftBurstClock {
-                last_health: self.health,
-                ..SoftBurstClock::default()
-            }
-        });
+        let state =
+            window.use_keyed_state((self.id.clone(), "soft-burst-spin-state"), cx, |_, _| {
+                SoftBurstSpinState {
+                    last_health: self.health,
+                    spin_target: 0.0,
+                }
+            });
 
-        let now = cx.background_executor().now();
-        let (elapsed, spin_target) = state.update(cx, |s, _| {
+        let spin_target = state.update(cx, |s, _| {
             if s.last_health != self.health {
                 if matches!(self.health, Some(KernelHealthState::Running)) {
                     // Celebratory 72° (2-lobe symmetric) spin impulse when kernel comes online.
@@ -1996,11 +1782,7 @@ impl RenderOnce for SoftBurstEmblem {
                 }
                 s.last_health = self.health;
             }
-            let elapsed = s
-                .clock
-                .advance(now, running && s.visible, reduced)
-                .as_secs_f32();
-            (elapsed, s.spin_target)
+            s.spin_target
         });
 
         let spin_motion = theme
@@ -2016,12 +1798,6 @@ impl RenderOnce for SoftBurstEmblem {
             window,
             cx,
         );
-        let breath_angle = if running {
-            (elapsed * (TAU / 14.0)).sin() * 0.21
-        } else {
-            0.0
-        };
-        let angle = spin_angle + breath_angle;
 
         let target_core_ratio = match self.health {
             Some(KernelHealthState::Running) => 0.30,
@@ -2038,36 +1814,6 @@ impl RenderOnce for SoftBurstEmblem {
         )
         .clamp(0.18, 0.36);
 
-        let paint_state = state.clone();
-        let bg_canvas = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, cx| {
-                let visible = is_bounds_visible(bounds, window);
-                let now = cx.background_executor().now();
-                paint_state.update(cx, |s, _| {
-                    if s.visible != visible {
-                        s.visible = visible;
-                        if !visible {
-                            s.clock.pause(now);
-                        }
-                    }
-                });
-                if !visible {
-                    return;
-                }
-                if let Some(shape) =
-                    SOFT_BURST_POLYGON.to_shape_with(bounds, ShapeFit::Contain, angle)
-                {
-                    window.paint_path(shape.fill_path().clone(), fill);
-                }
-                if running {
-                    window.request_animation_frame();
-                }
-            },
-        )
-        .absolute()
-        .inset_0();
-
         let core_size = (f32::from(self.size) * core_ratio).clamp(6.0, 18.0);
         let center = self.center_content.unwrap_or_else(|| {
             div()
@@ -2077,24 +1823,21 @@ impl RenderOnce for SoftBurstEmblem {
                 .into_any_element()
         });
 
-        div()
-            .id(self.id)
-            .relative()
+        let mut shape_view = MaterialShapeView::animated(self.id, MaterialShape::SoftBurst)
             .size(self.size)
+            .container_color(fill)
+            .rotation_radians(spin_angle)
+            .child(center);
+        if continuous_breathing {
+            shape_view = shape_view
+                .rotate_period(Duration::from_secs(18))
+                .breathing(0.035, Duration::from_secs(4));
+        }
+
+        div()
             .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
             .when(!self.active, |el| el.opacity(0.68))
-            .child(bg_canvas)
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(center),
-            )
+            .child(shape_view)
     }
 }
 
@@ -2134,12 +1877,10 @@ impl RenderOnce for DockDivider {
 /// Centered bottom floating pill action dock wrapping real [`gpui_material::Toolbar`]
 /// (`ToolbarPlacement::Floating`, `ToolbarOrientation::Horizontal`).
 ///
-/// Accepts both standard [`ToolbarAction`] items and custom labeled pill controls passed via
+/// Accepts both standard [`ToolbarAction`] items (including labeled/accented pills via
+/// `.show_label(true)` and `.variant(...)`) and custom composite controls passed via
 /// [`ParentElement::child`] (forwarded into `Toolbar::content(...)`), floating cleanly over the
 /// bottom of a relative page root without blocking pointer events outside the pill.
-// UPSTREAM(gpui-material): `ToolbarAction` only renders icon-only circular 48dp buttons inline
-// (its label is accessible/overflow only). To support Concept C's labeled contextual dock pills,
-// we wrap custom labeled controls inside `Toolbar::content(...)`.
 #[derive(IntoElement)]
 pub struct FloatingActionDock {
     id: ElementId,

@@ -15,11 +15,9 @@ mod webdav_sheet;
 
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, WindowAppearance, div, px,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    WindowAppearance, div, px,
 };
-#[cfg(any(test, feature = "test-support"))]
-use gpui_base::TestSupportExt;
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
     Banner, BannerColors, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextField,
@@ -52,21 +50,6 @@ pub use webdav_sheet::WebDavHistorySheet;
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::ShellHandle;
 use crate::shell::nav::{symbol_icon, symbol_icon_state};
-
-/// Derives a locale-scoped [`ElementId`] for shrink-wrapped [`ModeButtonGroup`] controls.
-///
-/// // UPSTREAM(gpui-material): `gpui_material::ButtonGroup` (`gpui-material-extras 0.4.3`) caches
-/// // its last measured `bounds.size.width` inside `GroupState` keyed on `self.id`. When nested in
-/// // a shrink-wrapped (`flex_none`) pill track like `ModeButtonGroup`, switching from shorter
-/// // `zh-CN` labels to longer `en-US` labels compares the new preferred widths against the stale
-/// // narrower width and traps trailing segments inside the overflow menu permanently. Scoping the
-/// // `ModeButtonGroup` ID by active locale resets `GroupState` cleanly on runtime locale switches.
-pub(super) fn locale_group_id(base: &'static str) -> ElementId {
-    ElementId::from((
-        ElementId::from(base),
-        SharedString::from(rust_i18n::locale().to_string()),
-    ))
-}
 
 /// Renders an Editorial Sanctuary section: emphasized [`EditorialHeader`] (`TitleMedium`) above a
 /// borderless [`SegmentedGroup`] (`24px` outer / `4px` inner radii on `surface_container_low`).
@@ -396,12 +379,9 @@ impl SettingsView {
         let active_id = active.id_str();
         let nav_label = rust_i18n::t!("settings.category_nav_label").into_owned();
 
-        // UPSTREAM(gpui-material): `ButtonGroup` does not call `.test_support()` on its root
-        // `Role::Group` container and caches shrink-wrapped width across runtime locale changes;
-        // wrap the locale-keyed `ModeButtonGroup` in an observable `Role::Group` vessel.
         let switcher = ModeButtonGroup::new(
-            locale_group_id("settings-category-tabs-inner"),
-            nav_label.clone(),
+            "settings-category-tabs",
+            nav_label,
             SettingsCategory::ALL.iter().map(|cat| {
                 let sym = cat.symbol();
                 let filled = *cat == active;
@@ -419,16 +399,6 @@ impl SettingsView {
             }
         });
 
-        let group_vessel = div()
-            .id("settings-category-tabs")
-            .role(Role::Group)
-            .aria_label(nav_label)
-            .flex_none()
-            .child(switcher);
-
-        #[cfg(any(test, feature = "test-support"))]
-        let group_vessel = group_vessel.test_support();
-
         div()
             .id("settings-category-header")
             .w_full()
@@ -436,7 +406,7 @@ impl SettingsView {
             .flex_row()
             .justify_center()
             .pt(px(4.0))
-            .child(group_vessel)
+            .child(switcher)
     }
 
     /// Warning banners for `settings.toml` / `local.toml` files recovered from a backup or opened

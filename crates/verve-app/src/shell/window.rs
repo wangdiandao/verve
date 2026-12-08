@@ -288,9 +288,10 @@ impl AppShell {
             true
         });
 
-        let sheet_host = cx.new(SideSheetHost::new);
-        let confirm_host = cx.new(ConfirmDialogHost::new);
-        let modal_host = cx.new(ModalDialogHost::new);
+        let sheet_host = cx.new(|cx| SideSheetHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
+        let confirm_host =
+            cx.new(|cx| ConfirmDialogHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
+        let modal_host = cx.new(|cx| ModalDialogHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
@@ -1165,10 +1166,12 @@ impl AppShell {
             .items_stretch()
             .child(caption_buttons);
 
-        // UPSTREAM(gpui-material): `window_chrome::TitleBar` has no symmetric `1fr auto 1fr`
-        // centered slot with balanced leading/trailing `WindowControlArea::Drag` regions.
-        // Using equal `flex_1().w_0().min_w_0()` left and right zones pins the center nav pill
-        // mathematically to 50.0% window width (falling back gracefully below 820px).
+        // UPSTREAM(gpui-material): `window_chrome::TitleBar` 0.5.0 added `.center(...)` and
+        // `.show_title(false)`, but lays out `[leading][flex_1][center][flex_1][trailing][captions]`
+        // rather than symmetric `1fr auto 1fr` outer zones; because `trailing + captions` is wider
+        // than `leading`, `TitleBar::center` shifts off 50.0% window midpoint. Equal
+        // `flex_1().w_0().min_w_0()` left and right zones pin the center nav pill mathematically
+        // to 50.0% window width (falling back gracefully below 820px).
         let bar = div()
             .id("verve-top-nav")
             .w_full()

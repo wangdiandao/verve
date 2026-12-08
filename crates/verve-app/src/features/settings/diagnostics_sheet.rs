@@ -18,7 +18,7 @@ use verve_ui_kit::{
     theme_tokens,
 };
 
-use super::{locale_group_id, tonal_banner};
+use super::tonal_banner;
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
@@ -245,7 +245,7 @@ impl Render for DiagnosticPreviewSheet {
 
         let sec_view = cx.weak_entity();
         let section_switcher = ModeButtonGroup::new(
-            locale_group_id("diagnostics-preview-sections"),
+            "diagnostics-preview-sections",
             rust_i18n::t!("settings.maintenance.diagnostics.preview_title").into_owned(),
             [
                 ModeOption::new(

@@ -28,8 +28,8 @@ use gpui_base::{VirtualListScrollHandle, v_virtual_list};
 use gpui_material::theme::CornerShape;
 use gpui_material::{
     Badge, Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors,
-    ControlBorder, ControlShapes, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text,
-    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
+    ControlShapes, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, TextField,
+    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyMode};
@@ -644,9 +644,6 @@ impl Render for ProxiesView {
         }
 
         // Horizontal scrollable group selector chips respecting subscription GLOBAL.all order.
-        // UPSTREAM(gpui-material): `Chip::filter(...).tonal(true)` still draws a 1px outline border
-        // and transparent container in the enabled unselected state; explicit `ControlBorder` (0px)
-        // and `ChipColors` are required to render pure borderless M3 Expressive tonal pills.
         let mut group_chips = div()
             .id("proxies-group-strip")
             .w_full()
@@ -672,10 +669,6 @@ impl Render for ProxiesView {
                     )
                     .tonal(true)
                     .selected(is_active)
-                    .border(ControlBorder {
-                        width: px(0.0),
-                        color: gpui::transparent_black(),
-                    })
                     .shapes(ControlShapes {
                         resting: Some(CornerShape::Full),
                         pressed: Some(CornerShape::Radii([12.0; 4])),

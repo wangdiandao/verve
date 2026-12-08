@@ -12,13 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Styled, Subscription, Window, div, px, transparent_black,
+    Pixels, Render, SharedString, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::{CornerShape, LogicalEdges};
 use gpui_material::{
-    Chip, ChipColors, ChipStateColors, ControlBorder, ControlShapes, ControlSize, IconButton,
-    IconButtonVariant, SemanticTone, TextField, TextFieldColorOverrides, TextFieldColors,
-    TextFieldState, Tooltip,
+    Chip, ChipColors, ChipStateColors, ControlShapes, ControlSize, IconButton, IconButtonVariant,
+    SemanticTone, TextField, TextFieldColorOverrides, TextFieldColors, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ConnectionInfo, LogEntry, RuleEntry, TelemetryKind};
@@ -163,9 +162,6 @@ pub(crate) fn render_dock_icon_button(
 
 /// Renders a borderless Concept C tonal filter [`Chip`] (`pill` resting -> `14px` selected)
 /// with `surface_container_low` idle fill and `secondary_container` selected fill.
-// UPSTREAM(gpui-material): `Chip::filter(...).tonal(true)` still renders a transparent container
-// with a `1px` outline stroke when unselected and not elevated. We override `border`, `colors`,
-// and `shapes` to achieve pure borderless M3 Expressive tonal chips.
 pub(crate) fn tonal_filter_chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -175,10 +171,6 @@ pub(crate) fn tonal_filter_chip(
     Chip::filter(id, label)
         .tonal(true)
         .selected(selected)
-        .border(ControlBorder {
-            width: px(0.0),
-            color: transparent_black(),
-        })
         .shapes(ControlShapes {
             resting: Some(CornerShape::Full),
             pressed: Some(CornerShape::Radii([12.0; 4])),
@@ -190,14 +182,14 @@ pub(crate) fn tonal_filter_chip(
                 label: Some(tokens.on_surface),
                 leading: Some(tokens.on_surface_variant),
                 trailing: Some(tokens.on_surface_variant),
-                border: Some(transparent_black()),
+                ..Default::default()
             },
             selected: ChipStateColors {
                 container: Some(tokens.secondary_container),
                 label: Some(tokens.on_secondary_container),
                 leading: Some(tokens.on_secondary_container),
                 trailing: Some(tokens.on_secondary_container),
-                border: Some(transparent_black()),
+                ..Default::default()
             },
             ..Default::default()
         })

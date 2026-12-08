@@ -814,18 +814,12 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     let settings_view = view_cap.borrow().clone().expect("settings view");
 
     let tabs_group_id = ElementId::from("settings-category-tabs");
-    let tab_id_for = |locale: &'static str, slug: &'static str| {
-        let inner_group = ElementId::from((
-            ElementId::from("settings-category-tabs-inner"),
-            SharedString::from(locale),
-        ));
-        ElementId::from((inner_group, SharedString::from(slug)))
-    };
-    let network_tab_zh = tab_id_for("zh-CN", "network");
-    let general_tab_zh = tab_id_for("zh-CN", "general");
-    let general_tab_en = tab_id_for("en-US", "general");
+    let tab_id_for =
+        |slug: &'static str| ElementId::from((tabs_group_id.clone(), SharedString::from(slug)));
+    let network_tab_id = tab_id_for("network");
+    let general_tab_id = tab_id_for("general");
 
-    // 1. Centered connected ModeButtonGroup exposes Role::Group + accessible toggle buttons with localized names and checked state.
+    // 1. Centered connected ModeButtonGroup exposes Role::Group + accessible radio/toggle buttons with localized names and checked state.
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
         let group = gpui_base::test_support::find(window, &[], &tabs_group_id)
@@ -833,18 +827,18 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         assert_eq!(group.role(), Some(Role::Group));
         assert_eq!(group.label(), Some("设置分类"));
 
-        let network_tab = gpui_base::test_support::find(window, &[], &network_tab_zh)
+        let network_tab = gpui_base::test_support::find(window, &[], &network_tab_id)
             .expect("network category tab must be observable");
         assert_eq!(network_tab.label(), Some("网络与接管"));
         assert_eq!(network_tab.checked(), Some(true));
 
-        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_zh)
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
             .expect("general category tab must be observable");
         assert_eq!(general_tab.label(), Some("常规与外观"));
         assert_eq!(general_tab.checked(), Some(false));
 
         // Clicking the accessible General tab switches the active category.
-        click_observed_element(window, general_tab_zh.clone(), cx);
+        click_observed_element(window, general_tab_id.clone(), cx);
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -865,7 +859,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
 
-        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_zh)
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
             .expect("general category tab must remain observable");
         assert_eq!(general_tab.checked(), Some(true));
 
@@ -916,11 +910,11 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     verve_app::i18n::apply_locale("en-US");
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
-        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_en)
+        let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
             .expect("general tab in en-US");
         assert_eq!(general_tab.label(), Some("General & Appearance"));
         assert_eq!(general_tab.checked(), Some(true));
-        let maint_tab_en = tab_id_for("en-US", "maintenance");
+        let maint_tab_en = tab_id_for("maintenance");
         assert!(
             gpui_base::test_support::find(window, &[], &maint_tab_en).is_some(),
             "maintenance tab must stay visible in en-US without ButtonGroup overflow"
@@ -1389,10 +1383,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
 
     // Switch to Maintenance tab and verify About section renders + Check for Updates re-opens dialog.
     let maint_tab_id = ElementId::from((
-        ElementId::from((
-            ElementId::from("settings-category-tabs-inner"),
-            SharedString::from("zh-CN"),
-        )),
+        ElementId::from("settings-category-tabs"),
         SharedString::from("maintenance"),
     ));
     cx.update_window(window.into(), |_, window, cx| {

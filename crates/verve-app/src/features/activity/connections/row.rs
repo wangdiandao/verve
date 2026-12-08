@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px,
+    AnyElement, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px,
 };
 use gpui_material::Text;
 use gpui_material::theme::ColorRole;
@@ -342,9 +342,6 @@ pub(crate) fn render_connection_row(
         ("activity-closed-conn-actions", ix)
     };
 
-    // UPSTREAM(gpui-material): `gpui_material::Text` lacks monospace font-family selection and
-    // flex-parent width truncation (`Text::truncate` requires a fixed `Pixels` bound). Dense
-    // virtualized table cells use GPUI divs with `>= 12px` explicit sizing and `truncate()`.
     div()
         .w_full()
         .h(px(CONNECTION_ROW_HEIGHT_PX))
@@ -402,86 +399,68 @@ pub(crate) fn render_connection_row(
                             TonalPillTone::Primary
                         }))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono_font.clone())
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.on_surface)
-                                .child(host_label),
+                            div().flex_1().min_w_0().child(
+                                Text::body_small(host_label)
+                                    .emphasized(true)
+                                    .font_family(mono_font.clone())
+                                    .truncate_to_container()
+                                    .color_override(tokens.on_surface),
+                            ),
                         ),
                 )
                 .child(
-                    div()
-                        .w(px(104.0))
-                        .flex_none()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_surface)
-                        .child(chain_label),
+                    div().w(px(104.0)).flex_none().child(
+                        Text::body_small(chain_label)
+                            .emphasized(true)
+                            .truncate_to_container()
+                            .color_override(tokens.on_surface),
+                    ),
                 )
                 .child(
-                    div()
-                        .w(px(112.0))
-                        .flex_none()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .text_color(tokens.on_surface_variant)
-                        .child(rule_label),
+                    div().w(px(112.0)).flex_none().child(
+                        Text::body_small(rule_label)
+                            .truncate_to_container()
+                            .color_override(tokens.on_surface_variant),
+                    ),
                 )
                 .when(show_secondary_cols, |row| {
                     row.child(
-                        div()
-                            .w(px(88.0))
-                            .flex_none()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(tokens.on_surface_variant)
-                            .child(process_label),
+                        div().w(px(88.0)).flex_none().child(
+                            Text::body_small(process_label)
+                                .truncate_to_container()
+                                .color_override(tokens.on_surface_variant),
+                        ),
                     )
                 })
                 .child(
-                    div()
-                        .w(px(120.0))
-                        .flex_none()
-                        .truncate()
-                        .font_family(mono_font.clone())
-                        .text_size(px(12.5))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if is_active {
-                            tokens.on_surface
-                        } else {
-                            tokens.on_surface_variant
-                        })
-                        .child(rate_or_closed_label),
+                    div().w(px(120.0)).flex_none().child(
+                        Text::body_small(rate_or_closed_label)
+                            .emphasized(is_active)
+                            .font_family(mono_font.clone())
+                            .truncate_to_container()
+                            .color_override(if is_active {
+                                tokens.on_surface
+                            } else {
+                                tokens.on_surface_variant
+                            }),
+                    ),
                 )
                 .child(
-                    div()
-                        .w(px(80.0))
-                        .flex_none()
-                        .truncate()
-                        .font_family(mono_font.clone())
-                        .text_size(px(12.5))
-                        .text_color(tokens.on_surface_variant)
-                        .child(total_label),
+                    div().w(px(80.0)).flex_none().child(
+                        Text::body_small(total_label)
+                            .font_family(mono_font.clone())
+                            .truncate_to_container()
+                            .color_override(tokens.on_surface_variant),
+                    ),
                 )
                 .when(show_secondary_cols, |row| {
                     row.child(
-                        div()
-                            .w(px(60.0))
-                            .flex_none()
-                            .truncate()
-                            .font_family(mono_font.clone())
-                            .text_size(px(12.5))
-                            .text_color(tokens.on_surface_variant)
-                            .child(duration_label),
+                        div().w(px(60.0)).flex_none().child(
+                            Text::body_small(duration_label)
+                                .font_family(mono_font.clone())
+                                .truncate_to_container()
+                                .color_override(tokens.on_surface_variant),
+                        ),
                     )
                 })
                 .child(

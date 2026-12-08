@@ -33,8 +33,7 @@ use super::validators::{
 };
 use super::{
     SettingsView, editorial_multiline_field, editorial_secure_field, editorial_text_field,
-    locale_group_id, setting_choice_row, setting_switch_row, settings_section, tonal_banner,
-    validation_error_pill,
+    setting_choice_row, setting_switch_row, settings_section, tonal_banner, validation_error_pill,
 };
 use crate::shell::SideSheetSpec;
 use crate::shell::nav::symbol_icon;
@@ -1400,7 +1399,7 @@ impl SettingsView {
         let level_cmd = self.commands.clone();
         let level_syncable = syncable.clone();
         let log_level_selector = ModeButtonGroup::new(
-            locale_group_id("settings-kernel-log-level"),
+            "settings-kernel-log-level",
             rust_i18n::t!("settings.kernel.log_level_label").into_owned(),
             [
                 ModeOption::new(
@@ -1661,7 +1660,7 @@ impl SettingsView {
         let mode_cmd = self.commands.clone();
         let mode_dns = dns.clone();
         let mode_selector = ModeButtonGroup::new(
-            locale_group_id("settings-dns-mode"),
+            "settings-dns-mode",
             rust_i18n::t!("settings.dns.mode_label").into_owned(),
             [
                 ModeOption::new("form", rust_i18n::t!("settings.dns.mode.form").into_owned()),
@@ -1691,7 +1690,7 @@ impl SettingsView {
             let enh_cmd = self.commands.clone();
             let enh_dns = dns.clone();
             let enhanced_selector = ModeButtonGroup::new(
-                locale_group_id("settings-dns-enhanced-mode"),
+                "settings-dns-enhanced-mode",
                 rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
                 [
                     ModeOption::new(

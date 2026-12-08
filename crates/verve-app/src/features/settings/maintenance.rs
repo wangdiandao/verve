@@ -28,9 +28,8 @@ use super::validators::{
 };
 use super::webdav_sheet::WebDavHistorySheet;
 use super::{
-    SettingsView, editorial_secure_field, editorial_text_field, locale_group_id,
-    setting_action_row, setting_choice_row, setting_switch_row, settings_section, tonal_banner,
-    validation_error_pill,
+    SettingsView, editorial_secure_field, editorial_text_field, setting_action_row,
+    setting_choice_row, setting_switch_row, settings_section, tonal_banner, validation_error_pill,
 };
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ConfirmDialogSpec, SideSheetSpec, open_update_dialog};
@@ -1632,7 +1631,7 @@ impl SettingsView {
 
         let retention_view = cx.weak_entity();
         let retention_selector = ModeButtonGroup::new(
-            locale_group_id("settings-log-retention"),
+            "settings-log-retention",
             rust_i18n::t!("settings.maintenance.logs_dirs.retention_label").into_owned(),
             LOG_RETENTION_PRESETS.iter().map(|&days| {
                 let label = if days == 0 {

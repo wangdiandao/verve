@@ -13,21 +13,20 @@ use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, App, AppContext, ClipboardItem, Context, Entity, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, px,
+    App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Button, ButtonVariant, ControlSize, IconButton, SemanticTone, Text, TextField,
+    Button, ButtonVariant, ControlSize, IconButton, SearchBar, SearchStyle, SemanticTone, Text,
     TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileSource, ProfileUsage};
 use verve_core::{DomainKind, OverrideTarget, ProfilesSlice, parse_deep_link_import_url};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, PageCanvas, SegmentedGroup,
-    theme_tokens,
+    DockDivider, EmptyCanvas, FloatingActionDock, PageCanvas, SegmentedGroup, theme_tokens,
 };
 
 pub use editor_sheet::{
@@ -771,76 +770,6 @@ impl Render for ProfilesView {
             .is_focused(window);
         let has_url_error = self.url_error.is_some();
 
-        // UPSTREAM(gpui-material): `gpui_material::SearchBar` is a trigger button opening a full
-        // overlay `SearchView` rather than an inline editable pill input bar, and `Button::loading`
-        // hardcodes a circular arc spinner instead of an M3 Expressive `LoadingIndicator`. We
-        // compose a transparent borderless `TextField::filled` inside a full-pill tonal container
-        // (`surface_container_high`) and pass `MorphLoader` as the Import button's leading element.
-        let transparent_override = TextFieldColorOverrides {
-            container: Some(gpui::transparent_black()),
-            indicator: Some(gpui::transparent_black()),
-            ..Default::default()
-        };
-        let mut url_field = TextField::filled(
-            "profiles-url-input",
-            rust_i18n::t!("profiles.import_bar.url_label").into_owned(),
-            &url_input,
-        )
-        .show_label(false)
-        .min_height(px(38.0))
-        .indicator_width(px(0.0), px(0.0))
-        .invalid(has_url_error)
-        .colors(TextFieldColors {
-            unfocused: transparent_override,
-            focused: transparent_override,
-            invalid: transparent_override,
-            disabled: transparent_override,
-            hovered_indicator: Some(gpui::transparent_black()),
-        });
-
-        if !url_input.read(cx).value().is_empty() {
-            let clear_label = rust_i18n::t!("profiles.import_bar.clear_btn").into_owned();
-            let weak_clear_click = cx.weak_entity();
-            let weak_clear_a11y = cx.weak_entity();
-            let clear_focus_click = url_input.read(cx).presentation().focus_handle().clone();
-            let clear_focus_a11y = clear_focus_click.clone();
-            url_field = url_field.trailing(
-                div()
-                    .flex_none()
-                    .capture_any_mouse_down(|event, window, _| {
-                        if event.button == MouseButton::Left {
-                            window.prevent_default();
-                        }
-                    })
-                    .child(
-                        gpui_base::Button::new("profiles-url-clear-btn")
-                            .accessibility_label(clear_label)
-                            .size(px(28.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(tokens.on_surface_variant)
-                            .hover(|style| style.bg(tokens.on_surface.opacity(0.08)))
-                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                                let _ = weak_clear_a11y.update(cx, |this, cx| {
-                                    this.set_remote_url_input("", window, cx);
-                                });
-                                clear_focus_a11y.focus(window, cx);
-                            })
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ = weak_clear_click.update(cx, |this, cx| {
-                                    this.set_remote_url_input("", window, cx);
-                                });
-                                clear_focus_click.focus(window, cx);
-                            })
-                            .child(symbol_icon(Symbol::CLOSE).size(px(18.0))),
-                    ),
-            );
-        }
-
         let paste_label = rust_i18n::t!("profiles.import_bar.paste_btn").into_owned();
         let weak_paste = cx.weak_entity();
         let paste_btn = Tooltip::plain(
@@ -867,18 +796,8 @@ impl Render for ProfilesView {
         )
         .size(ControlSize::Small)
         .variant(ButtonVariant::Filled)
-        .leading_icon(if self.importing_url {
-            MorphLoader::new(
-                "profiles-url-import-loader",
-                rust_i18n::t!("profiles.importing_toast").into_owned(),
-            )
-            .size(px(16.0))
-            .color(tokens.on_primary)
-            .into_any_element()
-        } else {
-            symbol_icon(Symbol::DOWNLOAD).into_any_element()
-        })
-        .disabled(self.importing_url)
+        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+        .loading(self.importing_url)
         .on_activate(move |window, cx| {
             let _ = weak_import.update(cx, |this, cx| {
                 this.submit_remote_url(window, cx);
@@ -895,32 +814,50 @@ impl Render for ProfilesView {
 
         let pill_bar = div()
             .w_full()
-            .pl(px(18.0))
-            .pr(px(8.0))
-            .py(px(4.0))
             .rounded_full()
-            .bg(if url_focused {
-                tokens.surface_container_highest
-            } else {
-                tokens.surface_container_high
-            })
             .when(has_url_error, |el| el.border_2().border_color(tokens.error))
-            .when(!has_url_error && url_focused, |el| {
-                el.border_2().border_color(tokens.primary)
-            })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
             .child(
-                div()
-                    .flex_none()
-                    .text_color(link_icon_color)
-                    .child(symbol_icon(Symbol::LINK).size(px(20.0))),
-            )
-            .child(div().flex_1().min_w_0().child(url_field))
-            .child(div().flex_none().child(paste_btn))
-            .child(div().flex_none().child(import_btn));
+                SearchBar::inline(
+                    "profiles-url-input",
+                    rust_i18n::t!("profiles.import_bar.url_label").into_owned(),
+                    &url_input,
+                )
+                .clear_button(true)
+                .style(SearchStyle {
+                    container: Some(if url_focused {
+                        tokens.surface_container_highest
+                    } else {
+                        tokens.surface_container_high
+                    }),
+                    input_colors: Some(TextFieldColors {
+                        focused: TextFieldColorOverrides {
+                            indicator: Some(if has_url_error {
+                                tokens.error
+                            } else {
+                                tokens.primary
+                            }),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .leading(
+                    div()
+                        .text_color(link_icon_color)
+                        .child(symbol_icon(Symbol::LINK).size(px(20.0))),
+                )
+                .input(move |field| field.invalid(has_url_error))
+                .trailing(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(paste_btn)
+                        .child(import_btn),
+                ),
+            );
 
         let mut import_section = div()
             .w_full()
@@ -1113,18 +1050,9 @@ impl Render for ProfilesView {
                 )
                 .size(ControlSize::Small)
                 .variant(ButtonVariant::Filled)
-                .leading_icon(if self.refreshing_all {
-                    MorphLoader::new(
-                        "profiles-update-all-loader",
-                        rust_i18n::t!("profiles.update_all_btn").into_owned(),
-                    )
-                    .size(px(16.0))
-                    .color(tokens.on_primary)
-                    .into_any_element()
-                } else {
-                    symbol_icon(Symbol::SYNC).into_any_element()
-                })
-                .disabled(!has_remote_profiles || self.refreshing_all)
+                .leading_icon(symbol_icon(Symbol::SYNC))
+                .loading(self.refreshing_all)
+                .disabled(!has_remote_profiles)
                 .on_activate(move |window, cx| {
                     let _ = weak_update_all.update(cx, |this, cx| {
                         this.refresh_all_remote_profiles(window, cx);

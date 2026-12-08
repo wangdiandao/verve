@@ -18,8 +18,8 @@ use gpui::{
 };
 use gpui_material::theme::CornerShape;
 use gpui_material::{
-    Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors, ControlBorder,
-    ControlShapes, ControlSize, SemanticTone,
+    Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors, ControlShapes,
+    ControlSize, SemanticTone,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
@@ -50,16 +50,10 @@ pub const TWO_COLUMN_BREAKPOINT_PX: f32 = 920.0;
 
 pub(super) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Applies Concept C borderless tonal pill styling (`0px` border, pill resting shape -> `14px`
+/// Applies Concept C borderless tonal pill styling (pill resting shape -> `14px`
 /// selected/pressed shape, tonal resting fill) to a `gpui_material::Chip`.
 pub(super) fn style_editorial_chip(chip: Chip, tokens: &ThemeTokens, resting_bg: Hsla) -> Chip {
-    // UPSTREAM(gpui-material): `Chip::filter`/`Chip::assist` with `.tonal(true)` still draws a
-    // 1px outline border and transparent idle container when unselected and not elevated.
     chip.tonal(true)
-        .border(ControlBorder {
-            width: px(0.0),
-            color: gpui::transparent_black(),
-        })
         .shapes(ControlShapes {
             resting: Some(CornerShape::Full),
             pressed: Some(CornerShape::uniform(14.0)),
@@ -71,14 +65,14 @@ pub(super) fn style_editorial_chip(chip: Chip, tokens: &ThemeTokens, resting_bg:
                 label: Some(tokens.on_surface),
                 leading: Some(tokens.on_surface_variant),
                 trailing: Some(tokens.on_surface_variant),
-                border: Some(gpui::transparent_black()),
+                ..Default::default()
             },
             selected: ChipStateColors {
                 container: Some(tokens.secondary_container),
                 label: Some(tokens.on_secondary_container),
                 leading: Some(tokens.on_secondary_container),
                 trailing: Some(tokens.on_secondary_container),
-                border: Some(gpui::transparent_black()),
+                ..Default::default()
             },
             ..Default::default()
         })

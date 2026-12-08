@@ -25,8 +25,8 @@ use super::validators::{
     validate_sysproxy_guard_interval_secs, validate_tun_mtu,
 };
 use super::{
-    SettingsView, editorial_multiline_field, editorial_text_field, locale_group_id,
-    setting_choice_row, setting_switch_row, settings_section, tonal_banner, validation_error_pill,
+    SettingsView, editorial_multiline_field, editorial_text_field, setting_choice_row,
+    setting_switch_row, settings_section, tonal_banner, validation_error_pill,
 };
 use crate::shell::ConfirmDialogSpec;
 use crate::shell::nav::symbol_icon;
@@ -1354,7 +1354,7 @@ impl SettingsView {
         let stack_tun = tun.clone();
         let stack_iface = local_iface.clone();
         let stack_selector = ModeButtonGroup::new(
-            locale_group_id("settings-tun-stack"),
+            "settings-tun-stack",
             rust_i18n::t!("settings.tun.stack_label").into_owned(),
             [
                 ModeOption::new(

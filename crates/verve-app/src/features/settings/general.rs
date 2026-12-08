@@ -30,8 +30,8 @@ use verve_ui_kit::{
 
 use super::validators::{normalize_optional_text, sync_single_input};
 use super::{
-    SettingsView, editorial_text_field, locale_group_id, setting_choice_row, setting_switch_row,
-    settings_section, tonal_banner, validation_error_pill,
+    SettingsView, editorial_text_field, setting_choice_row, setting_switch_row, settings_section,
+    tonal_banner, validation_error_pill,
 };
 use crate::shell::nav::{symbol_icon, symbol_icon_state};
 use crate::shell::shortcuts::HOTKEY_RECORDER_KEY_CONTEXT;
@@ -797,7 +797,7 @@ impl SettingsView {
 
         let mode_view = cx.weak_entity();
         let appearance_selector = ModeButtonGroup::new(
-            locale_group_id("settings-theme-mode"),
+            "settings-theme-mode",
             rust_i18n::t!("settings.appearance.theme_mode").into_owned(),
             [
                 ModeOption::new("light", rust_i18n::t!("settings.theme.light").into_owned()).icon(
@@ -1123,7 +1123,7 @@ impl SettingsView {
             crate::i18n::AppLocale::from_config_str(&syncable.locale).unwrap_or_default();
         let locale_commands = self.commands.clone();
         let locale_selector = ModeButtonGroup::new(
-            locale_group_id("settings-locale"),
+            "settings-locale",
             rust_i18n::t!("settings.general.language").into_owned(),
             [
                 ModeOption::new("zh-CN", rust_i18n::t!("settings.locale.zh_cn").into_owned()),

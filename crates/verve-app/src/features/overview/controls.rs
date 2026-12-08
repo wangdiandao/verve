@@ -132,13 +132,9 @@ impl OverviewView {
             ProxyMode::Direct => "direct",
         };
         let mode_commands = self.commands.clone();
-        // UPSTREAM(gpui-material): `ButtonGroup` caches shrink-wrapped width keyed on `id` and
-        // traps longer post-locale-switch labels in overflow; keying by active locale resets width.
-        let group_id = format!("overview-proxy-mode-{}", &*rust_i18n::locale());
-
         div().w_full().flex().justify_center().child(
             ModeButtonGroup::new(
-                group_id,
+                "overview-proxy-mode",
                 rust_i18n::t!("common.proxy_mode_label").into_owned(),
                 [
                     ModeOption::new("rule", rust_i18n::t!("mode.rule").into_owned()),
