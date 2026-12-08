@@ -140,7 +140,6 @@ impl OverviewView {
             rust_i18n::t!("overview.terminal_proxy.select_shell").into_owned(),
             shell_menu_items,
         )
-        .height(px(40.0))
         .menu_anchor(Anchor::BottomRight)
         .tooltip(terminal_cmd)
         .leading_content(split_leading)
@@ -213,7 +212,7 @@ impl OverviewView {
             "overview-floating-dock",
             rust_i18n::t!("overview.title").into_owned(),
         )
-        .bottom_offset(px(14.0))
+        .bottom_offset(px(20.0))
         .child(mode_btn)
         .child(DockDivider::new())
         .child(terminal_split)

@@ -46,6 +46,28 @@ pub(super) struct MaintenanceDirty {
     pub(super) webdav_interval_mins: bool,
 }
 
+impl MaintenanceDirty {
+    pub(super) const fn any_webdav(&self) -> bool {
+        self.webdav_url
+            || self.webdav_username
+            || self.webdav_password
+            || self.webdav_remote_dir
+            || self.webdav_passphrase
+            || self.webdav_interval_mins
+    }
+}
+
+fn format_webdav_pill_url(raw_url: &str) -> String {
+    let redacted = crate::features::profiles::redact_subscription_url(raw_url);
+    let mut chars = redacted.chars();
+    let prefix: String = chars.by_ref().take(30).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        redacted
+    }
+}
+
 pub(super) struct MaintenanceInputs {
     pub(super) local_backup_passphrase: Entity<TextFieldState>,
     pub(super) local_backup_path: Entity<TextFieldState>,
@@ -343,6 +365,7 @@ impl Render for LocalBackupSheet {
         let export_label =
             rust_i18n::t!("settings.maintenance.local_backup.export_btn").into_owned();
         let export_btn = Button::filled("settings-local-backup-export", export_label.clone())
+            .size(ControlSize::Small)
             .leading_icon(if busy {
                 MorphLoader::new("settings-local-backup-loader", export_label)
                     .size(px(16.0))
@@ -363,6 +386,7 @@ impl Render for LocalBackupSheet {
             "settings-local-backup-restore",
             rust_i18n::t!("settings.maintenance.local_backup.restore_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
         .disabled(busy)
         .on_activate(move |window, cx| {
@@ -511,6 +535,7 @@ impl Render for WebDavConfigSheet {
         let test_view = self.settings_view.clone();
         let test_label = rust_i18n::t!("settings.maintenance.webdav.test_btn").into_owned();
         let test_btn = Button::tonal("settings-webdav-test", test_label.clone())
+            .size(ControlSize::Small)
             .leading_icon(if testing {
                 MorphLoader::new("settings-webdav-test-loader", test_label)
                     .size(px(16.0))
@@ -528,6 +553,7 @@ impl Render for WebDavConfigSheet {
         let backup_view = self.settings_view.clone();
         let backup_label = rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned();
         let backup_btn = Button::tonal("settings-webdav-backup-now", backup_label.clone())
+            .size(ControlSize::Small)
             .leading_icon(if backing_up {
                 MorphLoader::new("settings-webdav-backup-loader", backup_label)
                     .size(px(16.0))
@@ -547,6 +573,7 @@ impl Render for WebDavConfigSheet {
             "settings-webdav-save",
             rust_i18n::t!("settings.maintenance.webdav.save_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::SAVE))
         .on_activate(move |window, cx| {
             save_view.update(cx, |this, cx| {
@@ -650,15 +677,89 @@ impl SettingsView {
         self.shell.open_sheet(spec, window, cx);
     }
 
+    /// Returns `true` when any WebDAV form field has unsaved edits.
+    pub fn is_webdav_dirty(&self) -> bool {
+        self.maintenance.dirty.any_webdav()
+    }
+
+    /// Reverts unsaved WebDAV form drafts back to the persisted settings and clears dirty flags.
+    pub fn discard_webdav_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.maintenance.clear_dirty();
+        self.maintenance.webdav_url_error = None;
+        self.maintenance.webdav_interval_error = None;
+        let settings = self.store.read(cx).settings().clone();
+        let webdav = &settings.local.webdav;
+        let interval_str = webdav
+            .auto_sync_interval_mins
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        if let Some(inputs) = self.maintenance.inputs.as_ref() {
+            sync_single_input(&inputs.webdav_url, false, &webdav.url, window, cx);
+            sync_single_input(&inputs.webdav_username, false, &webdav.username, window, cx);
+            sync_single_input(&inputs.webdav_password, false, &webdav.password, window, cx);
+            sync_single_input(
+                &inputs.webdav_remote_dir,
+                false,
+                &webdav.remote_dir,
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.webdav_passphrase,
+                false,
+                &webdav.backup_passphrase,
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.webdav_interval_mins,
+                false,
+                &interval_str,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     /// Opens the scoped `480px` [`WebDavConfigSheet`] drawer.
     pub fn open_webdav_config_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity();
+        let view_weak = view.downgrade();
+        let shell_guard = self.shell.clone();
         let sheet = cx.new(|cx| WebDavConfigSheet::new(view, cx));
         let spec = SideSheetSpec::new(
             rust_i18n::t!("settings.maintenance.webdav.title").into_owned(),
             sheet.into(),
         )
-        .width(px(480.0));
+        .width(px(480.0))
+        .before_close(move |window, cx| {
+            let dirty = view_weak
+                .read_with(cx, |settings, _| settings.is_webdav_dirty())
+                .unwrap_or(false);
+            if !dirty {
+                return true;
+            }
+            let view_discard = view_weak.clone();
+            let shell_close = shell_guard.clone();
+            shell_guard.open_confirm(
+                ConfirmDialogSpec::new(
+                    rust_i18n::t!("common.unsaved_changes.title").into_owned(),
+                    rust_i18n::t!("common.unsaved_changes.description").into_owned(),
+                    rust_i18n::t!("common.unsaved_changes.discard").into_owned(),
+                    move |window, cx| {
+                        let _ = view_discard.update(cx, |settings, cx| {
+                            settings.discard_webdav_drafts(window, cx);
+                        });
+                        shell_close.close_sheet(window, cx);
+                    },
+                )
+                .destructive(true),
+                window,
+                cx,
+            );
+            false
+        });
         self.shell.open_sheet(spec, window, cx);
     }
 
@@ -1531,8 +1632,14 @@ impl SettingsView {
                     )
                 } else if !webdav.url.trim().is_empty() {
                     Some(
-                        TonalPill::new(webdav.url.clone())
-                            .tone(TonalPillTone::Neutral)
+                        div()
+                            .max_w(px(220.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                TonalPill::new(format_webdav_pill_url(&webdav.url))
+                                    .tone(TonalPillTone::Neutral),
+                            )
                             .into_any_element(),
                     )
                 } else {
@@ -2026,7 +2133,7 @@ impl SettingsView {
         });
 
         let reset_row = setting_action_row(
-            rust_i18n::t!("settings.maintenance.updates_reset.reset_defaults_btn").into_owned(),
+            rust_i18n::t!("settings.maintenance.updates_reset.reset_defaults_title").into_owned(),
             None,
             reset_btn,
         );

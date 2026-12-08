@@ -7,7 +7,7 @@ use gpui::{
     ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::{Button, ControlSize, IconButton, IconToggleButton, SemanticTone};
+use gpui_material::{Button, ControlSize, IconButton, IconToggleButton, SemanticTone, Tooltip};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::CompileDiagnostic;
 use verve_core::config::DEFAULT_DNS_RAW_YAML;
@@ -185,43 +185,58 @@ impl Render for DnsYamlEditorSheet {
         });
 
         let wrap_view = cx.weak_entity();
-        let wrap_btn = IconToggleButton::standard(
-            "dns-yaml-word-wrap",
-            rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned(),
-            symbol_icon(Symbol::WRAP_TEXT),
-            self.soft_wrap,
-        )
-        .on_change(move |_, window, cx| {
-            let _ = wrap_view.update(cx, |this, cx| {
-                this.toggle_word_wrap(window, cx);
-            });
-        });
+        let wrap_label = rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned();
+        let wrap_btn = Tooltip::plain(
+            "dns-yaml-word-wrap-tooltip",
+            IconToggleButton::standard(
+                "dns-yaml-word-wrap",
+                wrap_label.clone(),
+                symbol_icon(Symbol::WRAP_TEXT),
+                self.soft_wrap,
+            )
+            .on_change(move |_, window, cx| {
+                let _ = wrap_view.update(cx, |this, cx| {
+                    this.toggle_word_wrap(window, cx);
+                });
+            }),
+            wrap_label,
+        );
 
         let search_editor = self.editor_state.clone();
-        let search_btn = IconButton::standard(
-            "dns-yaml-search",
-            rust_i18n::t!("profiles.workbench.search_btn").into_owned(),
-            symbol_icon(Symbol::SEARCH),
-        )
-        .on_activate(move |_, cx| {
-            search_editor.update(cx, |state, cx| {
-                state.open_search(false, cx);
-            });
-        });
+        let search_label = rust_i18n::t!("profiles.workbench.search_btn").into_owned();
+        let search_btn = Tooltip::plain(
+            "dns-yaml-search-tooltip",
+            IconButton::standard(
+                "dns-yaml-search",
+                search_label.clone(),
+                symbol_icon(Symbol::SEARCH),
+            )
+            .on_activate(move |_, cx| {
+                search_editor.update(cx, |state, cx| {
+                    state.open_search(false, cx);
+                });
+            }),
+            search_label,
+        );
 
         let copy_editor = self.editor_state.clone();
         let copy_commands = self.commands.clone();
-        let copy_btn = IconButton::standard(
-            "dns-yaml-copy",
-            rust_i18n::t!("profiles.workbench.copy_btn").into_owned(),
-            symbol_icon(Symbol::CONTENT_COPY),
-        )
-        .on_activate(move |_, cx| {
-            let text = copy_editor.read(cx).value().to_string();
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            copy_commands
-                .notify_info(rust_i18n::t!("profiles.workbench.copied_toast").into_owned());
-        });
+        let copy_label = rust_i18n::t!("profiles.workbench.copy_btn").into_owned();
+        let copy_btn = Tooltip::plain(
+            "dns-yaml-copy-tooltip",
+            IconButton::standard(
+                "dns-yaml-copy",
+                copy_label.clone(),
+                symbol_icon(Symbol::CONTENT_COPY),
+            )
+            .on_activate(move |_, cx| {
+                let text = copy_editor.read(cx).value().to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                copy_commands
+                    .notify_info(rust_i18n::t!("profiles.workbench.copied_toast").into_owned());
+            }),
+            copy_label,
+        );
 
         let toolbar = div()
             .w_full()
@@ -348,19 +363,24 @@ impl Render for ActiveRuntimePreviewSheet {
         let tokens = theme_tokens(cx);
 
         let wrap_view = cx.weak_entity();
-        let wrap_btn = IconToggleButton::standard(
-            "active-yaml-word-wrap",
-            rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned(),
-            symbol_icon(Symbol::WRAP_TEXT),
-            self.soft_wrap,
-        )
-        .on_change(move |_, window, cx| {
-            let _ = wrap_view.update(cx, |this, cx| {
-                this.soft_wrap = !this.soft_wrap;
-                set_soft_wrap(&this.editor_state, this.soft_wrap, window, cx);
-                cx.notify();
-            });
-        });
+        let wrap_label = rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned();
+        let wrap_btn = Tooltip::plain(
+            "active-yaml-word-wrap-tooltip",
+            IconToggleButton::standard(
+                "active-yaml-word-wrap",
+                wrap_label.clone(),
+                symbol_icon(Symbol::WRAP_TEXT),
+                self.soft_wrap,
+            )
+            .on_change(move |_, window, cx| {
+                let _ = wrap_view.update(cx, |this, cx| {
+                    this.soft_wrap = !this.soft_wrap;
+                    set_soft_wrap(&this.editor_state, this.soft_wrap, window, cx);
+                    cx.notify();
+                });
+            }),
+            wrap_label,
+        );
 
         let copy_editor = self.editor_state.clone();
         let copy_commands = self.commands.clone();

@@ -13,7 +13,7 @@ use gpui::{
 use gpui_material::theme::CornerShape;
 use gpui_material::{
     Banner, BannerColors, Button, Checkbox, CheckboxState, ControlSize, Icon, IconButton, IconName,
-    SemanticTone, Text,
+    SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::{DomainKind, UpdateCheckResult, UpdateStage};
@@ -337,12 +337,14 @@ impl UpdateDialogView {
                 let asset_name = latest
                     .and_then(|r| r.installer_asset.as_ref())
                     .map_or("Verve-setup.exe", |a| a.name.as_str());
+                let download_progress_aria =
+                    rust_i18n::t!("update_dialog.download_progress_aria").into_owned();
                 let (progress_bar, progress_text) = match total_bytes.filter(|&t| t > 0) {
                     Some(total) => {
                         let frac = (*downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32;
                         let pct = (frac * 100.0).round() as u32;
                         (
-                            WavyQuotaBar::new("verve-update-progress", "Download progress")
+                            WavyQuotaBar::new("verve-update-progress", download_progress_aria)
                                 .value(frac)
                                 .wave_speed(px(18.0)),
                             format!(
@@ -353,7 +355,7 @@ impl UpdateDialogView {
                         )
                     }
                     None => (
-                        WavyQuotaBar::new("verve-update-progress", "Download progress")
+                        WavyQuotaBar::new("verve-update-progress", download_progress_aria)
                             .wave_speed(px(18.0)),
                         format_bytes(*downloaded_bytes),
                     ),
@@ -419,8 +421,11 @@ impl UpdateDialogView {
                     )
                     .child(
                         div().w_full().child(
-                            WavyQuotaBar::new("verve-update-verifying", "Verifying")
-                                .wave_speed(px(18.0)),
+                            WavyQuotaBar::new(
+                                "verve-update-verifying",
+                                rust_i18n::t!("update_dialog.verifying_aria").into_owned(),
+                            )
+                            .wave_speed(px(18.0)),
                         ),
                     )
                     .into_any_element(),
@@ -531,15 +536,20 @@ impl Render for UpdateDialogView {
             .and_then(format_iso_date);
 
         let close_view = cx.weak_entity();
-        let close_btn = IconButton::new(
-            "verve-update-dialog-close",
-            rust_i18n::t!("update_dialog.close_label").into_owned(),
-            Icon::new(IconName::Close),
-        )
-        .size(ControlSize::Small)
-        .on_activate(move |window, cx| {
-            let _ = close_view.update(cx, |this, cx| this.remind_later(window, cx));
-        });
+        let close_label = rust_i18n::t!("update_dialog.close_label").into_owned();
+        let close_btn = Tooltip::plain(
+            "verve-update-dialog-close-tooltip",
+            IconButton::new(
+                "verve-update-dialog-close",
+                close_label.clone(),
+                Icon::new(IconName::Close),
+            )
+            .size(ControlSize::Small)
+            .on_activate(move |window, cx| {
+                let _ = close_view.update(cx, |this, cx| this.remind_later(window, cx));
+            }),
+            close_label,
+        );
 
         let mut meta_row = div()
             .flex()
@@ -620,6 +630,7 @@ impl Render for UpdateDialogView {
         let buttons_row = match &update_state.stage {
             UpdateStage::Downloading { .. } | UpdateStage::Verifying => {
                 let cancel_view = cx.weak_entity();
+                let is_verifying = matches!(update_state.stage, UpdateStage::Verifying);
                 div()
                     .w_full()
                     .flex()
@@ -633,6 +644,7 @@ impl Render for UpdateDialogView {
                             rust_i18n::t!("update_dialog.cancel_download").into_owned(),
                         )
                         .size(ControlSize::Small)
+                        .disabled(is_verifying)
                         .on_activate(move |_, cx| {
                             let _ = cancel_view.update(cx, |this, _| this.cancel_download());
                         }),

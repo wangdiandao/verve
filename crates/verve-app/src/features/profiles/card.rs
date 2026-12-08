@@ -150,8 +150,8 @@ impl ProfilesView {
             );
         }
 
-        let header_activate_cmd = self.commands.clone();
-        let header_activate_id = entry.id.clone();
+        let row_activate_cmd = self.commands.clone();
+        let row_activate_id = entry.id.clone();
 
         let title_block = div()
             .id(("profile-card-header", idx))
@@ -161,11 +161,6 @@ impl ProfilesView {
             .flex_row()
             .items_center()
             .gap(px(14.0))
-            .when(!is_active, |el| {
-                el.cursor_pointer().on_click(move |_, _, _| {
-                    header_activate_cmd.activate_profile(header_activate_id.clone());
-                })
-            })
             .child(leading_badge)
             .child(
                 div()
@@ -205,11 +200,15 @@ impl ProfilesView {
         // Trailing action cluster: Activate (inactive), Refresh (remote w/ MorphLoader),
         // Overrides workbench, Edit Metadata, and `⋯` overflow menu.
         let mut actions = div()
+            .id(("profile-card-actions", idx))
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(4.0))
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            });
 
         if !is_active {
             let activate_cmd = self.commands.clone();
@@ -463,18 +462,23 @@ impl ProfilesView {
             );
         }
 
+        let more_label = rust_i18n::t!("profiles.more_actions_btn").into_owned();
         let overflow_menu = Menu::new(
             SharedString::from(format!("profile-more-menu-{idx}")),
             IconButton::new(
                 ("profile-more-btn", idx),
-                rust_i18n::t!("profiles.more_actions_btn").into_owned(),
+                more_label.clone(),
                 symbol_icon(Symbol::MORE_HORIZ),
             )
             .size(ControlSize::ExtraSmall),
             overflow_items,
         )
         .appearance(editorial_menu_style());
-        actions = actions.child(overflow_menu);
+        actions = actions.child(Tooltip::plain(
+            ("profile-more-tip", idx),
+            overflow_menu,
+            more_label,
+        ));
 
         let top_row = div()
             .w_full()
@@ -549,7 +553,11 @@ impl ProfilesView {
             .id(SharedString::from(format!("profile-card-{}", entry.id)))
             .aria_label(entry.name.clone())
             .selected(is_active)
-            .clickable(!is_active)
+            .when(!is_active, |row| {
+                row.on_click(move |_, _| {
+                    row_activate_cmd.activate_profile(row_activate_id.clone());
+                })
+            })
             .padding_x(px(20.0))
             .padding_y(px(16.0))
             .child(content)

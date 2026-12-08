@@ -23,7 +23,7 @@ use gpui_material::window_chrome::{
 };
 use gpui_material::{
     Banner, BannerColors, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar,
-    SnackbarHost, Text,
+    SnackbarHost, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
@@ -770,8 +770,8 @@ impl AppShell {
             let pill = div()
                 .id("verve-nav-active-pill")
                 .absolute()
-                .top(px(4.0))
-                .bottom(px(4.0))
+                .top(px(3.0))
+                .bottom(px(3.0))
                 .left(px(anim_x))
                 .w(px(anim_w))
                 .rounded_full()
@@ -792,7 +792,7 @@ impl AppShell {
             .flex_row()
             .items_center()
             .gap(px(2.0))
-            .p(px(4.0))
+            .p(px(3.0))
             .rounded_full()
             .bg(tokens.surface_container_high)
             .child(track_measure_canvas)
@@ -811,7 +811,7 @@ impl AppShell {
             let first_focus = self.nav_tab_focus[0].clone();
             let last_focus = self.nav_tab_focus[4].clone();
             let a11y_focus = tab_focus.clone();
-            let icon = route.icon_for_state(active).size(px(18.0));
+            let icon = route.icon_for_state(active).size(px(16.0));
 
             let fg = if active {
                 tokens.on_primary_container
@@ -871,14 +871,14 @@ impl AppShell {
                 .track_focus(&tab_focus)
                 .relative()
                 .h(px(34.0))
-                .px(if compact { px(11.0) } else { px(12.0) })
+                .px(if compact { px(10.0) } else { px(8.0) })
                 .rounded_full()
                 .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .cursor_pointer()
                 .bg(resting_bg)
                 .text_color(fg)
@@ -921,7 +921,7 @@ impl AppShell {
                 .child(icon)
                 .when(!compact, |btn| {
                     btn.child(
-                        Text::label_large(label)
+                        Text::label_medium(label.clone())
                             .emphasized(active)
                             .color_override(fg),
                     )
@@ -930,7 +930,18 @@ impl AppShell {
             #[cfg(any(test, feature = "test-support"))]
             let item = item.test_support();
 
-            track = track.child(item);
+            let nav_item = if compact {
+                Tooltip::plain(
+                    SharedString::from(format!("verve-nav-{}-tooltip", desc.id)),
+                    item,
+                    label,
+                )
+                .into_any_element()
+            } else {
+                item.into_any_element()
+            };
+
+            track = track.child(nav_item);
         }
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1033,15 +1044,30 @@ impl AppShell {
             .items_center()
             .justify_center()
             .when(compact, |row| row.min_w(px(20.0)))
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(div().size(px(8.0)).rounded_full().flex_none().bg(dot_color))
             .when(!compact, |row| {
                 row.child(
-                    Text::label_large(health_label.clone())
+                    Text::label_medium(health_label.clone())
                         .emphasized(true)
                         .color_override(tokens.on_secondary_container),
                 )
             });
+
+        let is_starting = matches!(health_state, KernelHealthState::Starting);
+        let action_hint = if is_starting {
+            None
+        } else if running {
+            Some(rust_i18n::t!("shell.health.click_to_restart").into_owned())
+        } else {
+            Some(rust_i18n::t!("shell.health.click_to_start").into_owned())
+        };
+        let split_tooltip = match (resolve_health_tooltip(runtime), action_hint) {
+            (Some(detail), Some(hint)) => Some(format!("{detail}\n{hint}")),
+            (Some(detail), None) => Some(detail),
+            (None, Some(hint)) => Some(hint),
+            (None, None) => None,
+        };
 
         let split = EditorialSplitButton::new(
             "verve-kernel-split-btn",
@@ -1050,8 +1076,12 @@ impl AppShell {
             menu_items,
         )
         .leading_content(leading_content)
-        .when_some(resolve_health_tooltip(runtime), |btn, tip| btn.tooltip(tip))
+        .disabled(is_starting)
+        .when_some(split_tooltip, |btn, tip| btn.tooltip(tip))
         .on_activate(move |_, _| {
+            if is_starting {
+                return;
+            }
             if running {
                 cmds_primary.restart_kernel();
             } else {
@@ -1076,17 +1106,7 @@ impl AppShell {
 
         let compact_nav = self.compact_nav || viewport_width < COMPACT_NAV_BREAKPOINT_PX;
         let compact_brand = self.compact_nav || viewport_width < COMPACT_BRAND_BREAKPOINT_PX;
-        // On Windows/Linux caption buttons occupy ~138px on the right, so collapse the split
-        // button label slightly earlier on wide English nav bars to prevent right-zone crowding
-        // while keeping the nav track mathematically centered.
-        let split_breakpoint = if !platform.uses_traffic_lights()
-            && crate::i18n::current_locale() == crate::i18n::AppLocale::EnUs
-        {
-            1140.0
-        } else {
-            COMPACT_SPLIT_BREAKPOINT_PX
-        };
-        let compact_split = viewport_width < split_breakpoint;
+        let compact_split = viewport_width < COMPACT_SPLIT_BREAKPOINT_PX;
 
         // `TitleBar::leading` adds 8px leading padding when no macOS traffic-light inset is shown,
         // so 10px here preserves the 18px editorial brand margin on Windows/Linux.
@@ -1116,7 +1136,6 @@ impl AppShell {
             .flex()
             .flex_row()
             .items_center()
-            .pr(px(6.0))
             .child(self.render_kernel_split_button(runtime, compact_split, cx));
 
         TitleBar::new("verve-top-nav")
