@@ -125,34 +125,7 @@ pub fn redact_subscription_host(url: &str) -> String {
 /// subscription URL while keeping scheme, host, and path recognizable for detail inspection.
 #[must_use]
 pub fn redact_subscription_url(url: &str) -> String {
-    let trimmed = url.trim();
-    let (scheme_prefix, rest) = match trimmed.split_once("://") {
-        Some((scheme, rest)) => (format!("{scheme}://"), rest),
-        None => (String::new(), trimmed),
-    };
-    let (before_query, had_query_or_frag) = match rest.split_once(['?', '#']) {
-        Some((head, _)) => (head, true),
-        None => (rest, false),
-    };
-    let (authority, path) = match before_query.split_once('/') {
-        Some((auth, path)) => (auth, Some(path)),
-        None => (before_query, None),
-    };
-    let host_part = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    if host_part.is_empty() {
-        return "***".to_owned();
-    }
-    let mut out = format!("{scheme_prefix}{host_part}");
-    if let Some(path) = path.filter(|p| !p.is_empty()) {
-        out.push('/');
-        out.push_str(path);
-    }
-    if had_query_or_frag {
-        out.push_str("?***");
-    }
-    out
+    verve_ui_kit::redact_url(url)
 }
 
 /// Computes the clamped traffic quota usage fraction in `0.0..=1.0`.

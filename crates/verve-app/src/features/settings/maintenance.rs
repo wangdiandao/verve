@@ -58,7 +58,7 @@ impl MaintenanceDirty {
 }
 
 fn format_webdav_pill_url(raw_url: &str) -> String {
-    let redacted = crate::features::profiles::redact_subscription_url(raw_url);
+    let redacted = verve_ui_kit::redact_url(raw_url);
     let mut chars = redacted.chars();
     let prefix: String = chars.by_ref().take(30).collect();
     if chars.next().is_some() {

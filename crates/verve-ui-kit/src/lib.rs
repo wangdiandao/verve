@@ -25,7 +25,7 @@ pub use editorial::{
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
     format_elapsed_compact_shared, format_throughput_bps, format_throughput_bps_shared,
-    format_unix_date, format_unix_datetime, format_unix_time_hms_ms, write_bytes,
+    format_unix_date, format_unix_datetime, format_unix_time_hms_ms, redact_url, write_bytes,
     write_elapsed_compact, write_throughput_bps,
 };
 pub use gpui_base::ScrollbarHandle;
