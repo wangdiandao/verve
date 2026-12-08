@@ -2,17 +2,17 @@
 //! connection using Concept C [`SegmentedGroup`] containment and tonal route-chain pills.
 
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Window, div, px,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, SemanticTone, Text};
+use gpui_material::{Button, ButtonVariant, ControlSize, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone,
-    format_bytes, format_elapsed_compact, format_throughput_bps, format_unix_time_hms_ms,
-    mono_font_family, theme_tokens,
+    OverlayScrollbar, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill,
+    TonalPillTone, format_bytes, format_elapsed_compact, format_throughput_bps,
+    format_unix_time_hms_ms, mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, UiStore};
@@ -57,6 +57,7 @@ pub struct ConnectionDetailSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     shell: ShellHandle,
+    scroll: ScrollHandle,
 }
 
 impl ConnectionDetailSheet {
@@ -85,6 +86,7 @@ impl ConnectionDetailSheet {
             store,
             commands,
             shell,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -139,21 +141,32 @@ fn detail_kv_row(
     label: String,
     value: String,
     mono: Option<&SharedString>,
-    tokens: &ThemeTokens,
+    _tokens: &ThemeTokens,
 ) -> SegmentedRow {
     let value_el = if let Some(font) = mono {
         div()
             .w_full()
-            .font_family(font.clone())
-            .text_size(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(tokens.on_surface)
-            .child(value)
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                Text::body_small(value)
+                    .emphasized(true)
+                    .font_family(font.clone())
+                    .wrap()
+                    .color(ColorRole::OnSurface),
+            )
             .into_any_element()
     } else {
-        Text::body_medium(value)
-            .emphasized(true)
-            .color(ColorRole::OnSurface)
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                Text::body_medium(value)
+                    .emphasized(true)
+                    .wrap()
+                    .color(ColorRole::OnSurface),
+            )
             .into_any_element()
     };
 
@@ -163,6 +176,7 @@ fn detail_kv_row(
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -418,6 +432,7 @@ impl Render for ConnectionDetailSheet {
             "activity-detail-add-quick-rule",
             rust_i18n::t!("activity.connections.detail_add_rule").into_owned(),
         )
+        .size(ControlSize::Small)
         .variant(ButtonVariant::Filled)
         .leading_icon(symbol_icon(Symbol::ADD_CIRCLE))
         .on_activate(move |window, cx| {
@@ -434,6 +449,7 @@ impl Render for ConnectionDetailSheet {
                     "activity-detail-close-connection",
                     rust_i18n::t!("activity.connections.detail_close").into_owned(),
                 )
+                .size(ControlSize::Small)
                 .variant(ButtonVariant::FilledTonal)
                 .tone(SemanticTone::Danger)
                 .leading_icon(symbol_icon(Symbol::CLOSE))
@@ -448,15 +464,32 @@ impl Render for ConnectionDetailSheet {
 
         div()
             .id("connection-detail-sheet")
-            .w_full()
+            .size_full()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(12.0))
             .child(
-                SheetBody::new()
-                    .child(identity_section)
-                    .child(routing_section)
-                    .child(traffic_section),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("connection-detail-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                SheetBody::new()
+                                    .child(identity_section)
+                                    .child(routing_section)
+                                    .child(traffic_section),
+                            ),
+                    )
+                    .child(
+                        OverlayScrollbar::vertical(&self.scroll).id("connection-detail-scrollbar"),
+                    ),
             )
             .child(footer)
     }

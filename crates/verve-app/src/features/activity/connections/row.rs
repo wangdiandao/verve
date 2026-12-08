@@ -1,5 +1,5 @@
 //! Borderless Material 3 Expressive table header and row renderer for active and closed
-//! connections, with responsive hiding of secondary columns (`Process` / `Duration`) below 900px.
+//! connections, with responsive hiding of secondary columns (`Process` / `Duration`) below 960px.
 
 use std::collections::VecDeque;
 use std::sync::Arc;

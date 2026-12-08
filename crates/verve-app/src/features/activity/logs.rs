@@ -15,8 +15,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::Revision;
 use verve_core::kernel::{LogEntry, LogLevel};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
-    TonalPill, TonalPillTone, format_unix_time_hms_ms, mono_font_family,
+    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, OverlayScrollbar,
+    ThemeTokens, TonalPill, TonalPillTone, format_unix_time_hms_ms, mono_font_family,
 };
 
 use crate::bridge::CommandDispatcher;
@@ -28,6 +28,8 @@ use super::{
 };
 
 const LOG_ROW_HEIGHT_PX: f32 = 40.0;
+const COMPACT_DOCK_WIDTH_PX: f32 = 840.0;
+const MEDIUM_DOCK_WIDTH_PX: f32 = 940.0;
 
 /// Severity level filter for the live kernel log stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -479,6 +481,7 @@ pub(crate) fn render_logs_tab(
         let row_commands = view.commands.clone();
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -505,6 +508,10 @@ pub(crate) fn render_logs_tab(
                 .track_scroll(&view.logs_state.list_scroll)
                 .size_full(),
             )
+            .child(
+                OverlayScrollbar::vertical(&view.logs_state.list_scroll)
+                    .id("activity-logs-scrollbar"),
+            )
             .into_any_element()
     };
 
@@ -530,12 +537,20 @@ pub(crate) fn render_logs_tab(
         .into_any_element();
 
     // 3. Contextual bottom FloatingActionDock
+    let viewport_width = f32::from(window.viewport_size().width);
+    let search_width = if viewport_width < COMPACT_DOCK_WIDTH_PX {
+        px(108.0)
+    } else if viewport_width < MEDIUM_DOCK_WIDTH_PX {
+        px(132.0)
+    } else {
+        px(156.0)
+    };
     let search_pill = render_dock_search_pill(
         "activity-logs-search",
         rust_i18n::t!("activity.logs.search_label").into_owned(),
         rust_i18n::t!("activity.logs.clear_search").into_owned(),
         &search_state,
-        px(156.0),
+        search_width,
         tokens,
     );
 
@@ -649,7 +664,7 @@ pub(crate) fn render_logs_tab(
         "activity-logs-dock",
         rust_i18n::t!("activity.tab.logs").into_owned(),
     )
-    .bottom_offset(px(18.0))
+    .bottom_offset(px(20.0))
     .child(search_pill)
     .child(level_group)
     .child(DockDivider::new())

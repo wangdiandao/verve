@@ -14,7 +14,9 @@ use gpui::{
 };
 use gpui_material::foundation::{animate, current_material_theme};
 use gpui_material::theme::{MotionKind, MotionSpeed};
-use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, Text};
+use gpui_material::{
+    Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, Text, Tooltip,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::ProxiesSlice;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
@@ -259,9 +261,10 @@ impl ProxiesView {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div().flex_none().child(
+                        div().flex_shrink(1.0).min_w_0().max_w(px(220.0)).child(
                             Text::title_medium(group_name.clone())
                                 .emphasized(true)
+                                .truncate_to_container()
                                 .color_override(title_fg),
                         ),
                     )
@@ -349,18 +352,23 @@ impl ProxiesView {
 
         let locate_view = cx.weak_entity();
         let locate_group = group_name.clone();
-        let locate_btn = IconButton::new(
-            SharedString::from(format!("proxy-group-locate-{group_idx}")),
-            rust_i18n::t!("proxies.locate_tooltip").into_owned(),
-            symbol_icon(Symbol::MY_LOCATION),
-        )
-        .size(ControlSize::ExtraSmall)
-        .disabled(active_now.is_none())
-        .on_activate(move |window, cx| {
-            let _ = locate_view.update(cx, |this, cx| {
-                this.locate_selected_node(&locate_group, window, cx);
-            });
-        });
+        let locate_tooltip = rust_i18n::t!("proxies.locate_tooltip").into_owned();
+        let locate_btn = Tooltip::plain(
+            SharedString::from(format!("proxy-group-locate-{group_idx}-tip")),
+            IconButton::new(
+                SharedString::from(format!("proxy-group-locate-{group_idx}")),
+                locate_tooltip.clone(),
+                symbol_icon(Symbol::MY_LOCATION),
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(active_now.is_none())
+            .on_activate(move |window, cx| {
+                let _ = locate_view.update(cx, |this, cx| {
+                    this.locate_selected_node(&locate_group, window, cx);
+                });
+            }),
+            locate_tooltip,
+        );
 
         let group_test_cmd = self.commands.clone();
         let group_test_name = group_name.clone();
@@ -375,53 +383,63 @@ impl ProxiesView {
         } else {
             symbol_icon(Symbol::SPEED).into_any_element()
         };
-        let group_test_btn = IconButton::tonal(
-            SharedString::from(format!("proxy-group-test-{group_idx}")),
+        let group_test_btn = Tooltip::plain(
+            SharedString::from(format!("proxy-group-test-{group_idx}-tip")),
+            IconButton::tonal(
+                SharedString::from(format!("proxy-group-test-{group_idx}")),
+                test_tooltip.clone(),
+                test_icon,
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(group_under_test)
+            .on_activate(move |_, _| {
+                group_test_cmd.test_group_delay(
+                    group_test_name.clone(),
+                    group_test_url.clone(),
+                    delay_timeout,
+                );
+                group_test_cmd.notify_info(
+                    rust_i18n::t!(
+                        "proxies.testing_group_toast",
+                        group = group_test_name.as_str()
+                    )
+                    .into_owned(),
+                );
+            }),
             test_tooltip,
-            test_icon,
-        )
-        .size(ControlSize::ExtraSmall)
-        .disabled(group_under_test)
-        .on_activate(move |_, _| {
-            group_test_cmd.test_group_delay(
-                group_test_name.clone(),
-                group_test_url.clone(),
-                delay_timeout,
-            );
-            group_test_cmd.notify_info(
-                rust_i18n::t!(
-                    "proxies.testing_group_toast",
-                    group = group_test_name.as_str()
-                )
-                .into_owned(),
-            );
-        });
+        );
 
         let unfix_btn = fixed_node.as_ref().map(|_| {
             let unfix_cmd = self.commands.clone();
             let unfix_group = group_name.clone();
-            IconButton::tonal(
-                SharedString::from(format!("proxy-group-unfix-{group_idx}")),
-                rust_i18n::t!("proxies.unfix_tooltip", group = group_name.as_str()).into_owned(),
-                symbol_icon(Symbol::UNDO),
+            let unfix_tooltip =
+                rust_i18n::t!("proxies.unfix_tooltip", group = group_name.as_str()).into_owned();
+            Tooltip::plain(
+                SharedString::from(format!("proxy-group-unfix-{group_idx}-tip")),
+                IconButton::tonal(
+                    SharedString::from(format!("proxy-group-unfix-{group_idx}")),
+                    unfix_tooltip.clone(),
+                    symbol_icon(Symbol::UNDO),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    // Only confirm once the kernel actually cleared the pin.
+                    let commands = unfix_cmd.clone();
+                    let group = unfix_group.clone();
+                    window
+                        .spawn(cx, async move |_| {
+                            match commands.request_unfix_proxy(group.clone()).await {
+                                Ok(()) => commands.notify_info(
+                                    rust_i18n::t!("proxies.unfix_toast", group = group.as_str())
+                                        .into_owned(),
+                                ),
+                                Err(err) => commands.notify_error(err.to_string()),
+                            }
+                        })
+                        .detach();
+                }),
+                unfix_tooltip,
             )
-            .size(ControlSize::ExtraSmall)
-            .on_activate(move |window, cx| {
-                // Only confirm once the kernel actually cleared the pin.
-                let commands = unfix_cmd.clone();
-                let group = unfix_group.clone();
-                window
-                    .spawn(cx, async move |_| {
-                        match commands.request_unfix_proxy(group.clone()).await {
-                            Ok(()) => commands.notify_info(
-                                rust_i18n::t!("proxies.unfix_toast", group = group.as_str())
-                                    .into_owned(),
-                            ),
-                            Err(err) => commands.notify_error(err.to_string()),
-                        }
-                    })
-                    .detach();
-            })
         });
 
         frame
@@ -612,8 +630,7 @@ impl ProxiesView {
                 .bg(bg)
                 .when(is_selectable, |c| {
                     c.cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg).rounded(px(20.0)))
-                        .active(|a| a.rounded(px(14.0)))
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(move |_, _, cx| {
                             let _ = select_view.update(cx, |this, cx| {
                                 this.clear_highlight(cx);
@@ -674,23 +691,33 @@ impl ProxiesView {
                         .justify_between()
                         .gap(px(6.0))
                         .child(meta_chips)
-                        .child(
-                            IconButton::new(
-                                SharedString::from(format!("proxy-probe-{group_idx}-{member_idx}")),
+                        .child({
+                            let probe_tooltip =
                                 rust_i18n::t!("proxies.probe_tooltip", node = member.as_str())
-                                    .into_owned(),
-                                symbol_icon(Symbol::SPEED),
+                                    .into_owned();
+                            Tooltip::plain(
+                                SharedString::from(format!(
+                                    "proxy-probe-{group_idx}-{member_idx}-tip"
+                                )),
+                                IconButton::new(
+                                    SharedString::from(format!(
+                                        "proxy-probe-{group_idx}-{member_idx}"
+                                    )),
+                                    probe_tooltip.clone(),
+                                    symbol_icon(Symbol::SPEED),
+                                )
+                                .size(ControlSize::ExtraSmall)
+                                .disabled(testing)
+                                .on_activate(move |_, _| {
+                                    probe_cmd.test_delay(
+                                        probe_node.clone(),
+                                        probe_url.clone(),
+                                        delay_timeout,
+                                    );
+                                }),
+                                probe_tooltip,
                             )
-                            .size(ControlSize::ExtraSmall)
-                            .disabled(testing)
-                            .on_activate(move |_, _| {
-                                probe_cmd.test_delay(
-                                    probe_node.clone(),
-                                    probe_url.clone(),
-                                    delay_timeout,
-                                );
-                            }),
-                        ),
+                        }),
                 );
             row = row.child(node_card);
         }

@@ -33,14 +33,14 @@ use gpui_material::theme::CornerShape;
 use gpui_material::{
     Badge, Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors,
     ControlShapes, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, TextField,
-    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
+    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyMode};
 use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, MorphLoader,
-    PageCanvas, editorial_menu_style, theme_tokens,
+    DisclosureReveal, DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption,
+    MorphLoader, OverlayScrollbar, PageCanvas, editorial_menu_style, theme_tokens,
 };
 
 use crate::bridge::proxy_groups::{find_global_proxy_group, is_global_mode_on_direct};
@@ -991,30 +991,38 @@ impl Render for ProxiesView {
             .clearable(true)
             .clear_label(rust_i18n::t!("proxies.clear_search").into_owned())
             .min_height(px(42.0));
-            top_strip = top_strip.child(div().w_full().child(search_field));
+            top_strip = top_strip.child(DisclosureReveal::new(
+                "proxies-search-reveal",
+                div().w_full().child(search_field),
+            ));
         }
 
         // Contextual bottom FloatingActionDock
         let search_toggle_view = cx.weak_entity();
-        let search_toggle_btn = if search_visible {
-            IconButton::tonal(
-                "proxies-dock-search",
-                rust_i18n::t!("proxies.search_label").into_owned(),
-                symbol_icon(Symbol::SEARCH),
-            )
-        } else {
-            IconButton::standard(
-                "proxies-dock-search",
-                rust_i18n::t!("proxies.search_label").into_owned(),
-                symbol_icon(Symbol::SEARCH),
-            )
-        }
-        .size(ControlSize::Small)
-        .on_activate(move |window, cx| {
-            let _ = search_toggle_view.update(cx, |this, cx| {
-                this.toggle_search_open(window, cx);
-            });
-        });
+        let search_toggle_label = rust_i18n::t!("proxies.search_label").into_owned();
+        let search_toggle_btn = Tooltip::plain(
+            "proxies-dock-search-tip",
+            if search_visible {
+                IconButton::tonal(
+                    "proxies-dock-search",
+                    search_toggle_label.clone(),
+                    symbol_icon(Symbol::SEARCH),
+                )
+            } else {
+                IconButton::standard(
+                    "proxies-dock-search",
+                    search_toggle_label.clone(),
+                    symbol_icon(Symbol::SEARCH),
+                )
+            }
+            .size(ControlSize::Small)
+            .on_activate(move |window, cx| {
+                let _ = search_toggle_view.update(cx, |this, cx| {
+                    this.toggle_search_open(window, cx);
+                });
+            }),
+            search_toggle_label,
+        );
 
         let any_testing = !proxies.delay_testing.is_empty();
         let test_all_commands = self.commands.clone();
@@ -1036,6 +1044,7 @@ impl Render for ProxiesView {
         )
         .size(ControlSize::Small)
         .leading_icon(test_all_icon)
+        .disabled(any_testing)
         .on_activate(move |_, _| {
             test_all_commands.test_all_groups_delay(test_all_url.clone(), delay_timeout);
             test_all_commands.notify_info(rust_i18n::t!("proxies.testing_all_toast").into_owned());
@@ -1085,29 +1094,39 @@ impl Render for ProxiesView {
             .map(|g| g.name.clone());
         let locate_view = cx.weak_entity();
         let locate_target_for_click = locate_target.clone();
-        let dock_locate_btn = IconButton::standard(
-            "proxies-dock-locate",
-            rust_i18n::t!("proxies.locate_tooltip").into_owned(),
-            symbol_icon(Symbol::MY_LOCATION),
-        )
-        .size(ControlSize::Small)
-        .disabled(locate_target.is_none())
-        .on_activate(move |window, cx| {
-            if let Some(target) = &locate_target_for_click {
-                let _ = locate_view.update(cx, |this, cx| {
-                    this.locate_selected_node(target, window, cx);
-                });
-            }
-        });
+        let dock_locate_label = rust_i18n::t!("proxies.locate_tooltip").into_owned();
+        let dock_locate_btn = Tooltip::plain(
+            "proxies-dock-locate-tip",
+            IconButton::standard(
+                "proxies-dock-locate",
+                dock_locate_label.clone(),
+                symbol_icon(Symbol::MY_LOCATION),
+            )
+            .size(ControlSize::Small)
+            .disabled(locate_target.is_none())
+            .on_activate(move |window, cx| {
+                if let Some(target) = &locate_target_for_click {
+                    let _ = locate_view.update(cx, |this, cx| {
+                        this.locate_selected_node(target, window, cx);
+                    });
+                }
+            }),
+            dock_locate_label,
+        );
 
         let refresh_commands = self.commands.clone();
-        let refresh_btn = IconButton::standard(
-            "proxies-refresh",
-            rust_i18n::t!("common.refresh").into_owned(),
-            symbol_icon(Symbol::REFRESH),
-        )
-        .size(ControlSize::Small)
-        .on_activate(move |_, _| refresh_commands.refresh_proxies());
+        let refresh_label = rust_i18n::t!("common.refresh").into_owned();
+        let refresh_btn = Tooltip::plain(
+            "proxies-refresh-tip",
+            IconButton::standard(
+                "proxies-refresh",
+                refresh_label.clone(),
+                symbol_icon(Symbol::REFRESH),
+            )
+            .size(ControlSize::Small)
+            .on_activate(move |_, _| refresh_commands.refresh_proxies()),
+            refresh_label,
+        );
 
         let provider_count = proxies.providers.len();
         let providers_view = cx.weak_entity();
@@ -1254,6 +1273,7 @@ impl Render for ProxiesView {
                     }
                 })
                 .child(list)
+                .child(OverlayScrollbar::vertical(&self.list_scroll).id("proxies-list-scrollbar"))
                 .child(list_spy_canvas)
                 .into_any_element()
         };

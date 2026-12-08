@@ -3,16 +3,17 @@
 
 use gpui::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, Text};
+use gpui_material::{Button, ButtonVariant, ControlSize, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, TonalPill,
-    TonalPillTone, mono_font_family, theme_tokens,
+    EmptyCanvas, MorphLoader, OverlayScrollbar, SegmentedGroup, SegmentedRow, SheetBody,
+    SheetFooter, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -50,6 +51,7 @@ pub struct QuickRuleSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     shell: ShellHandle,
+    scroll: ScrollHandle,
     candidates: Vec<QuickRuleCandidate>,
     selected_candidate: usize,
     selected_policy: String,
@@ -78,6 +80,7 @@ impl QuickRuleSheet {
             store,
             commands,
             shell,
+            scroll: ScrollHandle::new(),
             candidates,
             selected_candidate: 0,
             selected_policy: "DIRECT".to_owned(),
@@ -312,6 +315,7 @@ impl Render for QuickRuleSheet {
             "activity-quick-rule-cancel",
             rust_i18n::t!("common.cancel").into_owned(),
         )
+        .size(ControlSize::Small)
         .variant(ButtonVariant::Text)
         .on_activate(move |window, cx| {
             cancel_shell.close_sheet(window, cx);
@@ -322,13 +326,14 @@ impl Render for QuickRuleSheet {
             "activity-quick-rule-submit",
             rust_i18n::t!("activity.quick_rule.add_btn").into_owned(),
         )
+        .size(ControlSize::Small)
         .variant(ButtonVariant::Filled)
         .leading_icon(if self.submitting {
             MorphLoader::new(
                 "activity-quick-rule-submitting",
                 rust_i18n::t!("activity.quick_rule.add_btn").into_owned(),
             )
-            .size(px(18.0))
+            .size(px(16.0))
             .color(tokens.on_primary)
             .into_any_element()
         } else {
@@ -341,31 +346,46 @@ impl Render for QuickRuleSheet {
             });
         });
 
+        let body = SheetBody::new()
+            .child(candidates_section)
+            .child(policy_section)
+            .child(preview_section)
+            .when_some(self.error_message.clone(), |el, err| {
+                el.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .rounded(px(16.0))
+                        .bg(tokens.error_container)
+                        .child(
+                            Text::body_small(err)
+                                .wrap()
+                                .color(ColorRole::OnErrorContainer),
+                        ),
+                )
+            });
+
         div()
             .id("quick-rule-sheet")
-            .w_full()
+            .size_full()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(12.0))
             .child(
-                SheetBody::new()
-                    .child(candidates_section)
-                    .child(policy_section)
-                    .child(preview_section)
-                    .when_some(self.error_message.clone(), |el, err| {
-                        el.child(
-                            div()
-                                .px(px(14.0))
-                                .py(px(12.0))
-                                .rounded(px(16.0))
-                                .bg(tokens.error_container)
-                                .child(
-                                    Text::body_small(err)
-                                        .wrap()
-                                        .color(ColorRole::OnErrorContainer),
-                                ),
-                        )
-                    }),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("quick-rule-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(body),
+                    )
+                    .child(OverlayScrollbar::vertical(&self.scroll).id("quick-rule-scrollbar")),
             )
             .child(SheetFooter::new().child(cancel_btn).child(submit_btn))
     }
