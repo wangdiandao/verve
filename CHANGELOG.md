@@ -9,6 +9,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Enabled Mihomo `unified-delay` by default for new configurations (`SyncableConfig::default().unified_delay = true`) so measured latencies match Clash Verge Rev, Clash Party, and FlClash out of the box.
 - Lowered batch latency test concurrency from 32 to 12, added light launch staggering (25 ms per slot) across the opening wave, and added one automatic retry on timeout errors to reduce queue inflation and transient false timeouts on congested links.
 
+### UI & UX
+
+- Fixed the Overview memory pill always displaying `0 B` by acquiring a scoped `TelemetryKind::Memory` lease alongside `Traffic` in `OverviewView`, ignoring Mihomo's initial `0`-byte `/memory` warm-up frame, and showing `--` while the kernel is stopped or awaiting its first reading.
+
 ## 0.4.0 - 2026-12-08
 
 ### Core & Kernel

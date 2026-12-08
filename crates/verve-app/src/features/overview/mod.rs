@@ -204,19 +204,26 @@ pub struct OverviewView {
     pub(super) exit_ip: Option<ExitIpInfo>,
     pub(super) exit_ip_loading: bool,
     pub(super) exit_ip_error: Option<String>,
-    _telemetry_lease: UiTelemetryLease,
+    _traffic_lease: UiTelemetryLease,
+    _memory_lease: UiTelemetryLease,
     _store_sub: Subscription,
 }
 
 impl OverviewView {
-    /// Creates a new [`OverviewView`], acquiring a scoped `Traffic` [`UiTelemetryLease`].
+    /// Creates a new [`OverviewView`], acquiring scoped `Traffic` and `Memory` [`UiTelemetryLease`] guards.
     pub fn new(
         store: Entity<UiStore>,
         commands: CommandDispatcher,
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let telemetry_lease = store.read(cx).acquire_telemetry(TelemetryKind::Traffic);
+        let (traffic_lease, memory_lease) = {
+            let store_ref = store.read(cx);
+            (
+                store_ref.acquire_telemetry(TelemetryKind::Traffic),
+                store_ref.acquire_telemetry(TelemetryKind::Memory),
+            )
+        };
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(
                 ev.0,
@@ -248,7 +255,8 @@ impl OverviewView {
             exit_ip: None,
             exit_ip_loading: false,
             exit_ip_error: None,
-            _telemetry_lease: telemetry_lease,
+            _traffic_lease: traffic_lease,
+            _memory_lease: memory_lease,
             _store_sub: store_sub,
         }
     }

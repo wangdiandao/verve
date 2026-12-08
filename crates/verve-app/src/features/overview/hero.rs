@@ -161,13 +161,13 @@ impl OverviewView {
             None
         };
 
-        let ram_pill = TonalPill::new(
-            rust_i18n::t!(
-                "shell.telemetry.ram",
-                value = format_bytes(telemetry.memory_bytes)
-            )
-            .into_owned(),
-        );
+        let ram_value = if runtime.kernel_running && telemetry.memory_bytes > 0 {
+            format_bytes(telemetry.memory_bytes)
+        } else {
+            "--".to_owned()
+        };
+        let ram_pill =
+            TonalPill::new(rust_i18n::t!("shell.telemetry.ram", value = ram_value).into_owned());
 
         let mut right_hero_pills = div()
             .flex()
