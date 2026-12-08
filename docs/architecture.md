@@ -210,7 +210,7 @@ crates/verve-app/src/
 
 2. **Private local state**: Every `TextFieldState`, dropdown, search query, expand/collapse map, editor state, and form draft lives privately inside its owning feature `Entity`, automatically cleaned up when unmounted.
 3. **Hosted overlays (no `ActiveModal` enum)**: `AppShell` exposes two generic slots—`SideSheetHost` (details, forms, code editor) and `ConfirmDialogHost` (destructive confirmations). Features submit self-contained views via `ShellHandle::open_sheet(...)` without modifying any central enum.
-4. **RAII `TelemetryLease`**: Mounting a live view acquires a lease for its stream (`Traffic`, `Connections`, `Logs`); unmounting or closing the main window drops the lease and immediately stops the background WebSocket stream when refcount reaches zero.
+4. **RAII `TelemetryLease`**: Mounting a live view acquires a lease for its stream (`Traffic`, `Memory`, `Connections`, `Logs`); unmounting or closing the main window drops the lease and immediately stops the background WebSocket stream when refcount reaches zero.
 
 <a id="core-backend-subsystems"></a>
 

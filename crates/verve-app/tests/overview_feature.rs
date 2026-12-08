@@ -26,9 +26,9 @@ use verve_core::compiler::CompilerPipeline;
 use verve_core::config::{ConfigManager, ProfileEntry, ProfileSource, ProfileUsage};
 use verve_core::kernel::{
     ConfigDiagnostic, ControlEndpoint, DirectProcessSupervisor, KernelCapabilities, KernelError,
-    KernelSupervisor, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel, ProxyMode, ProxyNode,
-    ProxyTopology, RuleEntry, RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream,
-    TrafficSample,
+    KernelSupervisor, MemorySample, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel,
+    ProxyMode, ProxyNode, ProxyTopology, RuleEntry, RuleSnapshot, TelemetryEvent, TelemetryKind,
+    TelemetryStream, TrafficSample,
 };
 use verve_core::sys::InMemorySystemProxyBackend;
 use verve_core::{
@@ -143,6 +143,21 @@ impl ProxyKernel for OverviewTestKernel {
             });
             return Ok(Box::pin(futures_util::StreamExt::chain(
                 sample,
+                futures_util::stream::pending(),
+            )));
+        }
+        if kind == TelemetryKind::Memory {
+            // Simulate Mihomo's warm-up `0`-byte first frame, a live reading, and a subsequent
+            // `0`-byte reconnect frame that must not overwrite the live value.
+            let samples = futures_util::stream::iter([
+                Ok(TelemetryEvent::Memory(MemorySample { inuse_bytes: 0 })),
+                Ok(TelemetryEvent::Memory(MemorySample {
+                    inuse_bytes: 42 * 1024 * 1024,
+                })),
+                Ok(TelemetryEvent::Memory(MemorySample { inuse_bytes: 0 })),
+            ]);
+            return Ok(Box::pin(futures_util::StreamExt::chain(
+                samples,
                 futures_util::stream::pending(),
             )));
         }
@@ -451,8 +466,24 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     .expect("wide zh-CN draw must succeed");
     cx.run_until_parked();
 
-    // OverviewView holds the single active Traffic telemetry lease (AppShell does not hold one).
+    // OverviewView holds the single active Traffic + Memory telemetry leases (AppShell holds none).
     assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Memory), 1);
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "OverviewView receives non-zero memory telemetry and ignores 0-byte warm-up frames",
+        |cx| {
+            cx.read(|cx| {
+                wide_shell
+                    .read(cx)
+                    .store()
+                    .read(cx)
+                    .telemetry()
+                    .memory_bytes
+            }) == 42 * 1024 * 1024
+        },
+    );
 
     // Switch locale to en-US and redraw wide Overview.
     verve_app::i18n::apply_locale("en-US");
@@ -462,7 +493,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     })
     .expect("wide en-US draw must succeed");
 
-    // Navigate away from Overview to Profiles: OverviewView drops and releases its Traffic lease!
+    // Navigate away from Overview to Profiles: OverviewView drops and releases Traffic & Memory leases!
     cx.update_window(wide_window.into(), |_, window, cx| {
         wide_shell.update(cx, |s, cx| s.navigate(RouteId::Profiles, window, cx));
         let _ = window.draw(cx);
@@ -471,11 +502,14 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     wait_until(
         cx,
         Duration::from_secs(2),
-        "navigating away drops OverviewView Traffic lease",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 0,
+        "navigating away drops OverviewView Traffic & Memory leases",
+        |_| {
+            telemetry_hub.ref_count(TelemetryKind::Traffic) == 0
+                && telemetry_hub.ref_count(TelemetryKind::Memory) == 0
+        },
     );
 
-    // Navigate back to Overview: lease increments back to 1.
+    // Navigate back to Overview: both leases increment back to 1.
     cx.update_window(wide_window.into(), |_, window, cx| {
         wide_shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
         let _ = window.draw(cx);
@@ -484,8 +518,11 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     wait_until(
         cx,
         Duration::from_secs(2),
-        "navigating back re-acquires OverviewView Traffic lease",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 1,
+        "navigating back re-acquires OverviewView Traffic & Memory leases",
+        |_| {
+            telemetry_hub.ref_count(TelemetryKind::Traffic) == 1
+                && telemetry_hub.ref_count(TelemetryKind::Memory) == 1
+        },
     );
 
     // Release strong handle before closing window so GPUI drops AppShell + OverviewView cleanly.
@@ -497,8 +534,11 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     wait_until(
         cx,
         Duration::from_secs(2),
-        "closing wide window releases all Traffic leases",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 0,
+        "closing wide window releases all Traffic & Memory leases",
+        |_| {
+            telemetry_hub.ref_count(TelemetryKind::Traffic) == 0
+                && telemetry_hub.ref_count(TelemetryKind::Memory) == 0
+        },
     );
     assert!(
         wide_shell_ref
@@ -579,8 +619,11 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     wait_until(
         cx,
         Duration::from_secs(2),
-        "closing narrow window releases all Traffic leases",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 0,
+        "closing narrow window releases all Traffic & Memory leases",
+        |_| {
+            telemetry_hub.ref_count(TelemetryKind::Traffic) == 0
+                && telemetry_hub.ref_count(TelemetryKind::Memory) == 0
+        },
     );
     assert!(
         narrow_shell_ref
