@@ -223,6 +223,9 @@ enable_dns_settings: true
 default_latency_test: https://cp.cloudflare.com/generate_204
 default_latency_timeout: 100
 auto_close_connection: true
+enable_builtin_enhanced: true
+proxy_auto_config: false
+pac_file_content: "function FindProxyForURL(url, host) {{ return \"DIRECT\"; }}"
 webdav_url: https://dav.example.com/
 "##
         ),
