@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -23,7 +24,7 @@ use gpui_material::window_chrome::{
 };
 use gpui_material::{
     Banner, BannerColors, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar,
-    SnackbarHost, Text, Tooltip,
+    SnackbarHost, SnackbarId, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
@@ -67,6 +68,8 @@ const MAX_WINDOW_HEIGHT_PX: f32 = 2160.0;
 const COMPACT_NAV_BREAKPOINT_PX: f32 = 840.0;
 const COMPACT_BRAND_BREAKPOINT_PX: f32 = 900.0;
 const COMPACT_SPLIT_BREAKPOINT_PX: f32 = 960.0;
+const INFO_SNACKBAR_TIMEOUT: Duration = Duration::from_millis(2500);
+const ERROR_SNACKBAR_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct NavPillMetrics {
@@ -371,6 +374,7 @@ impl AppShell {
             }
             let mut pending: std::collections::VecDeque<ToastNotification> =
                 coalesce_toast_backlog(backlog).into();
+            let mut active_error_id: Option<SnackbarId> = None;
             loop {
                 let toast = match pending.pop_front() {
                     Some(toast) => toast,
@@ -379,14 +383,9 @@ impl AppShell {
                         Err(_) => break,
                     },
                 };
-                let tone = if toast.is_error {
-                    SemanticTone::Danger
-                } else {
-                    SemanticTone::Default
-                };
                 let updated = cx.update(|window, cx| {
                     let _ = snackbar_weak.update(cx, |host, cx| {
-                        host.push(Snackbar::new(toast.message).tone(tone), window, cx);
+                        dispatch_toast_snackbar(host, toast, &mut active_error_id, window, cx);
                     });
                 });
                 if updated.is_err() {
@@ -697,6 +696,11 @@ impl AppShell {
     /// Returns the scoped [`ModalDialogHost`] entity.
     pub fn modal_host(&self) -> &Entity<ModalDialogHost> {
         &self.modal_host
+    }
+
+    /// Returns the scoped [`SnackbarHost`] entity.
+    pub fn snackbar_host(&self) -> &Entity<SnackbarHost> {
+        &self.snackbar_host
     }
 
     /// Returns the underlying [`UiStore`] entity.
@@ -1293,6 +1297,40 @@ impl AppShell {
     }
 }
 
+fn dispatch_toast_snackbar(
+    host: &mut SnackbarHost,
+    toast: ToastNotification,
+    active_error_id: &mut Option<SnackbarId>,
+    window: &mut Window,
+    cx: &mut Context<SnackbarHost>,
+) {
+    let snackbar = if toast.is_error {
+        Snackbar::new(toast.message)
+            .tone(SemanticTone::Danger)
+            .timeout(Some(ERROR_SNACKBAR_TIMEOUT))
+    } else {
+        Snackbar::new(toast.message)
+            .tone(SemanticTone::Default)
+            .timeout(Some(INFO_SNACKBAR_TIMEOUT))
+    };
+
+    if toast.is_error {
+        host.clear_queue(cx);
+        let id = host.replace(snackbar, window, cx);
+        *active_error_id = Some(id);
+    } else if host
+        .current()
+        .is_some_and(|(id, _)| Some(id) == *active_error_id)
+    {
+        host.clear_queue(cx);
+        host.enqueue(snackbar, window, cx);
+    } else {
+        *active_error_id = None;
+        host.clear_queue(cx);
+        host.replace(snackbar, window, cx);
+    }
+}
+
 fn runtime_alert_key(runtime: &RuntimeSlice) -> Option<String> {
     let err = runtime
         .last_error
@@ -1492,5 +1530,217 @@ impl Render for AppShell {
             )
             .child(self.confirm_host.clone())
             .child(self.modal_host.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use gpui_material::MaterialRoot;
+    use verve_ui_kit::init_ui_kit;
+
+    fn toast(message: &str, is_error: bool) -> ToastNotification {
+        ToastNotification {
+            message: message.to_owned(),
+            is_error,
+        }
+    }
+
+    #[gpui::test]
+    fn dispatch_toast_snackbar_replaces_info_and_protects_active_error(cx: &mut TestAppContext) {
+        assert_eq!(INFO_SNACKBAR_TIMEOUT, Duration::from_millis(2500));
+        assert_eq!(ERROR_SNACKBAR_TIMEOUT, Duration::from_secs(5));
+
+        cx.update(|cx| {
+            let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+            init_ui_kit(light, cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let host_ref: Rc<RefCell<Option<Entity<SnackbarHost>>>> = Rc::new(RefCell::new(None));
+        let host_cap = Rc::clone(&host_ref);
+        let window = cx
+            .update(|cx| {
+                MaterialRoot::open_window(WindowOptions::default(), cx, move |_window, cx| {
+                    let host = cx.new(|_| SnackbarHost::default());
+                    *host_cap.borrow_mut() = Some(host.clone());
+                    host
+                })
+            })
+            .expect("open snackbar test window");
+        let host = host_ref.borrow().clone().expect("host captured");
+
+        let mut active_error_id: Option<SnackbarId> = None;
+
+        cx.update_window(window.into(), |_, window, cx| {
+            host.update(cx, |host, cx| {
+                // 1. Rapid info toasts immediately replace each other with pending_len() == 0.
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Saved 1", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Saved 2", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Saved 3", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Saved 3")
+                );
+                assert_eq!(host.pending_len(), 0);
+                assert!(active_error_id.is_none());
+
+                // 2. Error toast immediately replaces an active info toast and clears pending.
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Kernel error 1", true),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Kernel error 1")
+                );
+                assert_eq!(host.pending_len(), 0);
+                assert_eq!(host.current().map(|(id, _)| id), active_error_id);
+
+                // 3. Multiple info toasts behind an active error keep the error visible and
+                //    coalesce behind it to pending_len() == 1 (the latest info message).
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Queued info A", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Queued info B", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Kernel error 1")
+                );
+                assert_eq!(host.pending_len(), 1);
+
+                // A newer error toast replaces the active error and clears pending entries.
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Kernel error 2", true),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Kernel error 2")
+                );
+                assert_eq!(host.pending_len(), 0);
+                assert_eq!(host.current().map(|(id, _)| id), active_error_id);
+
+                // Queue multiple info toasts behind Kernel error 2 so only the latest survives.
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Stale info", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Latest info", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Kernel error 2")
+                );
+                assert_eq!(host.pending_len(), 1);
+
+                // 4. Dismissing the active error promotes the coalesced latest info toast, and
+                //    subsequent info toasts resume immediate replacement.
+                host.dismiss(window, cx);
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Latest info")
+                );
+                assert_eq!(host.pending_len(), 0);
+
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Immediate replacement", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Immediate replacement")
+                );
+                assert_eq!(host.pending_len(), 0);
+                assert!(active_error_id.is_none());
+
+                // 5. Dismissing an error toast with nothing queued clears active state cleanly so
+                //    subsequent info toasts also resume immediate replacement.
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Transient error", true),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert!(active_error_id.is_some());
+                host.dismiss(window, cx);
+                assert!(host.current().is_none());
+
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Post-dismiss info 1", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                dispatch_toast_snackbar(
+                    host,
+                    toast("Post-dismiss info 2", false),
+                    &mut active_error_id,
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    host.current().map(|(_, s)| s.message().as_ref()),
+                    Some("Post-dismiss info 2")
+                );
+                assert_eq!(host.pending_len(), 0);
+                assert!(active_error_id.is_none());
+            });
+        })
+        .unwrap();
+
+        cx.update_window(window.into(), |_, window, _| {
+            window.remove_window();
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 }
