@@ -1,23 +1,25 @@
-//! Overview feature slice: balanced two-column master control & active profile/outbound
-//! quick-switch cards, compact terminal proxy bar, above-the-fold GPU Canvas live traffic
-//! chart, and runtime status bar.
+//! Overview feature slice — Concept C ("Editorial Sanctuary") Material 3 Expressive UI:
+//! typographic Hero Moment on `surface`, borderless Wavy Activity Horizon, sculptural
+//! oversized `HeroTogglePill` takeover controls, centered `ModeButtonGroup`, 2-row
+//! `SegmentedGroup` containment (`24px`/`4px`), and contextual bottom `FloatingActionDock`.
 
-mod network_card;
-mod profile_card;
-mod status_bar;
+mod containment;
+mod controls;
+mod dock;
+mod hero;
 pub mod terminal_proxy;
-mod traffic_card;
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_material::theme::CornerShape;
 use gpui_material::{
-    Banner, Button, ButtonVariant, ControlSize, ExposedDropdownState, SemanticTone,
+    Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors, ControlShapes,
+    ControlSize, SemanticTone,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
@@ -25,7 +27,9 @@ use verve_core::{
     DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, RuntimeSlice, SettingsSlice,
     TelemetrySlice,
 };
-use verve_ui_kit::{ChartWindow, format_duration_hms, theme_tokens};
+use verve_ui_kit::{
+    ChartWindow, PageCanvas, ThemeTokens, format_duration_hms, format_throughput_bps,
+};
 
 pub use crate::features::profile_metrics::{
     ProfileExpiryStatus, QuotaSummary, compute_quota_summary, resolve_profile_expiry,
@@ -41,10 +45,38 @@ use crate::features::profile_metrics::current_unix_secs;
 use crate::shell::nav::{RouteId, symbol_icon};
 use crate::shell::sheet_host::ShellHandle;
 
-/// Viewport width threshold (in logical pixels) at which Overview switches to a two-column layout.
+/// Viewport width threshold (in logical pixels) at which Overview uses its wide desktop rhythm.
 pub const TWO_COLUMN_BREAKPOINT_PX: f32 = 920.0;
 
 pub(super) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Applies Concept C borderless tonal pill styling (pill resting shape -> `14px`
+/// selected/pressed shape, tonal resting fill) to a `gpui_material::Chip`.
+pub(super) fn style_editorial_chip(chip: Chip, tokens: &ThemeTokens, resting_bg: Hsla) -> Chip {
+    chip.tonal(true)
+        .shapes(ControlShapes {
+            resting: Some(CornerShape::Full),
+            pressed: Some(CornerShape::uniform(14.0)),
+            checked: Some(CornerShape::uniform(14.0)),
+        })
+        .colors(ChipColors {
+            enabled: ChipStateColors {
+                container: Some(resting_bg),
+                label: Some(tokens.on_surface),
+                leading: Some(tokens.on_surface_variant),
+                trailing: Some(tokens.on_surface_variant),
+                ..Default::default()
+            },
+            selected: ChipStateColors {
+                container: Some(tokens.secondary_container),
+                label: Some(tokens.on_secondary_container),
+                leading: Some(tokens.on_secondary_container),
+                trailing: Some(tokens.on_secondary_container),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+}
 
 /// Selects the primary visible proxy group for Overview quick-switching according to the active
 /// routing mode (matching Clash Verge Rev semantics).
@@ -83,10 +115,31 @@ pub fn format_kernel_uptime(
     }
 }
 
-/// Returns `true` when the Overview grid should render in its two-column desktop layout.
+/// Returns `true` when the Overview viewport width meets the wide desktop breakpoint.
 #[must_use]
 pub fn uses_two_column_layout(viewport_width_px: f32) -> bool {
     viewport_width_px >= TWO_COLUMN_BREAKPOINT_PX
+}
+
+/// Splits a formatted throughput string (e.g. `"16.8 MB/s"`, `"0 B/s"`) into its numeric value
+/// and unit suffix for Material 3 Display/Headline typographic hierarchy.
+#[must_use]
+pub fn split_throughput_value_unit(bps: u64) -> (String, String) {
+    let formatted = format_throughput_bps(bps);
+    match formatted.split_once(' ') {
+        Some((value, unit)) => (value.to_owned(), unit.to_owned()),
+        None => (formatted, String::new()),
+    }
+}
+
+/// Cycles the active routing mode in `Rule -> Global -> Direct -> Rule` order.
+#[must_use]
+pub const fn next_proxy_mode(mode: ProxyMode) -> ProxyMode {
+    match mode {
+        ProxyMode::Rule => ProxyMode::Global,
+        ProxyMode::Global => ProxyMode::Direct,
+        ProxyMode::Direct => ProxyMode::Rule,
+    }
 }
 
 pub(super) struct OverviewSnapshot<'a> {
@@ -132,7 +185,7 @@ pub fn format_exit_ip_summary(info: &ExitIpInfo) -> String {
     }
 }
 
-/// Vertical feature view for the Overview dashboard route.
+/// Editorial Sanctuary feature view for the Overview dashboard route.
 pub struct OverviewView {
     store: Entity<UiStore>,
     pub(super) commands: CommandDispatcher,
@@ -141,11 +194,8 @@ pub struct OverviewView {
     pub(super) terminal_shell: TerminalShell,
     pub(super) terminal_use_lan: bool,
     pub(super) detected_lan_ip: Option<String>,
+    pub(super) outbound_expanded: bool,
     scroll: ScrollHandle,
-    profile_dropdown: Option<Entity<ExposedDropdownState>>,
-    last_profile_display: Option<String>,
-    outbound_dropdown: Option<Entity<ExposedDropdownState>>,
-    last_outbound_display: Option<String>,
     pending_refresh_ids: HashSet<String>,
     pub(super) kernel_power_busy: bool,
     pub(super) kernel_restart_busy: bool,
@@ -188,11 +238,8 @@ impl OverviewView {
             terminal_shell: TerminalShell::default_for_platform(),
             terminal_use_lan: false,
             detected_lan_ip: detect_primary_lan_ipv4(),
+            outbound_expanded: false,
             scroll: ScrollHandle::new(),
-            profile_dropdown: None,
-            last_profile_display: None,
-            outbound_dropdown: None,
-            last_outbound_display: None,
             pending_refresh_ids: HashSet::new(),
             kernel_power_busy: false,
             kernel_restart_busy: false,
@@ -208,7 +255,7 @@ impl OverviewView {
 
     /// Returns `true` while `profile_id` has an in-flight subscription refresh.
     #[must_use]
-    pub fn is_profile_refreshing(&self, profile_id: &str, cx: &App) -> bool {
+    pub fn is_profile_refreshing(&self, profile_id: &str, cx: &gpui::App) -> bool {
         self.is_profile_refreshing_in_slice(profile_id, self.store.read(cx).profiles())
     }
 
@@ -509,58 +556,29 @@ impl OverviewView {
         self.chart_window
     }
 
-    pub(super) fn ensure_profile_dropdown(
-        &mut self,
-        current_label: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<ExposedDropdownState> {
-        if let Some(state) = &self.profile_dropdown {
-            if self.last_profile_display.as_deref() != Some(current_label) {
-                let next_label = current_label.to_owned();
-                state.update(cx, |dropdown, cx| {
-                    dropdown.set_value(next_label.clone(), window, cx);
-                });
-                self.last_profile_display = Some(next_label);
-            }
-            return state.clone();
+    /// Switches the traffic chart time window and triggers re-render.
+    pub fn set_chart_window(&mut self, chart_window: ChartWindow, cx: &mut Context<Self>) {
+        if self.chart_window != chart_window {
+            self.chart_window = chart_window;
+            cx.notify();
         }
-
-        let initial = current_label.to_owned();
-        let state = cx.new(|cx| ExposedDropdownState::new(initial.clone(), false, window, cx));
-        self.profile_dropdown = Some(state.clone());
-        self.last_profile_display = Some(initial);
-        state
     }
 
-    pub(super) fn ensure_outbound_dropdown(
-        &mut self,
-        current_label: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<ExposedDropdownState> {
-        if let Some(state) = &self.outbound_dropdown {
-            if self.last_outbound_display.as_deref() != Some(current_label) {
-                let next_label = current_label.to_owned();
-                state.update(cx, |dropdown, cx| {
-                    dropdown.set_value(next_label.clone(), window, cx);
-                });
-                self.last_outbound_display = Some(next_label);
-            }
-            return state.clone();
-        }
+    /// Returns `true` when the Active Exit Node inline quick-switch selector is expanded.
+    #[must_use]
+    pub const fn is_outbound_expanded(&self) -> bool {
+        self.outbound_expanded
+    }
 
-        let initial = current_label.to_owned();
-        let state = cx.new(|cx| ExposedDropdownState::new(initial.clone(), false, window, cx));
-        self.outbound_dropdown = Some(state.clone());
-        self.last_outbound_display = Some(initial);
-        state
+    /// Toggles expansion of the Active Exit Node inline quick-switch selector.
+    pub fn toggle_outbound_expanded(&mut self, cx: &mut Context<Self>) {
+        self.outbound_expanded = !self.outbound_expanded;
+        cx.notify();
     }
 }
 
 impl Render for OverviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
         let (runtime, profiles, proxies, telemetry, settings) = {
             let store = self.store.read(cx);
             (
@@ -573,7 +591,6 @@ impl Render for OverviewView {
         };
 
         let now_unix_secs = current_unix_secs();
-        let is_wide = uses_two_column_layout(f32::from(window.viewport_size().width));
         let snapshot = OverviewSnapshot {
             runtime: &runtime,
             profiles: &profiles,
@@ -581,35 +598,6 @@ impl Render for OverviewView {
             telemetry: &telemetry,
             settings: &settings,
             now_unix_secs,
-        };
-
-        let network_card = self.render_network_card(snapshot.runtime, snapshot.settings, cx);
-        let profile_outbound_card = self.render_profile_outbound_card(&snapshot, window, cx);
-        let traffic_card = self.render_traffic_card(snapshot.telemetry, cx);
-        let status_bar = self.render_status_bar(
-            snapshot.runtime,
-            snapshot.settings,
-            snapshot.now_unix_secs,
-            cx,
-        );
-
-        let top_grid = if is_wide {
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_stretch()
-                .gap(px(14.0))
-                .child(div().flex_1().min_w_0().child(network_card))
-                .child(div().flex_1().min_w_0().child(profile_outbound_card))
-        } else {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(network_card)
-                .child(profile_outbound_card)
         };
 
         let global_direct_banner = is_global_mode_on_direct(runtime.proxy_mode, &proxies.groups)
@@ -642,6 +630,11 @@ impl Render for OverviewView {
                 )
                 .title(rust_i18n::t!("safety.global_direct.title").into_owned())
                 .tone(SemanticTone::Warning)
+                .shape(CornerShape::Radii([20.0; 4]))
+                .colors(BannerColors {
+                    border: Some(gpui::transparent_black()),
+                    ..Default::default()
+                })
                 .icon(symbol_icon(Symbol::WARNING))
                 .actions_content(
                     div()
@@ -667,45 +660,43 @@ impl Render for OverviewView {
                 )
                 .title(rust_i18n::t!("safety.previous_revision.title").into_owned())
                 .tone(SemanticTone::Warning)
+                .shape(CornerShape::Radii([20.0; 4]))
+                .colors(BannerColors {
+                    border: Some(gpui::transparent_black()),
+                    ..Default::default()
+                })
                 .icon(symbol_icon(Symbol::HISTORY))
             });
 
-        div()
-            .id("overview-page")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(14.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.on_surface)
-                            .child(rust_i18n::t!("overview.title").into_owned()),
-                    )
-                    .when_some(runtime.kernel_pid, |row, pid| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(tokens.on_surface_variant)
-                                .child(rust_i18n::t!("overview.pid", pid = pid).into_owned()),
-                        )
-                    }),
-            )
+        let hero_section = self.render_hero_moment(&snapshot, cx);
+        let takeover_controls = self.render_takeover_controls(&snapshot, cx);
+        let mode_switcher = self.render_mode_switcher(snapshot.runtime);
+        let containment_list = self.render_containment_list(&snapshot, cx);
+        let floating_dock = self.render_floating_dock(&snapshot, window, cx);
+
+        let canvas = PageCanvas::new()
+            .padding_top(px(8.0))
+            .gap(px(12.0))
             .when_some(previous_revision_banner, |page, banner| page.child(banner))
             .when_some(global_direct_banner, |page, banner| page.child(banner))
-            .child(top_grid)
-            .child(traffic_card)
-            .child(status_bar)
+            .child(hero_section)
+            .child(takeover_controls)
+            .child(mode_switcher)
+            .child(containment_list);
+
+        div()
+            .id("overview-page")
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .id("overview-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(canvas),
+            )
+            .child(floating_dock)
     }
 }
 
@@ -787,5 +778,20 @@ mod tests {
         assert!(uses_two_column_layout(920.0));
         assert!(!uses_two_column_layout(919.9));
         assert!(!uses_two_column_layout(760.0));
+    }
+
+    #[test]
+    fn splits_throughput_and_cycles_proxy_modes() {
+        assert_eq!(
+            split_throughput_value_unit(0),
+            ("0".to_owned(), "B/s".to_owned())
+        );
+        assert_eq!(
+            split_throughput_value_unit(1_572_864),
+            ("1.5".to_owned(), "MB/s".to_owned())
+        );
+        assert_eq!(next_proxy_mode(ProxyMode::Rule), ProxyMode::Global);
+        assert_eq!(next_proxy_mode(ProxyMode::Global), ProxyMode::Direct);
+        assert_eq!(next_proxy_mode(ProxyMode::Direct), ProxyMode::Rule);
     }
 }

@@ -70,6 +70,7 @@ shell:
     dismiss: "Dismiss notice"
   telemetry:
     ram: "RAM %{value}"
+  kernel_more_actions: "More kernel actions"
   close_sheet: "Close panel"
 
 safety:
@@ -124,12 +125,9 @@ tray:
 
 overview:
   title: "Overview"
-  pid: "PID %{pid}"
   start_kernel: "Start Kernel"
   stop_kernel: "Stop Kernel"
   restart_kernel: "Restart"
-  network_card:
-    title: "Network & Mode"
   system_proxy:
     title: "System Proxy"
     requires_kernel: "Start the kernel to enable System Proxy"
@@ -139,12 +137,12 @@ overview:
   terminal_proxy:
     copy: "Copy"
     copied: "Copied %{shell} proxy command to clipboard"
+    select_shell: "Select terminal shell"
     host_loopback: "Loopback"
     host_lan: "LAN"
     switch_to_lan: "Switch proxy host to LAN IP (%{host})"
     switch_to_loopback: "Switch proxy host to loopback (%{host})"
   profile_card:
-    title: "Active Profile & Outbound"
     selector_label: "Active Profile"
     select_placeholder: "Select a profile"
     refresh_tooltip: "Refresh subscription"
@@ -157,14 +155,12 @@ overview:
     empty_title: "No active profile"
     open_profiles: "Open Profiles"
   outbound:
-    title: "Primary Outbound"
     all_proxies: "All Proxies"
     selector_label: "Outbound Node"
     probe_tooltip: "Test latency for %{node}"
     direct_mode: "Direct mode"
     empty_running: "No proxy groups"
   traffic_card:
-    title: "Live Traffic"
     window_label: "Traffic chart window"
     window_1m: "1m"
     window_5m: "5m"
@@ -371,7 +367,6 @@ profiles:
     line_only: "Line %{line}"
     test_run_btn: "Test run"
     test_run_tab: "Test run (%{count})"
-    no_test_run: "Test run shows what this override changes, using the configuration as it stands just before it. Nothing is saved."
     test_run_ok_toast: "Test run finished: %{count} top-level key(s) changed"
     test_run_error_toast: "Test run failed: %{error}"
     test_run_no_changes: "No top-level keys changed"
@@ -550,6 +545,7 @@ settings:
     maintenance: "Data & Maintenance"
   appearance:
     title: "Appearance & Theme"
+    theme_mode: "Theme Mode"
   theme:
     light: "Light"
     dark: "Dark"
@@ -557,20 +553,25 @@ settings:
   accent:
     label: "Dynamic Accent Color"
     custom_hex_label: "Custom HEX Seed Color"
-    custom_hex_placeholder: "#006A6A"
-    custom_hex_invalid: "Enter a valid 6-digit hex color such as #006A6A"
+    custom_hex_placeholder: "#386A20"
+    custom_hex_invalid: "Enter a valid 6-digit hex color such as #386A20"
     apply_color: "Apply Color"
     reset_default: "Reset Default"
     presets:
-      deep_teal: "Deep Teal"
-      ocean_blue: "Ocean Blue"
-      indigo: "Indigo"
-      forest_green: "Forest Green"
+      sage: "Sage"
       terracotta: "Terracotta"
+      violet: "Violet"
+      ocean: "Ocean"
+      rose: "Rose"
+      deep_teal: "Deep Teal"
+      indigo: "Indigo"
+      ocean_blue: "Ocean Blue"
+      forest_green: "Forest Green"
       plum: "Plum"
       amber: "Amber"
   general:
     title: "Language & Startup"
+    language: "Language"
   locale:
     zh_cn: "简体中文"
     en_us: "English"
@@ -665,8 +666,6 @@ settings:
     title: "Advanced: External TCP Controller"
     status_enabled: "Enabled"
     status_disabled: "Disabled"
-    security_hint: "Uses local Named Pipe/UDS by default; TCP requires an 8+ char secret"
-    secret_helper: "At least 8 characters"
     enabled: "Enable External TCP Controller"
     listen_addr_label: "Listen Address"
     listen_addr_placeholder: "127.0.0.1:9090"
@@ -757,9 +756,7 @@ settings:
       type_label: "Record Type"
       query_btn: "Query"
       empty_title: "No DNS query yet"
-      empty_desc: "Enter a domain name and select a record type to query the running kernel's DNS resolver."
       no_answers_title: "No DNS records returned"
-      no_answers_desc: "The resolver responded without answer records for this domain and type."
       answer_count: "%{count} record(s)"
       col_name: "Name"
       col_type: "Type"
@@ -792,7 +789,6 @@ settings:
     cvr_import:
       title: "Import from Clash Verge Rev"
       open_btn: "Import..."
-      intro: "Reads Clash Verge Rev's data folder without changing it. Pick what to import; Verve backs up its own data first."
       dir_label: "Clash Verge Rev data folder"
       dir_placeholder: "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev"
       browse_btn: "Choose Folder..."
@@ -801,7 +797,6 @@ settings:
       nothing: "Nothing to import was found in this folder."
       notes_title: "Notes"
       apply_btn: "Back Up & Import"
-      backup_hint: "Settings, profiles, and overrides are copied to backups/ before importing."
       report_title: "Import result"
       open_backup_btn: "Open Backup"
       applied: "Imported: %{parts}"

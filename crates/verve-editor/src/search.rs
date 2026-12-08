@@ -12,7 +12,11 @@ use gpui_base::input::{
     EditorState, Enter, Escape, IndentInline, InputEvent, OutdentInline, Replace, Rope,
     SearchSession,
 };
-use gpui_material::{Button, ControlSize, IconButton, IconToggleButton, TextField, TextFieldState};
+use gpui_material::theme::CornerShape;
+use gpui_material::{
+    Button, ControlSize, IconButton, IconToggleButton, TextField, TextFieldColorOverrides,
+    TextFieldColors, TextFieldState,
+};
 use gpui_material_symbols::Symbol;
 use verve_ui_kit::theme_tokens;
 
@@ -285,6 +289,29 @@ impl Render for SearchPanel {
         };
 
         let weak_panel = cx.weak_entity();
+        let tonal_colors = TextFieldColors {
+            unfocused: TextFieldColorOverrides {
+                container: Some(tokens.surface_container_high),
+                indicator: Some(gpui::transparent_black()),
+                ..Default::default()
+            },
+            focused: TextFieldColorOverrides {
+                container: Some(tokens.surface_container_highest),
+                indicator: Some(gpui::transparent_black()),
+                ..Default::default()
+            },
+            invalid: TextFieldColorOverrides {
+                container: Some(tokens.error_container),
+                indicator: Some(gpui::transparent_black()),
+                ..Default::default()
+            },
+            disabled: TextFieldColorOverrides {
+                container: Some(tokens.surface_container),
+                indicator: Some(gpui::transparent_black()),
+                ..Default::default()
+            },
+            hovered_indicator: Some(gpui::transparent_black()),
+        };
 
         div()
             .id("verve-editor-search-panel")
@@ -303,8 +330,6 @@ impl Render for SearchPanel {
             .px(px(12.0))
             .py(px(8.0))
             .bg(tokens.surface_container)
-            .border_b_1()
-            .border_color(tokens.outline_variant)
             .child(
                 div()
                     .w_full()
@@ -314,12 +339,15 @@ impl Render for SearchPanel {
                     .gap(px(6.0))
                     .child(
                         div().flex_1().min_w(px(110.0)).child(
-                            TextField::outlined(
+                            TextField::filled(
                                 "verve-editor-search-input",
                                 labels.find.clone(),
                                 &self.search_input,
                             )
                             .show_label(false)
+                            .shape(CornerShape::Full)
+                            .indicator_width(px(0.0), px(0.0))
+                            .colors(tonal_colors)
                             .min_height(px(34.0))
                             .trailing(
                                 IconToggleButton::standard(
@@ -429,12 +457,15 @@ impl Render for SearchPanel {
                         .gap(px(6.0))
                         .child(
                             div().flex_1().min_w(px(110.0)).child(
-                                TextField::outlined(
+                                TextField::filled(
                                     "verve-editor-replace-input",
                                     labels.replace.clone(),
                                     &self.replace_input,
                                 )
                                 .show_label(false)
+                                .shape(CornerShape::Full)
+                                .indicator_width(px(0.0), px(0.0))
+                                .colors(tonal_colors)
                                 .min_height(px(34.0)),
                             ),
                         )

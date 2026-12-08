@@ -16,7 +16,8 @@ use gpui::{
     ScrollHandle, Styled, Subscription, Window, div, px,
 };
 use gpui_base::TestSupportExt as _;
-use gpui_material::{Banner, SemanticTone};
+use gpui_material::Text;
+use gpui_material_symbols::Symbol;
 use verve_core::compiler::{CompileDiagnostic, StageLog, StageTrial};
 use verve_core::{DomainKind, OverrideTarget};
 use verve_editor::{
@@ -24,8 +25,10 @@ use verve_editor::{
     apply_diagnostics, clear_diagnostics, create_editor_state, is_large_document, jump_to_line,
     set_soft_wrap,
 };
+use verve_ui_kit::theme_tokens;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
+use crate::shell::nav::symbol_icon_filled;
 
 /// Starter YAML Merge template inserted by the workbench Template action.
 pub const STARTER_MERGE_YAML_TEMPLATE: &str =
@@ -192,6 +195,16 @@ pub enum WorkbenchPanelTab {
     TestRun,
 }
 
+/// In-flight workbench action driving `MorphLoader` placement on the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum WorkbenchBusyAction {
+    #[default]
+    None,
+    Saving,
+    Validating,
+    TrialRunning,
+}
+
 /// Native `verve-editor`-powered override workbench side sheet.
 pub struct OverrideWorkbenchSheet {
     pub(super) scope: OverrideWorkbenchScope,
@@ -203,6 +216,7 @@ pub struct OverrideWorkbenchSheet {
     load_generation: u64,
     pub(super) loading: bool,
     pub(super) busy: bool,
+    pub(super) busy_action: WorkbenchBusyAction,
     load_error: Option<String>,
     pub(super) diagnostics: Vec<CompileDiagnostic>,
     /// Other overrides that failed and were skipped (the configuration was still produced).
@@ -300,6 +314,7 @@ impl OverrideWorkbenchSheet {
             load_generation: 0,
             loading: false,
             busy: false,
+            busy_action: WorkbenchBusyAction::None,
             load_error: None,
             diagnostics: initial_diags,
             warnings: initial_warnings,
@@ -500,6 +515,7 @@ impl OverrideWorkbenchSheet {
         let weak = cx.weak_entity();
 
         self.busy = true;
+        self.busy_action = WorkbenchBusyAction::Saving;
         self.load_error = None;
         cx.notify();
 
@@ -509,6 +525,7 @@ impl OverrideWorkbenchSheet {
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.busy = false;
+                        this.busy_action = WorkbenchBusyAction::None;
                         match result {
                             Ok(report) => {
                                 this.diagnostics = report.diagnostics.clone();
@@ -582,6 +599,7 @@ impl OverrideWorkbenchSheet {
         let weak = cx.weak_entity();
 
         self.busy = true;
+        self.busy_action = WorkbenchBusyAction::Validating;
         self.load_error = None;
         cx.notify();
 
@@ -593,6 +611,7 @@ impl OverrideWorkbenchSheet {
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.busy = false;
+                        this.busy_action = WorkbenchBusyAction::None;
                         match result {
                             Ok(report) => {
                                 this.diagnostics = report.diagnostics.clone();
@@ -663,6 +682,7 @@ impl OverrideWorkbenchSheet {
         let weak = cx.weak_entity();
 
         self.busy = true;
+        self.busy_action = WorkbenchBusyAction::TrialRunning;
         self.load_error = None;
         cx.notify();
 
@@ -672,6 +692,7 @@ impl OverrideWorkbenchSheet {
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.busy = false;
+                        this.busy_action = WorkbenchBusyAction::None;
                         match result {
                             Ok(trial) => {
                                 this.console_logs = trial.logs.clone();
@@ -828,6 +849,7 @@ impl OverrideWorkbenchSheet {
 
 impl Render for OverrideWorkbenchSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let readonly = self.active_tab.is_readonly();
         let editor_label = rust_i18n::t!("profiles.workbench.editor_aria_label").into_owned();
 
@@ -843,18 +865,50 @@ impl Render for OverrideWorkbenchSheet {
             .child(self.render_toolbar(cx));
 
         if let Some(err) = self.load_error.as_ref() {
-            root = root
-                .child(Banner::new("workbench-load-error", err.clone()).tone(SemanticTone::Danger));
+            root = root.child(
+                div()
+                    .id("workbench-load-error")
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(16.0))
+                    .bg(tokens.error_container)
+                    .text_color(tokens.on_error_container)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(1.0))
+                            .text_color(tokens.error)
+                            .child(symbol_icon_filled(Symbol::ERROR).size(px(18.0))),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Text::body_small(err.clone())
+                                .wrap()
+                                .color_override(tokens.on_error_container),
+                        ),
+                    ),
+            );
         }
 
         root = root
             .child(
-                div().flex_1().min_h(px(300.0)).w_full().child(
-                    CodeEditor::new("verve-workbench-editor", &self.editor_state)
-                        .readonly(readonly)
-                        .aria_label(editor_label)
-                        .min_h(px(300.0)),
-                ),
+                div()
+                    .flex_1()
+                    .min_h(px(300.0))
+                    .w_full()
+                    .rounded(px(16.0))
+                    .overflow_hidden()
+                    .child(
+                        CodeEditor::new("verve-workbench-editor", &self.editor_state)
+                            .readonly(readonly)
+                            .aria_label(editor_label)
+                            .min_h(px(300.0)),
+                    ),
             )
             .child(self.render_output_panel(cx));
 

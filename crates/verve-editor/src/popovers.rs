@@ -25,7 +25,7 @@ use verve_ui_kit::{ThemeTokens, role_color, theme_tokens};
 
 const CARET_GAP: Pixels = px(4.0);
 const MAX_MENU_HEIGHT: Pixels = px(240.0);
-const LEVEL_2_ELEVATION_DP: f32 = 3.0;
+const LEVEL_3_ELEVATION_DP: f32 = 6.0;
 
 fn caret_popup_anchor(geometry: PrepaintCaretGeometry) -> Point<Pixels> {
     Point::new(
@@ -374,11 +374,9 @@ impl Render for CompletionMenu {
                     .flex_none()
                     .min_w(px(240.0))
                     .max_w(max_width)
-                    .rounded(px(12.0))
+                    .rounded(px(16.0))
                     .bg(tokens.surface_container_high)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
-                    .shadow(elevation_shadows(LEVEL_2_ELEVATION_DP, 1.0, shadow_color))
+                    .shadow(elevation_shadows(LEVEL_3_ELEVATION_DP, 1.0, shadow_color))
                     .p(px(4.0))
                     .child(
                         div()
@@ -538,31 +536,27 @@ fn severity_presentation(
     severity: DiagnosticSeverity,
     labels: &crate::labels::EditorLabels,
     tokens: &ThemeTokens,
-) -> (SharedString, gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+) -> (SharedString, gpui::Hsla, gpui::Hsla) {
     match severity {
         DiagnosticSeverity::Error => (
             labels.severity_error.clone(),
             tokens.error_container,
             tokens.on_error_container,
-            tokens.error,
         ),
         DiagnosticSeverity::Warning => (
             labels.severity_warning.clone(),
             tokens.warning_container,
             tokens.on_warning_container,
-            tokens.warning,
         ),
         DiagnosticSeverity::Info => (
             labels.severity_info.clone(),
             tokens.primary_container,
             tokens.on_primary_container,
-            tokens.primary,
         ),
         DiagnosticSeverity::Hint => (
             labels.severity_hint.clone(),
             tokens.secondary_container,
             tokens.on_secondary_container,
-            tokens.outline,
         ),
     }
 }
@@ -611,7 +605,7 @@ impl Element for RangeAnchoredDiagnosticCard {
         let tokens = theme_tokens(cx);
         let labels = crate::labels::editor_labels(cx);
         let shadow_color = role_color(material_theme(cx), ColorRole::Shadow);
-        let (label, badge_bg, badge_fg, border_color) =
+        let (label, badge_bg, badge_fg) =
             severity_presentation(self.diagnostic.severity, &labels, &tokens);
         let source = self.diagnostic.source.clone();
         let message = self.diagnostic.message.clone();
@@ -627,12 +621,10 @@ impl Element for RangeAnchoredDiagnosticCard {
                 .occlude()
                 .flex_none()
                 .max_w(max_width)
-                .p(px(10.0))
-                .rounded(px(12.0))
+                .p(px(12.0))
+                .rounded(px(16.0))
                 .bg(tokens.surface_container_high)
-                .border_1()
-                .border_color(border_color.opacity(0.65))
-                .shadow(elevation_shadows(LEVEL_2_ELEVATION_DP, 1.0, shadow_color))
+                .shadow(elevation_shadows(LEVEL_3_ELEVATION_DP, 1.0, shadow_color))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))

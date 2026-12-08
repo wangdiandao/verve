@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/verve-icon.png" alt="Verve" width="88" height="88" />
+  <img src="assets/verve-icon.png" alt="Verve logo" width="96" height="96" />
 </p>
 
 <h1 align="center">Verve</h1>
@@ -12,7 +12,7 @@
   English | <a href="README.zh.md">中文</a>
 </p>
 
-Verve is a proxy client built with **Rust** and **GPUI**. It manages Mihomo subscriptions, proxy groups, system proxy and TUN mode through a compact Material 3 interface, and keeps nothing but a light background core and tray icon running once its window is closed.
+Verve is a proxy client built with **Rust** and **GPUI**. It manages Mihomo subscriptions, proxy groups, system proxy and TUN mode through a calm Material 3 Expressive interface with dynamic accent theming, and keeps nothing but a light background core and tray icon running once its window is closed.
 
 ## Features
 
@@ -23,7 +23,7 @@ Verve is a proxy client built with **Rust** and **GPUI**. It manages Mihomo subs
 - **Activity**: live connections, rules and logs, with one-click rule creation from a connection.
 - **DNS, GeoData and kernel settings**: a simple DNS form or raw YAML, GeoData updates, mixed port, LAN access, IPv6 and more.
 - **Backup and sync**: encrypted local archives and WebDAV sync.
-- **Everyday comfort**: tray menu, global hotkeys, autostart, silent start, in-app updates, English and Simplified Chinese.
+- **Everyday comfort**: light/dark themes with dynamic accent colors, tray menu, global hotkeys, autostart, silent start, in-app updates, English and Simplified Chinese.
 
 ## Requirements
 

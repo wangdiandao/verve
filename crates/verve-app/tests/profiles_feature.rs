@@ -347,6 +347,52 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
         .expect("populated remote profile draw must succeed");
     }
 
+    // 4. Submit a clash:// deep-link via the pill URL bar and wait for import completion.
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "initial URL import finishes before deep-link submission",
+        |cx| cx.read(|cx| !view.read(cx).is_importing_url()),
+    );
+    let deep_link = format!(
+        "clash://install-config?url={}&name=DeepLink%20Profile",
+        sub_url
+            .replace(':', "%3A")
+            .replace('/', "%2F")
+            .replace('?', "%3F")
+            .replace('=', "%3D")
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_remote_url_input(&deep_link, window, cx);
+            assert!(v.submit_remote_url(window, cx));
+            assert!(v.url_error().is_none());
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "clash:// deep-link profile arrives in UiStore",
+        |cx| {
+            cx.read(|cx| {
+                !view.read(cx).is_importing_url()
+                    && store
+                        .read(cx)
+                        .profiles()
+                        .profiles
+                        .iter()
+                        .any(|p| p.name == "DeepLink Profile")
+            })
+        },
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |_, cx| cx.notify());
+        let _ = window.draw(cx);
+    })
+    .expect("deep-link populated segmented list draw must succeed");
+
     cx.update_window(window.into(), |_, window, _| {
         window.remove_window();
     })

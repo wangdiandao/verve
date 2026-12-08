@@ -1,19 +1,23 @@
-//! Scoped right-hand side sheet for inspecting, health-checking, and updating
-//! external proxy providers (`ProxiesSlice::providers`).
+//! Scoped floating right-hand side sheet for inspecting, health-checking, and updating
+//! external proxy providers (`ProxiesSlice::providers`) using M3 Expressive segmented containment,
+//! wavy subscription quota progress, and 7-shape morphing loaders.
 
 use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
-use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, LinearProgress, SemanticTone};
+use gpui_material::theme::ColorRole;
+use gpui_material::{Button, ControlSize, IconButton, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::kernel::{ProviderKind, ProxyNode, ProxyProviderInfo};
 use verve_ui_kit::{
-    EmptyState, LatencyBadge, SheetBody, ThemeTokens, format_bytes, format_unix_date, theme_tokens,
+    EmptyCanvas, LatencyBadge, MorphLoader, SegmentedGroup, SegmentedPosition, SegmentedRow,
+    SheetBody, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar, format_bytes, format_unix_date,
+    theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -28,6 +32,26 @@ fn quota_tone(fraction: f32) -> SemanticTone {
         SemanticTone::Warning
     } else {
         SemanticTone::Default
+    }
+}
+
+fn quota_pill_tone(fraction: f32) -> TonalPillTone {
+    if fraction >= 0.95 {
+        TonalPillTone::Error
+    } else if fraction >= 0.80 {
+        TonalPillTone::Warning
+    } else {
+        TonalPillTone::Primary
+    }
+}
+
+fn vehicle_pill_tone(vehicle_type: &str) -> TonalPillTone {
+    if vehicle_type.eq_ignore_ascii_case("http") || vehicle_type.eq_ignore_ascii_case("https") {
+        TonalPillTone::Primary
+    } else if vehicle_type.eq_ignore_ascii_case("file") {
+        TonalPillTone::Secondary
+    } else {
+        TonalPillTone::Neutral
     }
 }
 
@@ -65,6 +89,8 @@ pub struct ProxyProvidersSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     expanded_providers: HashSet<String>,
+    updating_providers: HashSet<String>,
+    updating_all: bool,
     _store_sub: Subscription,
 }
 
@@ -75,11 +101,12 @@ impl ProxyProvidersSheet {
         commands: CommandDispatcher,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
-            if matches!(
-                ev.0,
-                DomainKind::Proxies | DomainKind::Runtime | DomainKind::Settings
-            ) {
+        let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
+            if matches!(ev.0, DomainKind::Proxies) {
+                this.updating_all = false;
+                this.updating_providers.clear();
+                cx.notify();
+            } else if matches!(ev.0, DomainKind::Runtime | DomainKind::Settings) {
                 cx.notify();
             }
         });
@@ -87,6 +114,8 @@ impl ProxyProvidersSheet {
             store,
             commands,
             expanded_providers: HashSet::new(),
+            updating_providers: HashSet::new(),
+            updating_all: false,
             _store_sub: store_sub,
         }
     }
@@ -127,8 +156,20 @@ impl ProxyProvidersSheet {
         dispatch_health_check_provider(&self.commands, name.into(), delay_url, delay_timeout);
     }
 
+    fn trigger_update_all(&mut self, cx: &mut Context<Self>) {
+        self.updating_all = true;
+        self.update_all_providers();
+        cx.notify();
+    }
+
+    fn trigger_update_provider(&mut self, name: String, cx: &mut Context<Self>) {
+        self.updating_providers.insert(name.clone());
+        self.update_provider(name);
+        cx.notify();
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn render_provider_card(
+    fn render_provider_row(
         &self,
         idx: usize,
         provider: &ProxyProviderInfo,
@@ -139,24 +180,40 @@ impl ProxyProvidersSheet {
         delay_timeout: Duration,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> SegmentedRow {
         let name = provider.name.clone();
         let is_expanded = self.is_provider_expanded(&name);
+        let is_updating = self.updating_all || self.updating_providers.contains(&name);
+        let is_health_checking = provider
+            .proxies
+            .iter()
+            .any(|node_name| delay_testing.contains(node_name.as_str()));
 
         let health_cmd = self.commands.clone();
         let health_name = name.clone();
         let health_url = delay_url.to_owned();
-        let health_btn = IconButton::new(
-            SharedString::from(format!("proxy-provider-health-{idx}")),
-            rust_i18n::t!(
-                "proxies.providers.health_check_tooltip",
-                name = name.as_str()
+        let health_tooltip = rust_i18n::t!(
+            "proxies.providers.health_check_tooltip",
+            name = name.as_str()
+        )
+        .into_owned();
+        let health_icon: AnyElement = if is_health_checking {
+            MorphLoader::new(
+                ("proxy-provider-health-loader", idx),
+                health_tooltip.clone(),
             )
-            .into_owned(),
-            symbol_icon(Symbol::SPEED),
+            .size(px(16.0))
+            .into_any_element()
+        } else {
+            symbol_icon(Symbol::SPEED).into_any_element()
+        };
+        let health_btn = IconButton::tonal(
+            SharedString::from(format!("proxy-provider-health-{idx}")),
+            health_tooltip,
+            health_icon,
         )
         .size(ControlSize::ExtraSmall)
-        .disabled(!kernel_running)
+        .disabled(!kernel_running || is_health_checking)
         .on_activate(move |_, _| {
             dispatch_health_check_provider(
                 &health_cmd,
@@ -166,20 +223,35 @@ impl ProxyProvidersSheet {
             );
         });
 
-        let update_cmd = self.commands.clone();
+        let update_view = cx.weak_entity();
         let update_name = name.clone();
-        let update_btn = IconButton::new(
+        let update_tooltip =
+            rust_i18n::t!("proxies.providers.update_tooltip", name = name.as_str()).into_owned();
+        let update_icon: AnyElement = if is_updating {
+            MorphLoader::new(
+                ("proxy-provider-update-loader", idx),
+                update_tooltip.clone(),
+            )
+            .size(px(16.0))
+            .into_any_element()
+        } else {
+            symbol_icon(Symbol::REFRESH).into_any_element()
+        };
+        let update_btn = IconButton::tonal(
             SharedString::from(format!("proxy-provider-update-{idx}")),
-            rust_i18n::t!("proxies.providers.update_tooltip", name = name.as_str()).into_owned(),
-            symbol_icon(Symbol::REFRESH),
+            update_tooltip,
+            update_icon,
         )
         .size(ControlSize::ExtraSmall)
-        .disabled(!kernel_running)
-        .on_activate(move |_, _| {
-            dispatch_update_provider(&update_cmd, update_name.clone());
+        .disabled(!kernel_running || is_updating)
+        .on_activate(move |_, cx| {
+            let _ = update_view.update(cx, |this, cx| {
+                this.trigger_update_provider(update_name.clone(), cx);
+            });
         });
 
         let top_row = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
@@ -195,40 +267,25 @@ impl ProxyProvidersSheet {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.on_surface)
-                            .child(name.clone()),
+                        div().min_w_0().truncate().child(
+                            Text::title_medium(name.clone())
+                                .emphasized(true)
+                                .color(ColorRole::OnSurface),
+                        ),
                     )
                     .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(tokens.secondary_container)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_secondary_container)
-                            .child(provider.vehicle_type.clone()),
+                        TonalPill::new(provider.vehicle_type.clone())
+                            .tone(vehicle_pill_tone(&provider.vehicle_type)),
                     )
                     .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(tokens.surface_container_high)
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(
-                                rust_i18n::t!(
-                                    "proxies.providers.node_count",
-                                    count = provider.proxies.len()
-                                )
-                                .into_owned(),
-                            ),
+                        TonalPill::new(
+                            rust_i18n::t!(
+                                "proxies.providers.node_count",
+                                count = provider.proxies.len()
+                            )
+                            .into_owned(),
+                        )
+                        .tone(TonalPillTone::Neutral),
                     ),
             )
             .child(
@@ -237,32 +294,55 @@ impl ProxyProvidersSheet {
                     .flex_row()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(4.0))
                     .child(health_btn)
                     .child(update_btn),
             );
 
-        let mut card = div()
-            .id(SharedString::from(format!("proxy-provider-card-{idx}")))
+        let mut content = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .p(px(14.0))
-            .rounded(px(16.0))
-            .bg(tokens.surface_container)
-            .border_1()
-            .border_color(tokens.outline_variant)
             .child(top_row);
 
-        if let Some(updated_at) = provider
+        let updated_at = provider
             .updated_at
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            card = card.child(div().text_xs().text_color(tokens.on_surface_variant).child(
-                rust_i18n::t!("proxies.providers.updated_at", time = updated_at).into_owned(),
-            ));
+            .filter(|s| !s.is_empty());
+        let expire_ts = provider.subscription_expire.filter(|&ts| ts > 0);
+        if updated_at.is_some() || expire_ts.is_some() {
+            let mut pills = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0));
+            if let Some(ts) = updated_at {
+                pills = pills.child(
+                    TonalPill::new(
+                        rust_i18n::t!("proxies.providers.updated_at", time = ts).into_owned(),
+                    )
+                    .tone(TonalPillTone::Neutral)
+                    .leading_icon(symbol_icon(Symbol::SCHEDULE).size(px(13.0))),
+                );
+            }
+            if let Some(expire) = expire_ts {
+                pills = pills.child(
+                    TonalPill::new(
+                        rust_i18n::t!(
+                            "proxies.providers.expires_on",
+                            date = format_unix_date(expire)
+                        )
+                        .into_owned(),
+                    )
+                    .tone(TonalPillTone::Secondary)
+                    .leading_icon(symbol_icon(Symbol::EVENT).size(px(13.0))),
+                );
+            }
+            content = content.child(pills);
         }
 
         if let Some(total) = provider.subscription_total {
@@ -275,8 +355,9 @@ impl ProxyProvidersSheet {
             } else {
                 0.0
             };
+            let percent = (fraction * 100.0).round() as u32;
 
-            let mut usage_meta = div()
+            let usage_meta = div()
                 .w_full()
                 .flex()
                 .flex_row()
@@ -285,40 +366,28 @@ impl ProxyProvidersSheet {
                 .justify_between()
                 .gap(px(8.0))
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_surface)
-                        .child(
-                            rust_i18n::t!(
-                                "proxies.providers.quota_used_total",
-                                used = format_bytes(used),
-                                total = format_bytes(total)
-                            )
-                            .into_owned(),
-                        ),
-                );
-
-            if let Some(expire) = provider.subscription_expire.filter(|&ts| ts > 0) {
-                usage_meta = usage_meta.child(
-                    div().text_xs().text_color(tokens.on_surface_variant).child(
+                    Text::label_medium(
                         rust_i18n::t!(
-                            "proxies.providers.expires_on",
-                            date = format_unix_date(expire)
+                            "proxies.providers.quota_used_total",
+                            used = format_bytes(used),
+                            total = format_bytes(total)
                         )
                         .into_owned(),
-                    ),
-                );
-            }
+                    )
+                    .emphasized(true)
+                    .color(ColorRole::OnSurface),
+                )
+                .child(TonalPill::new(format!("{percent}%")).tone(quota_pill_tone(fraction)));
 
-            card = card.child(
+            content = content.child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
                     .child(usage_meta)
                     .child(
-                        LinearProgress::new(
+                        WavyQuotaBar::new(
                             ("proxy-provider-quota", idx),
                             rust_i18n::t!("proxies.providers.quota_label").into_owned(),
                         )
@@ -350,7 +419,7 @@ impl ProxyProvidersSheet {
                 .into_owned()
             };
 
-            card = card.child(
+            content = content.child(
                 div()
                     .id(SharedString::from(format!(
                         "proxy-provider-nodes-toggle-{idx}"
@@ -359,11 +428,11 @@ impl ProxyProvidersSheet {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(8.0))
+                    .py(px(4.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(tokens.surface_container_high)
                     .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.primary)
                     .on_click(move |_, _, cx| {
                         let _ = toggle_view.update(cx, |this, cx| {
@@ -371,49 +440,74 @@ impl ProxyProvidersSheet {
                         });
                     })
                     .child(symbol_icon(chevron).size(px(16.0)))
-                    .child(toggle_label),
+                    .child(
+                        Text::label_large(toggle_label)
+                            .emphasized(true)
+                            .color_override(tokens.primary),
+                    ),
             );
 
             if is_expanded {
-                let mut node_list = div().flex().flex_col().gap(px(6.0)).w_full();
+                let total_nodes = provider.proxies.len();
+                let mut node_list = div().flex().flex_col().gap(px(2.0)).w_full();
                 for (node_idx, node_name) in provider.proxies.iter().enumerate() {
                     let delay = nodes
                         .get(node_name.as_str())
                         .and_then(|node| node.latest_delay_ms);
                     let testing = delay_testing.contains(node_name.as_str());
+                    let pos = SegmentedPosition::for_index(node_idx, total_nodes);
+                    let (top_r, bot_r) = match pos {
+                        SegmentedPosition::First => (px(14.0), px(4.0)),
+                        SegmentedPosition::Middle => (px(4.0), px(4.0)),
+                        SegmentedPosition::Last => (px(4.0), px(14.0)),
+                        SegmentedPosition::Only => (px(14.0), px(14.0)),
+                    };
+                    let latency_slot: AnyElement = if testing {
+                        MorphLoader::new(
+                            ("proxy-provider-node-loader", idx * 100_000 + node_idx),
+                            rust_i18n::t!("proxies.probe_tooltip", node = node_name.as_str())
+                                .into_owned(),
+                        )
+                        .size(px(16.0))
+                        .into_any_element()
+                    } else {
+                        LatencyBadge::new(delay).into_any_element()
+                    };
+
                     node_list = node_list.child(
                         div()
                             .id(SharedString::from(format!(
                                 "proxy-provider-node-{idx}-{node_idx}"
                             )))
                             .w_full()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(tokens.surface_container_low)
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded_tl(top_r)
+                            .rounded_tr(top_r)
+                            .rounded_bl(bot_r)
+                            .rounded_br(bot_r)
+                            .bg(tokens.surface_container_lowest)
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.on_surface)
-                                    .child(node_name.clone()),
-                            )
-                            .child(LatencyBadge::new(delay).testing(testing)),
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                Text::body_medium(node_name.clone()).color(ColorRole::OnSurface),
+                            ))
+                            .child(latency_slot),
                     );
                 }
-                card = card.child(node_list);
+                content = content.child(node_list);
             }
         }
 
-        card.into_any_element()
+        SegmentedRow::new()
+            .id(SharedString::from(format!("proxy-provider-card-{idx}")))
+            .expanded(is_expanded)
+            .padding_x(px(18.0))
+            .padding_y(px(16.0))
+            .child(content)
     }
 }
 
@@ -428,53 +522,60 @@ impl Render for ProxyProvidersSheet {
         let delay_timeout =
             resolve_delay_test_timeout(settings.syncable.default_delay_test_timeout_ms);
 
-        let update_all_cmd = self.commands.clone();
-        let update_all_btn = Button::new(
-            "proxy-providers-update-all",
-            rust_i18n::t!("proxies.providers.update_all").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .variant(ButtonVariant::FilledTonal)
-        .leading_icon(symbol_icon(Symbol::REFRESH))
-        .disabled(proxies.providers.is_empty() || !runtime.kernel_running)
-        .on_activate(move |_, _| {
-            dispatch_update_all(&update_all_cmd);
-        });
+        let update_all_view = cx.weak_entity();
+        let update_all_label = rust_i18n::t!("proxies.providers.update_all").into_owned();
+        let update_all_icon: AnyElement = if self.updating_all {
+            MorphLoader::new(
+                "proxy-providers-update-all-loader",
+                update_all_label.clone(),
+            )
+            .size(px(16.0))
+            .into_any_element()
+        } else {
+            symbol_icon(Symbol::REFRESH).into_any_element()
+        };
+        let update_all_btn = Button::tonal("proxy-providers-update-all", update_all_label)
+            .size(ControlSize::Small)
+            .leading_icon(update_all_icon)
+            .disabled(proxies.providers.is_empty() || !runtime.kernel_running || self.updating_all)
+            .on_activate(move |_, cx| {
+                let _ = update_all_view.update(cx, |this, cx| {
+                    this.trigger_update_all(cx);
+                });
+            });
 
         let header = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_surface_variant)
-                    .child(
-                        rust_i18n::t!(
-                            "proxies.providers.count_summary",
-                            count = proxies.providers.len()
-                        )
-                        .into_owned(),
-                    ),
+                TonalPill::new(
+                    rust_i18n::t!(
+                        "proxies.providers.count_summary",
+                        count = proxies.providers.len()
+                    )
+                    .into_owned(),
+                )
+                .tone(TonalPillTone::Secondary),
             )
             .child(update_all_btn);
 
-        let mut body = SheetBody::new().child(header);
+        let body = SheetBody::new().child(header);
 
         if proxies.providers.is_empty() {
             return div().id("proxy-providers-sheet").w_full().child(
                 body.child(
-                    EmptyState::new(rust_i18n::t!("proxies.providers.empty").into_owned(), "")
-                        .borderless(),
+                    EmptyCanvas::new(rust_i18n::t!("proxies.providers.empty").into_owned())
+                        .icon(symbol_icon(Symbol::CLOUD_DOWNLOAD).size(px(30.0))),
                 ),
             );
         }
 
-        for (idx, provider) in proxies.providers.iter().enumerate() {
-            body = body.child(self.render_provider_card(
+        let rows = proxies.providers.iter().enumerate().map(|(idx, provider)| {
+            self.render_provider_row(
                 idx,
                 provider,
                 &proxies.nodes,
@@ -484,9 +585,12 @@ impl Render for ProxyProvidersSheet {
                 delay_timeout,
                 &tokens,
                 cx,
-            ));
-        }
+            )
+        });
 
-        div().id("proxy-providers-sheet").w_full().child(body)
+        div()
+            .id("proxy-providers-sheet")
+            .w_full()
+            .child(body.child(SegmentedGroup::new().rows(rows)))
     }
 }

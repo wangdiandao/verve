@@ -1,22 +1,29 @@
-//! Row renderers for the virtualized proxies list: a group card is drawn as one header row
-//! followed by node rows of N columns, so only rows inside the viewport are built.
+//! Row renderers for the virtualized proxies list: each proxy group renders as a borderless
+//! M3 Expressive tonal surface container (`surface_container_low`, `24px` outer radius) centered
+//! inside the wide editorial gallery column (`940px`), followed by fluid multi-column node tiles
+//! so only rows inside the viewport are built.
 //!
-//! Rows read live values (selected node, pinned node, latencies) from the store on every
-//! frame, while the arranged members come from the cached [`ProxyListLayout`].
+//! Rows read live values (selected node, pinned node, latencies, in-flight probes) from the store
+//! on every frame, while arranged members come from the cached [`ProxyListLayout`].
 
 use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem};
+use gpui_material::foundation::{animate, current_material_theme};
+use gpui_material::theme::{MotionKind, MotionSpeed};
+use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::ProxiesSlice;
-use verve_core::kernel::ProxyGroup;
-use verve_ui_kit::{LatencyBadge, ThemeTokens};
+use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
+use verve_ui_kit::{
+    AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, ThemeTokens, TonalPill,
+    TonalPillTone, editorial_menu_style,
+};
 
-use crate::shell::nav::symbol_icon;
+use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 
 use super::ProxiesView;
 use super::model::{
@@ -24,11 +31,14 @@ use super::model::{
     ProxyListRow, ProxySortMode, is_group_fixed, is_group_selectable, localized_group_kind,
 };
 
-/// Horizontal page padding around group cards.
-const PAGE_PADDING_X: f32 = 16.0;
-/// Inner horizontal padding of a group card.
-const CARD_PADDING_X: f32 = 14.0;
-const CARD_RADIUS: f32 = 16.0;
+/// Wide editorial gallery column width matching `PageCanvas::new().wide()`.
+pub(super) const EDITORIAL_WIDE_MAX_WIDTH: f32 = 940.0;
+/// Horizontal editorial page gutter matching `PageCanvas`.
+pub(super) const EDITORIAL_PAGE_PADDING_X: f32 = 28.0;
+/// Inner horizontal padding inside a tonal group container.
+const GROUP_PADDING_X: f32 = 20.0;
+/// Outer corner radius for M3 Expressive tonal group containers.
+const GROUP_OUTER_RADIUS: f32 = 24.0;
 
 /// Delay probe settings shared by every row of one frame.
 #[derive(Clone)]
@@ -37,8 +47,19 @@ pub(super) struct ProbeSettings {
     pub(super) timeout: Duration,
 }
 
+fn kind_pill_tone(kind: &ProxyGroupKind) -> TonalPillTone {
+    match kind {
+        ProxyGroupKind::Select => TonalPillTone::Primary,
+        ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::LoadBalance => {
+            TonalPillTone::Secondary
+        }
+        _ => TonalPillTone::Neutral,
+    }
+}
+
 impl ProxiesView {
     /// Renders row `ix` of `layout`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_list_row(
         &self,
         layout: &ProxyListLayout,
@@ -46,14 +67,15 @@ impl ProxiesView {
         proxies: &ProxiesSlice,
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(row) = layout.rows.get(ix).copied() else {
             return div().into_any_element();
         };
-        let outer = div().w_full().h(px(row.height())).px(px(PAGE_PADDING_X));
+        let row_wrap = div().w_full().h(px(row.height()));
         let (arranged_ix, is_header, last) = match row {
-            ProxyListRow::Gap => return outer.into_any_element(),
+            ProxyListRow::Gap => return row_wrap.into_any_element(),
             ProxyListRow::Header { group, last } => (group, true, last),
             ProxyListRow::Nodes { group, last, .. } => (group, false, last),
         };
@@ -63,34 +85,45 @@ impl ProxiesView {
             .get(arranged.source_index)
             .filter(|g| g.name == arranged.name)
         else {
-            return outer.into_any_element();
+            return row_wrap.into_any_element();
         };
 
         let is_group_highlighted = self.highlighted_group() == Some(group.name.as_str());
+        let frame_bg = if is_group_highlighted && is_header {
+            tokens.secondary_container
+        } else {
+            tokens.surface_container_low
+        };
+        let header_bottom_r = if is_header {
+            let theme = current_material_theme(window, cx);
+            let motion =
+                theme
+                    .motion
+                    .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
+            let target_r = if last { GROUP_OUTER_RADIUS } else { 0.0 };
+            animate(
+                SharedString::from(format!("proxy-group-hdr-bot-r-{}", group.name)),
+                target_r,
+                motion,
+                window,
+                cx,
+            )
+            .clamp(0.0, 26.0)
+        } else {
+            0.0
+        };
         let frame = div()
             .size_full()
-            .px(px(CARD_PADDING_X))
-            .bg(if is_group_highlighted && is_header {
-                tokens.tertiary_container
-            } else {
-                tokens.surface_container_low
-            })
-            .border_color(if is_group_highlighted {
-                tokens.tertiary
-            } else {
-                tokens.outline_variant
-            })
-            .border_x_1()
+            .px(px(GROUP_PADDING_X))
+            .bg(frame_bg)
             .when(is_header, |f| {
-                f.border_t_1()
-                    .rounded_t(px(CARD_RADIUS))
-                    .pt(px(12.0))
-                    .pb(px(if last { 12.0 } else { 6.0 }))
+                f.rounded_t(px(GROUP_OUTER_RADIUS))
+                    .py(px(10.0))
+                    .when(header_bottom_r > 0.05, |f| f.rounded_b(px(header_bottom_r)))
             })
-            .when(last, |f| {
-                f.border_b_1()
-                    .rounded_b(px(CARD_RADIUS))
-                    .when(!is_header, |f| f.pb(px(PROXY_CARD_BOTTOM_PADDING)))
+            .when(!is_header && last, |f| {
+                f.rounded_b(px(GROUP_OUTER_RADIUS))
+                    .pb(px(PROXY_CARD_BOTTOM_PADDING))
             });
 
         let content = match row {
@@ -103,11 +136,32 @@ impl ProxiesView {
                 probe,
                 tokens,
                 frame,
+                window,
                 cx,
             ),
-            _ => self.render_group_header(arranged, group, proxies, probe, tokens, frame, cx),
+            _ => self.render_group_header(
+                arranged,
+                group,
+                is_group_highlighted,
+                proxies,
+                probe,
+                tokens,
+                frame,
+                cx,
+            ),
         };
-        outer.child(content).into_any_element()
+
+        row_wrap
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(EDITORIAL_WIDE_MAX_WIDTH))
+                    .mx_auto()
+                    .h_full()
+                    .px(px(EDITORIAL_PAGE_PADDING_X))
+                    .child(content),
+            )
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -115,6 +169,7 @@ impl ProxiesView {
         &self,
         arranged: &ArrangedGroup,
         group: &ProxyGroup,
+        is_highlighted: bool,
         proxies: &ProxiesSlice,
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
@@ -144,6 +199,7 @@ impl ProxiesView {
             .any(|member| proxies.delay_testing.contains(member));
 
         let kind_label = localized_group_kind(&group.kind);
+        let kind_tone = kind_pill_tone(&group.kind);
         let count_label = if self.search_query.trim().is_empty() {
             arranged.total.to_string()
         } else {
@@ -154,10 +210,15 @@ impl ProxiesView {
             )
             .into_owned()
         };
-        let chevron_symbol = if is_collapsed {
-            Symbol::CHEVRON_RIGHT
+        let title_fg = if is_highlighted {
+            tokens.on_secondary_container
         } else {
-            Symbol::EXPAND_MORE
+            tokens.on_surface
+        };
+        let active_fg = if is_highlighted {
+            tokens.on_secondary_container
+        } else {
+            tokens.on_surface_variant
         };
 
         let toggle_view = cx.weak_entity();
@@ -171,9 +232,9 @@ impl ProxiesView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .py(px(2.0))
-            .rounded(px(8.0))
+            .rounded(px(12.0))
             .cursor_pointer()
             .on_click(move |_, _, cx| {
                 let _ = toggle_view.update(cx, |this, cx| {
@@ -182,10 +243,12 @@ impl ProxiesView {
                 });
             })
             .child(
-                div()
-                    .flex_none()
-                    .text_color(tokens.on_surface_variant)
-                    .child(symbol_icon(chevron_symbol).size(px(20.0))),
+                AnimatedChevron::new(
+                    SharedString::from(format!("proxy-group-chevron-{group_name}")),
+                    !is_collapsed,
+                )
+                .size(px(20.0))
+                .color(active_fg),
             )
             .child(
                 div()
@@ -196,70 +259,56 @@ impl ProxiesView {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .flex_none()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.on_surface)
-                            .child(group_name.clone()),
+                        div().flex_none().child(
+                            Text::title_medium(group_name.clone())
+                                .emphasized(true)
+                                .color_override(title_fg),
+                        ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(tokens.secondary_container)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_secondary_container)
-                            .child(kind_label),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(tokens.surface_container_high)
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(count_label),
-                    )
+                    .child(TonalPill::new(kind_label).tone(kind_tone))
+                    .child(TonalPill::new(count_label).tone(TonalPillTone::Neutral))
                     .when_some(fixed_node.clone(), |row, pinned| {
                         row.child(
                             div()
                                 .id(SharedString::from(format!("proxy-group-fixed-{group_idx}")))
                                 .flex_none()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(tokens.tertiary_container)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.on_tertiary_container)
-                                .child(symbol_icon(Symbol::PUSH_PIN).size(px(12.0)))
                                 .child(
-                                    rust_i18n::t!("proxies.fixed_badge", node = pinned.as_str())
+                                    TonalPill::new(
+                                        rust_i18n::t!(
+                                            "proxies.fixed_badge",
+                                            node = pinned.as_str()
+                                        )
                                         .into_owned(),
+                                    )
+                                    .tone(TonalPillTone::Secondary)
+                                    .leading_icon(
+                                        symbol_icon_filled(Symbol::PUSH_PIN).size(px(13.0)),
+                                    ),
                                 ),
                         )
                     })
                     .when_some(active_now.as_deref(), |row, current| {
+                        let status_badge: AnyElement = if selected_testing {
+                            MorphLoader::new(
+                                ("proxy-group-active-loader", group_idx),
+                                rust_i18n::t!("proxies.probe_tooltip", node = current).into_owned(),
+                            )
+                            .size(px(18.0))
+                            .into_any_element()
+                        } else {
+                            LatencyBadge::new(selected_delay).into_any_element()
+                        };
                         row.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
-                                .text_color(tokens.on_surface_variant)
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(active_fg)
                                 .child(current.to_owned()),
                         )
-                        .child(LatencyBadge::new(selected_delay).testing(selected_testing))
+                        .child(status_badge)
                     }),
             );
 
@@ -295,7 +344,8 @@ impl ProxiesView {
             .variant(ButtonVariant::Text)
             .leading_icon(symbol_icon(Symbol::SORT)),
             sort_menu_items,
-        );
+        )
+        .appearance(editorial_menu_style());
 
         let locate_view = cx.weak_entity();
         let locate_group = group_name.clone();
@@ -316,10 +366,19 @@ impl ProxiesView {
         let group_test_name = group_name.clone();
         let group_test_url = probe.url.clone();
         let delay_timeout = probe.timeout;
-        let group_test_btn = IconButton::new(
+        let test_tooltip =
+            rust_i18n::t!("proxies.test_group_tooltip", group = group_name.as_str()).into_owned();
+        let test_icon: AnyElement = if group_under_test {
+            MorphLoader::new(("proxy-group-test-loader", group_idx), test_tooltip.clone())
+                .size(px(18.0))
+                .into_any_element()
+        } else {
+            symbol_icon(Symbol::SPEED).into_any_element()
+        };
+        let group_test_btn = IconButton::tonal(
             SharedString::from(format!("proxy-group-test-{group_idx}")),
-            rust_i18n::t!("proxies.test_group_tooltip", group = group_name.as_str()).into_owned(),
-            symbol_icon(Symbol::SPEED),
+            test_tooltip,
+            test_icon,
         )
         .size(ControlSize::ExtraSmall)
         .disabled(group_under_test)
@@ -341,7 +400,7 @@ impl ProxiesView {
         let unfix_btn = fixed_node.as_ref().map(|_| {
             let unfix_cmd = self.commands.clone();
             let unfix_group = group_name.clone();
-            IconButton::new(
+            IconButton::tonal(
                 SharedString::from(format!("proxy-group-unfix-{group_idx}")),
                 rust_i18n::t!("proxies.unfix_tooltip", group = group_name.as_str()).into_owned(),
                 symbol_icon(Symbol::UNDO),
@@ -371,7 +430,7 @@ impl ProxiesView {
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(header_leading)
             .child(
                 div()
@@ -379,7 +438,7 @@ impl ProxiesView {
                     .flex_row()
                     .flex_none()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(4.0))
                     .child(sort_control)
                     .when_some(unfix_btn, |row, btn| row.child(btn))
                     .child(locate_btn)
@@ -399,17 +458,24 @@ impl ProxiesView {
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
         frame: Div,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group_idx = arranged.display_index;
         let group_name = &group.name;
+        let row_start = range.start;
         let active_now = group.now.as_deref();
         let is_selectable = is_group_selectable(&group.kind);
         let highlighted = self.highlighted_target();
         let delay_timeout = probe.timeout;
         let group_test_url = group.effective_test_url(&probe.url).to_owned();
+        let theme = current_material_theme(window, cx);
+        let tile_motion =
+            theme
+                .motion
+                .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
 
-        let mut row = div().w_full().flex().flex_row().gap(px(8.0));
+        let mut row = div().w_full().flex().flex_row().gap(px(10.0));
         let shown = range.len();
         for member_idx in range {
             let member = &arranged.members[member_idx];
@@ -424,21 +490,51 @@ impl ProxiesView {
             let testing = proxies.delay_testing.contains(member.as_str());
             let udp = node_meta.is_some_and(|n| n.udp);
 
-            let bg = if is_selected {
-                tokens.primary_container
+            let (bg, hover_bg, title_color, orb_bg, orb_fg, chip_bg, chip_fg) = if is_highlighted {
+                (
+                    tokens.secondary_container,
+                    tokens.secondary_container,
+                    tokens.on_secondary_container,
+                    tokens.secondary,
+                    tokens.on_secondary,
+                    tokens.surface_container_low,
+                    tokens.on_surface,
+                )
+            } else if is_selected {
+                (
+                    tokens.primary_container,
+                    tokens.primary_container,
+                    tokens.on_primary_container,
+                    tokens.primary,
+                    tokens.on_primary,
+                    tokens.surface_container_low,
+                    tokens.on_surface,
+                )
             } else {
-                tokens.surface_container
+                (
+                    tokens.surface_container,
+                    tokens.surface_container_high,
+                    tokens.on_surface,
+                    tokens.surface_container_highest,
+                    tokens.on_surface_variant,
+                    tokens.surface_container_highest,
+                    tokens.on_surface_variant,
+                )
             };
-            let title_color = if is_selected {
-                tokens.on_primary_container
+
+            let target_radius = if is_selected || is_highlighted {
+                20.0_f32
             } else {
-                tokens.on_surface
+                16.0_f32
             };
-            let subtitle_color = if is_selected {
-                tokens.on_primary_container
-            } else {
-                tokens.on_surface_variant
-            };
+            let tile_radius = px(animate(
+                SharedString::from(format!("proxy-node-r-{group_name}-{member}")),
+                target_radius,
+                tile_motion,
+                window,
+                cx,
+            )
+            .clamp(12.0, 24.0));
 
             let select_cmd = self.commands.clone();
             let select_view = cx.weak_entity();
@@ -449,11 +545,60 @@ impl ProxiesView {
             let probe_node = member.clone();
             let probe_url = group_test_url.clone();
 
-            let protocol_text = if udp {
-                rust_i18n::t!("proxies.protocol_udp", protocol = protocol).into_owned()
+            let orb_icon = if is_selected {
+                symbol_icon_filled(Symbol::CHECK).size(px(14.0))
             } else {
-                protocol
+                symbol_icon(Symbol::BOLT).size(px(13.0))
             };
+
+            let latency_slot: AnyElement = if testing {
+                MorphLoader::new(
+                    ("proxy-node-loader", group_idx * 100_000 + member_idx),
+                    rust_i18n::t!("proxies.probe_tooltip", node = member.as_str()).into_owned(),
+                )
+                .size(px(18.0))
+                .into_any_element()
+            } else {
+                LatencyBadge::new(delay).into_any_element()
+            };
+
+            let mut meta_chips = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(chip_bg)
+                        .child(
+                            Text::label_medium(protocol)
+                                .emphasized(true)
+                                .color_override(chip_fg),
+                        ),
+                );
+            if udp {
+                let (udp_bg, udp_fg) = (tokens.secondary_container, tokens.on_secondary_container);
+                meta_chips = meta_chips.child(
+                    div()
+                        .flex_none()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(udp_bg)
+                        .child(
+                            Text::label_medium("UDP")
+                                .emphasized(true)
+                                .color_override(udp_fg),
+                        ),
+                );
+            }
 
             let node_card = div()
                 .id(SharedString::from(format!(
@@ -462,67 +607,74 @@ impl ProxiesView {
                 .flex_1()
                 .min_w_0()
                 .h(px(PROXY_NODE_CARD_HEIGHT))
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(12.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(tile_radius)
                 .bg(bg)
-                .when_else(
-                    is_highlighted,
-                    |c| c.border_2().border_color(tokens.tertiary),
-                    |c| {
-                        c.border_1().border_color(if is_selected {
-                            tokens.primary
-                        } else {
-                            tokens.outline_variant
-                        })
-                    },
-                )
                 .when(is_selectable, |c| {
-                    c.cursor_pointer().on_click(move |_, _, cx| {
-                        let _ = select_view.update(cx, |this, cx| {
-                            this.clear_highlight(cx);
-                        });
-                        select_cmd.select_proxy(select_group.clone(), select_node.clone());
-                    })
+                    c.cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg).rounded(px(20.0)))
+                        .active(|a| a.rounded(px(14.0)))
+                        .on_click(move |_, _, cx| {
+                            let _ = select_view.update(cx, |this, cx| {
+                                this.clear_highlight(cx);
+                            });
+                            select_cmd.select_proxy(select_group.clone(), select_node.clone());
+                        })
                 })
                 .flex()
                 .flex_col()
                 .justify_between()
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(title_color)
-                                .child(member.clone()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .size(px(24.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(orb_bg)
+                                        .text_color(orb_fg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(orb_icon),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(title_color)
+                                        .child(member.clone()),
+                                ),
                         )
-                        .child(LatencyBadge::new(delay).testing(testing)),
+                        .child(latency_slot),
                 )
                 .child(
                     div()
+                        .w_full()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(subtitle_color)
-                                .child(protocol_text),
-                        )
+                        .child(meta_chips)
                         .child(
                             IconButton::new(
                                 SharedString::from(format!("proxy-probe-{group_idx}-{member_idx}")),
@@ -546,6 +698,14 @@ impl ProxiesView {
         for _ in shown..cols {
             row = row.child(div().flex_1().min_w_0());
         }
-        frame.child(row).into_any_element()
+        frame
+            .child(
+                DisclosureReveal::new(
+                    SharedString::from(format!("proxy-nodes-reveal-{group_name}-{row_start}")),
+                    row,
+                )
+                .offset(px(-8.0)),
+            )
+            .into_any_element()
     }
 }

@@ -1,7 +1,7 @@
-//! Profiles feature slice: sleek 1-row remote subscription import bar with clipboard paste,
-//! local YAML creation/file import, responsive 2-column profile registry cards with redacted
-//! hostnames and `⋯` overflow menus, activation, batch refresh, deletion, native `verve-editor`
-//! override workbench, and profile metadata editor sheets.
+//! Profiles feature slice: Concept C ("Editorial Sanctuary") Material 3 Expressive page with
+//! a full-width pill subscription import bar (supporting `http(s)://` and `clash://` /
+//! `clash-verge://` deep-links), `SegmentedGroup` / `SegmentedRow` profile rows with animated
+//! `WavyQuotaBar` progress, floating side sheets, and a contextual bottom `FloatingActionDock`.
 
 mod card;
 mod detail_sheet;
@@ -11,19 +11,23 @@ pub mod meta_sheet;
 
 use std::collections::HashSet;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, App, AppContext, ClipboardItem, Context, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px,
 };
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Banner, Button, ButtonVariant, ControlSize, IconButton, SemanticTone, TextField,
-    TextFieldEvent, TextFieldState,
+    Button, ButtonVariant, ControlSize, IconButton, SearchBar, SearchStyle, SemanticTone, Text,
+    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileSource, ProfileUsage};
-use verve_core::{DomainKind, OverrideTarget, ProfilesSlice};
-use verve_ui_kit::{EmptyState, theme_tokens};
+use verve_core::{DomainKind, OverrideTarget, ProfilesSlice, parse_deep_link_import_url};
+use verve_ui_kit::{
+    DockDivider, EmptyCanvas, FloatingActionDock, PageCanvas, SegmentedGroup, theme_tokens,
+};
 
 pub use editor_sheet::{
     OverrideWorkbenchScope, OverrideWorkbenchSheet, OverrideWorkbenchTab,
@@ -40,16 +44,15 @@ pub use meta_sheet::{
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::features::profile_metrics::{compute_quota_summary, current_unix_secs};
-use crate::shell::nav::symbol_icon;
+use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::{ConfirmDialogSpec, ShellHandle, SideSheetSpec};
 
 use detail_sheet::ProfileDetailSheet;
 
 const EXPIRING_SOON_WINDOW_SECS: i64 = 7 * 86_400;
-const TWO_COLUMN_PROFILES_BREAKPOINT_PX: f32 = 960.0;
 const LOCAL_SHEET_WIDTH_PX: f32 = 480.0;
-const META_SHEET_WIDTH_PX: f32 = 440.0;
-const DETAIL_SHEET_WIDTH_PX: f32 = 420.0;
+const META_SHEET_WIDTH_PX: f32 = 460.0;
+const DETAIL_SHEET_WIDTH_PX: f32 = 440.0;
 const WORKBENCH_SHEET_WIDTH_PX: f32 = 720.0;
 
 /// Computes a reordered profile ID list by moving the entry at `idx` by `delta` (`-1` or `+1`).
@@ -172,6 +175,7 @@ pub struct ProfilesView {
     url_input: Option<Entity<TextFieldState>>,
     url_has_text: bool,
     url_error: Option<String>,
+    importing_url: bool,
     refreshing_all: bool,
     pending_refresh_ids: HashSet<String>,
     _url_input_sub: Option<Subscription>,
@@ -202,11 +206,17 @@ impl ProfilesView {
             url_input: None,
             url_has_text: false,
             url_error: None,
+            importing_url: false,
             refreshing_all: false,
             pending_refresh_ids: HashSet::new(),
             _url_input_sub: None,
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns `true` while a remote subscription URL or deep-link import is in flight.
+    pub const fn is_importing_url(&self) -> bool {
+        self.importing_url
     }
 
     /// Returns `true` while a batch "Update All" remote refresh is in progress.
@@ -324,20 +334,25 @@ impl ProfilesView {
         cx.notify();
     }
 
-    /// Validates and submits the current remote subscription URL input.
+    /// Validates and submits the current remote subscription URL or `clash://` / `clash-verge://`
+    /// deep-link input asynchronously.
     pub fn submit_remote_url(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.importing_url {
+            return false;
+        }
         let input = self.ensure_url_input(window, cx);
         let raw = input.read(cx).value().to_string();
         let trimmed = raw.trim();
-        if !is_valid_subscription_url(trimmed) {
+        let is_deep_link = parse_deep_link_import_url(trimmed).is_ok();
+        if !is_deep_link && !is_valid_subscription_url(trimmed) {
             self.url_error = Some(rust_i18n::t!("profiles.import_bar.invalid_url").into_owned());
             cx.notify();
             return false;
         }
 
+        let submitted = trimmed.to_owned();
         self.url_error = None;
-        self.commands
-            .import_remote_profile(trimmed.to_owned(), None);
+        self.importing_url = true;
         self.commands
             .notify_info(rust_i18n::t!("profiles.importing_toast").into_owned());
         input.update(cx, |state, cx| {
@@ -345,6 +360,37 @@ impl ProfilesView {
         });
         self.url_has_text = false;
         cx.notify();
+
+        let bus = self.commands.bus().clone();
+        let tokio = self.commands.tokio_handle().clone();
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let result = tokio
+                    .spawn(async move {
+                        if is_deep_link {
+                            bus.import_deep_link(submitted).await
+                        } else {
+                            bus.import_remote_profile(submitted, None).await
+                        }
+                    })
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.importing_url = false;
+                        cx.notify();
+                    });
+                    match result {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => commands.notify_error(err.to_string()),
+                        Err(_) => {
+                            commands.notify_error(verve_core::CoreError::ChannelClosed.to_string())
+                        }
+                    }
+                });
+            })
+            .detach();
         true
     }
 
@@ -717,201 +763,161 @@ impl Render for ProfilesView {
             .iter()
             .any(|p| matches!(p.source, ProfileSource::Remote { .. }));
 
-        let weak_update_all = cx.weak_entity();
-        let weak_global_overrides = cx.weak_entity();
-        let weak_new = cx.weak_entity();
-        let page_header = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.on_surface)
-                    .child(rust_i18n::t!("profiles.title").into_owned()),
+        let url_focused = url_input
+            .read(cx)
+            .presentation()
+            .focus_handle()
+            .is_focused(window);
+        let has_url_error = self.url_error.is_some();
+
+        let paste_label = rust_i18n::t!("profiles.import_bar.paste_btn").into_owned();
+        let weak_paste = cx.weak_entity();
+        let paste_btn = Tooltip::plain(
+            "profiles-clipboard-tooltip",
+            IconButton::new(
+                "profiles-clipboard-import-btn",
+                paste_label.clone(),
+                symbol_icon(Symbol::CONTENT_PASTE),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        Button::new(
-                            "profiles-update-all-btn",
-                            rust_i18n::t!("profiles.update_all_btn").into_owned(),
-                        )
-                        .size(ControlSize::Small)
-                        .variant(ButtonVariant::Outlined)
-                        .leading_icon(symbol_icon(Symbol::SYNC))
-                        .disabled(!has_remote_profiles)
-                        .loading(self.refreshing_all)
-                        .on_activate(move |window, cx| {
-                            let _ = weak_update_all.update(cx, |this, cx| {
-                                this.refresh_all_remote_profiles(window, cx);
-                            });
-                        }),
-                    )
-                    .child(
-                        Button::new(
-                            "profiles-global-overrides-btn",
-                            rust_i18n::t!("profiles.global_overrides_btn").into_owned(),
-                        )
-                        .size(ControlSize::Small)
-                        .variant(ButtonVariant::Outlined)
-                        .leading_icon(symbol_icon(Symbol::TUNE))
-                        .on_activate(move |window, cx| {
-                            let _ = weak_global_overrides.update(cx, |this, cx| {
-                                this.open_global_overrides_sheet(
-                                    OverrideWorkbenchTab::GlobalMerge,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                    )
-                    .child(
-                        Button::new(
-                            "profiles-new-local-btn",
-                            rust_i18n::t!("profiles.new_local_btn").into_owned(),
-                        )
-                        .size(ControlSize::Small)
-                        .variant(ButtonVariant::FilledTonal)
-                        .leading_icon(symbol_icon(Symbol::ADD))
-                        .on_activate(move |window, cx| {
-                            let _ = weak_new.update(cx, |this, cx| {
-                                this.open_new_local_sheet(window, cx);
-                            });
-                        }),
-                    ),
-            );
-
-        // `ControlSize::Small` action controls render a 40dp visual container centered inside a
-        // 48dp minimum interactive target (4dp vertical inset). Match the field's visual height
-        // and apply the same 4dp top inset under `items_start` so the input and buttons stay
-        // edge- and center-aligned even when inline `url_error` text expands below the field.
-        // Render a compact 28dp trailing clear control instead of `TextField::clearable(true)`,
-        // whose built-in 48dp-target `IconButton` would expand the 40dp field to 56dp once text
-        // is entered.
-        let mut url_field = TextField::outlined(
-            "profiles-url-input",
-            rust_i18n::t!("profiles.import_bar.url_label").into_owned(),
-            &url_input,
-        )
-        .show_label(false)
-        .min_height(px(40.0));
-
-        if !url_input.read(cx).value().is_empty() {
-            let clear_label = rust_i18n::t!("profiles.import_bar.clear_btn").into_owned();
-            let weak_clear_click = cx.weak_entity();
-            let weak_clear_a11y = cx.weak_entity();
-            let clear_focus_click = url_input.read(cx).presentation().focus_handle().clone();
-            let clear_focus_a11y = clear_focus_click.clone();
-            url_field = url_field.trailing(
-                div()
-                    .flex_none()
-                    .capture_any_mouse_down(|event, window, _| {
-                        if event.button == MouseButton::Left {
-                            window.prevent_default();
-                        }
-                    })
-                    .child(
-                        gpui_base::Button::new("profiles-url-clear-btn")
-                            .accessibility_label(clear_label)
-                            .size(px(28.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(tokens.on_surface_variant)
-                            .hover(|style| style.bg(tokens.on_surface.opacity(0.08)))
-                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                                let _ = weak_clear_a11y.update(cx, |this, cx| {
-                                    this.set_remote_url_input("", window, cx);
-                                });
-                                clear_focus_a11y.focus(window, cx);
-                            })
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ = weak_clear_click.update(cx, |this, cx| {
-                                    this.set_remote_url_input("", window, cx);
-                                });
-                                clear_focus_click.focus(window, cx);
-                            })
-                            .child(symbol_icon(Symbol::CLOSE).size(px(18.0))),
-                    ),
-            );
-        }
-
-        if let Some(err) = self.url_error.as_ref() {
-            url_field = url_field.error(err.clone());
-        }
+            .size(ControlSize::Small)
+            .disabled(self.importing_url)
+            .on_activate(move |window, cx| {
+                let _ = weak_paste.update(cx, |this, cx| {
+                    this.import_from_clipboard(window, cx);
+                });
+            }),
+            paste_label,
+        );
 
         let weak_import = cx.weak_entity();
-        let weak_paste = cx.weak_entity();
-        let import_bar = div()
+        let import_btn = Button::new(
+            "profiles-url-import-btn",
+            rust_i18n::t!("common.import").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .variant(ButtonVariant::Filled)
+        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+        .loading(self.importing_url)
+        .on_activate(move |window, cx| {
+            let _ = weak_import.update(cx, |this, cx| {
+                this.submit_remote_url(window, cx);
+            });
+        });
+
+        let link_icon_color = if has_url_error {
+            tokens.error
+        } else if url_focused {
+            tokens.primary
+        } else {
+            tokens.on_surface_variant
+        };
+
+        let pill_bar = div()
             .w_full()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(8.0))
-            .child(div().flex_1().min_w_0().pt(px(4.0)).child(url_field))
+            .rounded_full()
+            .when(has_url_error, |el| el.border_2().border_color(tokens.error))
             .child(
-                div().flex_none().child(
-                    IconButton::outlined(
-                        "profiles-clipboard-import-btn",
-                        rust_i18n::t!("profiles.import_bar.paste_btn").into_owned(),
-                        symbol_icon(Symbol::CONTENT_PASTE),
-                    )
-                    .size(ControlSize::Small)
-                    .on_activate(move |window, cx| {
-                        let _ = weak_paste.update(cx, |this, cx| {
-                            this.import_from_clipboard(window, cx);
-                        });
+                SearchBar::inline(
+                    "profiles-url-input",
+                    rust_i18n::t!("profiles.import_bar.url_label").into_owned(),
+                    &url_input,
+                )
+                .clear_button(true)
+                .style(SearchStyle {
+                    container: Some(if url_focused {
+                        tokens.surface_container_highest
+                    } else {
+                        tokens.surface_container_high
                     }),
-                ),
-            )
-            .child(
-                div().flex_none().child(
-                    Button::new(
-                        "profiles-url-import-btn",
-                        rust_i18n::t!("common.import").into_owned(),
-                    )
-                    .size(ControlSize::Small)
-                    .variant(ButtonVariant::Filled)
-                    .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-                    .on_activate(move |window, cx| {
-                        let _ = weak_import.update(cx, |this, cx| {
-                            this.submit_remote_url(window, cx);
-                        });
+                    input_colors: Some(TextFieldColors {
+                        focused: TextFieldColorOverrides {
+                            indicator: Some(if has_url_error {
+                                tokens.error
+                            } else {
+                                tokens.primary
+                            }),
+                            ..Default::default()
+                        },
+                        ..Default::default()
                     }),
+                    ..Default::default()
+                })
+                .leading(
+                    div()
+                        .text_color(link_icon_color)
+                        .child(symbol_icon(Symbol::LINK).size(px(20.0))),
+                )
+                .input(move |field| field.invalid(has_url_error))
+                .trailing(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(paste_btn)
+                        .child(import_btn),
                 ),
             );
 
-        let mut root = div()
-            .id("profiles-page")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p(px(16.0))
+        let mut import_section = div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(page_header)
-            .child(import_bar);
+            .gap(px(6.0))
+            .child(pill_bar);
+        if let Some(err) = self.url_error.as_ref() {
+            import_section = import_section.child(
+                div().px(px(18.0)).child(
+                    Text::label_medium(err.clone())
+                        .emphasized(true)
+                        .color(ColorRole::Error),
+                ),
+            );
+        }
+
+        let mut canvas = PageCanvas::new();
 
         if let Some(diag) = profiles.last_compile_diagnostic.as_ref() {
-            root = root.child(
-                Banner::new("profiles-compile-diagnostic", diag.to_string())
-                    .title(rust_i18n::t!("profiles.compile_failed").into_owned())
-                    .tone(SemanticTone::Danger),
+            canvas = canvas.child(
+                div()
+                    .id("profiles-compile-diagnostic")
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .rounded(px(20.0))
+                    .bg(tokens.error_container)
+                    .text_color(tokens.on_error_container)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(2.0))
+                            .text_color(tokens.error)
+                            .child(symbol_icon_filled(Symbol::ERROR).size(px(20.0))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                Text::title_small(
+                                    rust_i18n::t!("profiles.compile_failed").into_owned(),
+                                )
+                                .emphasized(true)
+                                .color_override(tokens.on_error_container),
+                            )
+                            .child(
+                                Text::body_small(diag.to_string())
+                                    .wrap()
+                                    .color_override(tokens.on_error_container),
+                            ),
+                    ),
             );
         }
 
@@ -922,75 +928,156 @@ impl Render for ProfilesView {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("\n");
-            root = root.child(
-                Banner::new("profiles-overrides-skipped", details)
-                    .title(
-                        rust_i18n::t!(
-                            "profiles.overrides_skipped",
-                            count = profiles.last_compile_skipped.len()
-                        )
-                        .into_owned(),
+            canvas = canvas.child(
+                div()
+                    .id("profiles-overrides-skipped")
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .rounded(px(20.0))
+                    .bg(tokens.warning_container)
+                    .text_color(tokens.on_warning_container)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(px(2.0))
+                            .text_color(tokens.warning)
+                            .child(symbol_icon_filled(Symbol::WARNING).size(px(20.0))),
                     )
-                    .tone(SemanticTone::Warning),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                Text::title_small(
+                                    rust_i18n::t!(
+                                        "profiles.overrides_skipped",
+                                        count = profiles.last_compile_skipped.len()
+                                    )
+                                    .into_owned(),
+                                )
+                                .emphasized(true)
+                                .color_override(tokens.on_warning_container),
+                            )
+                            .child(
+                                Text::body_small(details)
+                                    .wrap()
+                                    .color_override(tokens.on_warning_container),
+                            ),
+                    ),
             );
         }
+
+        canvas = canvas.child(import_section);
 
         if profiles.profiles.is_empty() {
             let weak_empty = cx.weak_entity();
-            return root.child(
-                EmptyState::new(rust_i18n::t!("profiles.empty.title").into_owned(), "").action(
-                    Button::new(
-                        "profiles-empty-new-local",
-                        rust_i18n::t!("profiles.new_local_btn").into_owned(),
-                    )
-                    .size(ControlSize::Small)
-                    .variant(ButtonVariant::FilledTonal)
-                    .leading_icon(symbol_icon(Symbol::ADD))
-                    .on_activate(move |window, cx| {
-                        let _ = weak_empty.update(cx, |this, cx| {
-                            this.open_new_local_sheet(window, cx);
-                        });
-                    }),
-                ),
+            canvas = canvas.child(
+                EmptyCanvas::new(rust_i18n::t!("profiles.empty.title").into_owned())
+                    .icon(symbol_icon(Symbol::DESCRIPTION).size(px(32.0)))
+                    .action(
+                        Button::new(
+                            "profiles-empty-new-local",
+                            rust_i18n::t!("profiles.new_local_btn").into_owned(),
+                        )
+                        .size(ControlSize::Small)
+                        .variant(ButtonVariant::Filled)
+                        .leading_icon(symbol_icon(Symbol::ADD))
+                        .on_activate(move |window, cx| {
+                            let _ = weak_empty.update(cx, |this, cx| {
+                                this.open_new_local_sheet(window, cx);
+                            });
+                        }),
+                    ),
+            );
+        } else {
+            let rows = profiles.profiles.iter().enumerate().map(|(idx, entry)| {
+                self.render_profile_row(idx, entry, &profiles, now_unix, &tokens, cx)
+            });
+            canvas = canvas.child(SegmentedGroup::new().rows(rows));
+        }
+
+        let is_empty = profiles.profiles.is_empty();
+        let weak_global_overrides = cx.weak_entity();
+        let mut floating_dock = FloatingActionDock::new(
+            "profiles-floating-dock",
+            rust_i18n::t!("profiles.title").into_owned(),
+        );
+        if !is_empty {
+            let weak_new = cx.weak_entity();
+            floating_dock = floating_dock.child(
+                Button::new(
+                    "profiles-new-local-btn",
+                    rust_i18n::t!("profiles.new_local_btn").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .variant(ButtonVariant::Text)
+                .leading_icon(symbol_icon(Symbol::ADD))
+                .on_activate(move |window, cx| {
+                    let _ = weak_new.update(cx, |this, cx| {
+                        this.open_new_local_sheet(window, cx);
+                    });
+                }),
+            );
+        }
+        floating_dock = floating_dock.child(
+            Button::new(
+                "profiles-global-overrides-btn",
+                rust_i18n::t!("profiles.global_overrides_btn").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .variant(ButtonVariant::Text)
+            .leading_icon(symbol_icon(Symbol::TUNE))
+            .on_activate(move |window, cx| {
+                let _ = weak_global_overrides.update(cx, |this, cx| {
+                    this.open_global_overrides_sheet(OverrideWorkbenchTab::GlobalMerge, window, cx);
+                });
+            }),
+        );
+        if !is_empty {
+            let weak_update_all = cx.weak_entity();
+            floating_dock = floating_dock.child(DockDivider::new()).child(
+                Button::new(
+                    "profiles-update-all-btn",
+                    rust_i18n::t!("profiles.update_all_btn").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .variant(ButtonVariant::Filled)
+                .leading_icon(symbol_icon(Symbol::SYNC))
+                .loading(self.refreshing_all)
+                .disabled(!has_remote_profiles)
+                .on_activate(move |window, cx| {
+                    let _ = weak_update_all.update(cx, |this, cx| {
+                        this.refresh_all_remote_profiles(window, cx);
+                    });
+                }),
             );
         }
 
-        let two_cols = f32::from(window.viewport_size().width) >= TWO_COLUMN_PROFILES_BREAKPOINT_PX
-            && profiles.profiles.len() > 1;
-        if two_cols {
-            let mut grid = div().w_full().flex().flex_col().gap(px(12.0));
-            for (chunk_idx, pair) in profiles.profiles.chunks(2).enumerate() {
-                let base_idx = chunk_idx * 2;
-                let mut row = div()
+        div()
+            .id("profiles-page")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("profiles-scroll")
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .flex()
-                    .flex_row()
-                    .items_stretch()
-                    .gap(px(12.0));
-                for (offset, entry) in pair.iter().enumerate() {
-                    row = row.child(div().flex_1().min_w_0().child(self.render_profile_card(
-                        base_idx + offset,
-                        entry,
-                        &profiles,
-                        now_unix,
-                        &tokens,
-                        cx,
-                    )));
-                }
-                if pair.len() == 1 {
-                    row = row.child(div().flex_1().min_w_0());
-                }
-                grid = grid.child(row);
-            }
-            root = root.child(grid);
-        } else {
-            for (idx, entry) in profiles.profiles.iter().enumerate() {
-                root = root
-                    .child(self.render_profile_card(idx, entry, &profiles, now_unix, &tokens, cx));
-            }
-        }
-
-        root
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(canvas),
+            )
+            .child(floating_dock)
     }
 }
 

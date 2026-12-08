@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/verve-icon.png" alt="Verve" width="88" height="88" />
+  <img src="assets/verve-icon.png" alt="Verve 图标" width="96" height="96" />
 </p>
 
 <h1 align="center">Verve</h1>
@@ -12,7 +12,7 @@
   <a href="README.md">English</a> | 中文
 </p>
 
-Verve 基于 **Rust** 与 **GPUI** 构建，以简洁的 Material 3 界面管理 Mihomo 订阅、代理组、系统代理与 TUN 模式。关闭窗口后仅保留轻量的后台核心与托盘图标。
+Verve 基于 **Rust** 与 **GPUI** 构建，以支持动态主题色的 Material 3 Expressive 界面管理 Mihomo 订阅、代理组、系统代理与 TUN 模式。关闭窗口后仅保留轻量的后台核心与托盘图标。
 
 ## 功能
 
@@ -23,7 +23,7 @@ Verve 基于 **Rust** 与 **GPUI** 构建，以简洁的 Material 3 界面管理
 - **活动**：实时连接、规则与日志，可从连接一键添加规则。
 - **DNS、GeoData 与内核设置**：DNS 精简表单或原始 YAML、GeoData 更新、混合端口、局域网访问、IPv6 等。
 - **备份与同步**：本地加密归档与 WebDAV 同步。
-- **日常便利**：托盘菜单、全局快捷键、开机自启、静默启动、应用内更新，支持简体中文与 English。
+- **日常便利**：浅色/深色与动态主题色、托盘菜单、全局快捷键、开机自启、静默启动、应用内更新，支持简体中文与 English。
 
 ## 系统要求
 

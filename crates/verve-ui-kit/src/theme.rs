@@ -6,11 +6,13 @@ use gpui::{App, Global, Hsla, SharedString};
 use gpui_base::TypographyTokens;
 use gpui_material::MaterialTheme;
 use gpui_material::foundation::color as argb_to_hsla;
-use gpui_material::theme::{Appearance, Argb, ColorRole, ColorScheme};
+use gpui_material::theme::{
+    Appearance, Argb, ColorRole, ColorScheme, DynamicVariant, MotionScheme, SpecVersion,
+};
 use serde::{Deserialize, Serialize};
 
-/// Default Material 3 Expressive deep-teal seed color (`0xFF006A6A`).
-pub const DEFAULT_SEED_ARGB: u32 = 0xFF00_6A6A;
+/// Default Material 3 Editorial Sanctuary sage seed color (`0xFF386A20`).
+pub const DEFAULT_SEED_ARGB: u32 = 0xFF38_6A20;
 
 /// Curated Material 3 Expressive dynamic-color seed preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -21,35 +23,35 @@ pub struct ThemeSeedPreset {
     pub argb: u32,
 }
 
-/// Seven curated Material 3 Expressive seed color presets.
+/// Seven curated Material 3 dynamic-color seed presets anchored by Editorial Sanctuary Sage.
 pub const SEED_COLOR_PRESETS: &[ThemeSeedPreset] = &[
+    ThemeSeedPreset {
+        id: "sage",
+        argb: 0xFF38_6A20,
+    },
+    ThemeSeedPreset {
+        id: "terracotta",
+        argb: 0xFF9C_4221,
+    },
+    ThemeSeedPreset {
+        id: "violet",
+        argb: 0xFF67_50A4,
+    },
+    ThemeSeedPreset {
+        id: "ocean",
+        argb: 0xFF00_6493,
+    },
+    ThemeSeedPreset {
+        id: "rose",
+        argb: 0xFF8E_4562,
+    },
     ThemeSeedPreset {
         id: "deep_teal",
         argb: 0xFF00_6A6A,
     },
     ThemeSeedPreset {
-        id: "ocean_blue",
-        argb: 0xFF1A_6585,
-    },
-    ThemeSeedPreset {
         id: "indigo",
         argb: 0xFF4F_5B92,
-    },
-    ThemeSeedPreset {
-        id: "forest_green",
-        argb: 0xFF2E_6B4F,
-    },
-    ThemeSeedPreset {
-        id: "terracotta",
-        argb: 0xFF9C_413D,
-    },
-    ThemeSeedPreset {
-        id: "plum",
-        argb: 0xFF7B_4E7F,
-    },
-    ThemeSeedPreset {
-        id: "amber",
-        argb: 0xFF82_5500,
     },
 ];
 
@@ -135,17 +137,30 @@ impl AppearanceMode {
 /// Builds a [`MaterialTheme`] for the requested [`AppearanceMode`], optional seed ARGB color,
 /// and current host `system_dark` flag.
 ///
-/// When `seed_argb` is `None`, the Material 3 baseline scheme is returned.
+/// Enables Material 3 Expressive spring physics ([`MotionScheme::Expressive`]) and, when
+/// `seed_argb` is supplied, derives a serene TonalSpot dynamic color scheme
+/// ([`DynamicVariant::TonalSpot`], [`SpecVersion::Spec2021`]) matching Concept C's Editorial
+/// Sanctuary tonal hierarchy. When `seed_argb` is `None`, the Material 3 baseline color scheme is
+/// used with Expressive motion.
 pub fn build_material_theme(
     mode: AppearanceMode,
     seed_argb: Option<u32>,
     system_dark: bool,
 ) -> MaterialTheme {
     let appearance = mode.resolve_appearance(system_dark);
-    match seed_argb {
-        Some(argb) => MaterialTheme::from_seed(Argb::from_u32(argb), appearance, 0.0),
-        None => MaterialTheme::baseline(appearance),
-    }
+    let colors = match seed_argb {
+        Some(argb) => ColorScheme::from_seed_with(
+            Argb::from_u32(argb),
+            appearance,
+            0.0,
+            DynamicVariant::TonalSpot,
+            SpecVersion::Spec2021,
+        ),
+        None => ColorScheme::baseline(appearance),
+    };
+    MaterialTheme::baseline(appearance)
+        .colors(colors)
+        .motion(MotionScheme::Expressive)
 }
 
 /// Initializes `gpui-material` and `gpui-base` with the initial [`MaterialTheme`].
@@ -181,18 +196,30 @@ pub struct ThemeTokens {
     pub is_dark: bool,
     /// Primary background surface (`surface`).
     pub surface: Hsla,
+    /// Dimmed surface backdrop (`surface_dim`).
+    pub surface_dim: Hsla,
+    /// Brightened surface plane (`surface_bright`).
+    pub surface_bright: Hsla,
     /// Lowest-emphasis surface container (`surface_container_lowest`).
     pub surface_container_lowest: Hsla,
-    /// Low-emphasis card surface (`surface_container_low`).
+    /// Low-emphasis segmented row / list surface (`surface_container_low`).
     pub surface_container_low: Hsla,
-    /// Default surface container (`surface_container`).
+    /// Default contained module surface (`surface_container`).
     pub surface_container: Hsla,
     /// High-emphasis surface container (`surface_container_high`).
     pub surface_container_high: Hsla,
+    /// Highest-emphasis floating toolbar / emphasis surface (`surface_container_highest`).
+    pub surface_container_highest: Hsla,
     /// Primary text and icon foreground (`on_surface`).
     pub on_surface: Hsla,
-    /// Muted secondary text and icon foreground (`on_surface_variant`).
+    /// Secondary text and icon foreground (`on_surface_variant`).
     pub on_surface_variant: Hsla,
+    /// Inverse surface for snackbars and high-contrast floating feedback (`inverse_surface`).
+    pub inverse_surface: Hsla,
+    /// Foreground paired with `inverse_surface` (`inverse_on_surface`).
+    pub inverse_on_surface: Hsla,
+    /// Primary accent tuned for `inverse_surface` (`inverse_primary`).
+    pub inverse_primary: Hsla,
     /// Primary brand accent (`primary`).
     pub primary: Hsla,
     /// Foreground paired with `primary` (`on_primary`).
@@ -203,38 +230,60 @@ pub struct ThemeTokens {
     pub on_primary_container: Hsla,
     /// Secondary brand accent (`secondary`).
     pub secondary: Hsla,
+    /// Foreground paired with `secondary` (`on_secondary`).
+    pub on_secondary: Hsla,
     /// Tonal secondary container (`secondary_container`).
     pub secondary_container: Hsla,
     /// Foreground paired with `secondary_container` (`on_secondary_container`).
     pub on_secondary_container: Hsla,
     /// Tertiary brand accent (`tertiary`).
     pub tertiary: Hsla,
+    /// Foreground paired with `tertiary` (`on_tertiary`).
+    pub on_tertiary: Hsla,
     /// Tonal tertiary container (`tertiary_container`).
     pub tertiary_container: Hsla,
     /// Foreground paired with `tertiary_container` (`on_tertiary_container`).
     pub on_tertiary_container: Hsla,
     /// Prominent border outline (`outline`).
     pub outline: Hsla,
-    /// Subtle divider and card outline (`outline_variant`).
+    /// Subtle divider and outline variant (`outline_variant`).
     pub outline_variant: Hsla,
+    /// Modal scrim color (`scrim`).
+    pub scrim: Hsla,
+    /// Elevation shadow color (`shadow`).
+    pub shadow: Hsla,
     /// Error accent (`error`).
     pub error: Hsla,
+    /// Foreground paired with `error` (`on_error`).
+    pub on_error: Hsla,
     /// Error container fill (`error_container`).
     pub error_container: Hsla,
     /// Foreground paired with `error_container` (`on_error_container`).
     pub on_error_container: Hsla,
     /// Success accent (`success`).
     pub success: Hsla,
+    /// Foreground paired with `success` (`on_success`).
+    pub on_success: Hsla,
     /// Success container fill (`success_container`).
     pub success_container: Hsla,
     /// Foreground paired with `success_container` (`on_success_container`).
     pub on_success_container: Hsla,
     /// Warning accent (`warning`).
     pub warning: Hsla,
+    /// Foreground paired with `warning` (`on_warning`).
+    pub on_warning: Hsla,
     /// Warning container fill (`warning_container`).
     pub warning_container: Hsla,
     /// Foreground paired with `warning_container` (`on_warning_container`).
     pub on_warning_container: Hsla,
+    /// Informational accent (`info`).
+    pub info: Hsla,
+    /// Foreground paired with `info` (`on_info`).
+    pub on_info: Hsla,
+    /// Informational container fill (`info_container`).
+    pub info_container: Hsla,
+    /// Foreground paired with `info_container` (`on_info_container`).
+    pub on_info_container: Hsla,
 }
 
 impl ThemeTokens {
@@ -243,33 +292,50 @@ impl ThemeTokens {
         Self {
             is_dark: is_dark_theme(theme),
             surface: role_color(theme, ColorRole::Surface),
+            surface_dim: role_color(theme, ColorRole::SurfaceDim),
+            surface_bright: role_color(theme, ColorRole::SurfaceBright),
             surface_container_lowest: role_color(theme, ColorRole::SurfaceContainerLowest),
             surface_container_low: role_color(theme, ColorRole::SurfaceContainerLow),
             surface_container: role_color(theme, ColorRole::SurfaceContainer),
             surface_container_high: role_color(theme, ColorRole::SurfaceContainerHigh),
+            surface_container_highest: role_color(theme, ColorRole::SurfaceContainerHighest),
             on_surface: role_color(theme, ColorRole::OnSurface),
             on_surface_variant: role_color(theme, ColorRole::OnSurfaceVariant),
+            inverse_surface: role_color(theme, ColorRole::InverseSurface),
+            inverse_on_surface: role_color(theme, ColorRole::InverseOnSurface),
+            inverse_primary: role_color(theme, ColorRole::InversePrimary),
             primary: role_color(theme, ColorRole::Primary),
             on_primary: role_color(theme, ColorRole::OnPrimary),
             primary_container: role_color(theme, ColorRole::PrimaryContainer),
             on_primary_container: role_color(theme, ColorRole::OnPrimaryContainer),
             secondary: role_color(theme, ColorRole::Secondary),
+            on_secondary: role_color(theme, ColorRole::OnSecondary),
             secondary_container: role_color(theme, ColorRole::SecondaryContainer),
             on_secondary_container: role_color(theme, ColorRole::OnSecondaryContainer),
             tertiary: role_color(theme, ColorRole::Tertiary),
+            on_tertiary: role_color(theme, ColorRole::OnTertiary),
             tertiary_container: role_color(theme, ColorRole::TertiaryContainer),
             on_tertiary_container: role_color(theme, ColorRole::OnTertiaryContainer),
             outline: role_color(theme, ColorRole::Outline),
             outline_variant: role_color(theme, ColorRole::OutlineVariant),
+            scrim: role_color(theme, ColorRole::Scrim),
+            shadow: role_color(theme, ColorRole::Shadow),
             error: role_color(theme, ColorRole::Error),
+            on_error: role_color(theme, ColorRole::OnError),
             error_container: role_color(theme, ColorRole::ErrorContainer),
             on_error_container: role_color(theme, ColorRole::OnErrorContainer),
             success: role_color(theme, ColorRole::Success),
+            on_success: role_color(theme, ColorRole::OnSuccess),
             success_container: role_color(theme, ColorRole::SuccessContainer),
             on_success_container: role_color(theme, ColorRole::OnSuccessContainer),
             warning: role_color(theme, ColorRole::Warning),
+            on_warning: role_color(theme, ColorRole::OnWarning),
             warning_container: role_color(theme, ColorRole::WarningContainer),
             on_warning_container: role_color(theme, ColorRole::OnWarningContainer),
+            info: role_color(theme, ColorRole::Info),
+            on_info: role_color(theme, ColorRole::OnInfo),
+            info_container: role_color(theme, ColorRole::InfoContainer),
+            on_info_container: role_color(theme, ColorRole::OnInfoContainer),
         }
     }
 }
@@ -539,19 +605,28 @@ mod tests {
     }
 
     #[test]
-    fn build_material_theme_resolves_appearance_and_seed() {
+    fn build_material_theme_resolves_appearance_expressive_motion_and_seed() {
         let light = build_material_theme(AppearanceMode::System, Some(DEFAULT_SEED_ARGB), false);
         assert!(!is_dark_theme(&light));
+        assert_eq!(light.motion, MotionScheme::Expressive);
 
         let dark = build_material_theme(AppearanceMode::System, Some(DEFAULT_SEED_ARGB), true);
         assert!(is_dark_theme(&dark));
+        assert_eq!(dark.motion, MotionScheme::Expressive);
 
         let baseline_dark = build_material_theme(AppearanceMode::Dark, None, false);
         assert!(is_dark_theme(&baseline_dark));
+        assert_eq!(baseline_dark.motion, MotionScheme::Expressive);
         assert_ne!(
             dark.colors.color(ColorRole::Primary),
             baseline_dark.colors.color(ColorRole::Primary)
         );
+
+        let tokens = ThemeTokens::from_theme(&light);
+        assert_ne!(tokens.surface, tokens.surface_container_highest);
+        assert_ne!(tokens.surface_dim, tokens.surface_bright);
+        assert_ne!(tokens.surface, tokens.inverse_surface);
+        assert_ne!(tokens.info, tokens.info_container);
     }
 
     #[test]
@@ -603,5 +678,43 @@ mod tests {
 
         assert_eq!(format_hex_seed_color(0xFF00_6A6A), "#006A6A");
         assert_eq!(format_hex_seed_color(0x001A_6585), "#1A6585");
+    }
+
+    #[test]
+    fn default_sage_seed_generates_serene_neutral_surfaces_and_harmonious_secondary() {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+        let light_tokens = ThemeTokens::from_theme(&light);
+
+        // Light surface must be a calm warm neutral off-white (tiny RGB chroma, high lightness),
+        // never a saturated cyan wash.
+        let [_, sr, sg, sb] = light.colors.color(ColorRole::Surface).channels();
+        let surface_chroma = sr.max(sg).max(sb) - sr.min(sg).min(sb);
+        assert!(
+            surface_chroma <= 16 && sr >= 240 && sg >= 240 && sb >= 235,
+            "expected serene low-chroma off-white light surface, got #{sr:02X}{sg:02X}{sb:02X} (chroma={surface_chroma})"
+        );
+
+        // Dark surface must be deep calm charcoal-sage (`#11140F`-range), not bright or neon.
+        let [_, dr, dg, db] = dark.colors.color(ColorRole::Surface).channels();
+        assert!(
+            dr <= 28 && dg <= 28 && db <= 28 && dg >= dr && dg >= db,
+            "expected deep calm dark sage surface, got #{dr:02X}{dg:02X}{db:02X}"
+        );
+
+        // Secondary container must stay harmonious with primary sage green (not rotated into yellow/amber).
+        let hue_diff = (light_tokens.secondary_container.h - light_tokens.primary.h).abs();
+        let circular_hue_diff = hue_diff.min(1.0 - hue_diff);
+        assert!(
+            circular_hue_diff < 0.08,
+            "expected secondary_container hue ({}) near primary sage hue ({})",
+            light_tokens.secondary_container.h,
+            light_tokens.primary.h
+        );
+        // Primary on_primary must stay crisp white in Light mode.
+        assert_eq!(
+            light.colors.color(ColorRole::OnPrimary),
+            Argb::from_u32(0xFFFF_FFFF)
+        );
     }
 }

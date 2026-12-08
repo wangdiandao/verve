@@ -8,15 +8,18 @@ use std::sync::{Arc, OnceLock};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, Global, Image, ImageFormat,
     InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, img, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
+use gpui_material::theme::CornerShape;
 use gpui_material::{
-    Banner, Button, Checkbox, CheckboxState, ControlSize, Icon, IconButton, IconName,
-    LinearProgress, SemanticTone,
+    Banner, BannerColors, Button, Checkbox, CheckboxState, ControlSize, Icon, IconButton, IconName,
+    SemanticTone, Text,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::{DomainKind, UpdateCheckResult, UpdateStage};
-use verve_ui_kit::{format_bytes, theme_tokens};
+use verve_ui_kit::{
+    TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar, format_bytes, theme_tokens,
+};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
@@ -287,13 +290,11 @@ impl UpdateDialogView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.on_surface_variant)
-                    .child(rust_i18n::t!("update_dialog.changelog_title").into_owned()),
+                Text::label_medium(rust_i18n::t!("update_dialog.changelog_title").into_owned())
+                    .emphasized(true)
+                    .color_override(tokens.on_surface_variant),
             )
             .child(
                 div()
@@ -304,10 +305,8 @@ impl UpdateDialogView {
                     .overflow_y_scroll()
                     .track_scroll(&self.changelog_scroll)
                     .p(px(14.0))
-                    .rounded(px(14.0))
-                    .bg(tokens.surface_container)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
+                    .rounded(px(18.0))
+                    .bg(tokens.surface_container_lowest)
                     .child(list),
             )
     }
@@ -332,8 +331,9 @@ impl UpdateDialogView {
                         let frac = (*downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32;
                         let pct = (frac * 100.0).round() as u32;
                         (
-                            LinearProgress::new("verve-update-progress", "Download progress")
-                                .value(frac),
+                            WavyQuotaBar::new("verve-update-progress", "Download progress")
+                                .value(frac)
+                                .wave_speed(px(18.0)),
                             format!(
                                 "{} / {} ({pct}%)",
                                 format_bytes(*downloaded_bytes),
@@ -342,8 +342,8 @@ impl UpdateDialogView {
                         )
                     }
                     None => (
-                        LinearProgress::new("verve-update-progress", "Download progress")
-                            .indeterminate(),
+                        WavyQuotaBar::new("verve-update-progress", "Download progress")
+                            .wave_speed(px(18.0)),
                         format_bytes(*downloaded_bytes),
                     ),
                 };
@@ -351,11 +351,9 @@ impl UpdateDialogView {
                 Some(
                     div()
                         .w_full()
-                        .p(px(12.0))
-                        .rounded(px(12.0))
+                        .p(px(14.0))
+                        .rounded(px(16.0))
                         .bg(tokens.surface_container)
-                        .border_1()
-                        .border_color(tokens.outline_variant)
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
@@ -370,7 +368,7 @@ impl UpdateDialogView {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_xs()
+                                        .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tokens.on_surface)
                                         .child(
@@ -382,36 +380,38 @@ impl UpdateDialogView {
                                         ),
                                 )
                                 .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(tokens.on_surface_variant)
-                                        .child(progress_text),
+                                    div().flex_none().child(
+                                        Text::label_medium(progress_text)
+                                            .color_override(tokens.on_surface_variant),
+                                    ),
                                 ),
                         )
-                        .child(div().w_full().h(px(6.0)).child(progress_bar))
+                        .child(div().w_full().child(progress_bar))
                         .into_any_element(),
                 )
             }
             UpdateStage::Verifying => Some(
                 div()
                     .w_full()
-                    .p(px(12.0))
-                    .rounded(px(12.0))
+                    .p(px(14.0))
+                    .rounded(px(16.0))
                     .bg(tokens.surface_container)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface)
-                            .child(rust_i18n::t!("update_dialog.verifying_label").into_owned()),
+                        Text::label_medium(
+                            rust_i18n::t!("update_dialog.verifying_label").into_owned(),
+                        )
+                        .emphasized(true)
+                        .color_override(tokens.on_surface),
                     )
-                    .child(div().w_full().h(px(6.0)).child(
-                        LinearProgress::new("verve-update-verifying", "Verifying").indeterminate(),
-                    ))
+                    .child(
+                        div().w_full().child(
+                            WavyQuotaBar::new("verve-update-verifying", "Verifying")
+                                .wave_speed(px(18.0)),
+                        ),
+                    )
                     .into_any_element(),
             ),
             UpdateStage::ReadyToInstall { .. } => Some(
@@ -420,6 +420,15 @@ impl UpdateDialogView {
                     rust_i18n::t!("update_dialog.ready_banner").into_owned(),
                 )
                 .tone(SemanticTone::Success)
+                .shape(CornerShape::Radii([20.0; 4]))
+                .colors(BannerColors {
+                    container: Some(tokens.success_container),
+                    title: Some(tokens.on_success_container),
+                    message: Some(tokens.on_success_container),
+                    icon: Some(tokens.success),
+                    border: Some(gpui::transparent_black()),
+                    dismiss: Some(tokens.on_success_container),
+                })
                 .into_any_element(),
             ),
             UpdateStage::Installing => Some(
@@ -428,6 +437,15 @@ impl UpdateDialogView {
                     rust_i18n::t!("update_dialog.installing_banner").into_owned(),
                 )
                 .tone(SemanticTone::Info)
+                .shape(CornerShape::Radii([20.0; 4]))
+                .colors(BannerColors {
+                    container: Some(tokens.info_container),
+                    title: Some(tokens.on_info_container),
+                    message: Some(tokens.on_info_container),
+                    icon: Some(tokens.info),
+                    border: Some(gpui::transparent_black()),
+                    dismiss: Some(tokens.on_info_container),
+                })
                 .into_any_element(),
             ),
             UpdateStage::Failed { message } => {
@@ -443,7 +461,16 @@ impl UpdateDialogView {
                         .gap(px(8.0))
                         .child(
                             Banner::new("verve-update-error-banner", message.clone())
-                                .tone(SemanticTone::Danger),
+                                .tone(SemanticTone::Danger)
+                                .shape(CornerShape::Radii([20.0; 4]))
+                                .colors(BannerColors {
+                                    container: Some(tokens.error_container),
+                                    title: Some(tokens.on_error_container),
+                                    message: Some(tokens.on_error_container),
+                                    icon: Some(tokens.error),
+                                    border: Some(gpui::transparent_black()),
+                                    dismiss: Some(tokens.on_error_container),
+                                }),
                         )
                         .child(
                             div().flex().justify_end().child(
@@ -510,27 +537,23 @@ impl Render for UpdateDialogView {
             .items_center()
             .gap(px(8.0))
             .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(2.0))
-                    .rounded_full()
-                    .bg(tokens.primary_container)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_primary_container)
-                    .child(
-                        rust_i18n::t!(
-                            "update_dialog.version_transition",
-                            current = current_ver,
-                            latest = latest_ver
-                        )
-                        .into_owned(),
-                    ),
+                TonalPill::new(
+                    rust_i18n::t!(
+                        "update_dialog.version_transition",
+                        current = current_ver,
+                        latest = latest_ver
+                    )
+                    .into_owned(),
+                )
+                .tone(TonalPillTone::Primary),
             );
         if let Some(date) = published_date {
-            meta_row = meta_row.child(div().text_xs().text_color(tokens.on_surface_variant).child(
-                rust_i18n::t!("update_dialog.published_at", date = date.as_str()).into_owned(),
-            ));
+            meta_row = meta_row.child(
+                Text::label_medium(
+                    rust_i18n::t!("update_dialog.published_at", date = date.as_str()).into_owned(),
+                )
+                .color_override(tokens.on_surface_variant),
+            );
         }
 
         let header = div()
@@ -547,12 +570,7 @@ impl Render for UpdateDialogView {
                     .items_center()
                     .gap(px(12.0))
                     .min_w_0()
-                    .child(
-                        img(verve_brand_icon())
-                            .size(px(40.0))
-                            .rounded(px(10.0))
-                            .flex_none(),
-                    )
+                    .child(VerveLogoMark::new().size(px(40.0)))
                     .child(
                         div()
                             .flex()
@@ -708,8 +726,6 @@ impl Render for UpdateDialogView {
         let footer = div()
             .w_full()
             .pt(px(8.0))
-            .border_t_1()
-            .border_color(tokens.outline_variant)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -728,8 +744,6 @@ impl Render for UpdateDialogView {
             .p(px(24.0))
             .rounded(px(28.0))
             .bg(tokens.surface_container_high)
-            .border_1()
-            .border_color(tokens.outline_variant)
             .text_color(tokens.on_surface)
             .flex()
             .flex_col()

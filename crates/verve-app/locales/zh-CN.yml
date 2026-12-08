@@ -70,6 +70,7 @@ shell:
     dismiss: "关闭提示"
   telemetry:
     ram: "内存 %{value}"
+  kernel_more_actions: "内核更多操作"
   close_sheet: "关闭侧边栏"
 
 safety:
@@ -124,12 +125,9 @@ tray:
 
 overview:
   title: "概览"
-  pid: "PID %{pid}"
   start_kernel: "启动内核"
   stop_kernel: "停止内核"
   restart_kernel: "重启内核"
-  network_card:
-    title: "网络接管与模式"
   system_proxy:
     title: "系统代理"
     requires_kernel: "启动内核后方可开启系统代理"
@@ -139,12 +137,12 @@ overview:
   terminal_proxy:
     copy: "复制"
     copied: "已复制 %{shell} 代理命令到剪贴板"
+    select_shell: "选择终端 Shell"
     host_loopback: "本机"
     host_lan: "局域网"
     switch_to_lan: "切换代理地址为局域网 IP（%{host}）"
     switch_to_loopback: "切换代理地址为本机回环（%{host}）"
   profile_card:
-    title: "当前配置与出口"
     selector_label: "当前配置"
     select_placeholder: "请选择配置"
     refresh_tooltip: "刷新订阅"
@@ -157,14 +155,12 @@ overview:
     empty_title: "尚未激活配置"
     open_profiles: "打开配置"
   outbound:
-    title: "主策略组出口"
     all_proxies: "全部代理"
     selector_label: "出口节点"
     probe_tooltip: "测速 %{node}"
     direct_mode: "直连模式"
     empty_running: "暂无代理组"
   traffic_card:
-    title: "实时流量"
     window_label: "流量图表时间窗口"
     window_1m: "1 分钟"
     window_5m: "5 分钟"
@@ -370,8 +366,7 @@ profiles:
     line_col: "第 %{line} 行第 %{col} 列"
     line_only: "第 %{line} 行"
     test_run_btn: "试运行"
-    test_run_tab: "试运行 (%{count})"
-    no_test_run: "试运行会用执行到此覆写之前的配置运行它，并显示它修改了哪些内容，不会保存任何文件。"
+    test_run_tab: "试运行（%{count}）"
     test_run_ok_toast: "试运行完成：%{count} 个顶层键有变化"
     test_run_error_toast: "试运行失败：%{error}"
     test_run_no_changes: "没有顶层键发生变化"
@@ -550,6 +545,7 @@ settings:
     maintenance: "数据与维护"
   appearance:
     title: "主题与外观"
+    theme_mode: "主题模式"
   theme:
     light: "浅色"
     dark: "深色"
@@ -557,20 +553,25 @@ settings:
   accent:
     label: "动态主题色"
     custom_hex_label: "自定义 HEX 种子色"
-    custom_hex_placeholder: "#006A6A"
-    custom_hex_invalid: "请输入有效的 6 位十六进制颜色，例如 #006A6A"
+    custom_hex_placeholder: "#386A20"
+    custom_hex_invalid: "请输入有效的 6 位十六进制颜色，例如 #386A20"
     apply_color: "应用颜色"
     reset_default: "恢复默认"
     presets:
-      deep_teal: "深青"
-      ocean_blue: "海蓝"
-      indigo: "靛蓝"
-      forest_green: "森绿"
+      sage: "鼠尾草"
       terracotta: "陶红"
+      violet: "紫罗兰"
+      ocean: "海蓝"
+      rose: "玫瑰"
+      deep_teal: "深青"
+      indigo: "靛蓝"
+      ocean_blue: "海蓝"
+      forest_green: "森绿"
       plum: "梅紫"
       amber: "琥珀"
   general:
     title: "语言与启动"
+    language: "界面语言"
   locale:
     zh_cn: "简体中文"
     en_us: "English"
@@ -665,8 +666,6 @@ settings:
     title: "高级：外部 TCP 控制器"
     status_enabled: "已启用"
     status_disabled: "已关闭"
-    security_hint: "默认使用本地命名管道/UDS；开启 TCP 需 ≥ 8 位强密钥"
-    secret_helper: "至少 8 位字符"
     enabled: "启用外部 TCP 控制器"
     listen_addr_label: "监听地址"
     listen_addr_placeholder: "127.0.0.1:9090"
@@ -757,9 +756,7 @@ settings:
       type_label: "记录类型"
       query_btn: "查询"
       empty_title: "尚未执行 DNS 查询"
-      empty_desc: "输入域名并选择记录类型，通过运行中内核的 DNS 解析器查询结果。"
       no_answers_title: "未返回 DNS 记录"
-      no_answers_desc: "解析器已响应，但该域名和记录类型没有应答记录。"
       answer_count: "共 %{count} 条记录"
       col_name: "域名"
       col_type: "类型"
@@ -792,7 +789,6 @@ settings:
     cvr_import:
       title: "从 Clash Verge Rev 导入"
       open_btn: "导入…"
-      intro: "只读取 Clash Verge Rev 的数据目录，不会修改它。选择要导入的部分，导入前会先备份 Verve 的数据。"
       dir_label: "Clash Verge Rev 数据目录"
       dir_placeholder: "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev"
       browse_btn: "选择目录…"
@@ -801,7 +797,6 @@ settings:
       nothing: "这个目录中没有可导入的内容。"
       notes_title: "注意事项"
       apply_btn: "备份并导入"
-      backup_hint: "导入前会把设置、订阅和覆写复制到 backups/ 目录。"
       report_title: "导入结果"
       open_backup_btn: "打开备份"
       applied: "已导入：%{parts}"

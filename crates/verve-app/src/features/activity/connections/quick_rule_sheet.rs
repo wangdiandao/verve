@@ -1,21 +1,25 @@
-//! Scoped `420px` right-hand side sheet for constructing and saving a declarative quick rule
-//! directly from an observed [`ConnectionInfo`].
+//! Scoped floating `420px` right-hand side sheet for constructing and saving a declarative
+//! quick rule directly from an observed [`ConnectionInfo`] with Concept C [`SegmentedGroup`].
 
 use gpui::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder,
-    px,
+    Render, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::{Button, ButtonVariant, Chip};
+use gpui_material::theme::ColorRole;
+use gpui_material::{Button, ButtonVariant, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::kernel::ConnectionInfo;
-use verve_ui_kit::{EmptyState, SheetBody, SheetFooter, mono_font_family, theme_tokens};
+use verve_ui_kit::{
+    EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, TonalPill,
+    TonalPillTone, mono_font_family, theme_tokens,
+};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
+use super::super::tonal_filter_chip;
 use super::model::{QuickRuleCandidate, build_quick_rule_candidates};
 
 const QUICK_RULE_SHEET_WIDTH_PX: f32 = 420.0;
@@ -178,74 +182,67 @@ impl Render for QuickRuleSheet {
         let preview = self.preview_rule();
 
         let mut candidates_section = div().flex().flex_col().gap(px(8.0)).child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.primary)
-                .child(rust_i18n::t!("activity.quick_rule.match_section").into_owned()),
+            div().px(px(4.0)).child(
+                Text::title_small(rust_i18n::t!("activity.quick_rule.match_section").into_owned())
+                    .emphasized(true)
+                    .color(ColorRole::Primary),
+            ),
         );
 
         if self.candidates.is_empty() {
             candidates_section = candidates_section.child(
-                EmptyState::new(
+                EmptyCanvas::new(
                     rust_i18n::t!("activity.quick_rule.empty_candidates").into_owned(),
-                    "",
                 )
-                .borderless(),
+                .icon(symbol_icon(Symbol::RULE).size(px(26.0))),
             );
         } else {
+            let mut group = SegmentedGroup::new();
             for (idx, candidate) in self.candidates.iter().enumerate() {
                 let is_selected = idx == self.selected_candidate;
                 let weak = cx.weak_entity();
-                candidates_section = candidates_section.child(
-                    div()
+                group = group.row(
+                    SegmentedRow::new()
                         .id(("activity-quick-rule-candidate", idx))
-                        .p(px(12.0))
-                        .rounded(px(12.0))
-                        .bg(if is_selected {
-                            tokens.primary_container
-                        } else {
-                            tokens.surface_container_low
-                        })
-                        .border_1()
-                        .border_color(if is_selected {
-                            tokens.primary
-                        } else {
-                            tokens.outline_variant
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .on_click(move |_, _, cx| {
+                        .selected(is_selected)
+                        .padding_x(px(16.0))
+                        .padding_y(px(12.0))
+                        .on_click(move |_, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 this.select_candidate(idx, cx);
                             });
                         })
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if is_selected {
-                                    tokens.on_primary_container
-                                } else {
-                                    tokens.primary
-                                })
-                                .child(candidate.kind.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font.clone())
-                                .text_xs()
-                                .text_color(if is_selected {
-                                    tokens.on_primary_container
-                                } else {
-                                    tokens.on_surface
-                                })
-                                .child(candidate.payload.clone()),
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(div().flex().flex_row().child(
+                                    TonalPill::new(candidate.kind.clone()).tone(if is_selected {
+                                        TonalPillTone::Primary
+                                    } else {
+                                        TonalPillTone::Secondary
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .font_family(mono_font.clone())
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_selected {
+                                            tokens.on_primary_container
+                                        } else {
+                                            tokens.on_surface
+                                        })
+                                        .child(candidate.payload.clone()),
+                                ),
                         ),
                 );
             }
+            candidates_section = candidates_section.child(group);
         }
 
         let mut policy_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
@@ -254,13 +251,17 @@ impl Render for QuickRuleSheet {
             let weak = cx.weak_entity();
             let policy_name = policy.clone();
             policy_chips = policy_chips.child(
-                Chip::filter(("activity-quick-rule-policy", idx), policy.clone())
-                    .selected(is_selected)
-                    .on_change(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.select_policy(policy_name.clone(), cx);
-                        });
-                    }),
+                tonal_filter_chip(
+                    ("activity-quick-rule-policy", idx),
+                    policy.clone(),
+                    is_selected,
+                    &tokens,
+                )
+                .on_change(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.select_policy(policy_name.clone(), cx);
+                    });
+                }),
             );
         }
 
@@ -269,35 +270,39 @@ impl Render for QuickRuleSheet {
             .flex_col()
             .gap(px(8.0))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.primary)
-                    .child(rust_i18n::t!("activity.quick_rule.policy_section").into_owned()),
+                div().px(px(4.0)).child(
+                    Text::title_small(
+                        rust_i18n::t!("activity.quick_rule.policy_section").into_owned(),
+                    )
+                    .emphasized(true)
+                    .color(ColorRole::Primary),
+                ),
             )
             .child(policy_chips);
 
         let preview_section = div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.primary)
-                    .child(rust_i18n::t!("activity.quick_rule.preview_section").into_owned()),
+                div().px(px(4.0)).child(
+                    Text::title_small(
+                        rust_i18n::t!("activity.quick_rule.preview_section").into_owned(),
+                    )
+                    .emphasized(true)
+                    .color(ColorRole::Primary),
+                ),
             )
             .child(
                 div()
                     .w_full()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
-                    .bg(tokens.surface_container)
-                    .border_1()
-                    .border_color(tokens.outline_variant)
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .rounded(px(18.0))
+                    .bg(tokens.surface_container_lowest)
                     .font_family(mono_font)
-                    .text_xs()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.on_surface)
                     .child(preview.clone().unwrap_or_else(|| "--".to_owned())),
             );
@@ -307,7 +312,7 @@ impl Render for QuickRuleSheet {
             "activity-quick-rule-cancel",
             rust_i18n::t!("common.cancel").into_owned(),
         )
-        .variant(ButtonVariant::Outlined)
+        .variant(ButtonVariant::Text)
         .on_activate(move |window, cx| {
             cancel_shell.close_sheet(window, cx);
         });
@@ -318,7 +323,17 @@ impl Render for QuickRuleSheet {
             rust_i18n::t!("activity.quick_rule.add_btn").into_owned(),
         )
         .variant(ButtonVariant::Filled)
-        .leading_icon(symbol_icon(Symbol::ADD_CIRCLE))
+        .leading_icon(if self.submitting {
+            MorphLoader::new(
+                "activity-quick-rule-submitting",
+                rust_i18n::t!("activity.quick_rule.add_btn").into_owned(),
+            )
+            .size(px(18.0))
+            .color(tokens.on_primary)
+            .into_any_element()
+        } else {
+            symbol_icon(Symbol::ADD_CIRCLE).into_any_element()
+        })
         .disabled(preview.is_none() || self.submitting)
         .on_activate(move |window, cx| {
             let _ = weak_submit.update(cx, |this, cx| {
@@ -340,12 +355,15 @@ impl Render for QuickRuleSheet {
                     .when_some(self.error_message.clone(), |el, err| {
                         el.child(
                             div()
-                                .p(px(10.0))
-                                .rounded(px(10.0))
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .rounded(px(16.0))
                                 .bg(tokens.error_container)
-                                .text_xs()
-                                .text_color(tokens.on_error_container)
-                                .child(err),
+                                .child(
+                                    Text::body_small(err)
+                                        .wrap()
+                                        .color(ColorRole::OnErrorContainer),
+                                ),
                         )
                     }),
             )

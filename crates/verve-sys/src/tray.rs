@@ -234,35 +234,43 @@ pub enum TrayRichAction {
 ///
 /// Produces `size * size * 4` RGBA bytes with distinct foreground and accent colors per [`TrayIconState`].
 ///
-/// The glyph follows the app icon (`assets/verve-icon.svg`): a rounded square with a white
-/// `V`. The square is grey when idle, teal (the brand color) with system proxy, blue with TUN,
-/// and red when the kernel stopped with an error.
+/// The glyph follows the Concept C app icon (`assets/verve-icon.svg`): a rounded square with a
+/// rounded-cap `V` and a centered apex dot above the inner valley.
+/// - `Idle`: muted sage-neutral (`#73796D`) with soft sage-white glyph (`#F7FAF2`)
+/// - `SystemProxy`: Concept C Sage `primaryContainer` (`#B8F397`) with `onPrimaryContainer` (`#092100`)
+/// - `Tun`: Concept C Sage `tertiary` (`#1E656B`) with `onTertiary` (`#FFFFFF`)
+/// - `Error`: Concept C M3 `error` (`#BA1A1A`) with `onError` (`#FFFFFF`)
 pub fn render_tray_icon_rgba(state: TrayIconState, size: u32) -> Vec<u8> {
     if size == 0 {
         return Vec::new();
     }
 
-    let background: [u8; 3] = match state {
-        TrayIconState::Idle => [112, 122, 136],
-        TrayIconState::SystemProxy => [0, 137, 123],
-        TrayIconState::Tun => [37, 99, 235],
-        TrayIconState::Error => [220, 38, 38],
+    let (background, glyph): ([u8; 3], [u8; 3]) = match state {
+        TrayIconState::Idle => ([115, 121, 109], [247, 250, 242]),
+        TrayIconState::SystemProxy => ([184, 243, 151], [9, 33, 0]),
+        TrayIconState::Tun => ([30, 101, 107], [255, 255, 255]),
+        TrayIconState::Error => ([186, 26, 26], [255, 255, 255]),
     };
-    let glyph: [u8; 3] = [255, 255, 255];
 
     let s = size as f32;
     let dim = size as usize;
     let mut rgba = vec![0u8; dim * dim * 4];
-    let inset = s * 0.04;
-    let radius = s * 0.24;
+
+    // Proportions match `assets/verve-icon.svg` (256x256 viewBox):
+    // - Rounded square: inset 12, width 232, rx 76
+    // - V stroke: (62, 76) -> (128, 190) -> (194, 76), stroke-width 24 (half-width 12)
+    // - Apex dot: center (128, 86), radius 21
+    let inset = s * (12.0 / 256.0);
+    let radius = s * (76.0 / 256.0);
     let half = s * 0.5 - inset;
-    // `V` stroke: two segments meeting at the bottom center.
-    let stroke = s * 0.075;
+    let stroke_radius = s * (12.0 / 256.0);
     let (left, right, bottom) = (
-        (s * 0.28, s * 0.29),
-        (s * 0.72, s * 0.29),
-        (s * 0.5, s * 0.73),
+        (s * (62.0 / 256.0), s * (76.0 / 256.0)),
+        (s * (194.0 / 256.0), s * (76.0 / 256.0)),
+        (s * 0.5, s * (190.0 / 256.0)),
     );
+    let dot_center = (s * 0.5, s * (86.0 / 256.0));
+    let dot_radius = s * (21.0 / 256.0);
 
     for y in 0..size {
         for x in 0..size {
@@ -277,12 +285,13 @@ pub fn render_tray_icon_rgba(state: TrayIconState, size: u32) -> Vec<u8> {
             if cover <= 0.0 {
                 continue;
             }
-            let stroke_dist = segment_distance((px, py), left, bottom).min(segment_distance(
+            let stroke_sd = segment_distance((px, py), left, bottom).min(segment_distance(
                 (px, py),
                 right,
                 bottom,
-            ));
-            let glyph_cover = (stroke + 0.5 - stroke_dist).clamp(0.0, 1.0);
+            )) - stroke_radius;
+            let dot_sd = point_distance((px, py), dot_center) - dot_radius;
+            let glyph_cover = (0.5 - stroke_sd.min(dot_sd)).clamp(0.0, 1.0);
 
             let idx = ((y as usize) * dim + (x as usize)) * 4;
             rgba[idx] = lerp_channel(background[0], glyph[0], glyph_cover);
@@ -293,6 +302,11 @@ pub fn render_tray_icon_rgba(state: TrayIconState, size: u32) -> Vec<u8> {
     }
 
     rgba
+}
+
+fn point_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+    (dx * dx + dy * dy).sqrt()
 }
 
 fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -532,6 +546,15 @@ mod tests {
         assert_eq!(idle[3], 0);
 
         assert!(render_tray_icon_rgba(TrayIconState::Idle, 0).is_empty());
+
+        // Verify Concept C Sage SystemProxy badge renders the V vertex, apex dot, and sage valley.
+        let pixel = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 32 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        assert_eq!(pixel(&sys_proxy, 16, 10), [9, 33, 0, 255]); // apex dot (#092100)
+        assert_eq!(pixel(&sys_proxy, 16, 23), [9, 33, 0, 255]); // V bottom apex (#092100)
+        assert_eq!(pixel(&sys_proxy, 16, 16), [184, 243, 151, 255]); // Sage valley (#B8F397)
     }
 
     #[tokio::test]

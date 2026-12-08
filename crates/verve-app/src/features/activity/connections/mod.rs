@@ -1,5 +1,6 @@
-//! Connections tab: compact single-row toolbar, responsive sortable table,
-//! pause-snapshot freeze, detail side sheet, and quick-rule side sheet.
+//! Connections tab: Concept C inline metrics strip, borderless `24px` tonal sortable table,
+//! contextual bottom [`FloatingActionDock`], pause-snapshot freeze, detail side sheet, and
+//! quick-rule side sheet.
 
 pub mod detail_sheet;
 pub mod model;
@@ -10,25 +11,25 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use gpui_material::{
-    ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ControlSize, IconButton, IconButtonVariant,
-    TextField, TextFieldEvent, TextFieldState,
-};
+use gpui_material::{Button, ControlSize, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
 use verve_core::{ClosedConnectionInfo, Revision};
 use verve_ui_kit::{
-    EmptyState, ThemeTokens, format_throughput_bps, mono_font_family, segmented_group,
+    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
+    TonalPill, TonalPillTone, format_bytes, format_throughput_bps, mono_font_family,
 };
 
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ConfirmDialogSpec, ShellHandle};
 
-use super::{ActivityView, prepare_search_needle};
+use super::{
+    ActivityView, prepare_search_needle, render_dock_icon_button, render_dock_search_pill,
+};
 
 pub use detail_sheet::ConnectionDetailSheet;
 pub(crate) use detail_sheet::open_connection_detail_sheet;
@@ -56,11 +57,18 @@ struct ConnectionsCacheKey {
     sort_direction: SortDirection,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ConnectionsMetricsSummary {
+    pub(crate) total_down_bps: u64,
+    pub(crate) total_up_bps: u64,
+    pub(crate) total_down_bytes: u64,
+    pub(crate) total_up_bytes: u64,
+}
+
 struct ConnectionsFilterCache {
     key: ConnectionsCacheKey,
     filtered_indices: Arc<Vec<usize>>,
-    total_down_bps: u64,
-    total_up_bps: u64,
+    metrics: ConnectionsMetricsSummary,
 }
 
 /// Scoped UI state owned by [`ActivityView`] for the Connections tab.
@@ -191,13 +199,13 @@ impl ConnectionsTabState {
         filtered
     }
 
-    /// Returns cached `(filtered_indices, total_down_bps, total_up_bps)` for active connections,
+    /// Returns cached `(filtered_indices, metrics)` for active connections,
     /// rebuilding only when `(view_mode, source_rev, paused, query, protocol, sort_col, sort_dir)` changes.
     pub(crate) fn cached_active_indices(
         &mut self,
         source: &[ConnectionInfo],
         connections_rev: Revision,
-    ) -> (Arc<Vec<usize>>, u64, u64) {
+    ) -> (Arc<Vec<usize>>, ConnectionsMetricsSummary) {
         let paused = self.paused_snapshot.is_some();
         let source_rev = if paused {
             self.pause_generation
@@ -214,22 +222,20 @@ impl ConnectionsTabState {
             && cache.key.sort_column == self.sort_column
             && cache.key.sort_direction == self.sort_direction
         {
-            return (
-                Arc::clone(&cache.filtered_indices),
-                cache.total_down_bps,
-                cache.total_up_bps,
-            );
+            return (Arc::clone(&cache.filtered_indices), cache.metrics);
         }
 
         let (needle, needle_lower) = prepare_search_needle(trimmed);
         let needle_lower = needle_lower.as_deref();
         let mut indices = Vec::with_capacity(source.len());
-        let mut total_down_bps: u64 = 0;
-        let mut total_up_bps: u64 = 0;
+        let mut metrics = ConnectionsMetricsSummary::default();
         for (idx, conn) in source.iter().enumerate() {
             if connection_matches(conn, self.protocol_filter, needle, needle_lower) {
-                total_down_bps = total_down_bps.saturating_add(conn.download_bps);
-                total_up_bps = total_up_bps.saturating_add(conn.upload_bps);
+                metrics.total_down_bps = metrics.total_down_bps.saturating_add(conn.download_bps);
+                metrics.total_up_bps = metrics.total_up_bps.saturating_add(conn.upload_bps);
+                metrics.total_down_bytes =
+                    metrics.total_down_bytes.saturating_add(conn.download_bytes);
+                metrics.total_up_bytes = metrics.total_up_bytes.saturating_add(conn.upload_bytes);
                 indices.push(idx);
             }
         }
@@ -251,20 +257,19 @@ impl ConnectionsTabState {
                 sort_direction: self.sort_direction,
             },
             filtered_indices: Arc::clone(&indices),
-            total_down_bps,
-            total_up_bps,
+            metrics,
         });
         self.cache_rebuilds = self.cache_rebuilds.saturating_add(1);
-        (indices, total_down_bps, total_up_bps)
+        (indices, metrics)
     }
 
-    /// Returns cached `filtered_indices` for closed connections keyed by
+    /// Returns cached `(filtered_indices, metrics)` for closed connections keyed by
     /// `(ConnectionsViewMode::Closed, closed_connections_rev, query, protocol, sort_col, sort_dir)`.
     pub(crate) fn cached_closed_indices(
         &mut self,
         source: &VecDeque<ClosedConnectionInfo>,
         closed_connections_rev: Revision,
-    ) -> Arc<Vec<usize>> {
+    ) -> (Arc<Vec<usize>>, ConnectionsMetricsSummary) {
         let trimmed = self.search_query.trim();
         if let Some(cache) = &self.cache
             && cache.key.view_mode == ConnectionsViewMode::Closed
@@ -275,19 +280,24 @@ impl ConnectionsTabState {
             && cache.key.sort_column == self.sort_column
             && cache.key.sort_direction == self.sort_direction
         {
-            return Arc::clone(&cache.filtered_indices);
+            return (Arc::clone(&cache.filtered_indices), cache.metrics);
         }
 
         let (needle, needle_lower) = prepare_search_needle(trimmed);
         let needle_lower = needle_lower.as_deref();
-        let mut indices: Vec<usize> = source
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, entry)| {
-                connection_matches(&entry.info, self.protocol_filter, needle, needle_lower)
-                    .then_some(idx)
-            })
-            .collect();
+        let mut indices = Vec::with_capacity(source.len());
+        let mut metrics = ConnectionsMetricsSummary::default();
+        for (idx, entry) in source.iter().enumerate() {
+            if connection_matches(&entry.info, self.protocol_filter, needle, needle_lower) {
+                metrics.total_down_bytes = metrics
+                    .total_down_bytes
+                    .saturating_add(entry.info.download_bytes);
+                metrics.total_up_bytes = metrics
+                    .total_up_bytes
+                    .saturating_add(entry.info.upload_bytes);
+                indices.push(idx);
+            }
+        }
         let sort_col = self.sort_column;
         let sort_dir = self.sort_direction;
         indices.sort_by(|&a, &b| {
@@ -306,11 +316,10 @@ impl ConnectionsTabState {
                 sort_direction: self.sort_direction,
             },
             filtered_indices: Arc::clone(&indices),
-            total_down_bps: 0,
-            total_up_bps: 0,
+            metrics,
         });
         self.cache_rebuilds = self.cache_rebuilds.saturating_add(1);
-        indices
+        (indices, metrics)
     }
 
     pub(crate) fn set_query(
@@ -388,14 +397,14 @@ pub(crate) fn open_close_all_confirm(
     shell.open_confirm(spec, window, cx);
 }
 
-/// Renders the Connections tab with a compact 1-row toolbar (with inline count & rate)
-/// and responsive virtualized table.
+/// Renders the Connections tab body (inline metrics strip + borderless `24px` tonal table)
+/// and its contextual bottom [`FloatingActionDock`].
 pub(crate) fn render_connections_tab(
     view: &mut ActivityView,
     tokens: &ThemeTokens,
     window: &mut Window,
     cx: &mut Context<ActivityView>,
-) -> AnyElement {
+) -> (AnyElement, AnyElement) {
     let search_state = view.connections_state.ensure_search_state(window, cx);
     let mono_font = mono_font_family(cx);
     let show_secondary_cols = window.viewport_size().width >= px(SECONDARY_COLS_MIN_WIDTH_PX);
@@ -405,15 +414,15 @@ pub(crate) fn render_connections_tab(
     let view_mode = view.connections_state.view_mode();
     let is_paused = view.connections_state.is_paused();
     let protocol_filter = view.connections_state.protocol_filter();
+    let has_search_query = !view.connections_state.query().trim().is_empty();
     let (sort_col, sort_dir) = view.connections_state.sort();
     let now_unix_ms = current_unix_ms();
 
-    let (row_source, filtered_indices, total_count, total_down_bps, total_up_bps) = match view_mode
-    {
+    let (row_source, filtered_indices, total_count, metrics) = match view_mode {
         ConnectionsViewMode::Active => {
             let source = view.connections_state.active_source(&activity.connections);
             let total = source.len();
-            let (indices, down_bps, up_bps) = view
+            let (indices, summary) = view
                 .connections_state
                 .cached_active_indices(&source, activity.connections_rev);
             (
@@ -423,102 +432,26 @@ pub(crate) fn render_connections_tab(
                 },
                 indices,
                 total,
-                down_bps,
-                up_bps,
+                summary,
             )
         }
         ConnectionsViewMode::Closed => {
             let source = Arc::clone(&activity.closed_connections);
             let total = source.len();
-            let indices = view
+            let (indices, summary) = view
                 .connections_state
                 .cached_closed_indices(&source, activity.closed_connections_rev);
-            (ConnectionRowSource::Closed { source }, indices, total, 0, 0)
+            (
+                ConnectionRowSource::Closed { source },
+                indices,
+                total,
+                summary,
+            )
         }
     };
     let visible_count = filtered_indices.len();
 
-    // 1. Compact single-row toolbar
-    let mode_view = cx.weak_entity();
-    let mode_group = segmented_group(
-        ButtonGroup::connected(
-            "activity-connections-view-mode",
-            rust_i18n::t!("activity.connections.mode_label").into_owned(),
-            [
-                ButtonGroupItem::new(
-                    "active",
-                    rust_i18n::t!("activity.connections.mode_active").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "closed",
-                    rust_i18n::t!("activity.connections.mode_closed", count = closed_count)
-                        .into_owned(),
-                ),
-            ],
-        )
-        .size(ControlSize::Small)
-        .selection(
-            ButtonGroupSelection::SingleRequired,
-            [view_mode.id_str().into()],
-        )
-        .on_change(move |selected, _, cx| {
-            if let Some(first) = selected.first() {
-                let next = ConnectionsViewMode::from_id_str(first.as_ref());
-                let _ = mode_view.update(cx, |this, cx| {
-                    this.set_connections_view_mode(next, cx);
-                });
-            }
-        }),
-    );
-
-    let search_field = div().flex_1().min_w(px(140.0)).max_w(px(260.0)).child(
-        TextField::outlined(
-            "activity-connections-search",
-            rust_i18n::t!("activity.connections.search_label").into_owned(),
-            &search_state,
-        )
-        .show_label(false)
-        .leading(symbol_icon(Symbol::SEARCH))
-        .clearable(true)
-        .clear_label(rust_i18n::t!("activity.connections.clear_search").into_owned())
-        .min_height(px(34.0)),
-    );
-
-    let proto_view = cx.weak_entity();
-    let protocol_group = segmented_group(
-        ButtonGroup::connected(
-            "activity-connections-protocol",
-            rust_i18n::t!("activity.connections.protocol_label").into_owned(),
-            [
-                ButtonGroupItem::new(
-                    "all",
-                    rust_i18n::t!("activity.connections.protocol_all").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "tcp",
-                    rust_i18n::t!("activity.connections.protocol_tcp").into_owned(),
-                ),
-                ButtonGroupItem::new(
-                    "udp",
-                    rust_i18n::t!("activity.connections.protocol_udp").into_owned(),
-                ),
-            ],
-        )
-        .size(ControlSize::Small)
-        .selection(
-            ButtonGroupSelection::SingleRequired,
-            [protocol_filter.id_str().into()],
-        )
-        .on_change(move |selected, _, cx| {
-            if let Some(first) = selected.first() {
-                let next = ProtocolFilter::from_id_str(first.as_ref());
-                let _ = proto_view.update(cx, |this, cx| {
-                    this.set_protocol_filter(next, cx);
-                });
-            }
-        }),
-    );
-
+    // 1. Inline editorial metrics strip (active count, total upload/download, live rate pills)
     let count_text = if visible_count == total_count {
         rust_i18n::t!("activity.connections.summary_total", count = total_count).into_owned()
     } else {
@@ -530,156 +463,73 @@ pub(crate) fn render_connections_tab(
         .into_owned()
     };
 
-    let inline_meta = div()
-        .flex_none()
+    let mut left_pills = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
-            div()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded_full()
-                .bg(tokens.surface_container_high)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.on_surface_variant)
-                .child(count_text),
-        )
-        .when(
-            view_mode == ConnectionsViewMode::Active && is_paused,
-            |row| {
-                row.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded_full()
-                        .bg(tokens.warning_container)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_warning_container)
-                        .child(rust_i18n::t!("activity.paused_badge").into_owned()),
-                )
-            },
-        )
-        .when(view_mode == ConnectionsViewMode::Active, |row| {
-            row.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .font_family(mono_font.clone())
-                    .text_xs()
-                    .text_color(tokens.on_surface_variant)
-                    .child(format!("↓{}", format_throughput_bps(total_down_bps)))
-                    .child(format!("↑{}", format_throughput_bps(total_up_bps))),
-            )
-        });
+            TonalPill::new(count_text)
+                .tone(TonalPillTone::Neutral)
+                .leading_dot(view_mode == ConnectionsViewMode::Active && !is_paused),
+        );
 
-    let mut action_btns = div()
-        .flex_none()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0));
-
-    match view_mode {
-        ConnectionsViewMode::Active => {
-            let pause_view = cx.weak_entity();
-            let pause_btn = IconButton::new(
-                "activity-connections-pause",
-                if is_paused {
-                    rust_i18n::t!("activity.resume").into_owned()
-                } else {
-                    rust_i18n::t!("activity.pause").into_owned()
-                },
-                symbol_icon(if is_paused {
-                    Symbol::PLAY_ARROW
-                } else {
-                    Symbol::PAUSE
-                }),
-            )
-            .size(ControlSize::Small)
-            .variant(if is_paused {
-                IconButtonVariant::FilledTonal
-            } else {
-                IconButtonVariant::Outlined
-            })
-            .on_activate(move |_, cx| {
-                let _ = pause_view.update(cx, |this, cx| {
-                    this.toggle_connections_pause(cx);
-                });
-            });
-
-            let close_all_view = cx.weak_entity();
-            let close_all_btn = IconButton::new(
-                "activity-connections-close-all",
-                rust_i18n::t!("activity.connections.close_all").into_owned(),
-                symbol_icon(Symbol::DELETE_SWEEP),
-            )
-            .size(ControlSize::Small)
-            .variant(IconButtonVariant::Outlined)
-            .disabled(live_is_empty)
-            .on_activate(move |window, cx| {
-                let _ = close_all_view.update(cx, |this, cx| {
-                    this.confirm_close_all_connections(window, cx);
-                });
-            });
-
-            action_btns = action_btns.child(pause_btn).child(close_all_btn);
-        }
-        ConnectionsViewMode::Closed => {
-            let clear_cmd = view.commands.clone();
-            let clear_closed_btn = IconButton::new(
-                "activity-connections-clear-closed",
-                rust_i18n::t!("activity.connections.clear_closed").into_owned(),
-                symbol_icon(Symbol::DELETE_SWEEP),
-            )
-            .size(ControlSize::Small)
-            .variant(IconButtonVariant::Outlined)
-            .disabled(closed_count == 0)
-            .on_activate(move |_, _| {
-                clear_cmd.clear_closed_connections();
-            });
-            action_btns = action_btns.child(clear_closed_btn);
-        }
+    if view_mode == ConnectionsViewMode::Active && is_paused {
+        left_pills = left_pills.child(
+            TonalPill::new(rust_i18n::t!("activity.paused_badge").into_owned())
+                .tone(TonalPillTone::Warning)
+                .leading_dot(true),
+        );
     }
 
-    let toolbar = div()
+    let mut right_pills = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0));
+
+    if view_mode == ConnectionsViewMode::Active {
+        right_pills = right_pills
+            .child(
+                TonalPill::new(format!(
+                    "↓ {}",
+                    format_throughput_bps(metrics.total_down_bps)
+                ))
+                .tone(TonalPillTone::Primary),
+            )
+            .child(
+                TonalPill::new(format!("↑ {}", format_throughput_bps(metrics.total_up_bps)))
+                    .tone(TonalPillTone::Secondary),
+            );
+    }
+
+    if visible_count > 0 || metrics.total_down_bytes > 0 || metrics.total_up_bytes > 0 {
+        right_pills = right_pills.child(
+            TonalPill::new(format!(
+                "↓ {} · ↑ {}",
+                format_bytes(metrics.total_down_bytes),
+                format_bytes(metrics.total_up_bytes)
+            ))
+            .tone(TonalPillTone::Neutral),
+        );
+    }
+
+    let metrics_strip = div()
         .flex_none()
+        .w_full()
+        .px(px(4.0))
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(280.0))
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(mode_group)
-                .child(search_field)
-                .child(protocol_group),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(inline_meta)
-                .child(action_btns),
-        );
+        .gap(px(10.0))
+        .child(left_pills)
+        .child(right_pills);
 
-    // 2. Table container with sortable header + virtualized body
+    // 2. Borderless 24px tonal data surface (surface_container_lowest, zero 1px gray box grids)
     let header_row = render_table_header(
         view_mode,
         sort_col,
@@ -701,26 +551,40 @@ pub(crate) fn render_connections_tab(
     let table_body: AnyElement = if total_count == 0 {
         div()
             .flex_1()
-            .min_h(px(200.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(EmptyState::new(empty_title, "").borderless())
-            .into_any_element()
-    } else if visible_count == 0 {
-        div()
-            .flex_1()
-            .min_h(px(200.0))
+            .min_h(px(220.0))
             .flex()
             .items_center()
             .justify_center()
             .child(
-                EmptyState::new(
-                    rust_i18n::t!("activity.connections.search_empty_title").into_owned(),
-                    "",
-                )
-                .borderless(),
+                EmptyCanvas::new(empty_title).icon(symbol_icon(Symbol::SWAP_HORIZ).size(px(28.0))),
             )
+            .into_any_element()
+    } else if visible_count == 0 {
+        let mut empty =
+            EmptyCanvas::new(rust_i18n::t!("activity.connections.search_empty_title").into_owned())
+                .icon(symbol_icon(Symbol::SEARCH).size(px(28.0)));
+        if has_search_query {
+            let clear_view = cx.weak_entity();
+            empty = empty.action(
+                Button::tonal(
+                    "activity-connections-empty-clear",
+                    rust_i18n::t!("activity.connections.clear_search").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .on_activate(move |window, cx| {
+                    let _ = clear_view.update(cx, |this, cx| {
+                        this.set_connections_query("", window, cx);
+                    });
+                }),
+            );
+        }
+        div()
+            .flex_1()
+            .min_h(px(220.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(empty)
             .into_any_element()
     } else {
         let indices = Arc::clone(&filtered_indices);
@@ -738,6 +602,7 @@ pub(crate) fn render_connections_tab(
             .flex_1()
             .min_h_0()
             .w_full()
+            .py(px(6.0))
             .child(
                 uniform_list(list_id, indices.len(), move |range, _window, _cx| {
                     range
@@ -763,27 +628,164 @@ pub(crate) fn render_connections_tab(
             .into_any_element()
     };
 
-    let table_card = div()
+    let data_surface = div()
         .flex_1()
         .min_h(px(240.0))
         .w_full()
-        .rounded(px(12.0))
+        .rounded(px(24.0))
         .bg(tokens.surface_container_low)
-        .border_1()
-        .border_color(tokens.outline_variant)
         .overflow_hidden()
         .flex()
         .flex_col()
         .child(header_row)
         .child(table_body);
 
-    div()
+    let body = div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .child(toolbar)
-        .child(table_card)
-        .into_any_element()
+        .gap(px(12.0))
+        .child(metrics_strip)
+        .child(data_surface)
+        .into_any_element();
+
+    // 3. Contextual bottom FloatingActionDock
+    let search_pill = render_dock_search_pill(
+        "activity-connections-search",
+        rust_i18n::t!("activity.connections.search_label").into_owned(),
+        rust_i18n::t!("activity.connections.clear_search").into_owned(),
+        &search_state,
+        px(168.0),
+        tokens,
+    );
+
+    let proto_view = cx.weak_entity();
+    let protocol_group = ModeButtonGroup::new(
+        "activity-connections-protocol",
+        rust_i18n::t!("activity.connections.protocol_label").into_owned(),
+        [
+            ModeOption::new(
+                "all",
+                rust_i18n::t!("activity.connections.protocol_all").into_owned(),
+            ),
+            ModeOption::new(
+                "tcp",
+                rust_i18n::t!("activity.connections.protocol_tcp").into_owned(),
+            ),
+            ModeOption::new(
+                "udp",
+                rust_i18n::t!("activity.connections.protocol_udp").into_owned(),
+            ),
+        ],
+    )
+    .size(ControlSize::ExtraSmall)
+    .track(false)
+    .selected(protocol_filter.id_str())
+    .on_change(move |selected, _, cx| {
+        let next = ProtocolFilter::from_id_str(selected.as_ref());
+        let _ = proto_view.update(cx, |this, cx| {
+            this.set_protocol_filter(next, cx);
+        });
+    });
+
+    let mode_view = cx.weak_entity();
+    let mode_group = ModeButtonGroup::new(
+        "activity-connections-view-mode",
+        rust_i18n::t!("activity.connections.mode_label").into_owned(),
+        [
+            ModeOption::new(
+                "active",
+                rust_i18n::t!("activity.connections.mode_active").into_owned(),
+            ),
+            ModeOption::new(
+                "closed",
+                rust_i18n::t!("activity.connections.mode_closed", count = closed_count)
+                    .into_owned(),
+            ),
+        ],
+    )
+    .size(ControlSize::ExtraSmall)
+    .track(false)
+    .selected(view_mode.id_str())
+    .on_change(move |selected, _, cx| {
+        let next = ConnectionsViewMode::from_id_str(selected.as_ref());
+        let _ = mode_view.update(cx, |this, cx| {
+            this.set_connections_view_mode(next, cx);
+        });
+    });
+
+    let mut dock = FloatingActionDock::new(
+        "activity-connections-dock",
+        rust_i18n::t!("activity.tab.connections").into_owned(),
+    )
+    .bottom_offset(px(18.0))
+    .child(search_pill)
+    .child(protocol_group)
+    .child(mode_group)
+    .child(DockDivider::new());
+
+    match view_mode {
+        ConnectionsViewMode::Active => {
+            let pause_view = cx.weak_entity();
+            let pause_btn = render_dock_icon_button(
+                "activity-connections-pause",
+                "activity-connections-pause-tip",
+                if is_paused {
+                    rust_i18n::t!("activity.resume").into_owned()
+                } else {
+                    rust_i18n::t!("activity.pause").into_owned()
+                },
+                if is_paused {
+                    Symbol::PLAY_ARROW
+                } else {
+                    Symbol::PAUSE
+                },
+                is_paused,
+                false,
+                false,
+                move |_, cx| {
+                    let _ = pause_view.update(cx, |this, cx| {
+                        this.toggle_connections_pause(cx);
+                    });
+                },
+            );
+
+            let close_all_view = cx.weak_entity();
+            let close_all_btn = render_dock_icon_button(
+                "activity-connections-close-all",
+                "activity-connections-close-all-tip",
+                rust_i18n::t!("activity.connections.close_all").into_owned(),
+                Symbol::DELETE_SWEEP,
+                false,
+                true,
+                live_is_empty,
+                move |window, cx| {
+                    let _ = close_all_view.update(cx, |this, cx| {
+                        this.confirm_close_all_connections(window, cx);
+                    });
+                },
+            );
+
+            dock = dock.child(pause_btn).child(close_all_btn);
+        }
+        ConnectionsViewMode::Closed => {
+            let clear_cmd = view.commands.clone();
+            let clear_closed_btn = render_dock_icon_button(
+                "activity-connections-clear-closed",
+                "activity-connections-clear-closed-tip",
+                rust_i18n::t!("activity.connections.clear_closed").into_owned(),
+                Symbol::DELETE_SWEEP,
+                false,
+                true,
+                closed_count == 0,
+                move |_, _| {
+                    clear_cmd.clear_closed_connections();
+                },
+            );
+            dock = dock.child(clear_closed_btn);
+        }
+    }
+
+    (body, dock.into_any_element())
 }

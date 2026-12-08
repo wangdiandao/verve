@@ -1,40 +1,48 @@
-//! Main desktop application window root ([`AppShell`]).
+//! Main desktop application window root ([`AppShell`]) implementing Concept C's
+//! Zero-Sidebar Top Expressive Navigation Bar shell.
 
+use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::path::PathBuf;
+use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, FontWeight, Global,
-    InteractiveElement, IntoElement, ParentElement, Render, Styled, Subscription, WeakEntity,
-    Window, WindowAppearance, WindowBounds, WindowOptions, div, img, px, size,
+    AccessibleAction, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Entity,
+    FocusHandle, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    Role, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
+    WindowAppearance, WindowBounds, WindowOptions, canvas, div, px, size,
 };
-use gpui_material::theme::LogicalEdges;
+#[cfg(any(test, feature = "test-support"))]
+use gpui_base::TestSupportExt as _;
+use gpui_material::foundation::{animate, current_material_theme};
+use gpui_material::theme::{CornerShape, MotionKind, MotionSpeed};
 use gpui_material::window_chrome::{
-    CaptionButtonLabels, TitleBar, title_bar_window_options_with_height,
+    CaptionButtonLabels, ChromePlatform, TitleBar, TitleBarColors,
+    title_bar_window_options_with_height,
 };
 use gpui_material::{
-    Banner, Button, ControlSize, Icon, IconButton, IconName, NavigationItem, NavigationItems,
-    NavigationRail, NavigationRailColors, NavigationRailState, RailMode, Scaffold, SemanticTone,
-    Snackbar, SnackbarHost, Tooltip,
+    Banner, BannerColors, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar,
+    SnackbarHost, Text,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
-use verve_core::kernel::TelemetryKind;
 use verve_core::{
     DomainKind, GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceControlAction,
     ServiceStatus,
 };
 use verve_ui_kit::{
-    AppearanceMode, ChartWindow, DEFAULT_SEED_ARGB, HealthIndicator, KernelHealthState,
-    MiniSparkline, TrafficDataPoint, apply_theme, build_material_theme, format_bytes,
-    format_throughput_bps, theme_tokens,
+    AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState,
+    SharedAxisTransition, VerveLogoMark, apply_theme, build_material_theme, theme_tokens,
 };
 
 use crate::bridge::{
-    CommandDispatcher, DomainChanged, ToastNotification, UiStore, UiTelemetryLease,
-    coalesce_toast_backlog,
+    CommandDispatcher, DomainChanged, ToastNotification, UiStore, coalesce_toast_backlog,
 };
 use crate::features::activity::ActivityView;
-use crate::features::overview::OverviewView;
+use crate::features::overview::{
+    LOOPBACK_PROXY_HOST, OverviewView, TerminalShell, format_terminal_proxy_command,
+};
 use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
 use crate::features::settings::{SettingsCategory, SettingsView};
@@ -45,20 +53,69 @@ use crate::shell::shortcuts::{
     SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
 };
 use crate::shell::update_dialog::{
-    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update, verve_brand_icon,
+    AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update,
 };
 
-const TITLE_BAR_HEIGHT_PX: f32 = 40.0;
+const TITLE_BAR_HEIGHT_PX: f32 = 56.0;
 const DEFAULT_WINDOW_WIDTH_PX: f32 = 1080.0;
 const DEFAULT_WINDOW_HEIGHT_PX: f32 = 720.0;
 const MIN_WINDOW_WIDTH_PX: f32 = 760.0;
 const MIN_WINDOW_HEIGHT_PX: f32 = 520.0;
 const MAX_WINDOW_WIDTH_PX: f32 = 3840.0;
 const MAX_WINDOW_HEIGHT_PX: f32 = 2160.0;
-/// Narrowest expanded rail width accepted by [`NavigationRail::expanded_width`] (`220..=360` px).
-const SIDEBAR_EXPANDED_WIDTH_PX: f32 = 220.0;
-/// `TypeRole::TitleMedium` line-height reserved by `NavigationRail`'s empty expanded title slot.
-const RAIL_EMPTY_TITLE_OFFSET_PX: f32 = -24.0;
+const COMPACT_NAV_BREAKPOINT_PX: f32 = 840.0;
+const COMPACT_BRAND_BREAKPOINT_PX: f32 = 900.0;
+const COMPACT_SPLIT_BREAKPOINT_PX: f32 = 960.0;
+
+#[derive(Default)]
+struct NavPillMetrics {
+    locale: Option<crate::i18n::AppLocale>,
+    compact: Option<bool>,
+    track_origin_x: Option<f32>,
+    tab_bounds: [Option<(f32, f32)>; 5],
+    last_active_rect: Option<(f32, f32)>,
+}
+
+impl NavPillMetrics {
+    fn sync_layout_key(&mut self, locale: crate::i18n::AppLocale, compact: bool) {
+        if self.locale != Some(locale) || self.compact != Some(compact) {
+            self.locale = Some(locale);
+            self.compact = Some(compact);
+            self.track_origin_x = None;
+            self.tab_bounds = [None; 5];
+            self.last_active_rect = None;
+        }
+    }
+
+    fn active_rect(&self, index: usize) -> Option<(f32, f32)> {
+        let track_x = self.track_origin_x?;
+        let (tab_x, tab_w) = self.tab_bounds.get(index).copied().flatten()?;
+        if !tab_w.is_finite() || tab_w <= 0.0 {
+            return None;
+        }
+        Some(((tab_x - track_x).max(0.0), tab_w))
+    }
+}
+
+const fn route_index(route: RouteId) -> usize {
+    match route {
+        RouteId::Overview => 0,
+        RouteId::Proxies => 1,
+        RouteId::Profiles => 2,
+        RouteId::Activity => 3,
+        RouteId::Settings => 4,
+    }
+}
+
+const fn route_for_index(index: usize) -> RouteId {
+    match index % 5 {
+        0 => RouteId::Overview,
+        1 => RouteId::Proxies,
+        2 => RouteId::Profiles,
+        3 => RouteId::Activity,
+        _ => RouteId::Settings,
+    }
+}
 
 /// Global storing the application data directory so [`AppShell`] can persist window geometry
 /// into `local.toml` on close without requiring backend command churn.
@@ -84,8 +141,8 @@ pub fn resolve_saved_window_size(local: &LocalMachineConfig) -> Option<(u32, u32
     }
 }
 
-/// Returns [`WindowOptions`] configured for Verve's 40px client-drawn [`TitleBar`], optionally
-/// restoring persisted logical window dimensions.
+/// Returns [`WindowOptions`] configured for Verve's 56px client-drawn top navigation bar,
+/// optionally restoring persisted logical window dimensions.
 pub fn default_main_window_options_with_size(
     cx: &App,
     saved_size: Option<(u32, u32)>,
@@ -117,7 +174,7 @@ pub fn default_main_window_options_with_size(
     options
 }
 
-/// Returns default [`WindowOptions`] configured for Verve's 40px client-drawn [`TitleBar`].
+/// Returns default [`WindowOptions`] configured for Verve's 56px client-drawn top navigation bar.
 pub fn default_main_window_options(cx: &App) -> WindowOptions {
     let remembered = cx.try_global::<LastWindowSize>().and_then(|g| g.0);
     default_main_window_options_with_size(cx, remembered)
@@ -160,31 +217,33 @@ pub(crate) struct ActiveAppShell(pub(crate) WeakEntity<AppShell>);
 
 impl Global for ActiveAppShell {}
 
-/// Root window view hosting the 40px TitleBar, animated expandable/collapsible [`NavigationRail`],
-/// bottom telemetry pod, active feature outlet, scoped sheet/dialog hosts, and error Snackbar.
+/// Root window view hosting Concept C's zero-sidebar Top Expressive Navigation Bar,
+/// full-width editorial feature outlet, floating detached side sheet, modal/confirm dialogs,
+/// and error Snackbar.
 pub struct AppShell {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     active_route: RouteId,
     active_view: ActiveRouteView,
-    sidebar_collapsed: bool,
+    compact_nav: bool,
+    nav_metrics: Rc<RefCell<NavPillMetrics>>,
+    nav_tab_focus: [FocusHandle; 5],
+    nav_transition_direction: i8,
+    nav_transition_seq: u64,
     dismissed_alert_key: Option<String>,
     alert_action_busy: bool,
-    rail_state: Entity<NavigationRailState>,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
     modal_host: Entity<ModalDialogHost>,
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
     focus_handle: FocusHandle,
-    _telemetry_lease: UiTelemetryLease,
     _store_sub: Subscription,
-    _rail_obs: Subscription,
     _error_task: gpui::Task<()>,
 }
 
 impl AppShell {
-    /// Mounts a fresh [`AppShell`] for a window, acquiring a scoped sidebar `Traffic` lease.
+    /// Mounts a fresh [`AppShell`] for a window.
     pub fn new(
         store: Entity<UiStore>,
         commands: CommandDispatcher,
@@ -227,12 +286,10 @@ impl AppShell {
             true
         });
 
-        let rail_state = cx.new(|_| NavigationRailState::new(RailMode::Expanded));
-        let rail_obs = cx.observe(&rail_state, |_, _, cx| cx.notify());
-
-        let sheet_host = cx.new(SideSheetHost::new);
-        let confirm_host = cx.new(ConfirmDialogHost::new);
-        let modal_host = cx.new(ModalDialogHost::new);
+        let sheet_host = cx.new(|cx| SideSheetHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
+        let confirm_host =
+            cx.new(|cx| ConfirmDialogHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
+        let modal_host = cx.new(|cx| ModalDialogHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
@@ -257,7 +314,7 @@ impl AppShell {
         let initial_route = RouteId::Overview;
         let active_view =
             Self::build_route_view(initial_route, &store, &commands, &shell_handle, cx);
-        let telemetry_lease = store.read(cx).acquire_telemetry(TelemetryKind::Traffic);
+        let nav_tab_focus = std::array::from_fn(|_| cx.focus_handle());
 
         let store_sub = cx.subscribe_in(
             &store,
@@ -269,9 +326,6 @@ impl AppShell {
                         this.dismissed_alert_key = None;
                     }
                     this.maybe_auto_prompt_update(window, cx);
-                    cx.notify();
-                }
-                DomainKind::Telemetry => {
                     cx.notify();
                 }
                 DomainKind::Settings => {
@@ -298,7 +352,10 @@ impl AppShell {
                     this.modal_host.update(cx, |_, cx| cx.notify());
                     cx.notify();
                 }
-                DomainKind::Activity | DomainKind::Proxies | DomainKind::Profiles => {}
+                DomainKind::Telemetry
+                | DomainKind::Activity
+                | DomainKind::Proxies
+                | DomainKind::Profiles => {}
             },
         );
 
@@ -342,19 +399,20 @@ impl AppShell {
             commands,
             active_route: initial_route,
             active_view,
-            sidebar_collapsed: false,
+            compact_nav: false,
+            nav_metrics: Rc::new(RefCell::new(NavPillMetrics::default())),
+            nav_tab_focus,
+            nav_transition_direction: 0,
+            nav_transition_seq: 0,
             dismissed_alert_key: None,
             alert_action_busy: false,
-            rail_state,
             sheet_host,
             confirm_host,
             modal_host,
             snackbar_host,
             shell_handle,
             focus_handle,
-            _telemetry_lease: telemetry_lease,
             _store_sub: store_sub,
-            _rail_obs: rail_obs,
             _error_task: error_task,
         };
         shell.maybe_auto_prompt_update(window, cx);
@@ -406,28 +464,14 @@ impl AppShell {
         self.active_route
     }
 
-    /// Returns `true` when the sidebar is collapsed into compact [`NavigationRail`] mode.
-    pub fn is_sidebar_collapsed(&self) -> bool {
-        self.sidebar_collapsed
+    /// Returns `true` when the top navigation bar is in compact (icon-only) mode.
+    pub fn is_compact_nav(&self) -> bool {
+        self.compact_nav
     }
 
-    /// Returns the retained [`NavigationRailState`] driving sidebar width transitions.
-    pub fn rail_state(&self) -> &Entity<NavigationRailState> {
-        &self.rail_state
-    }
-
-    /// Toggles [`NavigationRail`] between [`RailMode::Expanded`] and [`RailMode::Collapsed`]
-    /// with a smooth Material 3 width transition.
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_collapsed = !self.sidebar_collapsed;
-        let target = if self.sidebar_collapsed {
-            RailMode::Collapsed
-        } else {
-            RailMode::Expanded
-        };
-        self.rail_state.update(cx, |state, cx| {
-            state.animate_to(target, cx);
-        });
+    /// Toggles the top navigation bar between full (icon + label) and compact (icon-only) pills.
+    pub fn toggle_compact_nav(&mut self, cx: &mut Context<Self>) {
+        self.compact_nav = !self.compact_nav;
         cx.notify();
     }
 
@@ -437,13 +481,24 @@ impl AppShell {
         if self.active_route == route {
             return;
         }
+        let prev_route = self.active_route;
         self.sheet_host.update(cx, |host, cx| {
             host.close(window, cx);
         });
         self.active_route = route;
         self.active_view =
             Self::build_route_view(route, &self.store, &self.commands, &self.shell_handle, cx);
+        self.record_route_transition(prev_route, route);
         cx.notify();
+    }
+
+    fn record_route_transition(&mut self, from: RouteId, to: RouteId) {
+        self.nav_transition_direction = match route_index(to).cmp(&route_index(from)) {
+            Ordering::Greater => 1,
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+        };
+        self.nav_transition_seq = self.nav_transition_seq.wrapping_add(1).max(1);
     }
 
     /// Navigates to [`RouteId::Proxies`] and expands, highlights, and scrolls to `group_name`.
@@ -458,6 +513,7 @@ impl AppShell {
             host.close(window, cx);
         });
         if self.active_route != RouteId::Proxies {
+            let prev_route = self.active_route;
             self.active_route = RouteId::Proxies;
             self.active_view = Self::build_route_view(
                 RouteId::Proxies,
@@ -466,6 +522,7 @@ impl AppShell {
                 &self.shell_handle,
                 cx,
             );
+            self.record_route_transition(prev_route, RouteId::Proxies);
         }
         if let ActiveRouteView::Proxies(view) = &self.active_view {
             view.update(cx, |proxies, cx| {
@@ -506,6 +563,7 @@ impl AppShell {
             cx.notify();
             return;
         }
+        let prev_route = self.active_route;
         self.active_route = RouteId::Settings;
         let store = self.store.clone();
         let commands = self.commands.clone();
@@ -513,6 +571,7 @@ impl AppShell {
         self.active_view = ActiveRouteView::Settings(
             cx.new(|cx| SettingsView::with_category(store, commands, shell, category, cx)),
         );
+        self.record_route_transition(prev_route, RouteId::Settings);
         cx.notify();
     }
 
@@ -674,163 +733,413 @@ impl AppShell {
         }
     }
 
-    fn render_telemetry_pod(&self, collapsed: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_top_nav_pills(
+        &self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = theme_tokens(cx);
-        let telemetry = self.store.read(cx).telemetry();
-        let down_text = format_throughput_bps(telemetry.download_bps);
-        let up_text = format_throughput_bps(telemetry.upload_bps);
+        let theme = current_material_theme(window, cx);
+        let pill_motion = theme.motion.spec(
+            MotionKind::Spatial,
+            MotionSpeed::Default,
+            cx.reduce_motion(),
+        );
+        let active_idx = route_index(self.active_route);
+        {
+            let mut metrics = self.nav_metrics.borrow_mut();
+            metrics.sync_layout_key(crate::i18n::current_locale(), compact);
+        }
+        let measured_active = self.nav_metrics.borrow().active_rect(active_idx);
 
-        if collapsed {
-            return div()
-                .w_full()
-                .px(px(4.0))
-                .py(px(6.0))
+        let track_metrics = Rc::clone(&self.nav_metrics);
+        let track_measure_canvas = canvas(
+            move |bounds, _, _| {
+                let x = f32::from(bounds.origin.x);
+                track_metrics.borrow_mut().track_origin_x = Some(x);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+
+        let sliding_pill = measured_active.map(|(target_x, target_w)| {
+            let anim_x = animate("verve-nav-pill-x", target_x, pill_motion, window, cx).max(0.0);
+            let anim_w = animate("verve-nav-pill-w", target_w, pill_motion, window, cx).max(24.0);
+            let pill = div()
+                .id("verve-nav-active-pill")
+                .absolute()
+                .top(px(4.0))
+                .bottom(px(4.0))
+                .left(px(anim_x))
+                .w(px(anim_w))
+                .rounded_full()
+                .bg(tokens.primary_container);
+            #[cfg(any(test, feature = "test-support"))]
+            let pill = pill.test_support();
+            pill
+        });
+
+        let mut track = div()
+            .id("verve-primary-nav")
+            .role(Role::TabList)
+            .aria_label(rust_i18n::t!("shell.primary_nav").into_owned())
+            .relative()
+            .overflow_hidden()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(4.0))
+            .rounded_full()
+            .bg(tokens.surface_container_high)
+            .child(track_measure_canvas)
+            .children(sliding_pill);
+
+        for (idx, desc) in route_registry().iter().enumerate() {
+            let route = desc.route;
+            let active = route == self.active_route;
+            let label: SharedString = route.localized_label().into();
+            let weak_click = cx.weak_entity();
+            let weak_a11y = cx.weak_entity();
+            let weak_key = cx.weak_entity();
+            let tab_focus = self.nav_tab_focus[idx].clone();
+            let prev_focus = self.nav_tab_focus[(idx + 4) % 5].clone();
+            let next_focus = self.nav_tab_focus[(idx + 1) % 5].clone();
+            let first_focus = self.nav_tab_focus[0].clone();
+            let last_focus = self.nav_tab_focus[4].clone();
+            let a11y_focus = tab_focus.clone();
+            let icon = route.icon_for_state(active).size(px(18.0));
+
+            let fg = if active {
+                tokens.on_primary_container
+            } else {
+                tokens.on_surface_variant
+            };
+            // Fallback fill only on frame 0 before initial canvas measurement settles.
+            let resting_bg = if active && measured_active.is_none() {
+                tokens.primary_container
+            } else {
+                gpui::transparent_black()
+            };
+            let hover_bg = if active {
+                resting_bg
+            } else {
+                tokens.surface_container_highest.opacity(0.65)
+            };
+            let hover_fg = if active {
+                tokens.on_primary_container
+            } else {
+                tokens.on_surface
+            };
+
+            let item_metrics = Rc::clone(&self.nav_metrics);
+            let item_measure = canvas(
+                move |bounds, window, _| {
+                    let next = (f32::from(bounds.origin.x), f32::from(bounds.size.width));
+                    let mut m = item_metrics.borrow_mut();
+                    m.tab_bounds[idx] = Some(next);
+                    if idx == active_idx {
+                        let current_rect = m.active_rect(active_idx);
+                        let rect_changed = match (m.last_active_rect, current_rect) {
+                            (Some((px_x, px_w)), Some((nx_x, nx_w))) => {
+                                (px_x - nx_x).abs() > 0.5 || (px_w - nx_w).abs() > 0.5
+                            }
+                            (None, Some(_)) => true,
+                            _ => false,
+                        };
+                        if rect_changed {
+                            m.last_active_rect = current_rect;
+                            if window.is_visible() {
+                                window.request_animation_frame();
+                            }
+                        }
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+
+            let item = div()
+                .id(SharedString::from(format!("verve-nav-{}", desc.id)))
+                .role(Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(active)
+                .track_focus(&tab_focus)
+                .relative()
+                .h(px(34.0))
+                .px(if compact { px(11.0) } else { px(12.0) })
+                .rounded_full()
+                .flex_none()
                 .flex()
+                .flex_row()
+                .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(tokens.surface_container_high)
-                        .border_1()
-                        .border_color(tokens.outline_variant)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.primary)
-                        .truncate()
-                        .child(format!("↓{down_text}")),
-                )
-                .into_any_element();
+                .gap(px(6.0))
+                .cursor_pointer()
+                .bg(resting_bg)
+                .text_color(fg)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                .active(|a| a.rounded(px(12.0)))
+                .on_click(move |_, window, cx| {
+                    let _ = weak_click.update(cx, |shell, cx| {
+                        shell.navigate(route, window, cx);
+                    });
+                })
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    a11y_focus.focus(window, cx);
+                    let _ = weak_a11y.update(cx, |shell, cx| {
+                        shell.navigate(route, window, cx);
+                    });
+                })
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    let target = match ev.keystroke.key.as_str() {
+                        "enter" | "space" => Some((route, None)),
+                        "left" => Some((route_for_index((idx + 4) % 5), Some(&prev_focus))),
+                        "right" => Some((route_for_index((idx + 1) % 5), Some(&next_focus))),
+                        "home" => Some((route_for_index(0), Some(&first_focus))),
+                        "end" => Some((route_for_index(4), Some(&last_focus))),
+                        _ => None,
+                    };
+                    if let Some((next_route, next_focus_handle)) = target {
+                        if let Some(handle) = next_focus_handle {
+                            handle.focus(window, cx);
+                        }
+                        let _ = weak_key.update(cx, |shell, cx| {
+                            shell.navigate(next_route, window, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .child(item_measure)
+                .child(icon)
+                .when(!compact, |btn| {
+                    btn.child(
+                        Text::label_large(label)
+                            .emphasized(active)
+                            .color_override(fg),
+                    )
+                });
+
+            #[cfg(any(test, feature = "test-support"))]
+            let item = item.test_support();
+
+            track = track.child(item);
         }
 
-        div()
-            .w_full()
-            .p(px(10.0))
-            .rounded(px(12.0))
-            .bg(tokens.surface_container)
-            .border_1()
-            .border_color(tokens.outline_variant)
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.primary)
-                            .child(format!("↓ {down_text}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.tertiary)
-                            .child(format!("↑ {up_text}")),
-                    ),
-            )
-            .child(
-                MiniSparkline::from_iter_window(
-                    telemetry.traffic_history.iter().map(|s| TrafficDataPoint {
-                        up_bps: s.up_bps,
-                        down_bps: s.down_bps,
-                    }),
-                    ChartWindow::OneMinute,
-                )
-                .height(px(36.0)),
-            )
-            .child(
-                div().text_xs().text_color(tokens.on_surface_variant).child(
-                    rust_i18n::t!(
-                        "shell.telemetry.ram",
-                        value = format_bytes(telemetry.memory_bytes)
-                    )
-                    .into_owned(),
-                ),
-            )
-            .into_any_element()
+        #[cfg(any(test, feature = "test-support"))]
+        return track.test_support().into_any_element();
+
+        #[cfg(not(any(test, feature = "test-support")))]
+        track.into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_kernel_split_button(
+        &self,
+        runtime: &RuntimeSlice,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = theme_tokens(cx);
-        let collapsed = self.sidebar_collapsed;
+        let (health_state, health_label) = resolve_health_indicator(runtime);
+        // Calm Concept C split button: secondary_container background + small crisp status dot
+        // (primary green when running, outline when stopped, warning when starting, small error
+        // dot ONLY on fault — never a loud red top-bar alarm pill).
+        let dot_color = match health_state {
+            KernelHealthState::Running => tokens.primary,
+            KernelHealthState::Starting => tokens.warning,
+            KernelHealthState::Stopped => tokens.outline,
+            KernelHealthState::Fault => tokens.error,
+        };
+        let running = runtime.kernel_running;
+        let mixed_port = runtime.mixed_port;
 
-        let nav_items_vec: Vec<NavigationItem> = route_registry()
-            .iter()
-            .map(|desc| {
-                let icon = if collapsed {
-                    desc.route.icon().size(px(24.0))
-                } else {
-                    desc.route.icon()
-                };
-                let mut item =
-                    NavigationItem::new(desc.id, desc.route.localized_label()).icon(icon);
-                if collapsed {
-                    item = item.label_content(div()).indicator_padding(
-                        LogicalEdges::symmetric(16.0, 8.0),
-                        LogicalEdges::symmetric(16.0, 0.0),
-                    );
-                }
-                item
-            })
-            .collect();
+        let cmds_primary = self.commands.clone();
+        let cmds_toggle = self.commands.clone();
+        let cmds_restart = self.commands.clone();
+        let cmds_copy = self.commands.clone();
+        let cmds_theme = self.commands.clone();
+        let next_theme_mode = if tokens.is_dark { "light" } else { "dark" };
+        let theme_label = if tokens.is_dark {
+            rust_i18n::t!("settings.theme.light").into_owned()
+        } else {
+            rust_i18n::t!("settings.theme.dark").into_owned()
+        };
+        let theme_icon_symbol = if tokens.is_dark {
+            Symbol::LIGHT_MODE
+        } else {
+            Symbol::DARK_MODE
+        };
 
-        let nav_entity = cx.weak_entity();
-        let nav_items = NavigationItems::new(
-            "verve-primary-nav",
-            rust_i18n::t!("shell.primary_nav").into_owned(),
-            nav_items_vec,
+        let toggle_label = if running {
+            rust_i18n::t!("overview.stop_kernel").into_owned()
+        } else {
+            rust_i18n::t!("overview.start_kernel").into_owned()
+        };
+        let toggle_symbol = if running {
+            Symbol::STOP_CIRCLE
+        } else {
+            Symbol::PLAY_ARROW
+        };
+
+        let menu_items = vec![
+            MenuItem::new("kernel-menu-toggle", toggle_label)
+                .leading(move || symbol_icon(toggle_symbol).size(px(18.0)))
+                .on_activate(move |_, _| {
+                    if running {
+                        cmds_toggle.stop_kernel();
+                    } else {
+                        cmds_toggle.start_kernel();
+                    }
+                }),
+            MenuItem::new(
+                "kernel-menu-restart",
+                rust_i18n::t!("overview.restart_kernel").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::RESTART_ALT).size(px(18.0)))
+            .on_activate(move |_, _| {
+                cmds_restart.restart_kernel();
+            }),
+            MenuItem::new(
+                "kernel-menu-copy-proxy",
+                rust_i18n::t!("tray.copy_terminal_proxy").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::TERMINAL).size(px(18.0)))
+            .on_activate(move |_, cx| {
+                let cmd = format_terminal_proxy_command(
+                    TerminalShell::default_for_platform(),
+                    LOOPBACK_PROXY_HOST,
+                    mixed_port,
+                );
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                cmds_copy.notify_info(rust_i18n::t!("tray.terminal_proxy_copied").into_owned());
+            }),
+            MenuItem::new("kernel-menu-theme", theme_label)
+                .leading(move || symbol_icon(theme_icon_symbol).size(px(18.0)))
+                .on_activate(move |_, _| {
+                    cmds_theme.set_theme_mode(next_theme_mode);
+                }),
+        ];
+
+        let leading_content = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .when(compact, |row| row.min_w(px(20.0)))
+            .gap(px(8.0))
+            .child(div().size(px(8.0)).rounded_full().flex_none().bg(dot_color))
+            .when(!compact, |row| {
+                row.child(
+                    Text::label_large(health_label.clone())
+                        .emphasized(true)
+                        .color_override(tokens.on_secondary_container),
+                )
+            });
+
+        let split = EditorialSplitButton::new(
+            "verve-kernel-split-btn",
+            health_label,
+            rust_i18n::t!("shell.kernel_more_actions").into_owned(),
+            menu_items,
         )
-        .selected(self.active_route.id_str())
-        .on_select(move |id, window, cx| {
-            if let Some(route) = RouteId::from_id_str(id.as_ref()) {
-                let _ = nav_entity.update(cx, |shell, cx| {
-                    shell.navigate(route, window, cx);
-                });
+        .leading_content(leading_content)
+        .when_some(resolve_health_tooltip(runtime), |btn, tip| btn.tooltip(tip))
+        .on_activate(move |_, _| {
+            if running {
+                cmds_primary.restart_kernel();
+            } else {
+                cmds_primary.start_kernel();
             }
         });
 
-        let footer = div()
-            .w_full()
-            .px(if collapsed { px(0.0) } else { px(8.0) })
-            .pb(if collapsed { px(0.0) } else { px(4.0) })
-            .child(self.render_telemetry_pod(collapsed, cx));
+        split.into_any_element()
+    }
 
-        let mut rail_slot = div().flex_1().min_h_0();
-        if !collapsed {
-            rail_slot = rail_slot.mt(px(RAIL_EMPTY_TITLE_OFFSET_PX));
-        }
+    fn render_top_nav_bar(
+        &self,
+        runtime: &RuntimeSlice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = theme_tokens(cx);
+        let platform = ChromePlatform::current();
+        let fullscreen = window.is_fullscreen();
+        let show_traffic_light_inset = platform.uses_traffic_lights() && !fullscreen;
+        let viewport_width = f32::from(window.viewport_size().width);
 
-        div()
-            .h_full()
-            .flex()
-            .flex_col()
+        let compact_nav = self.compact_nav || viewport_width < COMPACT_NAV_BREAKPOINT_PX;
+        let compact_brand = self.compact_nav || viewport_width < COMPACT_BRAND_BREAKPOINT_PX;
+        // On Windows/Linux caption buttons occupy ~138px on the right, so collapse the split
+        // button label slightly earlier on wide English nav bars to prevent right-zone crowding
+        // while keeping the nav track mathematically centered.
+        let split_breakpoint = if !platform.uses_traffic_lights()
+            && crate::i18n::current_locale() == crate::i18n::AppLocale::EnUs
+        {
+            1140.0
+        } else {
+            COMPACT_SPLIT_BREAKPOINT_PX
+        };
+        let compact_split = viewport_width < split_breakpoint;
+
+        // `TitleBar::leading` adds 8px leading padding when no macOS traffic-light inset is shown,
+        // so 10px here preserves the 18px editorial brand margin on Windows/Linux.
+        let brand_slot = div()
             .flex_none()
-            .overflow_hidden()
-            .border_r_1()
-            .border_color(tokens.outline_variant)
-            .child(
-                rail_slot.child(
-                    NavigationRail::new("verve-nav-rail", nav_items)
-                        .state(&self.rail_state)
-                        .expanded_width(px(SIDEBAR_EXPANDED_WIDTH_PX))
-                        .content_padding(LogicalEdges::new(8.0, 4.0, 8.0, 4.0))
-                        .header_spacing(px(0.0))
-                        .title("")
-                        .colors(NavigationRailColors {
-                            container: Some(tokens.surface_container_low),
-                            ..Default::default()
-                        })
-                        .footer(footer),
-                ),
-            )
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .pl(if show_traffic_light_inset {
+                px(8.0)
+            } else {
+                px(10.0)
+            })
+            .child(VerveLogoMark::new().id("verve-brand-emblem").size(px(32.0)))
+            .when(!compact_brand, |slot| {
+                slot.child(
+                    Text::title_medium("Verve")
+                        .emphasized(true)
+                        .color_override(tokens.on_surface),
+                )
+            });
+
+        let nav_pills = self.render_top_nav_pills(compact_nav, window, cx);
+        let split_slot = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .pr(px(6.0))
+            .child(self.render_kernel_split_button(runtime, compact_split, cx));
+
+        TitleBar::new("verve-top-nav")
+            .show_title(false)
+            .height(px(TITLE_BAR_HEIGHT_PX))
+            .colors(TitleBarColors {
+                background: Some(tokens.surface),
+                active_foreground: Some(tokens.on_surface),
+                inactive_foreground: Some(tokens.on_surface),
+                border: None,
+            })
+            .caption_labels(CaptionButtonLabels {
+                minimize: rust_i18n::t!("shell.window.minimize").into_owned().into(),
+                maximize: rust_i18n::t!("shell.window.maximize").into_owned().into(),
+                restore: rust_i18n::t!("shell.window.restore").into_owned().into(),
+                close: rust_i18n::t!("shell.window.close").into_owned().into(),
+            })
+            .leading(brand_slot)
+            .center(nav_pills)
+            .trailing(split_slot)
             .into_any_element()
     }
+
     fn render_runtime_alert_banner(
         &self,
         runtime: &RuntimeSlice,
@@ -896,7 +1205,8 @@ impl AppShell {
         } else {
             SettingsCategory::Kernel
         };
-        let settings_btn = Button::outlined(
+        let tokens = theme_tokens(cx);
+        let settings_btn = Button::text(
             "shell-alert-open-settings",
             if needs_repair {
                 rust_i18n::t!("shell.runtime_alert.open_service_settings").into_owned()
@@ -917,6 +1227,15 @@ impl AppShell {
         let banner = Banner::new("shell-runtime-alert-banner", message)
             .title(title)
             .tone(SemanticTone::Danger)
+            .shape(CornerShape::Radii([20.0; 4]))
+            .colors(BannerColors {
+                container: Some(tokens.error_container),
+                title: Some(tokens.on_error_container),
+                message: Some(tokens.on_error_container),
+                icon: Some(tokens.error),
+                border: Some(gpui::transparent_black()),
+                dismiss: Some(tokens.on_error_container),
+            })
             .icon(icon)
             .actions_content(
                 div()
@@ -939,8 +1258,10 @@ impl AppShell {
             div()
                 .flex_none()
                 .w_full()
-                .px(px(14.0))
-                .pt(px(10.0))
+                .max_w(px(840.0))
+                .mx_auto()
+                .px(px(28.0))
+                .pt(px(8.0))
                 .child(banner)
                 .into_any_element(),
         )
@@ -963,7 +1284,7 @@ fn runtime_alert_key(runtime: &RuntimeSlice) -> Option<String> {
     ))
 }
 
-/// Resolves the title-bar health indicator state and label, including automatic crash
+/// Resolves the top-bar kernel health indicator state and label, including automatic crash
 /// recovery and the first-start geo database download.
 #[must_use]
 pub fn resolve_health_indicator(runtime: &RuntimeSlice) -> (KernelHealthState, String) {
@@ -1043,7 +1364,7 @@ pub fn resolve_runtime_alert_message(runtime: &RuntimeSlice) -> Option<String> {
     err.map(str::to_owned)
 }
 
-/// Resolves the tooltip text attached to the `TitleBar` kernel health pill, including any
+/// Resolves the tooltip text attached to the top-bar kernel status split button, including any
 /// active runtime error, geo-data failure, previous-revision fallback notice, or kernel version.
 #[must_use]
 pub fn resolve_health_tooltip(runtime: &RuntimeSlice) -> Option<String> {
@@ -1074,68 +1395,11 @@ pub fn resolve_health_tooltip(runtime: &RuntimeSlice) -> Option<String> {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let runtime = self.store.read(cx).runtime().clone();
 
-        let shell_entity = cx.weak_entity();
-        let collapse_btn = IconButton::new(
-            "verve-sidebar-toggle",
-            if self.sidebar_collapsed {
-                rust_i18n::t!("shell.expand_nav").into_owned()
-            } else {
-                rust_i18n::t!("shell.collapse_nav").into_owned()
-            },
-            Icon::new(if self.sidebar_collapsed {
-                IconName::LeftPanelOpen
-            } else {
-                IconName::LeftPanelClose
-            }),
-        )
-        .size(ControlSize::Small)
-        .on_activate(move |_, cx| {
-            let _ = shell_entity.update(cx, |shell, cx| shell.toggle_sidebar(cx));
-        });
-
-        let (health_state, health_label) = resolve_health_indicator(&runtime);
-
-        let health_pill = HealthIndicator::new(health_state).label(health_label);
-        let health_tooltip = resolve_health_tooltip(&runtime);
-        let health_widget = match health_tooltip {
-            Some(tip) => {
-                Tooltip::plain("verve-health-tooltip", health_pill, tip).into_any_element()
-            }
-            None => health_pill.into_any_element(),
-        };
-
-        let title_bar = TitleBar::new("verve-title-bar")
-            .height(px(TITLE_BAR_HEIGHT_PX))
-            .title("Verve")
-            .caption_labels(CaptionButtonLabels {
-                minimize: rust_i18n::t!("shell.window.minimize").into_owned().into(),
-                maximize: rust_i18n::t!("shell.window.maximize").into_owned().into(),
-                restore: rust_i18n::t!("shell.window.restore").into_owned().into(),
-                close: rust_i18n::t!("shell.window.close").into_owned().into(),
-            })
-            .leading(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(collapse_btn)
-                    .child(img(verve_brand_icon()).size(px(20.0)).rounded(px(5.0))),
-            )
-            .trailing(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .pr(px(8.0))
-                    .child(health_widget),
-            );
-
-        let sidebar = self.render_sidebar(cx);
+        let top_bar = self.render_top_nav_bar(&runtime, window, cx);
 
         let mut content_outlet = div()
             .flex_1()
@@ -1153,15 +1417,16 @@ impl Render for AppShell {
             content_outlet = content_outlet.child(alert_banner);
         }
         content_outlet = content_outlet.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .child(ActiveRouteView::into_any_element(&self.active_view)),
+            SharedAxisTransition::new(
+                ("verve-shell-route-axis", self.nav_transition_seq as usize),
+                self.nav_transition_direction,
+            )
+            .fill_parent(true)
+            .animate_on_mount(self.nav_transition_seq > 0)
+            .child(ActiveRouteView::into_any_element(&self.active_view)),
         );
 
         let main_scaffold = Scaffold::new("verve-shell-scaffold", content_outlet)
-            .rail(sidebar)
             .snackbar(self.snackbar_host.clone());
 
         div()
@@ -1184,13 +1449,13 @@ impl Render for AppShell {
                 this.navigate(RouteId::Settings, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.toggle_sidebar(cx);
+                this.toggle_compact_nav(cx);
             }))
             .flex()
             .flex_col()
             .bg(tokens.surface)
             .text_color(tokens.on_surface)
-            .child(title_bar)
+            .child(top_bar)
             .child(
                 div()
                     .relative()

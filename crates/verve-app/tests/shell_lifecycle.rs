@@ -312,35 +312,32 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
         assert_eq!(cx.read(|cx| shell.read(cx).active_route()), route);
     }
 
-    // Verify sidebar collapse and re-expand toggle through retained NavigationRailState,
-    // including active width animation when reduced motion is disabled.
+    // Verify Concept C top navigation bar, compact-nav toggle, and zero-sidebar chrome.
     cx.update(|cx| cx.set_reduce_motion(false));
     cx.update_window(window.into(), |_, window, cx| {
-        shell.update(cx, |s, cx| s.toggle_sidebar(cx));
+        shell.update(cx, |s, cx| s.toggle_compact_nav(cx));
         let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &gpui::ElementId::from("verve-top-nav"))
+                .is_some(),
+            "Concept C top navigation bar must be mounted"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &gpui::ElementId::from("verve-primary-nav"))
+                .is_some(),
+            "Centered pill destination switcher must be mounted"
+        );
     })
     .unwrap();
-    assert!(cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
-    assert_eq!(
-        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
-        gpui_material::RailMode::Collapsed
-    );
-    assert!(
-        cx.read(|cx| shell.read(cx).rail_state().read(cx).is_animating()),
-        "collapsing sidebar must trigger NavigationRailState width transition"
-    );
+    assert!(cx.read(|cx| shell.read(cx).is_compact_nav()));
 
     cx.update(|cx| cx.set_reduce_motion(true));
     cx.update_window(window.into(), |_, window, cx| {
-        shell.update(cx, |s, cx| s.toggle_sidebar(cx));
+        shell.update(cx, |s, cx| s.toggle_compact_nav(cx));
         let _ = window.draw(cx);
     })
     .unwrap();
-    assert!(!cx.read(|cx| shell.read(cx).is_sidebar_collapsed()));
-    assert_eq!(
-        cx.read(|cx| shell.read(cx).rail_state().read(cx).target_value()),
-        gpui_material::RailMode::Expanded
-    );
+    assert!(!cx.read(|cx| shell.read(cx).is_compact_nav()));
 
     // Toggle Light -> Dark theme and verify surface tokens flip.
     let light_surface = cx.read(|cx| theme_tokens(cx).surface);
@@ -472,7 +469,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         })
     });
 
-    // Open initial AppShell on Overview: Traffic stream must be active (AppShell + OverviewView = 2 leases).
+    // Open initial AppShell on Overview: Traffic stream must be active (OverviewView = 1 lease).
     let win1 = cx.update(|cx| {
         tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx))
             .expect("open first window")
@@ -484,7 +481,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     .unwrap();
     cx.run_until_parked();
 
-    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 2);
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
     assert!(cx.read(|cx| tray.read(cx).menu_state().window_visible));
 
     // Close the window: AppShell + OverviewView must drop, releasing all TelemetryLeases (`ref_count == 0`),
@@ -587,7 +584,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
         verve_core::kernel::ProxyMode::Global
     );
     drop(reopened_shell);
-    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 2);
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
 
     // Cleanly close and shut down coordinator.
     cx.update_window(win2.into(), |_, window, _| {
@@ -1242,11 +1239,11 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
-        assert!(!shell.read(cx).is_sidebar_collapsed());
+        assert!(!shell.read(cx).is_compact_nav());
     })
     .unwrap();
 
-    // Ctrl+1..5 navigate across all 5 routes; Ctrl+B toggles sidebar collapse.
+    // Ctrl+1..5 navigate across all 5 routes; Ctrl+B toggles compact top navigation bar mode.
     let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
     vcx.simulate_keystrokes("ctrl-2");
     vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Proxies));
@@ -1264,10 +1261,10 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Overview));
 
     vcx.simulate_keystrokes("ctrl-b");
-    vcx.read(|cx| assert!(shell.read(cx).is_sidebar_collapsed()));
+    vcx.read(|cx| assert!(shell.read(cx).is_compact_nav()));
 
     vcx.simulate_keystrokes("ctrl-b");
-    vcx.read(|cx| assert!(!shell.read(cx).is_sidebar_collapsed()));
+    vcx.read(|cx| assert!(!shell.read(cx).is_compact_nav()));
 
     // Verify that when focus is inside an `Input` key context (such as a TextField or CodeEditor),
     // shell shortcuts do NOT fire.
@@ -1311,7 +1308,7 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
             "Ctrl+2 must not hijack focus inside Input context"
         );
         assert!(
-            !shell.read(cx).is_sidebar_collapsed(),
+            !shell.read(cx).is_compact_nav(),
             "Ctrl+B must not hijack focus inside Input context"
         );
     });
@@ -1320,6 +1317,236 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     vcx.update(|window, _| {
         window.remove_window();
     });
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(TestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-nav-center"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(false);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let shell_cap = Rc::clone(&shell_ref);
+
+    let window = cx
+        .update(|cx| {
+            let opts = default_main_window_options(cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *shell_cap.borrow_mut() = Some(shell.clone());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+
+    let shell = shell_ref.borrow().clone().expect("shell captured");
+
+    for locale in ["zh-CN", "en-US"] {
+        verve_app::i18n::apply_locale(locale);
+        // Draw two frames so nav pill canvas measurements settle.
+        for _ in 0..2 {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+            })
+            .expect("draw succeeds");
+            cx.run_until_parked();
+        }
+
+        cx.update_window(window.into(), |_, window, _cx| {
+            let viewport_width = f32::from(window.viewport_size().width);
+            let nav = gpui_base::test_support::find(
+                window,
+                &[],
+                &gpui::ElementId::from("verve-primary-nav"),
+            )
+            .expect("verve-primary-nav must be observable");
+            let bounds = nav.bounds();
+            let nav_left = f32::from(bounds.left());
+            let nav_right = f32::from(bounds.right());
+            let nav_center = (nav_left + nav_right) * 0.5;
+            let window_center = viewport_width * 0.5;
+            let offset = (nav_center - window_center).abs();
+            assert!(
+                offset <= 4.0,
+                "expected top nav pill centered within 4px for {locale}: nav=[{nav_left:.1}, {nav_right:.1}] center={nav_center:.1} vs window_center={window_center:.1} (diff={offset:.2}px)"
+            );
+
+            let brand = gpui_base::test_support::find(
+                window,
+                &[],
+                &gpui::ElementId::from("verve-brand-emblem"),
+            )
+            .expect("Concept C VerveLogoMark must be mounted");
+            let split = gpui_base::test_support::find(
+                window,
+                &[],
+                &gpui::ElementId::from("verve-kernel-split-btn"),
+            )
+            .expect("Calm EditorialSplitButton must be mounted");
+            assert!(
+                f32::from(brand.bounds().right()) < nav_left,
+                "brand mark must not overlap centered nav pill in {locale}"
+            );
+            assert!(
+                nav_right < f32::from(split.bounds().left()),
+                "centered nav pill must not overlap top-right split button in {locale} (nav_right={nav_right:.1}, split_left={:.1})",
+                f32::from(split.bounds().left())
+            );
+            assert!(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from("verve-nav-active-pill"),
+                )
+                .is_some(),
+                "spring-animated sliding active pill must be mounted after measurement"
+            );
+        })
+        .unwrap();
+    }
+
+    // Exercise spring sliding indicator and page fade-through across route transitions with motion enabled.
+    let overview_pill_x = cx
+        .update_window(window.into(), |_, window, _| {
+            f32::from(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from("verve-nav-active-pill"),
+                )
+                .expect("overview sliding pill")
+                .bounds()
+                .left(),
+            )
+        })
+        .unwrap();
+
+    for route in [RouteId::Proxies, RouteId::Settings] {
+        cx.update_window(window.into(), |_, window, cx| {
+            shell.update(cx, |s, cx| s.navigate(route, window, cx));
+            let _ = window.draw(cx);
+            let _ = window.draw(cx);
+        })
+        .expect("spring navigation draw must succeed");
+        cx.run_until_parked();
+    }
+
+    // Verify sliding pill advances toward Settings tab once reduced motion snaps it settled.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let settings_pill_x = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+            f32::from(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from("verve-nav-active-pill"),
+                )
+                .expect("settings sliding pill")
+                .bounds()
+                .left(),
+            )
+        })
+        .unwrap();
+    assert!(
+        settings_pill_x > overview_pill_x + 100.0,
+        "sliding active pill must move right from Overview ({overview_pill_x:.1}) to Settings ({settings_pill_x:.1})"
+    );
+
+    // Exercise real SideSheetHost enter & exit spring presence with motion enabled, plus
+    // immediate settlement under reduce_motion.
+    cx.update(|cx| cx.set_reduce_motion(false));
+    cx.update_window(window.into(), |_, window, cx| {
+        let sheet_body = cx.new(|_| DummySheetBody);
+        let handle = shell.read(cx).shell_handle().clone();
+        handle.open_sheet(
+            SideSheetSpec::new("Spring Presence", sheet_body.into()),
+            window,
+            cx,
+        );
+        assert!(shell.read(cx).sheet_host().read(cx).is_open(cx));
+        assert!(
+            shell.read(cx).sheet_host().read(cx).is_animating(),
+            "opening SideSheetHost with motion enabled must start enter spring"
+        );
+        let _ = window.draw(cx);
+
+        handle.close_sheet(window, cx);
+        assert!(
+            !shell.read(cx).sheet_host().read(cx).is_open(cx),
+            "is_open() must immediately become false on close"
+        );
+        assert!(
+            shell.read(cx).sheet_host().read(cx).is_animating(),
+            "closing SideSheetHost with motion enabled must retain closing_spec during exit spring"
+        );
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    // Switching reduce_motion on snaps any active exit animation cleanly and drops closing_spec.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+        assert!(
+            !shell.read(cx).sheet_host().read(cx).is_animating(),
+            "reduce_motion must immediately settle and unmount closing SideSheetHost"
+        );
+    })
+    .unwrap();
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
     cx.run_until_parked();
 
     rt.block_on(async {

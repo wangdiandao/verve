@@ -1,33 +1,43 @@
-//! Rules tab: virtualized routing rules list with keyword search, target-policy filter chips,
-//! clipboard copy, jump-to-proxy-group, quick rules manager, and scoped external rule providers
-//! side sheet.
+//! Rules tab: Concept C borderless `24px` tonal virtualized routing rules list with crisp
+//! `TonalPill`s, click-to-copy row action, target-policy filter chips, contextual bottom
+//! [`FloatingActionDock`], jump-to-proxy-group, quick rules manager, and floating
+//! [`RuleProvidersSheet`] with [`MorphLoader`] refresh indicators.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
+use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Badge, Button, ButtonVariant, Chip, ControlSize, IconButton, IconButtonVariant, TextField,
-    TextFieldEvent, TextFieldState,
+    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Text, TextFieldEvent,
+    TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProviderKind, RuleEntry, RuleProviderInfo};
 use verve_core::{DomainKind, Revision};
-use verve_ui_kit::{EmptyState, SheetBody, ThemeTokens, mono_font_family, theme_tokens};
+use verve_ui_kit::{
+    DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, SegmentedGroup, SegmentedRow,
+    SheetBody, ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
-use super::{ActivityView, cmp_ignore_case, contains_ignore_case, prepare_search_needle};
+use super::{
+    ActivityView, cmp_ignore_case, contains_ignore_case, prepare_search_needle,
+    render_dock_icon_button, render_dock_search_pill, render_row_icon_button, tonal_filter_chip,
+};
 
-const RULE_ROW_HEIGHT_PX: f32 = 40.0;
+const RULE_ROW_HEIGHT_PX: f32 = 48.0;
 const RULE_PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
 const MAX_TARGET_FILTER_CHIPS: usize = 12;
+const PROVIDER_LOADER_FALLBACK_MS: u64 = 1_500;
 
 /// Formats a [`RuleEntry`] into its canonical Mihomo rule line
 /// (`KIND,PAYLOAD,PROXY`, or `KIND,PROXY` when `payload` is empty).
@@ -54,6 +64,19 @@ fn rule_matches_target(rule: &RuleEntry, target: Option<&str>) -> bool {
     match target.map(str::trim).filter(|t| !t.is_empty()) {
         Some(expected) => rule.proxy.trim() == expected,
         None => true,
+    }
+}
+
+fn rule_target_tone(target: &str) -> TonalPillTone {
+    let normalized = target.trim();
+    if normalized.eq_ignore_ascii_case("DIRECT") {
+        TonalPillTone::Success
+    } else if normalized.eq_ignore_ascii_case("REJECT")
+        || normalized.eq_ignore_ascii_case("REJECT-DROP")
+    {
+        TonalPillTone::Error
+    } else {
+        TonalPillTone::Primary
     }
 }
 
@@ -319,14 +342,14 @@ pub(crate) fn open_rule_providers_sheet(
     sheet
 }
 
-/// Renders the full Rules tab (toolbar with search, count pill, Rule Providers, Refresh,
-/// and virtualized rule rows).
+/// Renders the Rules tab body (target-policy chips + count pill + borderless `24px` tonal
+/// virtualized rule list) and its contextual bottom [`FloatingActionDock`].
 pub(crate) fn render_rules_tab(
     view: &mut ActivityView,
     tokens: &ThemeTokens,
     window: &mut Window,
     cx: &mut Context<ActivityView>,
-) -> AnyElement {
+) -> (AnyElement, AnyElement) {
     let search_state = view.rules_state.ensure_search_state(window, cx);
     let mono_font = mono_font_family(cx);
     let store = view.store.read(cx);
@@ -345,6 +368,7 @@ pub(crate) fn render_rules_tab(
     let total_count = activity.rules.len();
     let provider_count = activity.rule_providers.len();
     let active_target = view.rules_state.target_filter().map(str::to_owned);
+    let has_filters = !view.rules_state.query().trim().is_empty() || active_target.is_some();
     let target_buckets = collect_rule_target_buckets(&activity.rules, MAX_TARGET_FILTER_CHIPS);
     let filtered_indices = view
         .rules_state
@@ -353,19 +377,7 @@ pub(crate) fn render_rules_tab(
         .as_ref()
         .map_or(total_count, |indices| indices.len());
 
-    let search_field = div().flex_1().min_w(px(180.0)).max_w(px(360.0)).child(
-        TextField::outlined(
-            "activity-rules-search",
-            rust_i18n::t!("activity.rules.search_label").into_owned(),
-            &search_state,
-        )
-        .show_label(false)
-        .leading(symbol_icon(Symbol::SEARCH))
-        .clearable(true)
-        .clear_label(rust_i18n::t!("activity.rules.clear_search").into_owned())
-        .min_height(px(34.0)),
-    );
-
+    // 1. Target-policy filter strip + inline rule count pill
     let count_text = if visible_count == total_count {
         rust_i18n::t!("activity.rules.count_total", count = total_count).into_owned()
     } else {
@@ -376,116 +388,32 @@ pub(crate) fn render_rules_tab(
         )
         .into_owned()
     };
-    let count_pill = div()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded_full()
-        .bg(tokens.surface_container_high)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tokens.on_surface_variant)
-        .child(count_text);
+    let count_pill = TonalPill::new(count_text).tone(TonalPillTone::Neutral);
 
-    let quick_rules_view = cx.weak_entity();
-    let mut quick_rules_btn = Button::new(
-        "activity-rules-quick-rules",
-        rust_i18n::t!("activity.rules.quick_rules_btn").into_owned(),
-    )
-    .size(ControlSize::Small)
-    .variant(ButtonVariant::Outlined)
-    .leading_icon(symbol_icon(Symbol::BOLT))
-    .on_activate(move |window, cx| {
-        let _ = quick_rules_view.update(cx, |this, cx| {
-            this.open_quick_rules_manage_sheet(window, cx);
-        });
-    });
-    if quick_rules_count > 0 {
-        quick_rules_btn =
-            quick_rules_btn.trailing_icon(Badge::standalone_count(quick_rules_count, 99));
-    }
-
-    let providers_view = cx.weak_entity();
-    let mut providers_btn = Button::new(
-        "activity-rules-providers",
-        rust_i18n::t!("activity.rules.providers_btn").into_owned(),
-    )
-    .size(ControlSize::Small)
-    .variant(ButtonVariant::Outlined)
-    .leading_icon(symbol_icon(Symbol::CLOUD_DOWNLOAD))
-    .on_activate(move |window, cx| {
-        let _ = providers_view.update(cx, |this, cx| {
-            this.open_rule_providers_sheet(window, cx);
-        });
-    });
-    if provider_count > 0 {
-        providers_btn = providers_btn.trailing_icon(Badge::standalone_count(provider_count, 99));
-    }
-
-    let refresh_cmd = view.commands.clone();
-    let refresh_btn = IconButton::new(
-        "activity-rules-refresh",
-        rust_i18n::t!("activity.refresh_rules").into_owned(),
-        symbol_icon(Symbol::REFRESH),
-    )
-    .size(ControlSize::Small)
-    .variant(IconButtonVariant::Outlined)
-    .disabled(!kernel_running)
-    .on_activate(move |_, _| {
-        refresh_cmd.refresh_rules();
-    });
-
-    let toolbar = div()
-        .flex_none()
+    let mut chips = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(200.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(search_field)
-                .child(count_pill),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(quick_rules_btn)
-                .child(providers_btn)
-                .child(refresh_btn),
-        );
+        .gap(px(6.0));
 
-    let target_filter_bar = if !target_buckets.is_empty() || active_target.is_some() {
+    if !target_buckets.is_empty() || active_target.is_some() {
         let all_view = cx.weak_entity();
-        let mut chips = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                Chip::filter(
-                    "activity-rules-target-all",
-                    rust_i18n::t!("activity.rules.filter_all").into_owned(),
-                )
-                .selected(active_target.is_none())
-                .on_change(move |_, _, cx| {
-                    let _ = all_view.update(cx, |this, cx| {
-                        this.set_rules_target_filter(None, cx);
-                    });
-                }),
-            );
+        chips = chips.child(
+            tonal_filter_chip(
+                "activity-rules-target-all",
+                rust_i18n::t!("activity.rules.filter_all").into_owned(),
+                active_target.is_none(),
+                tokens,
+            )
+            .on_change(move |_, _, cx| {
+                let _ = all_view.update(cx, |this, cx| {
+                    this.set_rules_target_filter(None, cx);
+                });
+            }),
+        );
 
         let mut active_rendered = active_target.is_none();
         for (idx, (target, count)) in target_buckets.iter().enumerate() {
@@ -496,11 +424,12 @@ pub(crate) fn render_rules_tab(
             let chip_view = cx.weak_entity();
             let target_name = target.clone();
             chips = chips.child(
-                Chip::filter(
+                tonal_filter_chip(
                     ("activity-rules-target", idx),
                     format!("{target} ({count})"),
+                    is_selected,
+                    tokens,
                 )
-                .selected(is_selected)
                 .on_change(move |_, _, cx| {
                     let _ = chip_view.update(cx, |this, cx| {
                         let next = if is_selected {
@@ -517,8 +446,7 @@ pub(crate) fn render_rules_tab(
         if !active_rendered && let Some(extra_target) = active_target {
             let chip_view = cx.weak_entity();
             chips = chips.child(
-                Chip::filter("activity-rules-target-active", extra_target)
-                    .selected(true)
+                tonal_filter_chip("activity-rules-target-active", extra_target, true, tokens)
                     .on_change(move |_, _, cx| {
                         let _ = chip_view.update(cx, |this, cx| {
                             this.set_rules_target_filter(None, cx);
@@ -526,38 +454,61 @@ pub(crate) fn render_rules_tab(
                     }),
             );
         }
+    }
 
-        Some(chips)
-    } else {
-        None
-    };
+    let filter_strip = div()
+        .flex_none()
+        .w_full()
+        .px(px(4.0))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(chips)
+        .child(count_pill);
 
+    // 2. Borderless 24px tonal data surface (surface_container_lowest, zero 1px gray box grids)
     let list_body: AnyElement = if total_count == 0 {
         div()
             .flex_1()
-            .min_h(px(200.0))
+            .min_h(px(220.0))
             .flex()
             .items_center()
             .justify_center()
             .child(
-                EmptyState::new(rust_i18n::t!("activity.rules.empty_title").into_owned(), "")
-                    .borderless(),
+                EmptyCanvas::new(rust_i18n::t!("activity.rules.empty_title").into_owned())
+                    .icon(symbol_icon(Symbol::RULE).size(px(28.0))),
             )
             .into_any_element()
     } else if visible_count == 0 {
+        let mut empty =
+            EmptyCanvas::new(rust_i18n::t!("activity.rules.search_empty_title").into_owned())
+                .icon(symbol_icon(Symbol::SEARCH).size(px(28.0)));
+        if has_filters {
+            let clear_view = cx.weak_entity();
+            empty = empty.action(
+                Button::tonal(
+                    "activity-rules-empty-clear",
+                    rust_i18n::t!("activity.rules.clear_search").into_owned(),
+                )
+                .size(ControlSize::Small)
+                .on_activate(move |window, cx| {
+                    let _ = clear_view.update(cx, |this, cx| {
+                        this.set_rules_query("", window, cx);
+                        this.set_rules_target_filter(None, cx);
+                    });
+                }),
+            );
+        }
         div()
             .flex_1()
-            .min_h(px(200.0))
+            .min_h(px(220.0))
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                EmptyState::new(
-                    rust_i18n::t!("activity.rules.search_empty_title").into_owned(),
-                    "",
-                )
-                .borderless(),
-            )
+            .child(empty)
             .into_any_element()
     } else {
         let rules = Arc::clone(&activity.rules);
@@ -572,6 +523,7 @@ pub(crate) fn render_rules_tab(
             .flex_1()
             .min_h_0()
             .w_full()
+            .py(px(8.0))
             .child(
                 uniform_list("activity-rules-list", visible_count, move |range, _, _| {
                     range
@@ -596,29 +548,97 @@ pub(crate) fn render_rules_tab(
             .into_any_element()
     };
 
-    let list_card = div()
+    let data_surface = div()
         .flex_1()
         .min_h(px(240.0))
         .w_full()
-        .rounded(px(12.0))
+        .rounded(px(24.0))
         .bg(tokens.surface_container_low)
-        .border_1()
-        .border_color(tokens.outline_variant)
         .overflow_hidden()
         .flex()
         .flex_col()
         .child(list_body);
 
-    div()
+    let body = div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .child(toolbar)
-        .when_some(target_filter_bar, |el, bar| el.child(bar))
-        .child(list_card)
-        .into_any_element()
+        .gap(px(12.0))
+        .child(filter_strip)
+        .child(data_surface)
+        .into_any_element();
+
+    // 3. Contextual bottom FloatingActionDock
+    let search_pill = render_dock_search_pill(
+        "activity-rules-search",
+        rust_i18n::t!("activity.rules.search_label").into_owned(),
+        rust_i18n::t!("activity.rules.clear_search").into_owned(),
+        &search_state,
+        px(210.0),
+        tokens,
+    );
+
+    let providers_view = cx.weak_entity();
+    let mut providers_btn = Button::tonal(
+        "activity-rules-providers",
+        rust_i18n::t!("activity.rules.providers_btn").into_owned(),
+    )
+    .size(ControlSize::Small)
+    .leading_icon(symbol_icon(Symbol::CLOUD_DOWNLOAD))
+    .on_activate(move |window, cx| {
+        let _ = providers_view.update(cx, |this, cx| {
+            this.open_rule_providers_sheet(window, cx);
+        });
+    });
+    if provider_count > 0 {
+        providers_btn = providers_btn.trailing_icon(Badge::standalone_count(provider_count, 99));
+    }
+
+    let quick_rules_view = cx.weak_entity();
+    let mut quick_rules_btn = Button::tonal(
+        "activity-rules-quick-rules",
+        rust_i18n::t!("activity.rules.quick_rules_btn").into_owned(),
+    )
+    .size(ControlSize::Small)
+    .leading_icon(symbol_icon(Symbol::BOLT))
+    .on_activate(move |window, cx| {
+        let _ = quick_rules_view.update(cx, |this, cx| {
+            this.open_quick_rules_manage_sheet(window, cx);
+        });
+    });
+    if quick_rules_count > 0 {
+        quick_rules_btn =
+            quick_rules_btn.trailing_icon(Badge::standalone_count(quick_rules_count, 99));
+    }
+
+    let refresh_cmd = view.commands.clone();
+    let refresh_btn = render_dock_icon_button(
+        "activity-rules-refresh",
+        "activity-rules-refresh-tip",
+        rust_i18n::t!("activity.refresh_rules").into_owned(),
+        Symbol::REFRESH,
+        false,
+        false,
+        !kernel_running,
+        move |_, _| {
+            refresh_cmd.refresh_rules();
+        },
+    );
+
+    let dock = FloatingActionDock::new(
+        "activity-rules-dock",
+        rust_i18n::t!("activity.tab.rules").into_owned(),
+    )
+    .bottom_offset(px(18.0))
+    .child(search_pill)
+    .child(DockDivider::new())
+    .child(providers_btn)
+    .child(quick_rules_btn)
+    .child(refresh_btn)
+    .into_any_element();
+
+    (body, dock)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -638,108 +658,121 @@ fn render_rule_row(
     let jump_btn = jumpable_groups.contains(target_group).then(|| {
         let jump_shell = shell.clone();
         let group_name = target_group.to_owned();
-        IconButton::new(
-            SharedString::from(format!("activity-rule-jump-{ix}")),
+        render_row_icon_button(
+            format!("activity-rule-jump-{ix}"),
+            format!("activity-rule-jump-{ix}-tip"),
             rust_i18n::t!("activity.rules.jump_to_group_tooltip", group = target_group)
                 .into_owned(),
-            symbol_icon(Symbol::OPEN_IN_NEW),
+            Symbol::OPEN_IN_NEW,
+            false,
+            move |window, cx| {
+                jump_shell.navigate_to_proxy_group(group_name.clone(), window, cx);
+            },
         )
-        .size(ControlSize::ExtraSmall)
-        .on_activate(move |window, cx| {
-            jump_shell.navigate_to_proxy_group(group_name.clone(), window, cx);
-        })
     });
+
+    let row_rules = Arc::clone(rules);
+    let row_cmd = commands.clone();
 
     let copy_rules = Arc::clone(rules);
     let copy_cmd = commands.clone();
-    let copy_btn = IconButton::new(
-        SharedString::from(format!("activity-rule-copy-{ix}")),
+    let copy_btn = render_row_icon_button(
+        format!("activity-rule-copy-{ix}"),
+        format!("activity-rule-copy-{ix}-tip"),
         rust_i18n::t!("activity.rules.copy_tooltip").into_owned(),
-        symbol_icon(Symbol::CONTENT_COPY),
-    )
-    .size(ControlSize::ExtraSmall)
-    .on_activate(move |_, cx| {
-        if let Some(rule) = copy_rules.get(src_idx) {
-            copy_rule_to_clipboard(rule, &copy_cmd, cx);
-        }
-    });
+        Symbol::CONTENT_COPY,
+        false,
+        move |_, cx| {
+            if let Some(rule) = copy_rules.get(src_idx) {
+                copy_rule_to_clipboard(rule, &copy_cmd, cx);
+            }
+        },
+    );
 
     let hover_bg = tokens.surface_container;
     let payload_is_empty = rule.payload.trim().is_empty();
+    let target_tone = rule_target_tone(&rule.proxy);
 
     div()
-        .id(("activity-rule-row", ix))
         .w_full()
         .h(px(RULE_ROW_HEIGHT_PX))
-        .px(px(12.0))
-        .border_b_1()
-        .border_color(tokens.outline_variant)
-        .hover(move |style| style.bg(hover_bg))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
+        .px(px(8.0))
+        .py(px(2.0))
         .child(
             div()
-                .w(px(52.0))
-                .flex_none()
-                .font_family(mono_font.clone())
-                .text_xs()
-                .text_color(tokens.on_surface_variant)
-                .child(format!("#{rule_num}")),
-        )
-        .child(
-            div()
-                .flex_none()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded_full()
-                .bg(tokens.secondary_container)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.on_secondary_container)
-                .child(rule.kind.clone()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(mono_font.clone())
-                .text_xs()
-                .text_color(if payload_is_empty {
-                    tokens.on_surface_variant
-                } else {
-                    tokens.on_surface
+                .id(("activity-rule-row", ix))
+                .size_full()
+                .px(px(14.0))
+                .rounded(px(14.0))
+                .hover(move |style| style.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .on_click(move |_, _, cx| {
+                    if let Some(rule) = row_rules.get(src_idx) {
+                        copy_rule_to_clipboard(rule, &row_cmd, cx);
+                    }
                 })
-                .child(if payload_is_empty {
-                    "--".to_owned()
-                } else {
-                    rule.payload.clone()
-                }),
+                .child(
+                    div()
+                        .w(px(54.0))
+                        .flex_none()
+                        .font_family(mono_font.clone())
+                        .text_size(px(12.5))
+                        .text_color(tokens.on_surface_variant)
+                        .child(format!("#{rule_num}")),
+                )
+                .child(TonalPill::new(rule.kind.clone()).tone(TonalPillTone::Secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono_font.clone())
+                        .text_size(px(13.0))
+                        .font_weight(if payload_is_empty {
+                            FontWeight::NORMAL
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if payload_is_empty {
+                            tokens.on_surface_variant
+                        } else {
+                            tokens.on_surface
+                        })
+                        .child(if payload_is_empty {
+                            "--".to_owned()
+                        } else {
+                            rule.payload.clone()
+                        }),
+                )
+                .child(TonalPill::new(rule.proxy.clone()).tone(target_tone))
+                .child(
+                    div()
+                        .id(("activity-rule-actions", ix))
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .when_some(jump_btn, |el, btn| el.child(btn))
+                        .child(copy_btn),
+                ),
         )
-        .child(
-            div()
-                .flex_none()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded_full()
-                .bg(tokens.primary_container)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.on_primary_container)
-                .child(rule.proxy.clone()),
-        )
-        .when_some(jump_btn, |row, btn| row.child(div().flex_none().child(btn)))
-        .child(div().flex_none().child(copy_btn))
         .into_any_element()
 }
 
-/// Scoped `460px` right-hand side sheet displaying external rule providers
-/// (`ActivitySlice::rule_providers`) and per-provider / bulk update actions.
+/// Scoped floating `460px` right-hand side sheet displaying external rule providers
+/// (`ActivitySlice::rule_providers`) in a [`SegmentedGroup`] with per-provider / bulk update
+/// actions and [`MorphLoader`] progress feedback.
 pub struct RuleProvidersSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
+    updating_all: bool,
+    updating_providers: HashSet<String>,
     _store_sub: Subscription,
 }
 
@@ -750,7 +783,11 @@ impl RuleProvidersSheet {
         commands: CommandDispatcher,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+        let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
+            if matches!(ev.0, DomainKind::Activity) {
+                this.updating_all = false;
+                this.updating_providers.clear();
+            }
             if matches!(
                 ev.0,
                 DomainKind::Activity | DomainKind::Runtime | DomainKind::Settings
@@ -761,6 +798,8 @@ impl RuleProvidersSheet {
         Self {
             store,
             commands,
+            updating_all: false,
+            updating_providers: HashSet::new(),
             _store_sub: store_sub,
         }
     }
@@ -775,123 +814,171 @@ impl RuleProvidersSheet {
         dispatch_update_rule_provider(&self.commands, name.into());
     }
 
-    fn render_provider_card(
+    fn trigger_update_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.updating_all = true;
+        self.update_all_providers();
+        cx.notify();
+
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(PROVIDER_LOADER_FALLBACK_MS))
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.updating_all {
+                            this.updating_all = false;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn trigger_update_provider(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.updating_providers.insert(name.clone());
+        self.update_provider(name.clone());
+        cx.notify();
+
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(PROVIDER_LOADER_FALLBACK_MS))
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.updating_providers.remove(&name) {
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn render_provider_row(
         &self,
         idx: usize,
         provider: &RuleProviderInfo,
         kernel_running: bool,
         tokens: &ThemeTokens,
-    ) -> AnyElement {
+        cx: &mut Context<Self>,
+    ) -> SegmentedRow {
         let name = provider.name.clone();
-        let update_cmd = self.commands.clone();
-        let update_name = name.clone();
-        let update_btn = IconButton::new(
-            SharedString::from(format!("rule-provider-update-{idx}")),
-            rust_i18n::t!(
-                "activity.rules.providers_update_tooltip",
-                name = name.as_str()
-            )
-            .into_owned(),
-            symbol_icon(Symbol::REFRESH),
+        let is_updating = self.updating_all || self.updating_providers.contains(&name);
+        let update_tooltip = rust_i18n::t!(
+            "activity.rules.providers_update_tooltip",
+            name = name.as_str()
         )
-        .size(ControlSize::ExtraSmall)
-        .disabled(!kernel_running)
-        .on_activate(move |_, _| {
-            dispatch_update_rule_provider(&update_cmd, update_name.clone());
-        });
+        .into_owned();
+
+        let trailing_control: AnyElement = if is_updating {
+            div()
+                .flex_none()
+                .size(px(32.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    MorphLoader::new(
+                        SharedString::from(format!("rule-provider-loading-{idx}")),
+                        update_tooltip,
+                    )
+                    .size(px(18.0))
+                    .color(tokens.primary),
+                )
+                .into_any_element()
+        } else {
+            let weak = cx.weak_entity();
+            let update_name = name.clone();
+            let btn = IconButton::new(
+                SharedString::from(format!("rule-provider-update-{idx}")),
+                update_tooltip.clone(),
+                symbol_icon(Symbol::REFRESH),
+            )
+            .size(ControlSize::Small)
+            .variant(IconButtonVariant::FilledTonal)
+            .disabled(!kernel_running)
+            .on_activate(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.trigger_update_provider(update_name.clone(), window, cx);
+                });
+            });
+            Tooltip::plain(
+                SharedString::from(format!("rule-provider-update-{idx}-tip")),
+                btn,
+                update_tooltip,
+            )
+            .into_any_element()
+        };
 
         let top_row = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(10.0))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.on_surface)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(tokens.primary_container)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_primary_container)
-                            .child(provider.behavior.clone()),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(tokens.secondary_container)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_secondary_container)
-                            .child(provider.vehicle_type.clone()),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(tokens.surface_container_high)
-                            .text_xs()
-                            .text_color(tokens.on_surface_variant)
-                            .child(
-                                rust_i18n::t!(
-                                    "activity.rules.providers_rule_count",
-                                    count = provider.rule_count
-                                )
-                                .into_owned(),
-                            ),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Text::title_small(name)
+                        .emphasized(true)
+                        .color(ColorRole::OnSurface),
+                ),
             )
-            .child(div().flex_none().child(update_btn));
+            .child(trailing_control);
 
-        let mut card = div()
-            .id(SharedString::from(format!("rule-provider-card-{idx}")))
-            .p(px(14.0))
-            .rounded(px(16.0))
-            .bg(tokens.surface_container_low)
-            .border_1()
-            .border_color(tokens.outline_variant)
+        let pills_row = div()
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(top_row);
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(TonalPill::new(provider.behavior.clone()).tone(TonalPillTone::Primary))
+            .child(TonalPill::new(provider.vehicle_type.clone()).tone(TonalPillTone::Secondary))
+            .child(
+                TonalPill::new(
+                    rust_i18n::t!(
+                        "activity.rules.providers_rule_count",
+                        count = provider.rule_count
+                    )
+                    .into_owned(),
+                )
+                .tone(TonalPillTone::Neutral),
+            );
 
-        if let Some(updated_at) = provider
+        let updated_at = provider
             .updated_at
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            card = card.child(
-                div().text_xs().text_color(tokens.on_surface_variant).child(
-                    rust_i18n::t!("activity.rules.providers_updated_at", time = updated_at)
-                        .into_owned(),
-                ),
-            );
-        }
+            .map(|ts| rust_i18n::t!("activity.rules.providers_updated_at", time = ts).into_owned());
 
-        card.into_any_element()
+        SegmentedRow::new()
+            .id(SharedString::from(format!("rule-provider-card-{idx}")))
+            .padding_x(px(18.0))
+            .padding_y(px(14.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(top_row)
+                    .child(pills_row)
+                    .when_some(updated_at, |col, ts| {
+                        col.child(Text::label_medium(ts).color(ColorRole::OnSurfaceVariant))
+                    }),
+            )
     }
 }
 
@@ -902,33 +989,43 @@ impl Render for RuleProvidersSheet {
         let kernel_running = store.runtime().kernel_running;
         let providers = store.activity().rule_providers.clone();
 
-        let update_all_cmd = self.commands.clone();
+        let weak_all = cx.weak_entity();
         let update_all_btn = Button::new(
             "rule-providers-update-all",
             rust_i18n::t!("activity.rules.providers_update_all").into_owned(),
         )
         .variant(ButtonVariant::FilledTonal)
-        .leading_icon(symbol_icon(Symbol::REFRESH))
+        .leading_icon(if self.updating_all {
+            MorphLoader::new(
+                "rule-providers-updating-all-loader",
+                rust_i18n::t!("activity.rules.providers_update_all").into_owned(),
+            )
+            .size(px(18.0))
+            .color(tokens.on_secondary_container)
+            .into_any_element()
+        } else {
+            symbol_icon(Symbol::REFRESH).into_any_element()
+        })
         .disabled(providers.is_empty() || !kernel_running)
-        .on_activate(move |_, _| {
-            dispatch_update_all_rule_providers(&update_all_cmd);
+        .on_activate(move |window, cx| {
+            let _ = weak_all.update(cx, |this, cx| {
+                this.trigger_update_all(window, cx);
+            });
         });
 
         let header = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.on_surface_variant)
-                    .child(
-                        rust_i18n::t!("activity.rules.providers_count", count = providers.len())
-                            .into_owned(),
-                    ),
+                TonalPill::new(
+                    rust_i18n::t!("activity.rules.providers_count", count = providers.len())
+                        .into_owned(),
+                )
+                .tone(TonalPillTone::Secondary),
             )
             .child(update_all_btn);
 
@@ -936,17 +1033,16 @@ impl Render for RuleProvidersSheet {
 
         if providers.is_empty() {
             body = body.child(
-                EmptyState::new(
-                    rust_i18n::t!("activity.rules.providers_empty").into_owned(),
-                    "",
-                )
-                .borderless(),
+                EmptyCanvas::new(rust_i18n::t!("activity.rules.providers_empty").into_owned())
+                    .icon(symbol_icon(Symbol::CLOUD_DOWNLOAD).size(px(28.0))),
             );
         } else {
+            let mut group = SegmentedGroup::new();
             for (idx, provider) in providers.iter().enumerate() {
-                body =
-                    body.child(self.render_provider_card(idx, provider, kernel_running, &tokens));
+                group =
+                    group.row(self.render_provider_row(idx, provider, kernel_running, &tokens, cx));
             }
+            body = body.child(group);
         }
 
         div().id("rule-providers-sheet").w_full().child(body)

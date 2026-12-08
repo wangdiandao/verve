@@ -451,8 +451,8 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     .expect("wide zh-CN draw must succeed");
     cx.run_until_parked();
 
-    // AppShell (1) + OverviewView (1) = 2 active Traffic telemetry leases.
-    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 2);
+    // OverviewView holds the single active Traffic telemetry lease (AppShell does not hold one).
+    assert_eq!(telemetry_hub.ref_count(TelemetryKind::Traffic), 1);
 
     // Switch locale to en-US and redraw wide Overview.
     verve_app::i18n::apply_locale("en-US");
@@ -472,10 +472,10 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         cx,
         Duration::from_secs(2),
         "navigating away drops OverviewView Traffic lease",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 1,
+        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 0,
     );
 
-    // Navigate back to Overview: lease increments back to 2.
+    // Navigate back to Overview: lease increments back to 1.
     cx.update_window(wide_window.into(), |_, window, cx| {
         wide_shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
         let _ = window.draw(cx);
@@ -485,7 +485,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         cx,
         Duration::from_secs(2),
         "navigating back re-acquires OverviewView Traffic lease",
-        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 2,
+        |_| telemetry_hub.ref_count(TelemetryKind::Traffic) == 1,
     );
 
     // Release strong handle before closing window so GPUI drops AppShell + OverviewView cleanly.
@@ -747,7 +747,7 @@ fn overview_profile_refresh_shows_spinner_and_blocks_duplicate_clicks(cx: &mut T
         .expect("shell entity");
 
     let refresh_btn_id = ElementId::from("overview-profile-refresh");
-    let spinner_id = ElementId::from((refresh_btn_id.clone(), "loading-spinner"));
+    let spinner_id = ElementId::from("overview-profile-refresh-loader");
 
     let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
     let refresh_center = visual_cx.update(|window, cx| {
@@ -878,6 +878,349 @@ fn overview_profile_refresh_shows_spinner_and_blocks_duplicate_clicks(cx: &mut T
         .try_recv()
         .expect("failed refresh from Overview must emit error notification");
     assert!(err_msg.contains("502"));
+
+    drop(shell);
+    visual_cx.update(|window, _| {
+        window.remove_window();
+    });
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(OverviewTestKernel);
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("overview-editorial-ui"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    seed_rich_overview_snapshot(&snapshots);
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| {
+            UiStore::new(
+                Arc::clone(&snapshots),
+                telemetry_source,
+                rt.handle().clone(),
+                cx,
+            )
+        })
+    });
+
+    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&shell_ref);
+    let window_handle = cx
+        .update(|cx| {
+            let opts = sized_window_options(1180.0, 820.0, cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *capture.borrow_mut() = Some(shell.downgrade());
+                shell
+            })
+        })
+        .expect("open AppShell window");
+    let shell = shell_ref
+        .borrow()
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .expect("shell entity");
+
+    let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+    let expand_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+
+        // Sculptural HeroTogglePill switches (wrapped in gpui_base::Switch for AccessKit state).
+        let sysproxy =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-system-proxy"))
+                .expect("system proxy HeroTogglePill must render");
+        assert_ne!(sysproxy.disabled(), Some(true));
+        let tun = gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode"))
+            .expect("TUN HeroTogglePill must render");
+        assert_ne!(tun.disabled(), Some(true));
+
+        // Centered connected ModeButtonGroup, WavyQuotaBar, and contextual FloatingActionDock.
+        for mode_id in ["rule", "global", "direct"] {
+            assert!(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from((ElementId::from("overview-proxy-mode"), mode_id))
+                )
+                .is_some(),
+                "ModeButtonGroup segment '{mode_id}' must render"
+            );
+        }
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-profile-quota-progress")
+            )
+            .is_some(),
+            "WavyQuotaBar must render for quota profile"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-mode"))
+                .is_some(),
+            "FloatingActionDock mode cycle button must render"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-exit-ip"))
+                .is_some(),
+            "FloatingActionDock Exit IP button must render"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-kernel"))
+                .is_some(),
+            "FloatingActionDock kernel action button must render"
+        );
+
+        let opt0_id = ElementId::from((ElementId::from("overview-outbound-opt-0"), "activate"));
+        // Active Exit Node inline quick-switch chips stay collapsed until expanded.
+        assert!(
+            gpui_base::test_support::find(window, &[], &opt0_id).is_none(),
+            "inline node quick-switch chips should start collapsed"
+        );
+        let btn = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("overview-outbound-expand"),
+        )
+        .expect("outbound expand button must render");
+        assert_ne!(
+            btn.disabled(),
+            Some(true),
+            "outbound expand button must be enabled"
+        );
+        let dock_btn =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-kernel"))
+                .unwrap();
+        assert!(
+            btn.bounds().bottom() <= dock_btn.bounds().top(),
+            "outbound expand button ({:?}) must not be occluded by floating dock ({:?})",
+            btn.bounds(),
+            dock_btn.bounds()
+        );
+        btn.bounds()
+    });
+    let expand_center = expand_bounds.center();
+
+    let opt0_id = ElementId::from((ElementId::from("overview-outbound-opt-0"), "activate"));
+    let opt1_id = ElementId::from((ElementId::from("overview-outbound-opt-1"), "activate"));
+
+    // Click expand toggle -> inline node chips appear without collapsing immediately.
+    visual_cx.simulate_click(expand_center, Modifiers::default());
+    visual_cx.run_until_parked();
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &opt0_id).is_some(),
+            "expanding Active Exit Node must reveal inline quick-switch node chips"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &opt1_id).is_some(),
+            "second node chip must be rendered"
+        );
+    });
+
+    // Click expand toggle again -> collapses cleanly.
+    visual_cx.simulate_click(expand_center, Modifiers::default());
+    visual_cx.run_until_parked();
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &opt0_id).is_none(),
+            "second click on expand toggle must collapse inline node chips"
+        );
+    });
+
+    drop(shell);
+    visual_cx.update(|window, _| {
+        window.remove_window();
+    });
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn overview_default_1080x720_clears_floating_dock_and_deduplicates_switches(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(OverviewTestKernel);
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("overview-1080x720-layout"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+
+    cx.update(|cx| {
+        let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+        init_ui_kit(dark, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| {
+            UiStore::new(
+                Arc::clone(&snapshots),
+                telemetry_source,
+                rt.handle().clone(),
+                cx,
+            )
+        })
+    });
+
+    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
+    let capture = shell_ref.clone();
+    let window_handle = cx
+        .update(|cx| {
+            let opts = sized_window_options(1080.0, 720.0, cx);
+            let store_c = store.clone();
+            let cmds_c = commands.clone();
+            MaterialRoot::open_window(opts, cx, move |window, cx| {
+                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
+                *capture.borrow_mut() = Some(shell.downgrade());
+                shell
+            })
+        })
+        .expect("open default 1080x720 AppShell window");
+    let shell = shell_ref
+        .borrow()
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .expect("shell entity");
+
+    let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+    let assert_rows_clear_dock = |window: &mut gpui::Window, phase: &str| {
+        let profile_row =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-profile-row"))
+                .unwrap_or_else(|| panic!("[{phase}] overview-profile-row must render"));
+        let outbound_row =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-outbound-row"))
+                .unwrap_or_else(|| panic!("[{phase}] overview-outbound-row must render"));
+        let dock_kernel =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-kernel"))
+                .unwrap_or_else(|| panic!("[{phase}] overview-dock-kernel must render"));
+        let dock_top_edge = dock_kernel.bounds().top() - px(6.0);
+
+        assert!(
+            profile_row.bounds().bottom() <= outbound_row.bounds().top(),
+            "[{phase}] profile row ({:?}) must sit above outbound row ({:?})",
+            profile_row.bounds(),
+            outbound_row.bounds()
+        );
+        assert!(
+            outbound_row.bounds().bottom() <= dock_top_edge,
+            "[{phase}] 2nd containment row bottom ({:?}) must clear FloatingActionDock top ({:?}, dock btn {:?}) at 1080x720",
+            outbound_row.bounds().bottom(),
+            dock_top_edge,
+            dock_kernel.bounds()
+        );
+    };
+
+    // 1. Default stopped/empty state at 1080x720.
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_rows_clear_dock(window, "empty-stopped");
+
+        // Verify HeroTogglePill has exactly one Role::Switch per control (no nested twin pill).
+        let sysproxy =
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-system-proxy"))
+                .expect("overview-system-proxy switch must render");
+        assert_eq!(sysproxy.disabled(), Some(true));
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-system-proxy-pill")
+            )
+            .is_none(),
+            "duplicate nested overview-system-proxy-pill must not exist"
+        );
+
+        let tun = gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode"))
+            .expect("overview-tun-mode switch must render");
+        assert_ne!(tun.disabled(), Some(true));
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode-pill"))
+                .is_none(),
+            "duplicate nested overview-tun-mode-pill must not exist"
+        );
+    });
+
+    // 2. Populated running state with active remote profile + WavyQuotaBar + active proxy group.
+    seed_rich_overview_snapshot(&snapshots);
+    visual_cx.run_until_parked();
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_rows_clear_dock(window, "populated-running");
+    });
 
     drop(shell);
     visual_cx.update(|window, _| {

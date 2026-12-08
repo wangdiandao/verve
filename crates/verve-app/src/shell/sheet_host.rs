@@ -1,11 +1,17 @@
-//! Generic [`SideSheetHost`], [`ConfirmDialogHost`], and [`ShellHandle`] avoiding monolithic modal enums.
+//! Generic [`SideSheetHost`], [`ConfirmDialogHost`], [`ModalDialogHost`], and [`ShellHandle`]
+//! avoiding monolithic modal enums.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement as _, Pixels, Render, SharedString, Styled as _,
+    AnyView, App, AppContext, Context, Entity, IntoElement, Pixels, Render, SharedString,
     WeakEntity, Window, div, px,
+};
+use gpui_base::motion::{Easing, MotionStatus, Presence, Transition};
+use gpui_material::foundation::current_material_theme;
+use gpui_material::theme::{
+    CornerShape, Elevation, LogicalEdges, MotionKind, MotionSpec, MotionSpeed,
 };
 use gpui_material::{
     Dialog, DialogState, SemanticTone, Sheet, SheetColors, SheetEdge, SheetMode, SheetPlacement,
@@ -13,6 +19,29 @@ use gpui_material::{
 use verve_ui_kit::theme_tokens;
 
 use super::nav::RouteId;
+
+fn sheet_presence_duration_ms(spec: MotionSpec) -> u64 {
+    match spec {
+        MotionSpec::Instant => 0,
+        MotionSpec::Tween { duration_ms, .. } => u64::from(duration_ms),
+        MotionSpec::Spring(spring) => {
+            if !spring.stiffness.is_finite()
+                || !spring.damping_ratio.is_finite()
+                || spring.stiffness <= 0.0
+                || spring.damping_ratio <= 0.0
+            {
+                return 200;
+            }
+            let decay = spring.damping_ratio * spring.stiffness.sqrt();
+            let secs = 4.6 / decay;
+            if secs.is_finite() {
+                (secs * 1000.0).round().clamp(80.0, 800.0) as u64
+            } else {
+                200
+            }
+        }
+    }
+}
 
 /// Callback invoked before a user-initiated close of a [`SideSheetHost`].
 ///
@@ -116,43 +145,78 @@ impl ConfirmDialogSpec {
 
 /// Generic right-hand side sheet host retaining no feature-specific enums or state.
 ///
-/// Mounted inside the content region below the 40px `TitleBar` so slide-over drawers
-/// never obscure window Minimize/Maximize/Close caption controls.
+/// Uses native [`SheetMode::Modal`] + [`SheetPlacement::Detached`] with
+/// [`Sheet::scrim_top_inset`] so slide-over drawers preserve native `Role::Dialog`, focus
+/// trapping, `Escape`/scrim dismissal, and enter/exit presence animation without obscuring
+/// client-drawn title bar chrome or window caption controls.
 pub struct SideSheetHost {
     dialog_state: Entity<DialogState>,
-    focus_handle: FocusHandle,
+    top_inset: Pixels,
     active: Option<SideSheetSpec>,
+    closing_spec: Option<SideSheetSpec>,
+    animating: bool,
 }
 
 impl SideSheetHost {
-    /// Creates a closed [`SideSheetHost`].
+    /// Creates a closed [`SideSheetHost`] with zero top viewport inset.
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_top_inset(px(0.0), cx)
+    }
+
+    /// Creates a closed [`SideSheetHost`] whose modal scrim and surface are inset below
+    /// `top_inset` (typically the client-drawn title bar height).
+    pub fn with_top_inset(top_inset: Pixels, cx: &mut Context<Self>) -> Self {
         let dialog_state = cx.new(DialogState::new);
-        let focus_handle = cx.focus_handle();
         Self {
             dialog_state,
-            focus_handle,
+            top_inset,
             active: None,
+            closing_spec: None,
+            animating: false,
         }
     }
 
-    /// Opens the side sheet displaying `spec`.
+    /// Opens the side sheet displaying `spec`, running Material 3 modal sheet enter presence
+    /// (or snapping immediately when `cx.reduce_motion()` is active).
     pub fn open(&mut self, spec: SideSheetSpec, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(spec);
+        self.closing_spec = None;
         self.dialog_state.update(cx, |state, cx| {
             state.open(window, cx);
         });
+        self.animating = !cx.reduce_motion();
         cx.notify();
     }
 
-    /// Programmatically closes the active side sheet and drops its view, bypassing any
-    /// [`SideSheetSpec::before_close`] guard.
+    /// Programmatically closes the active side sheet, bypassing any [`SideSheetSpec::before_close`]
+    /// guard. Retains the exiting sheet briefly while native [`SheetMode::Modal`] exit presence
+    /// completes (or drops immediately when `cx.reduce_motion()` is active).
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = self.active.take();
         self.dialog_state.update(cx, |state, cx| {
             state.close(window, cx);
         });
-        self.active = None;
+        if cx.reduce_motion() {
+            self.closing_spec = None;
+            self.animating = false;
+        } else if let Some(spec) = closing {
+            self.closing_spec = Some(spec);
+            self.animating = true;
+        } else if self.closing_spec.is_none() {
+            self.animating = false;
+        }
         cx.notify();
+    }
+
+    fn check_before_close(&self, window: &mut Window, cx: &mut App) -> bool {
+        let guard = self
+            .active
+            .as_ref()
+            .and_then(|spec| spec.before_close.clone());
+        match guard {
+            Some(guard) => guard(window, cx),
+            None => true,
+        }
     }
 
     /// Requests a user-initiated close (Close button, scrim click, or `Escape`), consulting any
@@ -160,20 +224,7 @@ impl SideSheetHost {
     ///
     /// Returns `true` if the sheet closed, or `false` if the guard intercepted the dismissal.
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let guard = self
-            .active
-            .as_ref()
-            .and_then(|spec| spec.before_close.clone());
-        if let Some(guard) = guard
-            && !guard(window, cx)
-        {
-            // `gpui_material::Sheet` closes `dialog_state` before invoking `on_closed`;
-            // re-open it so the sheet remains mounted while the guard (e.g. ConfirmDialog) runs.
-            if !self.dialog_state.read(cx).is_open() {
-                self.dialog_state.update(cx, |state, cx| {
-                    state.open(window, cx);
-                });
-            }
+        if !self.check_before_close(window, cx) {
             cx.notify();
             return false;
         }
@@ -185,92 +236,133 @@ impl SideSheetHost {
     pub fn is_open(&self, cx: &App) -> bool {
         self.active.is_some() && self.dialog_state.read(cx).is_open()
     }
+
+    /// Returns `true` while an enter or exit presence animation is actively running or retaining
+    /// a closing sheet.
+    pub fn is_animating(&self) -> bool {
+        self.animating || self.closing_spec.is_some()
+    }
 }
 
 impl Render for SideSheetHost {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.is_open(cx) {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let opening = self.is_open(cx);
+        if !opening && self.closing_spec.is_none() {
+            self.animating = false;
             return div().into_any_element();
         }
-        let Some(spec) = self.active.as_ref() else {
+
+        let reduced = cx.reduce_motion();
+        let theme = current_material_theme(window, cx);
+        let duration_ms = sheet_presence_duration_ms(theme.motion.spec(
+            MotionKind::Spatial,
+            if opening {
+                MotionSpeed::Slow
+            } else {
+                MotionSpeed::Default
+            },
+            reduced,
+        ));
+        let presence = Presence::new(("verve-side-sheet", "host-presence"), opening)
+            .transition(Transition::new(Duration::from_millis(duration_ms)).easing(Easing::EaseOut))
+            .sample(window, cx);
+
+        if !opening && (reduced || !presence.should_render()) {
+            let final_spec = self.closing_spec.take();
+            self.animating = false;
+            // Render one final closed frame so `Sheet`'s internal presence state settles cleanly.
+            if let Some(spec) = final_spec {
+                let width = spec.width.unwrap_or(px(460.0));
+                return Sheet::new(
+                    "verve-side-sheet",
+                    &self.dialog_state,
+                    spec.title,
+                    spec.view,
+                )
+                .edge(SheetEdge::End)
+                .mode(SheetMode::Modal)
+                .placement(SheetPlacement::Detached)
+                .scrim_top_inset(self.top_inset)
+                .extent(width)
+                .max_width(width)
+                .into_any_element();
+            }
+            return div().into_any_element();
+        }
+        self.animating = !reduced && (presence.status == MotionStatus::Running || !opening);
+
+        let Some(spec) = (if opening {
+            self.active.as_ref()
+        } else {
+            self.closing_spec.as_ref()
+        }) else {
             return div().into_any_element();
         };
 
         let tokens = theme_tokens(cx);
+        let scrim_opacity = if tokens.is_dark { 0.52 } else { 0.28 };
+        let weak_guard = cx.weak_entity();
         let weak_close = cx.weak_entity();
-        let weak_scrim = cx.weak_entity();
-        let weak_key = cx.weak_entity();
-        let width = spec.width.unwrap_or(px(400.0));
+        let width = spec.width.unwrap_or(px(460.0));
 
-        let sheet = Sheet::new(
+        Sheet::new(
             "verve-side-sheet",
             &self.dialog_state,
             spec.title.clone(),
             spec.view.clone(),
         )
         .edge(SheetEdge::End)
-        .mode(SheetMode::Standard)
-        .placement(SheetPlacement::Docked)
-        .edge_divider(true)
+        .mode(SheetMode::Modal)
+        .placement(SheetPlacement::Detached)
+        .scrim_top_inset(self.top_inset)
+        .scrim_opacity(scrim_opacity)
+        .margins(LogicalEdges::all(14.0))
+        .shape(CornerShape::Radii([28.0; 4]))
+        .shadow_elevation(Elevation::Level3)
+        .edge_divider(false)
         .extent(width)
         .max_width(width)
         .colors(SheetColors {
-            container: Some(tokens.surface_container_low),
+            container: Some(tokens.surface_container_high),
+            header: Some(tokens.on_surface),
             divider: Some(tokens.outline_variant),
+            scrim: Some(tokens.scrim),
             ..Default::default()
         })
         .close_label(rust_i18n::t!("shell.close_sheet").into_owned())
+        .on_dismiss_request(move |_, window, cx| {
+            weak_guard
+                .update(cx, |host, cx| host.check_before_close(window, cx))
+                .unwrap_or(true)
+        })
         .on_closed(move |_, window, cx| {
             let _ = weak_close.update(cx, |host, cx| {
-                host.request_close(window, cx);
+                host.close(window, cx);
             });
-        });
-
-        div()
-            .id("verve-side-sheet-layer")
-            .track_focus(&self.focus_handle)
-            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                    let _ = weak_key.update(cx, |host, cx| {
-                        host.request_close(window, cx);
-                    });
-                    cx.stop_propagation();
-                }
-            })
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_row()
-            .justify_end()
-            .child(
-                div()
-                    .id("verve-side-sheet-scrim")
-                    .absolute()
-                    .inset_0()
-                    .bg(gpui::black().opacity(if tokens.is_dark { 0.45 } else { 0.28 }))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        let _ = weak_scrim.update(cx, |host, cx| {
-                            host.request_close(window, cx);
-                        });
-                    }),
-            )
-            .child(div().relative().h_full().flex_none().occlude().child(sheet))
-            .into_any_element()
+        })
+        .into_any_element()
     }
 }
 
 /// Generic confirmation dialog host retaining no feature-specific enums or state.
 pub struct ConfirmDialogHost {
     dialog_state: Entity<DialogState>,
+    top_inset: Pixels,
     active: Option<ConfirmDialogSpec>,
 }
 
 impl ConfirmDialogHost {
-    /// Creates a closed [`ConfirmDialogHost`].
+    /// Creates a closed [`ConfirmDialogHost`] with zero top viewport inset.
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_top_inset(px(0.0), cx)
+    }
+
+    /// Creates a closed [`ConfirmDialogHost`] whose modal scrim is inset below `top_inset`.
+    pub fn with_top_inset(top_inset: Pixels, cx: &mut Context<Self>) -> Self {
         let dialog_state = cx.new(DialogState::new);
         Self {
             dialog_state,
+            top_inset,
             active: None,
         }
     }
@@ -318,6 +410,7 @@ impl Render for ConfirmDialogHost {
             &self.dialog_state,
             spec.title.clone(),
         )
+        .scrim_top_inset(self.top_inset)
         .description(spec.description.clone())
         .cancel_label(spec.cancel_label.clone())
         .confirm_tone(tone)
@@ -365,15 +458,22 @@ impl ModalDialogSpec {
 /// Generic centered modal dialog host retaining no feature-specific enums or state.
 pub struct ModalDialogHost {
     dialog_state: Entity<DialogState>,
+    top_inset: Pixels,
     active: Option<ModalDialogSpec>,
 }
 
 impl ModalDialogHost {
-    /// Creates a closed [`ModalDialogHost`].
+    /// Creates a closed [`ModalDialogHost`] with zero top viewport inset.
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_top_inset(px(0.0), cx)
+    }
+
+    /// Creates a closed [`ModalDialogHost`] whose modal scrim is inset below `top_inset`.
+    pub fn with_top_inset(top_inset: Pixels, cx: &mut Context<Self>) -> Self {
         let dialog_state = cx.new(DialogState::new);
         Self {
             dialog_state,
+            top_inset,
             active: None,
         }
     }
@@ -411,6 +511,7 @@ impl Render for ModalDialogHost {
         let weak = cx.weak_entity();
         let width = spec.width.unwrap_or(px(560.0));
         Dialog::unstructured("verve-modal-dialog", &self.dialog_state, spec.title.clone())
+            .scrim_top_inset(self.top_inset)
             .width(width)
             .body(spec.view.clone())
             .on_closed(move |_, _, cx| {

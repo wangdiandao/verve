@@ -8,10 +8,10 @@ use gpui::{
     IntoElement, Length, ParentElement as _, Refineable as _, RenderOnce, Role, SharedString,
     StyleRefinement, Styled, Window, div, px, relative,
 };
-use gpui_base::InputBase;
 use gpui_base::input::{
     DiagnosticColors, Editor as BaseEditor, EditorState, InputAccessibility, InputEditorStyle,
 };
+use gpui_base::{InputBase, RoleOverride};
 use verve_ui_kit::theme_tokens;
 
 use crate::completion::MihomoCompletionProvider;
@@ -100,7 +100,7 @@ impl CodeEditor {
             gutter_style: GutterStyle::default(),
             readonly: None,
             disabled: None,
-            bordered: true,
+            bordered: false,
             show_gutter: None,
             aria_label: None,
             min_height: None,
@@ -120,7 +120,8 @@ impl CodeEditor {
         self
     }
 
-    /// Controls whether the Material 3 outline border is drawn around the container (default `true`).
+    /// Controls whether the Material 3 outline border is drawn around the container when unfocused
+    /// (default `false`; focused state always highlights with a `2px` primary ring).
     pub fn bordered(mut self, bordered: bool) -> Self {
         self.bordered = bordered;
         self
@@ -253,11 +254,6 @@ impl RenderOnce for CodeEditor {
             .clone();
         let focused = !disabled && (is_focused || frame_focus_handle.contains_focused(window, cx));
 
-        let border_color = if focused {
-            tokens.primary
-        } else {
-            tokens.outline_variant
-        };
         let bg = if disabled {
             tokens.surface_container_lowest.opacity(0.6)
         } else {
@@ -266,6 +262,7 @@ impl RenderOnce for CodeEditor {
 
         let mut frame =
             InputBase::new(self.id)
+                .role(RoleOverride::Presentational)
                 .semantic_owner(self.state.entity_id())
                 .focused(focused)
                 .disabled(disabled)
@@ -275,14 +272,15 @@ impl RenderOnce for CodeEditor {
                 .flex_col()
                 .size_full()
                 .overflow_hidden()
-                .rounded(px(12.0))
+                .rounded(px(16.0))
                 .bg(bg)
                 .font_family(mono_font)
                 .text_size(px(EDITOR_FONT_SIZE_PX))
                 .line_height(relative(EDITOR_LINE_HEIGHT_RATIO))
                 .text_color(tokens.on_surface)
-                .when(self.bordered, |this| {
-                    this.border_1().border_color(border_color)
+                .when(focused, |this| this.border_2().border_color(tokens.primary))
+                .when(!focused && self.bordered, |this| {
+                    this.border_1().border_color(tokens.outline_variant)
                 })
                 .when_some(self.min_height, |this, min_h| this.min_h(min_h))
                 .when_some(self.height, |this, h| this.h(h))

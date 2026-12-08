@@ -5,29 +5,35 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, Keystroke, ParentElement, SharedString, Styled, Subscription, Window,
-    WindowAppearance, div, prelude::FluentBuilder, px,
+    AccessibleAction, App, AppContext, Context, ElementId, Entity, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, Role, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance, div,
+    prelude::FluentBuilder, px,
 };
+#[cfg(any(test, feature = "test-support"))]
+use gpui_base::TestSupportExt;
 use gpui_material::foundation::color as argb_to_hsla;
-use gpui_material::theme::Argb;
+use gpui_material::theme::{Argb, ColorRole};
 use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ChipGroup, ChipGroupItem,
-    ChipGroupSelection, ControlSize, SemanticTone, TextField, TextFieldEvent, TextFieldState,
+    Button, ControlSize, SemanticTone, Text, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::HotkeysConfig;
 use verve_core::sys::{HotkeyAction, HotkeySyncReport};
 use verve_core::{Revision, SettingsSlice};
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, SEED_COLOR_PRESETS, SectionCard, SwitchGroup, SwitchRow,
-    ThemeSeedPreset, apply_theme, build_material_theme, format_hex_seed_color,
-    parse_hex_seed_color, segmented_group, theme_tokens,
+    AppearanceMode, DEFAULT_SEED_ARGB, DisclosureReveal, ModeButtonGroup, ModeOption, MorphLoader,
+    SEED_COLOR_PRESETS, SegmentedGroup, SegmentedRow, ThemeSeedPreset, apply_theme,
+    build_material_theme, format_hex_seed_color, mono_font_family, parse_hex_seed_color,
+    theme_tokens,
 };
 
-use super::SettingsView;
 use super::validators::{normalize_optional_text, sync_single_input};
-use crate::shell::nav::symbol_icon;
+use super::{
+    SettingsView, editorial_text_field, setting_choice_row, setting_switch_row, settings_section,
+    tonal_banner, validation_error_pill,
+};
+use crate::shell::nav::{symbol_icon, symbol_icon_state};
 use crate::shell::shortcuts::HOTKEY_RECORDER_KEY_CONTEXT;
 
 /// Ordered list of the 5 configurable global hotkey actions.
@@ -241,7 +247,14 @@ impl GeneralDirty {
 pub(super) struct GeneralInputs {
     pub(super) custom_seed_hex: Entity<TextFieldState>,
     pub(super) recorder_focus: FocusHandle,
+    pub(super) swatch_focuses: Vec<FocusHandle>,
     _subs: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+struct PreviewSwatchCache {
+    key: (u32, AppearanceMode, bool),
+    colors: (Hsla, Hsla, Hsla),
 }
 
 /// Scoped form state for the General & Appearance settings category.
@@ -256,6 +269,7 @@ pub(super) struct GeneralSectionState {
     pub(super) hotkeys_form_error: Option<String>,
     pub(super) hotkey_sync_report: Option<HotkeySyncReport>,
     pub(super) hotkey_action_errors: BTreeMap<HotkeyAction, String>,
+    preview_swatch_cache: Option<PreviewSwatchCache>,
     synced_revision: Revision,
 }
 
@@ -283,6 +297,9 @@ impl GeneralSectionState {
                     )
             });
             let recorder_focus = cx.focus_handle();
+            let swatch_focuses = (0..SEED_COLOR_PRESETS.len())
+                .map(|_| cx.focus_handle())
+                .collect();
 
             for action in ALL_HOTKEY_ACTIONS {
                 self.hotkey_drafts.insert(
@@ -305,6 +322,7 @@ impl GeneralSectionState {
             return self.inputs.insert(GeneralInputs {
                 custom_seed_hex,
                 recorder_focus,
+                swatch_focuses,
                 _subs: subs,
             });
         }
@@ -335,11 +353,15 @@ impl GeneralSectionState {
 /// Returns the localized display label for a curated [`ThemeSeedPreset`].
 pub(super) fn preset_localized_label(preset: &ThemeSeedPreset) -> String {
     match preset.id {
-        "deep_teal" => rust_i18n::t!("settings.accent.presets.deep_teal").into_owned(),
-        "ocean_blue" => rust_i18n::t!("settings.accent.presets.ocean_blue").into_owned(),
-        "indigo" => rust_i18n::t!("settings.accent.presets.indigo").into_owned(),
-        "forest_green" => rust_i18n::t!("settings.accent.presets.forest_green").into_owned(),
+        "sage" => rust_i18n::t!("settings.accent.presets.sage").into_owned(),
         "terracotta" => rust_i18n::t!("settings.accent.presets.terracotta").into_owned(),
+        "violet" => rust_i18n::t!("settings.accent.presets.violet").into_owned(),
+        "ocean" => rust_i18n::t!("settings.accent.presets.ocean").into_owned(),
+        "rose" => rust_i18n::t!("settings.accent.presets.rose").into_owned(),
+        "deep_teal" => rust_i18n::t!("settings.accent.presets.deep_teal").into_owned(),
+        "indigo" => rust_i18n::t!("settings.accent.presets.indigo").into_owned(),
+        "ocean_blue" => rust_i18n::t!("settings.accent.presets.ocean_blue").into_owned(),
+        "forest_green" => rust_i18n::t!("settings.accent.presets.forest_green").into_owned(),
         "plum" => rust_i18n::t!("settings.accent.presets.plum").into_owned(),
         "amber" => rust_i18n::t!("settings.accent.presets.amber").into_owned(),
         other => other.to_owned(),
@@ -744,23 +766,29 @@ impl SettingsView {
 
         div()
             .id("settings-category-general")
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(24.0))
             .child(self.render_appearance_card(&settings, cx))
             .child(self.render_language_startup_card(&settings, cx))
             .child(self.render_hotkeys_card(&settings, cx))
     }
 
     fn render_appearance_card(
-        &self,
+        &mut self,
         settings: &SettingsSlice,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let syncable = &settings.syncable;
-        let Some(inputs) = self.general.inputs.as_ref() else {
-            return SectionCard::new();
+        let Some((custom_seed_hex, swatch_focuses)) = self
+            .general
+            .inputs
+            .as_ref()
+            .map(|i| (i.custom_seed_hex.clone(), i.swatch_focuses.clone()))
+        else {
+            return div().into_any_element();
         };
 
         let current_mode =
@@ -768,105 +796,236 @@ impl SettingsView {
         let active_seed = syncable.theme_seed_color.unwrap_or(DEFAULT_SEED_ARGB);
 
         let mode_view = cx.weak_entity();
-        let appearance_selector = segmented_group(
-            ButtonGroup::connected(
-                "settings-theme-mode",
-                rust_i18n::t!("settings.appearance.title").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "light",
-                        rust_i18n::t!("settings.theme.light").into_owned(),
-                    ),
-                    ButtonGroupItem::new("dark", rust_i18n::t!("settings.theme.dark").into_owned()),
-                    ButtonGroupItem::new(
-                        "system",
-                        rust_i18n::t!("settings.theme.system").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(
-                ButtonGroupSelection::SingleRequired,
-                [current_mode.as_config_str().into()],
-            )
-            .on_change(move |selected, _, cx| {
-                if let Some(first) = selected.first()
-                    && let Some(mode) = AppearanceMode::from_config_str(first.as_ref())
-                {
-                    let _ = mode_view.update(cx, |this, cx| {
-                        this.apply_theme_mode(mode, cx);
-                    });
-                }
-            }),
-        );
-
-        let active_preset_id = SEED_COLOR_PRESETS
-            .iter()
-            .find(|preset| preset.argb == active_seed)
-            .map(|preset| preset.id);
-
-        let swatch_items: Vec<ChipGroupItem> = SEED_COLOR_PRESETS
-            .iter()
-            .map(|preset| {
-                let is_selected = preset.argb == active_seed;
-                let swatch_color = argb_to_hsla(Argb::from_u32(preset.argb));
-                let swatch_dot = div()
+        let appearance_selector = ModeButtonGroup::new(
+            "settings-theme-mode",
+            rust_i18n::t!("settings.appearance.theme_mode").into_owned(),
+            [
+                ModeOption::new("light", rust_i18n::t!("settings.theme.light").into_owned()).icon(
+                    move || {
+                        symbol_icon_state(Symbol::LIGHT_MODE, current_mode == AppearanceMode::Light)
+                            .size(px(16.0))
+                    },
+                ),
+                ModeOption::new("dark", rust_i18n::t!("settings.theme.dark").into_owned()).icon(
+                    move || {
+                        symbol_icon_state(Symbol::DARK_MODE, current_mode == AppearanceMode::Dark)
+                            .size(px(16.0))
+                    },
+                ),
+                ModeOption::new(
+                    "system",
+                    rust_i18n::t!("settings.theme.system").into_owned(),
+                )
+                .icon(move || {
+                    symbol_icon_state(
+                        Symbol::BRIGHTNESS_AUTO,
+                        current_mode == AppearanceMode::System,
+                    )
                     .size(px(16.0))
-                    .rounded_full()
-                    .bg(swatch_color)
-                    .border_1()
-                    .border_color(if is_selected {
-                        tokens.on_secondary_container.opacity(0.25)
-                    } else {
-                        tokens.outline_variant
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(is_selected, |el| {
-                        el.child(
-                            symbol_icon(Symbol::CHECK)
-                                .size(px(11.0))
-                                .color_override(gpui::white()),
-                        )
-                    });
-
-                ChipGroupItem::new(preset.id, preset_localized_label(preset))
-                    .leading_icon(swatch_dot)
-            })
-            .collect();
-
-        let swatch_view = cx.weak_entity();
-        let swatch_row = ChipGroup::new(
-            "settings-seed-swatches",
-            rust_i18n::t!("settings.accent.label").into_owned(),
-            swatch_items,
+                }),
+            ],
         )
-        .selection(
-            ChipGroupSelection::SingleRequired,
-            active_preset_id.into_iter().map(SharedString::from),
-        )
-        .on_change(move |selected, window, cx| {
-            if let Some(first) = selected.first()
-                && let Some(preset) = SEED_COLOR_PRESETS
-                    .iter()
-                    .find(|preset| preset.id == first.as_ref())
-            {
-                let preset_argb = preset.argb;
-                let _ = swatch_view.update(cx, |this, cx| {
-                    this.apply_seed_color(Some(preset_argb), window, cx);
+        .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
+        .selected(current_mode.as_config_str())
+        .on_change(move |selected, _, cx| {
+            if let Some(mode) = AppearanceMode::from_config_str(selected.as_ref()) {
+                let _ = mode_view.update(cx, |this, cx| {
+                    this.apply_theme_mode(mode, cx);
                 });
             }
         });
 
-        let mut hex_field = TextField::outlined(
+        let swatch_group_id = ElementId::from("settings-seed-swatches");
+        let mut swatch_buttons = div()
+            .id(swatch_group_id.clone())
+            .role(Role::Group)
+            .aria_label(rust_i18n::t!("settings.accent.label").into_owned())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.0));
+
+        for (idx, preset) in SEED_COLOR_PRESETS.iter().enumerate() {
+            let is_selected = preset.argb == active_seed;
+            let swatch_color = argb_to_hsla(Argb::from_u32(preset.argb));
+            let localized_name = preset_localized_label(preset);
+            let chip_id = ElementId::from((swatch_group_id.clone(), SharedString::from(preset.id)));
+            let activate_id = ElementId::from((chip_id, "activate"));
+            let swatch_view = cx.weak_entity();
+            let swatch_view_key = swatch_view.clone();
+            let swatch_view_a11y = swatch_view.clone();
+            let swatch_focus = swatch_focuses.get(idx).cloned();
+            let swatch_focus_a11y = swatch_focus.clone();
+            let preset_argb = preset.argb;
+            let ring_color = tokens.on_surface;
+
+            let circle = div()
+                .id(activate_id)
+                .role(Role::CheckBox)
+                .aria_label(localized_name.clone())
+                .aria_toggled(if is_selected {
+                    gpui::accesskit::Toggled::True
+                } else {
+                    gpui::accesskit::Toggled::False
+                })
+                .when_some(swatch_focus, |el, focus| el.track_focus(&focus))
+                .size(px(30.0))
+                .rounded_full()
+                .cursor_pointer()
+                .p(px(2.0))
+                .border_2()
+                .border_color(if is_selected {
+                    ring_color
+                } else {
+                    gpui::transparent_black()
+                })
+                .hover(move |s| {
+                    if is_selected {
+                        s.border_color(ring_color)
+                    } else {
+                        s.border_color(ring_color.opacity(0.45))
+                    }
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(move |_, window, cx| {
+                    let _ = swatch_view.update(cx, |this, cx| {
+                        this.apply_seed_color(Some(preset_argb), window, cx);
+                    });
+                })
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        let _ = swatch_view_key.update(cx, |this, cx| {
+                            this.apply_seed_color(Some(preset_argb), window, cx);
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    if let Some(focus) = swatch_focus_a11y.as_ref() {
+                        focus.focus(window, cx);
+                    }
+                    let _ = swatch_view_a11y.update(cx, |this, cx| {
+                        this.apply_seed_color(Some(preset_argb), window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .size_full()
+                        .rounded_full()
+                        .bg(swatch_color)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(is_selected, |el| {
+                            el.child(
+                                symbol_icon(Symbol::CHECK)
+                                    .size(px(14.0))
+                                    .color_override(gpui::white()),
+                            )
+                        }),
+                );
+
+            #[cfg(any(test, feature = "test-support"))]
+            let circle = circle.test_support();
+
+            swatch_buttons = swatch_buttons.child(Tooltip::plain(
+                ElementId::from((
+                    ElementId::from("settings-seed-swatch-tip"),
+                    SharedString::from(preset.id),
+                )),
+                circle,
+                localized_name,
+            ));
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        let swatch_buttons = swatch_buttons.test_support();
+
+        let swatches_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(14.0))
+                .child(
+                    Text::title_small(rust_i18n::t!("settings.accent.label").into_owned())
+                        .emphasized(true)
+                        .color(ColorRole::OnSurface),
+                )
+                .child(swatch_buttons),
+        );
+
+        let draft_hex = custom_seed_hex.read(cx).value();
+        let preview_argb = parse_hex_seed_color(draft_hex.as_ref()).unwrap_or(active_seed);
+        let (preview_primary, preview_primary_container, preview_secondary_container) =
+            if preview_argb == active_seed {
+                (
+                    tokens.primary,
+                    tokens.primary_container,
+                    tokens.secondary_container,
+                )
+            } else {
+                let cache_key = (preview_argb, current_mode, tokens.is_dark);
+                if let Some(cached) = self.general.preview_swatch_cache
+                    && cached.key == cache_key
+                {
+                    cached.colors
+                } else {
+                    let preview_theme =
+                        build_material_theme(current_mode, Some(preview_argb), tokens.is_dark);
+                    let preview_tokens = verve_ui_kit::ThemeTokens::from_theme(&preview_theme);
+                    let colors = (
+                        preview_tokens.primary,
+                        preview_tokens.primary_container,
+                        preview_tokens.secondary_container,
+                    );
+                    self.general.preview_swatch_cache = Some(PreviewSwatchCache {
+                        key: cache_key,
+                        colors,
+                    });
+                    colors
+                }
+            };
+
+        let tonal_preview = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded_full()
+            .bg(tokens.surface_container_high)
+            .child(div().size(px(14.0)).rounded_full().bg(preview_primary))
+            .child(
+                div()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(preview_primary_container),
+            )
+            .child(
+                div()
+                    .size(px(14.0))
+                    .rounded_full()
+                    .bg(preview_secondary_container),
+            );
+
+        let hex_field = editorial_text_field(
             "settings-custom-seed-hex",
             rust_i18n::t!("settings.accent.custom_hex_label").into_owned(),
-            &inputs.custom_seed_hex,
-        );
-        if let Some(err) = self.general.seed_hex_error.as_ref() {
-            hex_field = hex_field.error(err.clone());
-        }
+            &custom_seed_hex,
+            &tokens,
+        )
+        .show_label(false)
+        .invalid(self.general.seed_hex_error.is_some());
 
         let apply_hex_view = cx.weak_entity();
         let apply_hex_btn = Button::tonal(
@@ -882,7 +1041,7 @@ impl SettingsView {
         });
 
         let reset_seed_view = cx.weak_entity();
-        let reset_seed_btn = Button::outlined(
+        let reset_seed_btn = Button::text(
             "settings-reset-seed-color",
             rust_i18n::t!("settings.accent.reset_default").into_owned(),
         )
@@ -894,115 +1053,143 @@ impl SettingsView {
             });
         });
 
-        SectionCard::new()
-            .title(rust_i18n::t!("settings.appearance.title").into_owned())
-            .header_trailing(appearance_selector)
-            .child(swatch_row)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(div().w(px(220.0)).max_w_full().child(hex_field))
-                    .child(
-                        div()
-                            .pt(px(8.0))
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(apply_hex_btn)
-                            .child(reset_seed_btn),
-                    ),
-            )
+        let mut custom_hex_row = SegmentedRow::new().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            Text::title_small(
+                                rust_i18n::t!("settings.accent.custom_hex_label").into_owned(),
+                            )
+                            .emphasized(true)
+                            .color(ColorRole::OnSurface),
+                        )
+                        .child(tonal_preview),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(148.0)).max_w_full().child(hex_field))
+                        .child(apply_hex_btn)
+                        .child(reset_seed_btn),
+                ),
+        );
+        if let Some(err) = self.general.seed_hex_error.as_ref() {
+            custom_hex_row =
+                custom_hex_row.child(div().pt(px(8.0)).child(validation_error_pill(err.clone())));
+        }
+
+        let group = SegmentedGroup::new()
+            .row(setting_choice_row(
+                rust_i18n::t!("settings.appearance.theme_mode").into_owned(),
+                appearance_selector,
+            ))
+            .row(swatches_row)
+            .row(custom_hex_row);
+
+        settings_section(
+            rust_i18n::t!("settings.appearance.title").into_owned(),
+            None,
+            group,
+        )
+        .into_any_element()
     }
 
     fn render_language_startup_card(
         &self,
         settings: &SettingsSlice,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tokens = theme_tokens(cx);
         let syncable = &settings.syncable;
         let local = &settings.local;
 
         let current_locale =
             crate::i18n::AppLocale::from_config_str(&syncable.locale).unwrap_or_default();
         let locale_commands = self.commands.clone();
-        let locale_selector = segmented_group(
-            ButtonGroup::connected(
-                "settings-locale",
-                rust_i18n::t!("settings.general.title").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "zh-CN",
-                        rust_i18n::t!("settings.locale.zh_cn").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "en-US",
-                        rust_i18n::t!("settings.locale.en_us").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(
-                ButtonGroupSelection::SingleRequired,
-                [current_locale.as_config_str().into()],
-            )
-            .on_change(move |selected, _, cx| {
-                if let Some(first) = selected.first()
-                    && let Some(locale) = crate::i18n::AppLocale::from_config_str(first.as_ref())
-                {
-                    let tag = locale.as_config_str();
-                    crate::i18n::apply_locale(tag);
-                    crate::i18n::sync_editor_labels(cx);
-                    locale_commands.set_locale(tag);
-                    cx.refresh_windows();
-                }
-            }),
-        );
+        let locale_selector = ModeButtonGroup::new(
+            "settings-locale",
+            rust_i18n::t!("settings.general.language").into_owned(),
+            [
+                ModeOption::new("zh-CN", rust_i18n::t!("settings.locale.zh_cn").into_owned()),
+                ModeOption::new("en-US", rust_i18n::t!("settings.locale.en_us").into_owned()),
+            ],
+        )
+        .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
+        .selected(current_locale.as_config_str())
+        .on_change(move |selected, _, cx| {
+            if let Some(locale) = crate::i18n::AppLocale::from_config_str(selected.as_ref()) {
+                let tag = locale.as_config_str();
+                crate::i18n::apply_locale(tag);
+                crate::i18n::sync_editor_labels(cx);
+                locale_commands.set_locale(tag);
+                cx.refresh_windows();
+            }
+        });
 
         let autolaunch_commands = self.commands.clone();
-        let auto_launch_row = SwitchRow::new(
+        let auto_launch_row = setting_switch_row(
             "settings-auto-launch",
             rust_i18n::t!("settings.machine.auto_launch").into_owned(),
             local.auto_launch,
-        )
-        .on_change(move |enabled, _, _| {
-            autolaunch_commands.set_auto_launch(enabled);
-        });
+            false,
+            move |enabled, _, _| {
+                autolaunch_commands.set_auto_launch(enabled);
+            },
+        );
 
         let silent_commands = self.commands.clone();
-        let silent_start_row = SwitchRow::new(
+        let silent_start_row = setting_switch_row(
             "settings-silent-start",
             rust_i18n::t!("settings.machine.silent_start").into_owned(),
             local.silent_start,
-        )
-        .on_change(move |enabled, _, _| {
-            silent_commands.set_silent_start(enabled);
-        });
+            false,
+            move |enabled, _, _| {
+                silent_commands.set_silent_start(enabled);
+            },
+        );
 
         let confirm_exit_commands = self.commands.clone();
-        let confirm_on_exit_row = SwitchRow::new(
+        let confirm_on_exit_row = setting_switch_row(
             "settings-confirm-on-exit",
             rust_i18n::t!("settings.machine.confirm_on_exit").into_owned(),
             syncable.confirm_on_exit,
-        )
-        .on_change(move |enabled, _, _| {
-            confirm_exit_commands.set_confirm_on_exit(enabled);
-        });
+            false,
+            move |enabled, _, _| {
+                confirm_exit_commands.set_confirm_on_exit(enabled);
+            },
+        );
 
-        SectionCard::new()
-            .title(rust_i18n::t!("settings.general.title").into_owned())
-            .header_trailing(locale_selector)
-            .child(
-                SwitchGroup::new()
-                    .row(auto_launch_row)
-                    .row(silent_start_row)
-                    .row(confirm_on_exit_row),
-            )
+        let group = SegmentedGroup::new()
+            .row(setting_choice_row(
+                rust_i18n::t!("settings.general.language").into_owned(),
+                locale_selector,
+            ))
+            .row(auto_launch_row)
+            .row(silent_start_row)
+            .row(confirm_on_exit_row);
+
+        settings_section(
+            rust_i18n::t!("settings.general.title").into_owned(),
+            None,
+            group,
+        )
     }
 
     fn render_hotkeys_card(
@@ -1011,34 +1198,42 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let mono = mono_font_family(cx);
         let hotkeys = &settings.syncable.hotkeys;
         let Some(inputs) = self.general.inputs.as_ref() else {
-            return SectionCard::new();
+            return div().into_any_element();
         };
         let recorder_focus = inputs.recorder_focus.clone();
 
         let toggle_view = cx.weak_entity();
-        let enable_row = SwitchRow::new(
+        let enable_row = setting_switch_row(
             "settings-hotkeys-enabled",
             rust_i18n::t!("settings.hotkeys.enabled").into_owned(),
             hotkeys.enabled,
+            false,
+            move |enabled, window, cx| {
+                let _ = toggle_view.update(cx, |this, cx| {
+                    this.apply_hotkeys_with_enabled(enabled, window, cx);
+                });
+            },
         )
-        .on_change(move |enabled, window, cx| {
-            let _ = toggle_view.update(cx, |this, cx| {
-                this.apply_hotkeys_with_enabled(enabled, window, cx);
-            });
-        });
+        .id("settings-hotkeys-enable-row")
+        .expanded(hotkeys.enabled);
 
-        let mut card = SectionCard::new()
-            .title(rust_i18n::t!("settings.hotkeys.title").into_owned())
-            .child(SwitchGroup::new().row(enable_row));
+        let enable_group = SegmentedGroup::new().row(enable_row);
 
-        // Progressive disclosure: collapse all 5 hotkey recorders when hotkeys are disabled.
+        // Progressive disclosure: collapse all 5 hotkey recorders when global hotkeys are disabled.
         if !hotkeys.enabled {
-            return card;
+            return settings_section(
+                rust_i18n::t!("settings.hotkeys.title").into_owned(),
+                None,
+                enable_group,
+            )
+            .into_any_element();
         }
 
-        let mut rows = div().flex().flex_col().gap(px(8.0)).w_full();
+        let mut revealed_group = SegmentedGroup::new();
+
         for action in ALL_HOTKEY_ACTIONS {
             let slug = hotkey_action_id_slug(action);
             let label = rust_i18n::t!(hotkey_action_label_key(action)).into_owned();
@@ -1048,16 +1243,14 @@ impl SettingsView {
 
             let mut shortcut_pill = div()
                 .id(SharedString::from(format!("settings-hotkey-pill-{slug}")))
-                .min_w(px(176.0))
-                .px(px(12.0))
+                .min_w(px(172.0))
+                .px(px(14.0))
                 .py(px(6.0))
-                .rounded(px(8.0))
-                .border_1()
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM);
+                .font_family(mono.clone());
 
             if is_recording {
                 let key_view = cx.weak_entity();
@@ -1065,27 +1258,30 @@ impl SettingsView {
                     .track_focus(&recorder_focus)
                     .key_context(HOTKEY_RECORDER_KEY_CONTEXT)
                     .bg(tokens.primary_container)
-                    .border_color(tokens.primary)
-                    .text_color(tokens.on_primary_container)
                     .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
                         let _ = key_view.update(cx, |this, cx| {
                             this.record_hotkey_keystroke(&ev.keystroke, cx);
                         });
                         cx.stop_propagation();
                     })
-                    .child(rust_i18n::t!("settings.hotkeys.recording_prompt").into_owned());
+                    .child(
+                        Text::label_medium(
+                            rust_i18n::t!("settings.hotkeys.recording_prompt").into_owned(),
+                        )
+                        .emphasized(true)
+                        .color_override(tokens.on_primary_container),
+                    );
             } else if draft.is_empty() {
-                shortcut_pill = shortcut_pill
-                    .bg(tokens.surface_container_low)
-                    .border_color(tokens.outline_variant)
-                    .text_color(tokens.on_surface_variant)
-                    .child(rust_i18n::t!("settings.hotkeys.not_set").into_owned());
+                shortcut_pill = shortcut_pill.bg(tokens.surface_container_high).child(
+                    Text::label_medium(rust_i18n::t!("settings.hotkeys.not_set").into_owned())
+                        .color_override(tokens.on_surface_variant),
+                );
             } else {
-                shortcut_pill = shortcut_pill
-                    .bg(tokens.surface_container_high)
-                    .border_color(tokens.outline_variant)
-                    .text_color(tokens.on_surface)
-                    .child(draft.clone());
+                shortcut_pill = shortcut_pill.bg(tokens.surface_container_highest).child(
+                    Text::label_medium(draft.clone())
+                        .emphasized(true)
+                        .color_override(tokens.on_surface),
+                );
             }
 
             let record_view = cx.weak_entity();
@@ -1102,7 +1298,7 @@ impl SettingsView {
                     });
                 })
             } else {
-                Button::outlined(
+                Button::tonal(
                     SharedString::from(format!("settings-hotkey-record-{slug}")),
                     rust_i18n::t!("settings.hotkeys.record").into_owned(),
                 )
@@ -1117,7 +1313,7 @@ impl SettingsView {
             };
 
             let clear_one_view = cx.weak_entity();
-            let clear_one_btn = Button::outlined(
+            let clear_one_btn = Button::text(
                 SharedString::from(format!("settings-hotkey-clear-{slug}")),
                 rust_i18n::t!("settings.hotkeys.clear_one").into_owned(),
             )
@@ -1134,69 +1330,67 @@ impl SettingsView {
                 .min_w(px(160.0))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(6.0))
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.on_surface)
-                        .child(label),
+                    Text::body_medium(label)
+                        .emphasized(true)
+                        .color(ColorRole::OnSurface),
                 );
             if let Some(err) = action_error {
-                label_col = label_col.child(div().text_xs().text_color(tokens.error).child(err));
+                label_col = label_col.child(validation_error_pill(err));
             }
 
-            rows = rows.child(
-                div()
+            revealed_group = revealed_group.row(
+                SegmentedRow::new()
                     .id(SharedString::from(format!("settings-hotkey-row-{slug}")))
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(10.0))
-                    .bg(tokens.surface_container_low)
-                    .border_1()
-                    .border_color(if is_recording {
-                        tokens.primary
-                    } else {
-                        tokens.outline_variant
-                    })
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(label_col)
+                    .selected(is_recording)
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(shortcut_pill)
-                            .child(record_btn)
-                            .child(clear_one_btn),
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(label_col)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(shortcut_pill)
+                                    .child(record_btn)
+                                    .child(clear_one_btn),
+                            ),
                     ),
             );
         }
 
         let apply_view = cx.weak_entity();
-        let apply_btn = Button::filled(
-            "settings-hotkeys-apply",
-            rust_i18n::t!("settings.hotkeys.apply").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::CHECK))
-        .loading(self.general.hotkeys_saving)
-        .on_activate(move |window, cx| {
-            let _ = apply_view.update(cx, |this, cx| {
-                this.apply_hotkeys_form(window, cx);
+        let apply_label = rust_i18n::t!("settings.hotkeys.apply").into_owned();
+        let apply_busy = self.general.hotkeys_saving;
+        let apply_btn = Button::filled("settings-hotkeys-apply", apply_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if apply_busy {
+                MorphLoader::new("settings-hotkeys-saving-loader", apply_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::CHECK).into_any_element()
+            })
+            .disabled(apply_busy)
+            .on_activate(move |window, cx| {
+                let _ = apply_view.update(cx, |this, cx| {
+                    this.apply_hotkeys_form(window, cx);
+                });
             });
-        });
 
         let clear_view = cx.weak_entity();
-        let clear_btn = Button::outlined(
+        let clear_btn = Button::tonal(
             "settings-hotkeys-clear",
             rust_i18n::t!("settings.hotkeys.clear_all").into_owned(),
         )
@@ -1209,26 +1403,45 @@ impl SettingsView {
             });
         });
 
-        card = card.child(rows);
-
+        let mut action_row = SegmentedRow::new();
         if let Some(err) = self.general.hotkeys_form_error.as_ref() {
-            card = card.child(
-                Banner::new("settings-hotkeys-error", err.clone())
-                    .tone(SemanticTone::Danger)
-                    .icon(symbol_icon(Symbol::ERROR)),
+            action_row = action_row.child(
+                div().pb(px(10.0)).child(
+                    tonal_banner("settings-hotkeys-error", err.clone(), SemanticTone::Danger)
+                        .icon(symbol_icon(Symbol::ERROR)),
+                ),
             );
         }
-
-        card.child(
+        action_row = action_row.child(
             div()
+                .w_full()
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
+                .justify_end()
                 .gap(px(8.0))
-                .child(apply_btn)
-                .child(clear_btn),
-        )
+                .child(clear_btn)
+                .child(apply_btn),
+        );
+
+        revealed_group = revealed_group.row(action_row);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(settings_section(
+                rust_i18n::t!("settings.hotkeys.title").into_owned(),
+                None,
+                enable_group,
+            ))
+            .child(DisclosureReveal::new(
+                "settings-hotkeys-reveal",
+                revealed_group,
+            ))
+            .into_any_element()
     }
 }
 

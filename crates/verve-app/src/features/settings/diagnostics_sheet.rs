@@ -5,20 +5,20 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Window, div, px,
+    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, div, px,
 };
-use gpui_material::{
-    Banner, Button, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonVariant, ControlSize,
-    SemanticTone,
-};
+use gpui_material::theme::ColorRole;
+use gpui_material::{Button, ControlSize, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::DiagnosticPreview;
 use verve_ui_kit::{
-    EmptyState, SheetBody, SheetFooter, ThemeTokens, mono_font_family, segmented_group,
+    EditorialHeader, EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup,
+    SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone, mono_font_family,
     theme_tokens,
 };
 
+use super::tonal_banner;
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
@@ -218,27 +218,22 @@ impl DiagnosticPreviewSheet {
         tokens: &ThemeTokens,
     ) -> AnyElement {
         if content.trim().is_empty() {
-            return div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(tokens.surface_container_low)
-                .border_1()
-                .border_color(tokens.outline_variant)
-                .child(EmptyState::new(empty_label, "").borderless())
+            return EmptyCanvas::new(empty_label)
+                .icon(symbol_icon(Symbol::DESCRIPTION).size(px(28.0)))
                 .into_any_element();
         }
 
         div()
             .w_full()
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(tokens.surface_container_low)
-            .border_1()
-            .border_color(tokens.outline_variant)
+            .p(px(16.0))
+            .rounded(px(20.0))
+            .bg(tokens.surface_container_lowest)
             .font_family(mono_font.clone())
-            .text_xs()
-            .text_color(tokens.on_surface)
-            .child(content.to_owned())
+            .child(
+                Text::body_small(content.to_owned())
+                    .color(ColorRole::OnSurface)
+                    .wrap(),
+            )
             .into_any_element()
     }
 }
@@ -249,99 +244,83 @@ impl Render for DiagnosticPreviewSheet {
         let mono_font = mono_font_family(cx);
 
         let sec_view = cx.weak_entity();
-        let section_switcher = segmented_group(
-            ButtonGroup::connected(
-                "diagnostics-preview-sections",
-                rust_i18n::t!("settings.maintenance.diagnostics.preview_title").into_owned(),
-                [
-                    ButtonGroupItem::new(
-                        "summary",
-                        rust_i18n::t!("settings.maintenance.diagnostics.tab_summary").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "settings",
-                        rust_i18n::t!("settings.maintenance.diagnostics.tab_settings").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "local",
-                        rust_i18n::t!("settings.maintenance.diagnostics.tab_local").into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "active_yaml",
-                        rust_i18n::t!("settings.maintenance.diagnostics.tab_active_yaml")
-                            .into_owned(),
-                    ),
-                    ButtonGroupItem::new(
-                        "recent_logs",
-                        rust_i18n::t!("settings.maintenance.diagnostics.tab_logs").into_owned(),
-                    ),
-                ],
-            )
-            .size(ControlSize::Small)
-            .selection(
-                ButtonGroupSelection::SingleRequired,
-                [self.active_section.id_str().into()],
-            )
-            .on_change(move |selected, _, cx| {
-                if let Some(first) = selected.first() {
-                    let next = DiagnosticSection::from_id_str(first.as_ref());
-                    let _ = sec_view.update(cx, |this, cx| {
-                        this.set_section(next, cx);
-                    });
-                }
-            }),
-        );
+        let section_switcher = ModeButtonGroup::new(
+            "diagnostics-preview-sections",
+            rust_i18n::t!("settings.maintenance.diagnostics.preview_title").into_owned(),
+            [
+                ModeOption::new(
+                    "summary",
+                    rust_i18n::t!("settings.maintenance.diagnostics.tab_summary").into_owned(),
+                ),
+                ModeOption::new(
+                    "settings",
+                    rust_i18n::t!("settings.maintenance.diagnostics.tab_settings").into_owned(),
+                ),
+                ModeOption::new(
+                    "local",
+                    rust_i18n::t!("settings.maintenance.diagnostics.tab_local").into_owned(),
+                ),
+                ModeOption::new(
+                    "active_yaml",
+                    rust_i18n::t!("settings.maintenance.diagnostics.tab_active_yaml").into_owned(),
+                ),
+                ModeOption::new(
+                    "recent_logs",
+                    rust_i18n::t!("settings.maintenance.diagnostics.tab_logs").into_owned(),
+                ),
+            ],
+        )
+        .size(ControlSize::Small)
+        .selected(self.active_section.id_str())
+        .on_change(move |selected, _, cx| {
+            let next = DiagnosticSection::from_id_str(selected.as_ref());
+            let _ = sec_view.update(cx, |this, cx| {
+                this.set_section(next, cx);
+            });
+        });
 
         let body: AnyElement = if self.loading && self.preview.is_none() {
             div()
                 .flex_1()
+                .py(px(48.0))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_sm()
-                .text_color(tokens.on_surface_variant)
-                .child(rust_i18n::t!("settings.maintenance.diagnostics.loading").into_owned())
+                .gap(px(14.0))
+                .child(
+                    MorphLoader::new(
+                        "diagnostics-preview-center-loader",
+                        rust_i18n::t!("settings.maintenance.diagnostics.loading").into_owned(),
+                    )
+                    .size(px(48.0))
+                    .contained(true),
+                )
+                .child(
+                    Text::body_medium(
+                        rust_i18n::t!("settings.maintenance.diagnostics.loading").into_owned(),
+                    )
+                    .color(ColorRole::OnSurfaceVariant),
+                )
                 .into_any_element()
         } else if let Some(err) = self.error_message.as_ref() {
-            Banner::new("diagnostics-preview-error", err.clone())
-                .tone(SemanticTone::Danger)
-                .icon(symbol_icon(Symbol::ERROR))
-                .into_any_element()
+            tonal_banner(
+                "diagnostics-preview-error",
+                err.clone(),
+                SemanticTone::Danger,
+            )
+            .icon(symbol_icon(Symbol::ERROR))
+            .into_any_element()
         } else if let Some(preview) = self.preview.as_ref() {
             match self.active_section {
                 DiagnosticSection::Summary => {
-                    let mut iface_list = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .p(px(12.0))
-                        .rounded(px(12.0))
-                        .bg(tokens.surface_container_low)
-                        .border_1()
-                        .border_color(tokens.outline_variant)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.primary)
-                                .child(
-                                    rust_i18n::t!(
-                                        "settings.maintenance.diagnostics.interfaces_title",
-                                        count = preview.network_interfaces.len()
-                                    )
-                                    .into_owned(),
-                                ),
-                        );
-
-                    if preview.network_interfaces.is_empty() {
-                        iface_list = iface_list.child(
-                            div()
-                                .text_xs()
-                                .text_color(tokens.on_surface_variant)
-                                .child("--"),
-                        );
+                    let iface_group = if preview.network_interfaces.is_empty() {
+                        SegmentedGroup::new().row(
+                            SegmentedRow::new()
+                                .child(Text::body_medium("--").color(ColorRole::OnSurfaceVariant)),
+                        )
                     } else {
-                        for iface in &preview.network_interfaces {
+                        SegmentedGroup::new().rows(preview.network_interfaces.iter().map(|iface| {
                             let addrs = iface
                                 .ipv4_addrs
                                 .iter()
@@ -355,54 +334,86 @@ impl Render for DiagnosticPreviewSheet {
                                 addrs
                             };
                             let status = if iface.is_up { "UP" } else { "DOWN" };
-                            let kind_tag = if iface.is_tun_like {
-                                "TUN"
+                            let status_tone = if iface.is_up {
+                                TonalPillTone::Success
+                            } else {
+                                TonalPillTone::Neutral
+                            };
+                            let (kind_tag, kind_tone) = if iface.is_tun_like {
+                                ("TUN", TonalPillTone::Primary)
                             } else if iface.is_loopback {
-                                "Loopback"
+                                ("Loopback", TonalPillTone::Neutral)
                             } else {
-                                "NIC"
+                                ("NIC", TonalPillTone::Secondary)
                             };
-                            let label = if iface.description.trim().is_empty() {
-                                format!("{} [{kind_tag} · {status}]", iface.name)
+                            let title = if iface.description.trim().is_empty() {
+                                iface.name.clone()
                             } else {
-                                format!(
-                                    "{} — {} [{kind_tag} · {status}]",
-                                    iface.name, iface.description
-                                )
+                                format!("{} — {}", iface.name, iface.description)
                             };
-                            iface_list = iface_list.child(
+
+                            SegmentedRow::new().padding_y(px(12.0)).child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_row()
                                     .flex_wrap()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.0))
-                                    .py(px(4.0))
-                                    .border_t_1()
-                                    .border_color(tokens.outline_variant)
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tokens.on_surface)
-                                            .child(label),
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                Text::body_medium(title)
+                                                    .emphasized(true)
+                                                    .color(ColorRole::OnSurface),
+                                            )
+                                            .child(TonalPill::new(kind_tag).tone(kind_tone))
+                                            .child(
+                                                TonalPill::new(status)
+                                                    .tone(status_tone)
+                                                    .leading_dot(true),
+                                            ),
                                     )
                                     .child(
-                                        div()
-                                            .font_family(mono_font.clone())
-                                            .text_xs()
-                                            .text_color(tokens.on_surface_variant)
-                                            .child(addr_label),
+                                        div().font_family(mono_font.clone()).child(
+                                            Text::body_small(addr_label)
+                                                .color(ColorRole::OnSurfaceVariant),
+                                        ),
                                     ),
-                            );
-                        }
-                    }
+                            )
+                        }))
+                    };
 
-                    div()
+                    let iface_section = div()
+                        .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
+                        .gap(px(8.0))
+                        .child(
+                            div().px(px(4.0)).child(
+                                EditorialHeader::new(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.interfaces_title",
+                                        count = preview.network_interfaces.len()
+                                    )
+                                    .into_owned(),
+                                )
+                                .section(),
+                            ),
+                        )
+                        .child(iface_group);
+
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
                         .child(Self::render_code_block(
                             &preview.summary_text,
                             rust_i18n::t!("settings.maintenance.diagnostics.empty_section")
@@ -410,7 +421,7 @@ impl Render for DiagnosticPreviewSheet {
                             &mono_font,
                             &tokens,
                         ))
-                        .child(iface_list)
+                        .child(iface_section)
                         .child(Self::render_code_block(
                             &preview.system_info_json,
                             rust_i18n::t!("settings.maintenance.diagnostics.empty_section")
@@ -446,21 +457,20 @@ impl Render for DiagnosticPreviewSheet {
                 ),
             }
         } else {
-            EmptyState::new(
+            EmptyCanvas::new(
                 rust_i18n::t!("settings.maintenance.diagnostics.empty_section").into_owned(),
-                "",
             )
-            .borderless()
+            .icon(symbol_icon(Symbol::DESCRIPTION).size(px(28.0)))
             .into_any_element()
         };
 
         let copy_text = self.current_section_text();
         let copy_cmd = self.commands.clone();
-        let copy_btn = Button::new(
+        let copy_btn = Button::tonal(
             "diagnostics-preview-copy",
             rust_i18n::t!("common.copy").into_owned(),
         )
-        .variant(ButtonVariant::Outlined)
+        .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CONTENT_COPY))
         .disabled(copy_text.is_none())
         .on_activate(move |_, cx| {
@@ -472,32 +482,46 @@ impl Render for DiagnosticPreviewSheet {
             }
         });
 
+        let tokens = theme_tokens(cx);
         let refresh_view = cx.weak_entity();
-        let refresh_btn = Button::new(
-            "diagnostics-preview-refresh",
-            rust_i18n::t!("common.refresh").into_owned(),
-        )
-        .variant(ButtonVariant::Outlined)
-        .leading_icon(symbol_icon(Symbol::REFRESH))
-        .loading(self.loading)
-        .on_activate(move |window, cx| {
-            let _ = refresh_view.update(cx, |this, cx| {
-                this.reload_preview(window, cx);
+        let refresh_label = rust_i18n::t!("common.refresh").into_owned();
+        let refresh_busy = self.loading;
+        let refresh_btn = Button::tonal("diagnostics-preview-refresh", refresh_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if refresh_busy {
+                MorphLoader::new("diagnostics-preview-refresh-loader", refresh_label)
+                    .size(px(16.0))
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::REFRESH).into_any_element()
+            })
+            .disabled(refresh_busy)
+            .on_activate(move |window, cx| {
+                let _ = refresh_view.update(cx, |this, cx| {
+                    this.reload_preview(window, cx);
+                });
             });
-        });
 
         let export_view = cx.weak_entity();
-        let export_btn = Button::filled(
-            "diagnostics-preview-export",
-            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned(),
-        )
-        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
-        .loading(self.exporting)
-        .on_activate(move |window, cx| {
-            let _ = export_view.update(cx, |this, cx| {
-                this.export_bundle(window, cx);
+        let export_label =
+            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned();
+        let export_busy = self.exporting;
+        let export_btn = Button::filled("diagnostics-preview-export", export_label.clone())
+            .size(ControlSize::Small)
+            .leading_icon(if export_busy {
+                MorphLoader::new("diagnostics-preview-export-loader", export_label)
+                    .size(px(16.0))
+                    .color(tokens.on_primary)
+                    .into_any_element()
+            } else {
+                symbol_icon(Symbol::DOWNLOAD).into_any_element()
+            })
+            .disabled(export_busy)
+            .on_activate(move |window, cx| {
+                let _ = export_view.update(cx, |this, cx| {
+                    this.export_bundle(window, cx);
+                });
             });
-        });
 
         div()
             .id("diagnostics-preview-sheet")
