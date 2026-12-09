@@ -2,7 +2,7 @@
 //! with a centered connected pill category switcher and borderless segmented containment stacks
 //! for Network, Kernel, General, and Maintenance.
 
-mod cvr_import_sheet;
+mod client_import_sheet;
 mod diagnostics_sheet;
 mod dns_query_sheet;
 mod dns_sheet;
@@ -32,7 +32,7 @@ use verve_ui_kit::{
     apply_theme, build_material_theme, theme_tokens,
 };
 
-pub use cvr_import_sheet::{CvrImportSheet, note_text as cvr_import_note_text};
+pub use client_import_sheet::{ClientImportSheet, note_text as client_import_note_text};
 pub use diagnostics_sheet::{DiagnosticPreviewSheet, DiagnosticSection};
 pub use dns_query_sheet::{DNS_RECORD_TYPES, DnsQuerySheet};
 pub use dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};

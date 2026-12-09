@@ -1576,7 +1576,7 @@ impl SettingsView {
     }
 
     /// Unified segmented containment stack for Local Encrypted Backup, WebDAV Cloud Sync, and
-    /// Clash Verge Rev migration (full forms open in floating SideSheets).
+    /// multi-client migration (full forms open in floating SideSheets).
     fn render_backup_and_migration_section(
         &self,
         settings: &SettingsSlice,
@@ -1707,8 +1707,8 @@ impl SettingsView {
                 .child(history_btn),
         );
 
-        // 3. Clash Verge Rev migration row
-        let cvr_row = self.render_cvr_import_row(cx);
+        // 3. Multi-client migration row
+        let import_row = self.render_client_import_row(cx);
 
         // 4. Reset default settings row
         let reset_view = cx.weak_entity();
@@ -1734,7 +1734,7 @@ impl SettingsView {
         let group = SegmentedGroup::new()
             .row(local_row)
             .row(webdav_row)
-            .row(cvr_row)
+            .row(import_row)
             .row(reset_row);
 
         settings_section(

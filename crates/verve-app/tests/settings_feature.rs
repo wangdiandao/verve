@@ -1454,9 +1454,9 @@ fn write_cvr_fixture(dir: &Path) {
 }
 
 #[gpui::test]
-fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
-    use verve_app::features::settings::CvrImportSheet;
-    use verve_core::CvrImportPart;
+fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
+    use verve_app::features::settings::{ClientImportSheet, client_import_note_text};
+    use verve_core::{ClientImportPart, ImportClient};
 
     let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     verve_app::i18n::apply_locale("en-US");
@@ -1476,7 +1476,7 @@ fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
             KernelSupervisor::Direct(DirectProcessSupervisor::new()),
             Arc::new(NoopKernel),
             CoordinatorConfig {
-                control_endpoint: ControlEndpoint::default_for_session("settings-cvr-import"),
+                control_endpoint: ControlEndpoint::default_for_session("settings-client-import"),
                 system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
                 ..Default::default()
             },
@@ -1527,20 +1527,44 @@ fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
     });
     let sheet_host = cx.read(|cx| host.read(cx).sheet_host.clone());
 
-    // The Data & Maintenance card opens the scoped import sheet.
+    // The Data & Maintenance card exposes the multi-client dropdown trigger and lists all 9 clients.
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
-        click_observed_element(window, "settings-cvr-import-open", cx);
+        let trigger = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("settings-client-import-trigger"),
+        )
+        .expect("settings-client-import-trigger must be observable");
+        assert_eq!(trigger.label(), Some("Choose Client"));
+
+        click_observed_element(window, "settings-client-import-trigger", cx);
+        let _ = window.draw(cx);
+
+        for client in ImportClient::ALL {
+            let item_id = ElementId::from(SharedString::from(format!(
+                "settings-client-import-{}",
+                client.id()
+            )));
+            let item = gpui_base::test_support::find(window, &[], &item_id)
+                .unwrap_or_else(|| panic!("menu item for {} must be observable", client.id()));
+            assert_eq!(item.label(), Some(client.display_name()));
+        }
+
+        click_observed_element(window, "settings-client-import-clash-verge-rev", cx);
         let _ = window.draw(cx);
         assert!(sheet_host.read(cx).is_open(cx));
         sheet_host.update(cx, |h, cx| h.close(window, cx));
     })
     .unwrap();
 
-    let sheet_slot: Rc<RefCell<Option<Entity<CvrImportSheet>>>> = Rc::new(RefCell::new(None));
+    let sheet_slot: Rc<RefCell<Option<Entity<ClientImportSheet>>>> = Rc::new(RefCell::new(None));
     cx.update_window(window.into(), |_, window, cx| {
-        let sheet = cx.new(|cx| CvrImportSheet::new(commands.clone(), window, cx));
+        let sheet = cx.new(|cx| {
+            ClientImportSheet::new(ImportClient::ClashVergeRev, commands.clone(), window, cx)
+        });
         sheet.update(cx, |sheet, cx| {
+            assert_eq!(sheet.client(), ImportClient::ClashVergeRev);
             sheet.set_dir(&cvr.path().to_string_lossy(), window, cx);
             sheet.scan(window, cx);
         });
@@ -1555,12 +1579,13 @@ fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
     cx.read(|cx| {
         let sheet = sheet.read(cx);
         let plan = sheet.plan().unwrap();
+        assert_eq!(plan.client, ImportClient::ClashVergeRev);
         assert_eq!(plan.profiles.len(), 1);
-        assert!(sheet.selected_parts().contains(&CvrImportPart::Profiles));
+        assert!(sheet.selected_parts().contains(&ClientImportPart::Profiles));
         assert!(
             plan.notes
                 .iter()
-                .any(|n| verve_app::features::settings::cvr_import_note_text(n).contains("TUN")),
+                .any(|n| client_import_note_text(n).contains("TUN")),
             "switch note is localized: {:?}",
             plan.notes
         );
@@ -1569,8 +1594,8 @@ fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
     // Import only the profiles.
     cx.update_window(window.into(), |_, window, cx| {
         sheet.update(cx, |sheet, cx| {
-            for part in CvrImportPart::ALL {
-                sheet.set_part_selected(part, part == CvrImportPart::Profiles, cx);
+            for part in ClientImportPart::ALL {
+                sheet.set_part_selected(part, part == ClientImportPart::Profiles, cx);
             }
             sheet.apply(window, cx);
         });
@@ -1581,7 +1606,8 @@ fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
     });
     cx.read(|cx| {
         let report = sheet.read(cx).report().unwrap().clone();
-        assert_eq!(report.applied, [CvrImportPart::Profiles]);
+        assert_eq!(report.client, ImportClient::ClashVergeRev);
+        assert_eq!(report.applied, [ClientImportPart::Profiles]);
         assert!(report.backup_dir.is_dir());
         let settings = store.read(cx).settings().syncable.clone();
         assert_eq!(settings.profiles.len(), 1);
@@ -1589,6 +1615,227 @@ fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
         assert_eq!(settings.theme_mode, "system", "unselected parts untouched");
         assert!(!settings.global_merge_enabled);
     });
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestAppContext) {
+    use verve_app::features::settings::client_import_note_text;
+    use verve_core::{ClientImportNote, ImportClient};
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            ConfigManager::open(dir.path()).expect("config manager"),
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-client-import-ui"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        verve_editor::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let opts = cx.update(|cx| window_options_with_size(1100.0, 900.0, cx));
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let modal_host = shell.read(cx).modal_host().clone();
+        let settings = cx.new(|cx| {
+            SettingsView::with_category(
+                store_c.clone(),
+                cmds_c.clone(),
+                shell_handle,
+                SettingsCategory::Maintenance,
+                cx,
+            )
+        });
+        cx.new(|_| SettingsTestHost {
+            settings,
+            sheet_host,
+            confirm_host,
+            modal_host,
+        })
+    });
+    let (settings_view, sheet_host) = cx.read(|cx| {
+        let h = host.read(cx);
+        (h.settings.clone(), h.sheet_host.clone())
+    });
+
+    let browse_id = ElementId::from("client-import-browse");
+    let browse_zip_id = ElementId::from("client-import-browse-zip");
+
+    // 1. FlClash accepts `.zip` backup archives -> both folder and zip chooser buttons render.
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| {
+            let _ = v.open_client_import_sheet(ImportClient::FlClash, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(sheet_host.read(cx).is_open(cx));
+        let folder_btn = gpui_base::test_support::find(window, &[], &browse_id)
+            .expect("FlClash sheet must show folder chooser button");
+        assert_eq!(folder_btn.label(), Some("Choose Folder..."));
+        let zip_btn = gpui_base::test_support::find(window, &[], &browse_zip_id)
+            .expect("FlClash sheet must show zip chooser button");
+        assert_eq!(zip_btn.label(), Some("Choose Zip..."));
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .unwrap();
+
+    // 2. Clash Party is folder-only -> folder chooser renders and zip chooser is absent.
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| {
+            let _ = v.open_client_import_sheet(ImportClient::ClashParty, window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(sheet_host.read(cx).is_open(cx));
+        assert!(
+            gpui_base::test_support::find(window, &[], &browse_id).is_some(),
+            "Clash Party sheet must show folder chooser button"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &browse_zip_id).is_none(),
+            "Clash Party sheet must not show zip chooser button"
+        );
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .unwrap();
+
+    // 3. Clash Mi accepts `.zip` backup archives and localizes cleanly in zh-CN.
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        let trigger = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("settings-client-import-trigger"),
+        )
+        .expect("trigger must be observable in zh-CN");
+        assert_eq!(trigger.label(), Some("选择客户端"));
+
+        settings_view.update(cx, |v, cx| {
+            let _ = v.open_client_import_sheet(ImportClient::ClashMi, window, cx);
+        });
+        let _ = window.draw(cx);
+        let zip_btn = gpui_base::test_support::find(window, &[], &browse_zip_id)
+            .expect("Clash Mi sheet must show zip chooser button");
+        assert_eq!(zip_btn.label(), Some("选择备份…"));
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+    })
+    .unwrap();
+
+    // 4. All 15 ClientImportNote variants format cleanly in both zh-CN and en-US.
+    let all_notes = vec![
+        ClientImportNote::UnreadableFile {
+            file: "verge.yaml".into(),
+            error: "permission denied".into(),
+        },
+        ClientImportNote::Unparsable {
+            file: "profiles.yaml".into(),
+            error: "invalid yaml".into(),
+        },
+        ClientImportNote::LocalProfileSkipped {
+            name: "Local A".into(),
+        },
+        ClientImportNote::RemoteProfileNeedsRefresh {
+            name: "Remote B".into(),
+        },
+        ClientImportNote::ProfileAlreadyPresent {
+            name: "Existing C".into(),
+        },
+        ClientImportNote::SequencesConverted {
+            name: "Seq D".into(),
+        },
+        ClientImportNote::PortKept {
+            port: 7890,
+            kept: 7897,
+        },
+        ClientImportNote::SwitchesSkipped,
+        ClientImportNote::UnknownLanguage("ja".into()),
+        ClientImportNote::UnmappedHotkey("Ctrl+Alt+X".into()),
+        ClientImportNote::SettingsIgnored(vec!["pac".into(), "tray".into()]),
+        ClientImportNote::ActivateFailed("invalid proxy".into()),
+        ClientImportNote::IncompatibleScript {
+            name: "nyanpasu.lua".into(),
+            reason: "Lua scripts are unsupported".into(),
+        },
+        ClientImportNote::OverridesCombined {
+            target: "Global".into(),
+            count: 3,
+        },
+        ClientImportNote::PartialMapping {
+            detail: "Composite profile expanded into single YAML".into(),
+        },
+    ];
+
+    for locale in ["zh-CN", "en-US"] {
+        verve_app::i18n::apply_locale(locale);
+        for note in &all_notes {
+            let rendered = client_import_note_text(note);
+            assert!(
+                !rendered.is_empty() && !rendered.contains("settings.maintenance.client_import."),
+                "missing or raw translation key in {locale} for {note:?}: {rendered}"
+            );
+        }
+
+        let incompatible = client_import_note_text(&ClientImportNote::IncompatibleScript {
+            name: "cfw-parser.js".into(),
+            reason: "module.exports.parse signature".into(),
+        });
+        assert!(incompatible.contains("cfw-parser.js"));
+        assert!(incompatible.contains("module.exports.parse signature"));
+
+        let combined = client_import_note_text(&ClientImportNote::OverridesCombined {
+            target: "Work Profile".into(),
+            count: 4,
+        });
+        assert!(combined.contains("Work Profile"));
+        assert!(combined.contains('4'));
+
+        let partial = client_import_note_text(&ClientImportNote::PartialMapping {
+            detail: "GUI.for.Clash composite ruleset".into(),
+        });
+        assert!(partial.contains("GUI.for.Clash composite ruleset"));
+    }
 
     cx.update_window(window.into(), |_, window, _| {
         window.remove_window();

@@ -774,6 +774,7 @@ settings:
       flush_fakeip_failed: "Failed to flush FakeIP cache: %{error}"
       flush_dns_success: "DNS cache flushed"
       flush_dns_failed: "Failed to flush DNS cache: %{error}"
+  import_from_client: "Import from Other Clients"
   maintenance:
     local_backup:
       title: "Local Encrypted Backup & Restore"
@@ -792,15 +793,18 @@ settings:
       restore_confirm_title: "Restore Local Encrypted Backup?"
       restore_confirm_desc: "Replaces syncable config while keeping local settings."
       restore_confirm_btn: "Restore Now"
-    cvr_import:
-      title: "Import from Clash Verge Rev"
-      open_btn: "Import..."
-      dir_label: "Clash Verge Rev data folder"
-      dir_placeholder: "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev"
+    client_import:
+      choose_client_btn: "Choose Client"
+      detected_badge: "Detected"
+      title: "Import from %{client}"
+      dir_label: "%{client} data folder"
       browse_btn: "Choose Folder..."
+      browse_dir_prompt: "Choose %{client} data folder"
+      browse_zip_btn: "Choose Zip..."
+      browse_zip_prompt: "Choose %{client} backup archive (.zip)"
       scan_btn: "Scan"
       parts_title: "Parts to import"
-      nothing: "Nothing to import was found in this folder."
+      nothing: "Nothing to import from %{client} was found here."
       notes_title: "Notes"
       apply_btn: "Back Up & Import"
       report_title: "Import result"
@@ -808,8 +812,8 @@ settings:
       applied: "Imported: %{parts}"
       failed: "%{part} was not imported: %{error}"
       backup_at: "Backup: %{path}"
-      done_toast: "Imported from Clash Verge Rev"
-      partial_toast: "Imported from Clash Verge Rev; %{count} part(s) failed"
+      done_toast: "Imported from %{client}"
+      partial_toast: "Imported from %{client}; %{count} part(s) failed"
       part:
         profiles: "Profiles"
         global_overrides: "Global Merge & Script"
@@ -840,6 +844,9 @@ settings:
         unmapped_hotkey: "Hotkey \"%{entry}\" has no Verve equivalent"
         settings_ignored: "Not imported (no Verve equivalent): %{keys}"
         activate_failed: "The imported current profile could not be activated: %{error}"
+        incompatible_script: "Script \"%{name}\" is incompatible and was skipped: %{reason}"
+        overrides_combined: "Combined %{count} overrides into Merge config for \"%{target}\""
+        partial_mapping: "Partial mapping: %{detail}"
     webdav:
       title: "WebDAV Sync"
       configure_btn: "Configure..."
