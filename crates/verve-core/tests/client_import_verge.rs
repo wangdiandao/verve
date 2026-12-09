@@ -626,3 +626,1004 @@ async fn non_cvr_directory_is_rejected_and_reimport_skips_existing_profiles() {
 
     handle.shutdown().await.unwrap();
 }
+
+// -------------------------------------------------------------------------------------------
+// Original Clash Verge (`zzzgydi/clash-verge` v1.3.x)
+
+fn write_clash_verge_fixture(dir: &Path, mixed_port: u16) {
+    let profiles = dir.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        dir.join("profiles.yaml"),
+        r#"current: Rsub1
+chain:
+  - mGlobal1
+  - mGlobal2
+  - sScript1
+  - sScript2
+items:
+  - uid: Rsub1
+    type: remote
+    name: Verge Sub
+    file: Rsub1.yaml
+    url: https://verge.example.com/sub?token=1
+    updated: 1730000000
+    extra: { upload: 12, download: 34, total: 5000, expire: 1850000000 }
+    option:
+      user_agent: clash-verge/v1.3.8
+      self_proxy: true
+      update_interval: 720
+  - uid: Rmissing
+    type: remote
+    name: Verge Missing Remote
+    file: Rmissing.yaml
+    url: https://verge.example.com/missing
+  - uid: Llocal1
+    type: local
+    name: Verge Local
+    file: Llocal1.yaml
+  - uid: Lmissing
+    type: local
+    name: Verge Missing Local
+    file: Lmissing.yaml
+  - uid: Lescape
+    type: local
+    name: Verge Escape
+    file: ../outside.yaml
+  - { uid: mGlobal1, type: merge, name: Merge One, file: mGlobal1.yaml }
+  - { uid: mGlobal2, type: merge, name: Merge Two, file: mGlobal2.yaml }
+  - { uid: sScript1, type: script, name: Script One, file: sScript1.js }
+  - { uid: sScript2, type: script, name: Script Two, file: sScript2.js }
+"#,
+    )
+    .unwrap();
+
+    for (name, content) in [
+        (
+            "Rsub1.yaml",
+            "proxies:\n  - { name: jp, type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: y }\nrules:\n  - MATCH,DIRECT\n",
+        ),
+        ("Llocal1.yaml", "proxies: []\nrules:\n  - MATCH,DIRECT\n"),
+        (
+            "mGlobal1.yaml",
+            "prepend-rules:\n  - DOMAIN,first.verge,DIRECT\nappend-rules:\n  - DOMAIN,tail1.verge,PROXY\nprofile:\n  store-selected: true\n",
+        ),
+        (
+            "mGlobal2.yaml",
+            "prepend-rules:\n  - DOMAIN,second.verge,DIRECT\nappend-rules:\n  - DOMAIN,tail2.verge,PROXY\nprofile:\n  store-fake-ip: true\n",
+        ),
+        (
+            "sScript1.js",
+            "function main(config) {\n  config['mode'] = 'rule';\n  return config;\n}\n",
+        ),
+        (
+            "sScript2.js",
+            "function main(config) {\n  config['ipv6'] = true;\n  return config;\n}\n",
+        ),
+    ] {
+        std::fs::write(profiles.join(name), content).unwrap();
+    }
+
+    std::fs::write(
+        dir.join("verge.yaml"),
+        r##"language: zh
+theme_mode: dark
+theme_setting:
+  primary_color: "#2288EE"
+verge_mixed_port: 1
+use_default_bypass: false
+default_latency_timeout: 999
+enable_global_hotkey: false
+enable_system_proxy: true
+system_proxy_bypass: "localhost;10.*"
+enable_proxy_guard: true
+proxy_guard_duration: 15
+auto_close_connection: true
+default_latency_test: https://cp.cloudflare.com/generate_204
+hotkeys:
+  - open_dashboard,Ctrl+Shift+D
+  - toggle_system_proxy,Alt+P
+  - clash_mode_direct,Alt+X
+enable_builtin_enhanced: true
+enable_clash_fields: false
+clash_core: clash
+web_ui_list:
+  - http://yacd.haishan.me
+"##,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "mixed-port: {mixed_port}\nallow-lan: true\nipv6: true\nlog-level: debug\nunified-delay: true\ntun:\n  enable: true\n  stack: mixed\n  auto-route: false\n  dns-hijack: [any:53]\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\nhosts:\n  nas.lan: 10.0.0.2\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn clash_verge_plan_and_apply_maps_chains_open_dashboard_and_inline_dns() {
+    let src = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let port = free_port();
+    write_clash_verge_fixture(src.path(), port);
+    let before = snapshot_of_cvr_dir(src.path());
+
+    let mut handle = spawn(data.path(), false);
+    let bus = handle.bus().clone();
+    let initial = handle.snapshot().settings.syncable.clone();
+
+    let plan = bus
+        .plan_client_import(ImportClient::ClashVerge, Some(src.path().to_path_buf()))
+        .await
+        .expect("clash verge plan");
+
+    assert_eq!(plan.client, ImportClient::ClashVerge);
+    assert_eq!(
+        before,
+        snapshot_of_cvr_dir(src.path()),
+        "Clash Verge files untouched"
+    );
+    assert_eq!(plan.available_parts(), ClientImportPart::ALL.to_vec());
+
+    // Profiles
+    let names: Vec<&str> = plan.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Verge Sub", "Verge Missing Remote", "Verge Local"]);
+    let sub = &plan.profiles[0];
+    assert!(sub.current);
+    assert_eq!(
+        sub.source,
+        ProfileSource::Remote {
+            url: "https://verge.example.com/sub?token=1".into(),
+            update_interval_mins: Some(720),
+            use_proxy: true,
+            user_agent: Some("clash-verge/v1.3.8".into()),
+            timeout_secs: None,
+        }
+    );
+    assert_eq!(sub.usage, Some((12, 34, Some(5000), Some(1_850_000_000))));
+    assert!(plan.profiles[1].yaml.is_none());
+
+    // Multi-merge chain combined in order & multi-script keeps first with warning
+    let global_merge = plan.global_merge.as_deref().expect("combined global merge");
+    let second_pos = global_merge.find("second.verge").unwrap();
+    let first_pos = global_merge.find("first.verge").unwrap();
+    assert!(
+        second_pos < first_pos,
+        "later prepend-rules come first:\n{global_merge}"
+    );
+    assert!(global_merge.contains("store-selected"));
+    assert!(global_merge.contains("store-fake-ip"));
+    let global_script = plan.global_script.as_deref().expect("first script");
+    assert!(global_script.contains("'rule'"));
+    assert!(!global_script.contains("ipv6"));
+
+    // Inline DNS from config.yaml
+    let dns = plan.dns.as_ref().expect("inline dns");
+    assert!(dns.enabled);
+    assert_eq!(dns.mode, "yaml");
+    assert!(dns.raw_yaml.contains("223.5.5.5"));
+    assert!(dns.raw_yaml.contains("nas.lan"));
+
+    // Network: reads config.yaml mixed-port (ignores verge_mixed_port) & keeps current use_default_bypass
+    let net = plan.network.as_ref().expect("network");
+    assert_eq!(net.mixed_port, port);
+    assert!(net.allow_lan && net.ipv6);
+    assert_eq!(net.system_proxy_bypass, ["localhost", "10.*"]);
+    assert_eq!(net.use_default_bypass, initial.use_default_bypass);
+    assert!(net.sysproxy_guard_enabled);
+    assert_eq!(net.sysproxy_guard_interval_secs, 15);
+    assert_eq!(net.tun.stack, "mixed");
+    assert!(!net.tun.auto_route);
+
+    // Preferences: open_dashboard works without enable_global_hotkey, timeout stays at current
+    let prefs = plan.preferences.as_ref().expect("preferences");
+    assert_eq!(prefs.locale.as_deref(), Some("zh-CN"));
+    assert_eq!(prefs.theme_mode.as_deref(), Some("dark"));
+    assert_eq!(prefs.theme_seed_color, Some(0xFF22_88EE));
+    let hotkeys = prefs.hotkeys.as_ref().expect("hotkeys");
+    assert!(hotkeys.enabled);
+    assert_eq!(hotkeys.toggle_window.as_deref(), Some("Ctrl+Shift+D"));
+    assert_eq!(hotkeys.toggle_system_proxy.as_deref(), Some("Alt+P"));
+    let kernel = prefs.kernel.as_ref().expect("kernel");
+    assert_eq!(kernel.log_level, "debug");
+    assert!(kernel.unified_delay && kernel.auto_close_connections);
+    assert_eq!(
+        kernel.default_delay_test_timeout_ms,
+        initial.default_delay_test_timeout_ms
+    );
+
+    // Notes
+    for expected in [
+        ClientImportNote::OverridesCombined {
+            target: "Global".into(),
+            count: 2,
+        },
+        ClientImportNote::SwitchesSkipped,
+        ClientImportNote::RemoteProfileNeedsRefresh {
+            name: "Verge Missing Remote".into(),
+        },
+        ClientImportNote::LocalProfileSkipped {
+            name: "Verge Missing Local".into(),
+        },
+        ClientImportNote::UnmappedHotkey("clash_mode_direct,Alt+X".into()),
+        ClientImportNote::SettingsIgnored(vec![
+            "clash_core".into(),
+            "enable_clash_fields".into(),
+            "web_ui_list".into(),
+        ]),
+    ] {
+        assert!(
+            plan.notes.contains(&expected),
+            "missing {expected:?} in {:?}",
+            plan.notes
+        );
+    }
+    assert!(plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::PartialMapping { detail }
+            if detail.contains("Script One") && detail.contains("Script Two")
+    )));
+    assert!(plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::UnreadableFile { error, .. } if error.contains("unsafe")
+    )));
+
+    // Apply all parts through coordinator
+    let report = bus
+        .apply_client_import(plan, ClientImportPart::ALL.into_iter().collect())
+        .await
+        .expect("apply clash verge");
+    assert_eq!(report.client, ImportClient::ClashVerge);
+    assert_eq!(report.failed, Vec::new());
+    assert_eq!(report.applied, ClientImportPart::ALL.to_vec());
+    assert!(
+        report
+            .backup_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("import-clash-verge-"))
+    );
+
+    let applied = handle.snapshot().settings.syncable.clone();
+    assert_eq!(applied.profiles.len(), 3);
+    assert_eq!(applied.mixed_port, port);
+    assert!(applied.global_merge_enabled && applied.global_script_enabled);
+    assert!(applied.dns.enabled && applied.dns.raw_yaml.contains("nas.lan"));
+    assert_eq!(
+        applied.hotkeys.toggle_window.as_deref(),
+        Some("Ctrl+Shift+D")
+    );
+    assert!(!applied.system_proxy_enabled && !applied.tun_enabled);
+
+    // Re-plan verifies deduplication
+    let reimport = bus
+        .plan_client_import(ImportClient::ClashVerge, Some(src.path().to_path_buf()))
+        .await
+        .expect("replan");
+    assert!(reimport.profiles.is_empty());
+    for name in ["Verge Sub", "Verge Missing Remote", "Verge Local"] {
+        assert!(
+            reimport
+                .notes
+                .contains(&ClientImportNote::ProfileAlreadyPresent { name: name.into() })
+        );
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+// -------------------------------------------------------------------------------------------
+// Clash Nyanpasu v1.6.x (`nyanpasu-config.yaml` + `clash-guard-overrides.yaml`)
+
+fn write_nyanpasu_v1_fixture(dir: &Path, mixed_port: u16) {
+    let profiles = dir.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        dir.join("profiles.yaml"),
+        r#"current: Rnyan1
+chain:
+  - mGlobal
+  - sGlobalLua
+  - sGlobalJs
+items:
+  - uid: Rnyan1
+    type: remote
+    name: Nyan Sub
+    file: Rnyan1.yaml
+    url: https://nyan.example.com/sub
+    updated: 1735000000
+    extra: { upload: 50, download: 60, total: 9000, expire: 1900000000 }
+    option:
+      user_agent: clash-nyanpasu/v1.6.1
+      self_proxy: true
+      update_interval: 360
+    chains:
+      - mProf1
+      - mProf2
+      - sProfLua
+      - sProfJs
+  - uid: Lnyan2
+    type: local
+    name: Nyan Local
+    file: Lnyan2.yaml
+  - { uid: mGlobal, type: merge, name: Global Merge, file: mGlobal.yaml }
+  - { uid: mProf1, type: merge, name: Prof Merge 1, file: mProf1.yaml }
+  - { uid: mProf2, type: merge, name: Prof Merge 2, file: mProf2.yaml }
+  - uid: sGlobalLua
+    type:
+      script: lua
+    name: Global Lua
+    file: sGlobalLua.lua
+  - uid: sGlobalJs
+    type:
+      script: javascript
+    name: Global JS
+    file: sGlobalJs.js
+  - uid: sProfLua
+    type:
+      script: lua
+    name: Prof Lua
+    file: sProfLua.lua
+  - uid: sProfJs
+    type:
+      script: javascript
+    name: Prof JS
+    file: sProfJs.js
+"#,
+    )
+    .unwrap();
+
+    for (name, content) in [
+        (
+            "Rnyan1.yaml",
+            "proxies:\n  - { name: sg, type: ss, server: 3.3.3.3, port: 443, cipher: aes-128-gcm, password: z }\nrules:\n  - MATCH,DIRECT\n",
+        ),
+        ("Lnyan2.yaml", "proxies: []\nrules:\n  - MATCH,DIRECT\n"),
+        ("mGlobal.yaml", "profile:\n  store-selected: true\n"),
+        ("mProf1.yaml", "prepend-rules:\n  - DOMAIN,p1.nyan,DIRECT\n"),
+        ("mProf2.yaml", "prepend-rules:\n  - DOMAIN,p2.nyan,DIRECT\n"),
+        ("sGlobalLua.lua", "function main(c) return c end\n"),
+        (
+            "sGlobalJs.js",
+            "function main(config) {\n  config['ipv6'] = true;\n  return config;\n}\n",
+        ),
+        ("sProfLua.lua", "function main(c) return c end\n"),
+        (
+            "sProfJs.js",
+            "function main(config) {\n  config['log-level'] = 'debug';\n  return config;\n}\n",
+        ),
+    ] {
+        std::fs::write(profiles.join(name), content).unwrap();
+    }
+
+    std::fs::write(
+        dir.join("nyanpasu-config.yaml"),
+        format!(
+            r##"language: zh
+theme_mode: light
+theme_setting:
+  primary_color: "#FF6699"
+verge_mixed_port: {mixed_port}
+tun_stack: gvisor
+enable_tun_mode: true
+system_proxy_bypass: "localhost,127.0.0.1"
+enable_proxy_guard: true
+proxy_guard_duration: 20
+auto_close_connection: true
+default_latency_test: https://www.gstatic.com/generate_204
+hotkeys:
+  - open_or_close_dashboard,Ctrl+Shift+N
+  - toggle_tun_mode,Ctrl+Alt+N
+  - clash_mode_global,Alt+G
+clash_core: clash-rs
+enable_random_port: true
+"##
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("clash-guard-overrides.yaml"),
+        "mixed-port: 1\nallow-lan: true\nipv6: true\nlog-level: info\nunified-delay: true\ndns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn nyanpasu_v1_plan_and_apply_handles_chains_lua_warning_and_tun_stack() {
+    let src = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let port = free_port();
+    write_nyanpasu_v1_fixture(src.path(), port);
+    let before = snapshot_of_cvr_dir(src.path());
+
+    let mut handle = spawn(data.path(), false);
+    let bus = handle.bus().clone();
+    let plan = bus
+        .plan_client_import(ImportClient::ClashNyanpasu, Some(src.path().to_path_buf()))
+        .await
+        .expect("nyanpasu v1 plan");
+
+    assert_eq!(plan.client, ImportClient::ClashNyanpasu);
+    assert_eq!(before, snapshot_of_cvr_dir(src.path()));
+    assert_eq!(plan.available_parts(), ClientImportPart::ALL.to_vec());
+
+    // Profiles & per-profile chains
+    assert_eq!(plan.profiles.len(), 2);
+    let sub = &plan.profiles[0];
+    assert_eq!(sub.name, "Nyan Sub");
+    assert!(sub.current);
+    let prof_merge = sub.merge_yaml.as_deref().expect("combined profile merge");
+    assert!(prof_merge.find("p2.nyan").unwrap() < prof_merge.find("p1.nyan").unwrap());
+    assert!(sub.script.as_deref().unwrap().contains("debug"));
+
+    // Global chain
+    assert!(
+        plan.global_merge
+            .as_deref()
+            .unwrap()
+            .contains("store-selected")
+    );
+    assert!(plan.global_script.as_deref().unwrap().contains("ipv6"));
+
+    // Lua scripts emit IncompatibleScript
+    assert!(plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::IncompatibleScript { name, reason }
+            if name == "Global Lua" && reason.contains("Lua")
+    )));
+    assert!(plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::IncompatibleScript { name, reason }
+            if name == "Prof Lua" && reason.contains("Lua")
+    )));
+    assert!(plan.notes.contains(&ClientImportNote::OverridesCombined {
+        target: "Nyan Sub".into(),
+        count: 2,
+    }));
+
+    // Network & Preferences
+    let net = plan.network.as_ref().expect("network");
+    assert_eq!(net.mixed_port, port);
+    assert_eq!(net.tun.stack, "gvisor");
+    assert!(net.allow_lan && net.ipv6);
+    assert_eq!(net.system_proxy_bypass, ["localhost", "127.0.0.1"]);
+    assert_eq!(net.sysproxy_guard_interval_secs, 20);
+
+    let prefs = plan.preferences.as_ref().expect("prefs");
+    assert_eq!(prefs.locale.as_deref(), Some("zh-CN"));
+    assert_eq!(prefs.theme_mode.as_deref(), Some("light"));
+    assert_eq!(prefs.theme_seed_color, Some(0xFFFF_6699));
+    let hotkeys = prefs.hotkeys.as_ref().expect("hotkeys");
+    assert!(hotkeys.enabled);
+    assert_eq!(hotkeys.toggle_window.as_deref(), Some("Ctrl+Shift+N"));
+    assert_eq!(hotkeys.toggle_tun.as_deref(), Some("Ctrl+Alt+N"));
+    assert!(plan.notes.contains(&ClientImportNote::UnmappedHotkey(
+        "clash_mode_global,Alt+G".into()
+    )));
+    assert!(plan.notes.contains(&ClientImportNote::SettingsIgnored(vec![
+        "clash_core".into(),
+        "enable_random_port".into(),
+    ])));
+
+    // Coordinator apply & backup slug
+    let report = bus
+        .apply_client_import(plan, ClientImportPart::ALL.into_iter().collect())
+        .await
+        .expect("apply nyanpasu v1");
+    assert_eq!(report.client, ImportClient::ClashNyanpasu);
+    assert_eq!(report.failed, Vec::new());
+    assert!(
+        report
+            .backup_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("import-clash-nyanpasu-"))
+    );
+
+    let settings = handle.snapshot().settings.syncable.clone();
+    assert_eq!(settings.profiles.len(), 2);
+    assert_eq!(settings.tun.stack, "gvisor");
+    assert!(settings.global_merge_enabled && settings.global_script_enabled);
+    assert!(!settings.tun_enabled);
+
+    // Re-plan skips existing profiles
+    let again = bus
+        .plan_client_import(ImportClient::ClashNyanpasu, Some(src.path().to_path_buf()))
+        .await
+        .unwrap();
+    assert!(again.profiles.is_empty());
+
+    handle.shutdown().await.unwrap();
+}
+
+// -------------------------------------------------------------------------------------------
+// Clash Nyanpasu v2.0+ (`application.yaml` + `clash-config.yaml` + modular `profiles.yaml`)
+
+fn write_nyanpasu_v2_fixture(dir: &Path, mixed_port: u16) {
+    let profiles = dir.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        dir.join("profiles.yaml"),
+        r#"current: cfgRemote
+global_transforms:
+  - tOverlay1
+  - tOverlay2
+  - tLuaGlobal
+  - tJsGlobal
+items:
+  - uid: cfgRemote
+    name: Nyan V2 Sub
+    desc: Primary subscription
+    type: config
+    config:
+      type: file
+      transforms:
+        - tProfOverlay
+        - tProfJs
+      source:
+        type: remote
+        file: remote.yaml
+        updated_at: 1740000000
+        url: https://v2.nyan.example.com/sub
+        option:
+          user_agent: nyanpasu/2.0.1
+          self_proxy: true
+          update_interval_minutes: 360
+        subscription:
+          upload: 100
+          download: 200
+          total: 5000
+          expire: 1900000000
+  - uid: cfgLocalManaged
+    name: Managed Local
+    type: config
+    config:
+      type: file
+      source:
+        type: local
+        binding:
+          type: managed
+          file: managed.yaml
+          updated_at: 1740000100
+  - uid: cfgLocalExternal
+    name: External Local
+    type: config
+    config:
+      type: file
+      source:
+        type: local
+        binding:
+          type: external
+          file: external.yaml
+          target: "C:\\external\\profile.yaml"
+          mode: mirror
+  - uid: cfgComposition
+    name: Composed Profile
+    type: config
+    config:
+      type: composition
+      base: cfgRemote
+      extend_proxies_from:
+        - cfgLocalManaged
+  - uid: tOverlay1
+    name: Global Overlay 1
+    type: transform
+    transform:
+      type: overlay
+      source:
+        type: local
+        binding:
+          type: managed
+          file: overlay1.yaml
+  - uid: tOverlay2
+    name: Global Overlay 2
+    type: transform
+    transform:
+      type: overlay
+      source:
+        type: local
+        binding:
+          type: managed
+          file: overlay2.yaml
+  - uid: tLuaGlobal
+    name: V2 Lua Transform
+    type: transform
+    transform:
+      type: script
+      runtime: lua
+      source:
+        type: local
+        binding:
+          type: managed
+          file: global.lua
+  - uid: tJsGlobal
+    name: V2 JS Transform
+    type: transform
+    transform:
+      type: script
+      runtime: javascript
+      source:
+        type: local
+        binding:
+          type: managed
+          file: global.js
+  - uid: tProfOverlay
+    name: Profile Overlay
+    type: transform
+    transform:
+      type: overlay
+      source:
+        type: local
+        binding:
+          type: managed
+          file: prof_overlay.yaml
+  - uid: tProfJs
+    name: Profile JS
+    type: transform
+    transform:
+      type: script
+      runtime: javascript
+      source:
+        type: local
+        binding:
+          type: managed
+          file: prof.js
+"#,
+    )
+    .unwrap();
+
+    for (name, content) in [
+        (
+            "remote.yaml",
+            "proxies:\n  - { name: us, type: ss, server: 4.4.4.4, port: 443, cipher: aes-128-gcm, password: w }\nrules:\n  - MATCH,DIRECT\n",
+        ),
+        (
+            "managed.yaml",
+            "proxies: []\nrules:\n  - DOMAIN,managed.local,DIRECT\n",
+        ),
+        (
+            "external.yaml",
+            "proxies: []\nrules:\n  - DOMAIN,external.local,DIRECT\n",
+        ),
+        ("overlay1.yaml", "prepend-rules:\n  - DOMAIN,g1.v2,DIRECT\n"),
+        ("overlay2.yaml", "prepend-rules:\n  - DOMAIN,g2.v2,DIRECT\n"),
+        ("global.lua", "function main(c) return c end\n"),
+        (
+            "global.js",
+            "function main(config) {\n  config['unified-delay'] = true;\n  return config;\n}\n",
+        ),
+        (
+            "prof_overlay.yaml",
+            "append-rules:\n  - DOMAIN,prof.v2,PROXY\n",
+        ),
+        (
+            "prof.js",
+            "function main(config) {\n  config['mode'] = 'rule';\n  return config;\n}\n",
+        ),
+    ] {
+        std::fs::write(profiles.join(name), content).unwrap();
+    }
+
+    std::fs::write(
+        dir.join("application.yaml"),
+        r#"language: en-US
+theme_mode: dark
+theme_color: "rgb(24, 103, 192)"
+system_proxy_bypass: "localhost;*.local"
+enable_proxy_guard: true
+proxy_guard_interval: 30
+default_latency_test: https://cp.cloudflare.com/generate_204
+default_latency_timeout_ms: 3500
+hotkeys:
+  - open_or_close_dashboard,CmdOrControl+Shift+Y
+  - toggle_system_proxy,Alt+S
+  - toggle_transparent_proxy,Alt+T
+enable_service_mode: true
+core: mihomo
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        dir.join("clash-config.yaml"),
+        format!(
+            r#"mixed_port:
+  kind: fixed
+  start_port: {mixed_port}
+enable_tun_mode: true
+tun_stack: mips
+tun:
+  auto-route:
+    type: nyanpasu
+    value: false
+  mtu: 1500
+overrides:
+  log-level: warning
+  allow-lan: true
+  ipv6:
+    type: nyanpasu
+    value: true
+  unified-delay:
+    type: nyanpasu
+    value: true
+break_connection:
+  on_proxy_change: proxy_group
+  on_profile_change: all
+dns_control: nyanpasu
+dns:
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://doh.pub/dns-query
+hosts_control: nyanpasu
+hosts:
+  v2.lan: 192.168.2.2
+"#
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn nyanpasu_v2_plan_and_apply_handles_modular_profiles_transforms_and_clash_config() {
+    let src = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let port = free_port();
+    write_nyanpasu_v2_fixture(src.path(), port);
+    let before = snapshot_of_cvr_dir(src.path());
+
+    let mut handle = spawn(data.path(), false);
+    let bus = handle.bus().clone();
+    let default_stack = handle.snapshot().settings.syncable.tun.stack.clone();
+
+    let plan = bus
+        .plan_client_import(ImportClient::ClashNyanpasu, Some(src.path().to_path_buf()))
+        .await
+        .expect("nyanpasu v2 plan");
+
+    assert_eq!(plan.client, ImportClient::ClashNyanpasu);
+    assert_eq!(before, snapshot_of_cvr_dir(src.path()));
+    assert_eq!(plan.available_parts(), ClientImportPart::ALL.to_vec());
+
+    // Profiles (remote + managed local + external local; composition skipped with PartialMapping)
+    let names: Vec<&str> = plan.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Nyan V2 Sub", "Managed Local", "External Local"]);
+    let sub = &plan.profiles[0];
+    assert!(sub.current);
+    assert_eq!(
+        sub.source,
+        ProfileSource::Remote {
+            url: "https://v2.nyan.example.com/sub".into(),
+            update_interval_mins: Some(360),
+            use_proxy: true,
+            user_agent: Some("nyanpasu/2.0.1".into()),
+            timeout_secs: None,
+        }
+    );
+    assert_eq!(sub.updated_at_unix_secs, Some(1_740_000_000));
+    assert_eq!(sub.usage, Some((100, 200, Some(5000), Some(1_900_000_000))));
+    assert!(sub.merge_yaml.as_deref().unwrap().contains("prof.v2"));
+    assert!(sub.script.as_deref().unwrap().contains("'rule'"));
+
+    // Global transforms combined + Lua warning
+    let global_merge = plan.global_merge.as_deref().expect("global merge");
+    assert!(global_merge.find("g2.v2").unwrap() < global_merge.find("g1.v2").unwrap());
+    assert!(
+        plan.global_script
+            .as_deref()
+            .unwrap()
+            .contains("unified-delay")
+    );
+    assert!(plan.notes.contains(&ClientImportNote::OverridesCombined {
+        target: "Global".into(),
+        count: 2,
+    }));
+    assert!(plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::IncompatibleScript { name, .. } if name == "V2 Lua Transform"
+    )));
+    assert!(plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::PartialMapping { detail } if detail.contains("Composed Profile")
+    )));
+
+    // DNS & Hosts controlled by nyanpasu
+    let dns = plan.dns.as_ref().expect("dns");
+    assert!(dns.enabled);
+    assert!(dns.raw_yaml.contains("doh.pub"));
+    assert!(dns.raw_yaml.contains("v2.lan"));
+
+    // Network: fixed port, manageable bools, unsupported `mips` stack kept at default
+    let net = plan.network.as_ref().expect("network");
+    assert_eq!(net.mixed_port, port);
+    assert!(net.allow_lan && net.ipv6);
+    assert_eq!(net.system_proxy_bypass, ["localhost", "*.local"]);
+    assert!(net.sysproxy_guard_enabled);
+    assert_eq!(net.sysproxy_guard_interval_secs, 30);
+    assert_eq!(net.tun.stack, default_stack);
+    assert!(!net.tun.auto_route);
+    assert_eq!(net.tun.mtu, 1500);
+    assert!(plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::PartialMapping { detail } if detail.contains("mips")
+    )));
+    assert!(plan.notes.contains(&ClientImportNote::SwitchesSkipped));
+
+    // Preferences: rgb() theme_color, break_connection, default_latency_timeout_ms, hotkeys
+    let prefs = plan.preferences.as_ref().expect("prefs");
+    assert_eq!(prefs.locale.as_deref(), Some("en-US"));
+    assert_eq!(prefs.theme_mode.as_deref(), Some("dark"));
+    assert_eq!(prefs.theme_seed_color, Some(0xFF18_67C0));
+    let hotkeys = prefs.hotkeys.as_ref().expect("hotkeys");
+    assert!(hotkeys.enabled);
+    assert_eq!(hotkeys.toggle_window.as_deref(), Some("Ctrl+Shift+Y"));
+    assert_eq!(hotkeys.toggle_system_proxy.as_deref(), Some("Alt+S"));
+    assert!(plan.notes.contains(&ClientImportNote::UnmappedHotkey(
+        "toggle_transparent_proxy,Alt+T".into()
+    )));
+    let kernel = prefs.kernel.as_ref().expect("kernel");
+    assert_eq!(kernel.log_level, "warning");
+    assert!(kernel.unified_delay && kernel.auto_close_connections);
+    assert_eq!(kernel.default_delay_test_timeout_ms, 3500);
+    assert!(plan.notes.contains(&ClientImportNote::SettingsIgnored(vec![
+        "enable_service_mode".into(),
+    ])));
+
+    // Coordinator apply
+    let report = bus
+        .apply_client_import(plan, ClientImportPart::ALL.into_iter().collect())
+        .await
+        .expect("apply nyanpasu v2");
+    assert_eq!(report.failed, Vec::new());
+    assert_eq!(report.applied, ClientImportPart::ALL.to_vec());
+
+    let applied = handle.snapshot().settings.syncable.clone();
+    assert_eq!(applied.profiles.len(), 3);
+    assert_eq!(applied.mixed_port, port);
+    assert_eq!(applied.theme_seed_color, Some(0xFF18_67C0));
+    assert_eq!(applied.default_delay_test_timeout_ms, 3500);
+    assert!(applied.dns.enabled && applied.dns.raw_yaml.contains("v2.lan"));
+
+    // Re-plan skips all 3 existing profiles
+    let again = bus
+        .plan_client_import(ImportClient::ClashNyanpasu, Some(src.path().to_path_buf()))
+        .await
+        .unwrap();
+    assert!(again.profiles.is_empty());
+    for name in ["Nyan V2 Sub", "Managed Local", "External Local"] {
+        assert!(
+            again
+                .notes
+                .contains(&ClientImportNote::ProfileAlreadyPresent { name: name.into() })
+        );
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+// -------------------------------------------------------------------------------------------
+// Malformed files, portable/nested directory resolution, and legacy v1 fallback
+
+#[tokio::test]
+async fn verge_and_nyanpasu_bad_files_and_portable_layouts_are_handled_gracefully() {
+    let empty = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut handle = spawn(data.path(), false);
+    let bus = handle.bus().clone();
+
+    for client in [ImportClient::ClashVerge, ImportClient::ClashNyanpasu] {
+        let err = bus
+            .plan_client_import(client, Some(empty.path().to_path_buf()))
+            .await
+            .expect_err("empty dir rejected");
+        assert!(
+            matches!(err, CoreError::InvalidInput(_)),
+            "{client:?}: {err}"
+        );
+    }
+
+    // Portable Clash Verge under `.config/clash-verge` with corrupt `verge.yaml` + valid profile
+    let portable_verge = tempfile::tempdir().unwrap();
+    let nested_verge = portable_verge.path().join(".config").join("clash-verge");
+    std::fs::create_dir_all(nested_verge.join("profiles")).unwrap();
+    std::fs::write(nested_verge.join("verge.yaml"), "theme_mode: [broken\n").unwrap();
+    std::fs::write(
+        nested_verge.join("profiles.yaml"),
+        "items:\n  - { uid: L1, type: local, name: Good Local, file: L1.yaml }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested_verge.join("profiles").join("L1.yaml"),
+        "proxies: []\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+
+    let verge_plan = bus
+        .plan_client_import(
+            ImportClient::ClashVerge,
+            Some(portable_verge.path().to_path_buf()),
+        )
+        .await
+        .expect("portable verge resolves");
+    assert_eq!(verge_plan.profiles.len(), 1);
+    assert!(verge_plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::Unparsable { file, .. } if file == "verge.yaml"
+    )));
+
+    // Nested Nyanpasu under `config/` with corrupt `profiles.yaml` + valid `application.yaml`
+    let nested_nyan_root = tempfile::tempdir().unwrap();
+    let nested_nyan = nested_nyan_root.path().join("config");
+    std::fs::create_dir_all(&nested_nyan).unwrap();
+    std::fs::write(nested_nyan.join("profiles.yaml"), "items: [unclosed\n").unwrap();
+    std::fs::write(
+        nested_nyan.join("application.yaml"),
+        "language: en\ntheme_mode: dark\n",
+    )
+    .unwrap();
+
+    let nyan_plan = bus
+        .plan_client_import(
+            ImportClient::ClashNyanpasu,
+            Some(nested_nyan_root.path().to_path_buf()),
+        )
+        .await
+        .expect("nested nyanpasu resolves");
+    assert!(nyan_plan.profiles.is_empty());
+    assert_eq!(
+        nyan_plan
+            .preferences
+            .as_ref()
+            .and_then(|p| p.theme_mode.as_deref()),
+        Some("dark")
+    );
+    assert!(nyan_plan.notes.iter().any(|note| matches!(
+        note,
+        ClientImportNote::Unparsable { file, .. } if file == "profiles.yaml"
+    )));
+
+    // Pre-1.6 Nyanpasu layout (`verge.yaml` + `config.yaml` + `profiles.yaml`)
+    let legacy_nyan = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(legacy_nyan.path().join("profiles")).unwrap();
+    std::fs::write(
+        legacy_nyan.path().join("verge.yaml"),
+        "language: en\ntheme_mode: light\nhotkeys:\n  - open_dashboard,Ctrl+Shift+L\n",
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_nyan.path().join("config.yaml"),
+        "allow-lan: true\nlog-level: info\n",
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_nyan.path().join("profiles.yaml"),
+        "items:\n  - { uid: Llegacy, type: local, name: Legacy Nyan, file: Llegacy.yaml }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        legacy_nyan.path().join("profiles").join("Llegacy.yaml"),
+        "proxies: []\nrules:\n  - DOMAIN,legacy.nyan,DIRECT\n",
+    )
+    .unwrap();
+
+    let legacy_plan = bus
+        .plan_client_import(
+            ImportClient::ClashNyanpasu,
+            Some(legacy_nyan.path().to_path_buf()),
+        )
+        .await
+        .expect("legacy nyanpasu plan");
+    assert_eq!(legacy_plan.profiles.len(), 1);
+    assert_eq!(
+        legacy_plan
+            .preferences
+            .as_ref()
+            .and_then(|p| p.hotkeys.as_ref())
+            .and_then(|h| h.toggle_window.as_deref()),
+        Some("Ctrl+Shift+L")
+    );
+
+    handle.shutdown().await.unwrap();
+}
