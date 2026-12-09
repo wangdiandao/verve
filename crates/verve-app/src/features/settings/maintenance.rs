@@ -36,7 +36,7 @@ use super::{
     editorial_text_field, setting_action_item, setting_choice_tile, setting_content_item,
     setting_switch_tile, tonal_banner, validation_error_pill,
 };
-use crate::shell::nav::symbol_icon;
+use crate::shell::nav::{github_icon, symbol_icon};
 use crate::shell::{ConfirmDialogSpec, SideSheetSpec, open_update_dialog};
 
 const LOG_RETENTION_PRESETS: [u32; 5] = [0, 3, 7, 14, 30];
@@ -2095,7 +2095,7 @@ impl SettingsView {
             rust_i18n::t!("settings.maintenance.about.repo_short").into_owned(),
         )
         .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::CODE))
+        .leading_icon(github_icon())
         .trailing_icon(symbol_icon(Symbol::OPEN_IN_NEW))
         .on_activate(move |_, _| {
             if let Err(err) = open_path_or_url_in_os(DEFAULT_GITHUB_REPO_URL) {
