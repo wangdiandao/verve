@@ -4,10 +4,13 @@
 //! Display/Headline live throughput directly on `surface`, and generous `108px`
 //! borderless Wavy Activity Horizon.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px,
+    Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled, Window, canvas,
+    div, px,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt as _;
@@ -27,11 +30,34 @@ use crate::shell::nav::symbol_icon;
 use crate::shell::resolve_health_indicator;
 
 use super::{
-    OverviewSnapshot, OverviewView, format_exit_ip_summary, format_kernel_uptime,
-    split_throughput_value_unit, style_editorial_chip,
+    OverviewSnapshot, OverviewView, format_exit_ip_compact, format_exit_ip_details,
+    format_exit_ip_summary, format_kernel_uptime, split_throughput_value_unit,
+    style_editorial_chip,
 };
 
 const THROUGHPUT_UNITS: [&str; 6] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s"];
+const OVERVIEW_CANVAS_MAX_WIDTH_PX: f32 = 840.0;
+const OVERVIEW_CANVAS_HORIZONTAL_PADDING_PX: f32 = 56.0;
+const EXIT_IP_DEFAULT_LEADING_WIDTH_PX: f32 = 456.0;
+const EXIT_IP_ROW_GAP_PX: f32 = 12.0;
+const EXIT_IP_CHIP_FIXED_OVERHEAD_PX: f32 = 132.0;
+const EXIT_IP_PRIMARY_MIN_WIDTH_PX: f32 = 64.0;
+const EXIT_IP_PRIMARY_MAX_WIDTH_PX: f32 = 280.0;
+const STATUS_LEADING_WIDTH_BUCKET_PX: f32 = 8.0;
+
+/// Computes the maximum pixel width for the Exit IP chip's primary (`IP · location`) label so the
+/// chip fits alongside the leading status group on one horizontal row across desktop and narrow
+/// windows without squeezing or wrapping the service status pill.
+fn exit_ip_primary_max_width(
+    viewport_width: gpui::Pixels,
+    measured_leading_width: Option<f32>,
+) -> gpui::Pixels {
+    let canvas_inner = f32::from(viewport_width).min(OVERVIEW_CANVAS_MAX_WIDTH_PX)
+        - OVERVIEW_CANVAS_HORIZONTAL_PADDING_PX;
+    let leading = measured_leading_width.unwrap_or(EXIT_IP_DEFAULT_LEADING_WIDTH_PX);
+    let available = canvas_inner - leading - EXIT_IP_ROW_GAP_PX - EXIT_IP_CHIP_FIXED_OVERHEAD_PX;
+    px(available.clamp(EXIT_IP_PRIMARY_MIN_WIDTH_PX, EXIT_IP_PRIMARY_MAX_WIDTH_PX))
+}
 
 fn format_prefixed_bytes(prefix: &str, bytes: u64) -> String {
     let mut out = String::with_capacity(prefix.len() + 12);
@@ -194,35 +220,79 @@ impl OverviewView {
             }
         };
 
-        let status_leading = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(10.0))
-            .child(hero_emblem)
-            .child(Text::label_medium(metadata_line).color(ColorRole::OnSurfaceVariant))
-            .child(
-                TonalPill::new(service_label)
-                    .tone(service_tone)
-                    .leading_dot(true),
-            );
+        let measured_leading_width = window
+            .use_keyed_state("overview-status-leading-width", cx, |_, _| {
+                Rc::new(Cell::new(None::<f32>))
+            })
+            .read(cx)
+            .clone();
+        let leading_measure_ref = Rc::clone(&measured_leading_width);
+        let leading_has_exit_ip = self.exit_ip.is_some();
+        let leading_measure = canvas(
+            move |bounds, window, _| {
+                let raw_width = f32::from(bounds.size.width);
+                if raw_width > 0.0 {
+                    // Quantize upwards into 8px buckets so 1Hz uptime/RAM kerning jitter never
+                    // triggers spurious re-layouts while still reacting immediately to locale or
+                    // service-pill changes.
+                    let bucketed = (raw_width / STATUS_LEADING_WIDTH_BUCKET_PX).ceil()
+                        * STATUS_LEADING_WIDTH_BUCKET_PX;
+                    let changed = leading_measure_ref
+                        .get()
+                        .is_none_or(|prev| (prev - bucketed).abs() >= 1.0);
+                    leading_measure_ref.set(Some(bucketed));
+                    if changed && leading_has_exit_ip {
+                        window.refresh();
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
 
-        let exit_ip_chip = self.render_exit_ip_chip(tokens, cx);
+        let status_leading = {
+            let group = div()
+                .id("overview-status-leading")
+                .relative()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(leading_measure)
+                .child(hero_emblem)
+                .child(Text::label_medium(metadata_line).color(ColorRole::OnSurfaceVariant))
+                .child(
+                    TonalPill::new(service_label)
+                        .tone(service_tone)
+                        .leading_dot(true),
+                );
+            #[cfg(any(test, feature = "test-support"))]
+            let group = group.test_support();
+            group
+        };
 
-        let top_status_strip = div()
-            .id("overview-status-bar")
-            .w_full()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(status_leading)
-            .child(exit_ip_chip);
+        let exit_ip_primary_max_w =
+            exit_ip_primary_max_width(window.viewport_size().width, measured_leading_width.get());
+        let exit_ip_chip = self.render_exit_ip_chip(tokens, exit_ip_primary_max_w, cx);
+
+        let top_status_strip = {
+            let strip = div()
+                .id("overview-status-bar")
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(status_leading)
+                .child(exit_ip_chip);
+            #[cfg(any(test, feature = "test-support"))]
+            let strip = strip.test_support();
+            strip
+        };
 
         let (down_val, down_unit) = animated_throughput_value_unit(
             "overview-hero-down-bps",
@@ -380,22 +450,29 @@ impl OverviewView {
     fn render_exit_ip_chip(
         &self,
         tokens: &ThemeTokens,
+        primary_max_width: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let exit_view = cx.weak_entity();
         let refresh_tip = rust_i18n::t!("overview.status_bar.exit_ip_refresh").into_owned();
 
-        let (label, tone, tooltip_text) = if self.exit_ip_loading {
+        enum ExitIpTooltip {
+            Plain(String),
+            Rich { title: String, body: String },
+        }
+
+        let mut custom_content = None;
+        let (label, tone, tooltip) = if self.exit_ip_loading {
             (
                 rust_i18n::t!("overview.status_bar.exit_ip_checking").into_owned(),
                 SemanticTone::Default,
-                refresh_tip,
+                ExitIpTooltip::Plain(refresh_tip),
             )
         } else if let Some(err) = self.exit_ip_error.as_deref() {
             (
                 rust_i18n::t!("overview.status_bar.exit_ip_failed").into_owned(),
                 SemanticTone::Danger,
-                err.to_owned(),
+                ExitIpTooltip::Plain(err.to_owned()),
             )
         } else if let Some(info) = &self.exit_ip {
             let route = if info.via_proxy {
@@ -403,16 +480,36 @@ impl OverviewView {
             } else {
                 rust_i18n::t!("overview.status_bar.exit_ip_direct").into_owned()
             };
+            let compact = format_exit_ip_compact(info);
+            let accessible_label = format!("{} · {route}", format_exit_ip_summary(info));
+            let title = format!("{} · {route}", info.ip.trim());
+            let body = match format_exit_ip_details(info) {
+                Some(details) => format!("{details}\n{refresh_tip}"),
+                None => refresh_tip,
+            };
+            custom_content = Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .min_w_0()
+                    .child(Text::label_large(compact).truncate(primary_max_width))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(Text::label_large(format!(" · {route}"))),
+                    ),
+            );
             (
-                format!("{} · {route}", format_exit_ip_summary(info)),
+                accessible_label,
                 SemanticTone::Default,
-                refresh_tip,
+                ExitIpTooltip::Rich { title, body },
             )
         } else {
             (
                 rust_i18n::t!("overview.status_bar.exit_ip").into_owned(),
                 SemanticTone::Default,
-                refresh_tip,
+                ExitIpTooltip::Plain(refresh_tip),
             )
         };
 
@@ -453,6 +550,10 @@ impl OverviewView {
             });
         });
 
+        if let Some(content) = custom_content {
+            chip = chip.content(content);
+        }
+
         if self.exit_ip_loading {
             chip = chip.leading_icon(
                 MorphLoader::new(
@@ -467,20 +568,49 @@ impl OverviewView {
             chip = chip.leading_icon(symbol_icon(Symbol::MY_LOCATION).size(px(16.0)));
         }
 
-        div()
+        let tooltip_el = match tooltip {
+            ExitIpTooltip::Plain(text) => Tooltip::plain("overview-exit-ip-tooltip", chip, text),
+            ExitIpTooltip::Rich { title, body } => {
+                Tooltip::rich("overview-exit-ip-tooltip", chip, title, body)
+            }
+        };
+
+        let section = div()
             .id("overview-exit-ip-section")
             .flex_none()
-            .child(Tooltip::plain(
-                "overview-exit-ip-tooltip",
-                chip,
-                tooltip_text,
-            ))
+            .child(tooltip_el);
+        #[cfg(any(test, feature = "test-support"))]
+        let section = section.test_support();
+        section
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_ip_primary_max_width_scales_within_bounds() {
+        assert_eq!(
+            exit_ip_primary_max_width(px(1080.0), Some(384.0)),
+            px(256.0)
+        );
+        assert_eq!(
+            exit_ip_primary_max_width(px(1920.0), Some(384.0)),
+            px(256.0)
+        );
+        assert_eq!(
+            exit_ip_primary_max_width(px(1080.0), Some(320.0)),
+            px(280.0)
+        );
+        assert_eq!(
+            exit_ip_primary_max_width(px(1080.0), Some(456.0)),
+            px(184.0)
+        );
+        assert_eq!(exit_ip_primary_max_width(px(760.0), Some(456.0)), px(104.0));
+        assert_eq!(exit_ip_primary_max_width(px(500.0), Some(456.0)), px(64.0));
+        assert_eq!(exit_ip_primary_max_width(px(1080.0), None), px(184.0));
+    }
 
     #[test]
     fn decomposed_throughput_matches_standard_formatter_across_units() {

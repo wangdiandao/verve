@@ -154,7 +154,7 @@ pub(super) struct OverviewSnapshot<'a> {
     pub(super) now_unix_secs: i64,
 }
 
-/// Formats a compact human-readable exit IP summary combining IP, country/city, and ISP.
+/// Formats a full human-readable exit IP summary combining IP, country/city, and ISP.
 #[must_use]
 pub fn format_exit_ip_summary(info: &ExitIpInfo) -> String {
     let mut meta_parts: Vec<&str> = Vec::new();
@@ -186,6 +186,66 @@ pub fn format_exit_ip_summary(info: &ExitIpInfo) -> String {
     } else {
         format!("{} ({})", info.ip, meta_parts.join(" · "))
     }
+}
+
+/// Formats a compact inline exit IP label (`IP · Country · City`, omitting verbose ISP/ASN)
+/// so the Overview top status bar stays on a single row.
+#[must_use]
+pub fn format_exit_ip_compact(info: &ExitIpInfo) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    let ip = info.ip.trim();
+    if !ip.is_empty() {
+        parts.push(ip);
+    }
+    if let Some(country) = info
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(country);
+    }
+    if let Some(city) = info
+        .city
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && parts
+            .last()
+            .is_none_or(|prev| !prev.eq_ignore_ascii_case(city))
+    {
+        parts.push(city);
+    }
+    parts.join(" · ")
+}
+
+/// Formats full exit IP geolocation and network metadata (`Country · Region · City · ISP · ASN`)
+/// for the rich hover tooltip, deduplicating repeated fields.
+#[must_use]
+pub fn format_exit_ip_details(info: &ExitIpInfo) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    for candidate in [
+        info.country.as_deref(),
+        info.region.as_deref(),
+        info.city.as_deref(),
+        info.isp.as_deref(),
+    ] {
+        if let Some(val) = candidate.map(str::trim).filter(|s| !s.is_empty())
+            && !parts.iter().any(|prev| prev.eq_ignore_ascii_case(val))
+        {
+            parts.push(val);
+        }
+    }
+    if let Some(asn) = info.asn.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let already_in_isp = info
+            .isp
+            .as_deref()
+            .is_some_and(|isp| isp.to_ascii_lowercase().contains(&asn.to_ascii_lowercase()));
+        if !already_in_isp && !parts.iter().any(|prev| prev.eq_ignore_ascii_case(asn)) {
+            parts.push(asn);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Editorial Sanctuary feature view for the Overview dashboard route.
@@ -832,5 +892,56 @@ mod tests {
         assert_eq!(next_proxy_mode(ProxyMode::Rule), ProxyMode::Global);
         assert_eq!(next_proxy_mode(ProxyMode::Global), ProxyMode::Direct);
         assert_eq!(next_proxy_mode(ProxyMode::Direct), ProxyMode::Rule);
+    }
+
+    #[test]
+    fn formats_compact_and_detailed_exit_ip_metadata() {
+        let info = ExitIpInfo {
+            ip: "103.151.173.219".into(),
+            country: Some("Japan".into()),
+            region: Some("Tokyo".into()),
+            city: Some("Tokyo".into()),
+            isp: Some("IKUUU NETWORK LTD".into()),
+            asn: Some("AS13335".into()),
+            via_proxy: true,
+            checked_at_unix_secs: 1_760_000_000,
+        };
+        assert_eq!(
+            format_exit_ip_compact(&info),
+            "103.151.173.219 · Japan · Tokyo"
+        );
+        assert_eq!(
+            format_exit_ip_details(&info).as_deref(),
+            Some("Japan · Tokyo · IKUUU NETWORK LTD · AS13335")
+        );
+
+        let ip_only = ExitIpInfo {
+            ip: "203.0.113.42".into(),
+            country: None,
+            region: None,
+            city: None,
+            isp: None,
+            asn: None,
+            via_proxy: false,
+            checked_at_unix_secs: 1_760_000_000,
+        };
+        assert_eq!(format_exit_ip_compact(&ip_only), "203.0.113.42");
+        assert_eq!(format_exit_ip_details(&ip_only), None);
+
+        let embedded_asn = ExitIpInfo {
+            ip: "1.1.1.1".into(),
+            country: Some("Singapore".into()),
+            region: Some("Singapore".into()),
+            city: Some("Singapore".into()),
+            isp: Some("AS13335 Cloudflare, Inc.".into()),
+            asn: Some("AS13335".into()),
+            via_proxy: true,
+            checked_at_unix_secs: 1_760_000_000,
+        };
+        assert_eq!(format_exit_ip_compact(&embedded_asn), "1.1.1.1 · Singapore");
+        assert_eq!(
+            format_exit_ip_details(&embedded_asn).as_deref(),
+            Some("Singapore · AS13335 Cloudflare, Inc.")
+        );
     }
 }
