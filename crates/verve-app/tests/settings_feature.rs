@@ -1502,7 +1502,7 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
 
     let store_c = store.clone();
     let cmds_c = commands.clone();
-    let opts = cx.update(|cx| window_options_with_size(1100.0, 900.0, cx));
+    let opts = cx.update(|cx| window_options_with_size(1096.0, 728.0, cx));
     let (window, host) = cx.open_material_window(opts, move |window, cx| {
         let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
         let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
@@ -1527,7 +1527,8 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
     });
     let sheet_host = cx.read(|cx| host.read(cx).sheet_host.clone());
 
-    // The Data & Maintenance card exposes the multi-client dropdown trigger and lists all 9 clients.
+    // The Data & Maintenance card exposes the multi-client dropdown trigger and lists all 9 clients
+    // without clipping the 9th item or bottom corners on a standard 1096x728 desktop window.
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
         let trigger = gpui_base::test_support::find(
@@ -1538,8 +1539,33 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
         .expect("settings-client-import-trigger must be observable");
         assert_eq!(trigger.label(), Some("Choose Client"));
 
+        let sibling_btn = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("settings-webdav-open-config"),
+        )
+        .expect("sibling small tonal button must be observable");
+        assert_eq!(
+            trigger.bounds().size.height,
+            sibling_btn.bounds().size.height,
+            "compact menu density must not shrink the trigger button"
+        );
+
         click_observed_element(window, "settings-client-import-trigger", cx);
         let _ = window.draw(cx);
+
+        let menu = gpui_base::test_support::find(window, &[], &ElementId::from("menu"))
+            .expect("client import menu container must be observable");
+        assert!(
+            menu.bounds().size.height <= px(420.0),
+            "compact 9-item menu must stay within Menu's 420px cap, got {:?}",
+            menu.bounds().size.height
+        );
+        assert!(
+            menu.bounds().bottom() <= px(728.0),
+            "open menu must fit inside the 1096x728 window, got {:?}",
+            menu.bounds()
+        );
 
         for client in ImportClient::ALL {
             let item_id = ElementId::from(SharedString::from(format!(
@@ -1549,6 +1575,14 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
             let item = gpui_base::test_support::find(window, &[], &item_id)
                 .unwrap_or_else(|| panic!("menu item for {} must be observable", client.id()));
             assert_eq!(item.label(), Some(client.display_name()));
+            assert!(
+                item.bounds().top() >= menu.bounds().top()
+                    && item.bounds().bottom() <= menu.bounds().bottom() - px(4.0),
+                "menu item `{}` ({:?}) must not clip against menu bounds ({:?})",
+                client.id(),
+                item.bounds(),
+                menu.bounds()
+            );
         }
 
         click_observed_element(window, "settings-client-import-clash-verge-rev", cx);

@@ -10,9 +10,10 @@ use gpui::{
     PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::theme::ColorRole;
+use gpui_material::theme::{ColorRole, CornerRole, Density};
 use gpui_material::{
-    Button, ControlSize, Menu, MenuItem, Scrollbar, SemanticTone, Switch, Text, TextFieldState,
+    Button, ControlSize, Menu, MenuItem, MenuItemStyle, Scrollbar, SemanticTone, Switch, Text,
+    TextFieldState, ThemeScope, material_theme,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
@@ -852,53 +853,69 @@ impl SettingsView {
 
     pub(super) fn render_client_import_row(&self, cx: &mut Context<Self>) -> SegmentedRow {
         let view = cx.weak_entity();
-        let trigger = Button::tonal(
-            "settings-client-import-trigger",
-            rust_i18n::t!("settings.maintenance.client_import.choose_client_btn").into_owned(),
+        let outer_density = material_theme(cx).layout.density;
+        let trigger = ThemeScope::new(
+            Button::tonal(
+                "settings-client-import-trigger",
+                rust_i18n::t!("settings.maintenance.client_import.choose_client_btn").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .leading_icon(symbol_icon(Symbol::MOVE_TO_INBOX))
+            .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
         )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::MOVE_TO_INBOX))
-        .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN));
+        .density(outer_density);
 
-        let menu = Menu::new_with(
-            "settings-client-import-menu",
-            trigger,
-            move |_window, _cx| {
-                let detected_label: SharedString =
-                    rust_i18n::t!("settings.maintenance.client_import.detected_badge")
-                        .into_owned()
-                        .into();
-                ImportClient::ALL
-                    .into_iter()
-                    .map(|client| {
-                        let view = view.clone();
-                        let detected = client.detect_default_dir().is_some();
-                        let item = MenuItem::new(
-                            format!("settings-client-import-{}", client.id()),
-                            client.display_name(),
-                        )
-                        .on_activate(move |window, cx| {
-                            let _ = view.update(cx, |this, cx| {
-                                let _ = this.open_client_import_sheet(client, window, cx);
+        // `gpui_material::Menu` caps its scroll viewport at `min(viewport_h * 0.7, 420px)`.
+        // Rendering the 9-client list under `Density::Compact` (44px rows + 12px editorial
+        // surface padding = 408px) keeps all 9 items and the rounded bottom corners unclipped
+        // on standard desktop windows while still scrolling cleanly on very short viewports.
+        let item_style = MenuItemStyle {
+            shape: Some(CornerRole::Medium.shape()),
+            ..Default::default()
+        };
+        let menu = ThemeScope::new(
+            Menu::new_with(
+                "settings-client-import-menu",
+                trigger,
+                move |_window, _cx| {
+                    let detected_label: SharedString =
+                        rust_i18n::t!("settings.maintenance.client_import.detected_badge")
+                            .into_owned()
+                            .into();
+                    ImportClient::ALL
+                        .into_iter()
+                        .map(|client| {
+                            let view = view.clone();
+                            let detected = client.detect_default_dir().is_some();
+                            let item = MenuItem::new(
+                                format!("settings-client-import-{}", client.id()),
+                                client.display_name(),
+                            )
+                            .appearance(item_style)
+                            .on_activate(move |window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    let _ = this.open_client_import_sheet(client, window, cx);
+                                });
                             });
-                        });
-                        if detected {
-                            let badge_label = detected_label.clone();
-                            item.trailing(move || {
-                                div().flex_none().child(
-                                    TonalPill::new(badge_label.clone())
-                                        .tone(TonalPillTone::Primary),
-                                )
-                            })
-                        } else {
-                            item
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            },
+                            if detected {
+                                let badge_label = detected_label.clone();
+                                item.trailing(move || {
+                                    div().flex_none().child(
+                                        TonalPill::new(badge_label.clone())
+                                            .tone(TonalPillTone::Primary),
+                                    )
+                                })
+                            } else {
+                                item
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .anchor(Anchor::TopRight)
+            .appearance(editorial_menu_style()),
         )
-        .anchor(Anchor::TopRight)
-        .appearance(editorial_menu_style());
+        .density(Density::Compact);
 
         setting_action_row(
             rust_i18n::t!("settings.import_from_client").into_owned(),
