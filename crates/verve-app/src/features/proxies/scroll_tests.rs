@@ -565,3 +565,176 @@ fn horizontal_group_strip_scrolls_with_vertical_wheel_chevrons_and_active_sync(
 
     harness.shutdown();
 }
+
+#[gpui::test]
+fn floating_dock_auto_hides_on_downward_scroll_and_reveals_on_upward_scroll(
+    cx: &mut TestAppContext,
+) {
+    let specs = [
+        ("Group-01-HongKong", 9),
+        ("Group-02-Japan", 9),
+        ("Group-03-Singapore", 9),
+        ("Group-04-Taiwan", 9),
+        ("Group-05-UnitedStates", 9),
+    ];
+    let harness = ProxiesHarness::open(cx, "proxies-dock-scroll-test", &specs);
+    // Initial two draws measure the toolbar footprint so ToolbarScrollState has a non-zero exit limit.
+    harness.draw(cx);
+    harness.draw(cx);
+
+    cx.read(|cx| {
+        assert!(
+            harness.view.read(cx).dock_collapsed_fraction(cx) < 0.05,
+            "dock must start expanded at the top of the list"
+        );
+    });
+
+    // Scroll down past the 40px threshold -> dock collapses (snaps immediately under reduce_motion).
+    cx.update_window(harness.window, |_, _, cx| {
+        harness.view.update(cx, |v, cx| {
+            v.list_scroll.set_offset(point(px(0.0), px(-240.0)));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    harness.draw(cx);
+    harness.draw(cx);
+
+    cx.read(|cx| {
+        assert!(
+            harness.view.read(cx).dock_collapsed_fraction(cx) > 0.95,
+            "scrolling down must hide the FloatingActionDock"
+        );
+    });
+
+    // Scroll back upward -> dock springs back to expanded.
+    cx.update_window(harness.window, |_, _, cx| {
+        harness.view.update(cx, |v, cx| {
+            v.list_scroll.set_offset(point(px(0.0), px(-80.0)));
+            cx.notify();
+        });
+    })
+    .unwrap();
+    harness.draw(cx);
+    harness.draw(cx);
+
+    cx.read(|cx| {
+        assert!(
+            harness.view.read(cx).dock_collapsed_fraction(cx) < 0.05,
+            "scrolling up must reveal the FloatingActionDock again"
+        );
+    });
+
+    harness.shutdown();
+}
+
+#[gpui::test]
+fn group_strip_chevron_scroll_animates_smoothly_cancels_on_manual_scroll_and_settles_idle(
+    cx: &mut TestAppContext,
+) {
+    let specs = [
+        ("Group-01-HongKong-Primary", 4),
+        ("Group-02-Japan-Tokyo-Ultra", 4),
+        ("Group-03-Singapore-Direct", 4),
+        ("Group-04-Taiwan-Taipei", 4),
+        ("Group-05-UnitedStates-West", 4),
+        ("Group-06-UnitedStates-East", 4),
+        ("Group-07-Europe-Frankfurt", 4),
+        ("Group-08-Europe-London", 4),
+        ("Group-09-Streaming-Netflix", 4),
+        ("Group-10-Streaming-YouTube", 4),
+        ("Group-11-Gaming-LowLatency", 4),
+        ("Group-12-Fallback-Final", 2),
+    ];
+    let harness = ProxiesHarness::open(cx, "proxies-strip-spring-test", &specs);
+    harness.draw(cx);
+    harness.draw(cx);
+
+    // Enable expressive motion so chevron stepping drives the keyed spring across frames.
+    cx.update(|cx| cx.set_reduce_motion(false));
+
+    cx.update_window(harness.window, |_, _, cx| {
+        harness.view.update(cx, |v, cx| v.step_group_strip(1, cx));
+    })
+    .unwrap();
+
+    // First frame seeds the spring at 0 and schedules animation frames.
+    harness.draw(cx);
+    assert!(
+        cx.read(|cx| harness.view.read(cx).group_strip_anim.is_some()),
+        "chevron step with reduce_motion = false must start an animated spring"
+    );
+
+    // Advance clock across several frames until the spring settles cleanly to 0fps idle.
+    for _ in 0..40 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        let pending = cx
+            .update_window(harness.window, |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+        if pending == 0 {
+            break;
+        }
+        cx.update_window(harness.window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    let settled_x = cx.read(|cx| {
+        let v = harness.view.read(cx);
+        assert!(
+            v.group_strip_anim.is_none(),
+            "horizontal strip spring must settle cleanly"
+        );
+        f32::from(v.group_strip_scroll.offset().x)
+    });
+    assert!(
+        settled_x < -100.0,
+        "animated chevron step right must settle at a negative horizontal offset (got {settled_x})"
+    );
+    cx.update_window(harness.window, |_, window, cx| {
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "settled strip must consume 0fps idle frames"
+        );
+    })
+    .unwrap();
+
+    // Start another chevron step left, then interrupt immediately with a manual wheel scroll.
+    let strip_center = cx.read(|cx| harness.view.read(cx).group_strip_scroll.bounds().center());
+    cx.update_window(harness.window, |_, _, cx| {
+        harness.view.update(cx, |v, cx| v.step_group_strip(-1, cx));
+    })
+    .unwrap();
+    harness.draw(cx);
+    assert!(cx.read(|cx| harness.view.read(cx).group_strip_anim.is_some()));
+
+    cx.update_window(harness.window, |_, window, cx| {
+        window.dispatch_event(
+            ScrollEvent {
+                position: strip_center,
+                delta: ScrollDelta::Lines(point(0.0, -2.0)),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+    harness.draw(cx);
+
+    cx.read(|cx| {
+        assert!(
+            harness.view.read(cx).group_strip_anim.is_none(),
+            "manual user scroll must immediately cancel any in-flight chevron spring"
+        );
+    });
+
+    harness.shutdown();
+}

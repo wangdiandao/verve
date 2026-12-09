@@ -641,6 +641,187 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     })
     .expect("Direct mode empty state must draw cleanly");
 
+    // 11. Test clickable LatencyBadge probe (stops click propagation so node is NOT selected),
+    //     streamlined FloatingActionDock actions, smooth Collapsible + SearchBar::inline motion,
+    //     and Effects/Fast card tonal crossfade with reduce_motion = false settling to 0fps.
+    snapshots.publish_runtime(|rt_slice| {
+        rt_slice.proxy_mode = ProxyMode::Rule;
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore returns to Rule mode and prior delay test batch settles",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).runtime().proxy_mode == ProxyMode::Rule
+                    && store.read(cx).proxies().delay_testing.is_empty()
+            })
+        },
+    );
+    cx.update(|cx| cx.set_reduce_motion(false));
+    kernel.tested_nodes.lock().unwrap().clear();
+
+    use gpui::{ElementId, Role};
+    use gpui_material::test::{TestQueryExt as _, TestWindowExt as _};
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let elements = window.elements();
+        let has_id = |needle: &'static str| {
+            let target = ElementId::Name(needle.into());
+            elements.iter().any(|el| el.path().contains(&target))
+        };
+
+        // Streamlined FloatingActionDock: keeps global Search, Test All, Refresh, Providers
+        // and omits per-group Sort & Locate (which live on each group header).
+        assert!(has_id("proxies-dock-search"));
+        assert!(has_id("proxies-test-all"));
+        assert!(has_id("proxies-refresh"));
+        assert!(has_id("proxies-providers"));
+        assert!(!has_id("proxies-dock-sort"));
+        assert!(!has_id("proxies-dock-locate"));
+
+        // Click the LatencyBadge on the first unselected node ("hk-01", slot 0-0 since Proxy.now == "jp-01").
+        window.click("proxy-probe-0-0", cx);
+    })
+    .expect("clickable LatencyBadge probe dispatch must succeed");
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "clicking LatencyBadge triggers single-node test_delay without selecting node",
+        |_| {
+            kernel
+                .tested_nodes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "hk-01")
+        },
+    );
+    // Verify click propagation was stopped: Proxy active selection remains "jp-01".
+    let proxy_selected_after_badge_click = cx.read(|cx| {
+        store
+            .read(cx)
+            .proxies()
+            .groups
+            .iter()
+            .find(|g| g.name == "Proxy")
+            .and_then(|g| g.now.clone())
+    });
+    assert_eq!(
+        proxy_selected_after_badge_click.as_deref(),
+        Some("jp-01"),
+        "clicking LatencyBadge must probe without selecting the parent node card"
+    );
+
+    // Smooth open & close of native Collapsible + SearchBar::inline + card tonal crossfade.
+    // Ensure search starts closed (step 7's set_search_query left search_open = true).
+    cx.update_window(window.into(), |_, window, cx| {
+        if view.read(cx).is_search_open() {
+            view.update(cx, |v, cx| v.toggle_search_open(window, cx));
+        }
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    for _ in 0..60 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        let pending = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+        if pending == 0 {
+            break;
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(window.into(), |_, window, cx| {
+        assert!(!view.read(cx).is_search_open());
+        view.update(cx, |v, cx| v.toggle_search_open(window, cx));
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        assert!(
+            !window.find_all_by_role(Role::Search).is_empty(),
+            "SearchBar::inline must render Role::Search when opened"
+        );
+    })
+    .expect("opening SearchBar::inline must draw cleanly");
+
+    for _ in 0..60 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        let pending = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+        if pending == 0 {
+            break;
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(window.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_search_open(window, cx));
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .expect("closing SearchBar::inline must animate cleanly");
+
+    let mut close_frames = 0usize;
+    for _ in 0..60 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(16));
+        let pending = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })
+            .unwrap();
+        if pending == 0 {
+            break;
+        }
+        close_frames += 1;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let found = window.find_all_by_role(Role::Search);
+        let next_pending = window.simulate_next_frame(cx);
+        assert!(
+            found.is_empty(),
+            "SearchBar::inline must unmount after closing Collapsible settles (open={}, close_frames={}, next_pending={}, found={:?})",
+            view.read(cx).is_search_open(),
+            close_frames,
+            next_pending,
+            found.iter().map(|e| e.path()).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            next_pending,
+            0,
+            "ProxiesView must settle to 0fps idle with no pending animation frames"
+        );
+    })
+    .unwrap();
+
     // Restore default locale and shut down cleanly.
     verve_app::i18n::apply_locale("zh-CN");
     cx.update_window(window.into(), |_, window, _| {
