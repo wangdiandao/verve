@@ -11,18 +11,22 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Styled, Subscription, Window, div, px,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, Global, InteractiveElement,
+    IntoElement, KeyBinding, ParentElement, Render, SharedString, Styled, Subscription, Window,
+    div, px,
 };
-use gpui_material::theme::{CornerShape, LogicalEdges};
+use gpui_material::theme::{CornerShape, MotionKind, MotionSpeed};
 use gpui_material::{
     Chip, ChipColors, ChipStateColors, ControlShapes, ControlSize, IconButton, IconButtonVariant,
-    SemanticTone, TextField, TextFieldColorOverrides, TextFieldColors, TextFieldState, Tooltip,
+    SearchBar, SearchStyle, SemanticTone, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ConnectionInfo, LogEntry, RuleEntry, TelemetryKind};
 use verve_core::{ClosedConnectionInfo, DomainKind};
-use verve_ui_kit::{ModeButtonGroup, ModeOption, SharedAxisTransition, ThemeTokens, theme_tokens};
+use verve_ui_kit::{
+    ModeButtonGroup, ModeOption, SharedAxisTransition, ThemeTokens, ToolbarExitDirection,
+    ToolbarScrollBehavior, theme_tokens,
+};
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::shell::ShellHandle;
@@ -94,43 +98,113 @@ pub(crate) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
         .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
-/// Renders a compact borderless pill search input styled for [`verve_ui_kit::FloatingActionDock`].
-pub(crate) fn render_dock_search_pill(
-    id: &'static str,
-    aria_label: String,
-    clear_label: String,
-    state: &Entity<TextFieldState>,
-    width: Pixels,
-    tokens: &ThemeTokens,
-) -> AnyElement {
-    let colors = TextFieldColors {
-        unfocused: TextFieldColorOverrides {
-            container: Some(tokens.surface_container_low),
-            ..Default::default()
-        },
-        focused: TextFieldColorOverrides {
-            container: Some(tokens.surface_container_lowest),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+/// Key context attached to the root [`ActivityView`] container for scoped shortcuts (`Ctrl/Cmd+F`).
+pub const ACTIVITY_KEY_CONTEXT: &str = "VerveActivity";
 
-    div()
-        .w(width)
-        .flex_none()
-        .child(
-            TextField::filled(id, aria_label, state)
-                .show_label(false)
-                .shape(CornerShape::Full)
-                .indicator_width(px(0.0), px(0.0))
-                .colors(colors)
-                .content_padding(LogicalEdges::new(6.0, 12.0, 6.0, 4.0))
-                .leading(symbol_icon(Symbol::SEARCH).size(px(16.0)))
-                .clearable(true)
-                .clear_label(clear_label)
-                .min_height(px(36.0)),
+const ACTIVITY_SEARCH_PREDICATE: &str = "VerveActivity && !HotkeyRecorder";
+
+gpui::actions!(
+    verve_activity,
+    [
+        /// Opens and focuses the active Activity tab's inline search bar (`Ctrl+F` / `Cmd+F`).
+        OpenActivitySearch,
+    ]
+);
+
+struct ActivityShortcutsBound;
+impl Global for ActivityShortcutsBound {}
+
+fn bind_activity_shortcuts(cx: &mut App) {
+    if cx.has_global::<ActivityShortcutsBound>() {
+        return;
+    }
+    cx.set_global(ActivityShortcutsBound);
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut bindings = vec![KeyBinding::new(
+        "ctrl-f",
+        OpenActivitySearch,
+        Some(ACTIVITY_SEARCH_PREDICATE),
+    )];
+
+    #[cfg(target_os = "macos")]
+    bindings.push(KeyBinding::new(
+        "cmd-f",
+        OpenActivitySearch,
+        Some(ACTIVITY_SEARCH_PREDICATE),
+    ));
+
+    cx.bind_keys(bindings);
+}
+
+pub(crate) fn dock_scroll_behavior() -> ToolbarScrollBehavior {
+    ToolbarScrollBehavior {
+        exit_direction: Some(ToolbarExitDirection::Bottom),
+        ..Default::default()
+    }
+}
+
+/// Renders a full-width native [`SearchBar::inline`] inside a smooth two-way [`gpui_base::Collapsible`]
+/// above an Activity data surface, matching the Proxies search experience with `0fps` idle rest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_collapsible_search_bar(
+    id: &'static str,
+    label: String,
+    clear_label: String,
+    open: bool,
+    state: &Entity<TextFieldState>,
+    tokens: &ThemeTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = gpui_material::current_material_theme(window, cx);
+    let spec = theme
+        .motion
+        .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
+    let base_id = ElementId::from(id);
+    let motion = gpui_material::foundation::animate_with_status(
+        (base_id.clone(), "motion"),
+        if open { 1.0 } else { 0.0 },
+        spec,
+        window,
+        cx,
+    );
+
+    let focused = state
+        .read(cx)
+        .presentation()
+        .focus_handle()
+        .is_focused(window);
+    let search_bar = SearchBar::inline(id, label, state)
+        .clear_button(true)
+        .style(SearchStyle {
+            container: Some(if focused {
+                tokens.surface_container_highest
+            } else {
+                tokens.surface_container_high
+            }),
+            ..Default::default()
+        })
+        .leading(
+            div()
+                .text_color(if focused {
+                    tokens.primary
+                } else {
+                    tokens.on_surface_variant
+                })
+                .child(symbol_icon(Symbol::SEARCH).size(px(18.0))),
         )
-        .into_any_element()
+        .input(move |field| field.clear_label(clear_label));
+
+    let mut collapsible = gpui_base::Collapsible::new()
+        .w_full()
+        .flex_none()
+        .open(open)
+        .content(div().w_full().pt(px(10.0)).child(search_bar));
+    if motion.is_running() {
+        collapsible = collapsible.reveal((base_id, "reveal"), motion.value);
+    }
+    collapsible.into_any_element()
 }
 
 /// Renders an icon-only dock button wrapped in a Material 3 Plain [`Tooltip`].
@@ -261,6 +335,7 @@ pub struct ActivityView {
     pub(crate) store: Entity<UiStore>,
     pub(crate) commands: CommandDispatcher,
     pub(crate) shell: ShellHandle,
+    focus_handle: FocusHandle,
     active_tab: ActivityTab,
     tab_transition_dir: i8,
     tab_transition_gen: u64,
@@ -280,6 +355,8 @@ impl ActivityView {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
+        bind_activity_shortcuts(cx);
+        let focus_handle = cx.focus_handle();
         let initial_lease = Some(store.read(cx).acquire_telemetry(TelemetryKind::Connections));
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(
@@ -293,19 +370,58 @@ impl ActivityView {
             }
         });
 
+        let connections_state = connections::ConnectionsTabState::new(cx);
+        let rules_state = rules::RulesTabState::new(cx);
+        let logs_state = logs::LogsTabState::new(cx);
+
         Self {
             store,
             commands,
             shell,
+            focus_handle,
             active_tab: ActivityTab::Connections,
             tab_transition_dir: 0,
             tab_transition_gen: 0,
             active_lease: initial_lease,
-            connections_state: connections::ConnectionsTabState::new(),
-            rules_state: rules::RulesTabState::new(),
-            logs_state: logs::LogsTabState::new(),
+            connections_state,
+            rules_state,
+            logs_state,
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns the root [`FocusHandle`] for this [`ActivityView`].
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    /// Returns `true` when the active tab's inline search bar is expanded or has an active query.
+    pub fn is_search_open(&self) -> bool {
+        match self.active_tab {
+            ActivityTab::Connections => self.connections_state.is_search_open(),
+            ActivityTab::Rules => self.rules_state.is_search_open(),
+            ActivityTab::Logs => self.logs_state.is_search_open(),
+        }
+    }
+
+    /// Opens and focuses the active tab's inline search bar (also bound to `Ctrl+F` / `Cmd+F`).
+    pub fn open_active_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_tab {
+            ActivityTab::Connections => self.connections_state.open_search(window, cx),
+            ActivityTab::Rules => self.rules_state.open_search(window, cx),
+            ActivityTab::Logs => self.logs_state.open_search(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Toggles visibility of the active tab's inline search bar, clearing any active query on close.
+    pub fn toggle_active_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_tab {
+            ActivityTab::Connections => self.connections_state.toggle_search(window, cx),
+            ActivityTab::Rules => self.rules_state.toggle_search(window, cx),
+            ActivityTab::Logs => self.logs_state.toggle_search(window, cx),
+        }
+        cx.notify();
     }
 
     /// Returns the currently active [`ActivityTab`].
@@ -816,6 +932,11 @@ impl Render for ActivityView {
 
         div()
             .id("activity-page")
+            .key_context(ACTIVITY_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenActivitySearch, window, cx| {
+                this.open_active_search(window, cx);
+            }))
             .relative()
             .size_full()
             .overflow_hidden()

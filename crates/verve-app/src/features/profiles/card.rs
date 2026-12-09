@@ -1,6 +1,6 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive segmented containment profile row
 //! renderer with active `primary_container` highlight + filled check badge, masked host pills,
-//! animated `WavyQuotaBar` traffic progress, `MorphLoader` refresh feedback, and `⋯` overflow menu.
+//! animated `WavyQuotaBar` traffic progress, native button loading feedback, and `⋯` overflow menu.
 
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -13,8 +13,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
 use verve_core::{ProfilesSlice, SettingsSlice};
 use verve_ui_kit::{
-    MorphLoader, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar,
-    editorial_menu_style, format_bytes, format_unix_date, format_unix_datetime,
+    SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style,
+    format_bytes, format_unix_date, format_unix_datetime,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -184,22 +184,13 @@ impl ProfilesView {
                                         .truncate_to_container()
                                         .color_override(primary_fg),
                                 ),
-                            )
-                            .when(is_active, |row| {
-                                row.child(
-                                    TonalPill::new(
-                                        rust_i18n::t!("profiles.status.active").into_owned(),
-                                    )
-                                    .tone(TonalPillTone::Success)
-                                    .leading_dot(true),
-                                )
-                            }),
+                            ),
                     )
                     .child(pills_row),
             );
 
-        // Trailing action cluster: Activate (inactive), Refresh (remote w/ MorphLoader),
-        // Overrides workbench, Edit Metadata, and `⋯` overflow menu.
+        // Trailing action cluster: Activate (inactive), Refresh (remote w/ native loading),
+        // Overrides workbench, and `⋯` overflow menu.
         let mut actions = div()
             .id(("profile-card-actions", idx))
             .flex_none()
@@ -236,21 +227,10 @@ impl ProfilesView {
             let refresh_btn = IconButton::new(
                 ("profile-refresh", idx),
                 refresh_label.clone(),
-                if is_refreshing {
-                    MorphLoader::new(("profile-refresh-loader", idx), refresh_label.clone())
-                        .size(px(18.0))
-                        .color(if is_active {
-                            tokens.on_primary_container
-                        } else {
-                            tokens.primary
-                        })
-                        .into_any_element()
-                } else {
-                    symbol_icon(Symbol::REFRESH).into_any_element()
-                },
+                symbol_icon(Symbol::REFRESH),
             )
             .size(ControlSize::ExtraSmall)
-            .disabled(is_refreshing)
+            .loading(is_refreshing)
             .on_activate(move |window, cx| {
                 let _ = weak_refresh.update(cx, |this, cx| {
                     this.refresh_profile(refresh_id.clone(), refresh_name.clone(), window, cx);
@@ -290,34 +270,28 @@ impl ProfilesView {
             ));
         }
 
-        {
-            let weak_meta = cx.weak_entity();
-            let meta_id = entry.id.clone();
-            let meta_label = rust_i18n::t!("profiles.meta_btn").into_owned();
-            let edit_btn = IconButton::new(
-                ("profile-meta", idx),
-                meta_label.clone(),
-                symbol_icon(Symbol::EDIT),
-            )
-            .size(ControlSize::ExtraSmall)
-            .on_activate(move |window, cx| {
-                let _ = weak_meta.update(cx, |this, cx| {
-                    this.open_profile_meta(&meta_id, window, cx);
-                });
-            });
-            actions = actions.child(Tooltip::plain(
-                ("profile-meta-tip", idx),
-                edit_btn,
-                meta_label,
-            ));
-        }
-
         let homepage_url = settings
             .syncable
             .profile_web_page_url(&entry.id)
             .map(ToOwned::to_owned);
 
         let mut overflow_items: Vec<MenuItem> = Vec::new();
+        {
+            let weak_meta = cx.weak_entity();
+            let meta_id = entry.id.clone();
+            overflow_items.push(
+                MenuItem::new(
+                    format!("profile-meta-{idx}"),
+                    rust_i18n::t!("profiles.meta_btn").into_owned(),
+                )
+                .leading(|| symbol_icon(Symbol::EDIT))
+                .on_activate(move |window, cx| {
+                    let _ = weak_meta.update(cx, |this, cx| {
+                        this.open_profile_meta(&meta_id, window, cx);
+                    });
+                }),
+            );
+        }
         {
             let weak_detail = cx.weak_entity();
             let detail_id = entry.id.clone();

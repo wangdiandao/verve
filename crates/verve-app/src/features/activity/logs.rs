@@ -10,26 +10,26 @@ use gpui::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use gpui_material::{Button, ControlSize, Scrollbar, Text, TextFieldEvent, TextFieldState};
+use gpui_material::{
+    Button, ControlSize, Scrollbar, SelectableText, Text, TextFieldEvent, TextFieldState,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::Revision;
 use verve_core::kernel::{LogEntry, LogLevel};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
-    TonalPill, TonalPillTone, format_unix_time_hms_ms, mono_font_family,
+    TonalPill, TonalPillTone, ToolbarScrollState, format_unix_time_hms_ms, mono_font_family,
 };
 
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::symbol_icon;
 
 use super::{
-    ActivityView, contains_ignore_case, prepare_search_needle, render_dock_icon_button,
-    render_dock_search_pill, render_row_icon_button,
+    ActivityView, contains_ignore_case, dock_scroll_behavior, prepare_search_needle,
+    render_collapsible_search_bar, render_dock_icon_button, render_row_icon_button,
 };
 
 const LOG_ROW_HEIGHT_PX: f32 = 40.0;
-const COMPACT_DOCK_WIDTH_PX: f32 = 840.0;
-const MEDIUM_DOCK_WIDTH_PX: f32 = 940.0;
 
 /// Severity level filter for the live kernel log stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -154,26 +154,53 @@ pub(crate) struct LogsTabState {
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
+    search_open: bool,
     level_filter: LogLevelFilter,
     paused_logs: Option<Arc<VecDeque<LogEntry>>>,
     pause_generation: Revision,
     cache: Option<LogsFilterCache>,
     cache_rebuilds: usize,
     list_scroll: UniformListScrollHandle,
+    dock_scroll_state: Entity<ToolbarScrollState>,
 }
 
 impl LogsTabState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cx: &mut Context<ActivityView>) -> Self {
         Self {
             search_state: None,
             _search_sub: None,
             search_query: String::new(),
+            search_open: false,
             level_filter: LogLevelFilter::All,
             paused_logs: None,
             pause_generation: 0,
             cache: None,
             cache_rebuilds: 0,
             list_scroll: UniformListScrollHandle::new(),
+            dock_scroll_state: cx.new(|_| ToolbarScrollState::new()),
+        }
+    }
+
+    pub(crate) fn is_search_open(&self) -> bool {
+        self.search_open || !self.search_query.is_empty()
+    }
+
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<ActivityView>) {
+        self.search_open = true;
+        let state = self.ensure_search_state(window, cx);
+        state.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+        });
+    }
+
+    pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<ActivityView>) {
+        if self.is_search_open() {
+            self.search_open = false;
+            if !self.search_query.is_empty() {
+                self.set_query("", window, cx);
+            }
+        } else {
+            self.open_search(window, cx);
         }
     }
 
@@ -292,6 +319,9 @@ impl LogsTabState {
         cx: &mut Context<ActivityView>,
     ) {
         let next = query.into();
+        if !next.is_empty() {
+            self.search_open = true;
+        }
         self.search_query = next.clone();
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
@@ -365,7 +395,9 @@ pub(crate) fn render_logs_tab(
     let has_filters =
         !view.logs_state.query().trim().is_empty() || level_filter != LogLevelFilter::All;
 
-    // 1. Inline meta strip (line count + paused state + active level indicator)
+    let search_open = view.logs_state.is_search_open();
+
+    // 1. Inline meta strip (line count + paused state + level filter switcher)
     let count_text = if visible_count == total_count {
         rust_i18n::t!("activity.logs.count_total", count = total_count).into_owned()
     } else {
@@ -397,27 +429,41 @@ pub(crate) fn render_logs_tab(
         );
     }
 
-    let active_level_pill = match level_filter {
-        LogLevelFilter::All => None,
-        LogLevelFilter::Debug => Some(
-            TonalPill::new(rust_i18n::t!("activity.logs.level_debug").into_owned())
-                .tone(TonalPillTone::Neutral),
-        ),
-        LogLevelFilter::Info => Some(
-            TonalPill::new(rust_i18n::t!("activity.logs.level_info").into_owned())
-                .tone(TonalPillTone::Info),
-        ),
-        LogLevelFilter::Warning => Some(
-            TonalPill::new(rust_i18n::t!("activity.logs.level_warning").into_owned())
-                .tone(TonalPillTone::Warning),
-        ),
-        LogLevelFilter::Error => Some(
-            TonalPill::new(rust_i18n::t!("activity.logs.level_error").into_owned())
-                .tone(TonalPillTone::Error),
-        ),
-    };
+    let level_view = cx.weak_entity();
+    let level_group = ModeButtonGroup::new(
+        "activity-logs-level",
+        rust_i18n::t!("activity.logs.level_label").into_owned(),
+        [
+            ModeOption::new("all", rust_i18n::t!("activity.logs.level_all").into_owned()),
+            ModeOption::new(
+                "debug",
+                rust_i18n::t!("activity.logs.level_debug").into_owned(),
+            ),
+            ModeOption::new(
+                "info",
+                rust_i18n::t!("activity.logs.level_info").into_owned(),
+            ),
+            ModeOption::new(
+                "warning",
+                rust_i18n::t!("activity.logs.level_warning").into_owned(),
+            ),
+            ModeOption::new(
+                "error",
+                rust_i18n::t!("activity.logs.level_error").into_owned(),
+            ),
+        ],
+    )
+    .size(ControlSize::ExtraSmall)
+    .track(false)
+    .selected(level_filter.id_str())
+    .on_change(move |selected, _, cx| {
+        let next = LogLevelFilter::from_id_str(selected.as_ref());
+        let _ = level_view.update(cx, |this, cx| {
+            this.set_log_level_filter(next, cx);
+        });
+    });
 
-    let mut meta_strip = div()
+    let meta_strip = div()
         .flex_none()
         .w_full()
         .px(px(4.0))
@@ -427,10 +473,27 @@ pub(crate) fn render_logs_tab(
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .child(meta_left);
-    if let Some(pill) = active_level_pill {
-        meta_strip = meta_strip.child(pill);
-    }
+        .child(meta_left)
+        .child(level_group);
+
+    let collapsible_search = render_collapsible_search_bar(
+        "activity-logs-search",
+        rust_i18n::t!("activity.logs.search_label").into_owned(),
+        rust_i18n::t!("activity.logs.clear_search").into_owned(),
+        search_open,
+        &search_state,
+        tokens,
+        window,
+        cx,
+    );
+
+    let header_block = div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(meta_strip)
+        .child(collapsible_search);
 
     // 2. Borderless 24px monospace log stream on surface_container_lowest
     let stream_body: AnyElement = if total_count == 0 {
@@ -536,61 +599,26 @@ pub(crate) fn render_logs_tab(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(meta_strip)
+        .child(header_block)
         .child(data_surface)
         .into_any_element();
 
-    // 3. Contextual bottom FloatingActionDock
-    let viewport_width = f32::from(window.viewport_size().width);
-    let search_width = if viewport_width < COMPACT_DOCK_WIDTH_PX {
-        px(108.0)
-    } else if viewport_width < MEDIUM_DOCK_WIDTH_PX {
-        px(132.0)
-    } else {
-        px(156.0)
-    };
-    let search_pill = render_dock_search_pill(
-        "activity-logs-search",
-        rust_i18n::t!("activity.logs.search_label").into_owned(),
-        rust_i18n::t!("activity.logs.clear_search").into_owned(),
-        &search_state,
-        search_width,
-        tokens,
+    // 3. Minimal contextual bottom FloatingActionDock with scroll-aware hide/reveal
+    let search_toggle_view = cx.weak_entity();
+    let search_toggle_btn = render_dock_icon_button(
+        "activity-logs-search-toggle",
+        "activity-logs-search-toggle-tip",
+        rust_i18n::t!("activity.search_toggle").into_owned(),
+        Symbol::SEARCH,
+        search_open,
+        false,
+        false,
+        move |window, cx| {
+            let _ = search_toggle_view.update(cx, |this, cx| {
+                this.toggle_active_search(window, cx);
+            });
+        },
     );
-
-    let level_view = cx.weak_entity();
-    let level_group = ModeButtonGroup::new(
-        "activity-logs-level",
-        rust_i18n::t!("activity.logs.level_label").into_owned(),
-        [
-            ModeOption::new("all", rust_i18n::t!("activity.logs.level_all").into_owned()),
-            ModeOption::new(
-                "debug",
-                rust_i18n::t!("activity.logs.level_debug").into_owned(),
-            ),
-            ModeOption::new(
-                "info",
-                rust_i18n::t!("activity.logs.level_info").into_owned(),
-            ),
-            ModeOption::new(
-                "warning",
-                rust_i18n::t!("activity.logs.level_warning").into_owned(),
-            ),
-            ModeOption::new(
-                "error",
-                rust_i18n::t!("activity.logs.level_error").into_owned(),
-            ),
-        ],
-    )
-    .size(ControlSize::ExtraSmall)
-    .track(false)
-    .selected(level_filter.id_str())
-    .on_change(move |selected, _, cx| {
-        let next = LogLevelFilter::from_id_str(selected.as_ref());
-        let _ = level_view.update(cx, |this, cx| {
-            this.set_log_level_filter(next, cx);
-        });
-    });
 
     let pause_view = cx.weak_entity();
     let pause_btn = render_dock_icon_button(
@@ -664,13 +692,16 @@ pub(crate) fn render_logs_tab(
         },
     );
 
+    let list_base_scroll = view.logs_state.list_scroll.0.borrow().base_handle.clone();
     let dock = FloatingActionDock::new(
         "activity-logs-dock",
         rust_i18n::t!("activity.tab.logs").into_owned(),
     )
     .bottom_offset(px(20.0))
-    .child(search_pill)
-    .child(level_group)
+    .track_scroll(&list_base_scroll)
+    .scroll_state(&view.logs_state.dock_scroll_state)
+    .scroll_behavior(dock_scroll_behavior())
+    .child(search_toggle_btn)
     .child(DockDivider::new())
     .child(pause_btn)
     .child(clear_btn)
@@ -763,13 +794,19 @@ fn render_log_row(
                 )
                 .child(
                     div()
+                        .id(("activity-log-payload-wrap", ix))
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_family(mono_font.clone())
-                        .text_size(px(12.5))
-                        .text_color(tokens.on_surface)
-                        .child(entry.payload.clone()),
+                        .overflow_hidden()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            SelectableText::body_small(
+                                ("activity-log-payload", ix),
+                                entry.payload.clone(),
+                            )
+                            .wrap(false)
+                            .color_override(tokens.on_surface),
+                        ),
                 )
                 .child(
                     div()
