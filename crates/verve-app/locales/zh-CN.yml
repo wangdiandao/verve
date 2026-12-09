@@ -912,7 +912,7 @@ settings:
       title: "检查更新与重置"
       current_version: "当前版本 v%{version}"
       check_updates_btn: "检查更新"
-      up_to_date_title: "✓ 已是最新"
+      up_to_date_title: "已是最新"
       update_available_title: "发现 v%{latest}"
       open_release_btn: "打开版本页"
       reset_defaults_title: "默认设置"
@@ -934,7 +934,6 @@ settings:
       ready_to_install_badge: "安装包已就绪"
       downloading_badge: "下载中 %{percent}%"
       up_to_date_toast: "当前已是最新版本（v%{version}）"
-      skipped_hint: "已跳过 v%{version}"
 
 update_dialog:
   title: "发现新版本"

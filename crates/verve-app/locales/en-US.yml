@@ -912,7 +912,7 @@ settings:
       title: "Updates & Reset"
       current_version: "Current v%{version}"
       check_updates_btn: "Check for Updates"
-      up_to_date_title: "✓ Up to date"
+      up_to_date_title: "Up to date"
       update_available_title: "v%{latest} available"
       open_release_btn: "Open Release Page"
       reset_defaults_title: "Default Settings"
@@ -934,7 +934,6 @@ settings:
       ready_to_install_badge: "Installer Ready"
       downloading_badge: "Downloading %{percent}%"
       up_to_date_toast: "Verve v%{version} is up to date"
-      skipped_hint: "Skipped v%{version}"
 
 update_dialog:
   title: "Software Update Available"

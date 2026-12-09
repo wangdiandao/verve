@@ -997,7 +997,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
     let store_c = store.clone();
     let cmds_c = commands.clone();
 
-    let opts = cx.update(|cx| window_options_with_size(1100.0, 1040.0, cx));
+    let opts = cx.update(|cx| window_options_with_size(1100.0, 1180.0, cx));
     let (window, host) = cx.open_material_window(opts, move |window, cx| {
         let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
         let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
@@ -1275,7 +1275,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
     let store_c = store.clone();
     let cmds_c = commands.clone();
 
-    let opts = cx.update(|cx| window_options_with_size(1100.0, 1040.0, cx));
+    let opts = cx.update(|cx| window_options_with_size(1100.0, 1180.0, cx));
     let (window, shell) = cx.open_material_window(opts, move |window, cx| {
         cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx))
     });

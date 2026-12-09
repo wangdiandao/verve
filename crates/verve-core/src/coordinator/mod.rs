@@ -21,7 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use verve_compiler::CompilerPipeline;
-use verve_config::{ConfigManager, LocalMachineConfig, ProfileEntry, StateStore, SyncableConfig};
+use verve_config::{
+    ConfigManager, LocalMachineConfig, ProfileEntry, SchemaDomain, StateStore, SyncableConfig,
+};
 use verve_kernel::{KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, TelemetryKind};
 use verve_sync::{BackupMeta, DynBackupBackend};
 use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, SystemProxyManager};
@@ -42,6 +44,7 @@ use crate::telemetry::TelemetryHub;
 use crate::updater::{
     GitHubUpdateChecker, ReqwestUpdateDownloader, UpdateCheckResult, UpdateChecker,
     UpdateDownloader, UpdateInstaller, UpdateRuntimeState, UpdateStage, WindowsNsisInstaller,
+    is_newer_semver,
 };
 
 pub use builder::{
@@ -217,9 +220,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) -> Result<CoordinatorHandle<K>, CoreError> {
         let LoadedSettings {
             syncable,
-            local,
+            mut local,
             store_notices,
         } = loaded;
+        clear_stale_skipped_update_version(&mut local, env!("CARGO_PKG_VERSION"), &config_manager);
         let state_store = config_manager.open_state_store()?;
         let sysproxy_backend = config
             .system_proxy_backend
@@ -653,6 +657,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             runtime.update.last_checked_unix_secs = Some(checked_at);
                             runtime.update.triggered_automatically = automatic;
                         });
+                        if !checked.has_update
+                            && clear_stale_skipped_update_version(
+                                &mut self.local,
+                                &checked.current_version,
+                                &self.config_manager,
+                            )
+                        {
+                            self.snapshots.publish_settings(|settings| {
+                                settings.local = self.local.clone();
+                            });
+                        }
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -781,4 +796,31 @@ async fn recv_optional_os_event(
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
     }
+}
+
+/// Clears `local.skipped_update_version` whenever it is no longer strictly newer than
+/// `current_version` (e.g. after upgrading past a previously skipped release) and persists the
+/// cleanup unless `local.toml` was opened read-only.
+fn clear_stale_skipped_update_version(
+    local: &mut LocalMachineConfig,
+    current_version: &str,
+    config_manager: &ConfigManager,
+) -> bool {
+    let Some(skipped) = local.skipped_update_version.as_deref() else {
+        return false;
+    };
+    if is_newer_semver(current_version, skipped) {
+        return false;
+    }
+    let cleared = local.skipped_update_version.take();
+    if !config_manager.is_read_only(SchemaDomain::Local)
+        && let Err(err) = config_manager.save_local(local)
+    {
+        tracing::warn!(
+            skipped = ?cleared,
+            error = %err,
+            "failed to persist cleared stale skipped_update_version"
+        );
+    }
+    true
 }
