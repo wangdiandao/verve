@@ -1,6 +1,7 @@
 //! GPU-accelerated Canvas Wavy Activity Horizon traffic chart and smooth mini sparkline.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::panic::Location;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Weak};
@@ -19,7 +20,20 @@ use crate::theme::with_theme_tokens;
 
 const MIN_SCALE_PEAK_BPS: u64 = 1024;
 const CHART_VERTICAL_PADDING_PX: f32 = 8.0;
-const SLIDE_DURATION_SECS: f32 = 0.82;
+const DEFAULT_SAMPLE_PERIOD_SECS: f64 = 1.0;
+const MIN_SAMPLE_PERIOD_SECS: f64 = 0.5;
+const MAX_SAMPLE_PERIOD_SECS: f64 = 2.0;
+const MIN_MEASURED_INTERVAL_SECS: f64 = 0.4;
+const MAX_MEASURED_INTERVAL_SECS: f64 = 2.5;
+const SAMPLE_PERIOD_EMA_ALPHA: f64 = 0.2;
+/// Small steady-state phase cushion (in slot units, ~180ms at 1 Hz) so normal sample-arrival
+/// jitter never stalls the scrolling horizon before the next sample arrives.
+const SCROLL_JITTER_CUSHION_SLOTS: f64 = 0.18;
+const SCROLL_PHASE_GAIN: f64 = 0.75;
+const SCROLL_MIN_RATE_FACTOR: f64 = 0.82;
+const SCROLL_MAX_RATE_FACTOR: f64 = 2.25;
+const SCROLL_SETTLE_EPSILON: f64 = 1e-4;
+const MAX_PREV_HEADS: usize = 4;
 const PEAK_RISE_TAU_SECS: f64 = 0.14;
 const PEAK_DECAY_TAU_SECS: f64 = 0.42;
 const PEAK_SETTLE_REL_EPSILON: f64 = 0.002;
@@ -609,9 +623,9 @@ struct TrafficAnimFrame {
     frame_id: u64,
     displayed_peak_bps: u64,
     all_zero: bool,
-    /// Number of visible slots in the viewport (always `>= down.len().saturating_sub(1)`).
+    /// Number of visible slots in the viewport.
     viewport_slots: usize,
-    /// Horizontal slide offset in slot units (`0.0` = settled, `0.0..1.0` = sliding `N+1` points left).
+    /// Horizontal slide offset in slot units (`0.0` = settled, `> 0.0` = continuous left scroll).
     x_slide: f32,
     up: Arc<[f32]>,
     down: Arc<[f32]>,
@@ -652,7 +666,6 @@ struct ChartPaintCache {
     path_rebuilds: usize,
 }
 
-#[derive(Default)]
 struct TrafficChartAnimState {
     last_down_bps: Vec<f64>,
     last_up_bps: Vec<f64>,
@@ -660,21 +673,25 @@ struct TrafficChartAnimState {
     scratch_up_bps: Vec<f64>,
     scratch_raw_up: Vec<f32>,
     scratch_raw_down: Vec<f32>,
-    prev_head_down_bps: f64,
-    prev_head_up_bps: f64,
+    /// Shifted-out leading `(down_bps, up_bps)` points retained while scrolling left so phase
+    /// transitions across sample arrivals and off-screen trimming stay strictly continuous.
+    prev_heads: VecDeque<(f64, f64)>,
     target_peak_bps: f64,
     displayed_peak_bps: f64,
-    slide_progress: f32,
-    slide_started_at: Option<Instant>,
+    /// Pending horizontal scroll distance in slot units (`0.0` = settled).
+    remaining_slots: f64,
+    /// EMA-estimated arrival interval between consecutive single-step samples (seconds).
+    sample_period_secs: f64,
+    last_sample_at: Option<Instant>,
     last_tick_at: Option<Instant>,
     settled: bool,
     /// Incremented whenever the underlying sample arrays change.
     data_gen: u64,
     /// Monotonic identifier for each newly produced [`TrafficAnimFrame`].
     next_frame_id: u64,
-    /// Cached smoothed series for `(smoothed_data_gen, smoothed_sliding, smoothed_scale)`.
+    /// Cached smoothed series for `(smoothed_data_gen, smoothed_head_count, smoothed_scale_bits)`.
     smoothed_data_gen: u64,
-    smoothed_sliding: bool,
+    smoothed_head_count: usize,
     smoothed_scale_bits: u64,
     smoothed_all_zero: bool,
     smoothed_up: Arc<[f32]>,
@@ -683,6 +700,38 @@ struct TrafficChartAnimState {
     last_series_weak: Weak<NormalizedTrafficSeries>,
     cached_frame: Option<Arc<TrafficAnimFrame>>,
     paint_cache: Rc<RefCell<ChartPaintCache>>,
+}
+
+impl Default for TrafficChartAnimState {
+    fn default() -> Self {
+        Self {
+            last_down_bps: Vec::new(),
+            last_up_bps: Vec::new(),
+            scratch_down_bps: Vec::new(),
+            scratch_up_bps: Vec::new(),
+            scratch_raw_up: Vec::new(),
+            scratch_raw_down: Vec::new(),
+            prev_heads: VecDeque::new(),
+            target_peak_bps: 0.0,
+            displayed_peak_bps: 0.0,
+            remaining_slots: 0.0,
+            sample_period_secs: DEFAULT_SAMPLE_PERIOD_SECS,
+            last_sample_at: None,
+            last_tick_at: None,
+            settled: false,
+            data_gen: 0,
+            next_frame_id: 0,
+            smoothed_data_gen: 0,
+            smoothed_head_count: 0,
+            smoothed_scale_bits: 0,
+            smoothed_all_zero: false,
+            smoothed_up: Arc::from([]),
+            smoothed_down: Arc::from([]),
+            last_series_weak: Weak::new(),
+            cached_frame: None,
+            paint_cache: Rc::new(RefCell::new(ChartPaintCache::default())),
+        }
+    }
 }
 
 #[inline]
@@ -763,12 +812,12 @@ impl TrafficChartAnimState {
         if self.last_down_bps.is_empty() || series.down.is_empty() {
             fill_scaled_bps(&mut self.last_down_bps, &series.down, target_peak);
             fill_scaled_bps(&mut self.last_up_bps, &series.up, target_peak);
-            self.prev_head_down_bps = 0.0;
-            self.prev_head_up_bps = 0.0;
+            self.prev_heads.clear();
             self.target_peak_bps = target_peak;
             self.displayed_peak_bps = target_peak;
-            self.slide_progress = 1.0;
-            self.slide_started_at = None;
+            self.remaining_slots = 0.0;
+            self.sample_period_secs = DEFAULT_SAMPLE_PERIOD_SECS;
+            self.last_sample_at = None;
             self.last_tick_at = None;
             self.settled = true;
             self.data_gen = self.data_gen.wrapping_add(1).max(1);
@@ -792,12 +841,11 @@ impl TrafficChartAnimState {
             if snap {
                 fill_scaled_bps(&mut self.last_down_bps, &series.down, target_peak);
                 fill_scaled_bps(&mut self.last_up_bps, &series.up, target_peak);
-                self.prev_head_down_bps = 0.0;
-                self.prev_head_up_bps = 0.0;
+                self.prev_heads.clear();
                 self.target_peak_bps = target_peak;
                 self.displayed_peak_bps = target_peak;
-                self.slide_progress = 1.0;
-                self.slide_started_at = None;
+                self.remaining_slots = 0.0;
+                self.last_sample_at = None;
                 self.last_tick_at = None;
                 self.settled = true;
                 self.data_gen = self.data_gen.wrapping_add(1).max(1);
@@ -824,13 +872,30 @@ impl TrafficChartAnimState {
                 );
 
             if is_single_step_shift {
-                self.prev_head_down_bps = self.last_down_bps[0];
-                self.prev_head_up_bps = self.last_up_bps[0];
-                self.slide_progress = 0.0;
-                self.slide_started_at = Some(now);
+                if let Some(prev_at) = self.last_sample_at {
+                    let interval = now.saturating_duration_since(prev_at).as_secs_f64();
+                    if (MIN_MEASURED_INTERVAL_SECS..=MAX_MEASURED_INTERVAL_SECS).contains(&interval)
+                    {
+                        self.sample_period_secs = (self.sample_period_secs
+                            * (1.0 - SAMPLE_PERIOD_EMA_ALPHA)
+                            + interval * SAMPLE_PERIOD_EMA_ALPHA)
+                            .clamp(MIN_SAMPLE_PERIOD_SECS, MAX_SAMPLE_PERIOD_SECS);
+                    } else if interval > MAX_MEASURED_INTERVAL_SECS {
+                        self.sample_period_secs = DEFAULT_SAMPLE_PERIOD_SECS;
+                    }
+                }
+                self.last_sample_at = Some(now);
+                self.prev_heads
+                    .push_back((self.last_down_bps[0], self.last_up_bps[0]));
+                self.remaining_slots += 1.0;
+                while self.prev_heads.len() > MAX_PREV_HEADS {
+                    self.prev_heads.pop_front();
+                }
+                self.remaining_slots = self.remaining_slots.min(self.prev_heads.len() as f64);
             } else {
-                self.slide_progress = 1.0;
-                self.slide_started_at = None;
+                self.prev_heads.clear();
+                self.remaining_slots = 0.0;
+                self.last_sample_at = None;
             }
 
             std::mem::swap(&mut self.last_down_bps, &mut self.scratch_down_bps);
@@ -846,8 +911,9 @@ impl TrafficChartAnimState {
 
         if snap {
             self.displayed_peak_bps = self.target_peak_bps;
-            self.slide_progress = 1.0;
-            self.slide_started_at = None;
+            self.prev_heads.clear();
+            self.remaining_slots = 0.0;
+            self.last_sample_at = None;
             self.last_tick_at = None;
             self.settled = true;
             let frame = self.build_and_cache_frame();
@@ -861,18 +927,35 @@ impl TrafficChartAnimState {
         });
         self.last_tick_at = Some(now);
 
-        if let Some(started) = self.slide_started_at {
-            let raw_t = (now.saturating_duration_since(started).as_secs_f32()
-                / SLIDE_DURATION_SECS)
-                .clamp(0.0, 1.0);
-            if raw_t >= 1.0 {
-                self.slide_progress = 1.0;
-                self.slide_started_at = None;
-            } else {
-                // Blend steady linear glide with soft ease-out so continuous 1 Hz updates
-                // stream smoothly while settling gently when traffic stops.
-                let ease_out = 1.0 - (1.0 - raw_t).powi(2);
-                self.slide_progress = raw_t * 0.35 + ease_out * 0.65;
+        if dt > 0.0 && self.remaining_slots > 0.0 {
+            // Phase-locked constant-velocity conveyor scroll: target a tiny jitter cushion
+            // (`SCROLL_JITTER_CUSHION_SLOTS`) ahead of zero so nominal 1 Hz ticks glide
+            // continuously without per-second braking or pauses, while gently nudging velocity
+            // to absorb early/late arrivals and settling cleanly to 0fps when updates stop.
+            let period = self
+                .sample_period_secs
+                .clamp(MIN_SAMPLE_PERIOD_SECS, MAX_SAMPLE_PERIOD_SECS);
+            let elapsed = self
+                .last_sample_at
+                .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
+            let ideal_remaining = ((1.0 + SCROLL_JITTER_CUSHION_SLOTS) - elapsed / period).max(0.0);
+            let phase_error = self.remaining_slots - ideal_remaining;
+            let rate_factor = (1.0 + SCROLL_PHASE_GAIN * phase_error)
+                .clamp(SCROLL_MIN_RATE_FACTOR, SCROLL_MAX_RATE_FACTOR);
+            let step = (dt / period) * rate_factor;
+            self.remaining_slots = (self.remaining_slots - step).max(0.0);
+
+            // Drop head points once they are >= 2 slots past the left edge so their removal
+            // never perturbs the 3-tap smoothing neighborhood of any visible point.
+            while self.prev_heads.len() > 2
+                && self.remaining_slots <= (self.prev_heads.len() - 2) as f64
+            {
+                self.prev_heads.pop_front();
+            }
+
+            if self.remaining_slots <= SCROLL_SETTLE_EPSILON {
+                self.remaining_slots = 0.0;
+                self.prev_heads.clear();
             }
         }
 
@@ -892,8 +975,7 @@ impl TrafficChartAnimState {
             self.displayed_peak_bps = self.target_peak_bps;
         }
 
-        let running =
-            self.slide_started_at.is_some() || self.displayed_peak_bps != self.target_peak_bps;
+        let running = self.remaining_slots > 0.0 || self.displayed_peak_bps != self.target_peak_bps;
         self.settled = !running;
         if self.settled {
             self.last_tick_at = None;
@@ -913,25 +995,34 @@ impl TrafficChartAnimState {
         let scale = self.displayed_peak_bps.max(MIN_SCALE_PEAK_BPS as f64);
         let scale_bits = scale.to_bits();
         let viewport_slots = self.last_down_bps.len();
-        let sliding =
-            self.slide_started_at.is_some() && self.slide_progress < 1.0 && viewport_slots >= 2;
-        let x_slide = if sliding { self.slide_progress } else { 0.0 };
+        let head_count = if self.remaining_slots > 0.0 && viewport_slots >= 2 {
+            self.prev_heads.len()
+        } else {
+            0
+        };
+        let x_slide = if head_count > 0 {
+            ((head_count as f64) - self.remaining_slots).max(0.0) as f32
+        } else {
+            0.0
+        };
 
-        // Smoothed sample arrays depend only on `(data_gen, sliding, scale)`, not on `x_slide`.
+        // Smoothed sample arrays depend only on `(data_gen, head_count, scale)`, not on `x_slide`.
         // Reusing them during steady-scale 60fps slides eliminates per-frame smoothing & Vec allocs.
         if self.smoothed_data_gen != self.data_gen
-            || self.smoothed_sliding != sliding
+            || self.smoothed_head_count != head_count
             || self.smoothed_scale_bits != scale_bits
         {
             self.scratch_raw_up.clear();
             self.scratch_raw_down.clear();
-            if sliding {
-                self.scratch_raw_up.reserve(viewport_slots + 1);
-                self.scratch_raw_down.reserve(viewport_slots + 1);
-                self.scratch_raw_up
-                    .push((self.prev_head_up_bps / scale).clamp(0.0, 1.0) as f32);
-                self.scratch_raw_down
-                    .push((self.prev_head_down_bps / scale).clamp(0.0, 1.0) as f32);
+            if head_count > 0 {
+                self.scratch_raw_up.reserve(viewport_slots + head_count);
+                self.scratch_raw_down.reserve(viewport_slots + head_count);
+                for &(down_bps, up_bps) in &self.prev_heads {
+                    self.scratch_raw_down
+                        .push((down_bps / scale).clamp(0.0, 1.0) as f32);
+                    self.scratch_raw_up
+                        .push((up_bps / scale).clamp(0.0, 1.0) as f32);
+                }
             }
             self.scratch_raw_up.extend(
                 self.last_up_bps
@@ -959,7 +1050,7 @@ impl TrafficChartAnimState {
             };
             self.smoothed_all_zero = all_zero;
             self.smoothed_data_gen = self.data_gen;
-            self.smoothed_sliding = sliding;
+            self.smoothed_head_count = head_count;
             self.smoothed_scale_bits = scale_bits;
         }
 
@@ -1926,6 +2017,119 @@ mod tests {
             state.is_settled_for(&dirty, None),
             "non-finite samples must not defeat settled idle detection"
         );
+    }
+
+    #[test]
+    fn continuous_scroll_maintains_constant_velocity_across_jittered_1hz_ticks() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut state = TrafficChartAnimState::default();
+        let capacity = 20_usize;
+
+        // Seed history with a distinctive peak near the right edge so we can track its
+        // exact on-screen slot coordinate `(peak_idx_in_frame - frame.x_slide)` across
+        // consecutive 1 Hz updates with realistic +/-80ms arrival jitter.
+        let mut history = vec![
+            TrafficDataPoint {
+                up_bps: 500,
+                down_bps: 1_000,
+            };
+            capacity
+        ];
+        let mut peak_slot_in_last = capacity - 2;
+        history[peak_slot_in_last] = TrafficDataPoint {
+            up_bps: 5_000,
+            down_bps: 50_000,
+        };
+
+        let s0 = normalize_series(&history, capacity);
+        let (_, running0) = state.sync_and_step(&s0, t0, false);
+        assert!(!running0);
+
+        // Arrival schedule over 6 ticks: nominal, 80ms late, 80ms early, nominal, 90ms late, 70ms early.
+        let tick_intervals_ms = [1000_u64, 1080, 920, 1000, 1090, 930];
+        let mut arrival_times_ms = Vec::with_capacity(tick_intervals_ms.len());
+        let mut acc = 0_u64;
+        for &interval in &tick_intervals_ms {
+            acc += interval;
+            arrival_times_ms.push(acc);
+        }
+
+        let mut current_series = s0;
+        let mut next_tick_idx = 0_usize;
+        let mut prev_peak_x: Option<f32> = None;
+        let mut min_velocity = f32::INFINITY;
+        let mut max_velocity = 0.0_f32;
+        let mut sample_frames = 0_usize;
+        let frame_step_ms = 20_u64; // 50 Hz simulation
+        let end_ms = acc + 400;
+
+        let mut now_ms = arrival_times_ms[0];
+        while now_ms <= end_ms {
+            while next_tick_idx < arrival_times_ms.len()
+                && now_ms >= arrival_times_ms[next_tick_idx]
+            {
+                history.push(TrafficDataPoint {
+                    up_bps: 500,
+                    down_bps: 1_000 + (next_tick_idx as u64 + 1) * 50,
+                });
+                peak_slot_in_last -= 1;
+                current_series = normalize_series(&history, capacity);
+                next_tick_idx += 1;
+            }
+
+            let now = t0 + Duration::from_millis(now_ms);
+            let (frame, running) = state.sync_and_step(&current_series, now, false);
+            assert!(
+                running,
+                "continuous 1 Hz stream must never stall mid-stream (t={now_ms}ms)"
+            );
+            assert!(
+                state.prev_heads.len() <= MAX_PREV_HEADS,
+                "head history must remain bounded"
+            );
+
+            let head_count = frame.down.len() - frame.viewport_slots;
+            let peak_x = (head_count + peak_slot_in_last) as f32 - frame.x_slide;
+            if let Some(prev_x) = prev_peak_x {
+                let delta = prev_x - peak_x;
+                let velocity = delta / (frame_step_ms as f32 / 1000.0);
+                assert!(
+                    delta > 0.0,
+                    "tracked peak must move strictly left without stalling or reversing at t={now_ms}ms: {prev_x} -> {peak_x}"
+                );
+                min_velocity = min_velocity.min(velocity);
+                max_velocity = max_velocity.max(velocity);
+                sample_frames += 1;
+            }
+            prev_peak_x = Some(peak_x);
+            now_ms += frame_step_ms;
+        }
+
+        assert!(sample_frames > 250);
+        assert!(
+            min_velocity >= 0.80 && max_velocity <= 1.25,
+            "continuous scroll velocity should stay close to 1.0 slot/s across jitter (got [{min_velocity:.3}, {max_velocity:.3}])"
+        );
+
+        // Once updates stop, the remaining backlog must drain smoothly and settle to 0fps idle.
+        let mut settled = false;
+        for _ in 0..80 {
+            now_ms += frame_step_ms;
+            let (_, running) =
+                state.sync_and_step(&current_series, t0 + Duration::from_millis(now_ms), false);
+            if !running {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "continuous scroll must settle to 0fps once stream stops"
+        );
+        assert!(state.prev_heads.is_empty());
+        assert_eq!(state.remaining_slots, 0.0);
     }
 
     #[gpui::test]
