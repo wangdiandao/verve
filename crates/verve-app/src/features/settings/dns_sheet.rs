@@ -16,7 +16,7 @@ use verve_editor::{
     CodeEditor, EditorDiagnostic, EditorDiagnosticSeverity, EditorLanguage, EditorState,
     apply_diagnostics, clear_diagnostics, create_editor_state, set_soft_wrap,
 };
-use verve_ui_kit::{MorphLoader, TonalPill, TonalPillTone, theme_tokens};
+use verve_ui_kit::{TonalPill, TonalPillTone, theme_tokens};
 
 use super::tonal_banner;
 use crate::bridge::{CommandDispatcher, UiStore};
@@ -152,24 +152,19 @@ impl Render for DnsYamlEditorSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let save_view = cx.weak_entity();
-        let save_label = rust_i18n::t!("profiles.workbench.save_apply_btn").into_owned();
         let save_busy = self.saving;
-        let save_btn = Button::filled("dns-yaml-save-apply", save_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if save_busy {
-                MorphLoader::new("dns-yaml-saving-loader", save_label)
-                    .size(px(16.0))
-                    .color(tokens.on_primary)
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::SAVE).into_any_element()
-            })
-            .disabled(save_busy)
-            .on_activate(move |window, cx| {
-                let _ = save_view.update(cx, |this, cx| {
-                    this.save_and_apply(window, cx);
-                });
+        let save_btn = Button::filled(
+            "dns-yaml-save-apply",
+            rust_i18n::t!("profiles.workbench.save_apply_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::SAVE))
+        .loading(save_busy)
+        .on_activate(move |window, cx| {
+            let _ = save_view.update(cx, |this, cx| {
+                this.save_and_apply(window, cx);
             });
+        });
 
         let tpl_view = cx.weak_entity();
         let template_btn = Button::tonal(
@@ -398,23 +393,19 @@ impl Render for ActiveRuntimePreviewSheet {
         });
 
         let refresh_view = cx.weak_entity();
-        let refresh_label = rust_i18n::t!("common.refresh").into_owned();
         let refresh_busy = self.loading;
-        let refresh_btn = Button::tonal("active-yaml-refresh", refresh_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if refresh_busy {
-                MorphLoader::new("active-yaml-loading-loader", refresh_label)
-                    .size(px(16.0))
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::REFRESH).into_any_element()
-            })
-            .disabled(refresh_busy)
-            .on_activate(move |window, cx| {
-                let _ = refresh_view.update(cx, |this, cx| {
-                    this.reload(window, cx);
-                });
+        let refresh_btn = Button::tonal(
+            "active-yaml-refresh",
+            rust_i18n::t!("common.refresh").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::REFRESH))
+        .loading(refresh_busy)
+        .on_activate(move |window, cx| {
+            let _ = refresh_view.update(cx, |this, cx| {
+                this.reload(window, cx);
             });
+        });
 
         let toolbar = div()
             .w_full()

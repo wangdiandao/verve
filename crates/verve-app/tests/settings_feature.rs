@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AppContext, Bounds, ElementId, Entity, InputEvent, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Role, SharedString,
-    Styled, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Role, ScrollDelta,
+    ScrollEvent, SharedString, Styled, TestAppContext, TouchPhase, Window, WindowBounds,
+    WindowOptions, div, point, px, size,
 };
 use verve_app::features::settings::{SettingsCategory, SettingsView, WebDavTestState};
 use verve_app::{
@@ -656,16 +657,10 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
         },
     );
 
-    // Invalid custom HEX sets error; valid custom HEX applies and persists; Reset Default restores.
+    // Select custom ARGB seed via native ColorPickerState -> updates theme live & persists; Reset Default restores.
     cx.update_window(window.into(), |_, window, cx| {
         settings_view.update(cx, |v, cx| {
-            v.set_custom_seed_hex_draft("not-hex", window, cx);
-            assert!(!v.apply_custom_seed_hex(window, cx));
-            assert!(v.seed_hex_error().is_some());
-
-            v.set_custom_seed_hex_draft("#4F5B92", window, cx);
-            assert!(v.apply_custom_seed_hex(window, cx));
-            assert!(v.seed_hex_error().is_none());
+            v.select_seed_color_in_picker(0xFF4F_5B92, window, cx);
         });
         let _ = window.draw(cx);
     })
@@ -677,7 +672,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     wait_until(
         cx,
         Duration::from_secs(2),
-        "custom hex seed color persisted",
+        "custom seed color selected via ColorPicker persisted",
         |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_seed_color == Some(0xFF4F_5B92)),
     );
 
@@ -830,8 +825,10 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         SettingsCategory::General
     );
 
-    // 2. General category exposes accessible Role::Group + 7 circular seed swatch controls with localized labels & checked state.
-    let swatch_group_id = ElementId::from("settings-seed-swatches");
+    // 2. General category exposes native ColorPicker with Role::Group + Role::RadioGroup presets
+    //    built from SEED_COLOR_PRESETS (7 localized swatches + sliders + hex input).
+    let picker_id = ElementId::from("settings-seed-color-picker");
+    let presets_id = ElementId::from((picker_id.clone(), "presets"));
     let initial_primary = cx.read(|cx| theme_tokens(cx).primary);
     let ocean = SEED_COLOR_PRESETS
         .iter()
@@ -845,36 +842,26 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
             .expect("general category tab must remain observable");
         assert_eq!(general_tab.checked(), Some(true));
 
-        let group = gpui_base::test_support::find(window, &[], &swatch_group_id)
-            .expect("settings-seed-swatches group must be observable");
-        assert_eq!(group.role(), Some(Role::Group));
-        assert_eq!(group.label(), Some("动态主题色"));
+        let picker = gpui_base::test_support::find(window, &[], &picker_id)
+            .expect("settings-seed-color-picker must be observable");
+        assert_eq!(picker.role(), Some(Role::Group));
+        assert_eq!(picker.label(), Some("动态主题色"));
 
-        let expected_zh = [
-            ("sage", "鼠尾草", true),
-            ("terracotta", "陶红", false),
-            ("violet", "紫罗兰", false),
-            ("ocean", "海蓝", false),
-            ("rose", "玫瑰", false),
-            ("deep_teal", "深青", false),
-            ("indigo", "靛蓝", false),
-        ];
+        let presets_group = gpui_base::test_support::find(window, &[], &presets_id)
+            .expect("ColorPicker presets group must be observable");
+        assert_eq!(presets_group.role(), Some(Role::RadioGroup));
 
-        for (preset_id, expected_label, expected_checked) in expected_zh {
-            let chip_id = ElementId::from((swatch_group_id.clone(), SharedString::from(preset_id)));
-            let activate_id = ElementId::from((chip_id, "activate"));
-            let swatch = gpui_base::test_support::find(window, &[], &activate_id)
-                .unwrap_or_else(|| panic!("seed swatch `{preset_id}` must be observable"));
-            assert_eq!(swatch.label(), Some(expected_label));
-            assert_eq!(swatch.checked(), Some(expected_checked));
+        for index in 0..SEED_COLOR_PRESETS.len() {
+            let swatch_id = ElementId::from((picker_id.clone(), format!("swatch-{index}")));
+            assert!(
+                gpui_base::test_support::find(window, &[], &swatch_id).is_some(),
+                "ColorPicker swatch `{index}` must be observable"
+            );
         }
 
-        // Click the Ocean circular swatch and verify live selection update.
-        let ocean_activate_id = ElementId::from((
-            ElementId::from((swatch_group_id.clone(), SharedString::from("ocean"))),
-            "activate",
-        ));
-        click_observed_element(window, ocean_activate_id, cx);
+        // Click the Ocean preset swatch inside native ColorPicker and verify live update.
+        let ocean_swatch_id = ElementId::from((picker_id.clone(), "swatch-3".to_owned()));
+        click_observed_element(window, ocean_swatch_id, cx);
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -883,11 +870,11 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     wait_until(
         cx,
         Duration::from_secs(2),
-        "ocean seed color persisted via swatch chip click",
+        "ocean seed color persisted via native ColorPicker swatch click",
         |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_seed_color == Some(ocean.argb)),
     );
 
-    // 3. Switch to en-US and verify localized English accessible labels & updated checked state
+    // 3. Switch to en-US and verify localized English accessible labels & updated selection
     //    (including all 4 category segments remaining visible without ButtonGroup overflow trap).
     verve_app::i18n::apply_locale("en-US");
     cx.update_window(window.into(), |_, window, cx| {
@@ -902,25 +889,31 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
             "maintenance tab must stay visible in en-US without ButtonGroup overflow"
         );
 
-        let ocean_activate_id = ElementId::from((
-            ElementId::from((swatch_group_id.clone(), SharedString::from("ocean"))),
-            "activate",
-        ));
-        let ocean_swatch = gpui_base::test_support::find(window, &[], &ocean_activate_id)
-            .expect("ocean swatch in en-US");
-        assert_eq!(ocean_swatch.label(), Some("Ocean"));
-        assert_eq!(ocean_swatch.checked(), Some(true));
+        let picker_en = gpui_base::test_support::find(window, &[], &picker_id)
+            .expect("settings-seed-color-picker in en-US");
+        assert_eq!(picker_en.label(), Some("Dynamic Accent Color"));
 
-        let sage_activate_id = ElementId::from((
-            ElementId::from((swatch_group_id.clone(), SharedString::from("sage"))),
-            "activate",
-        ));
-        let sage_swatch = gpui_base::test_support::find(window, &[], &sage_activate_id)
-            .expect("sage swatch in en-US");
-        assert_eq!(sage_swatch.label(), Some("Sage"));
-        assert_eq!(sage_swatch.checked(), Some(false));
+        // Click Reset to Default and verify theme seed clears back to None.
+        click_observed_element(window, "settings-reset-seed-color", cx);
+        let _ = window.draw(cx);
     })
     .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "seed color reset to default via reset button",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .settings()
+                    .syncable
+                    .theme_seed_color
+                    .is_none()
+            })
+        },
+    );
 
     cx.update_window(window.into(), |_, window, _| {
         window.remove_window();
@@ -1870,6 +1863,476 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
         });
         assert!(partial.contains("GUI.for.Clash composite ruleset"));
     }
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-native-polish"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        verve_editor::init(cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let opts = cx.update(|cx| window_options_with_size(1100.0, 1080.0, cx));
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let modal_host = shell.read(cx).modal_host().clone();
+        let settings =
+            cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
+        cx.new(|_| SettingsTestHost {
+            settings,
+            sheet_host,
+            confirm_host,
+            modal_host,
+        })
+    });
+
+    let (settings_view, sheet_host) = cx.read(|cx| {
+        let h = host.read(cx);
+        (h.settings.clone(), h.sheet_host.clone())
+    });
+
+    let dirty_save_id = ElementId::from("settings-dirty-save");
+    let dirty_discard_id = ElementId::from("settings-dirty-discard");
+    let mixed_port_inc = ElementId::from((ElementId::from("settings-mixed-port"), "increment"));
+    let mixed_port_dec = ElementId::from((ElementId::from("settings-mixed-port"), "decrement"));
+    let guard_trigger = ElementId::from((
+        ElementId::from("settings-sysproxy-guard-collapsible"),
+        "trigger",
+    ));
+    let guard_content = ElementId::from((
+        ElementId::from("settings-sysproxy-guard-collapsible"),
+        "content",
+    ));
+
+    // 1. Network category: clean state has no bottom dirty bar; full-row SwitchTile toggles allow_lan;
+    //    NumberInput steppers drive dirty state, Discard reverts & hides dock, Save & Apply persists & hides dock.
+    let initial_port = cx.read(|cx| store.read(cx).settings().syncable.mixed_port);
+    let initial_allow_lan = cx.read(|cx| store.read(cx).settings().syncable.allow_lan);
+    let initial_guard = cx.read(|cx| store.read(cx).settings().syncable.sysproxy_guard_enabled);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &dirty_save_id).is_none(),
+            "dirty bar must not be rendered when Network form is clean"
+        );
+        assert_eq!(
+            gpui_base::test_support::find(window, &[], &guard_content).is_some(),
+            initial_guard,
+            "sysproxy guard collapsible content must match initial sysproxy_guard_enabled state"
+        );
+
+        // Full-row SwitchTile click toggles allow_lan.
+        click_observed_element(window, "settings-allow-lan", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "allow_lan toggled via SwitchTile full-row click",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.allow_lan != initial_allow_lan),
+    );
+
+    // Step mixed_port up via NumberInput increment -> dirty bar appears -> Discard reverts & hides bar.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, mixed_port_inc.clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &dirty_save_id).is_some(),
+            "dirty bar Save button must appear after NumberInput stepper edit"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &dirty_discard_id).is_some(),
+            "dirty bar Discard button must appear after NumberInput stepper edit"
+        );
+
+        click_observed_element(window, dirty_discard_id.clone(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &dirty_save_id).is_none(),
+            "dirty bar must disappear immediately after Discard"
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read(|cx| store.read(cx).settings().syncable.mixed_port),
+        initial_port,
+        "Discard must leave persisted mixed_port untouched"
+    );
+
+    // Step mixed_port +1, +1, -1 -> net +1 -> Save & Apply persists & hides bar.
+    for target in [
+        mixed_port_inc.clone(),
+        mixed_port_inc.clone(),
+        mixed_port_dec.clone(),
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+            click_observed_element(window, target, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_some());
+
+        click_observed_element(window, dirty_save_id.clone(), cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "mixed_port incremented and persisted via dirty-save dock",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).settings().syncable.mixed_port == initial_port + 1
+                    && !settings_view.read(cx).has_active_dirty_changes()
+            })
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &dirty_save_id).is_none(),
+            "dirty bar must hide once Save & Apply completes"
+        );
+    })
+    .unwrap();
+
+    // 2. Native Collapsible two-way toggle on System Proxy Guard.
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        click_observed_element(window, guard_trigger.clone(), cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "sysproxy guard toggled via Collapsible trigger",
+        |cx| {
+            cx.read(|cx| store.read(cx).settings().syncable.sysproxy_guard_enabled != initial_guard)
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            gpui_base::test_support::find(window, &[], &guard_content).is_some(),
+            !initial_guard,
+            "sysproxy guard collapsible content must toggle after first trigger click"
+        );
+        click_observed_element(window, guard_trigger.clone(), cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "sysproxy guard restored via second Collapsible trigger click",
+        |cx| {
+            cx.read(|cx| store.read(cx).settings().syncable.sysproxy_guard_enabled == initial_guard)
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            gpui_base::test_support::find(window, &[], &guard_content).is_some(),
+            initial_guard,
+            "sysproxy guard collapsible content must restore after second trigger click"
+        );
+    })
+    .unwrap();
+
+    // 3. Kernel category: delay timeout NumberInput stepper + dirty-save dock, plus DNS & External Controller Collapsibles.
+    let timeout_inc =
+        ElementId::from((ElementId::from("settings-delay-test-timeout"), "increment"));
+    let dns_trigger = ElementId::from((
+        ElementId::from("settings-dns-override-collapsible"),
+        "trigger",
+    ));
+    let dns_content = ElementId::from((
+        ElementId::from("settings-dns-override-collapsible"),
+        "content",
+    ));
+    let ext_trigger =
+        ElementId::from((ElementId::from("settings-ext-ctrl-collapsible"), "trigger"));
+    let ext_content =
+        ElementId::from((ElementId::from("settings-ext-ctrl-collapsible"), "content"));
+
+    let initial_timeout = cx.read(|cx| {
+        store
+            .read(cx)
+            .settings()
+            .syncable
+            .default_delay_test_timeout_ms
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_none());
+
+        // Step delay timeout (+100ms) -> dirty bar appears -> Save & Apply persists.
+        click_observed_element(window, timeout_inc, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_some());
+        click_observed_element(window, dirty_save_id.clone(), cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "kernel delay timeout stepped (+100ms) via dirty-save dock",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .settings()
+                    .syncable
+                    .default_delay_test_timeout_ms
+                    == initial_timeout + 100
+                    && !settings_view.read(cx).has_active_dirty_changes()
+            })
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_none());
+
+        // Toggle DNS override Collapsible open.
+        click_observed_element(window, dns_trigger.clone(), cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "DNS enabled via Collapsible trigger",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.dns.enabled),
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &dns_content).is_some());
+        // Collapse DNS override back cleanly (two-way Collapsible check).
+        click_observed_element(window, dns_trigger, cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "DNS disabled via second Collapsible trigger click",
+        |cx| cx.read(|cx| !store.read(cx).settings().syncable.dns.enabled),
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &dns_content).is_none());
+
+        // Scroll down so External Controller Collapsible is inside the 1080px viewport.
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(550.0), px(540.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-360.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        let _ = window.draw(cx);
+
+        // Toggle External Controller Collapsible open then closed.
+        assert!(!settings_view.read(cx).is_external_controller_expanded());
+        assert!(gpui_base::test_support::find(window, &[], &ext_content).is_none());
+        click_observed_element(window, ext_trigger.clone(), cx);
+        let _ = window.draw(cx);
+        assert!(settings_view.read(cx).is_external_controller_expanded());
+        assert!(gpui_base::test_support::find(window, &[], &ext_content).is_some());
+        click_observed_element(window, ext_trigger, cx);
+        let _ = window.draw(cx);
+        assert!(!settings_view.read(cx).is_external_controller_expanded());
+        assert!(gpui_base::test_support::find(window, &[], &ext_content).is_none());
+    })
+    .unwrap();
+
+    // 4. General category: Global Hotkeys Collapsible two-way toggle.
+    let hotkeys_trigger =
+        ElementId::from((ElementId::from("settings-hotkeys-collapsible"), "trigger"));
+    let hotkeys_content =
+        ElementId::from((ElementId::from("settings-hotkeys-collapsible"), "content"));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::General, cx));
+        let _ = window.draw(cx);
+        // Scroll down so Global Hotkeys Collapsible sits comfortably inside the 1080px viewport.
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(550.0), px(540.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-360.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &hotkeys_content).is_none());
+        click_observed_element(window, hotkeys_trigger.clone(), cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "global hotkeys enabled via Collapsible trigger",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.hotkeys.enabled),
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(gpui_base::test_support::find(window, &[], &hotkeys_content).is_some());
+        click_observed_element(window, hotkeys_trigger, cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "global hotkeys disabled via second Collapsible trigger click",
+        |cx| cx.read(|cx| !store.read(cx).settings().syncable.hotkeys.enabled),
+    );
+
+    // 5. Maintenance polish: SoftBurstEmblem About logo mark & SelectableText in DiagnosticPreviewSheet.
+    cx.update_window(window.into(), |_, window, cx| {
+        settings_view.update(cx, |v, cx| {
+            v.select_category(SettingsCategory::Maintenance, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-about-logo-mark")
+            )
+            .is_some(),
+            "About card SoftBurstEmblem + VerveLogoMark must render"
+        );
+
+        settings_view.update(cx, |v, cx| v.open_diagnostic_preview_sheet(window, cx));
+        let _ = window.draw(cx);
+        assert!(sheet_host.read(cx).is_open(cx));
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "diagnostic preview loaded and rendered SelectableText",
+        |cx| {
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("diagnostics-preview-summary-text"),
+                )
+                .is_some_and(|snap| {
+                    snap.role() == Some(Role::Label)
+                        && snap.value().is_some_and(|v| !v.trim().is_empty())
+                })
+            })
+            .unwrap_or(false)
+        },
+    );
 
     cx.update_window(window.into(), |_, window, _| {
         window.remove_window();

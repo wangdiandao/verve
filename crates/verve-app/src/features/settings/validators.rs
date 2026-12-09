@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use gpui::{App, Entity, Focusable, Window};
-use gpui_material::{TextAreaState, TextFieldState};
+use gpui_material::{NumberInputState, TextAreaState, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::SettingsSlice;
 pub use verve_core::config::generate_controller_secret;
@@ -399,6 +399,53 @@ pub(super) fn sync_multiline_input(
         let next = target.to_owned();
         entity.update(cx, |state, cx| state.set_value(next, window, cx));
     }
+}
+
+pub(super) fn sync_number_input(
+    entity: &Entity<NumberInputState>,
+    is_dirty: bool,
+    target: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (is_focused, current_value) = {
+        let state = entity.read(cx);
+        (state.focus_handle(cx).is_focused(window), state.text(cx))
+    };
+    if should_sync_field(is_dirty, is_focused, current_value.as_ref(), target) {
+        let next = target.to_owned();
+        entity.update(cx, |state, cx| state.set_text(next, window, cx));
+    }
+}
+
+pub(super) fn reset_single_input(
+    entity: &Entity<TextFieldState>,
+    target: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let next = target.to_owned();
+    entity.update(cx, |state, cx| state.set_value(next, window, cx));
+}
+
+pub(super) fn reset_multiline_input(
+    entity: &Entity<TextAreaState>,
+    target: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let next = target.to_owned();
+    entity.update(cx, |state, cx| state.set_value(next, window, cx));
+}
+
+pub(super) fn reset_number_input(
+    entity: &Entity<NumberInputState>,
+    target: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let next = target.to_owned();
+    entity.update(cx, |state, cx| state.set_text(next, window, cx));
 }
 
 #[cfg(test)]

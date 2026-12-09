@@ -236,23 +236,19 @@ impl Render for WebDavHistorySheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let refresh_view = cx.weak_entity();
-        let refresh_label = rust_i18n::t!("common.refresh").into_owned();
         let refresh_busy = self.loading;
-        let refresh_btn = Button::tonal("webdav-history-refresh", refresh_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if refresh_busy {
-                MorphLoader::new("webdav-history-loading", refresh_label)
-                    .size(px(16.0))
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::REFRESH).into_any_element()
-            })
-            .disabled(refresh_busy)
-            .on_activate(move |window, cx| {
-                let _ = refresh_view.update(cx, |this, cx| {
-                    this.refresh(window, cx);
-                });
+        let refresh_btn = Button::tonal(
+            "webdav-history-refresh",
+            rust_i18n::t!("common.refresh").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::REFRESH))
+        .loading(refresh_busy)
+        .on_activate(move |window, cx| {
+            let _ = refresh_view.update(cx, |this, cx| {
+                this.refresh(window, cx);
             });
+        });
 
         let header = div()
             .w_full()
@@ -321,22 +317,14 @@ impl Render for WebDavHistorySheet {
 
                 let restore_view = cx.weak_entity();
                 let restore_id = meta.id.clone();
-                let restore_label =
-                    rust_i18n::t!("settings.maintenance.webdav.history_restore_btn").into_owned();
                 let restore_btn = Button::new(
                     format!("webdav-snapshot-restore-{idx}"),
-                    restore_label.clone(),
+                    rust_i18n::t!("settings.maintenance.webdav.history_restore_btn").into_owned(),
                 )
                 .size(ControlSize::Small)
                 .variant(ButtonVariant::FilledTonal)
-                .leading_icon(if is_busy {
-                    MorphLoader::new(("webdav-snapshot-loader", idx), restore_label)
-                        .size(px(16.0))
-                        .into_any_element()
-                } else {
-                    symbol_icon(Symbol::DOWNLOAD).into_any_element()
-                })
-                .disabled(is_busy)
+                .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+                .loading(is_busy)
                 .on_activate(move |window, cx| {
                     let _ = restore_view.update(cx, |this, cx| {
                         this.request_restore(restore_id.clone(), window, cx);

@@ -12,8 +12,8 @@ use gpui::{
 };
 use gpui_material::theme::{ColorRole, CornerRole, Density};
 use gpui_material::{
-    Button, ControlSize, Menu, MenuItem, MenuItemStyle, Scrollbar, SemanticTone, Switch, Text,
-    TextFieldState, ThemeScope, material_theme,
+    Button, ControlSize, ListItem, ListSection, Menu, MenuItem, MenuItemStyle, Scrollbar,
+    SemanticTone, SwitchTile, Text, TextFieldState, ThemeScope, material_theme,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
@@ -21,13 +21,14 @@ use verve_core::{
     ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ImportClient,
 };
 use verve_ui_kit::{
-    EditorialHeader, EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
-    SheetFooter, TonalPill, TonalPillTone, editorial_menu_style, theme_tokens,
+    EditorialHeader, EmptyCanvas, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter,
+    ThemeTokens, TonalPill, TonalPillTone, editorial_menu_style, theme_tokens,
 };
 
 use super::validators::open_path_or_url_in_os;
 use super::{
-    SettingsView, editorial_text_field, setting_action_row, settings_section, tonal_banner,
+    SettingsView, editorial_list_item_colors, editorial_list_section, editorial_text_field,
+    setting_action_item, settings_section, tonal_banner,
 };
 use crate::bridge::CommandDispatcher;
 use crate::shell::SideSheetSpec;
@@ -291,61 +292,30 @@ impl ClientImportSheet {
             .detach();
     }
 
-    fn render_parts(&self, plan: &ClientImportPlan, cx: &mut Context<Self>) -> SegmentedGroup {
-        let mut group = SegmentedGroup::new();
+    fn render_parts(&self, plan: &ClientImportPlan, cx: &mut Context<Self>) -> ListSection {
+        let tokens = theme_tokens(cx);
+        let mut section = ListSection::segmented("client-import-parts-list");
         for part in plan.available_parts() {
             let weak = cx.weak_entity();
             let label = part_label(part);
             let summary = part_summary(plan, part);
             let checked = self.selected.contains(&part);
-            let sw = Switch::new(
+            let mut tile = SwitchTile::new(
                 format!("client-import-part-{}", part_id(part)),
-                label.clone(),
+                label,
                 checked,
             )
-            .show_label(false)
             .disabled(self.applying)
-            .checked_icon(symbol_icon(Symbol::CHECK).size(px(14.0)))
+            .colors(editorial_list_item_colors(&tokens))
             .on_change(move |on, _, cx| {
                 let _ = weak.update(cx, |this, cx| this.set_part_selected(part, on, cx));
             });
-
-            let mut left = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    Text::title_small(label)
-                        .emphasized(true)
-                        .color(ColorRole::OnSurface),
-                );
             if !summary.is_empty() {
-                left = left.child(div().flex().flex_row().flex_wrap().child(
-                    TonalPill::new(summary).tone(if checked {
-                        TonalPillTone::Secondary
-                    } else {
-                        TonalPillTone::Neutral
-                    }),
-                ));
+                tile = tile.supporting(summary);
             }
-
-            group = group.row(
-                SegmentedRow::new().child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(left)
-                        .child(div().flex_none().child(sw)),
-                ),
-            );
+            section = section.item(tile);
         }
-        group
+        section
     }
 
     fn render_report(
@@ -488,22 +458,18 @@ impl Render for ClientImportSheet {
         });
 
         let scan_view = cx.weak_entity();
-        let scan_label = rust_i18n::t!("settings.maintenance.client_import.scan_btn").into_owned();
         let scan_busy = self.scanning;
-        let scan_btn = Button::filled("client-import-scan", scan_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if scan_busy {
-                MorphLoader::new("client-import-scan-loader", scan_label)
-                    .size(px(16.0))
-                    .color(tokens.on_primary)
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::SEARCH).into_any_element()
-            })
-            .disabled(scan_busy || self.applying)
-            .on_activate(move |window, cx| {
-                let _ = scan_view.update(cx, |this, cx| this.scan(window, cx));
-            });
+        let scan_btn = Button::filled(
+            "client-import-scan",
+            rust_i18n::t!("settings.maintenance.client_import.scan_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::SEARCH))
+        .loading(scan_busy)
+        .disabled(self.applying)
+        .on_activate(move |window, cx| {
+            let _ = scan_view.update(cx, |this, cx| this.scan(window, cx));
+        });
 
         let dir_group = SegmentedGroup::new()
             .row(SegmentedRow::new().child(dir_field))
@@ -545,7 +511,7 @@ impl Render for ClientImportSheet {
                     .icon(symbol_icon(Symbol::FOLDER_OPEN).size(px(28.0))),
                 );
             } else {
-                body = body.child(settings_section(
+                body = body.child(editorial_list_section(
                     rust_i18n::t!("settings.maintenance.client_import.parts_title").into_owned(),
                     Some(
                         TonalPill::new(format!(
@@ -569,23 +535,18 @@ impl Render for ClientImportSheet {
         }
 
         let apply_view = cx.weak_entity();
-        let apply_label =
-            rust_i18n::t!("settings.maintenance.client_import.apply_btn").into_owned();
         let apply_busy = self.applying;
-        let apply_btn = Button::filled("client-import-apply", apply_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if apply_busy {
-                MorphLoader::new("client-import-apply-loader", apply_label)
-                    .size(px(16.0))
-                    .color(tokens.on_primary)
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::MOVE_TO_INBOX).into_any_element()
-            })
-            .disabled(apply_busy || self.plan.is_none() || self.selected.is_empty())
-            .on_activate(move |window, cx| {
-                let _ = apply_view.update(cx, |this, cx| this.apply(window, cx));
-            });
+        let apply_btn = Button::filled(
+            "client-import-apply",
+            rust_i18n::t!("settings.maintenance.client_import.apply_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::MOVE_TO_INBOX))
+        .loading(apply_busy)
+        .disabled(self.plan.is_none() || self.selected.is_empty())
+        .on_activate(move |window, cx| {
+            let _ = apply_view.update(cx, |this, cx| this.apply(window, cx));
+        });
 
         div()
             .id("settings-client-import-sheet")
@@ -851,7 +812,11 @@ impl SettingsView {
         sheet
     }
 
-    pub(super) fn render_client_import_row(&self, cx: &mut Context<Self>) -> SegmentedRow {
+    pub(super) fn render_client_import_item(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> ListItem {
         let view = cx.weak_entity();
         let outer_density = material_theme(cx).layout.density;
         let trigger = ThemeScope::new(
@@ -917,10 +882,12 @@ impl SettingsView {
         )
         .density(Density::Compact);
 
-        setting_action_row(
+        setting_action_item(
+            "settings-client-import-row",
             rust_i18n::t!("settings.import_from_client").into_owned(),
             None,
             menu,
+            tokens,
         )
     }
 }
