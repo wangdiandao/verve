@@ -1,8 +1,9 @@
 //! Declarative 5-route navigation registry and variable-axis Material Symbols icon helpers
 //! for [`crate::shell::AppShell`] and vertical feature slices.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use gpui_material::Icon;
 use gpui_material_symbols::{Style as SymbolStyle, Symbol};
@@ -69,14 +70,29 @@ pub const fn route_registry() -> &'static [RouteDescriptor] {
 
 type SymbolCacheKey = (Symbol, SymbolStyle, bool);
 
+thread_local! {
+    /// Lock-free L1 cache on the UI thread holding shared `Arc<[u8]>` handles populated from the
+    /// process-wide `RwLock` cache so hot-path `symbol_icon(...)` calls incur zero lock contention.
+    static LOCAL_SYMBOL_CACHE: RefCell<HashMap<SymbolCacheKey, Arc<[u8]>>> =
+        RefCell::new(HashMap::new());
+}
+
 fn cached_symbol_svg_bytes(symbol: Symbol, style: SymbolStyle, filled: bool) -> Arc<[u8]> {
-    static CACHE: OnceLock<Mutex<HashMap<SymbolCacheKey, Arc<[u8]>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (symbol, style, filled);
-    if let Ok(guard) = cache.lock()
+    if let Some(bytes) = LOCAL_SYMBOL_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return bytes;
+    }
+
+    static GLOBAL_CACHE: OnceLock<RwLock<HashMap<SymbolCacheKey, Arc<[u8]>>>> = OnceLock::new();
+    let cache = GLOBAL_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
         && let Some(bytes) = guard.get(&key)
     {
-        return Arc::clone(bytes);
+        let shared = Arc::clone(bytes);
+        LOCAL_SYMBOL_CACHE.with(|local| {
+            local.borrow_mut().insert(key, Arc::clone(&shared));
+        });
+        return shared;
     }
 
     let rendered: Arc<[u8]> = symbol
@@ -90,11 +106,15 @@ fn cached_symbol_svg_bytes(symbol: Symbol, style: SymbolStyle, filled: bool) -> 
         .into_bytes()
         .into();
 
-    if let Ok(mut guard) = cache.lock() {
+    let canonical = if let Ok(mut guard) = cache.write() {
         Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&rendered)))
     } else {
         rendered
-    }
+    };
+    LOCAL_SYMBOL_CACHE.with(|local| {
+        local.borrow_mut().insert(key, Arc::clone(&canonical));
+    });
+    canonical
 }
 
 /// Converts a Material Symbol into a theme-tinted rounded outlined [`gpui_material::Icon`],

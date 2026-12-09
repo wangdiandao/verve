@@ -10,8 +10,8 @@ use gpui_material::{
     Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::ProfilesSlice;
 use verve_core::config::{ProfileEntry, ProfileSource, ProfileUsage};
+use verve_core::{ProfilesSlice, SettingsSlice};
 use verve_ui_kit::{
     MorphLoader, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar,
     editorial_menu_style, format_bytes, format_unix_date, format_unix_datetime,
@@ -32,6 +32,7 @@ impl ProfilesView {
         idx: usize,
         entry: &ProfileEntry,
         profiles: &ProfilesSlice,
+        settings: &SettingsSlice,
         now_unix: i64,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -150,8 +151,8 @@ impl ProfilesView {
             );
         }
 
-        let header_activate_cmd = self.commands.clone();
-        let header_activate_id = entry.id.clone();
+        let row_activate_cmd = self.commands.clone();
+        let row_activate_id = entry.id.clone();
 
         let title_block = div()
             .id(("profile-card-header", idx))
@@ -161,11 +162,6 @@ impl ProfilesView {
             .flex_row()
             .items_center()
             .gap(px(14.0))
-            .when(!is_active, |el| {
-                el.cursor_pointer().on_click(move |_, _, _| {
-                    header_activate_cmd.activate_profile(header_activate_id.clone());
-                })
-            })
             .child(leading_badge)
             .child(
                 div()
@@ -205,11 +201,15 @@ impl ProfilesView {
         // Trailing action cluster: Activate (inactive), Refresh (remote w/ MorphLoader),
         // Overrides workbench, Edit Metadata, and `⋯` overflow menu.
         let mut actions = div()
+            .id(("profile-card-actions", idx))
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(4.0))
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            });
 
         if !is_active {
             let activate_cmd = self.commands.clone();
@@ -312,10 +312,7 @@ impl ProfilesView {
             ));
         }
 
-        let homepage_url = self
-            .store
-            .read(cx)
-            .settings()
+        let homepage_url = settings
             .syncable
             .profile_web_page_url(&entry.id)
             .map(ToOwned::to_owned);
@@ -463,18 +460,23 @@ impl ProfilesView {
             );
         }
 
+        let more_label = rust_i18n::t!("profiles.more_actions_btn").into_owned();
         let overflow_menu = Menu::new(
             SharedString::from(format!("profile-more-menu-{idx}")),
             IconButton::new(
                 ("profile-more-btn", idx),
-                rust_i18n::t!("profiles.more_actions_btn").into_owned(),
+                more_label.clone(),
                 symbol_icon(Symbol::MORE_HORIZ),
             )
             .size(ControlSize::ExtraSmall),
             overflow_items,
         )
         .appearance(editorial_menu_style());
-        actions = actions.child(overflow_menu);
+        actions = actions.child(Tooltip::plain(
+            ("profile-more-tip", idx),
+            overflow_menu,
+            more_label,
+        ));
 
         let top_row = div()
             .w_full()
@@ -549,7 +551,11 @@ impl ProfilesView {
             .id(SharedString::from(format!("profile-card-{}", entry.id)))
             .aria_label(entry.name.clone())
             .selected(is_active)
-            .clickable(!is_active)
+            .when(!is_active, |row| {
+                row.on_click(move |_, _| {
+                    row_activate_cmd.activate_profile(row_activate_id.clone());
+                })
+            })
             .padding_x(px(20.0))
             .padding_y(px(16.0))
             .child(content)
@@ -680,7 +686,8 @@ fn render_usage_section(
                     rust_i18n::t!("profiles.quota_label").into_owned(),
                 )
                 .value(fraction)
-                .tone(quota_tone(fraction)),
+                .tone(quota_tone(fraction))
+                .animate_wave(is_active),
             )
         })
 }

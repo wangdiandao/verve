@@ -3,12 +3,10 @@
 //! - `SettingsView` service version/exit-reason/repair rendering and non-optimistic form feedback.
 //! - `OverviewView` stopped-kernel System Proxy guard and truthful backend error toasts.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +15,6 @@ use gpui::{
     AppContext, Bounds, ElementId, Entity, IntoElement, ParentElement, Render, Styled,
     TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
 };
-use gpui_material::MaterialRoot;
 use verve_app::features::overview::OverviewView;
 use verve_app::features::settings::{SettingsCategory, SettingsView};
 use verve_app::{
@@ -298,21 +295,14 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
         })
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell");
-    let shell = shell_ref.borrow().clone().expect("shell");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // 1. Healthy baseline: no alert banner is rendered.
     cx.update_window(window.into(), |_, window, cx| {
@@ -526,32 +516,26 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
         })
     });
 
-    let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
-    let view_cap = Rc::clone(&view_slot);
-    let window = cx
-        .update(|cx| {
-            let opts = window_options_with_size(1024.0, 760.0, cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let app_shell =
-                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell: ShellHandle = app_shell.read(cx).shell_handle().clone();
-                let sheet_host = app_shell.read(cx).sheet_host().clone();
-                let confirm_host = app_shell.read(cx).confirm_host().clone();
-                let modal_host = app_shell.read(cx).modal_host().clone();
-                let view = cx.new(|cx| SettingsView::new(store_c, cmds_c, shell, cx));
-                *view_cap.borrow_mut() = Some(view.clone());
-                cx.new(|_| ViewTestHost {
-                    view,
-                    sheet_host,
-                    confirm_host,
-                    modal_host,
-                })
-            })
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.update(|cx| window_options_with_size(1024.0, 760.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let app_shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell: ShellHandle = app_shell.read(cx).shell_handle().clone();
+        let sheet_host = app_shell.read(cx).sheet_host().clone();
+        let confirm_host = app_shell.read(cx).confirm_host().clone();
+        let modal_host = app_shell.read(cx).modal_host().clone();
+        let view = cx.new(|cx| SettingsView::new(store_c, cmds_c, shell, cx));
+        cx.new(|_| ViewTestHost {
+            view,
+            sheet_host,
+            confirm_host,
+            modal_host,
         })
-        .expect("open settings window");
-    let settings_view = view_slot.borrow().clone().expect("settings view");
+    });
+    let settings_view = cx.read(|cx| host.read(cx).view.clone());
 
     // 1. Submit Network form while backend reload rejects -> MUST NOT emit green "Saved" toast!
     let _ = drain_toasts(&toast_rx);
@@ -783,32 +767,26 @@ fn overview_guards_system_proxy_when_stopped_and_surfaces_toggle_errors(cx: &mut
         })
     });
 
-    let view_slot: Rc<RefCell<Option<Entity<OverviewView>>>> = Rc::new(RefCell::new(None));
-    let view_cap = Rc::clone(&view_slot);
-    let window = cx
-        .update(|cx| {
-            let opts = window_options_with_size(1080.0, 720.0, cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let app_shell =
-                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell: ShellHandle = app_shell.read(cx).shell_handle().clone();
-                let sheet_host = app_shell.read(cx).sheet_host().clone();
-                let confirm_host = app_shell.read(cx).confirm_host().clone();
-                let modal_host = app_shell.read(cx).modal_host().clone();
-                let view = cx.new(|cx| OverviewView::new(store_c, cmds_c, shell, cx));
-                *view_cap.borrow_mut() = Some(view.clone());
-                cx.new(|_| ViewTestHost {
-                    view,
-                    sheet_host,
-                    confirm_host,
-                    modal_host,
-                })
-            })
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.update(|cx| window_options_with_size(1080.0, 720.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let app_shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell: ShellHandle = app_shell.read(cx).shell_handle().clone();
+        let sheet_host = app_shell.read(cx).sheet_host().clone();
+        let confirm_host = app_shell.read(cx).confirm_host().clone();
+        let modal_host = app_shell.read(cx).modal_host().clone();
+        let view = cx.new(|cx| OverviewView::new(store_c, cmds_c, shell, cx));
+        cx.new(|_| ViewTestHost {
+            view,
+            sheet_host,
+            confirm_host,
+            modal_host,
         })
-        .expect("open overview window");
-    let overview = view_slot.borrow().clone().expect("overview view");
+    });
+    let overview = cx.read(|cx| host.read(cx).view.clone());
 
     // 1. With kernel stopped, System Proxy switch is disabled and enabling emits a truthful error toast.
     let _ = drain_toasts(&toast_rx);

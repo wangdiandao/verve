@@ -6,10 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, SemanticTone, Text};
+use gpui_material::{Button, ControlSize, Scrollbar, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::DiagnosticPreview;
 use verve_ui_kit::{
@@ -70,6 +70,7 @@ pub struct DiagnosticPreviewSheet {
     exporting: bool,
     error_message: Option<String>,
     active_section: DiagnosticSection,
+    scroll: ScrollHandle,
 }
 
 impl DiagnosticPreviewSheet {
@@ -82,6 +83,7 @@ impl DiagnosticPreviewSheet {
             exporting: false,
             error_message: None,
             active_section: DiagnosticSection::Summary,
+            scroll: ScrollHandle::new(),
         };
         sheet.reload_preview(window, cx);
         sheet
@@ -333,18 +335,34 @@ impl Render for DiagnosticPreviewSheet {
                             } else {
                                 addrs
                             };
-                            let status = if iface.is_up { "UP" } else { "DOWN" };
+                            let status = if iface.is_up {
+                                rust_i18n::t!("settings.maintenance.diagnostics.iface_up")
+                                    .into_owned()
+                            } else {
+                                rust_i18n::t!("settings.maintenance.diagnostics.iface_down")
+                                    .into_owned()
+                            };
                             let status_tone = if iface.is_up {
                                 TonalPillTone::Success
                             } else {
                                 TonalPillTone::Neutral
                             };
                             let (kind_tag, kind_tone) = if iface.is_tun_like {
-                                ("TUN", TonalPillTone::Primary)
+                                ("TUN".to_owned(), TonalPillTone::Primary)
                             } else if iface.is_loopback {
-                                ("Loopback", TonalPillTone::Neutral)
+                                (
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.iface_loopback"
+                                    )
+                                    .into_owned(),
+                                    TonalPillTone::Neutral,
+                                )
                             } else {
-                                ("NIC", TonalPillTone::Secondary)
+                                (
+                                    rust_i18n::t!("settings.maintenance.diagnostics.iface_nic")
+                                        .into_owned(),
+                                    TonalPillTone::Secondary,
+                                )
                             };
                             let title = if iface.description.trim().is_empty() {
                                 iface.name.clone()
@@ -525,11 +543,30 @@ impl Render for DiagnosticPreviewSheet {
 
         div()
             .id("diagnostics-preview-sheet")
-            .w_full()
+            .size_full()
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(SheetBody::new().child(section_switcher).child(body))
+            .child(div().flex_none().w_full().child(section_switcher))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("diagnostics-preview-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(SheetBody::new().child(body)),
+                    )
+                    .child(Scrollbar::vertical(
+                        "diagnostics-preview-scrollbar",
+                        &self.scroll,
+                    )),
+            )
             .child(
                 SheetFooter::new()
                     .child(refresh_btn)

@@ -2,46 +2,20 @@
 //! avoiding monolithic modal enums.
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::{
     AnyView, App, AppContext, Context, Entity, IntoElement, Pixels, Render, SharedString,
     WeakEntity, Window, div, px,
 };
 use gpui_base::motion::{Easing, MotionStatus, Presence, Transition};
-use gpui_material::foundation::current_material_theme;
-use gpui_material::theme::{
-    CornerShape, Elevation, LogicalEdges, MotionKind, MotionSpec, MotionSpeed,
-};
+use gpui_material::foundation::{current_material_theme, motion_duration};
+use gpui_material::theme::{CornerShape, Elevation, LogicalEdges, MotionKind, MotionSpeed};
 use gpui_material::{
     Dialog, DialogState, SemanticTone, Sheet, SheetColors, SheetEdge, SheetMode, SheetPlacement,
 };
 use verve_ui_kit::theme_tokens;
 
 use super::nav::RouteId;
-
-fn sheet_presence_duration_ms(spec: MotionSpec) -> u64 {
-    match spec {
-        MotionSpec::Instant => 0,
-        MotionSpec::Tween { duration_ms, .. } => u64::from(duration_ms),
-        MotionSpec::Spring(spring) => {
-            if !spring.stiffness.is_finite()
-                || !spring.damping_ratio.is_finite()
-                || spring.stiffness <= 0.0
-                || spring.damping_ratio <= 0.0
-            {
-                return 200;
-            }
-            let decay = spring.damping_ratio * spring.stiffness.sqrt();
-            let secs = 4.6 / decay;
-            if secs.is_finite() {
-                (secs * 1000.0).round().clamp(80.0, 800.0) as u64
-            } else {
-                200
-            }
-        }
-    }
-}
 
 /// Callback invoked before a user-initiated close of a [`SideSheetHost`].
 ///
@@ -254,7 +228,7 @@ impl Render for SideSheetHost {
 
         let reduced = cx.reduce_motion();
         let theme = current_material_theme(window, cx);
-        let duration_ms = sheet_presence_duration_ms(theme.motion.spec(
+        let duration = motion_duration(theme.motion.spec(
             MotionKind::Spatial,
             if opening {
                 MotionSpeed::Slow
@@ -264,7 +238,7 @@ impl Render for SideSheetHost {
             reduced,
         ));
         let presence = Presence::new(("verve-side-sheet", "host-presence"), opening)
-            .transition(Transition::new(Duration::from_millis(duration_ms)).easing(Easing::EaseOut))
+            .transition(Transition::new(duration).easing(Easing::EaseOut))
             .sample(window, cx);
 
         if !opening && (reduced || !presence.should_render()) {

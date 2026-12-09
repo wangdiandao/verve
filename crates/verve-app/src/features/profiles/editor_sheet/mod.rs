@@ -29,6 +29,7 @@ use verve_ui_kit::theme_tokens;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon_filled;
+use crate::shell::sheet_host::{ConfirmDialogSpec, ShellHandle};
 
 /// Starter YAML Merge template inserted by the workbench Template action.
 pub const STARTER_MERGE_YAML_TEMPLATE: &str =
@@ -211,6 +212,7 @@ pub struct OverrideWorkbenchSheet {
     pub(super) active_tab: OverrideWorkbenchTab,
     pub(super) store: Entity<UiStore>,
     pub(super) commands: CommandDispatcher,
+    shell: Option<ShellHandle>,
     editor_state: Entity<EditorState>,
     saved_content: String,
     load_generation: u64,
@@ -309,6 +311,7 @@ impl OverrideWorkbenchSheet {
             active_tab,
             store,
             commands,
+            shell: None,
             editor_state,
             saved_content: String::new(),
             load_generation: 0,
@@ -329,6 +332,13 @@ impl OverrideWorkbenchSheet {
         };
         sheet.load_active_tab(window, cx);
         sheet
+    }
+
+    /// Attaches a [`ShellHandle`] so switching tabs with unsaved edits prompts via the shell's
+    /// confirmation dialog instead of silently discarding modifications.
+    pub fn with_shell(mut self, shell: ShellHandle) -> Self {
+        self.shell = Some(shell);
+        self
     }
 
     /// Returns the workbench scope (`Profile` or `Global`).
@@ -418,14 +428,54 @@ impl OverrideWorkbenchSheet {
     }
 
     /// Switches to `tab` (normalized for the current scope) and asynchronously loads its contents.
+    ///
+    /// Ignores tab switches while an async Save/Validate/Trial operation is in flight (`self.busy`).
+    /// When a [`ShellHandle`] is attached and the current tab has unsaved edits, opens a
+    /// destructive confirmation dialog before discarding modifications.
     pub fn select_tab(
         &mut self,
         tab: OverrideWorkbenchTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let normalized = tab.normalize_for_scope(&self.scope);
         if self.active_tab == normalized {
+            return;
+        }
+        if self.is_dirty(cx)
+            && let Some(shell) = self.shell.clone()
+        {
+            let weak = cx.weak_entity();
+            shell.open_confirm(
+                ConfirmDialogSpec::new(
+                    rust_i18n::t!("common.unsaved_changes.title").into_owned(),
+                    rust_i18n::t!("profiles.workbench.switch_tab_unsaved_desc").into_owned(),
+                    rust_i18n::t!("common.unsaved_changes.discard").into_owned(),
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_tab_switch(normalized, window, cx);
+                        });
+                    },
+                )
+                .destructive(true),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.apply_tab_switch(normalized, window, cx);
+    }
+
+    fn apply_tab_switch(
+        &mut self,
+        normalized: OverrideWorkbenchTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.active_tab == normalized {
             return;
         }
         self.active_tab = normalized;

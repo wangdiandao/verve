@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 use gpui::{
     AppContext, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px,
 };
-use gpui_material::MaterialRoot;
 use verve_app::features::profiles::{
     DEFAULT_LOCAL_YAML_TEMPLATE, OverrideWorkbenchSheet, OverrideWorkbenchTab, ProfileMetaSheet,
     ProfilesView, STARTER_MERGE_YAML_TEMPLATE, WorkbenchPanelTab,
@@ -250,38 +249,30 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let view_ref: Rc<RefCell<Option<Entity<ProfilesView>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
-    let view_cap = Rc::clone(&view_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let shell_cmds = shell_commands.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell =
-                    cx.new(|cx| AppShell::new(store_c.clone(), shell_cmds.clone(), window, cx));
-                let shell_handle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                *view_cap.borrow_mut() = Some(view.clone());
-                cx.new(|_| WorkbenchHarnessRoot {
-                    _shell: shell,
-                    view,
-                    sheet_host,
-                    confirm_host,
-                })
-            })
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let shell_cmds = shell_commands.clone();
+    let cmds_c = commands.clone();
+    let (window, root) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), shell_cmds.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
+        cx.new(|_| WorkbenchHarnessRoot {
+            _shell: shell,
+            view,
+            sheet_host,
+            confirm_host,
         })
-        .expect("open workbench harness window");
+    });
 
-    let shell = shell_ref.borrow().clone().unwrap();
-    let view = view_ref.borrow().clone().unwrap();
+    let (shell, view) = cx.read(|cx| {
+        let r = root.read(cx);
+        (r._shell.clone(), r.view.clone())
+    });
 
     // 1. Open workbench via ProfilesView helper and draw in zh-CN & en-US.
     cx.update_window(window.into(), |_, window, cx| {
@@ -728,38 +719,30 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let view_ref: Rc<RefCell<Option<Entity<ProfilesView>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
-    let view_cap = Rc::clone(&view_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let shell_cmds = shell_commands.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell =
-                    cx.new(|cx| AppShell::new(store_c.clone(), shell_cmds.clone(), window, cx));
-                let shell_handle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                *view_cap.borrow_mut() = Some(view.clone());
-                cx.new(|_| WorkbenchHarnessRoot {
-                    _shell: shell,
-                    view,
-                    sheet_host,
-                    confirm_host,
-                })
-            })
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let shell_cmds = shell_commands.clone();
+    let cmds_c = commands.clone();
+    let (window, root) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), shell_cmds.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
+        cx.new(|_| WorkbenchHarnessRoot {
+            _shell: shell,
+            view,
+            sheet_host,
+            confirm_host,
         })
-        .expect("open global/meta harness window");
+    });
 
-    let shell = shell_ref.borrow().clone().unwrap();
-    let view = view_ref.borrow().clone().unwrap();
+    let (shell, view) = cx.read(|cx| {
+        let r = root.read(cx);
+        (r._shell.clone(), r.view.clone())
+    });
 
     // 1. Open Global Overrides workbench, toggle global switches, and save global merge & script.
     let global_ref: Rc<RefCell<Option<Entity<OverrideWorkbenchSheet>>>> =

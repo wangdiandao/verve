@@ -19,8 +19,9 @@ use gpui::{
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Button, ButtonVariant, ControlSize, IconButton, SearchBar, SearchStyle, SemanticTone, Text,
-    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
+    Button, ButtonVariant, ControlSize, IconButton, Scrollbar, SearchBar, SearchStyle,
+    SemanticTone, Text, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
+    Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileSource, ProfileUsage};
@@ -118,6 +119,13 @@ pub fn redact_subscription_host(url: &str) -> String {
     } else {
         host_part.to_owned()
     }
+}
+
+/// Redacts embedded userinfo (`user:pass@`) and query/fragment parameters (`?token=...`) from a
+/// subscription URL while keeping scheme, host, and path recognizable for detail inspection.
+#[must_use]
+pub fn redact_subscription_url(url: &str) -> String {
+    verve_ui_kit::redact_url(url)
 }
 
 /// Computes the clamped traffic quota usage fraction in `0.0..=1.0`.
@@ -355,10 +363,6 @@ impl ProfilesView {
         self.importing_url = true;
         self.commands
             .notify_info(rust_i18n::t!("profiles.importing_toast").into_owned());
-        input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-        });
-        self.url_has_text = false;
         cx.notify();
 
         let bus = self.commands.bus().clone();
@@ -376,9 +380,18 @@ impl ProfilesView {
                         }
                     })
                     .await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
+                    let succeeded = matches!(result, Ok(Ok(_)));
                     let _ = weak.update(cx, |this, cx| {
                         this.importing_url = false;
+                        if succeeded {
+                            if let Some(url_input) = this.url_input.as_ref() {
+                                url_input.update(cx, |state, cx| {
+                                    state.set_value("", window, cx);
+                                });
+                            }
+                            this.url_has_text = false;
+                        }
                         cx.notify();
                     });
                     match result {
@@ -412,8 +425,21 @@ impl ProfilesView {
         let shell = self.shell.clone();
         let sheet_title = rust_i18n::t!("profiles.local_sheet.title").into_owned();
         let sheet_view = cx.new(|cx| NewLocalProfileSheet::new(store, commands, shell, window, cx));
+        let sheet_weak = sheet_view.downgrade();
+        let shell_guard = self.shell.clone();
         self.shell.open_sheet(
-            SideSheetSpec::new(sheet_title, sheet_view.into()).width(px(LOCAL_SHEET_WIDTH_PX)),
+            SideSheetSpec::new(sheet_title, sheet_view.into())
+                .width(px(LOCAL_SHEET_WIDTH_PX))
+                .before_close(move |window, cx| {
+                    let dirty = sheet_weak
+                        .read_with(cx, |sheet, cx| sheet.is_dirty(cx))
+                        .unwrap_or(false);
+                    if !dirty {
+                        return true;
+                    }
+                    shell_guard.confirm_discard_unsaved_sheet(window, cx);
+                    false
+                }),
             window,
             cx,
         );
@@ -493,8 +519,11 @@ impl ProfilesView {
         let store = self.store.clone();
         let commands = self.commands.clone();
         let title = rust_i18n::t!("profiles.workbench.global_title").into_owned();
-        let view =
-            cx.new(|cx| OverrideWorkbenchSheet::global(initial_tab, store, commands, window, cx));
+        let shell_for_sheet = self.shell.clone();
+        let view = cx.new(|cx| {
+            OverrideWorkbenchSheet::global(initial_tab, store, commands, window, cx)
+                .with_shell(shell_for_sheet)
+        });
         let sheet_weak = view.downgrade();
         let shell_guard = self.shell.clone();
         self.shell.open_sheet(
@@ -538,6 +567,7 @@ impl ProfilesView {
         let commands = self.commands.clone();
         let title =
             rust_i18n::t!("profiles.workbench.profile_title", name = entry.name).into_owned();
+        let shell_for_sheet = self.shell.clone();
         let view = cx.new(|cx| {
             OverrideWorkbenchSheet::for_profile(
                 entry.id,
@@ -548,6 +578,7 @@ impl ProfilesView {
                 window,
                 cx,
             )
+            .with_shell(shell_for_sheet)
         });
         let sheet_weak = view.downgrade();
         let shell_guard = self.shell.clone();
@@ -592,8 +623,21 @@ impl ProfilesView {
         let shell = self.shell.clone();
         let title = rust_i18n::t!("profiles.meta_sheet.title", name = entry.name).into_owned();
         let view = cx.new(|cx| ProfileMetaSheet::new(entry, commands, shell, window, cx));
+        let sheet_weak = view.downgrade();
+        let shell_guard = self.shell.clone();
         self.shell.open_sheet(
-            SideSheetSpec::new(title, view.into()).width(px(META_SHEET_WIDTH_PX)),
+            SideSheetSpec::new(title, view.into())
+                .width(px(META_SHEET_WIDTH_PX))
+                .before_close(move |window, cx| {
+                    let dirty = sheet_weak
+                        .read_with(cx, |sheet, cx| sheet.is_dirty(cx))
+                        .unwrap_or(false);
+                    if !dirty {
+                        return true;
+                    }
+                    shell_guard.confirm_discard_unsaved_sheet(window, cx);
+                    false
+                }),
             window,
             cx,
         );
@@ -658,14 +702,10 @@ impl ProfilesView {
         else {
             return false;
         };
-        let usage = profiles.usages.get(&entry.id).cloned();
-        let is_active = profiles.active_profile_id.as_deref() == Some(entry.id.as_str());
+        let store = self.store.clone();
+        let commands = self.commands.clone();
         let sheet_title = rust_i18n::t!("profiles.sheet.title", name = entry.name).into_owned();
-        let detail_view = cx.new(|_| ProfileDetailSheet {
-            entry,
-            usage,
-            active: is_active,
-        });
+        let detail_view = cx.new(|cx| ProfileDetailSheet::new(entry, store, commands, cx));
         self.shell.open_sheet(
             SideSheetSpec::new(sheet_title, detail_view.into()).width(px(DETAIL_SHEET_WIDTH_PX)),
             window,
@@ -754,8 +794,10 @@ impl Render for ProfilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let url_input = self.ensure_url_input(window, cx);
-        let store = self.store.read(cx);
-        let profiles = store.profiles().clone();
+        let (profiles, settings) = {
+            let store = self.store.read(cx);
+            (store.profiles().clone(), store.settings().clone())
+        };
         let now_unix = current_unix_secs();
 
         let has_remote_profiles = profiles
@@ -812,6 +854,7 @@ impl Render for ProfilesView {
             tokens.on_surface_variant
         };
 
+        let importing_url = self.importing_url;
         let pill_bar = div()
             .w_full()
             .rounded_full()
@@ -822,7 +865,7 @@ impl Render for ProfilesView {
                     rust_i18n::t!("profiles.import_bar.url_label").into_owned(),
                     &url_input,
                 )
-                .clear_button(true)
+                .clear_button(!importing_url)
                 .style(SearchStyle {
                     container: Some(if url_focused {
                         tokens.surface_container_highest
@@ -847,7 +890,7 @@ impl Render for ProfilesView {
                         .text_color(link_icon_color)
                         .child(symbol_icon(Symbol::LINK).size(px(20.0))),
                 )
-                .input(move |field| field.invalid(has_url_error))
+                .input(move |field| field.invalid(has_url_error).disabled(importing_url))
                 .trailing(
                     div()
                         .flex()
@@ -999,7 +1042,7 @@ impl Render for ProfilesView {
             );
         } else {
             let rows = profiles.profiles.iter().enumerate().map(|(idx, entry)| {
-                self.render_profile_row(idx, entry, &profiles, now_unix, &tokens, cx)
+                self.render_profile_row(idx, entry, &profiles, &settings, now_unix, &tokens, cx)
             });
             canvas = canvas.child(SegmentedGroup::new().rows(rows));
         }
@@ -1077,6 +1120,7 @@ impl Render for ProfilesView {
                     .track_scroll(&self.scroll)
                     .child(canvas),
             )
+            .child(Scrollbar::vertical("profiles-scrollbar", &self.scroll))
             .child(floating_dock)
     }
 }
@@ -1158,6 +1202,25 @@ mod tests {
             "127.0.0.1:8080"
         );
         assert_eq!(redact_subscription_host(""), "***");
+    }
+
+    #[test]
+    fn redact_subscription_url_strips_tokens_and_userinfo() {
+        assert_eq!(
+            redact_subscription_url(
+                "https://3j28z.no-mad-sub.one/api/v1/client/subscribe?token=SUPERSECRET"
+            ),
+            "https://3j28z.no-mad-sub.one/api/v1/client/subscribe?***"
+        );
+        assert_eq!(
+            redact_subscription_url("https://user:pass@sub.example.com:8443/clash.yaml?k=v#frag"),
+            "https://sub.example.com:8443/clash.yaml?***"
+        );
+        assert_eq!(
+            redact_subscription_url("http://127.0.0.1:8080/sub"),
+            "http://127.0.0.1:8080/sub"
+        );
+        assert_eq!(redact_subscription_url(""), "***");
     }
 
     #[test]

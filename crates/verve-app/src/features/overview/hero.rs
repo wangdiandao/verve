@@ -1,6 +1,8 @@
-//! Overview Hero Moment: breathing `SoftBurstEmblem`, crisp `TonalPill` runtime strip,
+//! Overview Hero Moment: crisp `TonalPill` runtime strip,
 //! on-demand interactive Exit IP chip with `MorphLoader`, giant emphasized Display/Headline
 //! live throughput directly on `surface`, and borderless Wavy Activity Horizon.
+
+use std::sync::Arc;
 
 use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use gpui_material::theme::{ColorRole, CornerShape};
@@ -9,41 +11,37 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::ServiceStatus;
-use verve_core::kernel::ProxyMode;
 use verve_ui_kit::{
-    ChartWindow, KernelHealthState, LatencyBadge, MorphLoader, SoftBurstEmblem, TonalPill,
-    TonalPillTone, TrafficChart, TrafficDataPoint, format_bytes, theme_tokens,
+    ChartWindow, MorphLoader, NormalizedTrafficSeries, ThemeTokens, TonalPill, TonalPillTone,
+    TrafficChart, format_bytes, write_bytes,
 };
 
 use crate::shell::nav::symbol_icon;
-use crate::shell::window::resolve_health_indicator;
 
 use super::{
     OverviewSnapshot, OverviewView, format_exit_ip_summary, format_kernel_uptime,
-    select_primary_proxy_group, split_throughput_value_unit, style_editorial_chip,
+    split_throughput_value_unit, style_editorial_chip,
 };
+
+fn format_prefixed_bytes(prefix: &str, bytes: u64) -> String {
+    let mut out = String::with_capacity(prefix.len() + 12);
+    out.push_str(prefix);
+    write_bytes(&mut out, bytes);
+    out
+}
 
 impl OverviewView {
     pub(super) fn render_hero_moment(
         &self,
         snapshot: &OverviewSnapshot<'_>,
+        chart_series: Arc<NormalizedTrafficSeries>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let runtime = snapshot.runtime;
-        let proxies = snapshot.proxies;
         let telemetry = snapshot.telemetry;
         let settings = snapshot.settings;
+        let tokens = snapshot.tokens;
         let now_unix_secs = snapshot.now_unix_secs;
-
-        let (health_state, _) = resolve_health_indicator(runtime);
-        // Keep the hero SoftBurst serene: Sage primary when running, calm neutral when stopped
-        // or when service needs repair (service-repair stays as a clean tonal pill, never a loud
-        // red SoftBurst).
-        let emblem_health = match health_state {
-            KernelHealthState::Running => KernelHealthState::Running,
-            KernelHealthState::Starting => KernelHealthState::Starting,
-            KernelHealthState::Stopped | KernelHealthState::Fault => KernelHealthState::Stopped,
-        };
 
         let kernel_version = runtime
             .kernel_version
@@ -113,7 +111,7 @@ impl OverviewView {
                     .leading_dot(true),
             );
 
-        let exit_ip_chip = self.render_exit_ip_chip(cx);
+        let exit_ip_chip = self.render_exit_ip_chip(tokens, cx);
 
         let top_status_strip = div()
             .id("overview-status-bar")
@@ -124,42 +122,11 @@ impl OverviewView {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(
-                        SoftBurstEmblem::new("overview-hero-emblem")
-                            .size(px(36.0))
-                            .health(emblem_health),
-                    )
-                    .child(status_pills),
-            )
+            .child(status_pills)
             .child(exit_ip_chip);
 
         let (down_val, down_unit) = split_throughput_value_unit(telemetry.download_bps);
         let (up_val, up_unit) = split_throughput_value_unit(telemetry.upload_bps);
-
-        let primary_group = select_primary_proxy_group(&proxies.groups, runtime.proxy_mode);
-        let active_node_latency = if runtime.proxy_mode != ProxyMode::Direct {
-            primary_group.map(|group| {
-                let delay = group
-                    .now
-                    .as_ref()
-                    .and_then(|node| proxies.nodes.get(node))
-                    .and_then(|meta| meta.latest_delay_ms);
-                let testing = group
-                    .now
-                    .as_ref()
-                    .is_some_and(|node| proxies.delay_testing.contains(node));
-                LatencyBadge::new(delay).testing(testing)
-            })
-        } else {
-            None
-        };
 
         let ram_value = if runtime.kernel_running && telemetry.memory_bytes > 0 {
             format_bytes(telemetry.memory_bytes)
@@ -169,17 +136,14 @@ impl OverviewView {
         let ram_pill =
             TonalPill::new(rust_i18n::t!("shell.telemetry.ram", value = ram_value).into_owned());
 
-        let mut right_hero_pills = div()
+        let right_hero_pills = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .pb(px(6.0));
-        if let Some(badge) = active_node_latency {
-            right_hero_pills = right_hero_pills.child(badge);
-        }
-        right_hero_pills = right_hero_pills.child(ram_pill);
+            .pb(px(6.0))
+            .child(ram_pill);
 
         let hero_throughput_row = div()
             .w_full()
@@ -233,17 +197,11 @@ impl OverviewView {
             )
             .child(right_hero_pills);
 
-        let horizon_chart = TrafficChart::from_iter_window(
-            telemetry.traffic_history.iter().map(|s| TrafficDataPoint {
-                up_bps: s.up_bps,
-                down_bps: s.down_bps,
-            }),
-            self.chart_window,
-        )
-        .borderless(true)
-        .height(px(74.0));
+        let horizon_chart = TrafficChart::from_normalized(chart_series)
+            .id("overview-traffic-chart")
+            .borderless(true)
+            .height(px(74.0));
 
-        let tokens = theme_tokens(cx);
         let view_1m = cx.weak_entity();
         let view_5m = cx.weak_entity();
         let chip_1m = style_editorial_chip(
@@ -251,7 +209,7 @@ impl OverviewView {
                 "overview-chart-window-1m",
                 rust_i18n::t!("overview.traffic_card.window_1m").into_owned(),
             ),
-            &tokens,
+            tokens,
             tokens.surface_container_high,
         )
         .selected(self.chart_window == ChartWindow::OneMinute)
@@ -267,7 +225,7 @@ impl OverviewView {
                 "overview-chart-window-5m",
                 rust_i18n::t!("overview.traffic_card.window_5m").into_owned(),
             ),
-            &tokens,
+            tokens,
             tokens.surface_container_high,
         )
         .selected(self.chart_window == ChartWindow::FiveMinutes)
@@ -303,16 +261,16 @@ impl OverviewView {
                     .items_center()
                     .gap(px(16.0))
                     .child(
-                        Text::label_large(format!(
-                            "↓ {}",
-                            format_bytes(telemetry.total_download_bytes)
+                        Text::label_large(format_prefixed_bytes(
+                            "↓ ",
+                            telemetry.total_download_bytes,
                         ))
                         .color(ColorRole::OnSurfaceVariant),
                     )
                     .child(
-                        Text::label_large(format!(
-                            "↑ {}",
-                            format_bytes(telemetry.total_upload_bytes)
+                        Text::label_large(format_prefixed_bytes(
+                            "↑ ",
+                            telemetry.total_upload_bytes,
                         ))
                         .color(ColorRole::OnSurfaceVariant),
                     ),
@@ -337,7 +295,11 @@ impl OverviewView {
             )
     }
 
-    fn render_exit_ip_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_exit_ip_chip(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let exit_view = cx.weak_entity();
         let refresh_tip = rust_i18n::t!("overview.status_bar.exit_ip_refresh").into_owned();
 
@@ -372,7 +334,6 @@ impl OverviewView {
             )
         };
 
-        let tokens = theme_tokens(cx);
         let mut chip = if tone == SemanticTone::Danger {
             Chip::assist("overview-exit-ip-refresh", label)
                 .tonal(true)
@@ -399,7 +360,7 @@ impl OverviewView {
         } else {
             style_editorial_chip(
                 Chip::assist("overview-exit-ip-refresh", label),
-                &tokens,
+                tokens,
                 tokens.surface_container_high,
             )
         }

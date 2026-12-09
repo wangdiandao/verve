@@ -284,23 +284,14 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
     let store: Entity<UiStore> = cx.update(|cx| {
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_capture = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_capture.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // Verify all 5 routes render cleanly without panicking.
     for route in RouteId::ALL {
@@ -470,10 +461,13 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     });
 
     // Open initial AppShell on Overview: Traffic stream must be active (OverviewView = 1 lease).
-    let win1 = cx.update(|cx| {
-        tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx))
-            .expect("open first window")
+    let (foreground, open_task) = cx.update(|cx| {
+        (
+            cx.foreground_executor().clone(),
+            tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx)),
+        )
     });
+    let win1 = foreground.block_test(open_task).expect("open first window");
 
     cx.update_window(win1.into(), |_, window, cx| {
         let _ = window.draw(cx);
@@ -701,10 +695,13 @@ fn bilingual_locale_switching_updates_ui_tray_and_persists(cx: &mut TestAppConte
         })
     });
 
-    let win = cx.update(|cx| {
-        tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx))
-            .expect("open window")
+    let (foreground, open_task) = cx.update(|cx| {
+        (
+            cx.foreground_executor().clone(),
+            tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx)),
+        )
     });
+    let win = foreground.block_test(open_task).expect("open window");
     let shell = shell_ref.borrow().clone().expect("shell captured");
 
     // 1. Default startup locale is zh-CN.
@@ -1223,23 +1220,14 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // Initial render focuses AppShell.
     cx.update_window(window.into(), |_, window, cx| {
@@ -1374,23 +1362,14 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_ref: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap = Rc::clone(&shell_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_ref.borrow().clone().expect("shell captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     for locale in ["zh-CN", "en-US"] {
         verve_app::i18n::apply_locale(locale);
@@ -1548,6 +1527,193 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
         );
     })
     .unwrap();
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn app_shell_snackbar_priority_replacement_and_error_protection(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(TestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-snackbar"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+    let snackbar_host = cx.read(|cx| shell.read(cx).snackbar_host().clone());
+    let toast_observer = commands.subscribe_toasts();
+
+    // 1. Rapid info toasts immediately replace the active info toast with pending_len() == 0.
+    commands.notify_info("Settings saved 1");
+    commands.notify_info("Settings saved 2");
+    commands.notify_info("Settings saved 3");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "rapid info toasts collapse to latest active snackbar",
+        |cx| {
+            toast_observer.is_empty()
+                && cx.read(|cx| {
+                    let host = snackbar_host.read(cx);
+                    host.current().map(|(_, s)| s.message().as_ref()) == Some("Settings saved 3")
+                        && host.pending_len() == 0
+                })
+        },
+    );
+
+    // 2. An error toast immediately replaces an active info toast and clears pending entries.
+    commands.notify_error("Kernel reload failed");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "error toast replaces active info toast",
+        |cx| {
+            toast_observer.is_empty()
+                && cx.read(|cx| {
+                    let host = snackbar_host.read(cx);
+                    host.current().map(|(_, s)| s.message().as_ref())
+                        == Some("Kernel reload failed")
+                        && host.pending_len() == 0
+                })
+        },
+    );
+
+    // 3. Multiple info toasts arriving while an error toast is active keep the error visible
+    //    and coalesce behind it to pending_len() == 1 (the latest info message).
+    commands.notify_info("Queued save A");
+    commands.notify_info("Queued save B");
+    commands.notify_info("Queued save C");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "info toasts behind active error coalesce to single pending entry",
+        |cx| {
+            toast_observer.is_empty()
+                && cx.read(|cx| {
+                    let host = snackbar_host.read(cx);
+                    host.current().map(|(_, s)| s.message().as_ref())
+                        == Some("Kernel reload failed")
+                        && host.pending_len() == 1
+                })
+        },
+    );
+
+    // A subsequent error toast replaces the active error and clears any pending info entry.
+    commands.notify_error("Service unavailable");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "new error toast replaces active error and clears pending queue",
+        |cx| {
+            toast_observer.is_empty()
+                && cx.read(|cx| {
+                    let host = snackbar_host.read(cx);
+                    host.current().map(|(_, s)| s.message().as_ref()) == Some("Service unavailable")
+                        && host.pending_len() == 0
+                })
+        },
+    );
+
+    // Re-queue info toasts behind the active error so we can verify the latest survives dismissal.
+    commands.notify_info("After error 1");
+    commands.notify_info("After error 2");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "latest info toast waits behind active error",
+        |cx| {
+            toast_observer.is_empty()
+                && cx.read(|cx| {
+                    let host = snackbar_host.read(cx);
+                    host.current().map(|(_, s)| s.message().as_ref()) == Some("Service unavailable")
+                        && host.pending_len() == 1
+                })
+        },
+    );
+
+    // 4. Dismissing the active error promotes the coalesced latest info toast, and subsequent
+    //    info toasts resume immediate replacement with pending_len() == 0.
+    cx.update_window(window.into(), |_, window, cx| {
+        snackbar_host.update(cx, |host, cx| {
+            host.dismiss(window, cx);
+        });
+    })
+    .unwrap();
+    cx.read(|cx| {
+        let host = snackbar_host.read(cx);
+        assert_eq!(
+            host.current().map(|(_, s)| s.message().as_ref()),
+            Some("After error 2")
+        );
+        assert_eq!(host.pending_len(), 0);
+    });
+
+    commands.notify_info("Resumed immediate 1");
+    commands.notify_info("Resumed immediate 2");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "info toasts resume immediate replacement after error dismissal",
+        |cx| {
+            toast_observer.is_empty()
+                && cx.read(|cx| {
+                    let host = snackbar_host.read(cx);
+                    host.current().map(|(_, s)| s.message().as_ref()) == Some("Resumed immediate 2")
+                        && host.pending_len() == 0
+                })
+        },
+    );
 
     cx.update_window(window.into(), |_, window, _| {
         window.remove_window();

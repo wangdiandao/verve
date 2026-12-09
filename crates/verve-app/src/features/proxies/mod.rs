@@ -6,6 +6,8 @@
 mod group_card;
 pub mod model;
 pub mod providers_sheet;
+#[cfg(test)]
+mod scroll_tests;
 
 pub use model::{
     ArrangedGroup, GLOBAL_PROXY_GROUP, ProxyLayoutKey, ProxyListLayout, ProxyListRow,
@@ -15,32 +17,38 @@ pub use model::{
 };
 pub use providers_sheet::ProxyProvidersSheet;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px, size,
+    Pixels, Render, ScrollDelta, ScrollHandle, ScrollStrategy, SharedString, Size,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point,
+    prelude::FluentBuilder, px, size,
 };
 use gpui_base::{VirtualListScrollHandle, v_virtual_list};
-use gpui_material::theme::CornerShape;
+use gpui_material::foundation::current_material_theme;
+use gpui_material::theme::{CornerShape, MotionKind, MotionSpeed};
 use gpui_material::{
     Badge, Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors,
-    ControlShapes, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, TextField,
-    TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
+    ControlShapes, ControlSize, IconButton, Menu, MenuItem, Scrollbar, SemanticTone, Text,
+    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyMode};
 use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, MorphLoader,
-    PageCanvas, editorial_menu_style, theme_tokens,
+    DisclosureReveal, DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption,
+    MorphLoader, PageCanvas, editorial_menu_style, theme_tokens,
 };
 
-use crate::bridge::proxy_groups::{find_global_proxy_group, is_global_mode_on_direct};
+use crate::bridge::proxy_groups::{
+    find_global_proxy_group, is_global_mode_on_direct, visible_indexed_groups_for_mode,
+};
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
+use crate::i18n::{AppLocale, current_locale};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
@@ -50,6 +58,52 @@ use model::{resolve_delay_test_timeout, resolve_delay_test_url};
 const PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
 const FLOATING_DOCK_CLEARANCE_PX: f32 = 108.0;
 const MAX_EDITORIAL_GRID_WIDTH_PX: f32 = 1100.0;
+const SCROLL_SPY_UNLOCK_DELTA_PX: f32 = 1.0;
+const GROUP_STRIP_SCROLL_EPSILON_PX: f32 = 1.0;
+const GROUP_STRIP_STEP_MIN_PX: f32 = 160.0;
+const GROUP_STRIP_STEP_MAX_PX: f32 = 320.0;
+const GROUP_STRIP_STEP_DEFAULT_PX: f32 = 220.0;
+const GROUP_STRIP_STEP_VIEWPORT_RATIO: f32 = 0.65;
+
+/// Suppresses scroll-spy overwrites after a programmatic jump (`focus_group` or
+/// `locate_selected_node`) until the jump settles and the user scrolls again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ScrollSpyLock {
+    /// Scroll-spy tracks the visible group freely.
+    Unlocked,
+    /// A programmatic scroll was just requested; wait for `VirtualList::prepaint` to settle.
+    PendingReveal,
+    /// Programmatic scroll settled at this positive scroll-top offset; stay locked until moved.
+    LockedAt(f32),
+}
+
+/// Horizontal overflow affordance state for the top group chip strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct GroupStripOverflow {
+    can_scroll_left: bool,
+    can_scroll_right: bool,
+}
+
+fn strip_scroll_affordance(handle: &ScrollHandle) -> GroupStripOverflow {
+    let max_x = f32::from(handle.max_offset().x);
+    if !max_x.is_finite() || max_x <= GROUP_STRIP_SCROLL_EPSILON_PX {
+        return GroupStripOverflow::default();
+    }
+    let scroll_x = (-f32::from(handle.offset().x)).clamp(0.0, max_x);
+    GroupStripOverflow {
+        can_scroll_left: scroll_x > GROUP_STRIP_SCROLL_EPSILON_PX,
+        can_scroll_right: scroll_x < max_x - GROUP_STRIP_SCROLL_EPSILON_PX,
+    }
+}
+
+fn group_strip_scroll_label(left: bool) -> &'static str {
+    match (current_locale(), left) {
+        (AppLocale::ZhCn, true) => "向左滚动分组",
+        (AppLocale::ZhCn, false) => "向右滚动分组",
+        (AppLocale::EnUs, true) => "Scroll groups left",
+        (AppLocale::EnUs, false) => "Scroll groups right",
+    }
+}
 
 /// Vertical feature view for inspecting proxy groups, searching/sorting nodes,
 /// switching outbound selectors, and running single/group/all latency probes.
@@ -58,6 +112,10 @@ pub struct ProxiesView {
     pub(super) commands: CommandDispatcher,
     shell: ShellHandle,
     list_scroll: VirtualListScrollHandle,
+    group_strip_scroll: ScrollHandle,
+    group_strip_overflow: Rc<Cell<GroupStripOverflow>>,
+    scroll_spy_lock: Rc<Cell<ScrollSpyLock>>,
+    last_scrolled_chip_group: Option<String>,
     layout: Rc<ProxyListLayout>,
     row_sizes: Rc<Vec<Size<Pixels>>>,
     layout_builds: usize,
@@ -96,6 +154,10 @@ impl ProxiesView {
             commands,
             shell,
             list_scroll: VirtualListScrollHandle::new(),
+            group_strip_scroll: ScrollHandle::new(),
+            group_strip_overflow: Rc::new(Cell::new(GroupStripOverflow::default())),
+            scroll_spy_lock: Rc::new(Cell::new(ScrollSpyLock::Unlocked)),
+            last_scrolled_chip_group: None,
             layout: Rc::default(),
             row_sizes: Rc::default(),
             layout_builds: 0,
@@ -238,6 +300,7 @@ impl ProxiesView {
         }
         self.highlighted_target = None;
         self.highlighted_group = None;
+        self.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
             editor.set_value(next, window, cx);
@@ -260,6 +323,12 @@ impl ProxiesView {
     /// Returns the proxy group name currently highlighted by a rule-jump or chip-select focus action.
     pub fn highlighted_group(&self) -> Option<&str> {
         self.highlighted_group.as_deref()
+    }
+
+    /// Returns the proxy group name currently active in the top group chip strip (synchronized via
+    /// scroll-spy and explicit group jumps).
+    pub fn active_group(&self) -> Option<&str> {
+        self.active_group.as_deref()
     }
 
     pub(super) fn clear_highlight(&mut self, cx: &mut Context<Self>) {
@@ -300,6 +369,8 @@ impl ProxiesView {
         }
 
         self.active_group = Some(group_name.to_owned());
+        self.scroll_spy_lock.set(ScrollSpyLock::PendingReveal);
+        self.last_scrolled_chip_group = None;
         self.highlighted_target = None;
         self.highlighted_group = Some(group_name.to_owned());
         self.pending_reveal = Some((group_name.to_owned(), None));
@@ -335,6 +406,8 @@ impl ProxiesView {
         }
 
         self.active_group = Some(group_name.to_owned());
+        self.scroll_spy_lock.set(ScrollSpyLock::PendingReveal);
+        self.last_scrolled_chip_group = None;
         self.highlighted_target = Some((group_name.to_owned(), selected.clone()));
         self.highlighted_group = None;
         self.pending_reveal = Some((group_name.to_owned(), Some(selected.clone())));
@@ -392,6 +465,7 @@ impl ProxiesView {
             &self.collapsed_groups,
             columns,
         );
+        let mut rebuilt = false;
         if key != self.layout.key || self.row_sizes.len() != self.layout.rows.len() {
             let layout = build_proxy_list_layout(
                 key,
@@ -409,11 +483,112 @@ impl ProxiesView {
             );
             self.layout = Rc::new(layout);
             self.layout_builds += 1;
+            rebuilt = true;
         }
-        if let Some((group, member)) = self.pending_reveal.take()
-            && let Some(ix) = self.layout.row_of(&group, member.as_deref())
+        if let Some((group, member)) = self.pending_reveal.take() {
+            if let Some(ix) = self.layout.row_of(&group, member.as_deref()) {
+                if member.is_some() {
+                    self.list_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+                } else if let Some(offset_y) = self.layout.row_offset_y(ix) {
+                    // Align the jumped group's header flush with the top of the viewport so
+                    // clicking a group chip stays aligned with top-edge scroll-spy.
+                    self.list_scroll.set_offset(point(px(0.0), px(-offset_y)));
+                } else {
+                    self.list_scroll.scroll_to_item(ix, ScrollStrategy::Top);
+                }
+            }
+        } else if rebuilt && matches!(self.scroll_spy_lock.get(), ScrollSpyLock::LockedAt(_)) {
+            self.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
+        }
+    }
+
+    /// Synchronizes `self.active_group` with the virtualized list's current scroll position unless
+    /// locked by an in-flight/settled programmatic jump. Returns `true` when `active_group` changed.
+    fn sync_scroll_spy(&mut self) -> bool {
+        if self.layout.groups.is_empty() {
+            return false;
+        }
+
+        let raw_y = f32::from(self.list_scroll.offset().y);
+        let viewport_h = f32::from(self.list_scroll.bounds().size.height);
+        let clamped_top =
+            self.layout
+                .clamped_scroll_top(raw_y, viewport_h, FLOATING_DOCK_CLEARANCE_PX);
+
+        let active_in_layout = self
+            .active_group
+            .as_deref()
+            .is_some_and(|name| self.layout.groups.iter().any(|g| g.name == name));
+
+        match self.scroll_spy_lock.get() {
+            ScrollSpyLock::PendingReveal if active_in_layout => return false,
+            ScrollSpyLock::LockedAt(locked_top)
+                if active_in_layout
+                    && (clamped_top - locked_top).abs() <= SCROLL_SPY_UNLOCK_DELTA_PX =>
+            {
+                return false;
+            }
+            ScrollSpyLock::PendingReveal | ScrollSpyLock::LockedAt(_) => {
+                self.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
+            }
+            ScrollSpyLock::Unlocked => {}
+        }
+
+        let Some(resolved) =
+            self.layout
+                .active_group_at_scroll(clamped_top, viewport_h, FLOATING_DOCK_CLEARANCE_PX)
+        else {
+            return false;
+        };
+
+        if self.active_group.as_deref() != Some(resolved) {
+            self.active_group = Some(resolved.to_owned());
+            return true;
+        }
+        false
+    }
+
+    /// Scrolls the horizontal group chip strip so `active_group_name` stays visible whenever the
+    /// active group changes (via scroll-spy or explicit group jump).
+    fn sync_active_chip_scroll(
+        &mut self,
+        active_group_name: Option<&str>,
+        visible_groups: &[(usize, &ProxyGroup)],
+    ) {
+        if self.last_scrolled_chip_group.as_deref() == active_group_name {
+            return;
+        }
+        self.last_scrolled_chip_group = active_group_name.map(str::to_owned);
+        if let Some(active) = active_group_name
+            && let Some(chip_ix) = visible_groups.iter().position(|(_, g)| g.name == active)
         {
-            self.list_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+            self.group_strip_scroll.scroll_to_item(chip_ix);
+        }
+    }
+
+    /// Steps the horizontal group chip strip left (`direction < 0`) or right (`direction > 0`).
+    fn step_group_strip(&mut self, direction: i32, cx: &mut Context<Self>) {
+        let max_x = f32::from(self.group_strip_scroll.max_offset().x);
+        if !max_x.is_finite() || max_x <= GROUP_STRIP_SCROLL_EPSILON_PX {
+            return;
+        }
+        let viewport_w = f32::from(self.group_strip_scroll.bounds().size.width);
+        let step = if viewport_w.is_finite() && viewport_w > 0.0 {
+            (viewport_w * GROUP_STRIP_STEP_VIEWPORT_RATIO)
+                .clamp(GROUP_STRIP_STEP_MIN_PX, GROUP_STRIP_STEP_MAX_PX)
+        } else {
+            GROUP_STRIP_STEP_DEFAULT_PX
+        };
+        let current_x = f32::from(self.group_strip_scroll.offset().x);
+        let next_x = if direction < 0 {
+            (current_x + step).min(0.0)
+        } else {
+            (current_x - step).max(-max_x)
+        };
+        if (next_x - current_x).abs() > 0.5 {
+            self.group_strip_scroll
+                .set_offset(point(px(next_x), px(0.0)));
+            cx.notify();
         }
     }
 
@@ -450,6 +625,7 @@ impl ProxiesView {
                     this.search_query = next;
                     this.highlighted_target = None;
                     this.highlighted_group = None;
+                    this.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
                     cx.notify();
                 }
             }
@@ -461,18 +637,18 @@ impl ProxiesView {
 
     fn resolved_active_group<'a>(
         &'a self,
-        visible_groups: &[&'a ProxyGroup],
+        visible_groups: &[(usize, &'a ProxyGroup)],
         all_groups: &'a [ProxyGroup],
         proxy_mode: ProxyMode,
     ) -> Option<&'a str> {
         if let Some(active) = self.active_group.as_deref()
-            && visible_groups.iter().any(|g| g.name == active)
+            && visible_groups.iter().any(|(_, g)| g.name == active)
         {
             return Some(active);
         }
         select_primary_selector_group(all_groups, proxy_mode)
             .map(|g| g.name.as_str())
-            .or_else(|| visible_groups.first().map(|g| g.name.as_str()))
+            .or_else(|| visible_groups.first().map(|(_, g)| g.name.as_str()))
     }
 }
 
@@ -514,10 +690,7 @@ impl Render for ProxiesView {
             mode_commands.set_proxy_mode(mode);
         });
 
-        let visible_groups = visible_groups_for_mode(&proxies.groups, runtime.proxy_mode);
-        let active_group_name = self
-            .resolved_active_group(&visible_groups, &proxies.groups, runtime.proxy_mode)
-            .map(str::to_owned);
+        let visible_groups = visible_indexed_groups_for_mode(&proxies.groups, runtime.proxy_mode);
 
         let mut top_strip = div()
             .w_full()
@@ -643,16 +816,29 @@ impl Render for ProxiesView {
             );
         }
 
+        let search_active = !self.search_query.trim().is_empty();
+        let effective_grid_width =
+            f32::from(window.viewport_size().width).min(MAX_EDITORIAL_GRID_WIDTH_PX);
+        let cols = compute_grid_columns(effective_grid_width);
+        self.sync_layout(&proxies, runtime.proxy_mode, &visible_groups, cols);
+        self.sync_scroll_spy();
+        let rendered_any_group = !self.layout.groups.is_empty();
+        let active_group_name = self
+            .resolved_active_group(&visible_groups, &proxies.groups, runtime.proxy_mode)
+            .map(str::to_owned);
+        self.sync_active_chip_scroll(active_group_name.as_deref(), &visible_groups);
+
         // Horizontal scrollable group selector chips respecting subscription GLOBAL.all order.
         let mut group_chips = div()
             .id("proxies-group-strip")
             .w_full()
             .overflow_x_scroll()
+            .track_scroll(&self.group_strip_scroll)
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0));
-        for (idx, group) in visible_groups.iter().enumerate() {
+        for (idx, (_, group)) in visible_groups.iter().enumerate() {
             let is_active = active_group_name.as_deref() == Some(group.name.as_str());
             let jump_view = cx.weak_entity();
             let jump_name = group.name.clone();
@@ -702,7 +888,76 @@ impl Render for ProxiesView {
                 ),
             );
         }
-        top_strip = top_strip.child(group_chips);
+
+        let strip_affordance = strip_scroll_affordance(&self.group_strip_scroll);
+        self.group_strip_overflow.set(strip_affordance);
+        let strip_scroll_measure = self.group_strip_scroll.clone();
+        let strip_overflow_cell = Rc::clone(&self.group_strip_overflow);
+        let strip_view_id = cx.entity_id();
+        let strip_measure_canvas = canvas(
+            move |_, _, cx| {
+                let next = strip_scroll_affordance(&strip_scroll_measure);
+                if strip_overflow_cell.get() != next {
+                    strip_overflow_cell.set(next);
+                    cx.defer(move |cx| cx.notify(strip_view_id));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
+
+        let left_scroll_view = cx.weak_entity();
+        let right_scroll_view = cx.weak_entity();
+        let group_strip_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .when(strip_affordance.can_scroll_left, |row| {
+                row.child(
+                    div().flex_none().child(
+                        IconButton::standard(
+                            "proxies-group-strip-scroll-left",
+                            group_strip_scroll_label(true),
+                            symbol_icon(Symbol::CHEVRON_LEFT),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |_, cx| {
+                            let _ = left_scroll_view.update(cx, |this, cx| {
+                                this.step_group_strip(-1, cx);
+                            });
+                        }),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .child(group_chips)
+                    .child(strip_measure_canvas),
+            )
+            .when(strip_affordance.can_scroll_right, |row| {
+                row.child(
+                    div().flex_none().child(
+                        IconButton::standard(
+                            "proxies-group-strip-scroll-right",
+                            group_strip_scroll_label(false),
+                            symbol_icon(Symbol::CHEVRON_RIGHT),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .on_activate(move |_, cx| {
+                            let _ = right_scroll_view.update(cx, |this, cx| {
+                                this.step_group_strip(1, cx);
+                            });
+                        }),
+                    ),
+                )
+            });
+        top_strip = top_strip.child(group_strip_row);
 
         let search_visible = self.is_search_open();
         if search_visible {
@@ -729,47 +984,38 @@ impl Render for ProxiesView {
             .clearable(true)
             .clear_label(rust_i18n::t!("proxies.clear_search").into_owned())
             .min_height(px(42.0));
-            top_strip = top_strip.child(div().w_full().child(search_field));
+            top_strip = top_strip.child(DisclosureReveal::new(
+                "proxies-search-reveal",
+                div().w_full().child(search_field),
+            ));
         }
-
-        let search_active = !self.search_query.trim().is_empty();
-        let effective_grid_width =
-            f32::from(window.viewport_size().width).min(MAX_EDITORIAL_GRID_WIDTH_PX);
-        let cols = compute_grid_columns(effective_grid_width);
-        let indexed: Vec<(usize, &ProxyGroup)> = visible_groups
-            .iter()
-            .filter_map(|group| {
-                proxies
-                    .groups
-                    .iter()
-                    .position(|g| std::ptr::eq(g, *group))
-                    .map(|ix| (ix, *group))
-            })
-            .collect();
-        self.sync_layout(&proxies, runtime.proxy_mode, &indexed, cols);
-        let rendered_any_group = !self.layout.groups.is_empty();
 
         // Contextual bottom FloatingActionDock
         let search_toggle_view = cx.weak_entity();
-        let search_toggle_btn = if search_visible {
-            IconButton::tonal(
-                "proxies-dock-search",
-                rust_i18n::t!("proxies.search_label").into_owned(),
-                symbol_icon(Symbol::SEARCH),
-            )
-        } else {
-            IconButton::standard(
-                "proxies-dock-search",
-                rust_i18n::t!("proxies.search_label").into_owned(),
-                symbol_icon(Symbol::SEARCH),
-            )
-        }
-        .size(ControlSize::Small)
-        .on_activate(move |window, cx| {
-            let _ = search_toggle_view.update(cx, |this, cx| {
-                this.toggle_search_open(window, cx);
-            });
-        });
+        let search_toggle_label = rust_i18n::t!("proxies.search_label").into_owned();
+        let search_toggle_btn = Tooltip::plain(
+            "proxies-dock-search-tip",
+            if search_visible {
+                IconButton::tonal(
+                    "proxies-dock-search",
+                    search_toggle_label.clone(),
+                    symbol_icon(Symbol::SEARCH),
+                )
+            } else {
+                IconButton::standard(
+                    "proxies-dock-search",
+                    search_toggle_label.clone(),
+                    symbol_icon(Symbol::SEARCH),
+                )
+            }
+            .size(ControlSize::Small)
+            .on_activate(move |window, cx| {
+                let _ = search_toggle_view.update(cx, |this, cx| {
+                    this.toggle_search_open(window, cx);
+                });
+            }),
+            search_toggle_label,
+        );
 
         let any_testing = !proxies.delay_testing.is_empty();
         let test_all_commands = self.commands.clone();
@@ -791,6 +1037,7 @@ impl Render for ProxiesView {
         )
         .size(ControlSize::Small)
         .leading_icon(test_all_icon)
+        .disabled(any_testing)
         .on_activate(move |_, _| {
             test_all_commands.test_all_groups_delay(test_all_url.clone(), delay_timeout);
             test_all_commands.notify_info(rust_i18n::t!("proxies.testing_all_toast").into_owned());
@@ -834,35 +1081,45 @@ impl Render for ProxiesView {
 
         let locate_target = active_group_name
             .as_deref()
-            .and_then(|name| visible_groups.iter().find(|g| g.name == name))
-            .filter(|g| g.now.is_some())
-            .or_else(|| visible_groups.iter().find(|g| g.now.is_some()))
-            .map(|g| g.name.clone());
+            .and_then(|name| visible_groups.iter().find(|(_, g)| g.name == name))
+            .filter(|(_, g)| g.now.is_some())
+            .or_else(|| visible_groups.iter().find(|(_, g)| g.now.is_some()))
+            .map(|(_, g)| g.name.clone());
         let locate_view = cx.weak_entity();
         let locate_target_for_click = locate_target.clone();
-        let dock_locate_btn = IconButton::standard(
-            "proxies-dock-locate",
-            rust_i18n::t!("proxies.locate_tooltip").into_owned(),
-            symbol_icon(Symbol::MY_LOCATION),
-        )
-        .size(ControlSize::Small)
-        .disabled(locate_target.is_none())
-        .on_activate(move |window, cx| {
-            if let Some(target) = &locate_target_for_click {
-                let _ = locate_view.update(cx, |this, cx| {
-                    this.locate_selected_node(target, window, cx);
-                });
-            }
-        });
+        let dock_locate_label = rust_i18n::t!("proxies.locate_tooltip").into_owned();
+        let dock_locate_btn = Tooltip::plain(
+            "proxies-dock-locate-tip",
+            IconButton::standard(
+                "proxies-dock-locate",
+                dock_locate_label.clone(),
+                symbol_icon(Symbol::MY_LOCATION),
+            )
+            .size(ControlSize::Small)
+            .disabled(locate_target.is_none())
+            .on_activate(move |window, cx| {
+                if let Some(target) = &locate_target_for_click {
+                    let _ = locate_view.update(cx, |this, cx| {
+                        this.locate_selected_node(target, window, cx);
+                    });
+                }
+            }),
+            dock_locate_label,
+        );
 
         let refresh_commands = self.commands.clone();
-        let refresh_btn = IconButton::standard(
-            "proxies-refresh",
-            rust_i18n::t!("common.refresh").into_owned(),
-            symbol_icon(Symbol::REFRESH),
-        )
-        .size(ControlSize::Small)
-        .on_activate(move |_, _| refresh_commands.refresh_proxies());
+        let refresh_label = rust_i18n::t!("common.refresh").into_owned();
+        let refresh_btn = Tooltip::plain(
+            "proxies-refresh-tip",
+            IconButton::standard(
+                "proxies-refresh",
+                refresh_label.clone(),
+                symbol_icon(Symbol::REFRESH),
+            )
+            .size(ControlSize::Small)
+            .on_activate(move |_, _| refresh_commands.refresh_proxies()),
+            refresh_label,
+        );
 
         let provider_count = proxies.providers.len();
         let providers_view = cx.weak_entity();
@@ -933,9 +1190,18 @@ impl Render for ProxiesView {
                     let layout = Rc::clone(&this.layout);
                     let proxies = Arc::clone(this.store.read(cx).proxies());
                     let tokens = theme_tokens(cx);
+                    let row_motion = (!cx.reduce_motion()).then(|| {
+                        current_material_theme(window, cx).motion.spec(
+                            MotionKind::Spatial,
+                            MotionSpeed::Fast,
+                            false,
+                        )
+                    });
                     range
                         .map(|ix| {
-                            this.render_list_row(&layout, ix, &proxies, &probe, &tokens, window, cx)
+                            this.render_list_row(
+                                &layout, ix, &proxies, &probe, &tokens, row_motion, window, cx,
+                            )
                         })
                         .collect::<Vec<_>>()
                 },
@@ -943,11 +1209,82 @@ impl Render for ProxiesView {
             .track_scroll(&self.list_scroll)
             .pb(px(FLOATING_DOCK_CLEARANCE_PX));
 
+            let spy_scroll = self.list_scroll.clone();
+            let spy_layout = Rc::clone(&self.layout);
+            let spy_lock = Rc::clone(&self.scroll_spy_lock);
+            let spy_rendered_group = active_group_name.clone();
+            let spy_view_id = cx.entity_id();
+            let list_spy_canvas = canvas(
+                move |_, _, cx| {
+                    let raw_y = f32::from(spy_scroll.offset().y);
+                    let viewport_h = f32::from(spy_scroll.bounds().size.height);
+                    let clamped_top = spy_layout.clamped_scroll_top(
+                        raw_y,
+                        viewport_h,
+                        FLOATING_DOCK_CLEARANCE_PX,
+                    );
+                    match spy_lock.get() {
+                        ScrollSpyLock::PendingReveal => {
+                            spy_lock.set(ScrollSpyLock::LockedAt(clamped_top));
+                            return;
+                        }
+                        ScrollSpyLock::LockedAt(locked_top)
+                            if (clamped_top - locked_top).abs() <= SCROLL_SPY_UNLOCK_DELTA_PX =>
+                        {
+                            return;
+                        }
+                        ScrollSpyLock::LockedAt(_) => {
+                            spy_lock.set(ScrollSpyLock::Unlocked);
+                        }
+                        ScrollSpyLock::Unlocked => {}
+                    }
+                    let resolved = spy_layout.active_group_at_scroll(
+                        clamped_top,
+                        viewport_h,
+                        FLOATING_DOCK_CLEARANCE_PX,
+                    );
+                    if resolved.is_some() && resolved != spy_rendered_group.as_deref() {
+                        cx.defer(move |cx| cx.notify(spy_view_id));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0();
+
+            let unlock_view = cx.weak_entity();
+            let unlock_lock = Rc::clone(&self.scroll_spy_lock);
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .on_scroll(move |event, _, cx| {
+                    // Fast path: skip Entity::update on normal wheel scrolling once unlocked.
+                    if unlock_lock.get() == ScrollSpyLock::Unlocked {
+                        return;
+                    }
+                    let vertical = match event.delta {
+                        ScrollDelta::Pixels(p) => f32::from(p.y).abs() > f32::EPSILON,
+                        ScrollDelta::Lines(l) => l.y.abs() > f32::EPSILON,
+                    };
+                    if vertical {
+                        let _ = unlock_view.update(cx, |this, cx| {
+                            if this.scroll_spy_lock.get() != ScrollSpyLock::Unlocked {
+                                this.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
+                                if this.sync_scroll_spy() {
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                })
                 .child(list)
+                .child(Scrollbar::vertical(
+                    "proxies-list-scrollbar",
+                    &self.list_scroll,
+                ))
+                .child(list_spy_canvas)
                 .into_any_element()
         };
 

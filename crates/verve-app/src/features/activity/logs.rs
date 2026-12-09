@@ -10,7 +10,7 @@ use gpui::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use gpui_material::{Button, ControlSize, Text, TextFieldEvent, TextFieldState};
+use gpui_material::{Button, ControlSize, Scrollbar, Text, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::Revision;
 use verve_core::kernel::{LogEntry, LogLevel};
@@ -28,6 +28,8 @@ use super::{
 };
 
 const LOG_ROW_HEIGHT_PX: f32 = 40.0;
+const COMPACT_DOCK_WIDTH_PX: f32 = 840.0;
+const MEDIUM_DOCK_WIDTH_PX: f32 = 940.0;
 
 /// Severity level filter for the live kernel log stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -477,8 +479,12 @@ pub(crate) fn render_logs_tab(
         let row_tokens = *tokens;
         let row_mono = mono_font;
         let row_commands = view.commands.clone();
+        let copy_tooltip: SharedString = rust_i18n::t!("activity.logs.copy_tooltip")
+            .into_owned()
+            .into();
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -498,6 +504,7 @@ pub(crate) fn render_logs_tab(
                                 &row_tokens,
                                 &row_mono,
                                 &row_commands,
+                                &copy_tooltip,
                             )
                         })
                         .collect::<Vec<AnyElement>>()
@@ -505,6 +512,10 @@ pub(crate) fn render_logs_tab(
                 .track_scroll(&view.logs_state.list_scroll)
                 .size_full(),
             )
+            .child(Scrollbar::vertical(
+                "activity-logs-scrollbar",
+                &view.logs_state.list_scroll,
+            ))
             .into_any_element()
     };
 
@@ -530,12 +541,20 @@ pub(crate) fn render_logs_tab(
         .into_any_element();
 
     // 3. Contextual bottom FloatingActionDock
+    let viewport_width = f32::from(window.viewport_size().width);
+    let search_width = if viewport_width < COMPACT_DOCK_WIDTH_PX {
+        px(108.0)
+    } else if viewport_width < MEDIUM_DOCK_WIDTH_PX {
+        px(132.0)
+    } else {
+        px(156.0)
+    };
     let search_pill = render_dock_search_pill(
         "activity-logs-search",
         rust_i18n::t!("activity.logs.search_label").into_owned(),
         rust_i18n::t!("activity.logs.clear_search").into_owned(),
         &search_state,
-        px(156.0),
+        search_width,
         tokens,
     );
 
@@ -649,7 +668,7 @@ pub(crate) fn render_logs_tab(
         "activity-logs-dock",
         rust_i18n::t!("activity.tab.logs").into_owned(),
     )
-    .bottom_offset(px(18.0))
+    .bottom_offset(px(20.0))
     .child(search_pill)
     .child(level_group)
     .child(DockDivider::new())
@@ -669,6 +688,7 @@ fn render_log_row(
     tokens: &ThemeTokens,
     mono_font: &SharedString,
     commands: &CommandDispatcher,
+    copy_tooltip: &SharedString,
 ) -> AnyElement {
     let entry = &source[src_idx];
     let (pill_bg, pill_fg) = level_pill_colors(entry.level, tokens);
@@ -684,7 +704,7 @@ fn render_log_row(
     let copy_btn = render_row_icon_button(
         format!("activity-log-copy-{ix}"),
         format!("activity-log-copy-{ix}-tip"),
-        rust_i18n::t!("activity.logs.copy_tooltip").into_owned(),
+        copy_tooltip.clone(),
         Symbol::CONTENT_COPY,
         false,
         move |_, cx| {

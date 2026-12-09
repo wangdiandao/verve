@@ -19,7 +19,7 @@ use verve_core::config::{DEFAULT_DELAY_TEST_URL, ProfileSource};
 use verve_core::kernel::{ProxyGroupKind, ProxyMode};
 use verve_ui_kit::{
     AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, SegmentedGroup, SegmentedRow,
-    TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style, format_bytes, theme_tokens,
+    TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style, format_bytes,
 };
 
 use crate::features::profile_metrics::{
@@ -33,6 +33,17 @@ use super::{
 };
 
 const MAX_INLINE_QUICK_NODES: usize = 24;
+const MAX_PROFILE_TRIGGER_CHARS: usize = 32;
+
+fn truncate_display_label(label: &str, max_chars: usize) -> String {
+    let mut chars = label.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        label.to_owned()
+    }
+}
 
 impl OverviewView {
     pub(super) fn render_containment_list(
@@ -54,7 +65,7 @@ impl OverviewView {
         let runtime = snapshot.runtime;
         let profiles = snapshot.profiles;
         let now_unix_secs = snapshot.now_unix_secs;
-        let tokens = theme_tokens(cx);
+        let tokens = snapshot.tokens;
 
         if profiles.profiles.is_empty() {
             let empty_shell = self.shell.clone();
@@ -144,14 +155,18 @@ impl OverviewView {
             })
             .collect();
 
-        let profile_switcher = Menu::new(
-            "overview-profile-switcher",
-            Button::text("overview-profile-switcher-trigger", current_profile_label)
-                .size(ControlSize::ExtraSmall)
-                .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
-            profile_menu_items,
-        )
-        .appearance(editorial_menu_style());
+        let trigger_label =
+            truncate_display_label(&current_profile_label, MAX_PROFILE_TRIGGER_CHARS);
+        let profile_switcher = div().max_w(px(280.0)).min_w_0().overflow_hidden().child(
+            Menu::new(
+                "overview-profile-switcher",
+                Button::text("overview-profile-switcher-trigger", trigger_label)
+                    .size(ControlSize::ExtraSmall)
+                    .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
+                profile_menu_items,
+            )
+            .appearance(editorial_menu_style()),
+        );
 
         let remote_refresh_btn = active_entry.and_then(|entry| {
             matches!(entry.source, ProfileSource::Remote { .. }).then(|| {
@@ -268,6 +283,7 @@ impl OverviewView {
                     )
                     .value(value)
                     .tone(progress_tone)
+                    .animate_wave(true)
                 });
                 div()
                     .w_full()
@@ -347,7 +363,7 @@ impl OverviewView {
         let runtime = snapshot.runtime;
         let proxies = snapshot.proxies;
         let settings = snapshot.settings;
-        let tokens = theme_tokens(cx);
+        let tokens = snapshot.tokens;
 
         if runtime.proxy_mode == ProxyMode::Direct {
             let rule_commands = self.commands.clone();
@@ -535,7 +551,7 @@ impl OverviewView {
             all_proxies_label,
         );
 
-        let title_view = cx.weak_entity();
+        let row_toggle_view = cx.weak_entity();
         let header = div()
             .w_full()
             .flex()
@@ -554,13 +570,6 @@ impl OverviewView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(10.0))
-                    .when(can_select, |el| {
-                        el.cursor_pointer().on_click(move |_, _, cx| {
-                            let _ = title_view.update(cx, |this, cx| {
-                                this.toggle_outbound_expanded(cx);
-                            });
-                        })
-                    })
                     .child(
                         div()
                             .flex_none()
@@ -579,10 +588,14 @@ impl OverviewView {
             )
             .child(
                 div()
+                    .id("overview-outbound-actions")
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(LatencyBadge::new(current_delay).testing(current_testing))
                     .child(probe_btn)
                     .child(expand_btn)
@@ -613,12 +626,14 @@ impl OverviewView {
                 chips = chips.child(
                     style_editorial_chip(
                         Chip::filter(format!("overview-outbound-opt-{idx}"), chip_label),
-                        &tokens,
+                        tokens,
                         tokens.surface_container_high,
                     )
                     .selected(is_selected)
                     .on_change(move |_, _, _| {
-                        select_commands.select_proxy(target_group.clone(), target_node.clone());
+                        if !is_selected {
+                            select_commands.select_proxy(target_group.clone(), target_node.clone());
+                        }
                     }),
                 );
             }
@@ -637,15 +652,30 @@ impl OverviewView {
                 );
             }
 
-            DisclosureReveal::new("overview-outbound-quick-switch", chips)
+            div()
+                .id("overview-outbound-quick-switch-wrap")
+                .w_full()
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(DisclosureReveal::new(
+                    "overview-outbound-quick-switch",
+                    chips,
+                ))
         });
 
         SegmentedRow::new()
             .id("overview-outbound-row")
             .padding_x(px(18.0))
             .padding_y(px(8.0))
-            .clickable(can_select)
             .expanded(is_expanded)
+            .when(can_select, |row| {
+                row.on_click(move |_, cx| {
+                    let _ = row_toggle_view.update(cx, |this, cx| {
+                        this.toggle_outbound_expanded(cx);
+                    });
+                })
+            })
             .child(header)
             .when_some(quick_switch_panel, |r, panel| r.child(panel))
     }

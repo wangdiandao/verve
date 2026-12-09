@@ -20,8 +20,8 @@ use gpui::{
 };
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
-    Banner, BannerColors, ControlSize, SemanticTone, Switch, Text, TextAreaState, TextField,
-    TextFieldColorOverrides, TextFieldColors, TextFieldState,
+    Banner, BannerColors, ControlSize, Scrollbar, SemanticTone, Switch, Text, TextAreaState,
+    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
@@ -523,6 +523,7 @@ impl Render for SettingsView {
 
         div()
             .id("settings-page")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -537,5 +538,6 @@ impl Render for SettingsView {
                     .track_scroll(&self.scroll)
                     .child(canvas),
             )
+            .child(Scrollbar::vertical("settings-scrollbar", &self.scroll))
     }
 }

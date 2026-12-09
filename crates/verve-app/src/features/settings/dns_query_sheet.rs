@@ -4,10 +4,13 @@
 
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, SemanticTone, Text, TextFieldEvent, TextFieldState};
+use gpui_material::{
+    Button, ControlSize, Scrollbar, SemanticTone, Text, TextFieldEvent, TextFieldState,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::DnsQueryResult;
 use verve_ui_kit::{
@@ -33,6 +36,7 @@ pub struct DnsQuerySheet {
     last_queried: Option<(String, String)>,
     result: Option<DnsQueryResult>,
     error_message: Option<String>,
+    scroll: ScrollHandle,
     _sub: Subscription,
 }
 
@@ -71,6 +75,7 @@ impl DnsQuerySheet {
             last_queried: None,
             result: None,
             error_message: None,
+            scroll: ScrollHandle::new(),
             _sub: sub,
         }
     }
@@ -562,10 +567,25 @@ impl Render for DnsQuerySheet {
             .flex_col()
             .gap(px(14.0))
             .child(
-                SheetBody::new()
-                    .child(query_group)
-                    .children(error_banner)
-                    .child(self.render_results(cx)),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("dns-query-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                SheetBody::new()
+                                    .child(query_group)
+                                    .children(error_banner)
+                                    .child(self.render_results(cx)),
+                            ),
+                    )
+                    .child(Scrollbar::vertical("dns-query-scrollbar", &self.scroll)),
             )
             .child(
                 SheetFooter::new()

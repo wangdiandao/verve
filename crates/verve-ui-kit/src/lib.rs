@@ -25,8 +25,12 @@ pub use editorial::{
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
     format_elapsed_compact_shared, format_throughput_bps, format_throughput_bps_shared,
-    format_unix_date, format_unix_datetime, format_unix_time_hms_ms, write_bytes,
+    format_unix_date, format_unix_datetime, format_unix_time_hms_ms, redact_url, write_bytes,
     write_elapsed_compact, write_throughput_bps,
+};
+pub use gpui_base::ScrollbarHandle;
+pub use gpui_material::{
+    Scrollbar, ScrollbarAxis, ScrollbarColors, ScrollbarMode, ScrollbarPlacement, ScrollbarStyle,
 };
 pub use primitives::{LatencyBadge, SheetBody, SheetFooter, segmented_group};
 pub use theme::{
@@ -555,12 +559,16 @@ mod tests {
                                                 )),
                                         ),
                                     )
-                                    .child(AnimatedDisclosure::new("motion-disc", self.open).child(
-                                        DisclosureReveal::new(
-                                            "motion-reveal",
-                                            WavyQuotaBar::new("motion-quota", "Quota").value(0.5),
+                                    .child(
+                                        AnimatedDisclosure::new("motion-disc", self.open).child(
+                                            DisclosureReveal::new(
+                                                "motion-reveal",
+                                                WavyQuotaBar::new("motion-quota", "Quota")
+                                                    .value(0.5)
+                                                    .animate_wave(self.selected),
+                                            ),
                                         ),
-                                    ))
+                                    )
                                     .child(HeroTogglePill::new(
                                         "motion-hero-pill",
                                         "TUN",
@@ -620,5 +628,93 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("reduced motion draw must succeed");
+    }
+
+    #[gpui::test]
+    fn material_scrollbar_renders_for_scroll_uniform_and_virtual_handles(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        use gpui::{
+            InteractiveElement, ScrollHandle, StatefulInteractiveElement, UniformListScrollHandle,
+        };
+        use gpui_base::VirtualListScrollHandle;
+
+        cx.update(|cx| {
+            let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+            init_ui_kit(light, cx);
+            cx.set_reduce_motion(false);
+            let motion = gpui_material::project_base_theme(gpui_material::material_theme(cx), cx)
+                .scrollbar
+                .motion();
+            assert!(motion.enter() > Duration::ZERO);
+            assert!(motion.exit() > Duration::ZERO);
+            assert!(motion.expand() > Duration::ZERO);
+
+            cx.set_reduce_motion(true);
+            let reduced = gpui_material::project_base_theme(gpui_material::material_theme(cx), cx)
+                .scrollbar
+                .motion();
+            assert_eq!(reduced.enter(), Duration::ZERO);
+            assert_eq!(reduced.exit(), Duration::ZERO);
+            assert_eq!(reduced.expand(), Duration::ZERO);
+        });
+
+        struct ScrollbarShowcase {
+            scroll: ScrollHandle,
+            uniform: UniformListScrollHandle,
+            virtual_list: VirtualListScrollHandle,
+        }
+
+        impl Render for ScrollbarShowcase {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .relative()
+                    .w(px(360.0))
+                    .h(px(240.0))
+                    .child(
+                        div()
+                            .id("scroll-viewport")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(div().w_full().h(px(900.0))),
+                    )
+                    .child(
+                        Scrollbar::vertical("showcase-scroll-bar", &self.scroll)
+                            .mode(ScrollbarMode::Always),
+                    )
+                    .child(Scrollbar::vertical("showcase-uniform-bar", &self.uniform))
+                    .child(Scrollbar::vertical(
+                        "showcase-virtual-bar",
+                        &self.virtual_list,
+                    ))
+            }
+        }
+
+        let window = cx.add_window(|_window, _cx| ScrollbarShowcase {
+            scroll: ScrollHandle::new(),
+            uniform: UniformListScrollHandle::new(),
+            virtual_list: VirtualListScrollHandle::new(),
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("light Material scrollbar draw must succeed");
+
+        cx.update(|cx| {
+            let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+            apply_theme(dark, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("dark Material scrollbar draw must succeed");
     }
 }

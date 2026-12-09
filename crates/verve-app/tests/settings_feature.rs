@@ -17,7 +17,6 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Role, SharedString,
     Styled, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
 };
-use gpui_material::MaterialRoot;
 use verve_app::features::settings::{SettingsCategory, SettingsView, WebDavTestState};
 use verve_app::{
     AppQuitHandler, AppShell, AutoUpdatePromptedVersion, CommandDispatcher, ConfirmDialogHost,
@@ -324,35 +323,29 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
 
     // Test both wide (left category rail) and narrow (< 820px horizontal tabs) windows.
     for (width, height) in [(1080.0_f32, 720.0_f32), (720.0_f32, 640.0_f32)] {
-        let view_cap: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
-        let view_cap_c = Rc::clone(&view_cap);
+        use gpui_material::test::TestAppContextExt as _;
+
         let store_c = store.clone();
         let cmds_c = commands.clone();
 
-        let window = cx
-            .update(|cx| {
-                let opts = window_options_with_size(width, height, cx);
-                MaterialRoot::open_window(opts, cx, move |window, cx| {
-                    let shell =
-                        cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                    let handle: ShellHandle = shell.read(cx).shell_handle().clone();
-                    let sheet_host = shell.read(cx).sheet_host().clone();
-                    let confirm_host = shell.read(cx).confirm_host().clone();
-                    let modal_host = shell.read(cx).modal_host().clone();
-                    let settings =
-                        cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
-                    *view_cap_c.borrow_mut() = Some(settings.clone());
-                    cx.new(|_| SettingsTestHost {
-                        settings,
-                        sheet_host,
-                        confirm_host,
-                        modal_host,
-                    })
-                })
+        let opts = cx.update(|cx| window_options_with_size(width, height, cx));
+        let (window, host) = cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let handle: ShellHandle = shell.read(cx).shell_handle().clone();
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let modal_host = shell.read(cx).modal_host().clone();
+            let settings =
+                cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
+            cx.new(|_| SettingsTestHost {
+                settings,
+                sheet_host,
+                confirm_host,
+                modal_host,
             })
-            .expect("open settings test window");
+        });
 
-        let settings_view = view_cap.borrow().clone().expect("settings view captured");
+        let settings_view = cx.read(|cx| host.read(cx).settings.clone());
 
         for locale in ["zh-CN", "en-US"] {
             verve_app::i18n::apply_locale(locale);
@@ -434,38 +427,32 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let view_cap: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
-    let confirm_cap: Rc<RefCell<Option<Entity<ConfirmDialogHost>>>> = Rc::new(RefCell::new(None));
-    let view_cap_c = Rc::clone(&view_cap);
-    let confirm_cap_c = Rc::clone(&confirm_cap);
+    use gpui_material::test::TestAppContextExt as _;
+
     let store_c = store.clone();
     let cmds_c = commands.clone();
 
-    let window = cx
-        .update(|cx| {
-            let opts = window_options_with_size(1040.0, 760.0, cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell_handle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let modal_host = shell.read(cx).modal_host().clone();
-                *confirm_cap_c.borrow_mut() = Some(confirm_host.clone());
-                let settings = cx
-                    .new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
-                *view_cap_c.borrow_mut() = Some(settings.clone());
-                cx.new(|_| SettingsTestHost {
-                    settings,
-                    sheet_host,
-                    confirm_host,
-                    modal_host,
-                })
-            })
+    let opts = cx.update(|cx| window_options_with_size(1040.0, 760.0, cx));
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let modal_host = shell.read(cx).modal_host().clone();
+        let settings =
+            cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
+        cx.new(|_| SettingsTestHost {
+            settings,
+            sheet_host,
+            confirm_host,
+            modal_host,
         })
-        .expect("open settings window");
+    });
 
-    let settings_view = view_cap.borrow().clone().expect("settings view");
-    let confirm_host = confirm_cap.borrow().clone().expect("confirm host");
+    let (settings_view, confirm_host) = cx.read(|cx| {
+        let h = host.read(cx);
+        (h.settings.clone(), h.confirm_host.clone())
+    });
 
     // Initial render initializes TextFieldState entities.
     cx.update_window(window.into(), |_, window, cx| {
@@ -784,34 +771,29 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let view_cap: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
-    let view_cap_c = Rc::clone(&view_cap);
+    use gpui_material::test::TestAppContextExt as _;
+
     let store_c = store.clone();
     let cmds_c = commands.clone();
 
-    let window = cx
-        .update(|cx| {
-            let opts = window_options_with_size(1080.0, 720.0, cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell_handle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let modal_host = shell.read(cx).modal_host().clone();
-                let settings = cx
-                    .new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
-                *view_cap_c.borrow_mut() = Some(settings.clone());
-                cx.new(|_| SettingsTestHost {
-                    settings,
-                    sheet_host,
-                    confirm_host,
-                    modal_host,
-                })
-            })
+    let opts = cx.update(|cx| window_options_with_size(1080.0, 720.0, cx));
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let modal_host = shell.read(cx).modal_host().clone();
+        let settings =
+            cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
+        cx.new(|_| SettingsTestHost {
+            settings,
+            sheet_host,
+            confirm_host,
+            modal_host,
         })
-        .expect("open settings a11y window");
+    });
 
-    let settings_view = view_cap.borrow().clone().expect("settings view");
+    let settings_view = cx.read(|cx| host.read(cx).settings.clone());
 
     let tabs_group_id = ElementId::from("settings-category-tabs");
     let tab_id_for =
@@ -1010,42 +992,36 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
-    let sheet_slot: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
-    let confirm_slot: Rc<RefCell<Option<Entity<ConfirmDialogHost>>>> = Rc::new(RefCell::new(None));
-    let view_slot_init = Rc::clone(&view_slot);
-    let sheet_slot_init = Rc::clone(&sheet_slot);
-    let confirm_slot_init = Rc::clone(&confirm_slot);
+    use gpui_material::test::TestAppContextExt as _;
+
     let store_c = store.clone();
     let cmds_c = commands.clone();
 
-    let window = cx
-        .update(|cx| {
-            let opts = window_options_with_size(1100.0, 1040.0, cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let modal_host = shell.read(cx).modal_host().clone();
-                let settings = cx
-                    .new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
-                *view_slot_init.borrow_mut() = Some(settings.clone());
-                *sheet_slot_init.borrow_mut() = Some(sheet_host.clone());
-                *confirm_slot_init.borrow_mut() = Some(confirm_host.clone());
-                cx.new(|_| SettingsTestHost {
-                    settings,
-                    sheet_host,
-                    confirm_host,
-                    modal_host,
-                })
-            })
+    let opts = cx.update(|cx| window_options_with_size(1100.0, 1040.0, cx));
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let modal_host = shell.read(cx).modal_host().clone();
+        let settings =
+            cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), shell_handle, cx));
+        cx.new(|_| SettingsTestHost {
+            settings,
+            sheet_host,
+            confirm_host,
+            modal_host,
         })
-        .expect("open settings test window");
+    });
 
-    let settings_view = view_slot.borrow().clone().expect("settings view");
-    let sheet_host = sheet_slot.borrow().clone().expect("sheet host");
-    let confirm_host = confirm_slot.borrow().clone().expect("confirm host");
+    let (settings_view, sheet_host, confirm_host) = cx.read(|cx| {
+        let h = host.read(cx);
+        (
+            h.settings.clone(),
+            h.sheet_host.clone(),
+            h.confirm_host.clone(),
+        )
+    });
 
     // 1. Render all 4 categories cleanly and verify Kernel form validation + DNS YAML sheet.
     cx.update_window(window.into(), |_, window, cx| {
@@ -1294,23 +1270,15 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let shell_cap: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let shell_cap_c = Rc::clone(&shell_cap);
+    use gpui_material::test::TestAppContextExt as _;
+
     let store_c = store.clone();
     let cmds_c = commands.clone();
 
-    let window = cx
-        .update(|cx| {
-            let opts = window_options_with_size(1100.0, 1040.0, cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                *shell_cap_c.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-
-    let shell = shell_cap.borrow().clone().expect("AppShell captured");
+    let opts = cx.update(|cx| window_options_with_size(1100.0, 1040.0, cx));
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx))
+    });
     let modal_host = cx.read(|cx| shell.read(cx).modal_host().clone());
 
     // 1. Startup automatic update check opens the CHANGELOG Update Dialog automatically.
@@ -1530,42 +1498,34 @@ fn cvr_import_sheet_scans_selects_parts_and_imports(cx: &mut TestAppContext) {
         cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
     });
 
-    let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
-    let sheet_slot: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
-    let view_slot_init = Rc::clone(&view_slot);
-    let sheet_slot_init = Rc::clone(&sheet_slot);
+    use gpui_material::test::TestAppContextExt as _;
+
     let store_c = store.clone();
     let cmds_c = commands.clone();
-    let window = cx
-        .update(|cx| {
-            let opts = window_options_with_size(1100.0, 900.0, cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let modal_host = shell.read(cx).modal_host().clone();
-                let settings = cx.new(|cx| {
-                    SettingsView::with_category(
-                        store_c.clone(),
-                        cmds_c.clone(),
-                        shell_handle,
-                        SettingsCategory::Maintenance,
-                        cx,
-                    )
-                });
-                *view_slot_init.borrow_mut() = Some(settings.clone());
-                *sheet_slot_init.borrow_mut() = Some(sheet_host.clone());
-                cx.new(|_| SettingsTestHost {
-                    settings,
-                    sheet_host,
-                    confirm_host,
-                    modal_host,
-                })
-            })
+    let opts = cx.update(|cx| window_options_with_size(1100.0, 900.0, cx));
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let modal_host = shell.read(cx).modal_host().clone();
+        let settings = cx.new(|cx| {
+            SettingsView::with_category(
+                store_c.clone(),
+                cmds_c.clone(),
+                shell_handle,
+                SettingsCategory::Maintenance,
+                cx,
+            )
+        });
+        cx.new(|_| SettingsTestHost {
+            settings,
+            sheet_host,
+            confirm_host,
+            modal_host,
         })
-        .expect("open settings test window");
-    let sheet_host = sheet_slot.borrow().clone().expect("sheet host");
+    });
+    let sheet_host = cx.read(|cx| host.read(cx).sheet_host.clone());
 
     // The Data & Maintenance card opens the scoped import sheet.
     cx.update_window(window.into(), |_, window, cx| {

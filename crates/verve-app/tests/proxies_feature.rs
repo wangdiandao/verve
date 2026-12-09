@@ -14,7 +14,6 @@ use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
     Window, div,
 };
-use gpui_material::MaterialRoot;
 use verve_app::features::proxies::{ProxiesView, ProxySortMode, visible_groups_for_mode};
 use verve_app::{
     AppShell, CommandDispatcher, SideSheetHost, TelemetrySource, UiStore,
@@ -317,26 +316,16 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
     });
 
-    let view_ref: Rc<RefCell<Option<Entity<ProxiesView>>>> = Rc::new(RefCell::new(None));
-    let view_cap = Rc::clone(&view_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell_entity =
-                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell = shell_entity.read(cx).shell_handle().clone();
-                let view = cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx));
-                *view_cap.borrow_mut() = Some(view.clone());
-                view
-            })
-        })
-        .expect("open ProxiesView window");
-
-    let view = view_ref.borrow().clone().expect("ProxiesView captured");
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, view) = cx.open_material_window(opts, move |window, cx| {
+        let shell_entity = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell = shell_entity.read(cx).shell_handle().clone();
+        cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx))
+    });
 
     // 1. Render initial empty state (kernel stopped) cleanly.
     cx.update_window(window.into(), |_, window, cx| {
@@ -733,23 +722,21 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
     let view_cap = Rc::clone(&view_ref);
     let host_cap = Rc::clone(&host_ref);
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell_entity =
-                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell = shell_entity.read(cx).shell_handle().clone();
-                let sheet_host = shell_entity.read(cx).sheet_host().clone();
-                let view = cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx));
-                *view_cap.borrow_mut() = Some(view.clone());
-                *host_cap.borrow_mut() = Some(sheet_host.clone());
-                cx.new(|_| ProxiesWithSheetHost { view, sheet_host })
-            })
-        })
-        .expect("open ProxiesWithSheetHost window");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell_entity = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell = shell_entity.read(cx).shell_handle().clone();
+        let sheet_host = shell_entity.read(cx).sheet_host().clone();
+        let view = cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx));
+        cx.new(|_| ProxiesWithSheetHost { view, sheet_host })
+    });
+    let _ = (&view_cap, &host_cap);
+    *view_cap.borrow_mut() = Some(cx.read(|cx| host.read(cx).view.clone()));
+    *host_cap.borrow_mut() = Some(cx.read(|cx| host.read(cx).sheet_host.clone()));
 
     let view = view_ref.borrow().clone().expect("ProxiesView captured");
     let sheet_host = host_ref.borrow().clone().expect("SideSheetHost captured");

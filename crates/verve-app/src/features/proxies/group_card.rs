@@ -6,21 +6,24 @@
 //! Rows read live values (selected node, pinned node, latencies, in-flight probes) from the store
 //! on every frame, while arranged members come from the cached [`ProxyListLayout`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::foundation::{animate, current_material_theme};
-use gpui_material::theme::{MotionKind, MotionSpeed};
-use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, Text};
+use gpui_material::foundation::animate;
+use gpui_material::theme::MotionSpec;
+use gpui_material::{
+    Button, ButtonVariant, ControlSize, IconButton, Menu, MenuItem, Text, Tooltip,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::ProxiesSlice;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
 use verve_ui_kit::{
-    AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, ThemeTokens, TonalPill,
-    TonalPillTone, editorial_menu_style,
+    AnimatedChevron, LatencyBadge, MorphLoader, ThemeTokens, TonalPill, TonalPillTone,
+    editorial_menu_style,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -67,6 +70,7 @@ impl ProxiesView {
         proxies: &ProxiesSlice,
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
+        row_motion: Option<MotionSpec>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -95,20 +99,19 @@ impl ProxiesView {
             tokens.surface_container_low
         };
         let header_bottom_r = if is_header {
-            let theme = current_material_theme(window, cx);
-            let motion =
-                theme
-                    .motion
-                    .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
             let target_r = if last { GROUP_OUTER_RADIUS } else { 0.0 };
-            animate(
-                SharedString::from(format!("proxy-group-hdr-bot-r-{}", group.name)),
-                target_r,
-                motion,
-                window,
-                cx,
-            )
-            .clamp(0.0, 26.0)
+            if let Some(motion) = row_motion {
+                animate(
+                    SharedString::from(format!("proxy-group-hdr-bot-r-{}", group.name)),
+                    target_r,
+                    motion,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 26.0)
+            } else {
+                target_r
+            }
         } else {
             0.0
         };
@@ -135,6 +138,7 @@ impl ProxiesView {
                 proxies,
                 probe,
                 tokens,
+                row_motion,
                 frame,
                 window,
                 cx,
@@ -190,13 +194,16 @@ impl ProxiesView {
             .as_deref()
             .and_then(|name| proxies.nodes.get(name))
             .and_then(|node| node.latest_delay_ms);
-        let selected_testing = active_now
-            .as_deref()
-            .is_some_and(|name| proxies.delay_testing.contains(name));
-        let group_under_test = group
-            .all
-            .iter()
-            .any(|member| proxies.delay_testing.contains(member));
+        let any_testing = !proxies.delay_testing.is_empty();
+        let selected_testing = any_testing
+            && active_now
+                .as_deref()
+                .is_some_and(|name| proxies.delay_testing.contains(name));
+        let group_under_test = any_testing
+            && group
+                .all
+                .iter()
+                .any(|member| proxies.delay_testing.contains(member));
 
         let kind_label = localized_group_kind(&group.kind);
         let kind_tone = kind_pill_tone(&group.kind);
@@ -259,9 +266,10 @@ impl ProxiesView {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div().flex_none().child(
+                        div().flex_shrink(1.0).min_w_0().max_w(px(220.0)).child(
                             Text::title_medium(group_name.clone())
                                 .emphasized(true)
+                                .truncate_to_container()
                                 .color_override(title_fg),
                         ),
                     )
@@ -349,18 +357,23 @@ impl ProxiesView {
 
         let locate_view = cx.weak_entity();
         let locate_group = group_name.clone();
-        let locate_btn = IconButton::new(
-            SharedString::from(format!("proxy-group-locate-{group_idx}")),
-            rust_i18n::t!("proxies.locate_tooltip").into_owned(),
-            symbol_icon(Symbol::MY_LOCATION),
-        )
-        .size(ControlSize::ExtraSmall)
-        .disabled(active_now.is_none())
-        .on_activate(move |window, cx| {
-            let _ = locate_view.update(cx, |this, cx| {
-                this.locate_selected_node(&locate_group, window, cx);
-            });
-        });
+        let locate_tooltip = rust_i18n::t!("proxies.locate_tooltip").into_owned();
+        let locate_btn = Tooltip::plain(
+            SharedString::from(format!("proxy-group-locate-{group_idx}-tip")),
+            IconButton::new(
+                SharedString::from(format!("proxy-group-locate-{group_idx}")),
+                locate_tooltip.clone(),
+                symbol_icon(Symbol::MY_LOCATION),
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(active_now.is_none())
+            .on_activate(move |window, cx| {
+                let _ = locate_view.update(cx, |this, cx| {
+                    this.locate_selected_node(&locate_group, window, cx);
+                });
+            }),
+            locate_tooltip,
+        );
 
         let group_test_cmd = self.commands.clone();
         let group_test_name = group_name.clone();
@@ -375,53 +388,63 @@ impl ProxiesView {
         } else {
             symbol_icon(Symbol::SPEED).into_any_element()
         };
-        let group_test_btn = IconButton::tonal(
-            SharedString::from(format!("proxy-group-test-{group_idx}")),
+        let group_test_btn = Tooltip::plain(
+            SharedString::from(format!("proxy-group-test-{group_idx}-tip")),
+            IconButton::tonal(
+                SharedString::from(format!("proxy-group-test-{group_idx}")),
+                test_tooltip.clone(),
+                test_icon,
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(group_under_test)
+            .on_activate(move |_, _| {
+                group_test_cmd.test_group_delay(
+                    group_test_name.clone(),
+                    group_test_url.clone(),
+                    delay_timeout,
+                );
+                group_test_cmd.notify_info(
+                    rust_i18n::t!(
+                        "proxies.testing_group_toast",
+                        group = group_test_name.as_str()
+                    )
+                    .into_owned(),
+                );
+            }),
             test_tooltip,
-            test_icon,
-        )
-        .size(ControlSize::ExtraSmall)
-        .disabled(group_under_test)
-        .on_activate(move |_, _| {
-            group_test_cmd.test_group_delay(
-                group_test_name.clone(),
-                group_test_url.clone(),
-                delay_timeout,
-            );
-            group_test_cmd.notify_info(
-                rust_i18n::t!(
-                    "proxies.testing_group_toast",
-                    group = group_test_name.as_str()
-                )
-                .into_owned(),
-            );
-        });
+        );
 
         let unfix_btn = fixed_node.as_ref().map(|_| {
             let unfix_cmd = self.commands.clone();
             let unfix_group = group_name.clone();
-            IconButton::tonal(
-                SharedString::from(format!("proxy-group-unfix-{group_idx}")),
-                rust_i18n::t!("proxies.unfix_tooltip", group = group_name.as_str()).into_owned(),
-                symbol_icon(Symbol::UNDO),
+            let unfix_tooltip =
+                rust_i18n::t!("proxies.unfix_tooltip", group = group_name.as_str()).into_owned();
+            Tooltip::plain(
+                SharedString::from(format!("proxy-group-unfix-{group_idx}-tip")),
+                IconButton::tonal(
+                    SharedString::from(format!("proxy-group-unfix-{group_idx}")),
+                    unfix_tooltip.clone(),
+                    symbol_icon(Symbol::UNDO),
+                )
+                .size(ControlSize::ExtraSmall)
+                .on_activate(move |window, cx| {
+                    // Only confirm once the kernel actually cleared the pin.
+                    let commands = unfix_cmd.clone();
+                    let group = unfix_group.clone();
+                    window
+                        .spawn(cx, async move |_| {
+                            match commands.request_unfix_proxy(group.clone()).await {
+                                Ok(()) => commands.notify_info(
+                                    rust_i18n::t!("proxies.unfix_toast", group = group.as_str())
+                                        .into_owned(),
+                                ),
+                                Err(err) => commands.notify_error(err.to_string()),
+                            }
+                        })
+                        .detach();
+                }),
+                unfix_tooltip,
             )
-            .size(ControlSize::ExtraSmall)
-            .on_activate(move |window, cx| {
-                // Only confirm once the kernel actually cleared the pin.
-                let commands = unfix_cmd.clone();
-                let group = unfix_group.clone();
-                window
-                    .spawn(cx, async move |_| {
-                        match commands.request_unfix_proxy(group.clone()).await {
-                            Ok(()) => commands.notify_info(
-                                rust_i18n::t!("proxies.unfix_toast", group = group.as_str())
-                                    .into_owned(),
-                            ),
-                            Err(err) => commands.notify_error(err.to_string()),
-                        }
-                    })
-                    .detach();
-            })
         });
 
         frame
@@ -457,23 +480,20 @@ impl ProxiesView {
         proxies: &ProxiesSlice,
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
+        tile_motion: Option<MotionSpec>,
         frame: Div,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group_idx = arranged.display_index;
         let group_name = &group.name;
-        let row_start = range.start;
         let active_now = group.now.as_deref();
         let is_selectable = is_group_selectable(&group.kind);
         let highlighted = self.highlighted_target();
         let delay_timeout = probe.timeout;
-        let group_test_url = group.effective_test_url(&probe.url).to_owned();
-        let theme = current_material_theme(window, cx);
-        let tile_motion =
-            theme
-                .motion
-                .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
+        let group_test_url: Arc<str> = Arc::from(group.effective_test_url(&probe.url));
+        let any_testing = !proxies.delay_testing.is_empty();
+        let mut protocol_group_label: Option<SharedString> = None;
 
         let mut row = div().w_full().flex().flex_row().gap(px(10.0));
         let shown = range.len();
@@ -483,11 +503,16 @@ impl ProxiesView {
             let is_highlighted = highlighted == Some((group_name.as_str(), member.as_str()));
 
             let node_meta = proxies.nodes.get(member.as_str());
-            let protocol = node_meta
-                .map(|n| n.protocol.clone())
-                .unwrap_or_else(|| rust_i18n::t!("proxies.protocol_group").into_owned());
+            let protocol: SharedString = match node_meta {
+                Some(n) => SharedString::from(n.protocol.clone()),
+                None => protocol_group_label
+                    .get_or_insert_with(|| {
+                        SharedString::from(rust_i18n::t!("proxies.protocol_group").into_owned())
+                    })
+                    .clone(),
+            };
             let delay = node_meta.and_then(|n| n.latest_delay_ms);
-            let testing = proxies.delay_testing.contains(member.as_str());
+            let testing = any_testing && proxies.delay_testing.contains(member.as_str());
             let udp = node_meta.is_some_and(|n| n.udp);
 
             let (bg, hover_bg, title_color, orb_bg, orb_fg, chip_bg, chip_fg) = if is_highlighted {
@@ -527,23 +552,22 @@ impl ProxiesView {
             } else {
                 16.0_f32
             };
-            let tile_radius = px(animate(
-                SharedString::from(format!("proxy-node-r-{group_name}-{member}")),
-                target_radius,
-                tile_motion,
-                window,
-                cx,
-            )
-            .clamp(12.0, 24.0));
-
-            let select_cmd = self.commands.clone();
-            let select_view = cx.weak_entity();
-            let select_group = group_name.clone();
-            let select_node = member.clone();
+            let tile_radius = px(if let Some(motion) = tile_motion {
+                animate(
+                    SharedString::from(format!("proxy-node-r-{group_name}-{member}")),
+                    target_radius,
+                    motion,
+                    window,
+                    cx,
+                )
+                .clamp(12.0, 24.0)
+            } else {
+                target_radius
+            });
 
             let probe_cmd = self.commands.clone();
             let probe_node = member.clone();
-            let probe_url = group_test_url.clone();
+            let probe_url = Arc::clone(&group_test_url);
 
             let orb_icon = if is_selected {
                 symbol_icon_filled(Symbol::CHECK).size(px(14.0))
@@ -551,10 +575,14 @@ impl ProxiesView {
                 symbol_icon(Symbol::BOLT).size(px(13.0))
             };
 
+            let probe_tooltip: SharedString =
+                rust_i18n::t!("proxies.probe_tooltip", node = member.as_str())
+                    .into_owned()
+                    .into();
             let latency_slot: AnyElement = if testing {
                 MorphLoader::new(
                     ("proxy-node-loader", group_idx * 100_000 + member_idx),
-                    rust_i18n::t!("proxies.probe_tooltip", node = member.as_str()).into_owned(),
+                    probe_tooltip.clone(),
                 )
                 .size(px(18.0))
                 .into_any_element()
@@ -612,9 +640,12 @@ impl ProxiesView {
                 .rounded(tile_radius)
                 .bg(bg)
                 .when(is_selectable, |c| {
+                    let select_cmd = self.commands.clone();
+                    let select_view = cx.weak_entity();
+                    let select_group = group_name.clone();
+                    let select_node = member.clone();
                     c.cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg).rounded(px(20.0)))
-                        .active(|a| a.rounded(px(14.0)))
+                        .hover(move |s| s.bg(hover_bg))
                         .on_click(move |_, _, cx| {
                             let _ = select_view.update(cx, |this, cx| {
                                 this.clear_highlight(cx);
@@ -675,11 +706,11 @@ impl ProxiesView {
                         .justify_between()
                         .gap(px(6.0))
                         .child(meta_chips)
-                        .child(
+                        .child(Tooltip::plain(
+                            SharedString::from(format!("proxy-probe-{group_idx}-{member_idx}-tip")),
                             IconButton::new(
                                 SharedString::from(format!("proxy-probe-{group_idx}-{member_idx}")),
-                                rust_i18n::t!("proxies.probe_tooltip", node = member.as_str())
-                                    .into_owned(),
+                                probe_tooltip.clone(),
                                 symbol_icon(Symbol::SPEED),
                             )
                             .size(ControlSize::ExtraSmall)
@@ -687,25 +718,18 @@ impl ProxiesView {
                             .on_activate(move |_, _| {
                                 probe_cmd.test_delay(
                                     probe_node.clone(),
-                                    probe_url.clone(),
+                                    probe_url.as_ref().to_owned(),
                                     delay_timeout,
                                 );
                             }),
-                        ),
+                            probe_tooltip,
+                        )),
                 );
             row = row.child(node_card);
         }
         for _ in shown..cols {
             row = row.child(div().flex_1().min_w_0());
         }
-        frame
-            .child(
-                DisclosureReveal::new(
-                    SharedString::from(format!("proxy-nodes-reveal-{group_name}-{row_start}")),
-                    row,
-                )
-                .offset(px(-8.0)),
-            )
-            .into_any_element()
+        frame.child(row).into_any_element()
     }
 }

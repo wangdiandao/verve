@@ -233,6 +233,40 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+/// Redacts embedded userinfo (`user:pass@`) and query/fragment parameters (`?token=...`) from a
+/// URL while keeping scheme, host, and path recognizable for detail inspection.
+#[must_use]
+pub fn redact_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let (scheme_prefix, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), trimmed),
+    };
+    let (before_query, had_query_or_frag) = match rest.split_once(['?', '#']) {
+        Some((head, _)) => (head, true),
+        None => (rest, false),
+    };
+    let (authority, path) = match before_query.split_once('/') {
+        Some((auth, path)) => (auth, Some(path)),
+        None => (before_query, None),
+    };
+    let host_part = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_part.is_empty() {
+        return "***".to_owned();
+    }
+    let mut out = format!("{scheme_prefix}{host_part}");
+    if let Some(path) = path.filter(|p| !p.is_empty()) {
+        out.push('/');
+        out.push_str(path);
+    }
+    if had_query_or_frag {
+        out.push_str("?***");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +408,22 @@ mod tests {
             write_elapsed_compact(&mut buf, secs);
             assert_eq!(buf, expected);
         }
+    }
+
+    #[test]
+    fn redact_url_strips_tokens_and_userinfo() {
+        assert_eq!(
+            redact_url("https://3j28z.no-mad-sub.one/api/v1/client/subscribe?token=SUPERSECRET"),
+            "https://3j28z.no-mad-sub.one/api/v1/client/subscribe?***"
+        );
+        assert_eq!(
+            redact_url("https://user:pass@sub.example.com:8443/clash.yaml?k=v#frag"),
+            "https://sub.example.com:8443/clash.yaml?***"
+        );
+        assert_eq!(
+            redact_url("http://127.0.0.1:8080/sub"),
+            "http://127.0.0.1:8080/sub"
+        );
+        assert_eq!(redact_url(""), "***");
     }
 }

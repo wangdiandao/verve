@@ -11,16 +11,16 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
+    Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use gpui_material::{Button, ControlSize, TextFieldEvent, TextFieldState};
+use gpui_material::{Button, ControlSize, Scrollbar, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
 use verve_core::{ClosedConnectionInfo, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
-    TonalPill, TonalPillTone, format_bytes, format_throughput_bps, mono_font_family,
+    TonalPill, TonalPillTone, mono_font_family, write_bytes, write_throughput_bps,
 };
 
 use crate::bridge::CommandDispatcher;
@@ -44,7 +44,9 @@ pub(crate) use quick_rule_sheet::open_quick_rule_sheet;
 use model::{compare_active_connections, compare_closed_connections, connection_matches};
 use row::{ConnectionRowSource, render_connection_row, render_table_header};
 
-const SECONDARY_COLS_MIN_WIDTH_PX: f32 = 900.0;
+const SECONDARY_COLS_MIN_WIDTH_PX: f32 = 960.0;
+const COMPACT_DOCK_WIDTH_PX: f32 = 840.0;
+const MEDIUM_DOCK_WIDTH_PX: f32 = 920.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectionsCacheKey {
@@ -407,14 +409,16 @@ pub(crate) fn render_connections_tab(
 ) -> (AnyElement, AnyElement) {
     let search_state = view.connections_state.ensure_search_state(window, cx);
     let mono_font = mono_font_family(cx);
-    let show_secondary_cols = window.viewport_size().width >= px(SECONDARY_COLS_MIN_WIDTH_PX);
+    let viewport_width = f32::from(window.viewport_size().width);
+    let show_secondary_cols = viewport_width >= SECONDARY_COLS_MIN_WIDTH_PX;
     let activity = view.store.read(cx).activity().clone();
     let live_is_empty = activity.connections.is_empty();
     let closed_count = activity.closed_connections.len();
     let view_mode = view.connections_state.view_mode();
     let is_paused = view.connections_state.is_paused();
     let protocol_filter = view.connections_state.protocol_filter();
-    let has_search_query = !view.connections_state.query().trim().is_empty();
+    let has_filters =
+        !view.connections_state.query().trim().is_empty() || protocol_filter != ProtocolFilter::All;
     let (sort_col, sort_dir) = view.connections_state.sort();
     let now_unix_ms = current_unix_ms();
 
@@ -491,29 +495,24 @@ pub(crate) fn render_connections_tab(
         .gap(px(8.0));
 
     if view_mode == ConnectionsViewMode::Active {
+        let mut down_rate = String::with_capacity(18);
+        down_rate.push_str("↓ ");
+        write_throughput_bps(&mut down_rate, metrics.total_down_bps);
+        let mut up_rate = String::with_capacity(18);
+        up_rate.push_str("↑ ");
+        write_throughput_bps(&mut up_rate, metrics.total_up_bps);
         right_pills = right_pills
-            .child(
-                TonalPill::new(format!(
-                    "↓ {}",
-                    format_throughput_bps(metrics.total_down_bps)
-                ))
-                .tone(TonalPillTone::Primary),
-            )
-            .child(
-                TonalPill::new(format!("↑ {}", format_throughput_bps(metrics.total_up_bps)))
-                    .tone(TonalPillTone::Secondary),
-            );
+            .child(TonalPill::new(down_rate).tone(TonalPillTone::Primary))
+            .child(TonalPill::new(up_rate).tone(TonalPillTone::Secondary));
     }
 
     if visible_count > 0 || metrics.total_down_bytes > 0 || metrics.total_up_bytes > 0 {
-        right_pills = right_pills.child(
-            TonalPill::new(format!(
-                "↓ {} · ↑ {}",
-                format_bytes(metrics.total_down_bytes),
-                format_bytes(metrics.total_up_bytes)
-            ))
-            .tone(TonalPillTone::Neutral),
-        );
+        let mut totals = String::with_capacity(32);
+        totals.push_str("↓ ");
+        write_bytes(&mut totals, metrics.total_down_bytes);
+        totals.push_str(" · ↑ ");
+        write_bytes(&mut totals, metrics.total_up_bytes);
+        right_pills = right_pills.child(TonalPill::new(totals).tone(TonalPillTone::Neutral));
     }
 
     let metrics_strip = div()
@@ -563,7 +562,7 @@ pub(crate) fn render_connections_tab(
         let mut empty =
             EmptyCanvas::new(rust_i18n::t!("activity.connections.search_empty_title").into_owned())
                 .icon(symbol_icon(Symbol::SEARCH).size(px(28.0)));
-        if has_search_query {
+        if has_filters {
             let clear_view = cx.weak_entity();
             empty = empty.action(
                 Button::tonal(
@@ -574,6 +573,7 @@ pub(crate) fn render_connections_tab(
                 .on_activate(move |window, cx| {
                     let _ = clear_view.update(cx, |this, cx| {
                         this.set_connections_query("", window, cx);
+                        this.set_protocol_filter(ProtocolFilter::All, cx);
                     });
                 }),
             );
@@ -593,12 +593,20 @@ pub(crate) fn render_connections_tab(
         let row_store = view.store.clone();
         let row_commands = view.commands.clone();
         let row_shell = view.shell.clone();
+        let quick_rule_tooltip: SharedString =
+            rust_i18n::t!("activity.connections.quick_rule_tooltip")
+                .into_owned()
+                .into();
+        let close_tooltip: SharedString = rust_i18n::t!("activity.connections.close_tooltip")
+            .into_owned()
+            .into();
         let list_id = match view_mode {
             ConnectionsViewMode::Active => "activity-connections-list",
             ConnectionsViewMode::Closed => "activity-closed-connections-list",
         };
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -618,6 +626,8 @@ pub(crate) fn render_connections_tab(
                                 &row_store,
                                 &row_commands,
                                 &row_shell,
+                                &quick_rule_tooltip,
+                                &close_tooltip,
                             )
                         })
                         .collect::<Vec<AnyElement>>()
@@ -625,6 +635,10 @@ pub(crate) fn render_connections_tab(
                 .track_scroll(&view.connections_state.list_scroll)
                 .size_full(),
             )
+            .child(Scrollbar::vertical(
+                "activity-connections-scrollbar",
+                &view.connections_state.list_scroll,
+            ))
             .into_any_element()
     };
 
@@ -651,12 +665,19 @@ pub(crate) fn render_connections_tab(
         .into_any_element();
 
     // 3. Contextual bottom FloatingActionDock
+    let search_width = if viewport_width < COMPACT_DOCK_WIDTH_PX {
+        px(116.0)
+    } else if viewport_width < MEDIUM_DOCK_WIDTH_PX {
+        px(140.0)
+    } else {
+        px(168.0)
+    };
     let search_pill = render_dock_search_pill(
         "activity-connections-search",
         rust_i18n::t!("activity.connections.search_label").into_owned(),
         rust_i18n::t!("activity.connections.clear_search").into_owned(),
         &search_state,
-        px(168.0),
+        search_width,
         tokens,
     );
 
@@ -719,7 +740,7 @@ pub(crate) fn render_connections_tab(
         "activity-connections-dock",
         rust_i18n::t!("activity.tab.connections").into_owned(),
     )
-    .bottom_offset(px(18.0))
+    .bottom_offset(px(20.0))
     .child(search_pill)
     .child(protocol_group)
     .child(mode_group)

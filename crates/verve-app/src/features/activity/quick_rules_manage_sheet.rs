@@ -4,13 +4,14 @@
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder,
-    px,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, SemanticTone, Text,
-    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Scrollbar, SemanticTone,
+    Text, TextField, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
+    Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
@@ -91,6 +92,7 @@ pub(crate) fn open_quick_rules_manage_sheet(
 pub struct QuickRulesManageSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
+    scroll: ScrollHandle,
     selected_rule_type: String,
     payload_state: Option<Entity<TextFieldState>>,
     _payload_sub: Option<Subscription>,
@@ -118,6 +120,7 @@ impl QuickRulesManageSheet {
         Self {
             store,
             commands,
+            scroll: ScrollHandle::new(),
             selected_rule_type: "DOMAIN-SUFFIX".to_owned(),
             payload_state: None,
             _payload_sub: None,
@@ -730,7 +733,30 @@ impl Render for QuickRulesManageSheet {
             body = body.child(saved_group);
         }
 
-        div().id("quick-rules-manage-sheet").w_full().child(body)
+        div()
+            .id("quick-rules-manage-sheet")
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("quick-rules-manage-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(body),
+                    )
+                    .child(Scrollbar::vertical(
+                        "quick-rules-manage-scrollbar",
+                        &self.scroll,
+                    )),
+            )
     }
 }
 

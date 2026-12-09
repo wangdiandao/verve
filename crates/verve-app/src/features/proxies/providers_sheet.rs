@@ -7,17 +7,17 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, IconButton, SemanticTone, Text};
+use gpui_material::{Button, ControlSize, IconButton, Scrollbar, SemanticTone, Text, Tooltip};
 use gpui_material_symbols::Symbol;
-use verve_core::DomainKind;
 use verve_core::kernel::{ProviderKind, ProxyNode, ProxyProviderInfo};
+use verve_core::{CoreError, DomainKind};
 use verve_ui_kit::{
-    EmptyCanvas, LatencyBadge, MorphLoader, SegmentedGroup, SegmentedPosition, SegmentedRow,
-    SheetBody, ThemeTokens, TonalPill, TonalPillTone, WavyQuotaBar, format_bytes, format_unix_date,
-    theme_tokens,
+    AnimatedChevron, DisclosureReveal, EmptyCanvas, LatencyBadge, MorphLoader, SegmentedGroup,
+    SegmentedPosition, SegmentedRow, SheetBody, ThemeTokens, TonalPill, TonalPillTone,
+    WavyQuotaBar, format_bytes, format_unix_date, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -88,6 +88,7 @@ fn dispatch_health_check_provider(
 pub struct ProxyProvidersSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
+    scroll: ScrollHandle,
     expanded_providers: HashSet<String>,
     updating_providers: HashSet<String>,
     updating_all: bool,
@@ -101,18 +102,18 @@ impl ProxyProvidersSheet {
         commands: CommandDispatcher,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
-            if matches!(ev.0, DomainKind::Proxies) {
-                this.updating_all = false;
-                this.updating_providers.clear();
-                cx.notify();
-            } else if matches!(ev.0, DomainKind::Runtime | DomainKind::Settings) {
+        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+            if matches!(
+                ev.0,
+                DomainKind::Proxies | DomainKind::Runtime | DomainKind::Settings
+            ) {
                 cx.notify();
             }
         });
         Self {
             store,
             commands,
+            scroll: ScrollHandle::new(),
             expanded_providers: HashSet::new(),
             updating_providers: HashSet::new(),
             updating_all: false,
@@ -157,15 +158,80 @@ impl ProxyProvidersSheet {
     }
 
     fn trigger_update_all(&mut self, cx: &mut Context<Self>) {
+        if self.updating_all {
+            return;
+        }
         self.updating_all = true;
-        self.update_all_providers();
+        self.commands
+            .notify_info(rust_i18n::t!("proxies.providers.updating_all_toast").into_owned());
         cx.notify();
+
+        let bus = self.commands.bus().clone();
+        let commands = self.commands.clone();
+        let join = self
+            .commands
+            .tokio_handle()
+            .spawn(async move { bus.update_all_providers(ProviderKind::Proxy).await });
+        cx.spawn(async move |this, cx| {
+            match join.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        command = "update_all_providers",
+                        error = %err,
+                        "coordinator command failed"
+                    );
+                    commands.notify_error(err.to_string());
+                }
+                Err(_) => {
+                    commands.notify_error(CoreError::ChannelClosed.to_string());
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.updating_all = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn trigger_update_provider(&mut self, name: String, cx: &mut Context<Self>) {
-        self.updating_providers.insert(name.clone());
-        self.update_provider(name);
+        if self.updating_all || !self.updating_providers.insert(name.clone()) {
+            return;
+        }
+        self.commands.notify_info(
+            rust_i18n::t!("proxies.providers.updating_toast", name = name.as_str()).into_owned(),
+        );
         cx.notify();
+
+        let bus = self.commands.bus().clone();
+        let commands = self.commands.clone();
+        let provider_name = name.clone();
+        let join = self.commands.tokio_handle().spawn(async move {
+            bus.update_provider(ProviderKind::Proxy, provider_name)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            match join.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        command = "update_provider",
+                        error = %err,
+                        "coordinator command failed"
+                    );
+                    commands.notify_error(err.to_string());
+                }
+                Err(_) => {
+                    commands.notify_error(CoreError::ChannelClosed.to_string());
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.updating_providers.remove(&name);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -207,21 +273,25 @@ impl ProxyProvidersSheet {
         } else {
             symbol_icon(Symbol::SPEED).into_any_element()
         };
-        let health_btn = IconButton::tonal(
-            SharedString::from(format!("proxy-provider-health-{idx}")),
+        let health_btn = Tooltip::plain(
+            SharedString::from(format!("proxy-provider-health-{idx}-tip")),
+            IconButton::tonal(
+                SharedString::from(format!("proxy-provider-health-{idx}")),
+                health_tooltip.clone(),
+                health_icon,
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(!kernel_running || is_health_checking)
+            .on_activate(move |_, _| {
+                dispatch_health_check_provider(
+                    &health_cmd,
+                    health_name.clone(),
+                    health_url.clone(),
+                    delay_timeout,
+                );
+            }),
             health_tooltip,
-            health_icon,
-        )
-        .size(ControlSize::ExtraSmall)
-        .disabled(!kernel_running || is_health_checking)
-        .on_activate(move |_, _| {
-            dispatch_health_check_provider(
-                &health_cmd,
-                health_name.clone(),
-                health_url.clone(),
-                delay_timeout,
-            );
-        });
+        );
 
         let update_view = cx.weak_entity();
         let update_name = name.clone();
@@ -237,18 +307,22 @@ impl ProxyProvidersSheet {
         } else {
             symbol_icon(Symbol::REFRESH).into_any_element()
         };
-        let update_btn = IconButton::tonal(
-            SharedString::from(format!("proxy-provider-update-{idx}")),
+        let update_btn = Tooltip::plain(
+            SharedString::from(format!("proxy-provider-update-{idx}-tip")),
+            IconButton::tonal(
+                SharedString::from(format!("proxy-provider-update-{idx}")),
+                update_tooltip.clone(),
+                update_icon,
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(!kernel_running || is_updating)
+            .on_activate(move |_, cx| {
+                let _ = update_view.update(cx, |this, cx| {
+                    this.trigger_update_provider(update_name.clone(), cx);
+                });
+            }),
             update_tooltip,
-            update_icon,
-        )
-        .size(ControlSize::ExtraSmall)
-        .disabled(!kernel_running || is_updating)
-        .on_activate(move |_, cx| {
-            let _ = update_view.update(cx, |this, cx| {
-                this.trigger_update_provider(update_name.clone(), cx);
-            });
-        });
+        );
 
         let top_row = div()
             .w_full()
@@ -400,11 +474,6 @@ impl ProxyProvidersSheet {
         if !provider.proxies.is_empty() {
             let toggle_view = cx.weak_entity();
             let toggle_name = name.clone();
-            let chevron = if is_expanded {
-                Symbol::EXPAND_MORE
-            } else {
-                Symbol::CHEVRON_RIGHT
-            };
             let toggle_label = if is_expanded {
                 rust_i18n::t!(
                     "proxies.providers.hide_nodes",
@@ -439,7 +508,14 @@ impl ProxyProvidersSheet {
                             this.toggle_provider_expanded(toggle_name.clone(), cx);
                         });
                     })
-                    .child(symbol_icon(chevron).size(px(16.0)))
+                    .child(
+                        AnimatedChevron::new(
+                            SharedString::from(format!("proxy-provider-chevron-{name}")),
+                            is_expanded,
+                        )
+                        .size(px(16.0))
+                        .color(tokens.primary),
+                    )
                     .child(
                         Text::label_large(toggle_label)
                             .emphasized(true)
@@ -498,7 +574,10 @@ impl ProxyProvidersSheet {
                             .child(latency_slot),
                     );
                 }
-                content = content.child(node_list);
+                content = content.child(DisclosureReveal::new(
+                    SharedString::from(format!("proxy-provider-nodes-reveal-{name}")),
+                    node_list,
+                ));
             }
         }
 
@@ -563,34 +642,53 @@ impl Render for ProxyProvidersSheet {
             )
             .child(update_all_btn);
 
-        let body = SheetBody::new().child(header);
-
-        if proxies.providers.is_empty() {
-            return div().id("proxy-providers-sheet").w_full().child(
-                body.child(
-                    EmptyCanvas::new(rust_i18n::t!("proxies.providers.empty").into_owned())
-                        .icon(symbol_icon(Symbol::CLOUD_DOWNLOAD).size(px(30.0))),
-                ),
-            );
-        }
-
-        let rows = proxies.providers.iter().enumerate().map(|(idx, provider)| {
-            self.render_provider_row(
-                idx,
-                provider,
-                &proxies.nodes,
-                &proxies.delay_testing,
-                runtime.kernel_running,
-                &delay_url,
-                delay_timeout,
-                &tokens,
-                cx,
+        let scroll_content = if proxies.providers.is_empty() {
+            SheetBody::new().child(
+                EmptyCanvas::new(rust_i18n::t!("proxies.providers.empty").into_owned())
+                    .icon(symbol_icon(Symbol::CLOUD_DOWNLOAD).size(px(30.0))),
             )
-        });
+        } else {
+            let rows = proxies.providers.iter().enumerate().map(|(idx, provider)| {
+                self.render_provider_row(
+                    idx,
+                    provider,
+                    &proxies.nodes,
+                    &proxies.delay_testing,
+                    runtime.kernel_running,
+                    &delay_url,
+                    delay_timeout,
+                    &tokens,
+                    cx,
+                )
+            });
+            SheetBody::new().child(SegmentedGroup::new().rows(rows))
+        };
 
         div()
             .id("proxy-providers-sheet")
-            .w_full()
-            .child(body.child(SegmentedGroup::new().rows(rows)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(div().flex_none().w_full().pt(px(4.0)).child(header))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("proxy-providers-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(scroll_content),
+                    )
+                    .child(Scrollbar::vertical(
+                        "proxy-providers-scrollbar",
+                        &self.scroll,
+                    )),
+            )
     }
 }

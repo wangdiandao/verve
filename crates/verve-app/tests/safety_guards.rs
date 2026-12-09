@@ -4,15 +4,12 @@
 //! 3. Unsaved-changes close guard via `ConfirmDialogHost` for `OverrideWorkbenchSheet` and
 //!    `DnsYamlEditorSheet`.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext, Entity, TestAppContext, WeakEntity, px};
-use gpui_material::MaterialRoot;
+use gpui::{AppContext, Entity, TestAppContext, px};
 use verve_app::bridge::proxy_groups::is_global_mode_on_direct;
 use verve_app::features::profiles::{OverrideWorkbenchSheet, OverrideWorkbenchTab};
 use verve_app::features::settings::DnsYamlEditorSheet;
@@ -236,25 +233,14 @@ fn global_direct_and_previous_revision_banners_render_in_overview_and_proxies(
         })
     });
 
-    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let capture = Rc::clone(&shell_ref);
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *capture.borrow_mut() = Some(shell.downgrade());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-    let shell = shell_ref
-        .borrow()
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-        .expect("shell");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // Overview renders both Global-on-DIRECT and Previous-Revision banners in en-US and zh-CN.
     cx.update_window(window.into(), |_, window, cx| {
@@ -361,25 +347,14 @@ fn unsaved_changes_close_guard_intercepts_dirty_override_and_dns_sheets(cx: &mut
         })
     });
 
-    let shell_ref: Rc<RefCell<Option<WeakEntity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let capture = Rc::clone(&shell_ref);
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *capture.borrow_mut() = Some(shell.downgrade());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-    let shell = shell_ref
-        .borrow()
-        .as_ref()
-        .and_then(WeakEntity::upgrade)
-        .expect("shell");
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // 1. DnsYamlEditorSheet: clean closes immediately; dirty intercepts with ConfirmDialogHost.
     let dns_sheet = cx

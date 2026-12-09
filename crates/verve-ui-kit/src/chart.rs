@@ -1,20 +1,28 @@
 //! GPU-accelerated Canvas Wavy Activity Horizon traffic chart and smooth mini sparkline.
 
-use std::sync::{Arc, LazyLock};
+use std::cell::RefCell;
+use std::panic::Location;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::Instant;
 
 use gpui::{
-    App, Bounds, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Point, RenderOnce, Styled,
-    Window, canvas, div, linear_color_stop, linear_gradient, point, px,
+    App, Bounds, ElementId, Hsla, IntoElement, ParentElement, Path, PathBuilder, Pixels, Point,
+    RenderOnce, Styled, Window, canvas, div, linear_color_stop, linear_gradient, point, px,
 };
 use gpui_material::Text;
 use gpui_material::theme::ColorRole;
 use serde::{Deserialize, Serialize};
 
 use crate::format::format_throughput_bps_shared;
-use crate::theme::theme_tokens;
+use crate::theme::with_theme_tokens;
 
 const MIN_SCALE_PEAK_BPS: u64 = 1024;
 const CHART_VERTICAL_PADDING_PX: f32 = 8.0;
+const SLIDE_DURATION_SECS: f32 = 0.82;
+const PEAK_RISE_TAU_SECS: f64 = 0.14;
+const PEAK_DECAY_TAU_SECS: f64 = 0.42;
+const PEAK_SETTLE_REL_EPSILON: f64 = 0.002;
 
 /// Single throughput sample in bytes per second for upload and download streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +190,13 @@ impl PaintedSeries {
             Self::Shared(series) => series,
         }
     }
+
+    fn shared_arc(&self) -> Option<&Arc<NormalizedTrafficSeries>> {
+        match self {
+            Self::Owned(_) => None,
+            Self::Shared(series) => Some(series),
+        }
+    }
 }
 
 impl TrafficSeriesSource {
@@ -195,10 +210,12 @@ impl TrafficSeriesSource {
     }
 }
 
-/// Full-width Material 3 Expressive Wavy Activity Horizon chart with smooth dual cubic curves,
-/// vertical tonal area gradients, and zero heavy box borders.
+/// Full-width Material 3 Expressive Wavy Activity Horizon chart with smooth monotone cubic curves,
+/// animated Y-axis scaling and live sample glide, vertical tonal area gradients, and zero heavy
+/// box borders.
 #[derive(IntoElement)]
 pub struct TrafficChart {
+    id: ElementId,
     source: TrafficSeriesSource,
     window: ChartWindow,
     height: Pixels,
@@ -208,18 +225,30 @@ pub struct TrafficChart {
 
 impl TrafficChart {
     /// Creates a traffic chart from a slice or vector of throughput samples.
+    #[track_caller]
     pub fn new(points: impl Into<Vec<TrafficDataPoint>>) -> Self {
-        Self::with_source(TrafficSeriesSource::Owned(points.into()))
+        Self::with_source(
+            ElementId::CodeLocation(*Location::caller()),
+            TrafficSeriesSource::Owned(points.into()),
+        )
     }
 
     /// Creates a traffic chart from a shared slice without copying the underlying samples.
+    #[track_caller]
     pub fn from_shared(points: Arc<[TrafficDataPoint]>) -> Self {
-        Self::with_source(TrafficSeriesSource::SharedSlice(points))
+        Self::with_source(
+            ElementId::CodeLocation(*Location::caller()),
+            TrafficSeriesSource::SharedSlice(points),
+        )
     }
 
     /// Creates a traffic chart from a shared `Vec` without copying the underlying samples.
+    #[track_caller]
     pub fn from_arc_vec(points: Arc<Vec<TrafficDataPoint>>) -> Self {
-        Self::with_source(TrafficSeriesSource::SharedVec(points))
+        Self::with_source(
+            ElementId::CodeLocation(*Location::caller()),
+            TrafficSeriesSource::SharedVec(points),
+        )
     }
 
     /// Creates a traffic chart directly from a borrowed slice for `window` without allocating
@@ -227,9 +256,11 @@ impl TrafficChart {
     ///
     /// Because the series is normalized immediately for `window`, subsequent calls to
     /// [`Self::window`] do not re-normalize it.
+    #[track_caller]
     pub fn from_slice(points: &[TrafficDataPoint], window: ChartWindow) -> Self {
         let series = normalize_series(points, window.sample_count());
         Self {
+            id: ElementId::CodeLocation(*Location::caller()),
             source: TrafficSeriesSource::Normalized(Arc::new(series)),
             window,
             height: px(124.0),
@@ -243,6 +274,7 @@ impl TrafficChart {
     ///
     /// Because the series is normalized immediately for `window`, subsequent calls to
     /// [`Self::window`] do not re-normalize it.
+    #[track_caller]
     pub fn from_iter_window<I>(points: I, window: ChartWindow) -> Self
     where
         I: IntoIterator<Item = TrafficDataPoint>,
@@ -250,6 +282,7 @@ impl TrafficChart {
     {
         let series = normalize_series_from_iter(points, window.sample_count());
         Self {
+            id: ElementId::CodeLocation(*Location::caller()),
             source: TrafficSeriesSource::Normalized(Arc::new(series)),
             window,
             height: px(124.0),
@@ -261,18 +294,29 @@ impl TrafficChart {
     /// Creates a traffic chart from a pre-normalized series, avoiding per-frame normalization.
     ///
     /// Subsequent calls to [`Self::window`] do not re-normalize the provided series.
+    #[track_caller]
     pub fn from_normalized(series: impl Into<Arc<NormalizedTrafficSeries>>) -> Self {
-        Self::with_source(TrafficSeriesSource::Normalized(series.into()))
+        Self::with_source(
+            ElementId::CodeLocation(*Location::caller()),
+            TrafficSeriesSource::Normalized(series.into()),
+        )
     }
 
-    fn with_source(source: TrafficSeriesSource) -> Self {
+    fn with_source(id: ElementId, source: TrafficSeriesSource) -> Self {
         Self {
+            id,
             source,
             window: ChartWindow::OneMinute,
             height: px(124.0),
             show_peak_label: true,
             borderless: false,
         }
+    }
+
+    /// Assigns a stable [`ElementId`] for preserving scale/slide animation state across renders.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
     }
 
     /// Sets the sample window capacity ([`ChartWindow::OneMinute`] or [`ChartWindow::FiveMinutes`]).
@@ -301,48 +345,103 @@ impl TrafficChart {
 }
 
 impl RenderOnce for TrafficChart {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let borderless = self.borderless;
+        let (
+            is_dark,
+            down_color,
+            up_color,
+            baseline_color,
+            surface_container_low,
+            surface_container_high,
+        ) = with_theme_tokens(cx, |tokens| {
+            let down = tokens.primary;
+            let up = if borderless {
+                tokens.secondary.opacity(0.55)
+            } else {
+                tokens.tertiary
+            };
+            let baseline = (!borderless).then(|| {
+                tokens
+                    .outline_variant
+                    .opacity(if tokens.is_dark { 0.32 } else { 0.42 })
+            });
+            (
+                tokens.is_dark,
+                down,
+                up,
+                baseline,
+                tokens.surface_container_low,
+                tokens.surface_container_high,
+            )
+        });
         let series = self.source.into_painted(self.window.sample_count());
+        let reduced_motion = cx.reduce_motion();
+        let can_animate = !reduced_motion && window.is_visible() && window.is_window_active();
+        let snap = !can_animate;
+
+        let anim_state =
+            window.use_keyed_state((self.id.clone(), "traffic-chart-anim"), cx, |_, _| {
+                TrafficChartAnimState::default()
+            });
+
+        // Fast path: when already settled for identical input series, read cached smoothed frame
+        // without mutating entity state, computing smoothing kernels, or allocating buffers.
+        let fast_hit = {
+            let state = anim_state.read(cx);
+            if state.is_settled_for(series.as_ref(), series.shared_arc()) {
+                state
+                    .cached_frame
+                    .as_ref()
+                    .map(|frame| (Arc::clone(frame), Rc::clone(&state.paint_cache)))
+            } else {
+                None
+            }
+        };
+
+        let (frame, paint_cache, running) = if let Some((frame, paint_cache)) = fast_hit {
+            (frame, paint_cache, false)
+        } else {
+            let now = cx.background_executor().now();
+            anim_state.update(cx, |state, _| {
+                let (frame, running) =
+                    state.sync_and_step_arc(series.as_ref(), series.shared_arc(), now, snap);
+                (frame, Rc::clone(&state.paint_cache), running)
+            })
+        };
+        if running && can_animate {
+            window.request_animation_frame();
+        }
+
         // Concept C borderless Wavy Activity Horizon suppresses the floating peak badge pill
         // and rests inside a serene `rounded(22px)` `surface_container_low` vessel.
-        let peak_caption = (!self.borderless && self.show_peak_label)
-            .then(|| format_throughput_bps_shared(series.as_ref().peak_bps));
+        let peak_caption = (!borderless && self.show_peak_label)
+            .then(|| format_throughput_bps_shared(frame.displayed_peak_bps));
 
-        let down_color = tokens.primary;
-        let up_color = if self.borderless {
-            tokens.secondary.opacity(0.55)
+        let fill_alpha = if borderless {
+            if is_dark { 0.16 } else { 0.13 }
+        } else if is_dark {
+            0.24
         } else {
-            tokens.tertiary
+            0.20
         };
-        let baseline_color = (!self.borderless).then(|| {
-            tokens
-                .outline_variant
-                .opacity(if tokens.is_dark { 0.32 } else { 0.42 })
-        });
-        let borderless = self.borderless;
 
         let chart_canvas = canvas(
             |_, _, _| (),
             move |bounds, _, window, _cx| {
-                paint_traffic_canvas(
+                paint_traffic_frame_cached(
                     bounds,
-                    series.as_ref(),
+                    &frame,
                     TrafficCanvasStyle {
                         down_color,
                         up_color,
                         baseline_color,
                         down_stroke_width: px(2.4),
                         up_stroke_width: px(1.8),
-                        fill_alpha: if borderless {
-                            if tokens.is_dark { 0.16 } else { 0.13 }
-                        } else if tokens.is_dark {
-                            0.24
-                        } else {
-                            0.20
-                        },
+                        fill_alpha,
                         serene_resting_horizon: borderless,
                     },
+                    &mut paint_cache.borrow_mut(),
                     window,
                 );
             },
@@ -353,8 +452,8 @@ impl RenderOnce for TrafficChart {
             .relative()
             .w_full()
             .h(self.height)
-            .rounded(if self.borderless { px(22.0) } else { px(20.0) })
-            .bg(tokens.surface_container_low)
+            .rounded(if borderless { px(22.0) } else { px(20.0) })
+            .bg(surface_container_low)
             .overflow_hidden()
             .child(chart_canvas);
 
@@ -367,7 +466,7 @@ impl RenderOnce for TrafficChart {
                     .px(px(10.0))
                     .py(px(3.0))
                     .rounded_full()
-                    .bg(tokens.surface_container_high.opacity(0.88))
+                    .bg(surface_container_high.opacity(0.88))
                     .child(
                         Text::label_medium(peak_caption)
                             .color(ColorRole::OnSurfaceVariant)
@@ -466,11 +565,9 @@ impl MiniSparkline {
 
 impl RenderOnce for MiniSparkline {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
+        let (down_color, up_color) =
+            with_theme_tokens(cx, |tokens| (tokens.primary, tokens.tertiary));
         let series = self.source.into_painted(self.window.sample_count());
-
-        let down_color = tokens.primary;
-        let up_color = tokens.tertiary;
 
         div().w_full().h(self.height).child(
             canvas(
@@ -507,6 +604,424 @@ struct TrafficCanvasStyle {
     serene_resting_horizon: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct TrafficAnimFrame {
+    frame_id: u64,
+    displayed_peak_bps: u64,
+    all_zero: bool,
+    /// Number of visible slots in the viewport (always `>= down.len().saturating_sub(1)`).
+    viewport_slots: usize,
+    /// Horizontal slide offset in slot units (`0.0` = settled, `0.0..1.0` = sliding `N+1` points left).
+    x_slide: f32,
+    up: Arc<[f32]>,
+    down: Arc<[f32]>,
+}
+
+#[derive(Default)]
+struct SplineScratch {
+    coords: Vec<(f32, f32)>,
+    secants: Vec<f32>,
+    tangents: Vec<f32>,
+    controls: Vec<(Point<Pixels>, Point<Pixels>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChartPathCacheKey {
+    origin_x_bits: u32,
+    origin_y_bits: u32,
+    width_bits: u32,
+    height_bits: u32,
+    frame_id: u64,
+    serene_resting_horizon: bool,
+    has_baseline: bool,
+    has_fill: bool,
+    down_stroke_bits: u32,
+    up_stroke_bits: u32,
+}
+
+#[derive(Default)]
+struct ChartPaintCache {
+    scratch: SplineScratch,
+    key: Option<ChartPathCacheKey>,
+    baseline: Option<Path>,
+    up_fill: Option<Path>,
+    up_stroke: Option<Path>,
+    down_fill: Option<Path>,
+    down_stroke: Option<Path>,
+    #[cfg(test)]
+    path_rebuilds: usize,
+}
+
+#[derive(Default)]
+struct TrafficChartAnimState {
+    last_down_bps: Vec<f64>,
+    last_up_bps: Vec<f64>,
+    scratch_down_bps: Vec<f64>,
+    scratch_up_bps: Vec<f64>,
+    scratch_raw_up: Vec<f32>,
+    scratch_raw_down: Vec<f32>,
+    prev_head_down_bps: f64,
+    prev_head_up_bps: f64,
+    target_peak_bps: f64,
+    displayed_peak_bps: f64,
+    slide_progress: f32,
+    slide_started_at: Option<Instant>,
+    last_tick_at: Option<Instant>,
+    settled: bool,
+    /// Incremented whenever the underlying sample arrays change.
+    data_gen: u64,
+    /// Monotonic identifier for each newly produced [`TrafficAnimFrame`].
+    next_frame_id: u64,
+    /// Cached smoothed series for `(smoothed_data_gen, smoothed_sliding, smoothed_scale)`.
+    smoothed_data_gen: u64,
+    smoothed_sliding: bool,
+    smoothed_scale_bits: u64,
+    smoothed_all_zero: bool,
+    smoothed_up: Arc<[f32]>,
+    smoothed_down: Arc<[f32]>,
+    /// Weak reference to the last shared [`NormalizedTrafficSeries`] for ABA-safe O(1) fast path.
+    last_series_weak: Weak<NormalizedTrafficSeries>,
+    cached_frame: Option<Arc<TrafficAnimFrame>>,
+    paint_cache: Rc<RefCell<ChartPaintCache>>,
+}
+
+#[inline]
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn series_matches_normalized(last_bps: &[f64], normalized: &[f32], peak: f64, eps: f64) -> bool {
+    last_bps.len() == normalized.len()
+        && last_bps
+            .iter()
+            .zip(normalized.iter())
+            .all(|(&prev, &norm)| (prev - f64::from(sanitize_unit(norm)) * peak).abs() <= eps)
+}
+
+impl TrafficChartAnimState {
+    /// Returns `true` when already settled on the exact same input series, allowing callers to
+    /// reuse [`Self::cached_frame`] from a pure `read(cx)` fast path with zero allocations.
+    fn is_settled_for(
+        &self,
+        series: &NormalizedTrafficSeries,
+        shared_arc: Option<&Arc<NormalizedTrafficSeries>>,
+    ) -> bool {
+        if !self.settled || self.cached_frame.is_none() {
+            return false;
+        }
+        if let Some(arc) = shared_arc
+            && self.last_series_weak.strong_count() > 0
+            && std::ptr::eq(self.last_series_weak.as_ptr(), Arc::as_ptr(arc))
+        {
+            return true;
+        }
+        self.matches_series(series)
+    }
+
+    fn matches_series(&self, series: &NormalizedTrafficSeries) -> bool {
+        if self.last_down_bps.is_empty() && series.down.is_empty() {
+            return true;
+        }
+        if self.last_down_bps.len() != series.down.len()
+            || self.last_up_bps.len() != series.up.len()
+        {
+            return false;
+        }
+        let target_peak = series.peak_bps.max(MIN_SCALE_PEAK_BPS) as f64;
+        let eps = (target_peak.max(self.target_peak_bps) * 1e-4).max(2.0);
+        (self.target_peak_bps - target_peak).abs() <= eps
+            && series_matches_normalized(&self.last_down_bps, &series.down, target_peak, eps)
+            && series_matches_normalized(&self.last_up_bps, &series.up, target_peak, eps)
+    }
+
+    #[cfg(test)]
+    fn sync_and_step(
+        &mut self,
+        series: &NormalizedTrafficSeries,
+        now: Instant,
+        snap: bool,
+    ) -> (TrafficAnimFrame, bool) {
+        let (frame, running) = self.sync_and_step_arc(series, None, now, snap);
+        ((*frame).clone(), running)
+    }
+
+    fn sync_and_step_arc(
+        &mut self,
+        series: &NormalizedTrafficSeries,
+        shared_arc: Option<&Arc<NormalizedTrafficSeries>>,
+        now: Instant,
+        snap: bool,
+    ) -> (Arc<TrafficAnimFrame>, bool) {
+        let target_peak = series.peak_bps.max(MIN_SCALE_PEAK_BPS) as f64;
+
+        // First mount or empty series: initialize directly into reusable buffers without extra
+        // temporary Vec allocations.
+        if self.last_down_bps.is_empty() || series.down.is_empty() {
+            fill_scaled_bps(&mut self.last_down_bps, &series.down, target_peak);
+            fill_scaled_bps(&mut self.last_up_bps, &series.up, target_peak);
+            self.prev_head_down_bps = 0.0;
+            self.prev_head_up_bps = 0.0;
+            self.target_peak_bps = target_peak;
+            self.displayed_peak_bps = target_peak;
+            self.slide_progress = 1.0;
+            self.slide_started_at = None;
+            self.last_tick_at = None;
+            self.settled = true;
+            self.data_gen = self.data_gen.wrapping_add(1).max(1);
+            self.record_shared_series(shared_arc);
+            let frame = self.build_and_cache_frame();
+            return (frame, false);
+        }
+
+        let unchanged = self.matches_series(series);
+        if unchanged && self.settled {
+            self.record_shared_series(shared_arc);
+            if let Some(frame) = &self.cached_frame {
+                return (Arc::clone(frame), false);
+            }
+            let frame = self.build_and_cache_frame();
+            return (frame, false);
+        }
+
+        if !unchanged {
+            let eps = (target_peak.max(self.target_peak_bps) * 1e-4).max(2.0);
+            if snap {
+                fill_scaled_bps(&mut self.last_down_bps, &series.down, target_peak);
+                fill_scaled_bps(&mut self.last_up_bps, &series.up, target_peak);
+                self.prev_head_down_bps = 0.0;
+                self.prev_head_up_bps = 0.0;
+                self.target_peak_bps = target_peak;
+                self.displayed_peak_bps = target_peak;
+                self.slide_progress = 1.0;
+                self.slide_started_at = None;
+                self.last_tick_at = None;
+                self.settled = true;
+                self.data_gen = self.data_gen.wrapping_add(1).max(1);
+                self.record_shared_series(shared_arc);
+                let frame = self.build_and_cache_frame();
+                return (frame, false);
+            }
+
+            fill_scaled_bps(&mut self.scratch_down_bps, &series.down, target_peak);
+            fill_scaled_bps(&mut self.scratch_up_bps, &series.up, target_peak);
+
+            let is_single_step_shift = self.scratch_down_bps.len() == self.last_down_bps.len()
+                && self.scratch_down_bps.len() >= 2
+                && self.scratch_up_bps.len() == self.last_up_bps.len()
+                && series_approx_eq(
+                    &self.last_down_bps[1..],
+                    &self.scratch_down_bps[..self.scratch_down_bps.len() - 1],
+                    eps,
+                )
+                && series_approx_eq(
+                    &self.last_up_bps[1..],
+                    &self.scratch_up_bps[..self.scratch_up_bps.len() - 1],
+                    eps,
+                );
+
+            if is_single_step_shift {
+                self.prev_head_down_bps = self.last_down_bps[0];
+                self.prev_head_up_bps = self.last_up_bps[0];
+                self.slide_progress = 0.0;
+                self.slide_started_at = Some(now);
+            } else {
+                self.slide_progress = 1.0;
+                self.slide_started_at = None;
+            }
+
+            std::mem::swap(&mut self.last_down_bps, &mut self.scratch_down_bps);
+            std::mem::swap(&mut self.last_up_bps, &mut self.scratch_up_bps);
+            self.target_peak_bps = target_peak;
+            self.settled = false;
+            self.data_gen = self.data_gen.wrapping_add(1).max(1);
+            if self.last_tick_at.is_none() {
+                self.last_tick_at = Some(now);
+            }
+        }
+        self.record_shared_series(shared_arc);
+
+        if snap {
+            self.displayed_peak_bps = self.target_peak_bps;
+            self.slide_progress = 1.0;
+            self.slide_started_at = None;
+            self.last_tick_at = None;
+            self.settled = true;
+            let frame = self.build_and_cache_frame();
+            return (frame, false);
+        }
+
+        let dt = self.last_tick_at.map_or(0.0, |prev| {
+            now.saturating_duration_since(prev)
+                .as_secs_f64()
+                .clamp(0.0, 0.05)
+        });
+        self.last_tick_at = Some(now);
+
+        if let Some(started) = self.slide_started_at {
+            let raw_t = (now.saturating_duration_since(started).as_secs_f32()
+                / SLIDE_DURATION_SECS)
+                .clamp(0.0, 1.0);
+            if raw_t >= 1.0 {
+                self.slide_progress = 1.0;
+                self.slide_started_at = None;
+            } else {
+                // Blend steady linear glide with soft ease-out so continuous 1 Hz updates
+                // stream smoothly while settling gently when traffic stops.
+                let ease_out = 1.0 - (1.0 - raw_t).powi(2);
+                self.slide_progress = raw_t * 0.35 + ease_out * 0.65;
+            }
+        }
+
+        if dt > 0.0 && self.displayed_peak_bps != self.target_peak_bps {
+            let tau = if self.target_peak_bps > self.displayed_peak_bps {
+                PEAK_RISE_TAU_SECS
+            } else {
+                PEAK_DECAY_TAU_SECS
+            };
+            let alpha = 1.0 - (-dt / tau).exp();
+            self.displayed_peak_bps += (self.target_peak_bps - self.displayed_peak_bps) * alpha;
+        }
+        let rel_diff = ((self.displayed_peak_bps - self.target_peak_bps)
+            / self.target_peak_bps.max(1.0))
+        .abs();
+        if rel_diff <= PEAK_SETTLE_REL_EPSILON {
+            self.displayed_peak_bps = self.target_peak_bps;
+        }
+
+        let running =
+            self.slide_started_at.is_some() || self.displayed_peak_bps != self.target_peak_bps;
+        self.settled = !running;
+        if self.settled {
+            self.last_tick_at = None;
+        }
+        let frame = self.build_and_cache_frame();
+        (frame, running)
+    }
+
+    fn record_shared_series(&mut self, shared_arc: Option<&Arc<NormalizedTrafficSeries>>) {
+        match shared_arc {
+            Some(arc) => self.last_series_weak = Arc::downgrade(arc),
+            None => self.last_series_weak = Weak::new(),
+        }
+    }
+
+    fn build_and_cache_frame(&mut self) -> Arc<TrafficAnimFrame> {
+        let scale = self.displayed_peak_bps.max(MIN_SCALE_PEAK_BPS as f64);
+        let scale_bits = scale.to_bits();
+        let viewport_slots = self.last_down_bps.len();
+        let sliding =
+            self.slide_started_at.is_some() && self.slide_progress < 1.0 && viewport_slots >= 2;
+        let x_slide = if sliding { self.slide_progress } else { 0.0 };
+
+        // Smoothed sample arrays depend only on `(data_gen, sliding, scale)`, not on `x_slide`.
+        // Reusing them during steady-scale 60fps slides eliminates per-frame smoothing & Vec allocs.
+        if self.smoothed_data_gen != self.data_gen
+            || self.smoothed_sliding != sliding
+            || self.smoothed_scale_bits != scale_bits
+        {
+            self.scratch_raw_up.clear();
+            self.scratch_raw_down.clear();
+            if sliding {
+                self.scratch_raw_up.reserve(viewport_slots + 1);
+                self.scratch_raw_down.reserve(viewport_slots + 1);
+                self.scratch_raw_up
+                    .push((self.prev_head_up_bps / scale).clamp(0.0, 1.0) as f32);
+                self.scratch_raw_down
+                    .push((self.prev_head_down_bps / scale).clamp(0.0, 1.0) as f32);
+            }
+            self.scratch_raw_up.extend(
+                self.last_up_bps
+                    .iter()
+                    .map(|&v| (v / scale).clamp(0.0, 1.0) as f32),
+            );
+            self.scratch_raw_down.extend(
+                self.last_down_bps
+                    .iter()
+                    .map(|&v| (v / scale).clamp(0.0, 1.0) as f32),
+            );
+
+            let all_zero = self.scratch_raw_down.iter().all(|&v| v <= f32::EPSILON)
+                && self.scratch_raw_up.iter().all(|&v| v <= f32::EPSILON);
+
+            self.smoothed_up = if all_zero {
+                Arc::from(self.scratch_raw_up.as_slice())
+            } else {
+                Arc::from(smooth_series_values(&self.scratch_raw_up))
+            };
+            self.smoothed_down = if all_zero {
+                Arc::from(self.scratch_raw_down.as_slice())
+            } else {
+                Arc::from(smooth_series_values(&self.scratch_raw_down))
+            };
+            self.smoothed_all_zero = all_zero;
+            self.smoothed_data_gen = self.data_gen;
+            self.smoothed_sliding = sliding;
+            self.smoothed_scale_bits = scale_bits;
+        }
+
+        let displayed_peak_bps = (scale.round() as u64).max(MIN_SCALE_PEAK_BPS);
+        if let Some(prev) = &self.cached_frame
+            && prev.displayed_peak_bps == displayed_peak_bps
+            && prev.all_zero == self.smoothed_all_zero
+            && prev.viewport_slots == viewport_slots
+            && prev.x_slide.to_bits() == x_slide.to_bits()
+            && Arc::ptr_eq(&prev.up, &self.smoothed_up)
+            && Arc::ptr_eq(&prev.down, &self.smoothed_down)
+        {
+            return Arc::clone(prev);
+        }
+
+        self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
+        let frame = Arc::new(TrafficAnimFrame {
+            frame_id: self.next_frame_id,
+            displayed_peak_bps,
+            all_zero: self.smoothed_all_zero,
+            viewport_slots,
+            x_slide,
+            up: Arc::clone(&self.smoothed_up),
+            down: Arc::clone(&self.smoothed_down),
+        });
+        self.cached_frame = Some(Arc::clone(&frame));
+        frame
+    }
+}
+
+fn fill_scaled_bps(out: &mut Vec<f64>, normalized: &[f32], peak: f64) {
+    out.clear();
+    out.reserve(normalized.len());
+    out.extend(
+        normalized
+            .iter()
+            .map(|&v| f64::from(sanitize_unit(v)) * peak),
+    );
+}
+
+fn series_approx_eq(a: &[f64], b: &[f64], eps: f64) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= eps)
+}
+
+/// Applies a gentle 3-tap shape-preserving smoothing kernel (`[0.18, 0.64, 0.18]`) so brief
+/// single-second bursts render as fluid organic hills instead of jagged needles, while
+/// preserving flat zero baselines, plateaus, and `[0.0, 1.0]` bounds.
+fn smooth_series_values(values: &[f32]) -> Vec<f32> {
+    let n = values.len();
+    if n < 3 {
+        return values.iter().map(|v| v.clamp(0.0, 1.0)).collect();
+    }
+    let mut out = Vec::with_capacity(n);
+    out.push((0.78 * values[0] + 0.22 * values[1]).clamp(0.0, 1.0));
+    for i in 1..n - 1 {
+        let smoothed = 0.18 * values[i - 1] + 0.64 * values[i] + 0.18 * values[i + 1];
+        out.push(smoothed.clamp(0.0, 1.0));
+    }
+    out.push((0.22 * values[n - 2] + 0.78 * values[n - 1]).clamp(0.0, 1.0));
+    out
+}
+
 static RESTING_HORIZON_DOWN: LazyLock<Vec<f32>> =
     LazyLock::new(|| resting_horizon_series(32, 0.35, 0.22, 0.045));
 static RESTING_HORIZON_UP: LazyLock<Vec<f32>> =
@@ -525,6 +1040,10 @@ fn resting_horizon_series(count: usize, phase_offset: f32, base: f32, amp: f32) 
         .collect()
 }
 
+thread_local! {
+    static SPARKLINE_SCRATCH: RefCell<SplineScratch> = RefCell::new(SplineScratch::default());
+}
+
 fn paint_traffic_canvas(
     bounds: Bounds<Pixels>,
     series: &NormalizedTrafficSeries,
@@ -537,72 +1056,242 @@ fn paint_traffic_canvas(
         return;
     }
 
-    let pad_y = CHART_VERTICAL_PADDING_PX.min(height * 0.2);
-    let plot_height = (height - pad_y * 2.0).max(1.0);
-    let left = f32::from(bounds.origin.x);
-    let top = f32::from(bounds.origin.y) + pad_y;
-    let bottom = f32::from(bounds.origin.y) + height - pad_y;
-
-    // Subtle Editorial Sanctuary horizon baseline (no noisy grid cage).
-    if let Some(baseline_color) = style.baseline_color {
-        let mut baseline = PathBuilder::stroke(px(1.0));
-        baseline.move_to(point(px(left), px(bottom)));
-        baseline.line_to(point(px(left + width), px(bottom)));
-        if let Ok(path) = baseline.build() {
-            window.paint_path(path, baseline_color);
-        }
-    }
-
-    let plot = PlotRect {
-        left,
-        width,
-        top,
-        bottom,
-        plot_height,
-    };
-
-    let all_zero = series.down.iter().all(|&v| v <= f32::EPSILON)
-        && series.up.iter().all(|&v| v <= f32::EPSILON);
-
-    if style.serene_resting_horizon && all_zero {
-        paint_smooth_series(
-            &RESTING_HORIZON_UP,
-            plot,
-            style.up_color.opacity(0.65),
-            style.fill_alpha * 0.55,
-            style.up_stroke_width,
-            window,
-        );
-        paint_smooth_series(
-            &RESTING_HORIZON_DOWN,
-            plot,
-            style.down_color.opacity(0.42),
-            style.fill_alpha * 0.65,
-            style.down_stroke_width,
-            window,
-        );
-        return;
+    let plot = compute_plot_rect(bounds, width, height);
+    if let Some(baseline_color) = style.baseline_color
+        && let Some(path) = build_baseline_path(plot)
+    {
+        window.paint_path(path, baseline_color);
     }
 
     if series.down.is_empty() || series.up.is_empty() {
         return;
     }
 
+    let all_zero = series.down.iter().all(|&v| v <= f32::EPSILON)
+        && series.up.iter().all(|&v| v <= f32::EPSILON);
+    let (smoothed_up, smoothed_down);
+    let (up_slice, down_slice): (&[f32], &[f32]) = if all_zero {
+        (&series.up, &series.down)
+    } else {
+        smoothed_up = smooth_series_values(&series.up);
+        smoothed_down = smooth_series_values(&series.down);
+        (&smoothed_up, &smoothed_down)
+    };
+
+    SPARKLINE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let (up_fill, up_stroke) = build_smooth_series_paths(
+            up_slice,
+            series.down.len(),
+            0.0,
+            plot,
+            style.fill_alpha > 0.0,
+            style.up_stroke_width,
+            &mut scratch,
+        );
+        paint_series_paths(
+            up_fill.as_ref(),
+            up_stroke.as_ref(),
+            style.up_color,
+            style.fill_alpha * 0.65,
+            window,
+        );
+
+        let (down_fill, down_stroke) = build_smooth_series_paths(
+            down_slice,
+            series.down.len(),
+            0.0,
+            plot,
+            style.fill_alpha > 0.0,
+            style.down_stroke_width,
+            &mut scratch,
+        );
+        paint_series_paths(
+            down_fill.as_ref(),
+            down_stroke.as_ref(),
+            style.down_color,
+            style.fill_alpha,
+            window,
+        );
+    });
+}
+
+fn compute_plot_rect(bounds: Bounds<Pixels>, width: f32, height: f32) -> PlotRect {
+    let pad_y = CHART_VERTICAL_PADDING_PX.min(height * 0.2);
+    let plot_height = (height - pad_y * 2.0).max(1.0);
+    let left = f32::from(bounds.origin.x);
+    let top = f32::from(bounds.origin.y) + pad_y;
+    let bottom = f32::from(bounds.origin.y) + height - pad_y;
+    PlotRect {
+        left,
+        width,
+        top,
+        bottom,
+        plot_height,
+    }
+}
+
+fn build_baseline_path(plot: PlotRect) -> Option<Path> {
+    let mut baseline = PathBuilder::stroke(px(1.0));
+    baseline.move_to(point(px(plot.left), px(plot.bottom)));
+    baseline.line_to(point(px(plot.left + plot.width), px(plot.bottom)));
+    baseline.build().ok()
+}
+
+fn paint_series_paths(
+    fill_path: Option<&Path>,
+    stroke_path: Option<&Path>,
+    color: Hsla,
+    fill_alpha: f32,
+    window: &mut Window,
+) {
+    if fill_alpha > 0.0
+        && let Some(path) = fill_path
+    {
+        window.paint_path(
+            path.clone(),
+            linear_gradient(
+                180.0,
+                linear_color_stop(color.opacity(fill_alpha), 0.0),
+                linear_color_stop(color.opacity(0.0), 1.0),
+            ),
+        );
+    }
+    if let Some(path) = stroke_path {
+        window.paint_path(path.clone(), color);
+    }
+}
+
+fn paint_traffic_frame_cached(
+    bounds: Bounds<Pixels>,
+    frame: &TrafficAnimFrame,
+    style: TrafficCanvasStyle,
+    cache: &mut ChartPaintCache,
+    window: &mut Window,
+) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if !width.is_finite() || !height.is_finite() || width <= 1.0 || height <= 1.0 {
+        return;
+    }
+
+    let resting_horizon = style.serene_resting_horizon && frame.all_zero;
+    let key = ChartPathCacheKey {
+        origin_x_bits: f32::from(bounds.origin.x).to_bits(),
+        origin_y_bits: f32::from(bounds.origin.y).to_bits(),
+        width_bits: width.to_bits(),
+        height_bits: height.to_bits(),
+        frame_id: if resting_horizon { 0 } else { frame.frame_id },
+        serene_resting_horizon: resting_horizon,
+        has_baseline: style.baseline_color.is_some(),
+        has_fill: style.fill_alpha > 0.0,
+        down_stroke_bits: f32::from(style.down_stroke_width).to_bits(),
+        up_stroke_bits: f32::from(style.up_stroke_width).to_bits(),
+    };
+
+    if cache.key != Some(key) {
+        let plot = compute_plot_rect(bounds, width, height);
+        cache.baseline = if key.has_baseline {
+            build_baseline_path(plot)
+        } else {
+            None
+        };
+
+        if resting_horizon {
+            let (up_fill, up_stroke) = build_smooth_series_paths(
+                &RESTING_HORIZON_UP,
+                RESTING_HORIZON_UP.len(),
+                0.0,
+                plot,
+                key.has_fill,
+                style.up_stroke_width,
+                &mut cache.scratch,
+            );
+            let (down_fill, down_stroke) = build_smooth_series_paths(
+                &RESTING_HORIZON_DOWN,
+                RESTING_HORIZON_DOWN.len(),
+                0.0,
+                plot,
+                key.has_fill,
+                style.down_stroke_width,
+                &mut cache.scratch,
+            );
+            cache.up_fill = up_fill;
+            cache.up_stroke = up_stroke;
+            cache.down_fill = down_fill;
+            cache.down_stroke = down_stroke;
+        } else if frame.down.is_empty() || frame.up.is_empty() {
+            cache.up_fill = None;
+            cache.up_stroke = None;
+            cache.down_fill = None;
+            cache.down_stroke = None;
+        } else {
+            let (up_fill, up_stroke) = build_smooth_series_paths(
+                &frame.up,
+                frame.viewport_slots,
+                frame.x_slide,
+                plot,
+                key.has_fill,
+                style.up_stroke_width,
+                &mut cache.scratch,
+            );
+            let (down_fill, down_stroke) = build_smooth_series_paths(
+                &frame.down,
+                frame.viewport_slots,
+                frame.x_slide,
+                plot,
+                key.has_fill,
+                style.down_stroke_width,
+                &mut cache.scratch,
+            );
+            cache.up_fill = up_fill;
+            cache.up_stroke = up_stroke;
+            cache.down_fill = down_fill;
+            cache.down_stroke = down_stroke;
+        }
+        cache.key = Some(key);
+        #[cfg(test)]
+        {
+            cache.path_rebuilds += 1;
+        }
+    }
+
+    // Subtle Editorial Sanctuary horizon baseline (no noisy grid cage).
+    if let (Some(baseline_color), Some(path)) = (style.baseline_color, cache.baseline.as_ref()) {
+        window.paint_path(path.clone(), baseline_color);
+    }
+
+    if resting_horizon {
+        paint_series_paths(
+            cache.up_fill.as_ref(),
+            cache.up_stroke.as_ref(),
+            style.up_color.opacity(0.65),
+            style.fill_alpha * 0.55,
+            window,
+        );
+        paint_series_paths(
+            cache.down_fill.as_ref(),
+            cache.down_stroke.as_ref(),
+            style.down_color.opacity(0.42),
+            style.fill_alpha * 0.65,
+            window,
+        );
+        return;
+    }
+
     // Paint secondary upload horizon behind primary download curve for clear figure-ground depth.
-    paint_smooth_series(
-        &series.up,
-        plot,
+    paint_series_paths(
+        cache.up_fill.as_ref(),
+        cache.up_stroke.as_ref(),
         style.up_color,
         style.fill_alpha * 0.65,
-        style.up_stroke_width,
         window,
     );
-    paint_smooth_series(
-        &series.down,
-        plot,
+    paint_series_paths(
+        cache.down_fill.as_ref(),
+        cache.down_stroke.as_ref(),
         style.down_color,
         style.fill_alpha,
-        style.down_stroke_width,
         window,
     );
 }
@@ -616,120 +1305,181 @@ struct PlotRect {
     plot_height: f32,
 }
 
-/// Computes clamped Catmull-Rom cubic Bezier control points for segment `(p1 -> p2)`
-/// so curves flow organically like a waveform without overshooting `[top, bottom]`.
-fn smooth_segment_controls(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
+/// Computes Fritsch-Carlson monotone cubic Hermite Bezier control points for `coords` into
+/// reusable `scratch` buffers (`secants`, `tangents`, `controls`), avoiding per-frame allocations.
+///
+/// Guarantees `C1` continuity, horizontal tangents at every local peak, valley, and baseline
+/// touchdown, and zero overshoot/undershoot outside `[min(y_i, y_{i+1}), max(y_i, y_{i+1})]`.
+fn fill_monotone_cubic_controls(
+    coords: &[(f32, f32)],
     top: f32,
     bottom: f32,
-) -> (Point<Pixels>, Point<Pixels>) {
-    let tension = 6.0_f32;
-    let c1x = p1.0 + (p2.0 - p0.0) / tension;
-    let c1y = (p1.1 + (p2.1 - p0.1) / tension).clamp(top, bottom);
-    let c2x = p2.0 - (p3.0 - p1.0) / tension;
-    let c2y = (p2.1 - (p3.1 - p1.1) / tension).clamp(top, bottom);
-    (point(px(c1x), px(c1y)), point(px(c2x), px(c2y)))
-}
-
-fn paint_smooth_series(
-    values: &[f32],
-    plot: PlotRect,
-    color: Hsla,
-    fill_alpha: f32,
-    stroke_width: Pixels,
-    window: &mut Window,
+    secants: &mut Vec<f32>,
+    tangents: &mut Vec<f32>,
+    controls: &mut Vec<(Point<Pixels>, Point<Pixels>)>,
 ) {
-    if values.is_empty() {
+    secants.clear();
+    tangents.clear();
+    controls.clear();
+
+    let n = coords.len();
+    if n < 2 {
         return;
     }
 
+    secants.reserve(n - 1);
+    for i in 0..n - 1 {
+        let dx = coords[i + 1].0 - coords[i].0;
+        let dy = coords[i + 1].1 - coords[i].1;
+        secants.push(if dx.abs() > 1e-6 { dy / dx } else { 0.0 });
+    }
+
+    tangents.resize(n, 0.0_f32);
+    tangents[0] = secants[0];
+    tangents[n - 1] = secants[n - 2];
+
+    for i in 1..n - 1 {
+        let d_prev = secants[i - 1];
+        let d_next = secants[i];
+        if d_prev * d_next <= 0.0 {
+            tangents[i] = 0.0;
+        } else {
+            let dx_prev = coords[i].0 - coords[i - 1].0;
+            let dx_next = coords[i + 1].0 - coords[i].0;
+            let w1 = 2.0 * dx_next + dx_prev;
+            let w2 = dx_next + 2.0 * dx_prev;
+            tangents[i] = (w1 + w2) / (w1 / d_prev + w2 / d_next);
+        }
+    }
+
+    for i in 0..n - 1 {
+        let d = secants[i];
+        if d.abs() <= 1e-6 {
+            tangents[i] = 0.0;
+            tangents[i + 1] = 0.0;
+        } else {
+            let alpha = tangents[i] / d;
+            let beta = tangents[i + 1] / d;
+            let sum_sq = alpha * alpha + beta * beta;
+            if sum_sq > 9.0 {
+                let tau = 3.0 / sum_sq.sqrt();
+                tangents[i] = tau * alpha * d;
+                tangents[i + 1] = tau * beta * d;
+            }
+        }
+    }
+
+    controls.reserve(n - 1);
+    for i in 0..n - 1 {
+        let p1 = coords[i];
+        let p2 = coords[i + 1];
+        let dx_third = (p2.0 - p1.0) / 3.0;
+        let c1y = (p1.1 + tangents[i] * dx_third).clamp(top, bottom);
+        let c2y = (p2.1 - tangents[i + 1] * dx_third).clamp(top, bottom);
+        controls.push((
+            point(px(p1.0 + dx_third), px(c1y)),
+            point(px(p2.0 - dx_third), px(c2y)),
+        ));
+    }
+}
+
+#[cfg(test)]
+fn monotone_cubic_controls(
+    coords: &[(f32, f32)],
+    top: f32,
+    bottom: f32,
+) -> Vec<(Point<Pixels>, Point<Pixels>)> {
+    let mut scratch = SplineScratch::default();
+    fill_monotone_cubic_controls(
+        coords,
+        top,
+        bottom,
+        &mut scratch.secants,
+        &mut scratch.tangents,
+        &mut scratch.controls,
+    );
+    scratch.controls
+}
+
+fn build_smooth_series_paths(
+    values: &[f32],
+    viewport_slots: usize,
+    x_slide: f32,
+    plot: PlotRect,
+    build_fill: bool,
+    stroke_width: Pixels,
+    scratch: &mut SplineScratch,
+) -> (Option<Path>, Option<Path>) {
+    if values.is_empty() {
+        return (None, None);
+    }
+
     if values.len() == 1 {
-        let y = plot.bottom - values[0].clamp(0.0, 1.0) * plot.plot_height;
+        let y = plot.bottom - sanitize_unit(values[0]) * plot.plot_height;
         let p0 = point(px(plot.left), px(y));
         let p1 = point(px(plot.left + plot.width), px(y));
 
-        if fill_alpha > 0.0 {
+        let fill_path = if build_fill {
             let mut fill = PathBuilder::fill();
             fill.move_to(point(p0.x, px(plot.bottom)));
             fill.line_to(p0);
             fill.line_to(p1);
             fill.line_to(point(p1.x, px(plot.bottom)));
             fill.close();
-            if let Ok(path) = fill.build() {
-                window.paint_path(
-                    path,
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(color.opacity(fill_alpha), 0.0),
-                        linear_color_stop(color.opacity(0.0), 1.0),
-                    ),
-                );
-            }
-        }
+            fill.build().ok()
+        } else {
+            None
+        };
 
         let mut stroke = PathBuilder::stroke(stroke_width);
         stroke.move_to(p0);
         stroke.line_to(p1);
-        if let Ok(path) = stroke.build() {
-            window.paint_path(path, color);
-        }
-        return;
+        return (fill_path, stroke.build().ok());
     }
 
     let count = values.len();
-    let denom = (count - 1) as f32;
-    let coords: Vec<(f32, f32)> = values
-        .iter()
-        .enumerate()
-        .map(|(index, &value)| {
-            let x = plot.left + plot.width * (index as f32 / denom);
-            let y = plot.bottom - value.clamp(0.0, 1.0) * plot.plot_height;
-            (x, y)
-        })
-        .collect();
+    let slots = viewport_slots.max(2);
+    let dx = plot.width / (slots - 1) as f32;
+    scratch.coords.clear();
+    scratch.coords.reserve(count);
+    for (index, &value) in values.iter().enumerate() {
+        let x = plot.left + (index as f32 - x_slide) * dx;
+        let y = plot.bottom - sanitize_unit(value) * plot.plot_height;
+        scratch.coords.push((x, y));
+    }
+    fill_monotone_cubic_controls(
+        &scratch.coords,
+        plot.top,
+        plot.bottom,
+        &mut scratch.secants,
+        &mut scratch.tangents,
+        &mut scratch.controls,
+    );
 
-    if fill_alpha > 0.0 {
+    let fill_path = if build_fill {
         let mut fill = PathBuilder::fill();
-        fill.move_to(point(px(plot.left), px(plot.bottom)));
-        fill.line_to(point(px(coords[0].0), px(coords[0].1)));
+        fill.move_to(point(px(scratch.coords[0].0), px(plot.bottom)));
+        fill.line_to(point(px(scratch.coords[0].0), px(scratch.coords[0].1)));
         for i in 0..count - 1 {
-            let p0 = coords[i.saturating_sub(1)];
-            let p1 = coords[i];
-            let p2 = coords[i + 1];
-            let p3 = coords[(i + 2).min(count - 1)];
-            let (c1, c2) = smooth_segment_controls(p0, p1, p2, p3, plot.top, plot.bottom);
+            let p2 = scratch.coords[i + 1];
+            let (c1, c2) = scratch.controls[i];
             fill.cubic_bezier_to(point(px(p2.0), px(p2.1)), c1, c2);
         }
-        fill.line_to(point(px(plot.left + plot.width), px(plot.bottom)));
+        fill.line_to(point(px(scratch.coords[count - 1].0), px(plot.bottom)));
         fill.close();
-        if let Ok(path) = fill.build() {
-            window.paint_path(
-                path,
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(color.opacity(fill_alpha), 0.0),
-                    linear_color_stop(color.opacity(0.0), 1.0),
-                ),
-            );
-        }
-    }
+        fill.build().ok()
+    } else {
+        None
+    };
 
     let mut stroke = PathBuilder::stroke(stroke_width);
-    stroke.move_to(point(px(coords[0].0), px(coords[0].1)));
+    stroke.move_to(point(px(scratch.coords[0].0), px(scratch.coords[0].1)));
     for i in 0..count - 1 {
-        let p0 = coords[i.saturating_sub(1)];
-        let p1 = coords[i];
-        let p2 = coords[i + 1];
-        let p3 = coords[(i + 2).min(count - 1)];
-        let (c1, c2) = smooth_segment_controls(p0, p1, p2, p3, plot.top, plot.bottom);
+        let p2 = scratch.coords[i + 1];
+        let (c1, c2) = scratch.controls[i];
         stroke.cubic_bezier_to(point(px(p2.0), px(p2.1)), c1, c2);
     }
-    if let Ok(path) = stroke.build() {
-        window.paint_path(path, color);
-    }
+    (fill_path, stroke.build().ok())
 }
 
 #[cfg(test)]
@@ -891,5 +1641,399 @@ mod tests {
             PaintedSeries::Shared(arc) => assert!(Arc::ptr_eq(&arc, &shared_normalized)),
             PaintedSeries::Owned(_) => panic!("pre-normalized source should remain shared"),
         }
+    }
+
+    #[test]
+    fn smooth_series_softens_isolated_spikes_while_preserving_baselines_and_plateaus() {
+        let flat_zero = vec![0.0_f32; 8];
+        assert_eq!(smooth_series_values(&flat_zero), flat_zero);
+
+        let plateau = vec![0.8_f32; 8];
+        let smoothed_plateau = smooth_series_values(&plateau);
+        for v in smoothed_plateau {
+            assert!((v - 0.8).abs() < 1e-5, "plateau must stay flat, got {v}");
+        }
+
+        let spike = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let smoothed_spike = smooth_series_values(&spike);
+        assert_eq!(smoothed_spike[0], 0.0);
+        assert_eq!(smoothed_spike[1], 0.0);
+        assert!(
+            smoothed_spike[2] > 0.1 && smoothed_spike[2] < 0.3,
+            "left shoulder should rise gently, got {}",
+            smoothed_spike[2]
+        );
+        assert!(
+            smoothed_spike[3] > 0.5 && smoothed_spike[3] < 0.75,
+            "isolated needle peak should round gently, got {}",
+            smoothed_spike[3]
+        );
+        assert!(
+            (smoothed_spike[2] - smoothed_spike[4]).abs() < 1e-6,
+            "isolated spike shoulders must be symmetric"
+        );
+        assert!(smoothed_spike.iter().all(|&v| (0.0..=1.0).contains(&v)));
+    }
+
+    #[test]
+    fn monotone_cubic_controls_avoid_overshoot_and_flatten_extrema_and_baselines() {
+        let top = 8.0_f32;
+        let bottom = 108.0_f32;
+        // Flat baseline -> spike -> flat baseline.
+        let coords = vec![
+            (0.0, bottom),
+            (20.0, bottom),
+            (40.0, 48.0),
+            (60.0, top),
+            (80.0, 48.0),
+            (100.0, bottom),
+            (120.0, bottom),
+        ];
+        let controls = monotone_cubic_controls(&coords, top, bottom);
+        assert_eq!(controls.len(), coords.len() - 1);
+
+        // Flat baseline segments must stay strictly on the baseline with zero dip below.
+        for &(c1, c2) in &[controls[0], controls[5]] {
+            assert!((f32::from(c1.y) - bottom).abs() < 1e-4);
+            assert!((f32::from(c2.y) - bottom).abs() < 1e-4);
+        }
+
+        // Peak at index 3 must have horizontal tangents on both incoming and outgoing segments.
+        assert!((f32::from(controls[2].1.y) - top).abs() < 1e-4);
+        assert!((f32::from(controls[3].0.y) - top).abs() < 1e-4);
+
+        // Every cubic segment must remain strictly within [min(y1, y2), max(y1, y2)] (no overshoot).
+        for (i, &(c1, c2)) in controls.iter().enumerate() {
+            let y1 = coords[i].1;
+            let y2 = coords[i + 1].1;
+            let lo = y1.min(y2) - 1e-3;
+            let hi = y1.max(y2) + 1e-3;
+            for step in 0..=16 {
+                let t = step as f32 / 16.0;
+                let u = 1.0 - t;
+                let y = u * u * u * y1
+                    + 3.0 * u * u * t * f32::from(c1.y)
+                    + 3.0 * u * t * t * f32::from(c2.y)
+                    + t * t * t * y2;
+                assert!(
+                    y >= lo && y <= hi && y >= top - 1e-3 && y <= bottom + 1e-3,
+                    "cubic segment {i} overshot at t={t}: y={y} outside [{lo}, {hi}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anim_state_smooths_y_scale_and_slides_live_shifts_then_settles_to_idle() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut state = TrafficChartAnimState::default();
+
+        let s0 = normalize_series(
+            &[
+                TrafficDataPoint {
+                    up_bps: 100,
+                    down_bps: 1_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 200,
+                    down_bps: 2_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 300,
+                    down_bps: 4_000,
+                },
+            ],
+            5,
+        );
+        let (f0, running0) = state.sync_and_step(&s0, t0, false);
+        assert!(!running0, "initial mount should settle immediately");
+        assert_eq!(f0.displayed_peak_bps, 4_000);
+        assert_eq!(f0.x_slide, 0.0);
+
+        // Repeated identical frame stays strictly 0fps idle.
+        let (_, running_idle) = state.sync_and_step(&s0, t0 + Duration::from_millis(16), false);
+        assert!(!running_idle);
+
+        // Incoming 1-step shift with a higher peak triggers smooth slide + smooth Y-scale rise.
+        let s1 = normalize_series(
+            &[
+                TrafficDataPoint {
+                    up_bps: 100,
+                    down_bps: 1_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 200,
+                    down_bps: 2_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 300,
+                    down_bps: 4_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 1_000,
+                    down_bps: 20_000,
+                },
+            ],
+            5,
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        let (f1_start, running_start) = state.sync_and_step(&s1, t1, false);
+        assert!(running_start, "1-step shift + peak change must animate");
+        assert_eq!(
+            f1_start.down.len(),
+            6,
+            "sliding frame should carry N+1 points for seamless edge glide"
+        );
+        assert_eq!(f1_start.displayed_peak_bps, 4_000);
+
+        // Advance midway: Y-scale rises smoothly without jumping straight to 20_000 and slide advances.
+        let mut last_peak = f1_start.displayed_peak_bps;
+        let mut mid_slide = 0.0_f32;
+        for step in 1..=8 {
+            let (frame, running) =
+                state.sync_and_step(&s1, t1 + Duration::from_millis(step * 40), false);
+            assert!(running);
+            assert!(
+                frame.displayed_peak_bps >= last_peak && frame.displayed_peak_bps <= 20_000,
+                "Y-scale should rise monotonically: {} -> {}",
+                last_peak,
+                frame.displayed_peak_bps
+            );
+            last_peak = frame.displayed_peak_bps;
+            mid_slide = frame.x_slide;
+        }
+        assert!(
+            mid_slide > 0.1 && mid_slide < 1.0,
+            "slide should progress smoothly between 0 and 1, got {mid_slide}"
+        );
+        assert!(
+            last_peak > 4_000 && last_peak < 20_000,
+            "Y-scale should still be smoothly easing mid-transition, got {last_peak}"
+        );
+
+        // Advance well past slide & scale settle durations: must converge and stop animating (0fps).
+        let mut settled_running = true;
+        let mut final_peak = 0;
+        for step in 1..=80 {
+            let (frame, running) =
+                state.sync_and_step(&s1, t1 + Duration::from_millis(320 + step * 35), false);
+            settled_running = running;
+            final_peak = frame.displayed_peak_bps;
+            if !running {
+                break;
+            }
+        }
+        assert!(
+            !settled_running,
+            "chart must settle to 0fps idle after transition"
+        );
+        assert_eq!(final_peak, 20_000);
+
+        // When reduced_motion / hidden snap is enabled, peak changes snap immediately with 0fps.
+        let s2 = normalize_series(
+            &[TrafficDataPoint {
+                up_bps: 100,
+                down_bps: 2_000,
+            }],
+            5,
+        );
+        let (snapped, snap_running) = state.sync_and_step(&s2, t1 + Duration::from_secs(5), true);
+        assert!(!snap_running);
+        assert_eq!(snapped.displayed_peak_bps, 2_000);
+        assert_eq!(snapped.x_slide, 0.0);
+    }
+
+    #[test]
+    fn anim_state_reuses_cached_frames_smoothed_buffers_and_sanitizes_non_finite() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let mut state = TrafficChartAnimState::default();
+        let s0 = Arc::new(normalize_series(
+            &[
+                TrafficDataPoint {
+                    up_bps: 1_000,
+                    down_bps: 10_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 2_000,
+                    down_bps: 10_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 1_500,
+                    down_bps: 10_000,
+                },
+            ],
+            5,
+        ));
+        let (f0, running0) = state.sync_and_step_arc(&s0, Some(&s0), t0, false);
+        assert!(!running0);
+        assert!(state.is_settled_for(&s0, Some(&s0)));
+        // Repeated identical series reuses the exact cached Arc<TrafficAnimFrame>.
+        let (f0_again, running_again) =
+            state.sync_and_step_arc(&s0, Some(&s0), t0 + Duration::from_millis(16), false);
+        assert!(!running_again);
+        assert!(Arc::ptr_eq(&f0, &f0_again));
+
+        // 1-step shift with identical peak reuses smoothed Arc<[f32]> buffers across slide frames.
+        let s1 = Arc::new(normalize_series(
+            &[
+                TrafficDataPoint {
+                    up_bps: 1_000,
+                    down_bps: 10_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 2_000,
+                    down_bps: 10_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 1_500,
+                    down_bps: 10_000,
+                },
+                TrafficDataPoint {
+                    up_bps: 2_500,
+                    down_bps: 8_000,
+                },
+            ],
+            5,
+        ));
+        let t1 = t0 + Duration::from_secs(1);
+        let (slide_a, run_a) = state.sync_and_step_arc(&s1, Some(&s1), t1, false);
+        assert!(run_a);
+        let (slide_b, run_b) =
+            state.sync_and_step_arc(&s1, Some(&s1), t1 + Duration::from_millis(32), false);
+        assert!(run_b);
+        assert!(
+            Arc::ptr_eq(&slide_a.down, &slide_b.down) && Arc::ptr_eq(&slide_a.up, &slide_b.up),
+            "steady-peak slide frames must reuse cached smoothed Arc<[f32]> buffers"
+        );
+
+        // Non-finite samples sanitize cleanly to 0.0 and settle without looping.
+        let dirty = NormalizedTrafficSeries {
+            peak_bps: 4_096,
+            sample_count: 3,
+            up: vec![f32::NAN, 0.25, f32::INFINITY],
+            down: vec![f32::NEG_INFINITY, 0.5, f32::NAN],
+        };
+        let (clean, dirty_running) =
+            state.sync_and_step_arc(&dirty, None, t1 + Duration::from_secs(2), true);
+        assert!(!dirty_running);
+        assert!(clean.up.iter().all(|v| v.is_finite()));
+        assert!(clean.down.iter().all(|v| v.is_finite()));
+        assert!(
+            state.is_settled_for(&dirty, None),
+            "non-finite samples must not defeat settled idle detection"
+        );
+    }
+
+    #[gpui::test]
+    fn chart_paint_cache_reuses_paths_for_identical_frame_and_bounds(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext, Context, Render};
+
+        cx.update(|cx| {
+            let light = crate::theme::build_material_theme(
+                crate::theme::AppearanceMode::Light,
+                Some(crate::theme::DEFAULT_SEED_ARGB),
+                false,
+            );
+            crate::theme::init_ui_kit(light, cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let series = normalize_series(
+            &[
+                TrafficDataPoint {
+                    up_bps: 2_048,
+                    down_bps: 16_384,
+                },
+                TrafficDataPoint {
+                    up_bps: 4_096,
+                    down_bps: 32_768,
+                },
+            ],
+            5,
+        );
+        let mut anim = TrafficChartAnimState::default();
+        let (frame, _) = anim.sync_and_step_arc(&series, None, Instant::now(), true);
+        let cache = Rc::new(RefCell::new(ChartPaintCache::default()));
+
+        struct PaintCacheHarness {
+            frame: Arc<TrafficAnimFrame>,
+            cache: Rc<RefCell<ChartPaintCache>>,
+            width_px: f32,
+        }
+
+        impl Render for PaintCacheHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let frame = Arc::clone(&self.frame);
+                let cache = Rc::clone(&self.cache);
+                div().w(px(self.width_px)).h(px(100.0)).child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            paint_traffic_frame_cached(
+                                bounds,
+                                &frame,
+                                TrafficCanvasStyle {
+                                    down_color: gpui::black(),
+                                    up_color: gpui::black(),
+                                    baseline_color: None,
+                                    down_stroke_width: px(2.4),
+                                    up_stroke_width: px(1.8),
+                                    fill_alpha: 0.2,
+                                    serene_resting_horizon: false,
+                                },
+                                &mut cache.borrow_mut(),
+                                window,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+            }
+        }
+
+        let cache_probe = Rc::clone(&cache);
+        let window = cx.add_window(|_, _| PaintCacheHarness {
+            frame,
+            cache,
+            width_px: 400.0,
+        });
+
+        // Frame 1 builds paths once.
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("first draw must succeed");
+        assert_eq!(cache_probe.borrow().path_rebuilds, 1);
+
+        // Frame 2 with identical bounds & frame reuses cached Arc-backed Paths (0 rebuilds).
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        })
+        .expect("second draw must succeed");
+        assert_eq!(cache_probe.borrow().path_rebuilds, 1);
+
+        // Resizing bounds invalidates the cache and rebuilds once.
+        window
+            .update(cx, |view, window, _| {
+                view.width_px = 480.0;
+                window.refresh();
+            })
+            .expect("resize update must succeed");
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("resized draw must succeed");
+        assert_eq!(cache_probe.borrow().path_rebuilds, 2);
     }
 }

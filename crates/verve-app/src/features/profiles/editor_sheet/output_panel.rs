@@ -7,14 +7,15 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Text};
+use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Scrollbar, Text, Tooltip};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::{
     CompileDiagnostic, ItemDelta, KeyChange, KeyChangeKind, StageLogLevel, StageTrial, ValueShape,
 };
 use verve_ui_kit::{
-    EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup, SegmentedRow,
-    ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+    AnimatedChevron, DisclosureReveal, EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader,
+    SegmentedGroup, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, mono_font_family,
+    theme_tokens,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -174,16 +175,12 @@ impl OverrideWorkbenchSheet {
         } else {
             rust_i18n::t!("profiles.workbench.expand_panel_btn").into_owned()
         };
-        let toggle_icon = if self.panel_open {
-            Symbol::EXPAND_MORE
-        } else {
-            Symbol::EXPAND_LESS
-        };
-        right_controls = right_controls.child(
+        right_controls = right_controls.child(Tooltip::plain(
+            "workbench-toggle-panel-tip",
             IconButton::new(
                 "workbench-toggle-panel-btn",
-                toggle_label,
-                symbol_icon(toggle_icon),
+                toggle_label.clone(),
+                AnimatedChevron::new("workbench-output-chevron", !self.panel_open),
             )
             .size(ControlSize::ExtraSmall)
             .on_activate(move |_, cx| {
@@ -191,7 +188,8 @@ impl OverrideWorkbenchSheet {
                     this.toggle_panel(cx);
                 });
             }),
-        );
+            toggle_label,
+        ));
 
         let header = div()
             .w_full()
@@ -225,18 +223,28 @@ impl OverrideWorkbenchSheet {
             WorkbenchPanelTab::TestRun => self.trial_content(&tokens, cx),
         };
 
-        container.child(
+        container.child(DisclosureReveal::new(
+            "workbench-output-reveal",
             div()
-                .id("workbench-output-scroll")
+                .relative()
                 .w_full()
-                .max_h(px(220.0))
-                .overflow_y_scroll()
-                .track_scroll(&self.panel_scroll)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(body),
-        )
+                .child(
+                    div()
+                        .id("workbench-output-scroll")
+                        .w_full()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.panel_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(body),
+                )
+                .child(Scrollbar::vertical(
+                    "workbench-output-scrollbar",
+                    &self.panel_scroll,
+                )),
+        ))
     }
 
     fn diagnostic_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -382,28 +390,30 @@ impl OverrideWorkbenchSheet {
             let trial_label = rust_i18n::t!("profiles.workbench.test_run_btn").into_owned();
             let running = self.busy_action == WorkbenchBusyAction::TrialRunning;
             let disabled = self.busy || self.loading;
-            return EmptyCanvas::new(trial_label.clone())
-                .icon(symbol_icon(Symbol::SCIENCE).size(px(28.0)))
-                .action(
-                    Button::new("workbench-empty-test-run-btn", trial_label.clone())
-                        .size(ControlSize::Small)
-                        .variant(ButtonVariant::FilledTonal)
-                        .leading_icon(if running {
-                            MorphLoader::new("workbench-empty-trial-loader", trial_label)
-                                .size(px(16.0))
-                                .color(tokens.on_secondary_container)
-                                .into_any_element()
-                        } else {
-                            symbol_icon(Symbol::SCIENCE).into_any_element()
-                        })
-                        .disabled(disabled)
-                        .on_activate(move |window, cx| {
-                            let _ = weak_trial.update(cx, |this, cx| {
-                                this.run_trial(window, cx);
-                            });
-                        }),
-                )
-                .into_any_element();
+            return EmptyCanvas::new(
+                rust_i18n::t!("profiles.workbench.test_run_empty_title").into_owned(),
+            )
+            .icon(symbol_icon(Symbol::SCIENCE).size(px(28.0)))
+            .action(
+                Button::new("workbench-empty-test-run-btn", trial_label.clone())
+                    .size(ControlSize::Small)
+                    .variant(ButtonVariant::FilledTonal)
+                    .leading_icon(if running {
+                        MorphLoader::new("workbench-empty-trial-loader", trial_label)
+                            .size(px(16.0))
+                            .color(tokens.on_secondary_container)
+                            .into_any_element()
+                    } else {
+                        symbol_icon(Symbol::SCIENCE).into_any_element()
+                    })
+                    .disabled(disabled)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_trial.update(cx, |this, cx| {
+                            this.run_trial(window, cx);
+                        });
+                    }),
+            )
+            .into_any_element();
         };
 
         let mut col = div().w_full().flex().flex_col().gap(px(8.0));

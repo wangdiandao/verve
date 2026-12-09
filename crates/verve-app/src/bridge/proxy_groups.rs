@@ -6,6 +6,50 @@ use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode};
 /// Reserved Mihomo built-in global routing group name.
 pub const GLOBAL_PROXY_GROUP: &str = "GLOBAL";
 
+/// Filters and orders visible proxy groups for the active routing mode along with each group's
+/// original index in `groups`, avoiding a secondary O(N²) lookup when indexing back into
+/// `ProxiesSlice::groups`.
+#[must_use]
+pub fn visible_indexed_groups_for_mode(
+    groups: &[ProxyGroup],
+    mode: ProxyMode,
+) -> Vec<(usize, &ProxyGroup)> {
+    match mode {
+        ProxyMode::Direct => Vec::new(),
+        ProxyMode::Global => {
+            if let Some((ix, global)) = groups
+                .iter()
+                .enumerate()
+                .find(|(_, g)| g.name == GLOBAL_PROXY_GROUP)
+            {
+                vec![(ix, global)]
+            } else {
+                groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| !g.hidden)
+                    .collect()
+            }
+        }
+        ProxyMode::Rule => {
+            let rule_groups: Vec<(usize, &ProxyGroup)> = groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| !g.hidden && g.name != GLOBAL_PROXY_GROUP)
+                .collect();
+            if rule_groups.is_empty() {
+                groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| !g.hidden && g.name == GLOBAL_PROXY_GROUP)
+                    .collect()
+            } else {
+                rule_groups
+            }
+        }
+    }
+}
+
 /// Filters and orders visible proxy groups for the active routing mode (matching Clash Verge Rev).
 ///
 /// - [`ProxyMode::Direct`]: returns an empty list (all traffic bypasses proxy groups).
@@ -15,30 +59,10 @@ pub const GLOBAL_PROXY_GROUP: &str = "GLOBAL";
 ///   back to a non-hidden `GLOBAL` group only if no other visible groups exist).
 #[must_use]
 pub fn visible_groups_for_mode(groups: &[ProxyGroup], mode: ProxyMode) -> Vec<&ProxyGroup> {
-    match mode {
-        ProxyMode::Direct => Vec::new(),
-        ProxyMode::Global => {
-            if let Some(global) = groups.iter().find(|g| g.name == GLOBAL_PROXY_GROUP) {
-                vec![global]
-            } else {
-                groups.iter().filter(|g| !g.hidden).collect()
-            }
-        }
-        ProxyMode::Rule => {
-            let rule_groups: Vec<&ProxyGroup> = groups
-                .iter()
-                .filter(|g| !g.hidden && g.name != GLOBAL_PROXY_GROUP)
-                .collect();
-            if rule_groups.is_empty() {
-                groups
-                    .iter()
-                    .filter(|g| !g.hidden && g.name == GLOBAL_PROXY_GROUP)
-                    .collect()
-            } else {
-                rule_groups
-            }
-        }
-    }
+    visible_indexed_groups_for_mode(groups, mode)
+        .into_iter()
+        .map(|(_, g)| g)
+        .collect()
 }
 
 /// Selects the primary manual [`ProxyGroupKind::Select`] group for the active routing mode.

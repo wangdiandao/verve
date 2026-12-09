@@ -12,7 +12,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-support = ["gpui/test-support", "gpui-base/test-support", "verve-ui-kit/test-support"]
+test-support = ["gpui/test-support", "gpui-base/test-support", "gpui-material/test-support", "verve-ui-kit/test-support"]
 
 [dependencies]
 async-channel.workspace = true
@@ -37,6 +37,6 @@ winresource.workspace = true
 futures-util.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 gpui-base = { workspace = true, features = ["test-support"] }
-gpui-material.workspace = true
+gpui-material = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 verve-ui-kit = { workspace = true, features = ["test-support"] }

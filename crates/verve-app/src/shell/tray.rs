@@ -27,8 +27,8 @@ const IDLE_MEMORY_TRIM_DELAY: Duration = Duration::from_millis(300);
 /// Minimum interval between two tray tooltip speed updates.
 pub const TRAY_SPEED_TOOLTIP_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Factory opening a fresh main [`crate::shell::AppShell`] window.
-pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Result<WindowHandle<Root>>>;
+/// Factory opening a fresh main [`crate::shell::AppShell`] window asynchronously.
+pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Task<gpui::Result<WindowHandle<Root>>>>;
 
 /// Callback invoked when the user triggers Quit from the system tray.
 pub type QuitCallback = Rc<dyn Fn(&mut App)>;
@@ -280,10 +280,13 @@ impl TrayController {
     }
 
     /// Opens a new main window if none is open, or activates the existing one.
+    ///
+    /// Dropping the returned task before it completes cancels an in-flight window open;
+    /// callers that do not need the handle should detach it (or await it).
     pub fn show_or_focus_window(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> gpui::Result<WindowHandle<Root>> {
+    ) -> gpui::Task<gpui::Result<WindowHandle<Root>>> {
         if let Some(handle) = self.main_window
             && cx
                 .windows()
@@ -297,12 +300,69 @@ impl TrayController {
                 self.state.window_visible = true;
                 self.push_tray_state();
             }
-            return Ok(handle);
+            return gpui::Task::ready(Ok(handle));
         }
 
-        let handle = (self.open_window)(cx)?;
-        self.attach_window(handle, cx);
-        Ok(handle)
+        let open_task = (self.open_window)(cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let handle = open_task.await?;
+            let resolved = this.update(cx, |ctrl, cx| {
+                if ctrl.quitting {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                    return handle;
+                }
+                if let Some(existing) = ctrl.main_window
+                    && existing.window_id() != handle.window_id()
+                    && cx
+                        .windows()
+                        .iter()
+                        .any(|w| w.window_id() == existing.window_id())
+                {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                    let _ = existing.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                    return existing;
+                }
+                ctrl.attach_window(handle, cx);
+                handle
+            });
+            Ok(resolved.unwrap_or(handle))
+        })
+    }
+
+    fn open_quit_confirm_or_quit(
+        &mut self,
+        window_handle: WindowHandle<Root>,
+        cx: &mut Context<Self>,
+    ) {
+        let active_shell = cx
+            .try_global::<ActiveAppShell>()
+            .and_then(|global| global.0.upgrade());
+        if let Some(shell) = active_shell {
+            let weak_tray = cx.weak_entity();
+            let shell_handle = shell.read(cx).shell_handle().clone();
+            let spec = ConfirmDialogSpec::new(
+                rust_i18n::t!("tray.quit_confirm_title").into_owned(),
+                rust_i18n::t!("tray.quit_confirm_desc").into_owned(),
+                rust_i18n::t!("tray.quit_confirm_btn").into_owned(),
+                move |_, cx| {
+                    let _ = weak_tray.update(cx, |ctrl, cx| {
+                        ctrl.perform_quit(cx);
+                    });
+                },
+            )
+            .destructive(true);
+            let _ = window_handle.update(cx, |_, window, cx| {
+                shell_handle.open_confirm(spec, window, cx);
+            });
+        } else {
+            self.perform_quit(cx);
+        }
     }
 
     /// Closes the main window if currently open, leaving the app resident in the tray.
@@ -321,9 +381,13 @@ impl TrayController {
     pub fn handle_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
         match action {
             TrayAction::ShowWindow => {
-                if let Err(err) = self.show_or_focus_window(cx) {
-                    tracing::warn!(error = %err, "failed to show main window from tray");
-                }
+                let task = self.show_or_focus_window(cx);
+                cx.spawn(async move |_, _| {
+                    if let Err(err) = task.await {
+                        tracing::warn!(error = %err, "failed to show main window from tray");
+                    }
+                })
+                .detach();
             }
             TrayAction::ToggleWindow => {
                 let is_open = self
@@ -331,8 +395,14 @@ impl TrayController {
                     .is_some_and(|h| cx.windows().iter().any(|w| w.window_id() == h.window_id()));
                 if is_open {
                     self.hide_window(cx);
-                } else if let Err(err) = self.show_or_focus_window(cx) {
-                    tracing::warn!(error = %err, "failed to toggle main window from tray");
+                } else {
+                    let task = self.show_or_focus_window(cx);
+                    cx.spawn(async move |_, _| {
+                        if let Err(err) = task.await {
+                            tracing::warn!(error = %err, "failed to toggle main window from tray");
+                        }
+                    })
+                    .detach();
                 }
             }
             TrayAction::SetProxyMode(mode_str) => {
@@ -358,37 +428,23 @@ impl TrayController {
                     return;
                 }
 
-                match self.show_or_focus_window(cx) {
-                    Ok(window_handle) => {
-                        let active_shell = cx
-                            .try_global::<ActiveAppShell>()
-                            .and_then(|global| global.0.upgrade());
-                        if let Some(shell) = active_shell {
-                            let weak_tray = cx.weak_entity();
-                            let shell_handle = shell.read(cx).shell_handle().clone();
-                            let spec = ConfirmDialogSpec::new(
-                                rust_i18n::t!("tray.quit_confirm_title").into_owned(),
-                                rust_i18n::t!("tray.quit_confirm_desc").into_owned(),
-                                rust_i18n::t!("tray.quit_confirm_btn").into_owned(),
-                                move |_, cx| {
-                                    let _ = weak_tray.update(cx, |ctrl, cx| {
-                                        ctrl.perform_quit(cx);
-                                    });
-                                },
-                            )
-                            .destructive(true);
-                            let _ = window_handle.update(cx, |_, window, cx| {
-                                shell_handle.open_confirm(spec, window, cx);
+                let task = self.show_or_focus_window(cx);
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    match task.await {
+                        Ok(window_handle) => {
+                            let _ = this.update(cx, |ctrl, cx| {
+                                ctrl.open_quit_confirm_or_quit(window_handle, cx);
                             });
-                        } else {
-                            self.perform_quit(cx);
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to open window for quit confirmation; quitting immediately");
+                            let _ = this.update(cx, |ctrl, cx| {
+                                ctrl.perform_quit(cx);
+                            });
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to open window for quit confirmation; quitting immediately");
-                        self.perform_quit(cx);
-                    }
-                }
+                })
+                .detach();
             }
         }
     }

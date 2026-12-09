@@ -6,7 +6,9 @@ use gpui::{
     ScrollHandle, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, ControlSize, SemanticTone, Text, TextFieldState};
+use gpui_material::{
+    Button, ButtonVariant, ControlSize, Scrollbar, SemanticTone, Text, TextFieldState,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::sync::BackupMeta;
 use verve_ui_kit::{
@@ -397,12 +399,22 @@ impl Render for WebDavHistorySheet {
             }
 
             div()
-                .id("webdav-history-list")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(group)
+                .w_full()
+                .child(
+                    div()
+                        .id("webdav-history-list")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .child(group),
+                )
+                .child(Scrollbar::vertical(
+                    "webdav-history-scrollbar",
+                    &self.scroll,
+                ))
                 .into_any_element()
         };
 

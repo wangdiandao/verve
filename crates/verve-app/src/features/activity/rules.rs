@@ -5,21 +5,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
+    uniform_list,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
-    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Text, TextFieldEvent,
-    TextFieldState, Tooltip,
+    Badge, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Scrollbar, Text,
+    TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::kernel::{ProviderKind, RuleEntry, RuleProviderInfo};
-use verve_core::{DomainKind, Revision};
+use verve_core::kernel::{ProviderKind, ProxyGroup, RuleEntry, RuleProviderInfo};
+use verve_core::{CoreError, DomainKind, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, SegmentedGroup, SegmentedRow,
     SheetBody, ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
@@ -37,7 +37,6 @@ use super::{
 const RULE_ROW_HEIGHT_PX: f32 = 48.0;
 const RULE_PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
 const MAX_TARGET_FILTER_CHIPS: usize = 12;
-const PROVIDER_LOADER_FALLBACK_MS: u64 = 1_500;
 
 /// Formats a [`RuleEntry`] into its canonical Mihomo rule line
 /// (`KIND,PAYLOAD,PROXY`, or `KIND,PROXY` when `payload` is empty).
@@ -173,6 +172,8 @@ struct RulesFilterCache {
     filtered_indices: Arc<Vec<usize>>,
 }
 
+type RuleTargetBuckets = Arc<Vec<(String, usize)>>;
+
 /// Scoped UI state owned by [`ActivityView`] for the Rules tab.
 pub(crate) struct RulesTabState {
     search_state: Option<Entity<TextFieldState>>,
@@ -181,6 +182,8 @@ pub(crate) struct RulesTabState {
     target_filter: Option<String>,
     cache: Option<RulesFilterCache>,
     cache_rebuilds: usize,
+    target_buckets_cache: Option<(Revision, RuleTargetBuckets)>,
+    jumpable_groups_cache: Option<(Revision, Arc<HashSet<String>>)>,
     list_scroll: UniformListScrollHandle,
 }
 
@@ -193,8 +196,49 @@ impl RulesTabState {
             target_filter: None,
             cache: None,
             cache_rebuilds: 0,
+            target_buckets_cache: None,
+            jumpable_groups_cache: None,
             list_scroll: UniformListScrollHandle::new(),
         }
+    }
+
+    /// Returns cached target-policy filter buckets keyed by `rules_rev`, avoiding O(R) full-table
+    /// aggregation scans on every search keystroke or chip toggle.
+    pub(crate) fn cached_target_buckets(
+        &mut self,
+        rules: &[RuleEntry],
+        rules_rev: Revision,
+    ) -> RuleTargetBuckets {
+        if let Some((rev, buckets)) = &self.target_buckets_cache
+            && *rev == rules_rev
+        {
+            return Arc::clone(buckets);
+        }
+        let buckets = Arc::new(collect_rule_target_buckets(rules, MAX_TARGET_FILTER_CHIPS));
+        self.target_buckets_cache = Some((rules_rev, Arc::clone(&buckets)));
+        buckets
+    }
+
+    /// Returns cached visible proxy group names keyed by `proxies_rev`.
+    pub(crate) fn cached_jumpable_groups(
+        &mut self,
+        groups: &[ProxyGroup],
+        proxies_rev: Revision,
+    ) -> Arc<HashSet<String>> {
+        if let Some((rev, set)) = &self.jumpable_groups_cache
+            && *rev == proxies_rev
+        {
+            return Arc::clone(set);
+        }
+        let set: Arc<HashSet<String>> = Arc::new(
+            groups
+                .iter()
+                .filter(|g| !g.hidden)
+                .map(|g| g.name.clone())
+                .collect(),
+        );
+        self.jumpable_groups_cache = Some((proxies_rev, Arc::clone(&set)));
+        set
     }
 
     pub(crate) fn query(&self) -> &str {
@@ -352,24 +396,25 @@ pub(crate) fn render_rules_tab(
 ) -> (AnyElement, AnyElement) {
     let search_state = view.rules_state.ensure_search_state(window, cx);
     let mono_font = mono_font_family(cx);
-    let store = view.store.read(cx);
-    let kernel_running = store.runtime().kernel_running;
-    let activity = store.activity().clone();
-    let quick_rules_count = store.settings().syncable.quick_rules.len();
-    let jumpable_groups: Arc<HashSet<String>> = Arc::new(
-        store
-            .proxies()
-            .groups
-            .iter()
-            .filter(|g| !g.hidden)
-            .map(|g| g.name.clone())
-            .collect(),
-    );
+    let (kernel_running, activity, proxies, quick_rules_count) = {
+        let store = view.store.read(cx);
+        (
+            store.runtime().kernel_running,
+            store.activity().clone(),
+            store.proxies().clone(),
+            store.settings().syncable.quick_rules.len(),
+        )
+    };
+    let jumpable_groups = view
+        .rules_state
+        .cached_jumpable_groups(&proxies.groups, proxies.revision);
     let total_count = activity.rules.len();
     let provider_count = activity.rule_providers.len();
     let active_target = view.rules_state.target_filter().map(str::to_owned);
     let has_filters = !view.rules_state.query().trim().is_empty() || active_target.is_some();
-    let target_buckets = collect_rule_target_buckets(&activity.rules, MAX_TARGET_FILTER_CHIPS);
+    let target_buckets = view
+        .rules_state
+        .cached_target_buckets(&activity.rules, activity.rules_rev);
     let filtered_indices = view
         .rules_state
         .filtered_indices(&activity.rules, activity.rules_rev);
@@ -518,8 +563,12 @@ pub(crate) fn render_rules_tab(
         let row_commands = view.commands.clone();
         let row_shell = view.shell.clone();
         let row_groups = jumpable_groups;
+        let copy_tooltip: SharedString = rust_i18n::t!("activity.rules.copy_tooltip")
+            .into_owned()
+            .into();
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -538,6 +587,7 @@ pub(crate) fn render_rules_tab(
                                 &row_mono,
                                 &row_commands,
                                 &row_shell,
+                                &copy_tooltip,
                             )
                         })
                         .collect::<Vec<AnyElement>>()
@@ -545,6 +595,10 @@ pub(crate) fn render_rules_tab(
                 .track_scroll(&view.rules_state.list_scroll)
                 .size_full(),
             )
+            .child(Scrollbar::vertical(
+                "activity-rules-scrollbar",
+                &view.rules_state.list_scroll,
+            ))
             .into_any_element()
     };
 
@@ -630,7 +684,7 @@ pub(crate) fn render_rules_tab(
         "activity-rules-dock",
         rust_i18n::t!("activity.tab.rules").into_owned(),
     )
-    .bottom_offset(px(18.0))
+    .bottom_offset(px(20.0))
     .child(search_pill)
     .child(DockDivider::new())
     .child(providers_btn)
@@ -651,6 +705,7 @@ fn render_rule_row(
     mono_font: &SharedString,
     commands: &CommandDispatcher,
     shell: &ShellHandle,
+    copy_tooltip: &SharedString,
 ) -> AnyElement {
     let rule = &rules[src_idx];
     let rule_num = src_idx + 1;
@@ -679,7 +734,7 @@ fn render_rule_row(
     let copy_btn = render_row_icon_button(
         format!("activity-rule-copy-{ix}"),
         format!("activity-rule-copy-{ix}-tip"),
-        rust_i18n::t!("activity.rules.copy_tooltip").into_owned(),
+        copy_tooltip.clone(),
         Symbol::CONTENT_COPY,
         false,
         move |_, cx| {
@@ -743,9 +798,9 @@ fn render_rule_row(
                             tokens.on_surface
                         })
                         .child(if payload_is_empty {
-                            "--".to_owned()
+                            SharedString::new_static("--")
                         } else {
-                            rule.payload.clone()
+                            SharedString::from(rule.payload.clone())
                         }),
                 )
                 .child(TonalPill::new(rule.proxy.clone()).tone(target_tone))
@@ -771,6 +826,7 @@ fn render_rule_row(
 pub struct RuleProvidersSheet {
     store: Entity<UiStore>,
     commands: CommandDispatcher,
+    scroll: ScrollHandle,
     updating_all: bool,
     updating_providers: HashSet<String>,
     _store_sub: Subscription,
@@ -783,11 +839,7 @@ impl RuleProvidersSheet {
         commands: CommandDispatcher,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
-            if matches!(ev.0, DomainKind::Activity) {
-                this.updating_all = false;
-                this.updating_providers.clear();
-            }
+        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(
                 ev.0,
                 DomainKind::Activity | DomainKind::Runtime | DomainKind::Settings
@@ -798,6 +850,7 @@ impl RuleProvidersSheet {
         Self {
             store,
             commands,
+            scroll: ScrollHandle::new(),
             updating_all: false,
             updating_providers: HashSet::new(),
             _store_sub: store_sub,
@@ -814,54 +867,85 @@ impl RuleProvidersSheet {
         dispatch_update_rule_provider(&self.commands, name.into());
     }
 
-    fn trigger_update_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_update_all(&mut self, cx: &mut Context<Self>) {
+        if self.updating_all {
+            return;
+        }
         self.updating_all = true;
-        self.update_all_providers();
+        self.commands
+            .notify_info(rust_i18n::t!("activity.rules.providers_updating_all_toast").into_owned());
         cx.notify();
 
-        let weak = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(PROVIDER_LOADER_FALLBACK_MS))
-                    .await;
-                let _ = cx.update(|_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.updating_all {
-                            this.updating_all = false;
-                            cx.notify();
-                        }
-                    });
-                });
-            })
-            .detach();
+        let bus = self.commands.bus().clone();
+        let commands = self.commands.clone();
+        let join = self
+            .commands
+            .tokio_handle()
+            .spawn(async move { bus.update_all_providers(ProviderKind::Rule).await });
+        cx.spawn(async move |this, cx| {
+            match join.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        command = "update_all_providers",
+                        error = %err,
+                        "coordinator command failed"
+                    );
+                    commands.notify_error(err.to_string());
+                }
+                Err(_) => {
+                    commands.notify_error(CoreError::ChannelClosed.to_string());
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.updating_all = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn trigger_update_provider(
-        &mut self,
-        name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.updating_providers.insert(name.clone());
-        self.update_provider(name.clone());
+    fn trigger_update_provider(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.updating_all || !self.updating_providers.insert(name.clone()) {
+            return;
+        }
+        self.commands.notify_info(
+            rust_i18n::t!(
+                "activity.rules.providers_updating_toast",
+                name = name.as_str()
+            )
+            .into_owned(),
+        );
         cx.notify();
 
-        let weak = cx.weak_entity();
-        window
-            .spawn(cx, async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(PROVIDER_LOADER_FALLBACK_MS))
-                    .await;
-                let _ = cx.update(|_, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.updating_providers.remove(&name) {
-                            cx.notify();
-                        }
-                    });
-                });
-            })
-            .detach();
+        let bus = self.commands.bus().clone();
+        let commands = self.commands.clone();
+        let provider_name = name.clone();
+        let join = self
+            .commands
+            .tokio_handle()
+            .spawn(async move { bus.update_provider(ProviderKind::Rule, provider_name).await });
+        cx.spawn(async move |this, cx| {
+            match join.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        command = "update_provider",
+                        error = %err,
+                        "coordinator command failed"
+                    );
+                    commands.notify_error(err.to_string());
+                }
+                Err(_) => {
+                    commands.notify_error(CoreError::ChannelClosed.to_string());
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.updating_providers.remove(&name);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_provider_row(
@@ -907,9 +991,9 @@ impl RuleProvidersSheet {
             .size(ControlSize::Small)
             .variant(IconButtonVariant::FilledTonal)
             .disabled(!kernel_running)
-            .on_activate(move |window, cx| {
+            .on_activate(move |_, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.trigger_update_provider(update_name.clone(), window, cx);
+                    this.trigger_update_provider(update_name.clone(), cx);
                 });
             });
             Tooltip::plain(
@@ -994,22 +1078,23 @@ impl Render for RuleProvidersSheet {
             "rule-providers-update-all",
             rust_i18n::t!("activity.rules.providers_update_all").into_owned(),
         )
+        .size(ControlSize::Small)
         .variant(ButtonVariant::FilledTonal)
         .leading_icon(if self.updating_all {
             MorphLoader::new(
                 "rule-providers-updating-all-loader",
                 rust_i18n::t!("activity.rules.providers_update_all").into_owned(),
             )
-            .size(px(18.0))
+            .size(px(16.0))
             .color(tokens.on_secondary_container)
             .into_any_element()
         } else {
             symbol_icon(Symbol::REFRESH).into_any_element()
         })
-        .disabled(providers.is_empty() || !kernel_running)
-        .on_activate(move |window, cx| {
+        .disabled(providers.is_empty() || !kernel_running || self.updating_all)
+        .on_activate(move |_, cx| {
             let _ = weak_all.update(cx, |this, cx| {
-                this.trigger_update_all(window, cx);
+                this.trigger_update_all(cx);
             });
         });
 
@@ -1029,7 +1114,7 @@ impl Render for RuleProvidersSheet {
             )
             .child(update_all_btn);
 
-        let mut body = SheetBody::new().child(header);
+        let mut body = SheetBody::new();
 
         if providers.is_empty() {
             body = body.child(
@@ -1045,7 +1130,32 @@ impl Render for RuleProvidersSheet {
             body = body.child(group);
         }
 
-        div().id("rule-providers-sheet").w_full().child(body)
+        div()
+            .id("rule-providers-sheet")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(div().flex_none().w_full().pt(px(4.0)).child(header))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("rule-providers-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(body),
+                    )
+                    .child(Scrollbar::vertical(
+                        "rule-providers-scrollbar",
+                        &self.scroll,
+                    )),
+            )
     }
 }
 

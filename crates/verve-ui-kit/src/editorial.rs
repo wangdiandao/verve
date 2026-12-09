@@ -1,6 +1,6 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive UI primitives for Verve.
 //!
-//! Built on top of real `gpui-material 0.5.1` widgets, spring motion, and shape views,
+//! Built on top of real `gpui-material 0.5.2` widgets, spring motion, and shape views,
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
@@ -31,7 +31,7 @@ use gpui_material::{
 };
 
 use crate::primitives::segmented_group;
-use crate::theme::{KernelHealthState, theme_tokens};
+use crate::theme::{KernelHealthState, with_theme_tokens};
 
 static VERVE_LOGO_MARK_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
     Arc::from(
@@ -157,7 +157,7 @@ impl MountSpringChannel {
             } else {
                 self.state
             };
-            if dt > 0.0 && cfg.is_settled(next, target, epsilon) {
+            if cfg.is_settled(next, target, epsilon) {
                 return self.settle(target);
             }
             self.state = next;
@@ -209,23 +209,27 @@ fn animate_from(
     cx: &mut App,
 ) -> (f32, bool) {
     let reduced = cx.reduce_motion();
-    if reduced || matches!(spec, MotionSpec::Instant) {
-        return (target, false);
+    if reduced || matches!(spec, MotionSpec::Instant) || !target.is_finite() {
+        return (if target.is_finite() { target } else { initial }, false);
     }
     let state = window.use_keyed_state((id.into(), "__verve-mount-spring"), cx, |_, _| {
         MountSpringChannel::new(initial)
     });
+    let window_visible = window.is_visible();
     {
         let current = state.read(cx);
         if current.settled && (current.target - target).abs() <= 1e-5 {
             return (target, false);
+        }
+        if !window_visible {
+            return (current.state.position, false);
         }
     }
     let now = cx.background_executor().now();
     let (value, running) = state.update(cx, |channel, _| {
         channel.step(target, spec, epsilon, now, reduced)
     });
-    if running && window.is_visible() {
+    if running && window_visible {
         window.request_animation_frame();
     }
     (value, running)
@@ -280,7 +284,9 @@ impl VerveLogoMark {
 
 impl RenderOnce for VerveLogoMark {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
+        let (primary_container, on_primary_container) = with_theme_tokens(cx, |tokens| {
+            (tokens.primary_container, tokens.on_primary_container)
+        });
         let side = f32::from(self.size).max(16.0);
         let radius = px((side * 0.34).round());
         let glyph_size = px(side * (18.0 / 32.0));
@@ -289,15 +295,15 @@ impl RenderOnce for VerveLogoMark {
             .size(px(side))
             .rounded(radius)
             .flex_none()
-            .bg(tokens.primary_container)
-            .text_color(tokens.on_primary_container)
+            .bg(primary_container)
+            .text_color(on_primary_container)
             .flex()
             .items_center()
             .justify_center()
             .child(
                 Icon::svg_data(Arc::clone(&VERVE_LOGO_MARK_SVG))
                     .size(glyph_size)
-                    .color_override(tokens.on_primary_container),
+                    .color_override(on_primary_container),
             );
 
         if let Some(id) = self.id {
@@ -408,11 +414,12 @@ impl EditorialSplitButton {
 
 impl RenderOnce for EditorialSplitButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
+        let (primary, on_primary) =
+            with_theme_tokens(cx, |tokens| (tokens.primary, tokens.on_primary));
         let trailing_style = ButtonSegmentStyle {
             colors: ButtonColors {
-                checked_container: Some(tokens.primary),
-                checked_content: Some(tokens.on_primary),
+                checked_container: Some(primary),
+                checked_content: Some(on_primary),
                 ..Default::default()
             },
             ..Default::default()
@@ -769,7 +776,21 @@ impl ParentElement for SegmentedRow {
 
 impl RenderOnce for SegmentedRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
+        let (
+            surface_container_low,
+            surface_container,
+            primary_container,
+            on_surface,
+            on_primary_container,
+        ) = with_theme_tokens(cx, |tokens| {
+            (
+                tokens.surface_container_low,
+                tokens.surface_container,
+                tokens.primary_container,
+                tokens.on_surface,
+                tokens.on_primary_container,
+            )
+        });
         let (target_top_r, target_bottom_r) = if self.selected {
             (18.0_f32, 18.0_f32)
         } else if self.expanded {
@@ -783,15 +804,15 @@ impl RenderOnce for SegmentedRow {
             }
         };
 
-        let (top_r, bottom_r, bg, fg) = if let Some(id) = self.id.as_ref() {
+        let reduced = cx.reduce_motion();
+        let (top_r, bottom_r, bg, fg) = if !reduced && let Some(id) = self.id.as_ref() {
             let theme = current_material_theme(window, cx);
-            let reduced = cx.reduce_motion();
             let radius_motion = theme
                 .motion
-                .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
+                .spec(MotionKind::Spatial, MotionSpeed::Fast, false);
             let tone_motion = theme
                 .motion
-                .spec(MotionKind::Effects, MotionSpeed::Fast, reduced);
+                .spec(MotionKind::Effects, MotionSpeed::Fast, false);
 
             // Preserve subtle M3 Expressive elastic spring overshoot within [4px, 26px].
             let top_r = animate(
@@ -832,21 +853,17 @@ impl RenderOnce for SegmentedRow {
             )
             .clamp(0.0, 1.0);
 
-            let resting_bg = lerp_hsla(
-                tokens.surface_container_low,
-                tokens.surface_container,
-                exp_t,
-            );
-            let bg = lerp_hsla(resting_bg, tokens.primary_container, sel_t);
-            let fg = lerp_hsla(tokens.on_surface, tokens.on_primary_container, sel_t);
+            let resting_bg = lerp_hsla(surface_container_low, surface_container, exp_t);
+            let bg = lerp_hsla(resting_bg, primary_container, sel_t);
+            let fg = lerp_hsla(on_surface, on_primary_container, sel_t);
             (px(top_r), px(bottom_r), bg, fg)
         } else {
             let (bg, fg) = if self.selected {
-                (tokens.primary_container, tokens.on_primary_container)
+                (primary_container, on_primary_container)
             } else if self.expanded {
-                (tokens.surface_container, tokens.on_surface)
+                (surface_container, on_surface)
             } else {
-                (tokens.surface_container_low, tokens.on_surface)
+                (surface_container_low, on_surface)
             };
             (px(target_top_r), px(target_bottom_r), bg, fg)
         };
@@ -866,14 +883,12 @@ impl RenderOnce for SegmentedRow {
             .children(self.children);
 
         if let Some(id) = self.id {
-            let hover_bg = if self.selected {
-                tokens
-                    .primary_container
-                    .blend(tokens.on_primary_container.opacity(0.06))
-            } else {
-                tokens.surface_container
-            };
             let clickable = self.clickable || self.on_click.is_some();
+            let hover_bg = if self.selected {
+                primary_container.blend(on_primary_container.opacity(0.06))
+            } else {
+                surface_container
+            };
             let row_focus = self.on_click.is_some().then(|| {
                 window
                     .use_keyed_state((id.clone(), "seg-focus"), cx, |_, cx| cx.focus_handle())
@@ -1063,41 +1078,64 @@ impl HeroTogglePill {
 
 impl RenderOnce for HeroTogglePill {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let theme = current_material_theme(window, cx);
-        let reduced = cx.reduce_motion();
-        let color_motion = theme
-            .motion
-            .spec(MotionKind::Effects, MotionSpeed::Default, reduced);
-
-        let color_t = animate(
-            (self.id.clone(), "hero-toggle-badge-color"),
-            if self.checked { 1.0 } else { 0.0 },
-            color_motion,
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
-
-        let (active_bg, active_fg, active_badge_bg, active_badge_fg) = match self.tone {
-            HeroToggleTone::Primary => (
-                tokens.primary_container,
-                tokens.on_primary_container,
-                tokens.primary,
-                tokens.on_primary,
-            ),
-            HeroToggleTone::Tertiary => (
-                tokens.tertiary_container,
-                tokens.on_tertiary_container,
-                tokens.tertiary,
-                tokens.on_tertiary,
-            ),
-        };
-
-        let badge_bg = lerp_hsla(tokens.surface_container_low, active_badge_bg, color_t);
-        let badge_fg = lerp_hsla(tokens.on_surface_variant, active_badge_fg, color_t);
+        let tone = self.tone;
+        let (
+            surface_container_low,
+            surface_container_high,
+            on_surface,
+            on_surface_variant,
+            active_bg,
+            active_fg,
+            active_badge_bg,
+            active_badge_fg,
+        ) = with_theme_tokens(cx, |tokens| {
+            let (a_bg, a_fg, ab_bg, ab_fg) = match tone {
+                HeroToggleTone::Primary => (
+                    tokens.primary_container,
+                    tokens.on_primary_container,
+                    tokens.primary,
+                    tokens.on_primary,
+                ),
+                HeroToggleTone::Tertiary => (
+                    tokens.tertiary_container,
+                    tokens.on_tertiary_container,
+                    tokens.tertiary,
+                    tokens.on_tertiary,
+                ),
+            };
+            (
+                tokens.surface_container_low,
+                tokens.surface_container_high,
+                tokens.on_surface,
+                tokens.on_surface_variant,
+                a_bg,
+                a_fg,
+                ab_bg,
+                ab_fg,
+            )
+        });
 
         let status_badge = self.status_label.map(|status| {
+            let color_t = if cx.reduce_motion() {
+                if self.checked { 1.0 } else { 0.0 }
+            } else {
+                let theme = current_material_theme(window, cx);
+                let color_motion =
+                    theme
+                        .motion
+                        .spec(MotionKind::Effects, MotionSpeed::Default, false);
+                animate(
+                    (self.id.clone(), "hero-toggle-badge-color"),
+                    if self.checked { 1.0 } else { 0.0 },
+                    color_motion,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0)
+            };
+            let badge_bg = lerp_hsla(surface_container_low, active_badge_bg, color_t);
+            let badge_fg = lerp_hsla(on_surface_variant, active_badge_fg, color_t);
+
             div()
                 .flex_none()
                 .px(px(12.0))
@@ -1123,8 +1161,8 @@ impl RenderOnce for HeroTogglePill {
                 checked: Some(CornerShape::uniform(16.0)),
             })
             .colors(ButtonColors {
-                container: Some(tokens.surface_container_high),
-                content: Some(tokens.on_surface),
+                container: Some(surface_container_high),
+                content: Some(on_surface),
                 checked_container: Some(active_bg),
                 checked_content: Some(active_fg),
                 ..Default::default()
@@ -1271,8 +1309,6 @@ impl ModeButtonGroup {
 
 impl RenderOnce for ModeButtonGroup {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-
         let items = self.options.into_iter().map(|opt| {
             let mut item = ButtonGroupItem::new(opt.id, opt.label).disabled(opt.disabled);
             if let Some(factory) = opt.icon {
@@ -1293,10 +1329,17 @@ impl RenderOnce for ModeButtonGroup {
             });
         }
 
-        let track_bg = self.track_color.unwrap_or(tokens.surface_container_high);
+        let track_bg =
+            if self.track {
+                Some(self.track_color.unwrap_or_else(|| {
+                    with_theme_tokens(cx, |tokens| tokens.surface_container_high)
+                }))
+            } else {
+                None
+            };
         div()
             .flex_none()
-            .when(self.track, |el| el.p(px(4.0)).rounded_full().bg(track_bg))
+            .when_some(track_bg, |el, bg| el.p(px(4.0)).rounded_full().bg(bg))
             .child(segmented_group(group))
     }
 }
@@ -1315,6 +1358,7 @@ pub struct WavyQuotaBar {
     tone: SemanticTone,
     wavelength: Pixels,
     wave_speed: Option<Pixels>,
+    animate_wave: bool,
 }
 
 impl WavyQuotaBar {
@@ -1327,13 +1371,14 @@ impl WavyQuotaBar {
             tone: SemanticTone::Default,
             wavelength: px(28.0),
             wave_speed: None,
+            animate_wave: false,
         }
     }
 
     /// Switches to determinate mode with progress fraction in `0.0..=1.0`.
     ///
-    /// Determinate bars default to a static wavy crest (`0px/s`, zero idle repaints) unless
-    /// [`Self::wave_speed`] is explicitly set for an active transfer.
+    /// Determinate bars default to a static wavy crest (`0fps`, zero idle repaints) unless
+    /// [`Self::animate_wave`] or [`Self::wave_speed`] is explicitly enabled.
     pub fn value(mut self, value: f32) -> Self {
         self.value = Some(if value.is_nan() {
             0.0
@@ -1355,10 +1400,22 @@ impl WavyQuotaBar {
         self
     }
 
+    /// Opts determinate wavy bars into gentle continuous wave travel (`12px/s` when
+    /// [`Self::wave_speed`] is not explicitly set).
+    ///
+    /// Defaults to `false` so inactive items remain static at `0fps`. `gpui-material`
+    /// automatically pauses wave motion when the window is inactive/hidden or
+    /// `cx.reduce_motion()` is enabled.
+    pub fn animate_wave(mut self, animate: bool) -> Self {
+        self.animate_wave = animate;
+        self
+    }
+
     /// Explicitly overrides the wave travel speed in logical pixels per second.
     ///
-    /// Defaults to `0px/s` when determinate ([`Self::value`] set) to maintain `0fps` idle
-    /// hygiene, and `18px/s` when indeterminate.
+    /// Defaults to static (`0fps`) when determinate ([`Self::value`] set and [`Self::animate_wave`]
+    /// is `false`), `12px/s` when determinate with [`Self::animate_wave`] enabled, and `18px/s`
+    /// when indeterminate.
     pub fn wave_speed(mut self, speed: Pixels) -> Self {
         self.wave_speed = Some(speed);
         self
@@ -1366,7 +1423,9 @@ impl WavyQuotaBar {
 }
 
 impl RenderOnce for WavyQuotaBar {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let allow_wave_motion =
+            !cx.reduce_motion() && window.is_visible() && window.is_window_active();
         let mut progress = LinearProgress::new(self.id, self.aria_label)
             .shape(ProgressShape::Wavy)
             .tone(self.tone)
@@ -1374,8 +1433,13 @@ impl RenderOnce for WavyQuotaBar {
             .wave_amplitude_by(|p| if p > 0.03 && p < 0.98 { 1.0 } else { 0.0 });
         if let Some(speed) = self.wave_speed {
             progress = progress.wave_speed(speed);
+            if !allow_wave_motion {
+                progress = progress.animate_determinate_wave(false);
+            }
+        } else if self.animate_wave && allow_wave_motion {
+            progress = progress.wave_speed(px(12.0)).animate_determinate_wave(true);
         } else {
-            // Native 0.5.0 determinate wavy progress stays static (0fps) at rest while
+            // Native determinate wavy progress stays static (0fps) at rest while
             // indeterminate mode travels smoothly at 18px/s.
             progress = progress
                 .wave_speed(px(18.0))
@@ -1553,84 +1617,119 @@ impl SoftBurstEmblem {
 
 impl RenderOnce for SoftBurstEmblem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let theme = current_material_theme(window, cx);
-        let (default_bg, default_core) = match self.health {
-            Some(KernelHealthState::Running) => (tokens.primary_container, tokens.primary),
-            Some(KernelHealthState::Starting) => (tokens.warning_container, tokens.warning),
-            Some(KernelHealthState::Fault) => (tokens.error_container, tokens.error),
-            Some(KernelHealthState::Stopped) => {
-                (tokens.surface_container_high, tokens.on_surface_variant)
-            }
-            None => (tokens.primary_container, tokens.primary),
+        let health = self.health;
+        let (fill, core) = match (self.container_color, self.core_color) {
+            (Some(fill), Some(core)) => (fill, core),
+            (container_override, core_override) => with_theme_tokens(cx, |tokens| {
+                let (default_bg, default_core) = match health {
+                    Some(KernelHealthState::Running) => (tokens.primary_container, tokens.primary),
+                    Some(KernelHealthState::Starting) => (tokens.warning_container, tokens.warning),
+                    Some(KernelHealthState::Fault) => (tokens.error_container, tokens.error),
+                    Some(KernelHealthState::Stopped) => {
+                        (tokens.surface_container_high, tokens.on_surface_variant)
+                    }
+                    None => (tokens.primary_container, tokens.primary),
+                };
+                (
+                    container_override.unwrap_or(default_bg),
+                    core_override.unwrap_or(default_core),
+                )
+            }),
         };
-        let fill = self.container_color.unwrap_or(default_bg);
-        let core = self.core_color.unwrap_or(default_core);
 
         let reduced = cx.reduce_motion();
         let continuous_breathing = self
             .breathing
-            .unwrap_or(matches!(self.health, Some(KernelHealthState::Starting)));
+            .unwrap_or(matches!(health, Some(KernelHealthState::Starting)))
+            && !reduced
+            && window.is_visible()
+            && window.is_window_active();
 
         let state =
             window.use_keyed_state((self.id.clone(), "soft-burst-spin-state"), cx, |_, _| {
                 SoftBurstSpinState {
-                    last_health: self.health,
+                    last_health: health,
                     spin_target: 0.0,
                 }
             });
 
-        let spin_target = state.update(cx, |s, _| {
-            if s.last_health != self.health {
-                if matches!(self.health, Some(KernelHealthState::Running)) {
-                    // Celebratory 72° (2-lobe symmetric) spin impulse when kernel comes online.
-                    s.spin_target += TAU / 5.0;
-                } else if s.last_health.is_some() && self.health.is_some() {
-                    // Subtle 36° (1-lobe symmetric) settle on other health transitions.
-                    s.spin_target += TAU / 10.0;
-                }
-                s.last_health = self.health;
+        // Fast path: avoid state.update() on settled frames where health is unchanged.
+        let spin_target = {
+            let current = state.read(cx);
+            if current.last_health == health {
+                current.spin_target
+            } else {
+                state.update(cx, |s, _| {
+                    if s.last_health != health {
+                        if matches!(health, Some(KernelHealthState::Running)) {
+                            // Celebratory 72° (2-lobe symmetric) spin impulse when kernel comes online.
+                            s.spin_target += TAU / 5.0;
+                        } else if s.last_health.is_some() && health.is_some() {
+                            // Subtle 36° (1-lobe symmetric) settle on other health transitions.
+                            s.spin_target += TAU / 10.0;
+                        }
+                        s.last_health = health;
+                    }
+                    s.spin_target
+                })
             }
-            s.spin_target
-        });
-
-        let spin_motion = theme
-            .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Slow, reduced);
-        let bloom_motion = theme
-            .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Fast, reduced);
-        let spin_angle = animate(
-            (self.id.clone(), "soft-burst-spin"),
-            spin_target,
-            spin_motion,
-            window,
-            cx,
-        );
-
-        let target_core_ratio = match self.health {
-            Some(KernelHealthState::Running) => 0.30,
-            Some(KernelHealthState::Starting) => 0.27,
-            Some(KernelHealthState::Stopped | KernelHealthState::Fault) => 0.23,
-            None => 0.27,
         };
-        let core_ratio = animate(
-            (self.id.clone(), "soft-burst-core-bloom"),
-            target_core_ratio,
-            bloom_motion,
-            window,
-            cx,
-        )
-        .clamp(0.18, 0.36);
 
-        let core_size = (f32::from(self.size) * core_ratio).clamp(6.0, 18.0);
-        let center = self.center_content.unwrap_or_else(|| {
-            div()
-                .size(px(core_size))
-                .rounded_full()
-                .bg(core)
-                .into_any_element()
-        });
+        let (spin_angle, center) = if reduced {
+            let center = self.center_content.unwrap_or_else(|| {
+                let target_core_ratio = match health {
+                    Some(KernelHealthState::Running) => 0.30,
+                    Some(KernelHealthState::Starting) => 0.27,
+                    Some(KernelHealthState::Stopped | KernelHealthState::Fault) => 0.23,
+                    None => 0.27,
+                };
+                let core_size = (f32::from(self.size) * target_core_ratio).clamp(6.0, 18.0);
+                div()
+                    .size(px(core_size))
+                    .rounded_full()
+                    .bg(core)
+                    .into_any_element()
+            });
+            (spin_target, center)
+        } else {
+            let theme = current_material_theme(window, cx);
+            let spin_motion = theme
+                .motion
+                .spec(MotionKind::Spatial, MotionSpeed::Slow, false);
+            let spin_angle = animate(
+                (self.id.clone(), "soft-burst-spin"),
+                spin_target,
+                spin_motion,
+                window,
+                cx,
+            );
+            let center = self.center_content.unwrap_or_else(|| {
+                let bloom_motion = theme
+                    .motion
+                    .spec(MotionKind::Spatial, MotionSpeed::Fast, false);
+                let target_core_ratio = match health {
+                    Some(KernelHealthState::Running) => 0.30,
+                    Some(KernelHealthState::Starting) => 0.27,
+                    Some(KernelHealthState::Stopped | KernelHealthState::Fault) => 0.23,
+                    None => 0.27,
+                };
+                let core_ratio = animate(
+                    (self.id.clone(), "soft-burst-core-bloom"),
+                    target_core_ratio,
+                    bloom_motion,
+                    window,
+                    cx,
+                )
+                .clamp(0.18, 0.36);
+                let core_size = (f32::from(self.size) * core_ratio).clamp(6.0, 18.0);
+                div()
+                    .size(px(core_size))
+                    .rounded_full()
+                    .bg(core)
+                    .into_any_element()
+            });
+            (spin_angle, center)
+        };
 
         let mut shape_view = MaterialShapeView::animated(self.id, MaterialShape::SoftBurst)
             .size(self.size)
@@ -1673,13 +1772,13 @@ impl DockDivider {
 
 impl RenderOnce for DockDivider {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
+        let outline_variant = with_theme_tokens(cx, |tokens| tokens.outline_variant);
         div()
             .w(px(1.0))
             .h(px(20.0))
             .mx(px(2.0))
             .flex_none()
-            .bg(tokens.outline_variant)
+            .bg(outline_variant)
     }
 }
 
@@ -1740,35 +1839,54 @@ impl ParentElement for FloatingActionDock {
 
 impl RenderOnce for FloatingActionDock {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let theme = current_material_theme(window, cx);
-        let reduced = cx.reduce_motion();
-        let lift_motion = theme
-            .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Default, reduced);
-        let alpha_motion = theme
-            .motion
-            .spec(MotionKind::Effects, MotionSpeed::Fast, reduced);
-        let (lift, _) = animate_from(
-            (self.id.clone(), "dock-enter-lift"),
-            0.0,
-            1.0,
-            lift_motion,
-            0.002,
-            window,
-            cx,
-        );
-        let (alpha, _) = animate_from(
-            (self.id.clone(), "dock-enter-alpha"),
-            0.0,
-            1.0,
-            alpha_motion,
-            0.004,
-            window,
-            cx,
-        );
+        let (
+            surface_container_high,
+            on_surface,
+            secondary_container,
+            on_secondary_container,
+            border_rest,
+            border_hover,
+        ) = with_theme_tokens(cx, |tokens| {
+            (
+                tokens.surface_container_high,
+                tokens.on_surface,
+                tokens.secondary_container,
+                tokens.on_secondary_container,
+                tokens.outline_variant.opacity(0.45),
+                tokens.outline.opacity(0.55),
+            )
+        });
+        let (lift, opacity) = if cx.reduce_motion() {
+            (1.0_f32, 1.0_f32)
+        } else {
+            let theme = current_material_theme(window, cx);
+            let lift_motion = theme
+                .motion
+                .spec(MotionKind::Spatial, MotionSpeed::Default, false);
+            let alpha_motion = theme
+                .motion
+                .spec(MotionKind::Effects, MotionSpeed::Fast, false);
+            let (lift, _) = animate_from(
+                (self.id.clone(), "dock-enter-lift"),
+                0.0,
+                1.0,
+                lift_motion,
+                0.002,
+                window,
+                cx,
+            );
+            let (alpha, _) = animate_from(
+                (self.id.clone(), "dock-enter-alpha"),
+                0.0,
+                1.0,
+                alpha_motion,
+                0.004,
+                window,
+                cx,
+            );
+            (lift, alpha.clamp(0.0, 1.0))
+        };
         let bottom_px = f32::from(self.bottom_offset) - 18.0 * (1.0 - lift);
-        let opacity = alpha.clamp(0.0, 1.0);
 
         let mut toolbar = Toolbar::new(self.id, self.aria_label, self.actions)
             .placement(ToolbarPlacement::Floating)
@@ -1779,10 +1897,10 @@ impl RenderOnce for FloatingActionDock {
 
         if self.color == ToolbarColor::Standard {
             toolbar = toolbar.colors(ToolbarColors {
-                container: Some(tokens.surface_container_high),
-                content: Some(tokens.on_surface),
-                selected_container: Some(tokens.secondary_container),
-                selected_content: Some(tokens.on_secondary_container),
+                container: Some(surface_container_high),
+                content: Some(on_surface),
+                selected_container: Some(secondary_container),
+                selected_content: Some(on_secondary_container),
             });
         }
 
@@ -1796,9 +1914,6 @@ impl RenderOnce for FloatingActionDock {
                     .children(self.children),
             );
         }
-
-        let border_rest = tokens.outline_variant.opacity(0.45);
-        let border_hover = tokens.outline.opacity(0.55);
 
         div()
             .absolute()
@@ -1890,8 +2005,8 @@ impl TonalPill {
 
 impl RenderOnce for TonalPill {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let (bg, fg, dot) = match self.tone {
+        let tone = self.tone;
+        let (bg, fg, dot) = with_theme_tokens(cx, |tokens| match tone {
             TonalPillTone::Neutral => (
                 tokens.surface_container_highest,
                 tokens.on_surface,
@@ -1928,7 +2043,7 @@ impl RenderOnce for TonalPill {
                 tokens.error,
             ),
             TonalPillTone::Info => (tokens.info_container, tokens.on_info_container, tokens.info),
-        };
+        });
 
         let mut pill = div()
             .flex_none()
@@ -1990,7 +2105,6 @@ impl EmptyCanvas {
 
 impl RenderOnce for EmptyCanvas {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
         let mut root = div()
             .w_full()
             .py(px(56.0))
@@ -2002,12 +2116,14 @@ impl RenderOnce for EmptyCanvas {
             .gap(px(18.0));
 
         if let Some(icon) = self.icon {
+            let (surface_container_low, primary) =
+                with_theme_tokens(cx, |tokens| (tokens.surface_container_low, tokens.primary));
             root = root.child(
                 div()
                     .size(px(68.0))
                     .rounded(px(24.0))
-                    .bg(tokens.surface_container_low)
-                    .text_color(tokens.primary)
+                    .bg(surface_container_low)
+                    .text_color(primary)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2251,7 +2367,7 @@ impl RenderOnce for DisclosureReveal {
         render_disclosure_reveal(
             self.id,
             f32::from(self.offset),
-            vec![self.content],
+            std::iter::once(self.content),
             window,
             cx,
         )
@@ -2261,7 +2377,7 @@ impl RenderOnce for DisclosureReveal {
 fn render_disclosure_reveal(
     id: ElementId,
     start_offset_y: f32,
-    children: Vec<AnyElement>,
+    children: impl IntoIterator<Item = AnyElement>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -2355,19 +2471,25 @@ impl AnimatedChevron {
 
 impl RenderOnce for AnimatedChevron {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tokens = theme_tokens(cx);
-        let theme = current_material_theme(window, cx);
-        let motion = theme
-            .motion
-            .spec(MotionKind::Spatial, MotionSpeed::Fast, cx.reduce_motion());
-        let angle = animate(
-            (self.id.clone(), "chevron-angle"),
-            if self.expanded { PI } else { 0.0 },
-            motion,
-            window,
-            cx,
-        );
-        let color = self.color.unwrap_or(tokens.on_surface_variant);
+        let target_angle = if self.expanded { PI } else { 0.0 };
+        let angle = if cx.reduce_motion() {
+            target_angle
+        } else {
+            let theme = current_material_theme(window, cx);
+            let motion = theme
+                .motion
+                .spec(MotionKind::Spatial, MotionSpeed::Fast, false);
+            animate(
+                (self.id.clone(), "chevron-angle"),
+                target_angle,
+                motion,
+                window,
+                cx,
+            )
+        };
+        let color = self
+            .color
+            .unwrap_or_else(|| with_theme_tokens(cx, |tokens| tokens.on_surface_variant));
 
         div()
             .id(self.id)

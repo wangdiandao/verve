@@ -2,10 +2,8 @@
 //! DNS query form validation, RR type selection, structured answer rendering, in-flight busy
 //! guard, FakeIP / DNS cache flush with snackbar feedback, and opening from `Settings -> Kernel`.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +12,6 @@ use gpui::{
     AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
     WindowBounds, WindowOptions, div, px, size,
 };
-use gpui_material::MaterialRoot;
 use tokio::sync::Notify;
 use verve_app::features::settings::{DnsQuerySheet, SettingsCategory, SettingsView};
 use verve_app::{
@@ -234,45 +231,39 @@ fn dns_query_sheet_resolves_records_guards_in_flight_and_flushes_caches(cx: &mut
     });
 
     // 1. Verify Settings -> Kernel can open the DNS Query side sheet cleanly.
-    let settings_cap: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
-    let sheet_host_cap: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
-    let settings_cap_c = Rc::clone(&settings_cap);
-    let sheet_host_cap_c = Rc::clone(&sheet_host_cap);
+    use gpui_material::test::TestAppContextExt as _;
+
     let store_c = store.clone();
     let cmds_c = commands.clone();
 
-    let settings_window = cx
-        .update(|cx| {
-            let opts = window_options(cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
-                let sheet_host = shell.read(cx).sheet_host().clone();
-                let confirm_host = shell.read(cx).confirm_host().clone();
-                let modal_host = shell.read(cx).modal_host().clone();
-                let settings = cx.new(|cx| {
-                    SettingsView::with_category(
-                        store_c.clone(),
-                        cmds_c.clone(),
-                        shell_handle,
-                        SettingsCategory::Kernel,
-                        cx,
-                    )
-                });
-                *settings_cap_c.borrow_mut() = Some(settings.clone());
-                *sheet_host_cap_c.borrow_mut() = Some(sheet_host.clone());
-                cx.new(|_| SettingsSheetHost {
-                    settings,
-                    sheet_host,
-                    confirm_host,
-                    modal_host,
-                })
-            })
+    let opts = cx.read(window_options);
+    let (settings_window, host) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle: ShellHandle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let modal_host = shell.read(cx).modal_host().clone();
+        let settings = cx.new(|cx| {
+            SettingsView::with_category(
+                store_c.clone(),
+                cmds_c.clone(),
+                shell_handle,
+                SettingsCategory::Kernel,
+                cx,
+            )
+        });
+        cx.new(|_| SettingsSheetHost {
+            settings,
+            sheet_host,
+            confirm_host,
+            modal_host,
         })
-        .expect("open settings window");
+    });
 
-    let settings = settings_cap.borrow().clone().expect("settings view");
-    let sheet_host = sheet_host_cap.borrow().clone().expect("sheet host");
+    let (settings, sheet_host) = cx.read(|cx| {
+        let host = host.read(cx);
+        (host.settings.clone(), host.sheet_host.clone())
+    });
     cx.update_window(settings_window.into(), |_, window, cx| {
         settings.update(cx, |this, cx| {
             this.open_dns_query_sheet(window, cx);
@@ -286,20 +277,11 @@ fn dns_query_sheet_resolves_records_guards_in_flight_and_flushes_caches(cx: &mut
     );
 
     // 2. Mount DnsQuerySheet directly to drive domain validation, busy guard, query, and cache flushes.
-    let sheet_cap: Rc<RefCell<Option<Entity<DnsQuerySheet>>>> = Rc::new(RefCell::new(None));
-    let sheet_cap_c = Rc::clone(&sheet_cap);
     let cmds_c = commands.clone();
-    let sheet_window = cx
-        .update(|cx| {
-            let opts = window_options(cx);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let sheet = cx.new(|cx| DnsQuerySheet::new(cmds_c.clone(), window, cx));
-                *sheet_cap_c.borrow_mut() = Some(sheet.clone());
-                sheet
-            })
-        })
-        .expect("open dns sheet window");
-    let sheet = sheet_cap.borrow().clone().expect("dns query sheet");
+    let opts = cx.read(window_options);
+    let (sheet_window, sheet) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| DnsQuerySheet::new(cmds_c.clone(), window, cx))
+    });
 
     // Empty domain sets inline validation error without hitting kernel.
     cx.update_window(sheet_window.into(), |_, window, cx| {

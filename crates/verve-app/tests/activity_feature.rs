@@ -4,10 +4,8 @@
 //! virtualized Rules list + `RuleProvidersSheet`, virtualized Logs stream
 //! (level/search/pause/clear/copy), and bilingual Light/Dark rendering.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +13,6 @@ use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
     Window, div,
 };
-use gpui_material::MaterialRoot;
 use verve_app::features::activity::{
     ActivityTab, ActivityView, ConnectionSortColumn, LogLevelFilter, ProtocolFilter,
     QuickRulesManageSheet, SortDirection, collect_rule_target_buckets,
@@ -367,33 +364,23 @@ fn activity_view_telemetry_lease_lifecycle_and_zero_idle_on_drop(cx: &mut TestAp
         assert_eq!(s.telemetry_ref_count(TelemetryKind::Logs), 0);
     });
 
-    let host_ref: Rc<RefCell<Option<Entity<ActivityWithHosts>>>> = Rc::new(RefCell::new(None));
-    let host_cap = Rc::clone(&host_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell_entity =
-                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell = shell_entity.read(cx).shell_handle().clone();
-                let sheet_host = shell_entity.read(cx).sheet_host().clone();
-                let confirm_host = shell_entity.read(cx).confirm_host().clone();
-                let view = cx.new(|cx| ActivityView::new(store_c, cmds_c, shell, cx));
-                let wrapper = cx.new(|_| ActivityWithHosts {
-                    view: Some(view),
-                    sheet_host,
-                    confirm_host,
-                });
-                *host_cap.borrow_mut() = Some(wrapper.clone());
-                wrapper
-            })
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, wrapper) = cx.open_material_window(opts, move |window, cx| {
+        let shell_entity = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell = shell_entity.read(cx).shell_handle().clone();
+        let sheet_host = shell_entity.read(cx).sheet_host().clone();
+        let confirm_host = shell_entity.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ActivityView::new(store_c, cmds_c, shell, cx));
+        cx.new(|_| ActivityWithHosts {
+            view: Some(view),
+            sheet_host,
+            confirm_host,
         })
-        .expect("open ActivityView window");
-
-    let wrapper = host_ref.borrow().clone().expect("wrapper captured");
+    });
     let view = cx.read(|cx| wrapper.read(cx).view.clone().expect("ActivityView"));
 
     // 1. Mounts on Connections -> connections == 1, logs == 0.
@@ -514,43 +501,32 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
     });
 
-    let view_ref: Rc<RefCell<Option<Entity<ActivityView>>>> = Rc::new(RefCell::new(None));
-    let sheet_ref: Rc<RefCell<Option<Entity<SideSheetHost>>>> = Rc::new(RefCell::new(None));
-    let confirm_ref: Rc<RefCell<Option<Entity<ConfirmDialogHost>>>> = Rc::new(RefCell::new(None));
-    let view_cap = Rc::clone(&view_ref);
-    let sheet_cap = Rc::clone(&sheet_ref);
-    let confirm_cap = Rc::clone(&confirm_ref);
+    use gpui_material::test::TestAppContextExt as _;
 
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell_entity =
-                    cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
-                let shell = shell_entity.read(cx).shell_handle().clone();
-                let sheet_host = shell_entity.read(cx).sheet_host().clone();
-                let confirm_host = shell_entity.read(cx).confirm_host().clone();
-                let view = cx.new(|cx| ActivityView::new(store_c, cmds_c, shell, cx));
-                *view_cap.borrow_mut() = Some(view.clone());
-                *sheet_cap.borrow_mut() = Some(sheet_host.clone());
-                *confirm_cap.borrow_mut() = Some(confirm_host.clone());
-                cx.new(|_| ActivityWithHosts {
-                    view: Some(view),
-                    sheet_host,
-                    confirm_host,
-                })
-            })
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, wrapper) = cx.open_material_window(opts, move |window, cx| {
+        let shell_entity = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell = shell_entity.read(cx).shell_handle().clone();
+        let sheet_host = shell_entity.read(cx).sheet_host().clone();
+        let confirm_host = shell_entity.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ActivityView::new(store_c, cmds_c, shell, cx));
+        cx.new(|_| ActivityWithHosts {
+            view: Some(view),
+            sheet_host,
+            confirm_host,
         })
-        .expect("open ActivityWithHosts window");
+    });
 
-    let view = view_ref.borrow().clone().expect("ActivityView captured");
-    let sheet_host = sheet_ref.borrow().clone().expect("SideSheetHost captured");
-    let confirm_host = confirm_ref
-        .borrow()
-        .clone()
-        .expect("ConfirmDialogHost captured");
+    let (view, sheet_host, confirm_host) = cx.read(|cx| {
+        let host = wrapper.read(cx);
+        (
+            host.view.clone().expect("ActivityView captured"),
+            host.sheet_host.clone(),
+            host.confirm_host.clone(),
+        )
+    });
 
     // -------------------------------------------------------------------------
     // 1. Initial empty states across all 3 tabs + empty RuleProvidersSheet
@@ -1127,21 +1103,14 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
         },
     );
 
-    let shell_cap: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
-    let window = cx
-        .update(|cx| {
-            let opts = default_main_window_options(cx);
-            let store_c = store.clone();
-            let cmds_c = commands.clone();
-            let shell_cap = Rc::clone(&shell_cap);
-            MaterialRoot::open_window(opts, cx, move |window, cx| {
-                let shell = cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx));
-                *shell_cap.borrow_mut() = Some(shell.clone());
-                shell
-            })
-        })
-        .expect("open AppShell window");
-    let shell_entity = shell_cap.borrow().clone().unwrap();
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell_entity) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
 
     // Navigate to Activity -> Rules
     let activity_view = cx

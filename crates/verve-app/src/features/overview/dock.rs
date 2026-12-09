@@ -6,9 +6,7 @@ use gpui::{Anchor, ClipboardItem, Context, IntoElement, ParentElement, Styled, W
 use gpui_material::{Button, ControlSize, MenuItem, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ProxyMode;
-use verve_ui_kit::{
-    DockDivider, EditorialSplitButton, FloatingActionDock, MorphLoader, theme_tokens,
-};
+use verve_ui_kit::{DockDivider, EditorialSplitButton, FloatingActionDock, MorphLoader};
 
 use crate::shell::nav::symbol_icon;
 
@@ -110,7 +108,7 @@ impl OverviewView {
             );
         }
 
-        let tokens = theme_tokens(cx);
+        let tokens = snapshot.tokens;
         let copy_label = if compact {
             active_shell.label().to_owned()
         } else {
@@ -140,7 +138,6 @@ impl OverviewView {
             rust_i18n::t!("overview.terminal_proxy.select_shell").into_owned(),
             shell_menu_items,
         )
-        .height(px(40.0))
         .menu_anchor(Anchor::BottomRight)
         .tooltip(terminal_cmd)
         .leading_content(split_leading)
@@ -213,7 +210,7 @@ impl OverviewView {
             "overview-floating-dock",
             rust_i18n::t!("overview.title").into_owned(),
         )
-        .bottom_offset(px(14.0))
+        .bottom_offset(px(20.0))
         .child(mode_btn)
         .child(DockDivider::new())
         .child(terminal_split)
