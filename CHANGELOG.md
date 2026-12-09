@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### UI & UX
+
+- **Natural rolling traffic throughput numbers**: replaced the rapid 74 ms `Effects/Fast` scalar counting and abrupt unit-boundary snaps on the Overview hero download/upload readouts with `RollingThroughput` — featuring OpenType `tnum` uniform tabular digit cells, directional per-digit vertical rolling transitions with subtle right-to-left stagger, smooth width and cross-unit (`B/s` ↔ `KB/s` ↔ `MB/s`) glides, an anchored download minimum width so the adjacent upload readout no longer shifts horizontally, and `0fps` idle/unfocused/reduced-motion settling.
+
 ## 0.5.1 - 2026-12-09
 
 ### UI & UX

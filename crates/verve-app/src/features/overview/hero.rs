@@ -1,6 +1,6 @@
 //! Overview Hero Moment: `SoftBurstEmblem` bound to live `KernelHealthState`,
 //! crisp typographic runtime metadata line, semantic service status pill,
-//! on-demand interactive Exit IP chip with `MorphLoader`, smoothly interpolated
+//! on-demand interactive Exit IP chip with `MorphLoader`, tabular rolling-digit
 //! Display/Headline live throughput directly on `surface`, and generous `108px`
 //! borderless Wavy Activity Horizon.
 
@@ -9,21 +9,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled, Window, canvas,
-    div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, canvas, div, px,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt as _;
-use gpui_material::foundation::{animate_with_status, current_material_theme};
-use gpui_material::theme::{ColorRole, CornerShape, MotionKind, MotionSpec, MotionSpeed};
+use gpui_material::theme::{ColorRole, CornerShape, TypeRole};
 use gpui_material::{
     Chip, ChipColors, ChipStateColors, ControlBorder, ControlShapes, SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::ServiceStatus;
 use verve_ui_kit::{
-    ChartWindow, KernelHealthState, MorphLoader, NormalizedTrafficSeries, SoftBurstEmblem,
-    ThemeTokens, TonalPill, TonalPillTone, TrafficChart, format_bytes, write_bytes,
+    ChartWindow, KernelHealthState, MorphLoader, NormalizedTrafficSeries, RollingThroughput,
+    SoftBurstEmblem, ThemeTokens, TonalPill, TonalPillTone, TrafficChart, format_bytes,
+    write_bytes,
 };
 
 use crate::shell::nav::symbol_icon;
@@ -31,11 +30,9 @@ use crate::shell::resolve_health_indicator;
 
 use super::{
     OverviewSnapshot, OverviewView, format_exit_ip_compact, format_exit_ip_details,
-    format_exit_ip_summary, format_kernel_uptime, split_throughput_value_unit,
-    style_editorial_chip,
+    format_exit_ip_summary, format_kernel_uptime, style_editorial_chip,
 };
 
-const THROUGHPUT_UNITS: [&str; 6] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s"];
 const OVERVIEW_CANVAS_MAX_WIDTH_PX: f32 = 840.0;
 const OVERVIEW_CANVAS_HORIZONTAL_PADDING_PX: f32 = 56.0;
 const EXIT_IP_DEFAULT_LEADING_WIDTH_PX: f32 = 456.0;
@@ -44,6 +41,9 @@ const EXIT_IP_CHIP_FIXED_OVERHEAD_PX: f32 = 132.0;
 const EXIT_IP_PRIMARY_MIN_WIDTH_PX: f32 = 64.0;
 const EXIT_IP_PRIMARY_MAX_WIDTH_PX: f32 = 280.0;
 const STATUS_LEADING_WIDTH_BUCKET_PX: f32 = 8.0;
+/// Minimum reserved horizontal width for the primary Download readout so the adjacent Upload
+/// readout stays horizontally anchored across `0 B/s` .. `99.9 MB/s` fluctuations.
+const DOWNLOAD_THROUGHPUT_ANCHOR_MIN_WIDTH_PX: f32 = 172.0;
 
 /// Computes the maximum pixel width for the Exit IP chip's primary (`IP · location`) label so the
 /// chip fits alongside the leading status group on one horizontal row across desktop and narrow
@@ -64,75 +64,6 @@ fn format_prefixed_bytes(prefix: &str, bytes: u64) -> String {
     out.push_str(prefix);
     write_bytes(&mut out, bytes);
     out
-}
-
-/// Decomposes a throughput rate in bytes/sec into `(unit_index, scaled_value)` matching
-/// `verve_ui_kit::write_bytes` binary (`1024`) scaling so animated scalars stay within
-/// `[0.0, 1024.0)` and settle cleanly under `f32` spring precision.
-fn decompose_throughput(bps: u64) -> (usize, f32) {
-    if bps < 1024 {
-        return (0, bps as f32);
-    }
-    let bit_len = u64::BITS - bps.leading_zeros();
-    let unit_index = (((bit_len - 1) / 10) as usize).min(THROUGHPUT_UNITS.len() - 1);
-    let divisor = (1_u64 << (10 * unit_index)) as f64;
-    (unit_index, ((bps as f64) / divisor) as f32)
-}
-
-/// Formats an in-flight animated throughput value for `unit_index` using the same decimal
-/// precision rules as `verve_ui_kit::write_bytes`.
-fn format_animated_throughput(unit_index: usize, value: f32) -> (String, String) {
-    let clamped = value.max(0.0);
-    let unit = THROUGHPUT_UNITS[unit_index.min(THROUGHPUT_UNITS.len() - 1)].to_owned();
-    let formatted = if unit_index == 0 {
-        format!("{}", clamped.round().clamp(0.0, 1023.0) as u64)
-    } else if unit_index <= 2 {
-        format!("{clamped:.1}")
-    } else {
-        format!("{clamped:.2}")
-    };
-    (formatted, unit)
-}
-
-/// Smoothly interpolates displayed throughput numbers over a short Material `Effects/Fast` window
-/// when updates remain within the same binary unit, settling at `0fps` idle once within epsilon.
-///
-/// Snaps immediately on unit boundary changes, when `cx.reduce_motion()` is enabled, or when
-/// `!window.is_visible() || !window.is_window_active()`.
-fn animated_throughput_value_unit(
-    id: impl Into<ElementId>,
-    target_bps: u64,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) -> (String, String) {
-    let id = id.into();
-    let (unit_index, target_val) = decompose_throughput(target_bps);
-    let last_unit = window.use_keyed_state((id.clone(), "unit"), cx, |_, _| unit_index);
-    let unit_changed = if *last_unit.read(cx) == unit_index {
-        false
-    } else {
-        last_unit.update(cx, |stored, _| *stored = unit_index);
-        true
-    };
-
-    let snap =
-        unit_changed || cx.reduce_motion() || !window.is_visible() || !window.is_window_active();
-    let spec = if snap {
-        MotionSpec::Instant
-    } else {
-        current_material_theme(window, cx).motion.spec(
-            MotionKind::Effects,
-            MotionSpeed::Fast,
-            false,
-        )
-    };
-
-    let sample = animate_with_status((id, "value"), target_val, spec, window, cx);
-    if snap || sample.status.is_settled() {
-        split_throughput_value_unit(target_bps)
-    } else {
-        format_animated_throughput(unit_index, sample.value)
-    }
 }
 
 impl OverviewView {
@@ -294,59 +225,33 @@ impl OverviewView {
             strip
         };
 
-        let (down_val, down_unit) = animated_throughput_value_unit(
-            "overview-hero-down-bps",
-            telemetry.download_bps,
-            window,
-            cx,
-        );
-        let (up_val, up_unit) = animated_throughput_value_unit(
-            "overview-hero-up-bps",
-            telemetry.upload_bps,
-            window,
-            cx,
-        );
-
         let hero_throughput_row = div()
             .w_full()
             .flex()
             .flex_row()
             .flex_wrap()
-            .items_baseline()
-            .gap(px(28.0))
+            .items_end()
+            .gap(px(24.0))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(8.0))
-                    .child(
-                        Text::display_large(down_val)
-                            .emphasized(true)
-                            .color(ColorRole::OnSurface),
-                    )
-                    .child(
-                        Text::title_medium(format!("{down_unit} ↓"))
-                            .emphasized(true)
-                            .color(ColorRole::Primary),
-                    ),
+                RollingThroughput::new("overview-hero-down-bps", telemetry.download_bps)
+                    .value_role(TypeRole::DisplayLarge)
+                    .unit_role(TypeRole::TitleMedium)
+                    .emphasized(true)
+                    .value_color(ColorRole::OnSurface)
+                    .unit_color(ColorRole::Primary)
+                    .arrow_suffix(" ↓")
+                    .value_unit_gap(px(8.0))
+                    .min_width(px(DOWNLOAD_THROUGHPUT_ANCHOR_MIN_WIDTH_PX)),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(px(6.0))
-                    .child(
-                        Text::headline_large(up_val)
-                            .emphasized(true)
-                            .color(ColorRole::OnSurfaceVariant),
-                    )
-                    .child(
-                        Text::title_small(format!("{up_unit} ↑"))
-                            .emphasized(true)
-                            .color(ColorRole::Secondary),
-                    ),
+                RollingThroughput::new("overview-hero-up-bps", telemetry.upload_bps)
+                    .value_role(TypeRole::HeadlineLarge)
+                    .unit_role(TypeRole::TitleSmall)
+                    .emphasized(true)
+                    .value_color(ColorRole::OnSurfaceVariant)
+                    .unit_color(ColorRole::Secondary)
+                    .arrow_suffix(" ↑")
+                    .value_unit_gap(px(6.0)),
             );
 
         let horizon_chart = TrafficChart::from_normalized(chart_series)
@@ -610,25 +515,5 @@ mod tests {
         assert_eq!(exit_ip_primary_max_width(px(760.0), Some(456.0)), px(104.0));
         assert_eq!(exit_ip_primary_max_width(px(500.0), Some(456.0)), px(64.0));
         assert_eq!(exit_ip_primary_max_width(px(1080.0), None), px(184.0));
-    }
-
-    #[test]
-    fn decomposed_throughput_matches_standard_formatter_across_units() {
-        for bps in [
-            0_u64,
-            512,
-            1_024,
-            32_768,
-            1_572_864,
-            128 * 1024 * 1024,
-            3 * 1024 * 1024 * 1024,
-        ] {
-            let (unit_idx, value) = decompose_throughput(bps);
-            assert_eq!(
-                format_animated_throughput(unit_idx, value),
-                split_throughput_value_unit(bps),
-                "mismatch for {bps} bps"
-            );
-        }
     }
 }

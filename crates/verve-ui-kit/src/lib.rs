@@ -9,6 +9,7 @@ pub mod chart;
 pub mod editorial;
 pub mod format;
 pub mod primitives;
+pub mod rolling_number;
 pub mod theme;
 
 pub use chart::{
@@ -35,6 +36,7 @@ pub use gpui_material::{
     ToolbarScrollState,
 };
 pub use primitives::{LatencyBadge, SheetBody, SheetFooter, segmented_group};
+pub use rolling_number::RollingThroughput;
 pub use theme::{
     AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, LatencyBand, SEED_COLOR_PRESETS,
     ThemeSeedPreset, ThemeTokens, apply_theme, build_material_theme, format_hex_seed_color,
