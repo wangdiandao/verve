@@ -1,7 +1,7 @@
-//! Headless tests for importing a Clash Verge Rev data directory: read-only plan, backup,
+//! Headless tests for importing Clash Verge family data directories: read-only plan, backup,
 //! independent parts, and the mapping of profiles, overrides, DNS, network, and preferences.
 //!
-//! The CVR directory is a hand-written fixture created in a temporary directory.
+//! Each source directory is a hand-written fixture created in a temporary directory.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -14,8 +14,9 @@ use std::time::Duration;
 use verve_compiler::CompilerPipeline;
 use verve_config::{ConfigManager, ProfileSource};
 use verve_core::{
-    AppCoordinator, CoordinatorConfig, CoordinatorHandle, CoreError, CvrImportNote, CvrImportPart,
-    FetchOptions, FetchedSubscription, OverrideTarget, SubscriptionFetcher,
+    AppCoordinator, ClientImportNote, ClientImportPart, CoordinatorConfig, CoordinatorHandle,
+    CoreError, FetchOptions, FetchedSubscription, ImportClient, OverrideTarget,
+    SubscriptionFetcher,
 };
 use verve_kernel::{
     ConfigDiagnostic, ControlEndpoint, DirectProcessSupervisor, KernelCapabilities, KernelError,
@@ -252,7 +253,7 @@ fn spawn(data_dir: &Path, precheck_port: bool) -> CoordinatorHandle<StoppedKerne
         KernelSupervisor::Direct(DirectProcessSupervisor::new()),
         Arc::new(StoppedKernel),
         CoordinatorConfig {
-            control_endpoint: ControlEndpoint::default_for_session("cvr-import-test"),
+            control_endpoint: ControlEndpoint::default_for_session("client-import-verge-test"),
             kernel_binary_path: Some(fake_bin),
             system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
             subscription_fetcher: Some(Arc::new(StaticFetcher)),
@@ -299,20 +300,22 @@ async fn plan_maps_cvr_data_read_only_and_keeps_a_busy_port() {
     let mut handle = spawn(data.path(), false);
     let plan = handle
         .bus()
-        .plan_cvr_import(Some(cvr.path().to_path_buf()))
+        .plan_client_import(ImportClient::ClashVergeRev, Some(cvr.path().to_path_buf()))
         .await
         .expect("plan");
 
+    assert_eq!(plan.client, ImportClient::ClashVergeRev);
     assert_eq!(
         before,
         snapshot_of_cvr_dir(cvr.path()),
         "CVR files untouched"
     );
-    assert_eq!(plan.available_parts(), CvrImportPart::ALL.to_vec());
+    assert_eq!(plan.available_parts(), ClientImportPart::ALL.to_vec());
 
     let names: Vec<&str> = plan.profiles.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Airport A", "Airport B", "Local C"]);
     let a = &plan.profiles[0];
+    assert_eq!(a.source_id, "RremoteA0001");
     assert!(a.current);
     assert_eq!(
         a.source,
@@ -377,22 +380,22 @@ async fn plan_maps_cvr_data_read_only_and_keeps_a_busy_port() {
     assert_eq!(kernel.default_delay_test_timeout_ms, 500);
 
     for expected in [
-        CvrImportNote::PortKept {
+        ClientImportNote::PortKept {
             port: busy_port,
             kept: current.mixed_port,
         },
-        CvrImportNote::SwitchesSkipped,
-        CvrImportNote::RemoteProfileNeedsRefresh {
+        ClientImportNote::SwitchesSkipped,
+        ClientImportNote::RemoteProfileNeedsRefresh {
             name: "Airport B".into(),
         },
-        CvrImportNote::LocalProfileSkipped {
+        ClientImportNote::LocalProfileSkipped {
             name: "Local D".into(),
         },
-        CvrImportNote::SequencesConverted {
+        ClientImportNote::SequencesConverted {
             name: "Airport A".into(),
         },
-        CvrImportNote::UnmappedHotkey("clash_mode_rule,Alt+R".into()),
-        CvrImportNote::SettingsIgnored(vec!["webdav_url".into()]),
+        ClientImportNote::UnmappedHotkey("clash_mode_rule,Alt+R".into()),
+        ClientImportNote::SettingsIgnored(vec!["webdav_url".into()]),
     ] {
         assert!(
             plan.notes.contains(&expected),
@@ -403,7 +406,7 @@ async fn plan_maps_cvr_data_read_only_and_keeps_a_busy_port() {
     assert!(
         plan.notes.iter().any(|note| matches!(
             note,
-            CvrImportNote::UnreadableFile { error, .. } if error.contains("unsafe")
+            ClientImportNote::UnreadableFile { error, .. } if error.contains("unsafe")
         )),
         "path traversal is refused: {:?}",
         plan.notes
@@ -432,14 +435,24 @@ async fn apply_backs_up_then_imports_every_selected_part() {
         .await
         .expect("seed settings.toml");
     let plan = bus
-        .plan_cvr_import(Some(cvr.path().to_path_buf()))
+        .plan_client_import(ImportClient::ClashVergeRev, Some(cvr.path().to_path_buf()))
         .await
         .expect("plan");
-    let parts: BTreeSet<_> = CvrImportPart::ALL.into_iter().collect();
-    let report = bus.apply_cvr_import(plan, parts).await.expect("apply");
+    let parts: BTreeSet<_> = ClientImportPart::ALL.into_iter().collect();
+    let report = bus.apply_client_import(plan, parts).await.expect("apply");
 
+    assert_eq!(report.client, ImportClient::ClashVergeRev);
     assert_eq!(report.failed, Vec::new());
-    assert_eq!(report.applied, CvrImportPart::ALL.to_vec());
+    assert_eq!(report.applied, ClientImportPart::ALL.to_vec());
+    assert!(
+        report
+            .backup_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("import-clash-verge-rev-")),
+        "backup folder should carry client slug: {}",
+        report.backup_dir.display()
+    );
     assert_eq!(
         std::fs::read_to_string(
             report
@@ -549,7 +562,7 @@ async fn a_failing_part_does_not_block_the_others() {
     let mut handle = spawn(data.path(), true);
     let bus = handle.bus().clone();
     let plan = bus
-        .plan_cvr_import(Some(cvr.path().to_path_buf()))
+        .plan_client_import(ImportClient::ClashVergeRev, Some(cvr.path().to_path_buf()))
         .await
         .expect("plan");
     assert_eq!(plan.network.as_ref().unwrap().mixed_port, port);
@@ -557,14 +570,14 @@ async fn a_failing_part_does_not_block_the_others() {
 
     // The port is taken between planning and applying: the network part fails on its own.
     let _taken = TcpListener::bind(("0.0.0.0", port)).unwrap();
-    let parts: BTreeSet<_> = [CvrImportPart::Network, CvrImportPart::Dns]
+    let parts: BTreeSet<_> = [ClientImportPart::Network, ClientImportPart::Dns]
         .into_iter()
         .collect();
-    let report = bus.apply_cvr_import(plan, parts).await.expect("apply");
+    let report = bus.apply_client_import(plan, parts).await.expect("apply");
 
-    assert_eq!(report.applied, [CvrImportPart::Dns]);
+    assert_eq!(report.applied, [ClientImportPart::Dns]);
     assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].0, CvrImportPart::Network);
+    assert_eq!(report.failed[0].0, ClientImportPart::Network);
     let after = handle.snapshot().settings.syncable.clone();
     assert_eq!(after.mixed_port, before.mixed_port);
     assert!(after.dns.enabled);
@@ -580,7 +593,10 @@ async fn non_cvr_directory_is_rejected_and_reimport_skips_existing_profiles() {
     let mut handle = spawn(data.path(), false);
     let bus = handle.bus().clone();
     let err = bus
-        .plan_cvr_import(Some(empty.path().to_path_buf()))
+        .plan_client_import(
+            ImportClient::ClashVergeRev,
+            Some(empty.path().to_path_buf()),
+        )
         .await
         .expect_err("not a CVR directory");
     assert!(matches!(err, CoreError::InvalidInput(_)), "{err}");
@@ -588,14 +604,14 @@ async fn non_cvr_directory_is_rejected_and_reimport_skips_existing_profiles() {
     let cvr = tempfile::tempdir().unwrap();
     write_cvr_fixture(cvr.path(), free_port());
     let plan = bus
-        .plan_cvr_import(Some(cvr.path().to_path_buf()))
+        .plan_client_import(ImportClient::ClashVergeRev, Some(cvr.path().to_path_buf()))
         .await
         .unwrap();
-    bus.apply_cvr_import(plan, [CvrImportPart::Profiles].into_iter().collect())
+    bus.apply_client_import(plan, [ClientImportPart::Profiles].into_iter().collect())
         .await
         .unwrap();
     let again = bus
-        .plan_cvr_import(Some(cvr.path().to_path_buf()))
+        .plan_client_import(ImportClient::ClashVergeRev, Some(cvr.path().to_path_buf()))
         .await
         .unwrap();
     // Airport B keeps its URL, Local C has identical content: nothing is imported twice.
@@ -604,7 +620,7 @@ async fn non_cvr_directory_is_rejected_and_reimport_skips_existing_profiles() {
         assert!(
             again
                 .notes
-                .contains(&CvrImportNote::ProfileAlreadyPresent { name: name.into() })
+                .contains(&ClientImportNote::ProfileAlreadyPresent { name: name.into() })
         );
     }
 

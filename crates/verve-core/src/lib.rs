@@ -1,8 +1,8 @@
 //! Headless core coordinator, sliced snapshot publication, and telemetry hub for Verve.
 
+mod client_import;
 mod commands;
 mod coordinator;
-mod cvr_import;
 mod diagnostics;
 mod dynamic_kernel;
 mod error;
@@ -14,6 +14,11 @@ mod subscription;
 mod telemetry;
 mod updater;
 
+pub use client_import::{
+    ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ClientKernelPlan,
+    ClientNetworkPlan, ClientPreferencesPlan, ClientProfilePlan, ImportClient,
+    MISSING_REMOTE_PLACEHOLDER_YAML, detect_installed_clients, read_client_import_plan,
+};
 pub use commands::{
     ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
     KernelCommand, MaintenanceCommand, OverrideCompileReport, OverrideTarget, ProfileCommand,
@@ -22,11 +27,6 @@ pub use commands::{
 pub use coordinator::{
     AppCoordinator, CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder,
     resolve_default_mihomo_kernel,
-};
-pub use cvr_import::{
-    CVR_DATA_DIR_NAME, CvrImportNote, CvrImportPart, CvrImportPlan, CvrImportReport, CvrKernelPlan,
-    CvrNetworkPlan, CvrPreferencesPlan, CvrProfilePlan, MISSING_REMOTE_PLACEHOLDER_YAML,
-    default_cvr_data_dir, looks_like_cvr_dir, read_cvr_import_plan,
 };
 pub use diagnostics::{DiagnosticPreview, format_logs_text, sanitize_log_text};
 pub use dynamic_kernel::DynamicMihomoKernel;

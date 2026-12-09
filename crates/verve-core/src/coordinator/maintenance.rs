@@ -177,13 +177,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_webdav_delete_snapshot(id).await;
                 send_reply("webdav_delete_snapshot", reply, res);
             }
-            MaintenanceCommand::PlanCvrImport { dir, reply } => {
-                let res = self.handle_plan_cvr_import(dir).await;
-                send_reply("plan_cvr_import", reply, res);
+            MaintenanceCommand::PlanClientImport { client, dir, reply } => {
+                let res = self.handle_plan_client_import(client, dir).await;
+                send_reply("plan_client_import", reply, res);
             }
-            MaintenanceCommand::ApplyCvrImport { plan, parts, reply } => {
-                let res = self.handle_apply_cvr_import(*plan, parts).await;
-                send_reply("apply_cvr_import", reply, res);
+            MaintenanceCommand::ApplyClientImport { plan, parts, reply } => {
+                let res = self.handle_apply_client_import(*plan, parts).await;
+                send_reply("apply_client_import", reply, res);
             }
             MaintenanceCommand::GetAppDirectories { reply } => {
                 let res = Ok(self.handle_get_app_directories());

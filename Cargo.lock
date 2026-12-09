@@ -8619,7 +8619,9 @@ dependencies = [
  "arc-swap",
  "futures-util",
  "percent-encoding",
+ "regex 1.13.2",
  "reqwest",
+ "rusqlite",
  "semver",
  "serde",
  "serde_json",
@@ -8637,6 +8639,7 @@ dependencies = [
  "verve-protocol",
  "verve-sync",
  "verve-sys",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -2,7 +2,7 @@
 
 mod apply;
 mod builder;
-mod cvr_import;
+mod client_import;
 mod geodata;
 mod hotkeys;
 mod lifecycle;
