@@ -774,6 +774,7 @@ settings:
       flush_fakeip_failed: "清理 FakeIP 缓存失败：%{error}"
       flush_dns_success: "已清理 DNS 缓存"
       flush_dns_failed: "清理 DNS 缓存失败：%{error}"
+  import_from_client: "从其他客户端导入"
   maintenance:
     local_backup:
       title: "本地加密备份与恢复"
@@ -792,15 +793,18 @@ settings:
       restore_confirm_title: "恢复本地加密备份？"
       restore_confirm_desc: "覆盖当前同步配置，保留本机设置。"
       restore_confirm_btn: "立即恢复"
-    cvr_import:
-      title: "从 Clash Verge Rev 导入"
-      open_btn: "导入…"
-      dir_label: "Clash Verge Rev 数据目录"
-      dir_placeholder: "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev"
+    client_import:
+      choose_client_btn: "选择客户端"
+      detected_badge: "已检测"
+      title: "从 %{client} 导入"
+      dir_label: "%{client} 数据目录"
       browse_btn: "选择目录…"
+      browse_dir_prompt: "选择 %{client} 数据目录"
+      browse_zip_btn: "选择备份…"
+      browse_zip_prompt: "选择 %{client} 备份压缩包（.zip）"
       scan_btn: "扫描"
       parts_title: "要导入的部分"
-      nothing: "这个目录中没有可导入的内容。"
+      nothing: "在这个位置中没有找到可从 %{client} 导入的内容。"
       notes_title: "注意事项"
       apply_btn: "备份并导入"
       report_title: "导入结果"
@@ -808,8 +812,8 @@ settings:
       applied: "已导入：%{parts}"
       failed: "%{part} 未导入：%{error}"
       backup_at: "备份位置：%{path}"
-      done_toast: "已从 Clash Verge Rev 导入"
-      partial_toast: "已从 Clash Verge Rev 导入，%{count} 个部分失败"
+      done_toast: "已从 %{client} 导入"
+      partial_toast: "已从 %{client} 导入，%{count} 个部分失败"
       part:
         profiles: "订阅"
         global_overrides: "全局 Merge 与脚本"
@@ -840,6 +844,9 @@ settings:
         unmapped_hotkey: "快捷键“%{entry}”在 Verve 中没有对应功能"
         settings_ignored: "未导入（Verve 中没有对应功能）：%{keys}"
         activate_failed: "无法启用导入的当前订阅：%{error}"
+        incompatible_script: "脚本“%{name}”不兼容，已跳过：%{reason}"
+        overrides_combined: "已将 %{count} 个覆写合并到“%{target}”的 Merge 配置"
+        partial_mapping: "部分映射提示：%{detail}"
     webdav:
       title: "WebDAV 云同步"
       configure_btn: "配置…"

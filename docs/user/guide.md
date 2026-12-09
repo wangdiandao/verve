@@ -59,7 +59,43 @@ Overrides change a profile without editing the downloaded file, so they survive 
 - **Network & Takeover**: mixed port, LAN access, IPv6, system proxy bypass list, TUN options and the privileged service.
 - **Kernel & Overrides**: the Mihomo binary, log level and delay tests, DNS, GeoData and the external controller.
 - **General & Appearance**: theme, language, **Auto Launch** at sign-in, **Silent Start** (start in the tray), global hotkeys.
-- **Data & Maintenance**: encrypted local backups, WebDAV sync, log retention, links to the data / logs / runtime folders, diagnostics export, update checks and resetting settings.
+- **Data & Maintenance**: encrypted local backups, WebDAV sync, [migrating from other Clash/Mihomo clients](#migration), log retention, links to the data / logs / runtime folders, diagnostics export, update checks and resetting settings.
+
+<a id="migration"></a>
+
+## Migrating from another client
+
+Verve can import profiles, overrides, DNS, network settings, and preferences from 9 Clash / Mihomo clients without modifying the source client's files:
+
+1. Open **Settings → Data & Maintenance → Import from Other Clients** and pick your client from the **Choose Client** dropdown on the right. Clients found at their default path show a **Detected** badge.
+2. Check the pre-filled path, use **Choose Folder...** for a custom or portable directory, or use **Choose Zip...** for a `.zip` backup archive (**FlClash** `backup.zip` and **Clash Mi** `*.backup.zip`).
+3. Review the detected parts (**Profiles**, **Global Overrides**, **DNS**, **Network**, **Preferences**) and any compatibility notes, uncheck anything you do not want, and apply.
+
+Before changing anything, Verve automatically backs up your current `settings.toml`, `profiles/`, and `overrides/` into `backups/import-<client>-<unix>/` inside Verve's data folder. Each selected part is applied independently, so a failure in one part never blocks the others.
+
+### Supported clients (Windows defaults)
+
+| Client | Default Windows path | Portable / backup support |
+| --- | --- | --- |
+| **Clash Verge Rev** | `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev` | Custom folder |
+| **Clash Party / Mihomo Party** | `%APPDATA%\mihomo-party` (also checks `%APPDATA%\Clash Party`) | Portable `<dir>\data` |
+| **Sparkle** | `%APPDATA%\sparkle` | Portable `<dir>\data` |
+| **Clash Nyanpasu** (v1 & v2) | `%APPDATA%\Clash Nyanpasu\config` (also checks `storage-location.yaml`, registry `AppDir`, and legacy `%USERPROFILE%\.config\clash-nyanpasu`) | Portable folder |
+| **Clash Verge** (original) | `%USERPROFILE%\.config\clash-verge` | Portable `<dir>\.config\clash-verge` |
+| **FlClash** (v0.8.x & v0.9.x+) | `%APPDATA%\com.follow\clash` | `backup.zip` archive |
+| **Clash for Windows** | `%USERPROFILE%\.config\clash` | Portable `<dir>\data` |
+| **Clash Mi** | `%APPDATA%\clashmi\clashmi` | Portable `<dir>\portable` or `*.backup.zip` |
+| **GUI.for.Clash** | `%LOCALAPPDATA%\GUI.for.Clash` | Portable `<dir>\data` |
+
+### What is migrated and known limitations
+
+- **Migrated**: Remote and local profiles (skipping duplicates already in Verve), compatible YAML Merge overrides and `function main(config)` JavaScript scripts (converting client rule/sequence enhancements and combining multiple YAML overrides where needed), DNS override settings, network settings (`mixed-port` if not already in use, `allow-lan`, `ipv6`, system proxy bypass & guard, TUN parameters), and preferences (theme, language, accent color, hotkeys, log level, `unified-delay`, auto-close connections, latency test defaults).
+- **Switches are never imported**: System Proxy, TUN, and Auto Launch remain off until you turn them on in Verve.
+- **AGE-encrypted profiles**: Profiles or overrides encrypted with AGE (Clash Party, Sparkle, FlClash, Clash Mi) remain encrypted on disk and are skipped with a note.
+- **Incompatible scripts**: Clash Nyanpasu **Lua** scripts, Clash for Windows **JS Mixin / Parsers** (`module.exports.parse`), GUI.for.Clash **`onGenerate` / `onSubscribe` scripts** (and plugins), and Sparkle scripts relying on non-standard globals (`fetch`, `yaml`, `Buffer`, `b64d`/`b64e`) cannot run in Verve's sandboxed `function main(config)` runtime and are skipped or flagged.
+- **Clash for Windows**: GUI TUN dialog settings and Mixin/TUN toggles live in Chromium LevelDB (`%APPDATA%\clash_win`), not YAML, so TUN and DNS are only imported when present in `config.yaml` or YAML Mixin; CFW parser `commands` / `key-orders` DSL and 3-way diff (`*.base.yml` / `*.change.yml`) auto-merge have no direct Verve equivalent.
+- **GUI.for.Clash**: `subscribes/*.yaml` stores proxy nodes only (without `proxy-groups` or `rules`), so HTTP subscriptions are imported as remote profiles and refreshed from their URLs right after import; GUI-composed groups/rules (`proxyGroupsConfig` / `rulesConfig` / `rulesets.yaml`) and `priority: gui` mixins cannot be migrated losslessly.
+- **Other client-specific features**: `tun.stack: mips` keeps Verve's current stack (`system` / `gvisor` / `mixed`); FlClash `custom` SQLite-composed profiles and Nyanpasu v2 `composition` profiles have no single standalone YAML; WebDAV credentials, PAC scripts, tray preferences, and client plugins/diversion templates are ignored and listed in the scan notes.
 
 <a id="files-and-logs"></a>
 

@@ -7,8 +7,8 @@ use tokio::sync::oneshot;
 use verve_config::WebDavConfig;
 use verve_sync::BackupMeta;
 
+use crate::client_import::{ClientImportPart, ClientImportPlan, ClientImportReport, ImportClient};
 use crate::commands::{AppCommand, AppDirectories, CommandBus};
-use crate::cvr_import::{CvrImportPart, CvrImportPlan, CvrImportReport};
 use crate::diagnostics::DiagnosticPreview;
 use crate::error::CoreError;
 use crate::updater::UpdateCheckResult;
@@ -81,23 +81,26 @@ pub enum MaintenanceCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
-    /// Reads a Clash Verge Rev data directory into a read-only [`CvrImportPlan`] without writing
-    /// anything.
-    PlanCvrImport {
-        /// CVR data directory; `None` uses CVR's default location for the current user.
+    /// Reads an external client's data directory (or supported `.zip` backup archive) into a
+    /// read-only [`ClientImportPlan`] without writing anything.
+    PlanClientImport {
+        /// External client format to parse.
+        client: ImportClient,
+        /// Source data directory or `.zip` backup archive; `None` uses `client`'s default
+        /// location for the current user.
         dir: Option<PathBuf>,
         /// Optional reply channel receiving the plan.
-        reply: Option<oneshot::Sender<Result<CvrImportPlan, CoreError>>>,
+        reply: Option<oneshot::Sender<Result<ClientImportPlan, CoreError>>>,
     },
-    /// Backs up Verve's data, then applies the selected parts of a [`CvrImportPlan`]
+    /// Backs up Verve's data, then applies the selected parts of a [`ClientImportPlan`]
     /// independently through the regular profile, override, DNS, network, and settings handlers.
-    ApplyCvrImport {
-        /// Plan returned by [`MaintenanceCommand::PlanCvrImport`].
-        plan: Box<CvrImportPlan>,
+    ApplyClientImport {
+        /// Plan returned by [`MaintenanceCommand::PlanClientImport`].
+        plan: Box<ClientImportPlan>,
         /// Parts to apply.
-        parts: BTreeSet<CvrImportPart>,
-        /// Optional reply channel receiving the [`CvrImportReport`].
-        reply: Option<oneshot::Sender<Result<CvrImportReport, CoreError>>>,
+        parts: BTreeSet<ClientImportPart>,
+        /// Optional reply channel receiving the [`ClientImportReport`].
+        reply: Option<oneshot::Sender<Result<ClientImportReport, CoreError>>>,
     },
     /// Returns managed application directory paths (`data`, `logs`, `runtime`, `profiles`, etc.).
     GetAppDirectories {
@@ -164,11 +167,16 @@ impl CommandBus {
         .await
     }
 
-    /// Reads a Clash Verge Rev data directory (default location when `dir` is `None`) into a
-    /// read-only import plan.
-    pub async fn plan_cvr_import(&self, dir: Option<PathBuf>) -> Result<CvrImportPlan, CoreError> {
+    /// Reads an external client's data directory or backup archive (`client`'s default location
+    /// when `dir` is `None`) into a read-only import plan.
+    pub async fn plan_client_import(
+        &self,
+        client: ImportClient,
+        dir: Option<PathBuf>,
+    ) -> Result<ClientImportPlan, CoreError> {
         self.call(|reply| {
-            AppCommand::Maintenance(MaintenanceCommand::PlanCvrImport {
+            AppCommand::Maintenance(MaintenanceCommand::PlanClientImport {
+                client,
                 dir,
                 reply: Some(reply),
             })
@@ -176,14 +184,14 @@ impl CommandBus {
         .await
     }
 
-    /// Backs up Verve's data and applies the selected `parts` of a Clash Verge Rev import plan.
-    pub async fn apply_cvr_import(
+    /// Backs up Verve's data and applies the selected `parts` of a client import plan.
+    pub async fn apply_client_import(
         &self,
-        plan: CvrImportPlan,
-        parts: BTreeSet<CvrImportPart>,
-    ) -> Result<CvrImportReport, CoreError> {
+        plan: ClientImportPlan,
+        parts: BTreeSet<ClientImportPart>,
+    ) -> Result<ClientImportReport, CoreError> {
         self.call(|reply| {
-            AppCommand::Maintenance(MaintenanceCommand::ApplyCvrImport {
+            AppCommand::Maintenance(MaintenanceCommand::ApplyClientImport {
                 plan: Box::new(plan),
                 parts,
                 reply: Some(reply),

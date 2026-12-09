@@ -1,23 +1,28 @@
-//! Scoped side sheet importing data from Clash Verge Rev: scans CVR's data directory into a
-//! read-only plan, lets the user pick independent parts, backs up Verve's data, and applies.
+//! Scoped side sheet importing data from external Clash/Mihomo clients: scans a client's data
+//! directory (or supported `.zip` backup archive) into a read-only plan, lets the user pick
+//! independent parts, backs up Verve's data, and applies.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use gpui::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    Anchor, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, Scrollbar, SemanticTone, Switch, Text, TextFieldState};
+use gpui_material::theme::{ColorRole, CornerRole, Density};
+use gpui_material::{
+    Button, ControlSize, Menu, MenuItem, MenuItemStyle, Scrollbar, SemanticTone, Switch, Text,
+    TextFieldState, ThemeScope, material_theme,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::config::ProfileSource;
 use verve_core::{
-    CvrImportNote, CvrImportPart, CvrImportPlan, CvrImportReport, default_cvr_data_dir,
+    ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ImportClient,
 };
 use verve_ui_kit::{
     EditorialHeader, EmptyCanvas, MorphLoader, SegmentedGroup, SegmentedRow, SheetBody,
-    SheetFooter, TonalPill, TonalPillTone, theme_tokens,
+    SheetFooter, TonalPill, TonalPillTone, editorial_menu_style, theme_tokens,
 };
 
 use super::validators::open_path_or_url_in_os;
@@ -28,39 +33,44 @@ use crate::bridge::CommandDispatcher;
 use crate::shell::SideSheetSpec;
 use crate::shell::nav::symbol_icon;
 
-/// Side sheet for importing profiles, overrides, DNS, and settings from Clash Verge Rev.
-pub struct CvrImportSheet {
+/// Side sheet for importing profiles, overrides, DNS, and settings from an external client.
+pub struct ClientImportSheet {
+    client: ImportClient,
     commands: CommandDispatcher,
     dir_input: Entity<TextFieldState>,
-    plan: Option<CvrImportPlan>,
-    selected: BTreeSet<CvrImportPart>,
+    plan: Option<ClientImportPlan>,
+    selected: BTreeSet<ClientImportPart>,
     scanning: bool,
     /// Incremented per scan so a slower, older scan never overwrites a newer result.
     scan_generation: u64,
     applying: bool,
     error: Option<String>,
-    report: Option<CvrImportReport>,
+    report: Option<ClientImportReport>,
     scroll: ScrollHandle,
 }
 
-impl CvrImportSheet {
-    /// Creates the sheet pre-filled with CVR's default data directory.
+impl ClientImportSheet {
+    /// Creates the sheet for `client` pre-filled with its default data directory.
     ///
-    /// Nothing is read until the user presses Scan (or picks a folder).
-    pub fn new(commands: CommandDispatcher, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let default_dir = default_cvr_data_dir();
-        let initial = default_dir
-            .as_ref()
+    /// Nothing is read until the user presses Scan (or picks a folder / backup archive).
+    pub fn new(
+        client: ImportClient,
+        commands: CommandDispatcher,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial = client
+            .default_data_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let placeholder = client.default_path_hint().to_owned();
         let dir_input = cx.new(|cx| {
             TextFieldState::new(window, cx)
                 .default_value(initial)
-                .placeholder(
-                    rust_i18n::t!("settings.maintenance.cvr_import.dir_placeholder").into_owned(),
-                )
+                .placeholder(placeholder)
         });
         Self {
+            client,
             commands,
             dir_input,
             plan: None,
@@ -74,18 +84,23 @@ impl CvrImportSheet {
         }
     }
 
+    /// External client this sheet is configured to import from.
+    pub const fn client(&self) -> ImportClient {
+        self.client
+    }
+
     /// Plan read by the last scan, if any.
-    pub fn plan(&self) -> Option<&CvrImportPlan> {
+    pub fn plan(&self) -> Option<&ClientImportPlan> {
         self.plan.as_ref()
     }
 
     /// Parts currently selected for import.
-    pub fn selected_parts(&self) -> &BTreeSet<CvrImportPart> {
+    pub fn selected_parts(&self) -> &BTreeSet<ClientImportPart> {
         &self.selected
     }
 
     /// Report of the last import, if any.
-    pub fn report(&self) -> Option<&CvrImportReport> {
+    pub fn report(&self) -> Option<&ClientImportReport> {
         self.report.as_ref()
     }
 
@@ -94,7 +109,7 @@ impl CvrImportSheet {
         self.error.as_deref()
     }
 
-    /// Replaces the directory field (used by tests and the folder picker).
+    /// Replaces the source path field (used by tests and the folder / archive pickers).
     pub fn set_dir(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
         let value = dir.to_owned();
         self.dir_input.update(cx, |state, cx| {
@@ -105,7 +120,7 @@ impl CvrImportSheet {
     /// Selects or deselects one part.
     pub fn set_part_selected(
         &mut self,
-        part: CvrImportPart,
+        part: ClientImportPart,
         selected: bool,
         cx: &mut Context<Self>,
     ) {
@@ -122,7 +137,7 @@ impl CvrImportSheet {
         (!raw.is_empty()).then(|| PathBuf::from(raw))
     }
 
-    /// Reads the directory in the field into a read-only plan.
+    /// Reads the directory or archive in the field into a read-only plan.
     pub fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.scanning = true;
         self.error = None;
@@ -130,12 +145,13 @@ impl CvrImportSheet {
         self.scan_generation += 1;
         let generation = self.scan_generation;
         cx.notify();
+        let client = self.client;
         let dir = self.dir(cx);
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let res = commands.request_plan_cvr_import(dir).await;
+                let res = commands.request_plan_client_import(client, dir).await;
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         if generation != this.scan_generation {
@@ -176,18 +192,23 @@ impl CvrImportSheet {
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
-                let res = commands.request_apply_cvr_import(plan, parts).await;
+                let res = commands.request_apply_client_import(plan, parts).await;
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.applying = false;
                         match res {
                             Ok(report) => {
+                                let client_name = report.client.display_name();
                                 let message = if report.failed.is_empty() {
-                                    rust_i18n::t!("settings.maintenance.cvr_import.done_toast")
-                                        .into_owned()
+                                    rust_i18n::t!(
+                                        "settings.maintenance.client_import.done_toast",
+                                        client = client_name
+                                    )
+                                    .into_owned()
                                 } else {
                                     rust_i18n::t!(
-                                        "settings.maintenance.cvr_import.partial_toast",
+                                        "settings.maintenance.client_import.partial_toast",
+                                        client = client_name,
                                         count = report.failed.len()
                                     )
                                     .into_owned()
@@ -207,11 +228,17 @@ impl CvrImportSheet {
     }
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt: SharedString = rust_i18n::t!(
+            "settings.maintenance.client_import.browse_dir_prompt",
+            client = self.client.display_name()
+        )
+        .into_owned()
+        .into();
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: None,
+            prompt: Some(prompt),
         });
         let weak = cx.weak_entity();
         window
@@ -232,7 +259,39 @@ impl CvrImportSheet {
             .detach();
     }
 
-    fn render_parts(&self, plan: &CvrImportPlan, cx: &mut Context<Self>) -> SegmentedGroup {
+    fn browse_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt: SharedString = rust_i18n::t!(
+            "settings.maintenance.client_import.browse_zip_prompt",
+            client = self.client.display_name()
+        )
+        .into_owned()
+        .into();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt),
+        });
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(paths))) = receiver.await else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_dir(&path.to_string_lossy(), window, cx);
+                        this.scan(window, cx);
+                    });
+                });
+            })
+            .detach();
+    }
+
+    fn render_parts(&self, plan: &ClientImportPlan, cx: &mut Context<Self>) -> SegmentedGroup {
         let mut group = SegmentedGroup::new();
         for part in plan.available_parts() {
             let weak = cx.weak_entity();
@@ -240,7 +299,7 @@ impl CvrImportSheet {
             let summary = part_summary(plan, part);
             let checked = self.selected.contains(&part);
             let sw = Switch::new(
-                format!("cvr-import-part-{}", part_id(part)),
+                format!("client-import-part-{}", part_id(part)),
                 label.clone(),
                 checked,
             )
@@ -289,7 +348,11 @@ impl CvrImportSheet {
         group
     }
 
-    fn render_report(&self, report: &CvrImportReport, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_report(
+        &self,
+        report: &ClientImportReport,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let applied = report
             .applied
             .iter()
@@ -301,8 +364,8 @@ impl CvrImportSheet {
             let commands = self.commands.clone();
             let backup = backup.clone();
             Button::tonal(
-                "cvr-import-open-backup",
-                rust_i18n::t!("settings.maintenance.cvr_import.open_backup_btn").into_owned(),
+                "client-import-open-backup",
+                rust_i18n::t!("settings.maintenance.client_import.open_backup_btn").into_owned(),
             )
             .size(ControlSize::Small)
             .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
@@ -318,9 +381,9 @@ impl CvrImportSheet {
             group = group.row(
                 SegmentedRow::new().child(
                     tonal_banner(
-                        "cvr-import-applied",
+                        "client-import-applied",
                         rust_i18n::t!(
-                            "settings.maintenance.cvr_import.applied",
+                            "settings.maintenance.client_import.applied",
                             parts = applied.as_str()
                         )
                         .into_owned(),
@@ -334,9 +397,9 @@ impl CvrImportSheet {
             group = group.row(
                 SegmentedRow::new().child(
                     tonal_banner(
-                        format!("cvr-import-failed-{idx}"),
+                        format!("client-import-failed-{idx}"),
                         rust_i18n::t!(
-                            "settings.maintenance.cvr_import.failed",
+                            "settings.maintenance.client_import.failed",
                             part = part_label(*part),
                             error = error.as_str()
                         )
@@ -351,7 +414,7 @@ impl CvrImportSheet {
             SegmentedRow::new().child(
                 Text::body_small(
                     rust_i18n::t!(
-                        "settings.maintenance.cvr_import.backup_at",
+                        "settings.maintenance.client_import.backup_at",
                         path = backup.as_str()
                     )
                     .into_owned(),
@@ -367,32 +430,41 @@ impl CvrImportSheet {
             .flex_col()
             .gap(px(12.0))
             .child(settings_section(
-                rust_i18n::t!("settings.maintenance.cvr_import.report_title").into_owned(),
+                rust_i18n::t!("settings.maintenance.client_import.report_title").into_owned(),
                 Some(open_backup.into_any_element()),
                 group,
             ));
 
         if !report.notes.is_empty() {
-            col = col.child(render_notes("cvr-import-report-notes", &report.notes, cx));
+            col = col.child(render_notes(
+                "client-import-report-notes",
+                &report.notes,
+                cx,
+            ));
         }
         col
     }
 }
 
-impl Render for CvrImportSheet {
+impl Render for ClientImportSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
+        let client_name = self.client.display_name();
         let dir_field = editorial_text_field(
-            "cvr-import-dir",
-            rust_i18n::t!("settings.maintenance.cvr_import.dir_label").into_owned(),
+            "client-import-dir",
+            rust_i18n::t!(
+                "settings.maintenance.client_import.dir_label",
+                client = client_name
+            )
+            .into_owned(),
             &self.dir_input,
             &tokens,
         );
 
         let browse_view = cx.weak_entity();
         let browse_btn = Button::tonal(
-            "cvr-import-browse",
-            rust_i18n::t!("settings.maintenance.cvr_import.browse_btn").into_owned(),
+            "client-import-browse",
+            rust_i18n::t!("settings.maintenance.client_import.browse_btn").into_owned(),
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::FOLDER_OPEN))
@@ -401,13 +473,27 @@ impl Render for CvrImportSheet {
             let _ = browse_view.update(cx, |this, cx| this.browse(window, cx));
         });
 
+        let browse_zip_btn = self.client.accepts_zip_archive().then(|| {
+            let zip_view = cx.weak_entity();
+            Button::tonal(
+                "client-import-browse-zip",
+                rust_i18n::t!("settings.maintenance.client_import.browse_zip_btn").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .leading_icon(symbol_icon(Symbol::UPLOAD_FILE))
+            .disabled(self.applying)
+            .on_activate(move |window, cx| {
+                let _ = zip_view.update(cx, |this, cx| this.browse_zip(window, cx));
+            })
+        });
+
         let scan_view = cx.weak_entity();
-        let scan_label = rust_i18n::t!("settings.maintenance.cvr_import.scan_btn").into_owned();
+        let scan_label = rust_i18n::t!("settings.maintenance.client_import.scan_btn").into_owned();
         let scan_busy = self.scanning;
-        let scan_btn = Button::filled("cvr-import-scan", scan_label.clone())
+        let scan_btn = Button::filled("client-import-scan", scan_label.clone())
             .size(ControlSize::Small)
             .leading_icon(if scan_busy {
-                MorphLoader::new("cvr-import-scan-loader", scan_label)
+                MorphLoader::new("client-import-scan-loader", scan_label)
                     .size(px(16.0))
                     .color(tokens.on_primary)
                     .into_any_element()
@@ -432,6 +518,7 @@ impl Render for CvrImportSheet {
                         .justify_end()
                         .gap(px(8.0))
                         .child(browse_btn)
+                        .when_some(browse_zip_btn, |row, btn| row.child(btn))
                         .child(scan_btn),
                 ),
             );
@@ -440,7 +527,7 @@ impl Render for CvrImportSheet {
 
         if let Some(error) = self.error.clone() {
             body = body.child(
-                tonal_banner("cvr-import-error", error, SemanticTone::Danger)
+                tonal_banner("client-import-error", error, SemanticTone::Danger)
                     .icon(symbol_icon(Symbol::ERROR)),
             );
         }
@@ -449,13 +536,17 @@ impl Render for CvrImportSheet {
             if plan.available_parts().is_empty() {
                 body = body.child(
                     EmptyCanvas::new(
-                        rust_i18n::t!("settings.maintenance.cvr_import.nothing").into_owned(),
+                        rust_i18n::t!(
+                            "settings.maintenance.client_import.nothing",
+                            client = client_name
+                        )
+                        .into_owned(),
                     )
                     .icon(symbol_icon(Symbol::FOLDER_OPEN).size(px(28.0))),
                 );
             } else {
                 body = body.child(settings_section(
-                    rust_i18n::t!("settings.maintenance.cvr_import.parts_title").into_owned(),
+                    rust_i18n::t!("settings.maintenance.client_import.parts_title").into_owned(),
                     Some(
                         TonalPill::new(format!(
                             "{}/{}",
@@ -469,7 +560,7 @@ impl Render for CvrImportSheet {
                 ));
             }
             if !plan.notes.is_empty() {
-                body = body.child(render_notes("cvr-import-plan-notes", &plan.notes, cx));
+                body = body.child(render_notes("client-import-plan-notes", &plan.notes, cx));
             }
         }
 
@@ -478,12 +569,13 @@ impl Render for CvrImportSheet {
         }
 
         let apply_view = cx.weak_entity();
-        let apply_label = rust_i18n::t!("settings.maintenance.cvr_import.apply_btn").into_owned();
+        let apply_label =
+            rust_i18n::t!("settings.maintenance.client_import.apply_btn").into_owned();
         let apply_busy = self.applying;
-        let apply_btn = Button::filled("cvr-import-apply", apply_label.clone())
+        let apply_btn = Button::filled("client-import-apply", apply_label.clone())
             .size(ControlSize::Small)
             .leading_icon(if apply_busy {
-                MorphLoader::new("cvr-import-apply-loader", apply_label)
+                MorphLoader::new("client-import-apply-loader", apply_label)
                     .size(px(16.0))
                     .color(tokens.on_primary)
                     .into_any_element()
@@ -496,7 +588,7 @@ impl Render for CvrImportSheet {
             });
 
         div()
-            .id("settings-cvr-import-sheet")
+            .id("settings-client-import-sheet")
             .size_full()
             .flex()
             .flex_col()
@@ -509,13 +601,13 @@ impl Render for CvrImportSheet {
                     .w_full()
                     .child(
                         div()
-                            .id("cvr-import-scroll")
+                            .id("client-import-scroll")
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .child(body),
                     )
-                    .child(Scrollbar::vertical("cvr-import-scrollbar", &self.scroll)),
+                    .child(Scrollbar::vertical("client-import-scrollbar", &self.scroll)),
             )
             .child(SheetFooter::new().child(apply_btn))
     }
@@ -523,8 +615,8 @@ impl Render for CvrImportSheet {
 
 fn render_notes(
     id: &'static str,
-    notes: &[CvrImportNote],
-    _cx: &mut Context<CvrImportSheet>,
+    notes: &[ClientImportNote],
+    _cx: &mut Context<ClientImportSheet>,
 ) -> impl IntoElement {
     let group = SegmentedGroup::new().rows(notes.iter().map(|note| {
         SegmentedRow::new().padding_y(px(10.0)).child(
@@ -543,7 +635,7 @@ fn render_notes(
         .child(
             div().px(px(4.0)).child(
                 EditorialHeader::new(
-                    rust_i18n::t!("settings.maintenance.cvr_import.notes_title").into_owned(),
+                    rust_i18n::t!("settings.maintenance.client_import.notes_title").into_owned(),
                 )
                 .section(),
             ),
@@ -551,32 +643,34 @@ fn render_notes(
         .child(group)
 }
 
-fn part_id(part: CvrImportPart) -> &'static str {
+fn part_id(part: ClientImportPart) -> &'static str {
     match part {
-        CvrImportPart::Profiles => "profiles",
-        CvrImportPart::GlobalOverrides => "global-overrides",
-        CvrImportPart::Dns => "dns",
-        CvrImportPart::Network => "network",
-        CvrImportPart::Preferences => "preferences",
+        ClientImportPart::Profiles => "profiles",
+        ClientImportPart::GlobalOverrides => "global-overrides",
+        ClientImportPart::Dns => "dns",
+        ClientImportPart::Network => "network",
+        ClientImportPart::Preferences => "preferences",
     }
 }
 
 /// Localized name of an import part.
-pub fn part_label(part: CvrImportPart) -> String {
+pub fn part_label(part: ClientImportPart) -> String {
     let key = match part {
-        CvrImportPart::Profiles => "settings.maintenance.cvr_import.part.profiles",
-        CvrImportPart::GlobalOverrides => "settings.maintenance.cvr_import.part.global_overrides",
-        CvrImportPart::Dns => "settings.maintenance.cvr_import.part.dns",
-        CvrImportPart::Network => "settings.maintenance.cvr_import.part.network",
-        CvrImportPart::Preferences => "settings.maintenance.cvr_import.part.preferences",
+        ClientImportPart::Profiles => "settings.maintenance.client_import.part.profiles",
+        ClientImportPart::GlobalOverrides => {
+            "settings.maintenance.client_import.part.global_overrides"
+        }
+        ClientImportPart::Dns => "settings.maintenance.client_import.part.dns",
+        ClientImportPart::Network => "settings.maintenance.client_import.part.network",
+        ClientImportPart::Preferences => "settings.maintenance.client_import.part.preferences",
     };
     rust_i18n::t!(key).into_owned()
 }
 
 /// One-line localized summary of what a part would import.
-pub fn part_summary(plan: &CvrImportPlan, part: CvrImportPart) -> String {
+pub fn part_summary(plan: &ClientImportPlan, part: ClientImportPart) -> String {
     match part {
-        CvrImportPart::Profiles => {
+        ClientImportPart::Profiles => {
             let remote = plan
                 .profiles
                 .iter()
@@ -589,69 +683,71 @@ pub fn part_summary(plan: &CvrImportPlan, part: CvrImportPart) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             rust_i18n::t!(
-                "settings.maintenance.cvr_import.summary.profiles",
+                "settings.maintenance.client_import.summary.profiles",
                 remote = remote,
                 local = plan.profiles.len() - remote,
                 names = names.as_str()
             )
             .into_owned()
         }
-        CvrImportPart::GlobalOverrides => {
+        ClientImportPart::GlobalOverrides => {
             let mut items = Vec::new();
             if plan.global_merge.is_some() {
                 items.push(
-                    rust_i18n::t!("settings.maintenance.cvr_import.summary.global_merge")
+                    rust_i18n::t!("settings.maintenance.client_import.summary.global_merge")
                         .into_owned(),
                 );
             }
             if plan.global_script.is_some() {
                 items.push(
-                    rust_i18n::t!("settings.maintenance.cvr_import.summary.global_script")
+                    rust_i18n::t!("settings.maintenance.client_import.summary.global_script")
                         .into_owned(),
                 );
             }
             items.join(" + ")
         }
-        CvrImportPart::Dns => {
+        ClientImportPart::Dns => {
             let enabled = plan.dns.as_ref().is_some_and(|dns| dns.enabled);
             if enabled {
-                rust_i18n::t!("settings.maintenance.cvr_import.summary.dns_on").into_owned()
+                rust_i18n::t!("settings.maintenance.client_import.summary.dns_on").into_owned()
             } else {
-                rust_i18n::t!("settings.maintenance.cvr_import.summary.dns_off").into_owned()
+                rust_i18n::t!("settings.maintenance.client_import.summary.dns_off").into_owned()
             }
         }
-        CvrImportPart::Network => plan.network.as_ref().map_or_else(String::new, |net| {
+        ClientImportPart::Network => plan.network.as_ref().map_or_else(String::new, |net| {
             rust_i18n::t!(
-                "settings.maintenance.cvr_import.summary.network",
+                "settings.maintenance.client_import.summary.network",
                 port = net.mixed_port,
                 stack = net.tun.stack.as_str(),
                 bypass = net.system_proxy_bypass.len()
             )
             .into_owned()
         }),
-        CvrImportPart::Preferences => {
+        ClientImportPart::Preferences => {
             let Some(prefs) = plan.preferences.as_ref() else {
                 return String::new();
             };
             let mut items = Vec::new();
             if prefs.theme_mode.is_some() || prefs.theme_seed_color.is_some() {
                 items.push(
-                    rust_i18n::t!("settings.maintenance.cvr_import.summary.theme").into_owned(),
+                    rust_i18n::t!("settings.maintenance.client_import.summary.theme").into_owned(),
                 );
             }
             if prefs.locale.is_some() {
                 items.push(
-                    rust_i18n::t!("settings.maintenance.cvr_import.summary.language").into_owned(),
+                    rust_i18n::t!("settings.maintenance.client_import.summary.language")
+                        .into_owned(),
                 );
             }
             if prefs.hotkeys.is_some() {
                 items.push(
-                    rust_i18n::t!("settings.maintenance.cvr_import.summary.hotkeys").into_owned(),
+                    rust_i18n::t!("settings.maintenance.client_import.summary.hotkeys")
+                        .into_owned(),
                 );
             }
             if prefs.kernel.is_some() {
                 items.push(
-                    rust_i18n::t!("settings.maintenance.cvr_import.summary.kernel").into_owned(),
+                    rust_i18n::t!("settings.maintenance.client_import.summary.kernel").into_owned(),
                 );
             }
             items.join(" · ")
@@ -660,83 +756,171 @@ pub fn part_summary(plan: &CvrImportPlan, part: CvrImportPart) -> String {
 }
 
 /// Localized text of an import note.
-pub fn note_text(note: &CvrImportNote) -> String {
-    let key = |k: &str| format!("settings.maintenance.cvr_import.note.{k}");
+pub fn note_text(note: &ClientImportNote) -> String {
+    let key = |k: &str| format!("settings.maintenance.client_import.note.{k}");
     match note {
-        CvrImportNote::UnreadableFile { file, error } => {
+        ClientImportNote::UnreadableFile { file, error } => {
             rust_i18n::t!(
                 key("unreadable"),
                 file = file.as_str(),
                 error = error.as_str()
             )
         }
-        CvrImportNote::Unparsable { file, error } => {
+        ClientImportNote::Unparsable { file, error } => {
             rust_i18n::t!(
                 key("unparsable"),
                 file = file.as_str(),
                 error = error.as_str()
             )
         }
-        CvrImportNote::LocalProfileSkipped { name } => {
+        ClientImportNote::LocalProfileSkipped { name } => {
             rust_i18n::t!(key("local_skipped"), name = name.as_str())
         }
-        CvrImportNote::RemoteProfileNeedsRefresh { name } => {
+        ClientImportNote::RemoteProfileNeedsRefresh { name } => {
             rust_i18n::t!(key("needs_refresh"), name = name.as_str())
         }
-        CvrImportNote::ProfileAlreadyPresent { name } => {
+        ClientImportNote::ProfileAlreadyPresent { name } => {
             rust_i18n::t!(key("already_present"), name = name.as_str())
         }
-        CvrImportNote::SequencesConverted { name } => {
+        ClientImportNote::SequencesConverted { name } => {
             rust_i18n::t!(key("sequences_converted"), name = name.as_str())
         }
-        CvrImportNote::PortKept { port, kept } => {
+        ClientImportNote::PortKept { port, kept } => {
             rust_i18n::t!(key("port_kept"), port = port, kept = kept)
         }
-        CvrImportNote::SwitchesSkipped => rust_i18n::t!(key("switches_skipped")),
-        CvrImportNote::UnknownLanguage(language) => {
+        ClientImportNote::SwitchesSkipped => rust_i18n::t!(key("switches_skipped")),
+        ClientImportNote::UnknownLanguage(language) => {
             rust_i18n::t!(key("unknown_language"), language = language.as_str())
         }
-        CvrImportNote::UnmappedHotkey(entry) => {
+        ClientImportNote::UnmappedHotkey(entry) => {
             rust_i18n::t!(key("unmapped_hotkey"), entry = entry.as_str())
         }
-        CvrImportNote::SettingsIgnored(keys) => {
+        ClientImportNote::SettingsIgnored(keys) => {
             rust_i18n::t!(key("settings_ignored"), keys = keys.join(", ").as_str())
         }
-        CvrImportNote::ActivateFailed(error) => {
+        ClientImportNote::ActivateFailed(error) => {
             rust_i18n::t!(key("activate_failed"), error = error.as_str())
+        }
+        ClientImportNote::IncompatibleScript { name, reason } => {
+            rust_i18n::t!(
+                key("incompatible_script"),
+                name = name.as_str(),
+                reason = reason.as_str()
+            )
+        }
+        ClientImportNote::OverridesCombined { target, count } => {
+            rust_i18n::t!(
+                key("overrides_combined"),
+                target = target.as_str(),
+                count = count
+            )
+        }
+        ClientImportNote::PartialMapping { detail } => {
+            rust_i18n::t!(key("partial_mapping"), detail = detail.as_str())
         }
     }
     .into_owned()
 }
 
 impl SettingsView {
-    /// Opens the scoped `520px` [`CvrImportSheet`].
-    pub fn open_cvr_import_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the scoped `520px` [`ClientImportSheet`] for `client`.
+    ///
+    /// Automatically kicks off an initial scan when `client`'s default data directory is detected
+    /// on disk.
+    pub fn open_client_import_sheet(
+        &self,
+        client: ImportClient,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ClientImportSheet> {
         let commands = self.commands.clone();
-        let sheet = cx.new(|cx| CvrImportSheet::new(commands, window, cx));
+        let sheet = cx.new(|cx| ClientImportSheet::new(client, commands, window, cx));
+        if client.detect_default_dir().is_some() {
+            sheet.update(cx, |this, cx| this.scan(window, cx));
+        }
         let spec = SideSheetSpec::new(
-            rust_i18n::t!("settings.maintenance.cvr_import.title").into_owned(),
-            sheet.into(),
+            rust_i18n::t!(
+                "settings.maintenance.client_import.title",
+                client = client.display_name()
+            )
+            .into_owned(),
+            sheet.clone().into(),
         )
         .width(px(520.0));
         self.shell.open_sheet(spec, window, cx);
+        sheet
     }
 
-    pub(super) fn render_cvr_import_row(&self, cx: &mut Context<Self>) -> SegmentedRow {
+    pub(super) fn render_client_import_row(&self, cx: &mut Context<Self>) -> SegmentedRow {
         let view = cx.weak_entity();
-        let open_btn = Button::tonal(
-            "settings-cvr-import-open",
-            rust_i18n::t!("settings.maintenance.cvr_import.open_btn").into_owned(),
+        let outer_density = material_theme(cx).layout.density;
+        let trigger = ThemeScope::new(
+            Button::tonal(
+                "settings-client-import-trigger",
+                rust_i18n::t!("settings.maintenance.client_import.choose_client_btn").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .leading_icon(symbol_icon(Symbol::MOVE_TO_INBOX))
+            .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
         )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::MOVE_TO_INBOX))
-        .on_activate(move |window, cx| {
-            let _ = view.update(cx, |this, cx| this.open_cvr_import_sheet(window, cx));
-        });
+        .density(outer_density);
+
+        // `gpui_material::Menu` caps its scroll viewport at `min(viewport_h * 0.7, 420px)`.
+        // Rendering the 9-client list under `Density::Compact` (44px rows + 12px editorial
+        // surface padding = 408px) keeps all 9 items and the rounded bottom corners unclipped
+        // on standard desktop windows while still scrolling cleanly on very short viewports.
+        let item_style = MenuItemStyle {
+            shape: Some(CornerRole::Medium.shape()),
+            ..Default::default()
+        };
+        let menu = ThemeScope::new(
+            Menu::new_with(
+                "settings-client-import-menu",
+                trigger,
+                move |_window, _cx| {
+                    let detected_label: SharedString =
+                        rust_i18n::t!("settings.maintenance.client_import.detected_badge")
+                            .into_owned()
+                            .into();
+                    ImportClient::ALL
+                        .into_iter()
+                        .map(|client| {
+                            let view = view.clone();
+                            let detected = client.detect_default_dir().is_some();
+                            let item = MenuItem::new(
+                                format!("settings-client-import-{}", client.id()),
+                                client.display_name(),
+                            )
+                            .appearance(item_style)
+                            .on_activate(move |window, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    let _ = this.open_client_import_sheet(client, window, cx);
+                                });
+                            });
+                            if detected {
+                                let badge_label = detected_label.clone();
+                                item.trailing(move || {
+                                    div().flex_none().child(
+                                        TonalPill::new(badge_label.clone())
+                                            .tone(TonalPillTone::Primary),
+                                    )
+                                })
+                            } else {
+                                item
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+            .anchor(Anchor::TopRight)
+            .appearance(editorial_menu_style()),
+        )
+        .density(Density::Compact);
+
         setting_action_row(
-            rust_i18n::t!("settings.maintenance.cvr_import.title").into_owned(),
+            rust_i18n::t!("settings.import_from_client").into_owned(),
             None,
-            open_btn,
+            menu,
         )
     }
 }

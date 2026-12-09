@@ -1,4 +1,4 @@
-//! Applies a Clash Verge Rev [`CvrImportPlan`] part by part after backing up Verve's data.
+//! Applies a [`ClientImportPlan`] part by part after backing up Verve's data.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -6,23 +6,26 @@ use std::path::{Path, PathBuf};
 use verve_config::{ConfigManager, ProfileEntry, ProfileSource, ProfileUsage};
 use verve_kernel::ProxyKernel;
 
-use crate::coordinator::{AppCoordinator, now_unix_secs};
-use crate::cvr_import::{
-    CvrImportNote, CvrImportPart, CvrImportPlan, CvrImportReport, CvrNetworkPlan,
-    CvrPreferencesPlan, MISSING_REMOTE_PLACEHOLDER_YAML, default_cvr_data_dir,
-    read_cvr_import_plan,
+use crate::client_import::{
+    ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ClientNetworkPlan,
+    ClientPreferencesPlan, ImportClient, MISSING_REMOTE_PLACEHOLDER_YAML, read_client_import_plan,
 };
+use crate::coordinator::{AppCoordinator, now_unix_secs};
 use crate::error::CoreError;
 use crate::subscription::generate_profile_id;
 
 impl<K: ProxyKernel> AppCoordinator<K> {
-    /// Reads `dir` (or CVR's default data directory) into a read-only import plan.
-    pub(super) async fn handle_plan_cvr_import(
+    /// Reads `dir` (or `client`'s default data directory) into a read-only import plan.
+    pub(super) async fn handle_plan_client_import(
         &mut self,
+        client: ImportClient,
         dir: Option<PathBuf>,
-    ) -> Result<CvrImportPlan, CoreError> {
-        let dir = dir.or_else(default_cvr_data_dir).ok_or_else(|| {
-            CoreError::InvalidInput("Clash Verge Rev data directory not found".into())
+    ) -> Result<ClientImportPlan, CoreError> {
+        let source = dir.or_else(|| client.default_data_dir()).ok_or_else(|| {
+            CoreError::InvalidInput(format!(
+                "{} data directory not found",
+                client.display_name()
+            ))
         })?;
         let current = self.syncable.clone();
         let manager = self.config_manager.clone();
@@ -37,52 +40,56 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             };
             let existing_yaml =
                 |entry: &ProfileEntry| manager.read_profile_yaml(&entry.file_name).ok();
-            read_cvr_import_plan(&dir, &current, &port_free, &existing_yaml)
+            read_client_import_plan(client, &source, &current, &port_free, &existing_yaml)
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)?
     }
 
     /// Backs up Verve's data, then applies the selected parts of `plan` independently.
-    pub(super) async fn handle_apply_cvr_import(
+    pub(super) async fn handle_apply_client_import(
         &mut self,
-        plan: CvrImportPlan,
-        parts: BTreeSet<CvrImportPart>,
-    ) -> Result<CvrImportReport, CoreError> {
+        plan: ClientImportPlan,
+        parts: BTreeSet<ClientImportPart>,
+    ) -> Result<ClientImportReport, CoreError> {
+        let client = plan.client;
         let manager = self.config_manager.clone();
-        let backup_dir = tokio::task::spawn_blocking(move || backup_verve_data(&manager))
+        let backup_dir = tokio::task::spawn_blocking(move || backup_verve_data(&manager, client))
             .await
             .map_err(|_| CoreError::ChannelClosed)??;
 
-        let mut report = CvrImportReport {
-            backup_dir,
-            notes: plan.notes.clone(),
-            ..CvrImportReport::default()
-        };
-        for part in CvrImportPart::ALL {
+        let mut report = ClientImportReport::new(client, backup_dir, plan.notes.clone());
+        for part in ClientImportPart::ALL {
             if !parts.contains(&part) || !plan.has_part(part) {
                 continue;
             }
             let result = match part {
-                CvrImportPart::Profiles => self.import_cvr_profiles(&plan, &mut report).await,
-                CvrImportPart::GlobalOverrides => self.import_cvr_global_overrides(&plan).await,
-                CvrImportPart::Dns => match plan.dns.clone() {
+                ClientImportPart::Profiles => self.import_client_profiles(&plan, &mut report).await,
+                ClientImportPart::GlobalOverrides => {
+                    self.import_client_global_overrides(&plan).await
+                }
+                ClientImportPart::Dns => match plan.dns.clone() {
                     Some(dns) => self.handle_update_dns_settings(dns).await,
                     None => Ok(()),
                 },
-                CvrImportPart::Network => match &plan.network {
-                    Some(network) => self.import_cvr_network(network).await,
+                ClientImportPart::Network => match &plan.network {
+                    Some(network) => self.import_client_network(network).await,
                     None => Ok(()),
                 },
-                CvrImportPart::Preferences => match &plan.preferences {
-                    Some(prefs) => self.import_cvr_preferences(prefs).await,
+                ClientImportPart::Preferences => match &plan.preferences {
+                    Some(prefs) => self.import_client_preferences(prefs).await,
                     None => Ok(()),
                 },
             };
             match result {
                 Ok(()) => report.applied.push(part),
                 Err(err) => {
-                    tracing::warn!(?part, error = %err, "Clash Verge Rev import part failed");
+                    tracing::warn!(
+                        client = client.id(),
+                        ?part,
+                        error = %err,
+                        "client import part failed"
+                    );
                     report.failed.push((part, err.to_string()));
                 }
             }
@@ -90,10 +97,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(report)
     }
 
-    async fn import_cvr_profiles(
+    async fn import_client_profiles(
         &mut self,
-        plan: &CvrImportPlan,
-        report: &mut CvrImportReport,
+        plan: &ClientImportPlan,
+        report: &mut ClientImportReport,
     ) -> Result<(), CoreError> {
         let mut candidate = self.syncable.clone();
         let mut written: Vec<(bool, String)> = Vec::new();
@@ -206,19 +213,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
         report.refreshing_profile_ids = needs_refresh;
 
-        // Follow CVR's current profile only when Verve has none yet.
+        // Follow the source client's active profile only when Verve has none yet.
         if self.syncable.active_profile_id.is_none()
             && let Some(id) = current_id
             && let Err(err) = self.handle_activate_profile(&id).await
         {
             report
                 .notes
-                .push(CvrImportNote::ActivateFailed(err.to_string()));
+                .push(ClientImportNote::ActivateFailed(err.to_string()));
         }
         Ok(())
     }
 
-    async fn import_cvr_global_overrides(&mut self, plan: &CvrImportPlan) -> Result<(), CoreError> {
+    async fn import_client_global_overrides(
+        &mut self,
+        plan: &ClientImportPlan,
+    ) -> Result<(), CoreError> {
         let files = [
             (
                 ConfigManager::GLOBAL_MERGE_FILE,
@@ -257,7 +267,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         result
     }
 
-    async fn import_cvr_network(&mut self, network: &CvrNetworkPlan) -> Result<(), CoreError> {
+    async fn import_client_network(
+        &mut self,
+        network: &ClientNetworkPlan,
+    ) -> Result<(), CoreError> {
         self.handle_update_network_settings(
             network.mixed_port,
             network.allow_lan,
@@ -277,9 +290,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .await
     }
 
-    async fn import_cvr_preferences(
+    async fn import_client_preferences(
         &mut self,
-        prefs: &CvrPreferencesPlan,
+        prefs: &ClientPreferencesPlan,
     ) -> Result<(), CoreError> {
         if let Some(mode) = &prefs.theme_mode {
             self.handle_set_theme_mode(mode.clone())?;
@@ -311,17 +324,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 }
 
 /// Copies `settings.toml`, `profiles/`, and `overrides/` into a new
-/// `backups/cvr-import-<unix-secs>/` directory and returns its path.
-fn backup_verve_data(manager: &ConfigManager) -> Result<PathBuf, CoreError> {
-    backup_into(manager).map_err(|err| CoreError::Config(err.into()))
+/// `backups/import-<client.id()>-<unix-secs>/` directory and returns its path.
+fn backup_verve_data(manager: &ConfigManager, client: ImportClient) -> Result<PathBuf, CoreError> {
+    backup_into(manager, client).map_err(|err| CoreError::Config(err.into()))
 }
 
-fn backup_into(manager: &ConfigManager) -> std::io::Result<PathBuf> {
+fn backup_into(manager: &ConfigManager, client: ImportClient) -> std::io::Result<PathBuf> {
     let backups = manager.backups_dir();
-    let mut dir = backups.join(format!("cvr-import-{}", now_unix_secs()));
+    let slug = client.id();
+    let ts = now_unix_secs();
+    let mut dir = backups.join(format!("import-{slug}-{ts}"));
     let mut suffix = 1;
     while dir.exists() {
-        dir = backups.join(format!("cvr-import-{}-{suffix}", now_unix_secs()));
+        dir = backups.join(format!("import-{slug}-{ts}-{suffix}"));
         suffix += 1;
     }
     std::fs::create_dir_all(&dir)?;

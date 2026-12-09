@@ -59,7 +59,43 @@ Verve 运行 Clash / Mihomo 配置文件（YAML），可通过三种方式添加
 - **网络与接管**：混合端口、局域网连接、IPv6、系统代理绕过列表、TUN 选项与特权服务。
 - **内核与覆写**：Mihomo 内核文件、日志级别与延迟测试、DNS、GeoData 与外部控制器。
 - **常规与外观**：主题、语言、登录时 **开机自启**、**静默启动**（启动到托盘）、全局快捷键。
-- **数据与维护**：本地加密备份、WebDAV 同步、日志保留、数据 / 日志 / 运行目录入口、诊断信息导出、更新检查与重置设置。
+- **数据与维护**：本地加密备份、WebDAV 同步、[从其他 Clash / Mihomo 客户端迁移](#migration)、日志保留、数据 / 日志 / 运行目录入口、诊断信息导出、更新检查与重置设置。
+
+<a id="migration"></a>
+
+## 从其他客户端迁移
+
+Verve 支持从 9 款 Clash / Mihomo 客户端只读导入配置、覆写、DNS、网络设置与偏好，不会修改源客户端的任何文件：
+
+1. 打开 **设置 → 数据与维护 → 从其他客户端导入**，点击右侧 **选择客户端** 下拉菜单选择源软件。系统检测到默认数据目录的客户端会显示 **已检测** 标记。
+2. 核对自动填充的数据路径；如需导入自定义路径或便携版目录，点击 **选择目录…**；对于 **FlClash**（`backup.zip`）与 **Clash Mi**（`*.backup.zip`），也可以点击 **选择备份…** 直接选择 `.zip` 备份包。
+3. 预览扫描结果中的可勾选部分（**配置**、**全局覆写**、**DNS**、**网络**、**偏好设置**）及兼容性提示，按需取消不需要的部分后点击应用。
+
+应用任何更改前，Verve 会自动将你现有的 `settings.toml`、`profiles/` 与 `overrides/` 备份到数据目录下的 `backups/import-<client>-<unix>/`。每个勾选部分独立执行，某一部分失败不会影响其余部分。
+
+### 支持的客户端（Windows 默认路径）
+
+| 客户端 | Windows 默认路径 | 便携版 / 备份包支持 |
+| --- | --- | --- |
+| **Clash Verge Rev** | `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev` | 自定义目录 |
+| **Clash Party / Mihomo Party** | `%APPDATA%\mihomo-party`（同时检查 `%APPDATA%\Clash Party`） | 便携目录 `<dir>\data` |
+| **Sparkle** | `%APPDATA%\sparkle` | 便携目录 `<dir>\data` |
+| **Clash Nyanpasu**（v1 与 v2） | `%APPDATA%\Clash Nyanpasu\config`（同时读取 `storage-location.yaml`、注册表 `AppDir` 与旧版 `%USERPROFILE%\.config\clash-nyanpasu`） | 便携目录 |
+| **Clash Verge**（原版） | `%USERPROFILE%\.config\clash-verge` | 便携目录 `<dir>\.config\clash-verge` |
+| **FlClash**（v0.8.x 与 v0.9.x+） | `%APPDATA%\com.follow\clash` | `backup.zip` 备份包 |
+| **Clash for Windows** | `%USERPROFILE%\.config\clash` | 便携目录 `<dir>\data` |
+| **Clash Mi** | `%APPDATA%\clashmi\clashmi` | 便携目录 `<dir>\portable` 或 `*.backup.zip` |
+| **GUI.for.Clash** | `%LOCALAPPDATA%\GUI.for.Clash` | 便携目录 `<dir>\data` |
+
+### 迁移内容与已知限制
+
+- **会迁移的内容**：远程与本地配置（自动跳过 Verve 中已存在的重复配置）、兼容的 YAML Merge 覆写与 `function main(config)` JavaScript 脚本（自动转换各客户端的规则/序列增强，并在存在多个 YAML 覆写时按序合并）、DNS 覆写、网络设置（源端口被占用时保留 Verve 端口，含 `allow-lan`、`ipv6`、系统代理绕过与守卫、TUN 参数）以及偏好设置（主题、语言、强调色、全局快捷键、日志级别、`unified-delay`、切节点断连、延迟测试默认值）。
+- **不导入运行开关**：系统代理、TUN 与开机自启开关不会被自动开启，请在核对设置后于 Verve 中手动启用。
+- **AGE 加密配置**：Clash Party、Sparkle、FlClash、Clash Mi 中使用 AGE 加密存储在磁盘上的配置或覆写会被跳过并给出提示。
+- **不兼容的脚本**：Clash Nyanpasu 的 **Lua** 脚本、Clash for Windows 的 **JS Mixin / Parsers**（`module.exports.parse`）、GUI.for.Clash 的 **`onGenerate` / `onSubscribe` 脚本**与插件，以及依赖非标准全局对象（`fetch`、`yaml`、`Buffer`、`b64d`/`b64e`）的 Sparkle 脚本无法在 Verve 的沙箱 `function main(config)` 环境中直接运行，会被跳过或提示。
+- **Clash for Windows**：界面中设置的 TUN 对话框参数及 Mixin/TUN 开关保存在 Chromium LevelDB（`%APPDATA%\clash_win`）而非 YAML 中，因此仅当 `config.yaml` 或 YAML Mixin 中包含相关配置时才会导入 TUN/DNS；CFW Parser 的 `commands` / `key-orders` 语法以及三方差异文件（`*.base.yml` / `*.change.yml`）在 Verve 中无直接对应能力。
+- **GUI.for.Clash**：`subscribes/*.yaml` 仅保存节点列表（不含 `proxy-groups` 与 `rules`），因此 HTTP 订阅会作为远程配置导入并在导入后自动从订阅链接刷新；图形化拼装的策略组/规则集（`proxyGroupsConfig` / `rulesConfig` / `rulesets.yaml`）以及 `priority: gui` 的 Mixin 无法无损迁移。
+- **其他客户端特有项**：`tun.stack: mips` 会保留 Verve 当前的协议栈（支持 `system` / `gvisor` / `mixed`）；FlClash 的 `custom` 组合配置与 Nyanpasu v2 的 `composition` 配置没有独立完整 YAML；WebDAV 凭据、PAC 脚本、托盘偏好、分流模板及客户端插件会被忽略并在扫描提示中列出。
 
 <a id="files-and-logs"></a>
 

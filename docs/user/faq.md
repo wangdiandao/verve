@@ -61,9 +61,18 @@ Verve isn't code-signed yet, so SmartScreen may warn about new versions. [Verify
 
 **Settings → Data & Maintenance** opens the logs folder and sets how many days logs are kept (7 by default). Live kernel logs are on **Activity → Logs**.
 
+<a id="migration"></a>
+
+## How do I migrate from Clash Verge Rev, Clash Party, FlClash, or other clients?
+
+Open **Settings → Data & Maintenance → Import from Other Clients** and select your previous client from the **Choose Client** dropdown (auto-detected installs show a **Detected** badge). Verve supports 9 clients: Clash Verge Rev, Clash Party / Mihomo Party, Sparkle, Clash Nyanpasu (v1 & v2), original Clash Verge, FlClash (folder or `backup.zip`), Clash for Windows, Clash Mi (folder or `*.backup.zip`), and GUI.for.Clash.
+
+- **Safe and non-destructive**: Scanning is read-only and never touches the source client. Before applying, Verve backs up its own `settings.toml`, `profiles/`, and `overrides/` to `backups/import-<client>-<unix>/`.
+- **Why weren't System Proxy, TUN, or some scripts imported?** Active takeover switches (System Proxy, TUN, Auto Launch) are skipped on purpose so Verve does not immediately clash with your previous client. Incompatible scripts (Nyanpasu Lua, CFW JS Mixin/Parsers, GUI.for.Clash `onGenerate`), AGE-encrypted profiles, and CFW's Chromium LevelDB TUN dialog settings cannot be imported directly and are reported in the scan notes. For GUI.for.Clash, `subscribes/*.yaml` only holds proxy nodes, so HTTP subscriptions refresh from their URLs right after import. See [Migrating from another client](guide.md#migration) for the full table of default paths and limitations.
+
 <a id="two-copies"></a>
 
-## Can I run Verve next to Clash Verge Rev or a second copy of Verve?
+## Can I run Verve next to another proxy client or a second copy of Verve?
 
 Only one Verve can run in a Windows session: starting it again brings the running window to the front, even across an installed copy and a portable copy. Another proxy client can run at the same time if it uses different ports and only one of them manages the system proxy and TUN.
 
