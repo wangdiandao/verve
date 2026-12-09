@@ -61,9 +61,18 @@ Verve 尚未进行代码签名，新版本可能触发 SmartScreen 提示。请�
 
 **设置 → 数据与维护** 可以打开日志目录，并设置日志保留天数（默认 7 天）。实时内核日志位于 **活动 → 日志**。
 
+<a id="migration"></a>
+
+## 如何从 Clash Verge Rev、Clash Party、FlClash 等其他客户端迁移？
+
+打开 **设置 → 数据与维护 → 从其他客户端导入**，在右侧 **选择客户端** 下拉菜单中选择原客户端（自动检测到的客户端会带有 **已检测** 标记）。Verve 支持 9 款客户端：Clash Verge Rev、Clash Party / Mihomo Party、Sparkle、Clash Nyanpasu（v1 与 v2）、原版 Clash Verge、FlClash（目录或 `backup.zip`）、Clash for Windows、Clash Mi（目录或 `*.backup.zip`）以及 GUI.for.Clash。
+
+- **只读扫描与自动备份**：扫描过程只读，不会修改源客户端数据；应用导入前，Verve 会自动将自身的 `settings.toml`、`profiles/` 与 `overrides/` 备份至 `backups/import-<client>-<unix>/`。
+- **为什么系统代理、TUN 或部分脚本没有导入？** 为避免与旧客户端冲突，系统代理、TUN 与开机自启开关不会自动导入。不兼容的脚本（Nyanpasu Lua、CFW JS Mixin/Parsers、GUI.for.Clash `onGenerate`）、AGE 加密配置以及保存在 Chromium LevelDB 中的 CFW 界面 TUN 设置无法直接导入，都会在扫描提示中列出；GUI.for.Clash 的 `subscribes/*.yaml` 仅含节点，导入后会自动从订阅链接刷新完整配置。默认路径与完整限制见[从其他客户端迁移](guide.zh.md#migration)。
+
 <a id="two-copies"></a>
 
-## 能否与 Clash Verge Rev 或另一份 Verve 同时运行？
+## 能否与其他代理客户端或另一份 Verve 同时运行？
 
 同一个 Windows 会话中只能运行一个 Verve：再次启动只会把正在运行的窗口切到前台，安装版与便携版之间也是如此。其他代理客户端可以同时运行，前提是使用不同端口，并且只由其中一个管理系统代理与 TUN。
 
