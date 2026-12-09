@@ -23,17 +23,19 @@ use gpui_material::window_chrome::{
     title_bar_window_options_with_height,
 };
 use gpui_material::{
-    Banner, BannerColors, Button, ControlSize, MenuItem, Scaffold, SemanticTone, Snackbar,
-    SnackbarHost, SnackbarId, Text, Tooltip,
+    Banner, BannerColors, Button, CommandGroup, CommandItem, CommandPalette, CommandPaletteState,
+    ControlSize, IconName, MenuItem, Scaffold, SemanticTone, Snackbar, SnackbarHost, SnackbarId,
+    Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
+use verve_core::kernel::ProxyMode;
 use verve_core::{
     DomainKind, GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceControlAction,
     ServiceStatus,
 };
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState,
+    AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState, MorphLoader,
     SharedAxisTransition, ThemeTokens, VerveLogoMark, apply_theme, build_material_theme,
     theme_tokens,
 };
@@ -52,7 +54,7 @@ use crate::shell::nav::{RouteId, route_registry, symbol_icon};
 use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
 use crate::shell::shortcuts::{
     NavigateActivity, NavigateOverview, NavigateProfiles, NavigateProxies, NavigateSettings,
-    SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
+    OpenCommandPalette, SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
 };
 use crate::shell::update_dialog::{
     AutoUpdatePromptedVersion, open_update_dialog, should_auto_prompt_update,
@@ -239,10 +241,12 @@ pub struct AppShell {
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
     modal_host: Entity<ModalDialogHost>,
+    command_palette: Entity<CommandPaletteState>,
     snackbar_host: Entity<SnackbarHost>,
     shell_handle: ShellHandle,
     focus_handle: FocusHandle,
     _store_sub: Subscription,
+    _command_palette_sub: Subscription,
     _error_task: gpui::Task<()>,
 }
 
@@ -294,6 +298,8 @@ impl AppShell {
         let confirm_host =
             cx.new(|cx| ConfirmDialogHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
         let modal_host = cx.new(|cx| ModalDialogHost::with_top_inset(px(TITLE_BAR_HEIGHT_PX), cx));
+        let command_palette = cx.new(|cx| CommandPaletteState::new(window, cx));
+        let command_palette_sub = cx.observe(&command_palette, |_, _, cx| cx.notify());
         let snackbar_host = cx.new(|_| SnackbarHost::default());
 
         let weak_shell = cx.weak_entity();
@@ -409,10 +415,12 @@ impl AppShell {
             sheet_host,
             confirm_host,
             modal_host,
+            command_palette,
             snackbar_host,
             shell_handle,
             focus_handle,
             _store_sub: store_sub,
+            _command_palette_sub: command_palette_sub,
             _error_task: error_task,
         };
         shell.maybe_auto_prompt_update(window, cx);
@@ -696,6 +704,23 @@ impl AppShell {
     /// Returns the scoped [`ModalDialogHost`] entity.
     pub fn modal_host(&self) -> &Entity<ModalDialogHost> {
         &self.modal_host
+    }
+
+    /// Returns the shell's [`CommandPaletteState`] entity.
+    pub fn command_palette(&self) -> &Entity<CommandPaletteState> {
+        &self.command_palette
+    }
+
+    /// Opens the shell command palette and focuses its search input.
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette
+            .update(cx, |palette, cx| palette.open(window, cx));
+    }
+
+    /// Toggles the shell command palette open or closed (`Ctrl+K` / `Cmd+K`).
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_palette
+            .update(cx, |palette, cx| palette.toggle(window, cx));
     }
 
     /// Returns the scoped [`SnackbarHost`] entity.
@@ -1048,6 +1073,21 @@ impl AppShell {
                 }),
         ];
 
+        let is_starting = matches!(health_state, KernelHealthState::Starting);
+        let status_indicator = if is_starting {
+            MorphLoader::new("verve-kernel-starting-loader", health_label.clone())
+                .size(px(12.0))
+                .color(dot_color)
+                .into_any_element()
+        } else {
+            div()
+                .size(px(8.0))
+                .rounded_full()
+                .flex_none()
+                .bg(dot_color)
+                .into_any_element()
+        };
+
         let leading_content = div()
             .flex()
             .flex_row()
@@ -1055,7 +1095,7 @@ impl AppShell {
             .justify_center()
             .when(compact, |row| row.min_w(px(20.0)))
             .gap(px(6.0))
-            .child(div().size(px(8.0)).rounded_full().flex_none().bg(dot_color))
+            .child(status_indicator)
             .when(!compact, |row| {
                 row.child(
                     Text::label_medium(health_label.clone())
@@ -1064,7 +1104,6 @@ impl AppShell {
                 )
             });
 
-        let is_starting = matches!(health_state, KernelHealthState::Starting);
         let action_hint = if is_starting {
             None
         } else if running {
@@ -1295,6 +1334,274 @@ impl AppShell {
                 .into_any_element(),
         )
     }
+
+    fn render_command_palette(
+        &self,
+        runtime: &RuntimeSlice,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mod_prefix = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+
+        let nav_group = CommandGroup::new(
+            rust_i18n::t!("command_palette.groups.navigation").into_owned(),
+            [
+                CommandItem::new(
+                    "nav:overview",
+                    rust_i18n::t!("command_palette.items.go_overview").into_owned(),
+                )
+                .icon(IconName::ArrowForward)
+                .shortcut(format!("{mod_prefix}1"))
+                .keywords(["overview", "home", "dashboard", "概览"]),
+                CommandItem::new(
+                    "nav:proxies",
+                    rust_i18n::t!("command_palette.items.go_proxies").into_owned(),
+                )
+                .icon(IconName::ArrowForward)
+                .shortcut(format!("{mod_prefix}2"))
+                .keywords(["proxies", "nodes", "latency", "代理", "节点"]),
+                CommandItem::new(
+                    "nav:profiles",
+                    rust_i18n::t!("command_palette.items.go_profiles").into_owned(),
+                )
+                .icon(IconName::Description)
+                .shortcut(format!("{mod_prefix}3"))
+                .keywords(["profiles", "subscriptions", "yaml", "配置", "订阅"]),
+                CommandItem::new(
+                    "nav:activity",
+                    rust_i18n::t!("command_palette.items.go_activity").into_owned(),
+                )
+                .icon(IconName::ArrowForward)
+                .shortcut(format!("{mod_prefix}4"))
+                .keywords([
+                    "activity",
+                    "connections",
+                    "rules",
+                    "logs",
+                    "活动",
+                    "连接",
+                    "规则",
+                    "日志",
+                ]),
+                CommandItem::new(
+                    "nav:settings",
+                    rust_i18n::t!("command_palette.items.go_settings").into_owned(),
+                )
+                .icon(IconName::ArrowForward)
+                .shortcut(format!("{mod_prefix}5"))
+                .keywords(["settings", "preferences", "dns", "tun", "设置"]),
+            ],
+        );
+
+        let sysproxy_enabled = runtime.system_proxy_enabled;
+        let tun_enabled = runtime.tun_enabled;
+        let mixed_port = runtime.mixed_port;
+        let kernel_running = runtime.kernel_running;
+        let mode_icon = |mode: ProxyMode| {
+            if runtime.proxy_mode == mode {
+                IconName::Check
+            } else {
+                IconName::ChevronRight
+            }
+        };
+
+        let sysproxy_label = if sysproxy_enabled {
+            rust_i18n::t!("command_palette.items.disable_system_proxy").into_owned()
+        } else {
+            rust_i18n::t!("command_palette.items.enable_system_proxy").into_owned()
+        };
+        let tun_label = if tun_enabled {
+            rust_i18n::t!("command_palette.items.disable_tun").into_owned()
+        } else {
+            rust_i18n::t!("command_palette.items.enable_tun").into_owned()
+        };
+
+        let routing_group = CommandGroup::new(
+            rust_i18n::t!("command_palette.groups.routing").into_owned(),
+            [
+                CommandItem::new(
+                    "mode:rule",
+                    rust_i18n::t!("command_palette.items.mode_rule").into_owned(),
+                )
+                .icon(mode_icon(ProxyMode::Rule))
+                .keywords(["rule", "mode", "routing", "规则"]),
+                CommandItem::new(
+                    "mode:global",
+                    rust_i18n::t!("command_palette.items.mode_global").into_owned(),
+                )
+                .icon(mode_icon(ProxyMode::Global))
+                .keywords(["global", "mode", "routing", "全局"]),
+                CommandItem::new(
+                    "mode:direct",
+                    rust_i18n::t!("command_palette.items.mode_direct").into_owned(),
+                )
+                .icon(mode_icon(ProxyMode::Direct))
+                .keywords(["direct", "mode", "routing", "直连"]),
+                CommandItem::new("network:toggle-sysproxy", sysproxy_label)
+                    .icon(if sysproxy_enabled {
+                        IconName::Check
+                    } else {
+                        IconName::MotionPhotosOn
+                    })
+                    .keywords(["system proxy", "sysproxy", "proxy", "系统代理"]),
+                CommandItem::new("network:toggle-tun", tun_label)
+                    .icon(if tun_enabled {
+                        IconName::Check
+                    } else {
+                        IconName::Contrast
+                    })
+                    .keywords(["tun", "vpn", "virtual nic", "虚拟网卡"]),
+                CommandItem::new(
+                    "network:copy-terminal-proxy",
+                    rust_i18n::t!("command_palette.items.copy_terminal_proxy").into_owned(),
+                )
+                .icon(IconName::Edit)
+                .keywords([
+                    "terminal",
+                    "shell",
+                    "export",
+                    "env",
+                    "http_proxy",
+                    "终端",
+                    "代理命令",
+                ]),
+            ],
+        );
+
+        let kernel_toggle_label = if kernel_running {
+            rust_i18n::t!("command_palette.items.stop_kernel").into_owned()
+        } else {
+            rust_i18n::t!("command_palette.items.start_kernel").into_owned()
+        };
+        let next_theme_mode = if tokens.is_dark { "light" } else { "dark" };
+        let theme_label = if tokens.is_dark {
+            rust_i18n::t!("command_palette.items.toggle_theme_light").into_owned()
+        } else {
+            rust_i18n::t!("command_palette.items.toggle_theme_dark").into_owned()
+        };
+        let theme_icon = if tokens.is_dark {
+            IconName::LightMode
+        } else {
+            IconName::DarkMode
+        };
+
+        let actions_group = CommandGroup::new(
+            rust_i18n::t!("command_palette.groups.actions").into_owned(),
+            [
+                CommandItem::new("kernel:toggle", kernel_toggle_label)
+                    .icon(if kernel_running {
+                        IconName::Close
+                    } else {
+                        IconName::MotionPhotosOn
+                    })
+                    .keywords(["kernel", "mihomo", "start", "stop", "内核", "启动", "停止"]),
+                CommandItem::new(
+                    "kernel:restart",
+                    rust_i18n::t!("command_palette.items.restart_kernel").into_owned(),
+                )
+                .icon(IconName::MotionPhotosOn)
+                .keywords(["kernel", "mihomo", "restart", "reload", "内核", "重启"]),
+                CommandItem::new("theme:toggle", theme_label)
+                    .icon(theme_icon)
+                    .keywords([
+                        "theme",
+                        "dark",
+                        "light",
+                        "appearance",
+                        "主题",
+                        "深色",
+                        "浅色",
+                    ]),
+                CommandItem::new(
+                    "profiles:refresh-all",
+                    rust_i18n::t!("command_palette.items.refresh_all_profiles").into_owned(),
+                )
+                .icon(IconName::Archive)
+                .keywords([
+                    "profiles",
+                    "subscriptions",
+                    "refresh",
+                    "update",
+                    "订阅",
+                    "更新",
+                    "刷新",
+                ]),
+            ],
+        );
+
+        let weak_shell = cx.weak_entity();
+        let commands = self.commands.clone();
+        let scrim_opacity = if tokens.is_dark { 0.52 } else { 0.28 };
+
+        CommandPalette::grouped(
+            "verve-command-palette",
+            &self.command_palette,
+            [nav_group, routing_group, actions_group],
+        )
+        .accessible_label(rust_i18n::t!("command_palette.accessible_label").into_owned())
+        .placeholder(rust_i18n::t!("command_palette.placeholder").into_owned())
+        .empty_label(rust_i18n::t!("command_palette.empty").into_owned())
+        .close_label(rust_i18n::t!("shell.window.close").into_owned())
+        .layer(1)
+        .scrim_opacity(scrim_opacity)
+        .on_select(move |item, window, cx| match item.id().as_ref() {
+            "nav:overview" => {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.navigate(RouteId::Overview, window, cx);
+                });
+            }
+            "nav:proxies" => {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.navigate(RouteId::Proxies, window, cx);
+                });
+            }
+            "nav:profiles" => {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.navigate(RouteId::Profiles, window, cx);
+                });
+            }
+            "nav:activity" => {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.navigate(RouteId::Activity, window, cx);
+                });
+            }
+            "nav:settings" => {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.navigate(RouteId::Settings, window, cx);
+                });
+            }
+            "mode:rule" => commands.set_proxy_mode(ProxyMode::Rule),
+            "mode:global" => commands.set_proxy_mode(ProxyMode::Global),
+            "mode:direct" => commands.set_proxy_mode(ProxyMode::Direct),
+            "network:toggle-sysproxy" => commands.set_system_proxy(!sysproxy_enabled),
+            "network:toggle-tun" => commands.set_tun_enabled(!tun_enabled),
+            "network:copy-terminal-proxy" => {
+                let cmd = format_terminal_proxy_command(
+                    TerminalShell::default_for_platform(),
+                    LOOPBACK_PROXY_HOST,
+                    mixed_port,
+                );
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                commands.notify_info(rust_i18n::t!("tray.terminal_proxy_copied").into_owned());
+            }
+            "kernel:toggle" => {
+                if kernel_running {
+                    commands.stop_kernel();
+                } else {
+                    commands.start_kernel();
+                }
+            }
+            "kernel:restart" => commands.restart_kernel(),
+            "theme:toggle" => commands.set_theme_mode(next_theme_mode),
+            "profiles:refresh-all" => commands.refresh_all_profiles(),
+            _ => {}
+        })
+        .into_any_element()
+    }
 }
 
 fn dispatch_toast_snackbar(
@@ -1514,6 +1821,9 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.toggle_compact_nav(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
             .flex()
             .flex_col()
             .bg(tokens.surface)
@@ -1530,6 +1840,7 @@ impl Render for AppShell {
             )
             .child(self.confirm_host.clone())
             .child(self.modal_host.clone())
+            .child(self.render_command_palette(&runtime, &tokens, cx))
     }
 }
 

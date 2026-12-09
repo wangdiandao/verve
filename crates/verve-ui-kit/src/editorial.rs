@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, App, ElementId, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Radians, RenderOnce, Rgba, Role, SharedString,
-    SpringConfig, SpringState, StatefulInteractiveElement, Styled, Window, div, px,
+    AccessibleAction, Anchor, AnyElement, App, ElementId, Entity, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Radians, RenderOnce, Rgba, Role,
+    ScrollHandle, SharedString, SpringConfig, SpringState, StatefulInteractiveElement, Styled,
+    Window, div, px,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
@@ -24,10 +25,10 @@ use gpui_material::theme::{
 };
 use gpui_material::{
     ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonSegmentStyle,
-    ButtonVariant, ControlShapes, ControlSize, Icon, LinearProgress, LoadingIndicator,
-    MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone, SplitButton, Text,
-    ToggleButton, Toolbar, ToolbarAction, ToolbarColor, ToolbarColors, ToolbarOrientation,
-    ToolbarPlacement, Tooltip,
+    ButtonVariant, Collapsible, ControlShapes, ControlSize, EmptyView, Icon, LinearProgress,
+    LoadingIndicator, MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone,
+    SplitButton, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor, ToolbarColors,
+    ToolbarOrientation, ToolbarPlacement, ToolbarScrollBehavior, ToolbarScrollState, Tooltip,
 };
 
 use crate::primitives::segmented_group;
@@ -49,7 +50,7 @@ static SPLIT_CHEVRON_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
 
 /// Linearly interpolates two [`Hsla`] colors in sRGB space to avoid hue-wheel sweep artifacts
 /// when crossfading between neutral surfaces and chromatic M3 tonal containers.
-fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
+pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 {
         return from;
@@ -1785,10 +1786,10 @@ impl RenderOnce for DockDivider {
 /// Centered bottom floating pill action dock wrapping real [`gpui_material::Toolbar`]
 /// (`ToolbarPlacement::Floating`, `ToolbarOrientation::Horizontal`).
 ///
-/// Accepts both standard [`ToolbarAction`] items (including labeled/accented pills via
-/// `.show_label(true)` and `.variant(...)`) and custom composite controls passed via
-/// [`ParentElement::child`] (forwarded into `Toolbar::content(...)`), floating cleanly over the
-/// bottom of a relative page root without blocking pointer events outside the pill.
+/// Uses pure Material 3 tonal elevation (`Elevation::Level3` shadow + tonal surface fill, zero
+/// `1px` border cage), accepts both standard [`ToolbarAction`] items and custom composite controls
+/// passed via [`ParentElement::child`], and supports optional scroll-driven hide/reveal via
+/// [`Self::track_scroll`], [`Self::scroll_state`], and [`Self::scroll_behavior`].
 #[derive(IntoElement)]
 pub struct FloatingActionDock {
     id: ElementId,
@@ -1796,6 +1797,9 @@ pub struct FloatingActionDock {
     actions: Vec<ToolbarAction>,
     color: ToolbarColor,
     bottom_offset: Pixels,
+    scroll: Option<ScrollHandle>,
+    scroll_state: Option<Entity<ToolbarScrollState>>,
+    scroll_behavior: Option<ToolbarScrollBehavior>,
     children: Vec<AnyElement>,
 }
 
@@ -1808,6 +1812,9 @@ impl FloatingActionDock {
             actions: Vec::new(),
             color: ToolbarColor::Standard,
             bottom_offset: px(20.0),
+            scroll: None,
+            scroll_state: None,
+            scroll_behavior: None,
             children: Vec::new(),
         }
     }
@@ -1829,6 +1836,24 @@ impl FloatingActionDock {
         self.bottom_offset = offset;
         self
     }
+
+    /// Links a scrollable content container's [`ScrollHandle`] to drive scroll-aware collapse/exit.
+    pub fn track_scroll(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
+        self
+    }
+
+    /// Attaches a caller-owned [`ToolbarScrollState`] entity for scroll-driven hide/reveal.
+    pub fn scroll_state(mut self, state: &Entity<ToolbarScrollState>) -> Self {
+        self.scroll_state = Some(state.clone());
+        self
+    }
+
+    /// Configures scroll thresholds, exit direction, and snap/fling motion via [`ToolbarScrollBehavior`].
+    pub fn scroll_behavior(mut self, behavior: ToolbarScrollBehavior) -> Self {
+        self.scroll_behavior = Some(behavior);
+        self
+    }
 }
 
 impl ParentElement for FloatingActionDock {
@@ -1839,23 +1864,19 @@ impl ParentElement for FloatingActionDock {
 
 impl RenderOnce for FloatingActionDock {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (
-            surface_container_high,
-            on_surface,
-            secondary_container,
-            on_secondary_container,
-            border_rest,
-            border_hover,
-        ) = with_theme_tokens(cx, |tokens| {
-            (
-                tokens.surface_container_high,
-                tokens.on_surface,
-                tokens.secondary_container,
-                tokens.on_secondary_container,
-                tokens.outline_variant.opacity(0.45),
-                tokens.outline.opacity(0.55),
-            )
-        });
+        let (surface_fill, on_surface, secondary_container, on_secondary_container) =
+            with_theme_tokens(cx, |tokens| {
+                (
+                    if tokens.is_dark {
+                        tokens.surface_container_highest
+                    } else {
+                        tokens.surface_container_high
+                    },
+                    tokens.on_surface,
+                    tokens.secondary_container,
+                    tokens.on_secondary_container,
+                )
+            });
         let (lift, opacity) = if cx.reduce_motion() {
             (1.0_f32, 1.0_f32)
         } else {
@@ -1897,11 +1918,21 @@ impl RenderOnce for FloatingActionDock {
 
         if self.color == ToolbarColor::Standard {
             toolbar = toolbar.colors(ToolbarColors {
-                container: Some(surface_container_high),
+                container: Some(surface_fill),
                 content: Some(on_surface),
                 selected_container: Some(secondary_container),
                 selected_content: Some(on_secondary_container),
             });
+        }
+
+        if let Some(scroll) = self.scroll {
+            toolbar = toolbar.track_scroll(&scroll);
+        }
+        if let Some(state) = self.scroll_state {
+            toolbar = toolbar.scroll_state(&state);
+        }
+        if let Some(behavior) = self.scroll_behavior {
+            toolbar = toolbar.scroll_behavior(behavior);
         }
 
         if !self.children.is_empty() {
@@ -1925,16 +1956,7 @@ impl RenderOnce for FloatingActionDock {
             .flex_row()
             .justify_center()
             .px(px(14.0))
-            .child(
-                div()
-                    .flex_none()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(border_rest)
-                    .hover(move |h| h.border_color(border_hover))
-                    .occlude()
-                    .child(toolbar),
-            )
+            .child(div().flex_none().rounded_full().occlude().child(toolbar))
     }
 }
 
@@ -2071,28 +2093,48 @@ impl RenderOnce for TonalPill {
     }
 }
 
-/// Serene Editorial Sanctuary empty state: tonal `68px` icon vessel + crisp neutral tagline
-/// (zero explanatory micro-prose) + optional distinct action button.
+/// Serene Editorial Sanctuary empty state delegating to native [`gpui_material::EmptyView`]
+/// with an expressive [`MaterialShape::SoftBurst`] polygon icon container, crisp neutral tagline
+/// (zero explanatory micro-prose), and optional distinct action button(s).
 #[derive(IntoElement)]
 pub struct EmptyCanvas {
+    id: Option<ElementId>,
     title: SharedString,
     icon: Option<AnyElement>,
+    icon_shape: MaterialShape,
     action: Option<AnyElement>,
+    secondary_action: Option<AnyElement>,
 }
 
 impl EmptyCanvas {
     /// Creates an [`EmptyCanvas`] with a concise neutral state title.
     pub fn new(title: impl Into<SharedString>) -> Self {
         Self {
+            id: None,
             title: title.into(),
             icon: None,
+            icon_shape: MaterialShape::SoftBurst,
             action: None,
+            secondary_action: None,
         }
     }
 
-    /// Places a non-interactive icon inside the `68px` rounded tonal vessel (`surface_container_low`).
+    /// Assigns an explicit stable [`ElementId`] forwarded to [`gpui_material::EmptyView`].
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Places a non-interactive icon inside the expressive polygon backdrop container.
     pub fn icon(mut self, icon: impl IntoElement) -> Self {
         self.icon = Some(icon.into_any_element());
+        self
+    }
+
+    /// Overrides the expressive [`MaterialShape`] polygon backdrop for [`Self::icon`]
+    /// (defaults to [`MaterialShape::SoftBurst`]).
+    pub fn icon_shape(mut self, shape: MaterialShape) -> Self {
+        self.icon_shape = shape;
         self
     }
 
@@ -2101,48 +2143,50 @@ impl EmptyCanvas {
         self.action = Some(action.into_any_element());
         self
     }
+
+    /// Attaches an optional secondary action button alongside [`Self::action`].
+    pub fn secondary_action(mut self, action: impl IntoElement) -> Self {
+        self.secondary_action = Some(action.into_any_element());
+        self
+    }
 }
 
 impl RenderOnce for EmptyCanvas {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let mut root = div()
-            .w_full()
-            .py(px(56.0))
-            .px(px(24.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(18.0));
-
-        if let Some(icon) = self.icon {
-            let (surface_container_low, primary) =
-                with_theme_tokens(cx, |tokens| (tokens.surface_container_low, tokens.primary));
-            root = root.child(
-                div()
-                    .size(px(68.0))
-                    .rounded(px(24.0))
-                    .bg(surface_container_low)
-                    .text_color(primary)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon),
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let id = self.id.unwrap_or_else(|| {
+            ElementId::Name(SharedString::from(format!("empty:{}", self.title)))
+        });
+        let mut view = EmptyView::new(id, self.title)
+            .icon_container_shape(self.icon_shape)
+            .icon_container_color_role(
+                ColorRole::SecondaryContainer,
+                ColorRole::OnSecondaryContainer,
             );
+        if let Some(icon) = self.icon {
+            view = view.icon(icon);
         }
-
-        root = root.child(
-            Text::title_large(self.title)
-                .emphasized(true)
-                .color(ColorRole::OnSurface),
-        );
-
         if let Some(action) = self.action {
-            root = root.child(div().pt(px(2.0)).child(action));
+            view = view.primary_action(action);
         }
-
-        root
+        if let Some(secondary) = self.secondary_action {
+            view = view.secondary_action(secondary);
+        }
+        div().w_full().py(px(16.0)).child(view)
     }
+}
+
+/// Constructs a borderless Editorial Sanctuary [`gpui_material::Collapsible`] preconfigured with
+/// zero `1px` perimeter border (`.bordered(false)`), no header-body divider (`.divider(false)`),
+/// and expressive `20px` rounded corners.
+pub fn editorial_collapsible(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    open: bool,
+) -> Collapsible {
+    Collapsible::new(id, title, open)
+        .bordered(false)
+        .divider(false)
+        .shape(CornerShape::uniform(20.0))
 }
 
 // ============================================================================

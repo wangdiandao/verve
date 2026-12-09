@@ -1725,3 +1725,205 @@ fn app_shell_snackbar_priority_replacement_and_error_protection(cx: &mut TestApp
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(TestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-palette"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(false);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+
+    // 1. ConfirmDialogHost and ModalDialogHost retain closing_spec while animating out,
+    //    and snap immediately once reduce_motion is enabled.
+    cx.update_window(window.into(), |_, window, cx| {
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        shell_handle.open_confirm(
+            ConfirmDialogSpec::new("Confirm Exit", "Are you sure?", "Confirm", |_, _| {}),
+            window,
+            cx,
+        );
+        assert!(shell.read(cx).confirm_host().read(cx).is_open(cx));
+        assert!(shell.read(cx).confirm_host().read(cx).is_animating());
+        let _ = window.draw(cx);
+
+        shell_handle.close_confirm(window, cx);
+        assert!(!shell.read(cx).confirm_host().read(cx).is_open(cx));
+        assert!(
+            shell.read(cx).confirm_host().read(cx).is_animating(),
+            "closing ConfirmDialogHost with motion enabled must retain closing_spec during exit presence"
+        );
+        let _ = window.draw(cx);
+
+        let modal_body = cx.new(|_| DummySheetBody);
+        shell_handle.open_modal(
+            verve_app::ModalDialogSpec::new("Modal Title", modal_body.into()),
+            window,
+            cx,
+        );
+        assert!(shell.read(cx).modal_host().read(cx).is_open(cx));
+        assert!(shell.read(cx).modal_host().read(cx).is_animating());
+        let _ = window.draw(cx);
+
+        shell_handle.close_modal(window, cx);
+        assert!(!shell.read(cx).modal_host().read(cx).is_open(cx));
+        assert!(
+            shell.read(cx).modal_host().read(cx).is_animating(),
+            "closing ModalDialogHost with motion enabled must retain closing_spec during exit presence"
+        );
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.refresh();
+        let _ = window.draw(cx);
+        assert!(
+            !shell.read(cx).confirm_host().read(cx).is_animating(),
+            "reduce_motion must immediately settle closing ConfirmDialogHost"
+        );
+        assert!(
+            !shell.read(cx).modal_host().read(cx).is_animating(),
+            "reduce_motion must immediately settle closing ModalDialogHost"
+        );
+    })
+    .unwrap();
+
+    // 2. CommandPalette opens on Ctrl+K, executes real navigation & mode commands, and dismisses
+    //    cleanly on Escape restoring focus to the shell.
+    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    vcx.update(|window, cx| {
+        let focus = shell.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        let _ = window.draw(cx);
+    });
+
+    vcx.simulate_keystrokes("ctrl-k");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let palette = shell.read(cx).command_palette().clone();
+        assert!(
+            palette.read(cx).is_open(cx),
+            "Ctrl+K must open the CommandPalette"
+        );
+        assert!(
+            palette.read(cx).input_focus(cx).is_focused(window),
+            "CommandPalette search input must receive focus when opened"
+        );
+    });
+
+    // Escape closes the palette and restores focus back to AppShell.
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let palette = shell.read(cx).command_palette().clone();
+        assert!(
+            !palette.read(cx).is_open(cx),
+            "Escape must dismiss the CommandPalette"
+        );
+        assert!(
+            shell.read(cx).focus_handle().is_focused(window),
+            "Escape dismissal must restore focus to AppShell"
+        );
+    });
+
+    // Reopen with Ctrl+K, filter to Proxies, and press Enter to navigate.
+    vcx.simulate_keystrokes("ctrl-k");
+    vcx.update(|window, cx| {
+        let palette = shell.read(cx).command_palette().clone();
+        palette.update(cx, |p, cx| p.set_query("Proxies", window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            shell.read(cx).active_route(),
+            RouteId::Proxies,
+            "Executing Go to Proxies in CommandPalette must navigate to Proxies"
+        );
+        assert!(
+            !shell.read(cx).command_palette().read(cx).is_open(cx),
+            "Selecting a command must auto-close the CommandPalette"
+        );
+    });
+
+    // Execute a real verve-core command (Switch to Direct Mode) via CommandPalette.
+    vcx.simulate_keystrokes("ctrl-k");
+    vcx.update(|window, cx| {
+        let palette = shell.read(cx).command_palette().clone();
+        palette.update(cx, |p, cx| p.set_query("Direct Mode", window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "CommandPalette mode:direct updates runtime proxy_mode",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).runtime().proxy_mode == verve_core::kernel::ProxyMode::Direct
+            })
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

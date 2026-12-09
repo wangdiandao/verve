@@ -75,6 +75,37 @@ shell:
   kernel_more_actions: "More kernel actions"
   close_sheet: "Close panel"
 
+command_palette:
+  accessible_label: "Command Palette"
+  placeholder: "Type a command or search..."
+  empty: "No matching commands"
+  groups:
+    navigation: "Navigation"
+    routing: "Routing & Network"
+    actions: "Actions"
+  items:
+    go_overview: "Go to Overview"
+    go_proxies: "Go to Proxies"
+    go_profiles: "Go to Profiles"
+    go_activity: "Go to Activity"
+    go_settings: "Go to Settings"
+    mode_rule: "Switch to Rule Mode"
+    mode_global: "Switch to Global Mode"
+    mode_direct: "Switch to Direct Mode"
+    toggle_system_proxy: "Toggle System Proxy"
+    enable_system_proxy: "Enable System Proxy"
+    disable_system_proxy: "Disable System Proxy"
+    toggle_tun: "Toggle TUN Mode"
+    enable_tun: "Enable TUN Mode"
+    disable_tun: "Disable TUN Mode"
+    copy_terminal_proxy: "Copy Terminal Proxy Command"
+    start_kernel: "Start Kernel"
+    stop_kernel: "Stop Kernel"
+    restart_kernel: "Restart Kernel"
+    toggle_theme_light: "Switch to Light Theme"
+    toggle_theme_dark: "Switch to Dark Theme"
+    refresh_all_profiles: "Refresh All Profiles"
+
 safety:
   global_direct:
     title: "Global mode is routing all traffic to DIRECT"
@@ -209,6 +240,7 @@ proxies:
   protocol_group: "group"
   protocol_udp: "%{protocol} · UDP"
   probe_tooltip: "Probe %{node}"
+  click_to_probe_tooltip: "Click to test latency"
   locate_tooltip: "Locate selected node"
   test_group_tooltip: "Test group %{group}"
   fixed_badge: "Pinned: %{node}"
@@ -414,6 +446,7 @@ activity:
   pause: "Pause"
   resume: "Resume"
   paused_badge: "Paused"
+  search_toggle: "Toggle search"
   tab:
     connections: "Connections"
     rules: "Rules"
@@ -543,6 +576,10 @@ settings:
     newer_title: "%{file} was written by a newer Verve"
     newer_body: "Its schema version %{found} is newer than this build supports (%{supported}). Settings are read-only for this session: changes apply now but are not saved."
   saved_toast: "Settings saved"
+  dirty_bar:
+    unsaved_changes: "You have unsaved changes"
+    discard: "Discard"
+    save_apply: "Save & Apply"
   category_nav_label: "Settings categories"
   category:
     network: "Network & Takeover"
