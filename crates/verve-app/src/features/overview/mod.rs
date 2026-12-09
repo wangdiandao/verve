@@ -1,11 +1,11 @@
 //! Overview feature slice — Concept C ("Editorial Sanctuary") Material 3 Expressive UI:
-//! typographic Hero Moment on `surface`, borderless Wavy Activity Horizon, sculptural
-//! oversized `HeroTogglePill` takeover controls, centered `ModeButtonGroup`, 2-row
-//! `SegmentedGroup` containment (`24px`/`4px`), and contextual bottom `FloatingActionDock`.
+//! typographic Hero Moment on `surface` with `SoftBurstEmblem`, generous `108px` borderless
+//! Wavy Activity Horizon, sculptural oversized `HeroTogglePill` takeover controls, inline
+//! `ModeButtonGroup` + Terminal Proxy `EditorialSplitButton`, and 2-row `SegmentedGroup`
+//! containment (`24px`/`4px`) with native `Collapsible` node quick-switching.
 
 mod containment;
 mod controls;
-mod dock;
 mod hero;
 pub mod terminal_proxy;
 
@@ -707,20 +707,20 @@ impl Render for OverviewView {
                 .icon(symbol_icon(Symbol::HISTORY))
             });
 
-        let hero_section = self.render_hero_moment(&snapshot, chart_series, cx);
+        let hero_section = self.render_hero_moment(&snapshot, chart_series, window, cx);
         let takeover_controls = self.render_takeover_controls(&snapshot, cx);
-        let mode_switcher = self.render_mode_switcher(snapshot.runtime);
+        let controls_strip = self.render_controls_strip(&snapshot, window, cx);
         let containment_list = self.render_containment_list(&snapshot, cx);
-        let floating_dock = self.render_floating_dock(&snapshot, window, cx);
 
         let canvas = PageCanvas::new()
             .padding_top(px(8.0))
+            .bottom_clearance(px(40.0))
             .gap(px(12.0))
             .when_some(previous_revision_banner, |page, banner| page.child(banner))
             .when_some(global_direct_banner, |page, banner| page.child(banner))
             .child(hero_section)
             .child(takeover_controls)
-            .child(mode_switcher)
+            .child(controls_strip)
             .child(containment_list);
 
         div()
@@ -736,7 +736,6 @@ impl Render for OverviewView {
                     .child(canvas),
             )
             .child(Scrollbar::vertical("overview-scrollbar", &self.scroll))
-            .child(floating_dock)
     }
 }
 
