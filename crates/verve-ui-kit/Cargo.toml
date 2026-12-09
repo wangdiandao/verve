@@ -20,6 +20,12 @@ gpui-base.workspace = true
 gpui-material.workspace = true
 serde.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 gpui-base = { workspace = true, features = ["test-support"] }

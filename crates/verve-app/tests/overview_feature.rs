@@ -405,7 +405,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     assert_eq!(quota.percent, Some(60));
     assert_eq!(
         resolve_profile_expiry(Some(1_893_456_000), 1_795_680_000),
-        ProfileExpiryStatus::Valid("2030-01-01".into())
+        ProfileExpiryStatus::Valid(verve_ui_kit::format_unix_date(1_893_456_000))
     );
     assert_eq!(
         format_kernel_uptime(true, Some(1_795_680_000), 1_795_683_661),

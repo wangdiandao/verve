@@ -168,60 +168,174 @@ pub fn format_elapsed_compact_shared(elapsed_secs: u64) -> SharedString {
     format_elapsed_compact(elapsed_secs).into()
 }
 
-/// Formats a Unix timestamp in milliseconds as a UTC wall-clock time (`HH:MM:SS.mmm`).
+/// Civil date-time components in the proleptic Gregorian calendar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CivilDateTime {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+}
+
+/// Formats a Unix timestamp in milliseconds as a wall-clock time (`HH:MM:SS.mmm`) in the system
+/// local time zone.
 ///
-/// Negative timestamps are clamped to `"00:00:00.000"`.
+/// Non-positive timestamps (`<= 0`) are clamped to `"00:00:00.000"`.
 pub fn format_unix_time_hms_ms(unix_ms: i64) -> String {
     if unix_ms <= 0 {
         return "00:00:00.000".to_owned();
     }
-    let ms_of_day = (unix_ms as u64) % 86_400_000;
-    let hours = ms_of_day / 3_600_000;
-    let minutes = (ms_of_day % 3_600_000) / 60_000;
-    let seconds = (ms_of_day % 60_000) / 1_000;
-    let millis = ms_of_day % 1_000;
+    let secs = unix_ms / 1_000;
+    let millis = (unix_ms % 1_000) as u32;
+    format_civil_time_hms_ms(local_civil_from_unix_secs(secs), millis)
+}
 
+/// Formats a Unix timestamp in seconds as a calendar date (`YYYY-MM-DD`) in the system local time
+/// zone.
+pub fn format_unix_date(unix_secs: i64) -> String {
+    format_civil_date(local_civil_from_unix_secs(unix_secs))
+}
+
+/// Formats a Unix timestamp in seconds as a date and time (`YYYY-MM-DD HH:MM`) in the system
+/// local time zone.
+pub fn format_unix_datetime(unix_secs: i64) -> String {
+    format_civil_datetime(local_civil_from_unix_secs(unix_secs))
+}
+
+fn format_civil_time_hms_ms(civil: CivilDateTime, millis: u32) -> String {
+    let millis = millis.min(999);
     let buf = [
-        b'0' + (hours / 10) as u8,
-        b'0' + (hours % 10) as u8,
+        b'0' + (civil.hour / 10) as u8,
+        b'0' + (civil.hour % 10) as u8,
         b':',
-        b'0' + (minutes / 10) as u8,
-        b'0' + (minutes % 10) as u8,
+        b'0' + (civil.minute / 10) as u8,
+        b'0' + (civil.minute % 10) as u8,
         b':',
-        b'0' + (seconds / 10) as u8,
-        b'0' + (seconds % 10) as u8,
+        b'0' + (civil.second / 10) as u8,
+        b'0' + (civil.second % 10) as u8,
         b'.',
         b'0' + (millis / 100) as u8,
         b'0' + ((millis / 10) % 10) as u8,
         b'0' + (millis % 10) as u8,
     ];
     std::str::from_utf8(&buf)
-        .expect("UTC timestamp bytes are always valid ASCII")
+        .expect("timestamp bytes are always valid ASCII")
         .to_owned()
 }
 
-/// Formats a Unix timestamp in seconds as a UTC calendar date (`YYYY-MM-DD`).
-pub fn format_unix_date(unix_secs: i64) -> String {
-    let days = unix_secs.div_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
+fn format_civil_date(civil: CivilDateTime) -> String {
+    format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day)
 }
 
-/// Formats a Unix timestamp in seconds as a UTC date and time (`YYYY-MM-DD HH:MM`).
-pub fn format_unix_datetime(unix_secs: i64) -> String {
-    let days = unix_secs.div_euclid(86_400);
-    let secs_of_day = unix_secs.rem_euclid(86_400);
+fn format_civil_datetime(civil: CivilDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        civil.year, civil.month, civil.day, civil.hour, civil.minute
+    )
+}
+
+/// Converts a Unix timestamp in seconds into civil date-time components in the system local time
+/// zone, falling back to UTC if the timestamp is outside the OS API's representable range.
+fn local_civil_from_unix_secs(unix_secs: i64) -> CivilDateTime {
+    platform_local_civil_from_unix_secs(unix_secs)
+        .unwrap_or_else(|| utc_civil_from_unix_secs(unix_secs))
+}
+
+#[cfg(windows)]
+fn platform_local_civil_from_unix_secs(unix_secs: i64) -> Option<CivilDateTime> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTimeEx;
+
+    let utc = utc_civil_from_unix_secs(unix_secs);
+    // Win32 SYSTEMTIME accepts years 1601..=30827.
+    if !(1601..=30_827).contains(&utc.year) {
+        return None;
+    }
+    let utc_st = SYSTEMTIME {
+        wYear: utc.year as u16,
+        wMonth: utc.month as u16,
+        wDayOfWeek: 0,
+        wDay: utc.day as u16,
+        wHour: utc.hour as u16,
+        wMinute: utc.minute as u16,
+        wSecond: utc.second as u16,
+        wMilliseconds: 0,
+    };
+    let mut local_st = std::mem::MaybeUninit::<SYSTEMTIME>::zeroed();
+    // SAFETY: `local_st` is a valid writable `SYSTEMTIME`, `utc_st` is initialized, and passing
+    // `null` requests conversion with the current system dynamic time zone (including historical
+    // DST rules for `utc_st.wYear`).
+    let ok = unsafe {
+        SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc_st, local_st.as_mut_ptr())
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `SystemTimeToTzSpecificLocalTimeEx` succeeded and populated `local_st`.
+    let local = unsafe { local_st.assume_init() };
+    Some(CivilDateTime {
+        year: i64::from(local.wYear),
+        month: u32::from(local.wMonth),
+        day: u32::from(local.wDay),
+        hour: u32::from(local.wHour),
+        minute: u32::from(local.wMinute),
+        second: u32::from(local.wSecond),
+    })
+}
+
+#[cfg(unix)]
+fn platform_local_civil_from_unix_secs(unix_secs: i64) -> Option<CivilDateTime> {
+    let time = libc::time_t::try_from(unix_secs).ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `time` and `tm` are valid pointers; `localtime_r` is thread-safe and writes into
+    // `tm`, returning null on error.
+    let ptr = unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `localtime_r` returned a non-null pointer indicating `tm` was initialized.
+    let local = unsafe { tm.assume_init() };
+    Some(CivilDateTime {
+        year: i64::from(local.tm_year) + 1900,
+        month: (local.tm_mon + 1).clamp(1, 12) as u32,
+        day: local.tm_mday.clamp(1, 31) as u32,
+        hour: local.tm_hour.clamp(0, 23) as u32,
+        minute: local.tm_min.clamp(0, 59) as u32,
+        second: local.tm_sec.clamp(0, 59) as u32,
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn platform_local_civil_from_unix_secs(_unix_secs: i64) -> Option<CivilDateTime> {
+    None
+}
+
+fn utc_civil_from_unix_secs(unix_secs: i64) -> CivilDateTime {
+    civil_from_unix_secs_with_offset(unix_secs, 0)
+}
+
+fn civil_from_unix_secs_with_offset(unix_secs: i64, offset_secs: i64) -> CivilDateTime {
+    let shifted = unix_secs.saturating_add(offset_secs);
+    let days = shifted.div_euclid(86_400);
+    let secs_of_day = shifted.rem_euclid(86_400) as u32;
     let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    CivilDateTime {
+        year,
+        month,
+        day,
+        hour: secs_of_day / 3_600,
+        minute: (secs_of_day % 3_600) / 60,
+        second: secs_of_day % 60,
+    }
 }
 
 /// Howard Hinnant's Euclidean civil-date algorithm converting days since `1970-01-01`
 /// into `(year, month, day)` in the proleptic Gregorian calendar.
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let z = days_since_epoch.saturating_add(719_468);
+    let era = if z >= 0 { z } else { z.saturating_sub(146_096) } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
@@ -301,31 +415,101 @@ mod tests {
     }
 
     #[test]
-    fn formats_unix_dates_and_datetimes_utc() {
-        assert_eq!(format_unix_date(0), "1970-01-01");
-        assert_eq!(format_unix_datetime(0), "1970-01-01 00:00");
+    fn formats_civil_dates_and_datetimes_across_offsets() {
+        let fmt_date = |ts, offset| format_civil_date(civil_from_unix_secs_with_offset(ts, offset));
+        let fmt_dt =
+            |ts, offset| format_civil_datetime(civil_from_unix_secs_with_offset(ts, offset));
+        let fmt_hms = |ts, ms, offset| {
+            format_civil_time_hms_ms(civil_from_unix_secs_with_offset(ts, offset), ms)
+        };
 
+        // UTC (offset = 0)
+        assert_eq!(fmt_date(0, 0), "1970-01-01");
+        assert_eq!(fmt_dt(0, 0), "1970-01-01 00:00");
         // 2000-02-29 12:34:56 UTC (century leap year)
-        assert_eq!(format_unix_date(951_827_696), "2000-02-29");
-        assert_eq!(format_unix_datetime(951_827_696), "2000-02-29 12:34");
-
+        assert_eq!(fmt_date(951_827_696, 0), "2000-02-29");
+        assert_eq!(fmt_dt(951_827_696, 0), "2000-02-29 12:34");
         // 2024-02-29 23:59:59 UTC (modern leap day)
-        assert_eq!(format_unix_date(1_709_251_199), "2024-02-29");
-        assert_eq!(format_unix_datetime(1_709_251_199), "2024-02-29 23:59");
-
+        assert_eq!(fmt_date(1_709_251_199, 0), "2024-02-29");
+        assert_eq!(fmt_dt(1_709_251_199, 0), "2024-02-29 23:59");
+        assert_eq!(fmt_hms(1_709_251_199, 123, 0), "23:59:59.123");
         // 2026-11-26 08:05:00 UTC
-        assert_eq!(format_unix_date(1_795_680_300), "2026-11-26");
-        assert_eq!(format_unix_datetime(1_795_680_300), "2026-11-26 08:05");
+        assert_eq!(fmt_date(1_795_680_300, 0), "2026-11-26");
+        assert_eq!(fmt_dt(1_795_680_300, 0), "2026-11-26 08:05");
+
+        // UTC+08:00 (rolls 2024-02-29 23:59:59 UTC into 2024-03-01 07:59:59)
+        let plus_8h = 8 * 3_600;
+        assert_eq!(fmt_date(1_709_251_199, plus_8h), "2024-03-01");
+        assert_eq!(fmt_dt(1_709_251_199, plus_8h), "2024-03-01 07:59");
+        assert_eq!(fmt_hms(1_709_251_199, 123, plus_8h), "07:59:59.123");
+        assert_eq!(fmt_dt(1_795_680_300, plus_8h), "2026-11-26 16:05");
+
+        // UTC-05:00 (rolls 2030-01-01 00:00:00 UTC back into 2029-12-31 19:00:00)
+        let minus_5h = -5 * 3_600;
+        assert_eq!(fmt_date(1_893_456_000, minus_5h), "2029-12-31");
+        assert_eq!(fmt_dt(1_893_456_000, minus_5h), "2029-12-31 19:00");
+
+        // UTC+05:30 (half-hour offset)
+        let plus_5h30 = 5 * 3_600 + 30 * 60;
+        assert_eq!(fmt_dt(1_795_680_300, plus_5h30), "2026-11-26 13:35");
     }
 
     #[test]
-    fn formats_unix_time_hms_ms_utc_and_clamps_negative() {
+    fn formats_unix_timestamps_consistently_in_system_local_timezone() {
         assert_eq!(format_unix_time_hms_ms(-1), "00:00:00.000");
         assert_eq!(format_unix_time_hms_ms(i64::MIN), "00:00:00.000");
         assert_eq!(format_unix_time_hms_ms(0), "00:00:00.000");
-        assert_eq!(format_unix_time_hms_ms(3_661_005), "01:01:01.005");
-        // 2024-02-29 23:59:59.123 UTC
-        assert_eq!(format_unix_time_hms_ms(1_709_251_199_123), "23:59:59.123");
+
+        for ts in [3_661_i64, 951_827_696, 1_709_251_199, 1_795_680_300] {
+            let date = format_unix_date(ts);
+            let datetime = format_unix_datetime(ts);
+            let hms_ms = format_unix_time_hms_ms(ts * 1_000 + 456);
+
+            assert_eq!(date.len(), 10, "ts={ts}: {date}");
+            assert_eq!(datetime.len(), 16, "ts={ts}: {datetime}");
+            assert_eq!(hms_ms.len(), 12, "ts={ts}: {hms_ms}");
+            assert!(
+                datetime.starts_with(&date),
+                "date `{date}` must match prefix of datetime `{datetime}`"
+            );
+            let hm = &datetime[11..16];
+            assert!(
+                hms_ms.starts_with(hm),
+                "HH:MM `{hm}` must match prefix of `{hms_ms}`"
+            );
+            assert!(
+                hms_ms.ends_with(".456"),
+                "expected .456 suffix in `{hms_ms}`"
+            );
+
+            // Local civil time must lie within valid IANA timezone bounds (-12h..=+14h) of UTC.
+            let local = local_civil_from_unix_secs(ts);
+            let utc = utc_civil_from_unix_secs(ts);
+            let to_approx_secs = |c: CivilDateTime| -> i64 {
+                // Convert civil date-time back to days using Hinnant's inverse formula.
+                let y = c.year - i64::from(c.month <= 2);
+                let era = if y >= 0 { y } else { y - 399 } / 400;
+                let yoe = (y - era * 400) as u64;
+                let m = u64::from(c.month);
+                let d = u64::from(c.day);
+                let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                let days = era * 146_097 + (doe as i64) - 719_468;
+                days * 86_400
+                    + i64::from(c.hour) * 3_600
+                    + i64::from(c.minute) * 60
+                    + i64::from(c.second)
+            };
+            let delta = to_approx_secs(local) - to_approx_secs(utc);
+            assert!(
+                (-12 * 3_600..=14 * 3_600).contains(&delta),
+                "local offset {delta}s for ts={ts} outside [-12h, +14h]"
+            );
+        }
+
+        // Out-of-range timestamps safely fall back without panicking.
+        let _ = format_unix_date(i64::MIN);
+        let _ = format_unix_datetime(i64::MAX);
     }
 
     #[test]
