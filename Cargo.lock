@@ -8778,7 +8778,9 @@ dependencies = [
  "gpui-base",
  "gpui-material",
  "gpui-pre",
+ "libc",
  "serde",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -26,9 +26,9 @@ pub struct QuotaSummary {
 pub enum ProfileExpiryStatus {
     /// Subscription has no expiration timestamp (or non-positive sentinel such as `Some(0)`).
     Never,
-    /// Subscription expires on the formatted UTC date (`YYYY-MM-DD`).
+    /// Subscription expires on the formatted local date (`YYYY-MM-DD`).
     Valid(String),
-    /// Subscription already expired on the formatted UTC date (`YYYY-MM-DD`).
+    /// Subscription already expired on the formatted local date (`YYYY-MM-DD`).
     Expired(String),
 }
 
@@ -141,11 +141,11 @@ mod tests {
         );
         assert_eq!(
             resolve_profile_expiry(Some(1_709_251_199), now),
-            ProfileExpiryStatus::Expired("2024-02-29".into())
+            ProfileExpiryStatus::Expired(format_unix_date(1_709_251_199))
         );
         assert_eq!(
             resolve_profile_expiry(Some(1_800_000_000), now),
-            ProfileExpiryStatus::Valid("2027-01-15".into())
+            ProfileExpiryStatus::Valid(format_unix_date(1_800_000_000))
         );
     }
 }
