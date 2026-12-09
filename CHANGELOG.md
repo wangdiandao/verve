@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### UI & UX
+
+- Replaced the leading code (`<>`) glyph on the **Settings → Data & Maintenance → About** GitHub repository link with a monochrome theme-tinted GitHub mark icon.
+
 ## 0.5.0 - 2026-12-09
 
 ### Core & Kernel
