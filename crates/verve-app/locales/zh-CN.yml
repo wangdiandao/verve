@@ -815,7 +815,7 @@ settings:
     unified_delay: "统一延迟"
     auto_close_connections: "切换节点时自动断开旧连接"
     delay_url_label: "默认测速 URL"
-    delay_url_placeholder: "http://www.gstatic.com/generate_204"
+    delay_url_placeholder: "https://cp.cloudflare.com/generate_204"
     delay_url_invalid: "请输入以 http:// 或 https:// 开头的有效测速 URL"
     delay_timeout_label: "测速超时（毫秒）"
     delay_timeout_placeholder: "5000"

@@ -304,7 +304,7 @@ const YAML_PROXY_GROUP_KEYS: &[StaticCandidate] = &[
     },
     StaticCandidate {
         label: "url",
-        insert_text: "url: https://www.gstatic.com/generate_204",
+        insert_text: "url: https://cp.cloudflare.com/generate_204",
         detail: "Health-check probe URL",
         kind: CompletionItemKind::PROPERTY,
     },
