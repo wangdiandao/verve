@@ -27,7 +27,9 @@ use gpui_material::MaterialRoot;
 use verve_app::features::activity::{
     ActivityTab, ActivityView, ConnectionSortColumn, ConnectionsViewMode, LogLevelFilter,
 };
-use verve_app::features::overview::{OverviewView, format_exit_ip_summary};
+use verve_app::features::overview::{
+    OverviewView, format_exit_ip_compact, format_exit_ip_details, format_exit_ip_summary,
+};
 use verve_app::features::profiles::{ProfilesView, reorder_profile_ids};
 use verve_app::features::proxies::{ProxiesView, is_group_fixed};
 use verve_app::features::settings::{
@@ -380,6 +382,14 @@ fn overview_exit_ip_is_strictly_on_demand_and_handles_success_and_error(cx: &mut
         format_exit_ip_summary(&info),
         "203.0.113.42 (Japan · Tokyo · Cloudflare)"
     );
+    assert_eq!(
+        format_exit_ip_compact(&info),
+        "203.0.113.42 · Japan · Tokyo"
+    );
+    assert_eq!(
+        format_exit_ip_details(&info).as_deref(),
+        Some("Japan · Tokyo · Cloudflare · AS13335")
+    );
 
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
@@ -403,6 +413,200 @@ fn overview_exit_ip_is_strictly_on_demand_and_handles_success_and_error(cx: &mut
     .unwrap();
 
     rt.block_on(async { handle.shutdown().await.unwrap() });
+}
+
+#[gpui::test]
+fn overview_exit_ip_preserves_single_row_status_bar_for_long_results(cx: &mut TestAppContext) {
+    use gpui::ElementId;
+    use gpui_material::test::TestAppContextExt as _;
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    cx.background_executor.allow_parking();
+    init_test_theme(cx);
+
+    let scenarios = [
+        (
+            "zh-CN",
+            1080.0_f32,
+            ExitIpInfo {
+                ip: "103.151.173.219".into(),
+                country: Some("Japan".into()),
+                region: Some("Tokyo".into()),
+                city: Some("Tokyo".into()),
+                isp: Some("IKUUU NETWORK LTD".into()),
+                asn: Some("AS13335".into()),
+                via_proxy: true,
+                checked_at_unix_secs: 1_760_000_000,
+            },
+        ),
+        (
+            "en-US",
+            1080.0_f32,
+            ExitIpInfo {
+                ip: "2400:cb00:2048:1::6814:155".into(),
+                country: Some("United States".into()),
+                region: Some("California".into()),
+                city: Some("San Francisco".into()),
+                isp: Some("Cloudflare Enterprise Transit Network Corporation".into()),
+                asn: Some("AS13335".into()),
+                via_proxy: true,
+                checked_at_unix_secs: 1_760_000_000,
+            },
+        ),
+        (
+            "en-US",
+            760.0_f32,
+            ExitIpInfo {
+                ip: "2400:cb00:2048:1::6814:155".into(),
+                country: Some("United States".into()),
+                region: Some("California".into()),
+                city: Some("San Francisco".into()),
+                isp: Some("Cloudflare Enterprise Transit Network Corporation".into()),
+                asn: Some("AS13335".into()),
+                via_proxy: false,
+                checked_at_unix_secs: 1_760_000_000,
+            },
+        ),
+    ];
+
+    for (idx, (locale, width_px, info)) in scenarios.into_iter().enumerate() {
+        verve_app::i18n::apply_locale(locale);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        let cfg_mgr = ConfigManager::open(dir.path()).expect("cfg");
+        let mut handle = rt
+            .block_on(async {
+                AppCoordinator::spawn(
+                    cfg_mgr,
+                    CompilerPipeline::default(),
+                    KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+                    Arc::new(V006MockKernel::default()),
+                    CoordinatorConfig {
+                        control_endpoint: ControlEndpoint::default_for_session(&format!(
+                            "v006-exit-ip-layout-{idx}"
+                        )),
+                        system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                        exit_ip_lookup: Some(Arc::new(StaticExitIpLookup::new(info))),
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("spawn coordinator");
+
+        let store = cx.new(|cx| {
+            UiStore::new(
+                Arc::clone(handle.snapshots()),
+                Arc::new(handle.telemetry().clone()),
+                rt.handle().clone(),
+                cx,
+            )
+        });
+        let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+
+        let opts = cx.read(|cx| {
+            let mut opts = default_main_window_options(cx);
+            opts.window_bounds = Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                None,
+                gpui::size(gpui::px(width_px), gpui::px(720.0)),
+                cx,
+            )));
+            opts
+        });
+
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let (window, host) = cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store, commands, window, cx));
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let shell_handle = shell.read(cx).shell_handle().clone();
+            let body = cx.new(|cx| OverviewView::new(store_c, cmds_c, shell_handle, cx));
+            cx.new(|_| FeatureTestHost {
+                body,
+                sheet_host,
+                confirm_host,
+            })
+        });
+        let view = cx.read(|cx| host.read(cx).body.clone());
+
+        let measure_bar = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                let _ = window.draw(cx);
+                let bar = gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("overview-status-bar"),
+                )
+                .expect("overview-status-bar bounds");
+                let leading = gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("overview-status-leading"),
+                )
+                .expect("overview-status-leading bounds");
+                let exit_ip = gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("overview-exit-ip-section"),
+                )
+                .expect("overview-exit-ip-section bounds");
+                (bar.bounds(), leading.bounds(), exit_ip.bounds())
+            })
+            .unwrap()
+        };
+
+        let (bar_before, leading_before, exit_before) = measure_bar(cx);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(view.update(cx, |v, cx| v.refresh_exit_ip(window, cx)));
+        })
+        .unwrap();
+
+        wait_until(cx, Duration::from_secs(3), "exit ip populated", |cx| {
+            cx.read(|cx| view.read(cx).exit_ip().is_some() && !view.read(cx).is_exit_ip_loading())
+        });
+
+        let (bar_after, leading_after, exit_after) = measure_bar(cx);
+
+        assert!(
+            (f32::from(bar_after.size.height) - f32::from(bar_before.size.height)).abs() <= 1.0,
+            "scenario {idx} ({locale} @ {width_px}px): status bar height shifted from {:?} to {:?}",
+            bar_before.size.height,
+            bar_after.size.height
+        );
+        assert!(
+            (f32::from(leading_after.size.height) - f32::from(leading_before.size.height)).abs()
+                <= 1.0,
+            "scenario {idx} ({locale} @ {width_px}px): leading status group wrapped from {:?} to {:?}",
+            leading_before.size.height,
+            leading_after.size.height
+        );
+        assert!(
+            (f32::from(exit_after.origin.y) - f32::from(exit_before.origin.y)).abs() <= 1.0,
+            "scenario {idx} ({locale} @ {width_px}px): exit IP chip moved vertically from {:?} to {:?}",
+            exit_before.origin.y,
+            exit_after.origin.y
+        );
+        assert!(
+            exit_after.origin.x >= leading_after.right(),
+            "scenario {idx} ({locale} @ {width_px}px): exit IP chip overlapped leading status ({:?} vs {:?})",
+            exit_after.origin.x,
+            leading_after.right()
+        );
+        assert!(
+            exit_after.right() <= bar_after.right() + gpui::px(1.0),
+            "scenario {idx} ({locale} @ {width_px}px): exit IP chip overflowed status bar ({:?} > {:?})",
+            exit_after.right(),
+            bar_after.right()
+        );
+
+        rt.block_on(async { handle.shutdown().await.unwrap() });
+    }
 }
 
 #[gpui::test]

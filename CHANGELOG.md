@@ -9,6 +9,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - **Continuous constant-velocity traffic chart scrolling**: replaced the `0.82s` ease-out per-tick slide in the Overview `TrafficChart` with a phase-locked continuous conveyor-belt scroll (adaptive sample-period estimation, subtle jitter cushion, and seamless head-point retention), eliminating the start-stop lurching on 1 Hz traffic updates while preserving smooth Y-axis scaling and `0fps` idle/unfocused/reduced-motion settling.
 - Replaced the leading code (`<>`) glyph on the **Settings → Data & Maintenance → About** GitHub repository link with a monochrome theme-tinted GitHub mark icon.
 - Format UI timestamps (`format_unix_datetime`, `format_unix_date`, and `format_unix_time_hms_ms` — including subscription last-updated/failure times, expiration dates, WebDAV backup timestamps, and Activity log/connection times) in the system local time zone instead of UTC.
+- Fixed the Overview top status bar wrapping the service status pill onto a second line after detecting a long Exit IP result: the Exit IP chip now renders a compact single-row summary (`IP · location · route`) with responsive ellipsis truncation (keeping the proxy/direct route suffix intact) and moves full location, ISP, and ASN details into a rich hover tooltip.
 
 ## 0.5.0 - 2026-12-09
 
