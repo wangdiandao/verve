@@ -6,16 +6,15 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, ControlSize, IconButton, Scrollbar, Text, Tooltip};
+use gpui_material::theme::{ColorRole, LogicalEdges};
+use gpui_material::{Button, ButtonVariant, ControlSize, Scrollbar, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::{
     CompileDiagnostic, ItemDelta, KeyChange, KeyChangeKind, StageLogLevel, StageTrial, ValueShape,
 };
 use verve_ui_kit::{
-    AnimatedChevron, DisclosureReveal, EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader,
-    SegmentedGroup, SegmentedRow, ThemeTokens, TonalPill, TonalPillTone, mono_font_family,
-    theme_tokens,
+    CollapsibleColors, EmptyCanvas, ModeButtonGroup, ModeOption, SegmentedGroup, SegmentedRow,
+    ThemeTokens, TonalPill, TonalPillTone, editorial_collapsible, mono_font_family, theme_tokens,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -146,76 +145,7 @@ impl OverrideWorkbenchSheet {
         });
 
         let weak_toggle = cx.weak_entity();
-        let mut right_controls = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0));
-
-        if self.panel_tab == WorkbenchPanelTab::Console && !self.console_logs.is_empty() {
-            let weak_clear = cx.weak_entity();
-            right_controls = right_controls.child(
-                Button::new(
-                    "workbench-clear-console-btn",
-                    rust_i18n::t!("profiles.workbench.clear_console_btn").into_owned(),
-                )
-                .size(ControlSize::ExtraSmall)
-                .variant(ButtonVariant::Text)
-                .on_activate(move |_, cx| {
-                    let _ = weak_clear.update(cx, |this, cx| {
-                        this.clear_console_logs(cx);
-                    });
-                }),
-            );
-        }
-
-        let toggle_label = if self.panel_open {
-            rust_i18n::t!("profiles.workbench.collapse_panel_btn").into_owned()
-        } else {
-            rust_i18n::t!("profiles.workbench.expand_panel_btn").into_owned()
-        };
-        right_controls = right_controls.child(Tooltip::plain(
-            "workbench-toggle-panel-tip",
-            IconButton::new(
-                "workbench-toggle-panel-btn",
-                toggle_label.clone(),
-                AnimatedChevron::new("workbench-output-chevron", !self.panel_open),
-            )
-            .size(ControlSize::ExtraSmall)
-            .on_activate(move |_, cx| {
-                let _ = weak_toggle.update(cx, |this, cx| {
-                    this.toggle_panel(cx);
-                });
-            }),
-            toggle_label,
-        ));
-
-        let header = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(panel_switcher)
-            .child(right_controls);
-
-        let container = div()
-            .id("workbench-output-panel")
-            .w_full()
-            .flex_none()
-            .rounded(px(20.0))
-            .bg(tokens.surface_container)
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(header);
-
-        if !self.panel_open {
-            return container;
-        }
+        let panel_title = rust_i18n::t!("profiles.workbench.panel_tabs_label").into_owned();
 
         let body: AnyElement = match self.panel_tab {
             WorkbenchPanelTab::Diagnostics => self.diagnostic_content(cx),
@@ -223,28 +153,72 @@ impl OverrideWorkbenchSheet {
             WorkbenchPanelTab::TestRun => self.trial_content(&tokens, cx),
         };
 
-        container.child(DisclosureReveal::new(
-            "workbench-output-reveal",
-            div()
-                .relative()
-                .w_full()
-                .child(
+        let scroll_content = div()
+            .relative()
+            .w_full()
+            .child(
+                div()
+                    .id("workbench-output-scroll")
+                    .w_full()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.panel_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(body),
+            )
+            .child(Scrollbar::vertical(
+                "workbench-output-scrollbar",
+                &self.panel_scroll,
+            ));
+
+        let mut panel =
+            editorial_collapsible("workbench-output-panel", panel_title, self.panel_open)
+                .header_content(
                     div()
-                        .id("workbench-output-scroll")
-                        .w_full()
-                        .max_h(px(220.0))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.panel_scroll)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(body),
+                        .id("workbench-panel-tabs-wrap")
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(panel_switcher),
                 )
-                .child(Scrollbar::vertical(
-                    "workbench-output-scrollbar",
-                    &self.panel_scroll,
-                )),
-        ))
+                .colors(CollapsibleColors {
+                    container: Some(tokens.surface_container),
+                    icon: Some(tokens.on_surface_variant),
+                    ..Default::default()
+                })
+                .content_padding(LogicalEdges::new(0.0, 10.0, 10.0, 10.0))
+                .on_open_change(move |open, _, cx| {
+                    let _ = weak_toggle.update(cx, |this, cx| {
+                        if this.panel_open != open {
+                            this.toggle_panel(cx);
+                        }
+                    });
+                })
+                .content(scroll_content);
+
+        if self.panel_tab == WorkbenchPanelTab::Console && !self.console_logs.is_empty() {
+            let weak_clear = cx.weak_entity();
+            panel = panel.trailing(
+                div()
+                    .id("workbench-clear-console-wrap")
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(
+                            "workbench-clear-console-btn",
+                            rust_i18n::t!("profiles.workbench.clear_console_btn").into_owned(),
+                        )
+                        .size(ControlSize::ExtraSmall)
+                        .variant(ButtonVariant::Text)
+                        .on_activate(move |_, cx| {
+                            let _ = weak_clear.update(cx, |this, cx| {
+                                this.clear_console_logs(cx);
+                            });
+                        }),
+                    ),
+            );
+        }
+
+        div().w_full().flex_none().child(panel)
     }
 
     fn diagnostic_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -395,18 +369,12 @@ impl OverrideWorkbenchSheet {
             )
             .icon(symbol_icon(Symbol::SCIENCE).size(px(28.0)))
             .action(
-                Button::new("workbench-empty-test-run-btn", trial_label.clone())
+                Button::new("workbench-empty-test-run-btn", trial_label)
                     .size(ControlSize::Small)
                     .variant(ButtonVariant::FilledTonal)
-                    .leading_icon(if running {
-                        MorphLoader::new("workbench-empty-trial-loader", trial_label)
-                            .size(px(16.0))
-                            .color(tokens.on_secondary_container)
-                            .into_any_element()
-                    } else {
-                        symbol_icon(Symbol::SCIENCE).into_any_element()
-                    })
-                    .disabled(disabled)
+                    .leading_icon(symbol_icon(Symbol::SCIENCE))
+                    .loading(running)
+                    .disabled(disabled && !running)
                     .on_activate(move |window, cx| {
                         let _ = weak_trial.update(cx, |this, cx| {
                             this.run_trial(window, cx);

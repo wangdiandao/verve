@@ -877,6 +877,21 @@ fn profiles_renders_compile_diagnostic_banner_when_activation_fails(cx: &mut Tes
         cx.update_window(window.into(), |_, window, cx| {
             shell.update(cx, |s, cx| s.navigate(RouteId::Profiles, window, cx));
             let _ = window.draw(cx);
+            assert!(
+                gpui_base::test_support::find(window, &[], &"profiles-compile-diagnostic".into())
+                    .is_some(),
+                "native Banner for compile diagnostic must be rendered"
+            );
+            assert!(
+                gpui_base::test_support::find(window, &[], &("profile-meta", 0usize).into())
+                    .is_none(),
+                "Edit Metadata action must live in the overflow menu, not inline on the row"
+            );
+            assert!(
+                gpui_base::test_support::find(window, &[], &("profile-more-btn", 0usize).into())
+                    .is_some(),
+                "overflow menu trigger button must be rendered on the row"
+            );
         })
         .expect("Profiles route with diagnostic banner must draw cleanly");
     }

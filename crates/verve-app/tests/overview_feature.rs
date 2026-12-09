@@ -744,7 +744,7 @@ fn overview_profile_refresh_shows_spinner_and_blocks_duplicate_clicks(cx: &mut T
     });
 
     let refresh_btn_id = ElementId::from("overview-profile-refresh");
-    let spinner_id = ElementId::from("overview-profile-refresh-loader");
+    let spinner_id = ElementId::from((refresh_btn_id.clone(), "loading-spinner"));
 
     let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
     let refresh_center = visual_cx.update(|window, cx| {
@@ -886,7 +886,7 @@ fn overview_profile_refresh_shows_spinner_and_blocks_duplicate_clicks(cx: &mut T
 }
 
 #[gpui::test]
-fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
+fn overview_editorial_sanctuary_controls_containment_and_terminal_proxy_interactions(
     cx: &mut TestAppContext,
 ) {
     let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -950,6 +950,8 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
     });
 
     let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+    let collapsible_trigger_id =
+        ElementId::from((ElementId::from("overview-outbound-collapsible"), "trigger"));
     let expand_bounds = visual_cx.update(|window, cx| {
         let _ = window.draw(cx);
 
@@ -962,7 +964,8 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
             .expect("TUN HeroTogglePill must render");
         assert_ne!(tun.disabled(), Some(true));
 
-        // Centered connected ModeButtonGroup, WavyQuotaBar, and contextual FloatingActionDock.
+        // Connected ModeButtonGroup, SoftBurstEmblem, WavyQuotaBar, inline Terminal Proxy split button,
+        // and upgraded LatencyBadge must render, while redundant FloatingActionDock is absent.
         for mode_id in ["rule", "global", "direct"] {
             assert!(
                 gpui_base::test_support::find(
@@ -976,8 +979,8 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
         }
         assert!(
             gpui_base::test_support::find(window, &[], &ElementId::from("overview-hero-emblem"))
-                .is_none(),
-            "SoftBurstEmblem must not render in Overview status strip"
+                .is_some(),
+            "SoftBurstEmblem must render in Overview status strip"
         );
         assert!(
             gpui_base::test_support::find(
@@ -989,20 +992,35 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
             "WavyQuotaBar must render for quota profile"
         );
         assert!(
-            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-mode"))
-                .is_some(),
-            "FloatingActionDock mode cycle button must render"
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-terminal-proxy-split")
+            )
+            .is_some(),
+            "inline Terminal Proxy EditorialSplitButton must render"
         );
         assert!(
-            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-exit-ip"))
-                .is_some(),
-            "FloatingActionDock Exit IP button must render"
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-outbound-latency")
+            )
+            .is_some(),
+            "upgraded LatencyBadge must render with stable id"
         );
-        assert!(
-            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-kernel"))
-                .is_some(),
-            "FloatingActionDock kernel action button must render"
-        );
+        for removed_dock_id in [
+            "overview-floating-dock",
+            "overview-dock-mode",
+            "overview-dock-exit-ip",
+            "overview-dock-kernel",
+        ] {
+            assert!(
+                gpui_base::test_support::find(window, &[], &ElementId::from(removed_dock_id))
+                    .is_none(),
+                "redundant FloatingActionDock element '{removed_dock_id}' must not render"
+            );
+        }
 
         let opt0_id = ElementId::from((ElementId::from("overview-outbound-opt-0"), "activate"));
         // Active Exit Node inline quick-switch chips stay collapsed until expanded.
@@ -1010,41 +1028,28 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
             gpui_base::test_support::find(window, &[], &opt0_id).is_none(),
             "inline node quick-switch chips should start collapsed"
         );
-        let btn = gpui_base::test_support::find(
-            window,
-            &[],
-            &ElementId::from("overview-outbound-expand"),
-        )
-        .expect("outbound expand button must render");
+        let trigger = gpui_base::test_support::find(window, &[], &collapsible_trigger_id)
+            .expect("native editorial_collapsible trigger must render");
         assert_ne!(
-            btn.disabled(),
+            trigger.disabled(),
             Some(true),
-            "outbound expand button must be enabled"
+            "collapsible trigger must be enabled for selectable proxy group"
         );
-        let dock_btn =
-            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-kernel"))
-                .unwrap();
-        assert!(
-            btn.bounds().bottom() <= dock_btn.bounds().top(),
-            "outbound expand button ({:?}) must not be occluded by floating dock ({:?})",
-            btn.bounds(),
-            dock_btn.bounds()
-        );
-        btn.bounds()
+        trigger.bounds()
     });
-    let expand_center = expand_bounds.center();
+    let expand_center = gpui::point(expand_bounds.left() + px(48.0), expand_bounds.center().y);
 
     let opt0_id = ElementId::from((ElementId::from("overview-outbound-opt-0"), "activate"));
     let opt1_id = ElementId::from((ElementId::from("overview-outbound-opt-1"), "activate"));
 
-    // Click expand toggle -> inline node chips appear without collapsing immediately.
+    // Click collapsible row -> inline node chips appear without collapsing immediately.
     visual_cx.simulate_click(expand_center, Modifiers::default());
     visual_cx.run_until_parked();
     visual_cx.update(|window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(window, &[], &opt0_id).is_some(),
-            "expanding Active Exit Node must reveal inline quick-switch node chips"
+            "expanding Active Exit Node collapsible must reveal inline quick-switch node chips"
         );
         assert!(
             gpui_base::test_support::find(window, &[], &opt1_id).is_some(),
@@ -1052,15 +1057,30 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
         );
     });
 
-    // Click expand toggle again -> collapses cleanly.
+    // Click collapsible row again -> collapses cleanly.
     visual_cx.simulate_click(expand_center, Modifiers::default());
     visual_cx.run_until_parked();
     visual_cx.update(|window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(window, &[], &opt0_id).is_none(),
-            "second click on expand toggle must collapse inline node chips"
+            "second click on collapsible header must collapse inline node chips"
         );
+    });
+
+    // Also exercise smooth throughput number interpolation with motion enabled.
+    visual_cx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        let _ = window.draw(cx);
+    });
+    snapshots.publish_telemetry(|telemetry| {
+        telemetry.download_bps = 3_145_728;
+        telemetry.upload_bps = 524_288;
+    });
+    visual_cx.run_until_parked();
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
     });
 
     drop(shell);
@@ -1073,7 +1093,7 @@ fn overview_editorial_sanctuary_controls_containment_and_dock_interactions(
 }
 
 #[gpui::test]
-fn overview_default_1080x720_clears_floating_dock_and_deduplicates_switches(
+fn overview_default_1080x720_fits_viewport_without_dock_and_deduplicates_switches(
     cx: &mut TestAppContext,
 ) {
     let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1137,17 +1157,28 @@ fn overview_default_1080x720_clears_floating_dock_and_deduplicates_switches(
 
     let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
 
-    let assert_rows_clear_dock = |window: &mut gpui::Window, phase: &str| {
+    let assert_rows_fit_viewport = |window: &mut gpui::Window, phase: &str| {
+        let viewport_bottom = window.viewport_size().height;
         let profile_row =
             gpui_base::test_support::find(window, &[], &ElementId::from("overview-profile-row"))
                 .unwrap_or_else(|| panic!("[{phase}] overview-profile-row must render"));
         let outbound_row =
             gpui_base::test_support::find(window, &[], &ElementId::from("overview-outbound-row"))
                 .unwrap_or_else(|| panic!("[{phase}] overview-outbound-row must render"));
-        let dock_kernel =
-            gpui_base::test_support::find(window, &[], &ElementId::from("overview-dock-kernel"))
-                .unwrap_or_else(|| panic!("[{phase}] overview-dock-kernel must render"));
-        let dock_top_edge = dock_kernel.bounds().top() - px(6.0);
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-floating-dock"))
+                .is_none(),
+            "[{phase}] FloatingActionDock must not render on Overview"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-terminal-proxy-split")
+            )
+            .is_some(),
+            "[{phase}] inline Terminal Proxy split button must render"
+        );
 
         assert!(
             profile_row.bounds().bottom() <= outbound_row.bounds().top(),
@@ -1156,18 +1187,17 @@ fn overview_default_1080x720_clears_floating_dock_and_deduplicates_switches(
             outbound_row.bounds()
         );
         assert!(
-            outbound_row.bounds().bottom() <= dock_top_edge,
-            "[{phase}] 2nd containment row bottom ({:?}) must clear FloatingActionDock top ({:?}, dock btn {:?}) at 1080x720",
+            outbound_row.bounds().bottom() <= viewport_bottom,
+            "[{phase}] 2nd containment row bottom ({:?}) must fit inside 1080x720 viewport ({:?})",
             outbound_row.bounds().bottom(),
-            dock_top_edge,
-            dock_kernel.bounds()
+            viewport_bottom
         );
     };
 
     // 1. Default stopped/empty state at 1080x720.
     visual_cx.update(|window, cx| {
         let _ = window.draw(cx);
-        assert_rows_clear_dock(window, "empty-stopped");
+        assert_rows_fit_viewport(window, "empty-stopped");
 
         // Verify HeroTogglePill has exactly one Role::Switch per control (no nested twin pill).
         let sysproxy =
@@ -1199,7 +1229,7 @@ fn overview_default_1080x720_clears_floating_dock_and_deduplicates_switches(
     visual_cx.run_until_parked();
     visual_cx.update(|window, cx| {
         let _ = window.draw(cx);
-        assert_rows_clear_dock(window, "populated-running");
+        assert_rows_fit_viewport(window, "populated-running");
     });
 
     drop(shell);

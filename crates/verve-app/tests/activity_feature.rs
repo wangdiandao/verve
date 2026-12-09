@@ -655,6 +655,33 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         assert_eq!(udp_only[0].id, "conn-2");
         let _ = window.draw(cx);
 
+        // Search starts collapsed; toggle & Ctrl+F action open/close collapsible SearchBar cleanly
+        let search_bar_id = gpui::ElementId::from((
+            gpui::ElementId::from("activity-connections-search"),
+            "inline-bar",
+        ));
+        assert!(!view.read(cx).is_search_open());
+        assert!(
+            gpui_base::test_support::find(window, &[], &search_bar_id).is_none(),
+            "Collapsible inline SearchBar must be hidden when search is closed"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &"activity-connections-search-toggle".into()
+            )
+            .is_some(),
+            "Connections dock must expose compact search toggle button"
+        );
+        view.update(cx, |v, cx| v.toggle_active_search(window, cx));
+        assert!(view.read(cx).is_search_open());
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &search_bar_id).is_some(),
+            "Collapsible inline SearchBar must render when search is open"
+        );
+
         // Reset protocol to All, filter by keyword "github" -> conn-1
         view.update(cx, |v, cx| {
             v.set_protocol_filter(ProtocolFilter::All, cx);
@@ -673,16 +700,39 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         assert!(view.read(cx).visible_connections(cx).is_empty());
         let _ = window.draw(cx);
 
-        // Clear search
-        view.update(cx, |v, cx| v.set_connections_query("", window, cx));
+        // Closing search via toggle clears query and collapses search bar
+        view.update(cx, |v, cx| v.toggle_active_search(window, cx));
+        assert!(!view.read(cx).is_search_open());
+        assert!(view.read(cx).connections_query().is_empty());
         assert_eq!(view.read(cx).visible_connections(cx).len(), 3);
+        let _ = window.draw(cx);
 
-        // Pause freeze
-        view.update(cx, |v, cx| v.toggle_connections_pause(cx));
-        assert!(view.read(cx).is_connections_paused());
+        // Focus ActivityView so we can test the real Ctrl+F keybinding below
+        let focus_handle = view.read(cx).focus_handle().clone();
+        focus_handle.focus(window, cx);
         let _ = window.draw(cx);
     })
     .expect("connections filter/sort/pause draw must succeed");
+
+    // Real Ctrl+F keystroke opens & focuses collapsible search cleanly
+    {
+        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.read(|cx| {
+            assert!(
+                view.read(cx).is_search_open(),
+                "Ctrl+F must open Activity search bar"
+            );
+        });
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| v.toggle_active_search(window, cx));
+            assert!(!view.read(cx).is_search_open());
+            // Re-enable pause freeze for the snapshot-freeze check below
+            view.update(cx, |v, cx| v.toggle_connections_pause(cx));
+            assert!(view.read(cx).is_connections_paused());
+            let _ = window.draw(cx);
+        });
+    }
 
     // Mutate snapshot while paused: visible_connections must remain frozen at 3!
     snapshots.publish_activity(|a| {
@@ -750,6 +800,19 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
             });
             assert!(sheet_host.read(cx).is_open(cx));
             let _ = window.draw(cx);
+            for selectable_id in [
+                "conn-detail-host",
+                "conn-detail-sniff-host",
+                "conn-detail-source",
+                "conn-detail-dest",
+                "conn-detail-rule",
+                "conn-detail-process-path",
+            ] {
+                assert!(
+                    gpui_base::test_support::find(window, &[], &selectable_id.into()).is_some(),
+                    "ConnectionDetailSheet must render SelectableText `{selectable_id}`"
+                );
+            }
 
             let qr = detail.update(cx, |d, cx| d.open_quick_rule(window, cx));
             assert!(sheet_host.read(cx).is_open(cx));
@@ -888,6 +951,11 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         assert_eq!(all_logs.len(), 4);
         assert_eq!(all_logs[0].level, LogLevel::Error);
         assert_eq!(all_logs[3].level, LogLevel::Debug);
+        assert!(
+            gpui_base::test_support::find(window, &[], &("activity-log-payload", 0usize).into())
+                .is_some(),
+            "Logs rows must render native SelectableText payloads"
+        );
 
         // Copy log line
         view.update(cx, |v, cx| v.copy_log_entry(&all_logs[0], cx));

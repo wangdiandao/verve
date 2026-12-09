@@ -17,17 +17,18 @@ use gpui::{
     ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
     div, px,
 };
-use gpui_material::theme::ColorRole;
+use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
-    Button, ButtonVariant, ControlSize, IconButton, Scrollbar, SearchBar, SearchStyle,
-    SemanticTone, Text, TextFieldColorOverrides, TextFieldColors, TextFieldEvent, TextFieldState,
-    Tooltip,
+    Banner, BannerColors, Button, ButtonVariant, ControlSize, IconButton, Scrollbar, SearchBar,
+    SearchStyle, SemanticTone, Text, TextFieldColorOverrides, TextFieldColors, TextFieldEvent,
+    TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileSource, ProfileUsage};
 use verve_core::{DomainKind, OverrideTarget, ProfilesSlice, parse_deep_link_import_url};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, PageCanvas, SegmentedGroup, theme_tokens,
+    DockDivider, EmptyCanvas, FloatingActionDock, PageCanvas, SegmentedGroup, ToolbarExitDirection,
+    ToolbarScrollBehavior, ToolbarScrollState, theme_tokens,
 };
 
 pub use editor_sheet::{
@@ -180,6 +181,7 @@ pub struct ProfilesView {
     pub(super) commands: CommandDispatcher,
     shell: ShellHandle,
     scroll: ScrollHandle,
+    dock_scroll_state: Entity<ToolbarScrollState>,
     url_input: Option<Entity<TextFieldState>>,
     url_has_text: bool,
     url_error: Option<String>,
@@ -206,11 +208,13 @@ impl ProfilesView {
                 cx.notify();
             }
         });
+        let dock_scroll_state = cx.new(|_| ToolbarScrollState::new());
         Self {
             store,
             commands,
             shell,
             scroll: ScrollHandle::new(),
+            dock_scroll_state,
             url_input: None,
             url_has_text: false,
             url_error: None,
@@ -922,45 +926,19 @@ impl Render for ProfilesView {
 
         if let Some(diag) = profiles.last_compile_diagnostic.as_ref() {
             canvas = canvas.child(
-                div()
-                    .id("profiles-compile-diagnostic")
-                    .w_full()
-                    .px(px(18.0))
-                    .py(px(14.0))
-                    .rounded(px(20.0))
-                    .bg(tokens.error_container)
-                    .text_color(tokens.on_error_container)
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(px(2.0))
-                            .text_color(tokens.error)
-                            .child(symbol_icon_filled(Symbol::ERROR).size(px(20.0))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                Text::title_small(
-                                    rust_i18n::t!("profiles.compile_failed").into_owned(),
-                                )
-                                .emphasized(true)
-                                .color_override(tokens.on_error_container),
-                            )
-                            .child(
-                                Text::body_small(diag.to_string())
-                                    .wrap()
-                                    .color_override(tokens.on_error_container),
-                            ),
-                    ),
+                Banner::new("profiles-compile-diagnostic", diag.to_string())
+                    .title(rust_i18n::t!("profiles.compile_failed").into_owned())
+                    .tone(SemanticTone::Danger)
+                    .shape(CornerShape::Radii([20.0; 4]))
+                    .colors(BannerColors {
+                        container: Some(tokens.error_container),
+                        title: Some(tokens.on_error_container),
+                        message: Some(tokens.on_error_container),
+                        icon: Some(tokens.error),
+                        border: Some(gpui::transparent_black()),
+                        dismiss: Some(tokens.on_error_container),
+                    })
+                    .icon(symbol_icon_filled(Symbol::ERROR)),
             );
         }
 
@@ -972,49 +950,25 @@ impl Render for ProfilesView {
                 .collect::<Vec<_>>()
                 .join("\n");
             canvas = canvas.child(
-                div()
-                    .id("profiles-overrides-skipped")
-                    .w_full()
-                    .px(px(18.0))
-                    .py(px(14.0))
-                    .rounded(px(20.0))
-                    .bg(tokens.warning_container)
-                    .text_color(tokens.on_warning_container)
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .pt(px(2.0))
-                            .text_color(tokens.warning)
-                            .child(symbol_icon_filled(Symbol::WARNING).size(px(20.0))),
+                Banner::new("profiles-overrides-skipped", details)
+                    .title(
+                        rust_i18n::t!(
+                            "profiles.overrides_skipped",
+                            count = profiles.last_compile_skipped.len()
+                        )
+                        .into_owned(),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                Text::title_small(
-                                    rust_i18n::t!(
-                                        "profiles.overrides_skipped",
-                                        count = profiles.last_compile_skipped.len()
-                                    )
-                                    .into_owned(),
-                                )
-                                .emphasized(true)
-                                .color_override(tokens.on_warning_container),
-                            )
-                            .child(
-                                Text::body_small(details)
-                                    .wrap()
-                                    .color_override(tokens.on_warning_container),
-                            ),
-                    ),
+                    .tone(SemanticTone::Warning)
+                    .shape(CornerShape::Radii([20.0; 4]))
+                    .colors(BannerColors {
+                        container: Some(tokens.warning_container),
+                        title: Some(tokens.on_warning_container),
+                        message: Some(tokens.on_warning_container),
+                        icon: Some(tokens.warning),
+                        border: Some(gpui::transparent_black()),
+                        dismiss: Some(tokens.on_warning_container),
+                    })
+                    .icon(symbol_icon_filled(Symbol::WARNING)),
             );
         }
 
@@ -1052,7 +1006,13 @@ impl Render for ProfilesView {
         let mut floating_dock = FloatingActionDock::new(
             "profiles-floating-dock",
             rust_i18n::t!("profiles.title").into_owned(),
-        );
+        )
+        .track_scroll(&self.scroll)
+        .scroll_state(&self.dock_scroll_state)
+        .scroll_behavior(ToolbarScrollBehavior {
+            exit_direction: Some(ToolbarExitDirection::Bottom),
+            ..Default::default()
+        });
         if !is_empty {
             let weak_new = cx.weak_entity();
             floating_dock = floating_dock.child(

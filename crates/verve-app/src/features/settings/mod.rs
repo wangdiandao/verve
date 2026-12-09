@@ -16,20 +16,22 @@ mod webdav_sheet;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowAppearance, div, px,
+    WindowAppearance, div, prelude::FluentBuilder, px,
 };
-use gpui_material::theme::{ColorRole, CornerShape};
+use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
-    Banner, BannerColors, ControlSize, Scrollbar, SemanticTone, Switch, Text, TextAreaState,
-    TextField, TextFieldColorOverrides, TextFieldColors, TextFieldState,
+    Banner, BannerColors, Button, ChoiceOption, ChoiceTile, CollapsibleColors, ControlSize,
+    ListItem, ListItemColors, ListItemStateColors, ListSection, NumberInput, NumberInputState,
+    NumberInputStepper, Scrollbar, SemanticTone, SwitchTile, Text, TextAreaState, TextField,
+    TextFieldColorOverrides, TextFieldColors, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::config::StoreNoticeKind;
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption, PageCanvas,
-    SegmentedGroup, SegmentedRow, SharedAxisTransition, ThemeTokens, TonalPill, TonalPillTone,
-    apply_theme, build_material_theme, theme_tokens,
+    AppearanceMode, DEFAULT_SEED_ARGB, DockDivider, EditorialHeader, FloatingActionDock,
+    ModeButtonGroup, ModeOption, PageCanvas, SegmentedGroup, SharedAxisTransition, ThemeTokens,
+    TonalPill, TonalPillTone, apply_theme, build_material_theme, theme_tokens,
 };
 
 pub use client_import_sheet::{ClientImportSheet, note_text as client_import_note_text};
@@ -71,76 +73,127 @@ pub(super) fn settings_section(
         .child(group)
 }
 
-/// Builds a borderless [`SegmentedRow`] pairing a crisp emphasized label with a Material 3
-/// [`Switch`] (including a checkmark thumb icon when checked).
-pub(super) fn setting_switch_row(
+/// Renders an Editorial Sanctuary section backed by a native segmented [`ListSection`] with
+/// vertical roving keyboard focus and borderless `surface_container_low` tiles.
+pub(super) fn editorial_list_section(
+    title: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    section: ListSection,
+) -> impl IntoElement {
+    let mut header = EditorialHeader::new(title).section();
+    if let Some(trailing) = trailing {
+        header = header.trailing(trailing);
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(div().px(px(4.0)).child(header))
+        .child(section)
+}
+
+/// Borderless Editorial Sanctuary [`ListItemColors`] (`surface_container_low` resting surface,
+/// crisp `on_surface` typography, zero `1px` box outlines).
+pub(super) fn editorial_list_item_colors(tokens: &ThemeTokens) -> ListItemColors {
+    ListItemColors {
+        normal: ListItemStateColors {
+            container: Some(tokens.surface_container_low),
+            content: Some(tokens.on_surface),
+            ..Default::default()
+        },
+        disabled: ListItemStateColors {
+            container: Some(tokens.surface_container_low),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Borderless Editorial Sanctuary [`CollapsibleColors`] matching `surface_container_low`
+/// with transparent border & divider slots.
+pub(super) fn editorial_collapsible_colors(tokens: &ThemeTokens) -> CollapsibleColors {
+    CollapsibleColors {
+        container: Some(tokens.surface_container_low),
+        title: Some(tokens.on_surface),
+        icon: Some(tokens.on_surface_variant),
+        border: Some(gpui::transparent_black()),
+        divider: Some(gpui::transparent_black()),
+        ..Default::default()
+    }
+}
+
+/// Builds a full-row clickable native [`SwitchTile`] for a segmented [`ListSection`]
+/// (zero explanatory subtitle prose, borderless tonal fill, single roving focus stop).
+pub(super) fn setting_switch_tile(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     checked: bool,
     disabled: bool,
+    tokens: &ThemeTokens,
     on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
-) -> SegmentedRow {
-    let label: SharedString = label.into();
-    let sw = Switch::new(id, label.clone(), checked)
-        .show_label(false)
+) -> SwitchTile {
+    SwitchTile::new(id, label, checked)
         .disabled(disabled)
-        .checked_icon(symbol_icon(Symbol::CHECK).size(px(14.0)))
-        .on_change(on_change);
-
-    let text_el = if disabled {
-        Text::title_small(label)
-            .emphasized(true)
-            .color(ColorRole::OnSurfaceVariant)
-    } else {
-        Text::title_small(label)
-            .emphasized(true)
-            .color(ColorRole::OnSurface)
-    };
-
-    SegmentedRow::new().child(
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(14.0))
-            .child(div().flex_1().min_w_0().child(text_el))
-            .child(div().flex_none().child(sw)),
-    )
+        .colors(editorial_list_item_colors(tokens))
+        .on_change(on_change)
 }
 
-/// Builds a borderless [`SegmentedRow`] pairing an emphasized setting title on the left with a
-/// right-aligned control (choice pills, numeric input, or action group), wrapping gracefully.
-pub(super) fn setting_choice_row(
+/// Builds a full-row clickable native [`ChoiceTile`] for a segmented [`ListSection`]
+/// (zero explanatory subtitle prose, borderless tonal fill, anchored Material menu).
+pub(super) fn setting_choice_tile(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    options: impl IntoIterator<Item = ChoiceOption>,
+    selected: impl Into<SharedString>,
+    tokens: &ThemeTokens,
+    on_select: impl Fn(SharedString, &mut Window, &mut App) + 'static,
+) -> ChoiceTile {
+    ChoiceTile::new(id, label, options, selected)
+        .colors(editorial_list_item_colors(tokens))
+        .on_select(on_select)
+}
+
+/// Builds a static borderless [`ListItem`] inside a segmented [`ListSection`] pairing an
+/// emphasized title on the left with a right-aligned control, wrapping gracefully.
+pub(super) fn setting_control_item(
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     control: impl IntoElement,
-) -> SegmentedRow {
-    SegmentedRow::new().child(
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                Text::title_small(label)
-                    .emphasized(true)
-                    .color(ColorRole::OnSurface),
-            )
-            .child(div().flex_none().child(control)),
-    )
+    tokens: &ThemeTokens,
+) -> ListItem {
+    let label: SharedString = label.into();
+    ListItem::new(id, label.clone())
+        .colors(editorial_list_item_colors(tokens))
+        .content_padding(LogicalEdges::symmetric(20.0, 12.0))
+        .content(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    Text::title_small(label)
+                        .emphasized(true)
+                        .color(ColorRole::OnSurface),
+                )
+                .child(div().flex_none().child(control)),
+        )
 }
 
-/// Builds a borderless [`SegmentedRow`] pairing an emphasized title + optional status [`TonalPill`]
-/// on the left with right-aligned action controls.
-pub(super) fn setting_action_row(
+/// Builds a static borderless [`ListItem`] inside a segmented [`ListSection`] pairing an
+/// emphasized title + optional status badge on the left with trailing actions on the right.
+pub(super) fn setting_action_item(
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     badge: Option<AnyElement>,
     actions: impl IntoElement,
-) -> SegmentedRow {
+    tokens: &ThemeTokens,
+) -> ListItem {
+    let label: SharedString = label.into();
     let mut left = div()
         .min_w_0()
         .flex()
@@ -149,7 +202,7 @@ pub(super) fn setting_action_row(
         .items_center()
         .gap(px(10.0))
         .child(
-            Text::title_small(label)
+            Text::title_small(label.clone())
                 .emphasized(true)
                 .color(ColorRole::OnSurface),
         );
@@ -157,18 +210,48 @@ pub(super) fn setting_action_row(
         left = left.child(badge);
     }
 
-    SegmentedRow::new().child(
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(left)
-            .child(div().flex_none().child(actions)),
-    )
+    ListItem::new(id, label)
+        .colors(editorial_list_item_colors(tokens))
+        .content_padding(LogicalEdges::symmetric(20.0, 12.0))
+        .content(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(left)
+                .child(div().flex_none().child(actions)),
+        )
+}
+
+/// Builds a static borderless [`ListItem`] wrapping arbitrary form/input/banner content so it
+/// participates seamlessly in a segmented [`ListSection`] stack.
+pub(super) fn setting_content_item(
+    id: impl Into<ElementId>,
+    aria_label: impl Into<SharedString>,
+    body: impl IntoElement,
+    tokens: &ThemeTokens,
+) -> ListItem {
+    ListItem::new(id, aria_label)
+        .colors(editorial_list_item_colors(tokens))
+        .content_padding(LogicalEdges::symmetric(20.0, 14.0))
+        .content(body)
+}
+
+/// Shared borderless [`NumberInput::filled`] with trailing steppers and tonal
+/// `surface_container_high`/`highest` fill matching [`editorial_text_field`].
+pub(super) fn editorial_number_input(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    state: &Entity<NumberInputState>,
+    tokens: &ThemeTokens,
+) -> NumberInput {
+    NumberInput::filled(id, label, state)
+        .stepper(NumberInputStepper::Trailing)
+        .colors(editorial_text_field_colors(tokens))
 }
 
 /// Shared borderless tonal [`TextFieldColors`] for Concept C Settings inputs
@@ -352,6 +435,119 @@ impl SettingsView {
         self.maintenance.clear_dirty();
     }
 
+    /// Returns `true` when the currently active Settings category has unsaved form changes.
+    #[must_use]
+    pub const fn has_active_dirty_changes(&self) -> bool {
+        match self.active_category {
+            SettingsCategory::Network => self.network.dirty.any(),
+            SettingsCategory::Kernel => self.kernel.dirty.any(),
+            SettingsCategory::General => self.general.dirty.any(),
+            SettingsCategory::Maintenance => self.maintenance.dirty.any_webdav(),
+        }
+    }
+
+    /// Returns `true` while a dirty-bar save operation is in flight for the active category.
+    #[must_use]
+    pub const fn is_active_category_saving(&self) -> bool {
+        match self.active_category {
+            SettingsCategory::Network => self.network.network_saving || self.network.tun_saving,
+            SettingsCategory::Kernel => {
+                self.kernel.binary_path_saving
+                    || self.kernel.kernel_saving
+                    || self.kernel.dns_saving
+                    || self.kernel.ext_ctrl_saving
+            }
+            SettingsCategory::General => self.general.hotkeys_saving,
+            SettingsCategory::Maintenance => self.maintenance.webdav_backing_up,
+        }
+    }
+
+    /// Discards unsaved form drafts in the currently active category and re-syncs inputs from store.
+    pub fn discard_active_dirty_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_category {
+            SettingsCategory::Network => self.discard_network_drafts(window, cx),
+            SettingsCategory::Kernel => self.discard_kernel_drafts(window, cx),
+            SettingsCategory::General => self.discard_general_drafts(window, cx),
+            SettingsCategory::Maintenance => self.discard_webdav_drafts(window, cx),
+        }
+    }
+
+    /// Saves and applies all dirty forms in the currently active category.
+    pub fn save_active_dirty_changes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.active_category {
+            SettingsCategory::Network => self.save_dirty_network_forms(window, cx),
+            SettingsCategory::Kernel => self.save_dirty_kernel_forms(window, cx),
+            SettingsCategory::General => self.save_dirty_general_forms(window, cx),
+            SettingsCategory::Maintenance => {
+                if self.maintenance.dirty.any_webdav() {
+                    self.save_webdav_form(window, cx)
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    fn render_dirty_save_dock(&self, cx: &mut Context<Self>) -> FloatingActionDock {
+        let tokens = theme_tokens(cx);
+        let saving = self.is_active_category_saving();
+
+        let discard_view = cx.weak_entity();
+        let discard_btn = Button::text(
+            "settings-dirty-discard",
+            rust_i18n::t!("settings.dirty_bar.discard").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .disabled(saving)
+        .on_activate(move |window, cx| {
+            let _ = discard_view.update(cx, |this, cx| {
+                this.discard_active_dirty_changes(window, cx);
+            });
+        });
+
+        let save_view = cx.weak_entity();
+        let save_btn = Button::filled(
+            "settings-dirty-save",
+            rust_i18n::t!("settings.dirty_bar.save_apply").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::CHECK))
+        .loading(saving)
+        .on_activate(move |window, cx| {
+            let _ = save_view.update(cx, |this, cx| {
+                this.save_active_dirty_changes(window, cx);
+            });
+        });
+
+        FloatingActionDock::new(
+            "settings-dirty-dock",
+            rust_i18n::t!("settings.dirty_bar.unsaved_changes").into_owned(),
+        )
+        .child(
+            div()
+                .px(px(10.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().size(px(8.0)).rounded_full().bg(tokens.primary))
+                .child(
+                    Text::label_large(
+                        rust_i18n::t!("settings.dirty_bar.unsaved_changes").into_owned(),
+                    )
+                    .emphasized(true)
+                    .color(ColorRole::OnSurface),
+                ),
+        )
+        .child(DockDivider::new())
+        .child(discard_btn)
+        .child(save_btn)
+    }
+
     pub(super) fn sync_appearance_from_store(&self, cx: &mut App) {
         let syncable = self.store.read(cx).settings().syncable.clone();
         crate::i18n::apply_locale(&syncable.locale);
@@ -500,7 +696,11 @@ impl Render for SettingsView {
                 .into_any_element(),
         };
 
-        let mut canvas = PageCanvas::new().bottom_clearance(px(48.0));
+        let has_dirty = self.has_active_dirty_changes();
+        let dirty_dock = has_dirty.then(|| self.render_dirty_save_dock(cx));
+
+        let mut canvas =
+            PageCanvas::new().bottom_clearance(if has_dirty { px(108.0) } else { px(48.0) });
         if !notices.is_empty() {
             canvas = canvas.child(
                 div()
@@ -539,5 +739,6 @@ impl Render for SettingsView {
                     .child(canvas),
             )
             .child(Scrollbar::vertical("settings-scrollbar", &self.scroll))
+            .when_some(dirty_dock, |el, dock| el.child(dock))
     }
 }

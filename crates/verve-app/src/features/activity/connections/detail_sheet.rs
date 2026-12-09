@@ -2,17 +2,19 @@
 //! connection using Concept C [`SegmentedGroup`] containment and tonal route-chain pills.
 
 use gpui::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ButtonVariant, ControlSize, Scrollbar, SemanticTone, Text};
+use gpui_material::{
+    Button, ButtonVariant, ControlSize, Scrollbar, SelectableText, SelectableTextGroup,
+    SemanticTone, Text,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
 use verve_ui_kit::{
-    SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone,
-    format_bytes, format_elapsed_compact, format_throughput_bps, format_unix_time_hms_ms,
-    mono_font_family, theme_tokens,
+    SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, format_bytes, format_elapsed_compact,
+    format_throughput_bps, format_unix_time_hms_ms, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, UiStore};
@@ -58,6 +60,7 @@ pub struct ConnectionDetailSheet {
     commands: CommandDispatcher,
     shell: ShellHandle,
     scroll: ScrollHandle,
+    text_group: Option<SelectableTextGroup>,
 }
 
 impl ConnectionDetailSheet {
@@ -87,6 +90,7 @@ impl ConnectionDetailSheet {
             commands,
             shell,
             scroll: ScrollHandle::new(),
+            text_group: None,
         }
     }
 
@@ -138,37 +142,22 @@ fn detail_section_label(title: String) -> impl IntoElement {
 }
 
 fn detail_kv_row(
+    id: impl Into<ElementId>,
     label: String,
     value: String,
-    mono: Option<&SharedString>,
-    _tokens: &ThemeTokens,
+    compact: bool,
+    group: &SelectableTextGroup,
+    order: u64,
 ) -> SegmentedRow {
-    let value_el = if let Some(font) = mono {
-        div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                Text::body_small(value)
-                    .emphasized(true)
-                    .font_family(font.clone())
-                    .wrap()
-                    .color(ColorRole::OnSurface),
-            )
-            .into_any_element()
+    let selectable = if compact {
+        SelectableText::body_small(id, value)
     } else {
-        div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .child(
-                Text::body_medium(value)
-                    .emphasized(true)
-                    .wrap()
-                    .color(ColorRole::OnSurface),
-            )
-            .into_any_element()
-    };
+        SelectableText::body_medium(id, value)
+    }
+    .emphasized(true)
+    .color(ColorRole::OnSurface)
+    .group(group)
+    .document_order(order);
 
     SegmentedRow::new()
         .padding_x(px(16.0))
@@ -181,14 +170,35 @@ fn detail_kv_row(
                 .flex_col()
                 .gap(px(4.0))
                 .child(Text::label_medium(label).color(ColorRole::OnSurfaceVariant))
-                .child(value_el),
+                .child(div().w_full().min_w_0().overflow_hidden().child(selectable)),
         )
+}
+
+fn selectable_pill(
+    id: impl Into<ElementId>,
+    text: String,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    group: &SelectableTextGroup,
+    order: u64,
+) -> impl IntoElement {
+    div().px(px(10.0)).py(px(4.0)).rounded_full().bg(bg).child(
+        SelectableText::label_medium(id, text)
+            .emphasized(true)
+            .wrap(false)
+            .color_override(fg)
+            .group(group)
+            .document_order(order),
+    )
 }
 
 impl Render for ConnectionDetailSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let mono_font = mono_font_family(cx);
+        let text_group = self
+            .text_group
+            .get_or_insert_with(|| SelectableTextGroup::new("connection-detail-sheet", cx))
+            .clone();
         let conn = &self.connection;
         let now_ms = current_unix_ms();
 
@@ -220,44 +230,61 @@ impl Render for ConnectionDetailSheet {
             format!("{} · {}", conn.network.to_ascii_uppercase(), conn.conn_type)
         };
 
+        let mut order: u64 = 1;
+        let mut next_order = || {
+            let current = order;
+            order += 1;
+            current
+        };
+
         let mut identity_group = SegmentedGroup::new().row(detail_kv_row(
+            "conn-detail-host",
             rust_i18n::t!("activity.connections.detail_host").into_owned(),
             if conn.host.trim().is_empty() {
                 "--".to_owned()
             } else {
                 conn.host.clone()
             },
-            Some(&mono_font),
-            &tokens,
+            true,
+            &text_group,
+            next_order(),
         ));
 
         if !conn.sniff_host.trim().is_empty() {
             identity_group = identity_group.row(detail_kv_row(
+                "conn-detail-sniff-host",
                 rust_i18n::t!("activity.connections.detail_sniff_host").into_owned(),
                 conn.sniff_host.clone(),
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ));
         }
 
         identity_group = identity_group
             .row(detail_kv_row(
+                "conn-detail-network",
                 rust_i18n::t!("activity.connections.detail_network").into_owned(),
                 network_type,
-                None,
-                &tokens,
+                false,
+                &text_group,
+                next_order(),
             ))
             .row(detail_kv_row(
+                "conn-detail-source",
                 rust_i18n::t!("activity.connections.detail_source").into_owned(),
                 source_endpoint,
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ))
             .row(detail_kv_row(
+                "conn-detail-dest",
                 rust_i18n::t!("activity.connections.detail_destination").into_owned(),
                 dest_endpoint,
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ));
 
         let identity_section = div()
@@ -288,12 +315,19 @@ impl Render for ConnectionDetailSheet {
                             .color(ColorRole::OnSurfaceVariant),
                     );
                 }
-                let tone = if i == last_idx {
-                    TonalPillTone::Primary
+                let (bg, fg) = if i == last_idx {
+                    (tokens.primary_container, tokens.on_primary_container)
                 } else {
-                    TonalPillTone::Secondary
+                    (tokens.secondary_container, tokens.on_secondary_container)
                 };
-                chain_pills = chain_pills.child(TonalPill::new(hop.clone()).tone(tone));
+                chain_pills = chain_pills.child(selectable_pill(
+                    ("conn-detail-chain", i),
+                    hop.clone(),
+                    bg,
+                    fg,
+                    &text_group,
+                    next_order(),
+                ));
             }
         }
 
@@ -331,13 +365,14 @@ impl Render for ConnectionDetailSheet {
                         )
                         .color(ColorRole::OnSurfaceVariant),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .child(TonalPill::new(matched_rule).tone(TonalPillTone::Primary)),
-                    ),
+                    .child(div().flex().flex_row().flex_wrap().child(selectable_pill(
+                        "conn-detail-rule",
+                        matched_rule,
+                        tokens.primary_container,
+                        tokens.on_primary_container,
+                        &text_group,
+                        next_order(),
+                    ))),
             );
 
         let mut routing_group =
@@ -345,22 +380,26 @@ impl Render for ConnectionDetailSheet {
                 .row(chain_row)
                 .row(rule_row)
                 .row(detail_kv_row(
+                    "conn-detail-process",
                     rust_i18n::t!("activity.connections.detail_process").into_owned(),
                     if conn.process.trim().is_empty() {
                         "--".to_owned()
                     } else {
                         conn.process.clone()
                     },
-                    None,
-                    &tokens,
+                    false,
+                    &text_group,
+                    next_order(),
                 ));
 
         if !conn.process_path.trim().is_empty() {
             routing_group = routing_group.row(detail_kv_row(
+                "conn-detail-process-path",
                 rust_i18n::t!("activity.connections.detail_process_path").into_owned(),
                 conn.process_path.clone(),
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ));
         }
 
@@ -376,46 +415,56 @@ impl Render for ConnectionDetailSheet {
         let end_ms = self.closed_unix_ms.unwrap_or(now_ms);
         let mut traffic_group = SegmentedGroup::new()
             .row(detail_kv_row(
+                "conn-detail-rate",
                 rust_i18n::t!("activity.connections.detail_rate").into_owned(),
                 format!(
                     "↓ {} · ↑ {}",
                     format_throughput_bps(conn.download_bps),
                     format_throughput_bps(conn.upload_bps)
                 ),
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ))
             .row(detail_kv_row(
+                "conn-detail-total",
                 rust_i18n::t!("activity.connections.detail_total").into_owned(),
                 format!(
                     "↓ {} · ↑ {}",
                     format_bytes(conn.download_bytes),
                     format_bytes(conn.upload_bytes)
                 ),
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ))
             .row(detail_kv_row(
+                "conn-detail-started",
                 rust_i18n::t!("activity.connections.detail_started").into_owned(),
                 format_unix_time_hms_ms(conn.start_unix_ms as i64),
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ));
 
         if let Some(closed_ms) = self.closed_unix_ms {
             traffic_group = traffic_group.row(detail_kv_row(
+                "conn-detail-closed-at",
                 rust_i18n::t!("activity.connections.detail_closed_at").into_owned(),
                 format_unix_time_hms_ms(closed_ms as i64),
-                Some(&mono_font),
-                &tokens,
+                true,
+                &text_group,
+                next_order(),
             ));
         }
 
         traffic_group = traffic_group.row(detail_kv_row(
+            "conn-detail-duration",
             rust_i18n::t!("activity.connections.detail_duration").into_owned(),
             format_elapsed_compact(connection_elapsed_secs(conn, end_ms)),
-            Some(&mono_font),
-            &tokens,
+            true,
+            &text_group,
+            next_order(),
         ));
 
         let traffic_section = div()

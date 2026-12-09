@@ -873,6 +873,10 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
     let meta_sheet = meta_ref.borrow().clone().unwrap();
 
     cx.update_window(window.into(), |_, window, cx| {
+        assert!(
+            gpui_base::test_support::find(window, &[], &"profile-meta-advanced".into()).is_some(),
+            "Advanced section must render via native Collapsible"
+        );
         meta_sheet.update(cx, |m, cx| {
             assert!(
                 !m.is_advanced_expanded(),

@@ -22,7 +22,8 @@ use verve_core::kernel::{ProviderKind, ProxyGroup, RuleEntry, RuleProviderInfo};
 use verve_core::{CoreError, DomainKind, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, SegmentedGroup, SegmentedRow,
-    SheetBody, ThemeTokens, TonalPill, TonalPillTone, mono_font_family, theme_tokens,
+    SheetBody, ThemeTokens, TonalPill, TonalPillTone, ToolbarScrollState, mono_font_family,
+    theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -30,8 +31,9 @@ use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
 use super::{
-    ActivityView, cmp_ignore_case, contains_ignore_case, prepare_search_needle,
-    render_dock_icon_button, render_dock_search_pill, render_row_icon_button, tonal_filter_chip,
+    ActivityView, cmp_ignore_case, contains_ignore_case, dock_scroll_behavior,
+    prepare_search_needle, render_collapsible_search_bar, render_dock_icon_button,
+    render_row_icon_button, tonal_filter_chip,
 };
 
 const RULE_ROW_HEIGHT_PX: f32 = 48.0;
@@ -179,26 +181,53 @@ pub(crate) struct RulesTabState {
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
+    search_open: bool,
     target_filter: Option<String>,
     cache: Option<RulesFilterCache>,
     cache_rebuilds: usize,
     target_buckets_cache: Option<(Revision, RuleTargetBuckets)>,
     jumpable_groups_cache: Option<(Revision, Arc<HashSet<String>>)>,
     list_scroll: UniformListScrollHandle,
+    dock_scroll_state: Entity<ToolbarScrollState>,
 }
 
 impl RulesTabState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cx: &mut Context<ActivityView>) -> Self {
         Self {
             search_state: None,
             _search_sub: None,
             search_query: String::new(),
+            search_open: false,
             target_filter: None,
             cache: None,
             cache_rebuilds: 0,
             target_buckets_cache: None,
             jumpable_groups_cache: None,
             list_scroll: UniformListScrollHandle::new(),
+            dock_scroll_state: cx.new(|_| ToolbarScrollState::new()),
+        }
+    }
+
+    pub(crate) fn is_search_open(&self) -> bool {
+        self.search_open || !self.search_query.is_empty()
+    }
+
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<ActivityView>) {
+        self.search_open = true;
+        let state = self.ensure_search_state(window, cx);
+        state.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+        });
+    }
+
+    pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<ActivityView>) {
+        if self.is_search_open() {
+            self.search_open = false;
+            if !self.search_query.is_empty() {
+                self.set_query("", window, cx);
+            }
+        } else {
+            self.open_search(window, cx);
         }
     }
 
@@ -320,6 +349,9 @@ impl RulesTabState {
         cx: &mut Context<ActivityView>,
     ) {
         let next = query.into();
+        if !next.is_empty() {
+            self.search_open = true;
+        }
         self.search_query = next.clone();
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
@@ -501,6 +533,8 @@ pub(crate) fn render_rules_tab(
         }
     }
 
+    let search_open = view.rules_state.is_search_open();
+
     let filter_strip = div()
         .flex_none()
         .w_full()
@@ -513,6 +547,25 @@ pub(crate) fn render_rules_tab(
         .gap(px(10.0))
         .child(chips)
         .child(count_pill);
+
+    let collapsible_search = render_collapsible_search_bar(
+        "activity-rules-search",
+        rust_i18n::t!("activity.rules.search_label").into_owned(),
+        rust_i18n::t!("activity.rules.clear_search").into_owned(),
+        search_open,
+        &search_state,
+        tokens,
+        window,
+        cx,
+    );
+
+    let header_block = div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(filter_strip)
+        .child(collapsible_search);
 
     // 2. Borderless 24px tonal data surface (surface_container_lowest, zero 1px gray box grids)
     let list_body: AnyElement = if total_count == 0 {
@@ -619,18 +672,25 @@ pub(crate) fn render_rules_tab(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(filter_strip)
+        .child(header_block)
         .child(data_surface)
         .into_any_element();
 
-    // 3. Contextual bottom FloatingActionDock
-    let search_pill = render_dock_search_pill(
-        "activity-rules-search",
-        rust_i18n::t!("activity.rules.search_label").into_owned(),
-        rust_i18n::t!("activity.rules.clear_search").into_owned(),
-        &search_state,
-        px(210.0),
-        tokens,
+    // 3. Minimal contextual bottom FloatingActionDock with scroll-aware hide/reveal
+    let search_toggle_view = cx.weak_entity();
+    let search_toggle_btn = render_dock_icon_button(
+        "activity-rules-search-toggle",
+        "activity-rules-search-toggle-tip",
+        rust_i18n::t!("activity.search_toggle").into_owned(),
+        Symbol::SEARCH,
+        search_open,
+        false,
+        false,
+        move |window, cx| {
+            let _ = search_toggle_view.update(cx, |this, cx| {
+                this.toggle_active_search(window, cx);
+            });
+        },
     );
 
     let providers_view = cx.weak_entity();
@@ -680,12 +740,16 @@ pub(crate) fn render_rules_tab(
         },
     );
 
+    let list_base_scroll = view.rules_state.list_scroll.0.borrow().base_handle.clone();
     let dock = FloatingActionDock::new(
         "activity-rules-dock",
         rust_i18n::t!("activity.tab.rules").into_owned(),
     )
     .bottom_offset(px(20.0))
-    .child(search_pill)
+    .track_scroll(&list_base_scroll)
+    .scroll_state(&view.rules_state.dock_scroll_state)
+    .scroll_behavior(dock_scroll_behavior())
+    .child(search_toggle_btn)
     .child(DockDivider::new())
     .child(providers_btn)
     .child(quick_rules_btn)

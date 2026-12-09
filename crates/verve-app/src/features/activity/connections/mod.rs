@@ -20,7 +20,8 @@ use verve_core::kernel::ConnectionInfo;
 use verve_core::{ClosedConnectionInfo, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
-    TonalPill, TonalPillTone, mono_font_family, write_bytes, write_throughput_bps,
+    TonalPill, TonalPillTone, ToolbarScrollState, mono_font_family, write_bytes,
+    write_throughput_bps,
 };
 
 use crate::bridge::CommandDispatcher;
@@ -28,7 +29,8 @@ use crate::shell::nav::symbol_icon;
 use crate::shell::{ConfirmDialogSpec, ShellHandle};
 
 use super::{
-    ActivityView, prepare_search_needle, render_dock_icon_button, render_dock_search_pill,
+    ActivityView, dock_scroll_behavior, prepare_search_needle, render_collapsible_search_bar,
+    render_dock_icon_button,
 };
 
 pub use detail_sheet::ConnectionDetailSheet;
@@ -45,8 +47,6 @@ use model::{compare_active_connections, compare_closed_connections, connection_m
 use row::{ConnectionRowSource, render_connection_row, render_table_header};
 
 const SECONDARY_COLS_MIN_WIDTH_PX: f32 = 960.0;
-const COMPACT_DOCK_WIDTH_PX: f32 = 840.0;
-const MEDIUM_DOCK_WIDTH_PX: f32 = 920.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectionsCacheKey {
@@ -78,6 +78,7 @@ pub(crate) struct ConnectionsTabState {
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
+    search_open: bool,
     view_mode: ConnectionsViewMode,
     protocol_filter: ProtocolFilter,
     sort_column: ConnectionSortColumn,
@@ -87,14 +88,16 @@ pub(crate) struct ConnectionsTabState {
     cache: Option<ConnectionsFilterCache>,
     cache_rebuilds: usize,
     list_scroll: UniformListScrollHandle,
+    dock_scroll_state: Entity<ToolbarScrollState>,
 }
 
 impl ConnectionsTabState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cx: &mut Context<ActivityView>) -> Self {
         Self {
             search_state: None,
             _search_sub: None,
             search_query: String::new(),
+            search_open: false,
             view_mode: ConnectionsViewMode::Active,
             protocol_filter: ProtocolFilter::All,
             sort_column: ConnectionSortColumn::Rate,
@@ -104,6 +107,30 @@ impl ConnectionsTabState {
             cache: None,
             cache_rebuilds: 0,
             list_scroll: UniformListScrollHandle::new(),
+            dock_scroll_state: cx.new(|_| ToolbarScrollState::new()),
+        }
+    }
+
+    pub(crate) fn is_search_open(&self) -> bool {
+        self.search_open || !self.search_query.is_empty()
+    }
+
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<ActivityView>) {
+        self.search_open = true;
+        let state = self.ensure_search_state(window, cx);
+        state.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+        });
+    }
+
+    pub(crate) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<ActivityView>) {
+        if self.is_search_open() {
+            self.search_open = false;
+            if !self.search_query.is_empty() {
+                self.set_query("", window, cx);
+            }
+        } else {
+            self.open_search(window, cx);
         }
     }
 
@@ -331,6 +358,9 @@ impl ConnectionsTabState {
         cx: &mut Context<ActivityView>,
     ) {
         let next = query.into();
+        if !next.is_empty() {
+            self.search_open = true;
+        }
         self.search_query = next.clone();
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
@@ -455,7 +485,9 @@ pub(crate) fn render_connections_tab(
     };
     let visible_count = filtered_indices.len();
 
-    // 1. Inline editorial metrics strip (active count, total upload/download, live rate pills)
+    let search_open = view.connections_state.is_search_open();
+
+    // 1. Inline editorial metrics strip (count, throughput/totals, and compact view/protocol filters)
     let count_text = if visible_count == total_count {
         rust_i18n::t!("activity.connections.summary_total", count = total_count).into_owned()
     } else {
@@ -487,13 +519,6 @@ pub(crate) fn render_connections_tab(
         );
     }
 
-    let mut right_pills = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0));
-
     if view_mode == ConnectionsViewMode::Active {
         let mut down_rate = String::with_capacity(18);
         down_rate.push_str("↓ ");
@@ -501,7 +526,7 @@ pub(crate) fn render_connections_tab(
         let mut up_rate = String::with_capacity(18);
         up_rate.push_str("↑ ");
         write_throughput_bps(&mut up_rate, metrics.total_up_bps);
-        right_pills = right_pills
+        left_pills = left_pills
             .child(TonalPill::new(down_rate).tone(TonalPillTone::Primary))
             .child(TonalPill::new(up_rate).tone(TonalPillTone::Secondary));
     }
@@ -512,8 +537,72 @@ pub(crate) fn render_connections_tab(
         write_bytes(&mut totals, metrics.total_down_bytes);
         totals.push_str(" · ↑ ");
         write_bytes(&mut totals, metrics.total_up_bytes);
-        right_pills = right_pills.child(TonalPill::new(totals).tone(TonalPillTone::Neutral));
+        left_pills = left_pills.child(TonalPill::new(totals).tone(TonalPillTone::Neutral));
     }
+
+    let proto_view = cx.weak_entity();
+    let protocol_group = ModeButtonGroup::new(
+        "activity-connections-protocol",
+        rust_i18n::t!("activity.connections.protocol_label").into_owned(),
+        [
+            ModeOption::new(
+                "all",
+                rust_i18n::t!("activity.connections.protocol_all").into_owned(),
+            ),
+            ModeOption::new(
+                "tcp",
+                rust_i18n::t!("activity.connections.protocol_tcp").into_owned(),
+            ),
+            ModeOption::new(
+                "udp",
+                rust_i18n::t!("activity.connections.protocol_udp").into_owned(),
+            ),
+        ],
+    )
+    .size(ControlSize::ExtraSmall)
+    .track(false)
+    .selected(protocol_filter.id_str())
+    .on_change(move |selected, _, cx| {
+        let next = ProtocolFilter::from_id_str(selected.as_ref());
+        let _ = proto_view.update(cx, |this, cx| {
+            this.set_protocol_filter(next, cx);
+        });
+    });
+
+    let mode_view = cx.weak_entity();
+    let mode_group = ModeButtonGroup::new(
+        "activity-connections-view-mode",
+        rust_i18n::t!("activity.connections.mode_label").into_owned(),
+        [
+            ModeOption::new(
+                "active",
+                rust_i18n::t!("activity.connections.mode_active").into_owned(),
+            ),
+            ModeOption::new(
+                "closed",
+                rust_i18n::t!("activity.connections.mode_closed", count = closed_count)
+                    .into_owned(),
+            ),
+        ],
+    )
+    .size(ControlSize::ExtraSmall)
+    .track(false)
+    .selected(view_mode.id_str())
+    .on_change(move |selected, _, cx| {
+        let next = ConnectionsViewMode::from_id_str(selected.as_ref());
+        let _ = mode_view.update(cx, |this, cx| {
+            this.set_connections_view_mode(next, cx);
+        });
+    });
+
+    let right_filters = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(protocol_group)
+        .child(mode_group);
 
     let metrics_strip = div()
         .flex_none()
@@ -526,7 +615,26 @@ pub(crate) fn render_connections_tab(
         .justify_between()
         .gap(px(10.0))
         .child(left_pills)
-        .child(right_pills);
+        .child(right_filters);
+
+    let collapsible_search = render_collapsible_search_bar(
+        "activity-connections-search",
+        rust_i18n::t!("activity.connections.search_label").into_owned(),
+        rust_i18n::t!("activity.connections.clear_search").into_owned(),
+        search_open,
+        &search_state,
+        tokens,
+        window,
+        cx,
+    );
+
+    let header_block = div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(metrics_strip)
+        .child(collapsible_search);
 
     // 2. Borderless 24px tonal data surface (surface_container_lowest, zero 1px gray box grids)
     let header_row = render_table_header(
@@ -660,90 +768,43 @@ pub(crate) fn render_connections_tab(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(metrics_strip)
+        .child(header_block)
         .child(data_surface)
         .into_any_element();
 
-    // 3. Contextual bottom FloatingActionDock
-    let search_width = if viewport_width < COMPACT_DOCK_WIDTH_PX {
-        px(116.0)
-    } else if viewport_width < MEDIUM_DOCK_WIDTH_PX {
-        px(140.0)
-    } else {
-        px(168.0)
-    };
-    let search_pill = render_dock_search_pill(
-        "activity-connections-search",
-        rust_i18n::t!("activity.connections.search_label").into_owned(),
-        rust_i18n::t!("activity.connections.clear_search").into_owned(),
-        &search_state,
-        search_width,
-        tokens,
+    // 3. Minimal contextual bottom FloatingActionDock with scroll-aware hide/reveal
+    let search_toggle_view = cx.weak_entity();
+    let search_toggle_btn = render_dock_icon_button(
+        "activity-connections-search-toggle",
+        "activity-connections-search-toggle-tip",
+        rust_i18n::t!("activity.search_toggle").into_owned(),
+        Symbol::SEARCH,
+        search_open,
+        false,
+        false,
+        move |window, cx| {
+            let _ = search_toggle_view.update(cx, |this, cx| {
+                this.toggle_active_search(window, cx);
+            });
+        },
     );
 
-    let proto_view = cx.weak_entity();
-    let protocol_group = ModeButtonGroup::new(
-        "activity-connections-protocol",
-        rust_i18n::t!("activity.connections.protocol_label").into_owned(),
-        [
-            ModeOption::new(
-                "all",
-                rust_i18n::t!("activity.connections.protocol_all").into_owned(),
-            ),
-            ModeOption::new(
-                "tcp",
-                rust_i18n::t!("activity.connections.protocol_tcp").into_owned(),
-            ),
-            ModeOption::new(
-                "udp",
-                rust_i18n::t!("activity.connections.protocol_udp").into_owned(),
-            ),
-        ],
-    )
-    .size(ControlSize::ExtraSmall)
-    .track(false)
-    .selected(protocol_filter.id_str())
-    .on_change(move |selected, _, cx| {
-        let next = ProtocolFilter::from_id_str(selected.as_ref());
-        let _ = proto_view.update(cx, |this, cx| {
-            this.set_protocol_filter(next, cx);
-        });
-    });
-
-    let mode_view = cx.weak_entity();
-    let mode_group = ModeButtonGroup::new(
-        "activity-connections-view-mode",
-        rust_i18n::t!("activity.connections.mode_label").into_owned(),
-        [
-            ModeOption::new(
-                "active",
-                rust_i18n::t!("activity.connections.mode_active").into_owned(),
-            ),
-            ModeOption::new(
-                "closed",
-                rust_i18n::t!("activity.connections.mode_closed", count = closed_count)
-                    .into_owned(),
-            ),
-        ],
-    )
-    .size(ControlSize::ExtraSmall)
-    .track(false)
-    .selected(view_mode.id_str())
-    .on_change(move |selected, _, cx| {
-        let next = ConnectionsViewMode::from_id_str(selected.as_ref());
-        let _ = mode_view.update(cx, |this, cx| {
-            this.set_connections_view_mode(next, cx);
-        });
-    });
-
+    let list_base_scroll = view
+        .connections_state
+        .list_scroll
+        .0
+        .borrow()
+        .base_handle
+        .clone();
     let mut dock = FloatingActionDock::new(
         "activity-connections-dock",
         rust_i18n::t!("activity.tab.connections").into_owned(),
     )
     .bottom_offset(px(20.0))
-    .child(search_pill)
-    .child(protocol_group)
-    .child(mode_group)
+    .track_scroll(&list_base_scroll)
+    .scroll_state(&view.connections_state.dock_scroll_state)
+    .scroll_behavior(dock_scroll_behavior())
+    .child(search_toggle_btn)
     .child(DockDivider::new());
 
     match view_mode {

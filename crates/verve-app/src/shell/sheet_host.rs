@@ -319,10 +319,15 @@ impl Render for SideSheetHost {
 }
 
 /// Generic confirmation dialog host retaining no feature-specific enums or state.
+///
+/// Retains the closing dialog briefly while native [`Dialog`] exit presence completes
+/// (snapping immediately when `cx.reduce_motion()` is active).
 pub struct ConfirmDialogHost {
     dialog_state: Entity<DialogState>,
     top_inset: Pixels,
     active: Option<ConfirmDialogSpec>,
+    closing_spec: Option<ConfirmDialogSpec>,
+    animating: bool,
 }
 
 impl ConfirmDialogHost {
@@ -338,24 +343,38 @@ impl ConfirmDialogHost {
             dialog_state,
             top_inset,
             active: None,
+            closing_spec: None,
+            animating: false,
         }
     }
 
     /// Opens the confirmation dialog described by `spec`.
     pub fn open(&mut self, spec: ConfirmDialogSpec, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(spec);
+        self.closing_spec = None;
         self.dialog_state.update(cx, |state, cx| {
             state.open(window, cx);
         });
+        self.animating = !cx.reduce_motion();
         cx.notify();
     }
 
-    /// Programmatically closes the active confirmation dialog.
+    /// Programmatically closes the active confirmation dialog, preserving its exit presence
+    /// animation when `cx.reduce_motion()` is `false`.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = self.active.take();
         self.dialog_state.update(cx, |state, cx| {
             state.close(window, cx);
         });
-        self.active = None;
+        if cx.reduce_motion() {
+            self.closing_spec = None;
+            self.animating = false;
+        } else if let Some(spec) = closing {
+            self.closing_spec = Some(spec);
+            self.animating = true;
+        } else if self.closing_spec.is_none() {
+            self.animating = false;
+        }
         cx.notify();
     }
 
@@ -363,11 +382,57 @@ impl ConfirmDialogHost {
     pub fn is_open(&self, cx: &App) -> bool {
         self.active.is_some() && self.dialog_state.read(cx).is_open()
     }
+
+    /// Returns `true` while an enter or exit presence animation is actively running or retaining
+    /// a closing confirmation dialog.
+    pub fn is_animating(&self) -> bool {
+        self.animating || self.closing_spec.is_some()
+    }
 }
 
 impl Render for ConfirmDialogHost {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(spec) = self.active.as_ref() else {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let opening = self.is_open(cx);
+        if !opening && self.closing_spec.is_none() {
+            self.animating = false;
+            return div().into_any_element();
+        }
+
+        let reduced = cx.reduce_motion();
+        let theme = current_material_theme(window, cx);
+        let duration = motion_duration(theme.motion.spec(
+            MotionKind::Spatial,
+            if opening {
+                MotionSpeed::Default
+            } else {
+                MotionSpeed::Fast
+            },
+            reduced,
+        ));
+        let presence = Presence::new(("verve-confirm-dialog", "host-presence"), opening)
+            .transition(Transition::new(duration).easing(Easing::EaseOut))
+            .sample(window, cx);
+
+        if !opening && (reduced || !presence.should_render()) {
+            let final_spec = self.closing_spec.take();
+            self.animating = false;
+            // Render one final closed frame so `Dialog`'s internal presence state settles cleanly.
+            if let Some(spec) = final_spec {
+                return Dialog::new("verve-confirm-dialog", &self.dialog_state, spec.title)
+                    .scrim_top_inset(self.top_inset)
+                    .description(spec.description)
+                    .cancel_label(spec.cancel_label)
+                    .into_any_element();
+            }
+            return div().into_any_element();
+        }
+        self.animating = !reduced && (presence.status == MotionStatus::Running || !opening);
+
+        let Some(spec) = (if opening {
+            self.active.as_ref()
+        } else {
+            self.closing_spec.as_ref()
+        }) else {
             return div().into_any_element();
         };
 
@@ -391,10 +456,9 @@ impl Render for ConfirmDialogHost {
         .on_confirm(spec.confirm_label.clone(), move |window, cx| {
             on_confirm(window, cx);
         })
-        .on_closed(move |_, _, cx| {
+        .on_closed(move |_, window, cx| {
             let _ = weak.update(cx, |host, cx| {
-                host.active = None;
-                cx.notify();
+                host.close(window, cx);
             });
         })
         .into_any_element()
@@ -430,10 +494,15 @@ impl ModalDialogSpec {
 }
 
 /// Generic centered modal dialog host retaining no feature-specific enums or state.
+///
+/// Retains the closing modal view briefly while native [`Dialog`] exit presence completes
+/// (snapping immediately when `cx.reduce_motion()` is active).
 pub struct ModalDialogHost {
     dialog_state: Entity<DialogState>,
     top_inset: Pixels,
     active: Option<ModalDialogSpec>,
+    closing_spec: Option<ModalDialogSpec>,
+    animating: bool,
 }
 
 impl ModalDialogHost {
@@ -449,24 +518,38 @@ impl ModalDialogHost {
             dialog_state,
             top_inset,
             active: None,
+            closing_spec: None,
+            animating: false,
         }
     }
 
     /// Opens the modal dialog displaying `spec`.
     pub fn open(&mut self, spec: ModalDialogSpec, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(spec);
+        self.closing_spec = None;
         self.dialog_state.update(cx, |state, cx| {
             state.open(window, cx);
         });
+        self.animating = !cx.reduce_motion();
         cx.notify();
     }
 
-    /// Programmatically closes the active modal dialog and drops its view.
+    /// Programmatically closes the active modal dialog, preserving its exit presence animation
+    /// when `cx.reduce_motion()` is `false`.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = self.active.take();
         self.dialog_state.update(cx, |state, cx| {
             state.close(window, cx);
         });
-        self.active = None;
+        if cx.reduce_motion() {
+            self.closing_spec = None;
+            self.animating = false;
+        } else if let Some(spec) = closing {
+            self.closing_spec = Some(spec);
+            self.animating = true;
+        } else if self.closing_spec.is_none() {
+            self.animating = false;
+        }
         cx.notify();
     }
 
@@ -474,11 +557,58 @@ impl ModalDialogHost {
     pub fn is_open(&self, cx: &App) -> bool {
         self.active.is_some() && self.dialog_state.read(cx).is_open()
     }
+
+    /// Returns `true` while an enter or exit presence animation is actively running or retaining
+    /// a closing modal dialog.
+    pub fn is_animating(&self) -> bool {
+        self.animating || self.closing_spec.is_some()
+    }
 }
 
 impl Render for ModalDialogHost {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(spec) = self.active.as_ref() else {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let opening = self.is_open(cx);
+        if !opening && self.closing_spec.is_none() {
+            self.animating = false;
+            return div().into_any_element();
+        }
+
+        let reduced = cx.reduce_motion();
+        let theme = current_material_theme(window, cx);
+        let duration = motion_duration(theme.motion.spec(
+            MotionKind::Spatial,
+            if opening {
+                MotionSpeed::Default
+            } else {
+                MotionSpeed::Fast
+            },
+            reduced,
+        ));
+        let presence = Presence::new(("verve-modal-dialog", "host-presence"), opening)
+            .transition(Transition::new(duration).easing(Easing::EaseOut))
+            .sample(window, cx);
+
+        if !opening && (reduced || !presence.should_render()) {
+            let final_spec = self.closing_spec.take();
+            self.animating = false;
+            // Render one final closed frame so `Dialog`'s internal presence state settles cleanly.
+            if let Some(spec) = final_spec {
+                let width = spec.width.unwrap_or(px(560.0));
+                return Dialog::unstructured("verve-modal-dialog", &self.dialog_state, spec.title)
+                    .scrim_top_inset(self.top_inset)
+                    .width(width)
+                    .body(spec.view)
+                    .into_any_element();
+            }
+            return div().into_any_element();
+        }
+        self.animating = !reduced && (presence.status == MotionStatus::Running || !opening);
+
+        let Some(spec) = (if opening {
+            self.active.as_ref()
+        } else {
+            self.closing_spec.as_ref()
+        }) else {
             return div().into_any_element();
         };
 
@@ -488,10 +618,9 @@ impl Render for ModalDialogHost {
             .scrim_top_inset(self.top_inset)
             .width(width)
             .body(spec.view.clone())
-            .on_closed(move |_, _, cx| {
+            .on_closed(move |_, window, cx| {
                 let _ = weak.update(cx, |host, cx| {
-                    host.active = None;
-                    cx.notify();
+                    host.close(window, cx);
                 });
             })
             .into_any_element()

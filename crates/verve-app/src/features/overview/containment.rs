@@ -1,16 +1,17 @@
 //! Overview M3 Expressive Segmented Containment List (`24px` outer / `4px` inner corners):
 //! - Row 1: Active Profile with source badge, quick switcher `Menu`, usage/expiry metrics,
-//!   `WavyQuotaBar`, and single-click refresh button (`MorphLoader` while updating).
-//! - Row 2: Active Exit Node respecting `Rule` / `Global` / `Direct`, with `LatencyBadge`,
-//!   single-click latency probe (`MorphLoader` while probing), and expandable inline node selector.
+//!   `WavyQuotaBar`, and single-click refresh button (native `IconButton::loading`).
+//! - Row 2: Active Exit Node respecting `Rule` / `Global` / `Direct`, with crossfading
+//!   `LatencyBadge`, single-click latency probe (native `IconButton::loading`), and native
+//!   `editorial_collapsible` inline node quick-switch panel with smooth expand & collapse motion.
 
 use std::time::Duration;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    div, prelude::FluentBuilder, px,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use gpui_material::theme::ColorRole;
+use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
     Button, Chip, ControlSize, IconButton, Menu, MenuItem, SemanticTone, Text, Tooltip,
 };
@@ -18,8 +19,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::config::{DEFAULT_DELAY_TEST_URL, ProfileSource};
 use verve_core::kernel::{ProxyGroupKind, ProxyMode};
 use verve_ui_kit::{
-    AnimatedChevron, DisclosureReveal, LatencyBadge, MorphLoader, SegmentedGroup, SegmentedRow,
-    TonalPill, TonalPillTone, WavyQuotaBar, editorial_menu_style, format_bytes,
+    CollapsibleColors, LatencyBadge, SegmentedGroup, SegmentedRow, TonalPill, TonalPillTone,
+    WavyQuotaBar, editorial_collapsible, editorial_menu_style, format_bytes,
 };
 
 use crate::features::profile_metrics::{
@@ -178,21 +179,18 @@ impl OverviewView {
                 } else {
                     rust_i18n::t!("overview.profile_card.refresh_tooltip").into_owned()
                 };
-                let icon = if is_refreshing {
-                    MorphLoader::new("overview-profile-refresh-loader", label.clone())
-                        .size(px(16.0))
-                        .into_any_element()
-                } else {
-                    symbol_icon(Symbol::REFRESH).into_any_element()
-                };
-                let btn = IconButton::tonal("overview-profile-refresh", label.clone(), icon)
-                    .size(ControlSize::ExtraSmall)
-                    .disabled(is_refreshing)
-                    .on_activate(move |window, cx| {
-                        let _ = weak_refresh.update(cx, |this, cx| {
-                            this.refresh_profile(refresh_id.clone(), window, cx);
-                        });
+                let btn = IconButton::tonal(
+                    "overview-profile-refresh",
+                    label.clone(),
+                    symbol_icon(Symbol::REFRESH),
+                )
+                .size(ControlSize::ExtraSmall)
+                .loading(is_refreshing)
+                .on_activate(move |window, cx| {
+                    let _ = weak_refresh.update(cx, |this, cx| {
+                        this.refresh_profile(refresh_id.clone(), window, cx);
                     });
+                });
                 Tooltip::plain("overview-profile-refresh-tooltip", btn, label)
             })
         });
@@ -492,47 +490,22 @@ impl OverviewView {
             node = current_display.as_str()
         )
         .into_owned();
-        let probe_icon = if current_testing {
-            MorphLoader::new("overview-outbound-probe-loader", probe_tooltip.clone())
-                .size(px(18.0))
-                .into_any_element()
-        } else {
-            symbol_icon(Symbol::SPEED).into_any_element()
-        };
         let probe_btn = Tooltip::plain(
             "overview-outbound-probe-tooltip",
-            IconButton::tonal("overview-outbound-probe", probe_tooltip.clone(), probe_icon)
-                .size(ControlSize::ExtraSmall)
-                .disabled(probe_target.is_none() || !runtime.kernel_running || current_testing)
-                .on_activate(move |_, _| {
-                    if let Some(node) = probe_target.as_ref() {
-                        probe_commands.test_delay(node.clone(), delay_url.clone(), delay_timeout);
-                    }
-                }),
-            probe_tooltip,
-        );
-
-        let can_select =
-            runtime.kernel_running && group.kind == ProxyGroupKind::Select && !group.all.is_empty();
-        let is_expanded = self.outbound_expanded && can_select;
-
-        let expand_view = cx.weak_entity();
-        let expand_label = rust_i18n::t!("overview.outbound.selector_label").into_owned();
-        let expand_btn = Tooltip::plain(
-            "overview-outbound-expand-tooltip",
-            IconButton::standard(
-                "overview-outbound-expand",
-                expand_label.clone(),
-                AnimatedChevron::new("overview-outbound-chevron", is_expanded),
+            IconButton::tonal(
+                "overview-outbound-probe",
+                probe_tooltip.clone(),
+                symbol_icon(Symbol::SPEED),
             )
             .size(ControlSize::ExtraSmall)
-            .disabled(!can_select)
-            .on_activate(move |_, cx| {
-                let _ = expand_view.update(cx, |this, cx| {
-                    this.toggle_outbound_expanded(cx);
-                });
+            .disabled(probe_target.is_none() || !runtime.kernel_running)
+            .loading(current_testing)
+            .on_activate(move |_, _| {
+                if let Some(node) = probe_target.as_ref() {
+                    probe_commands.test_delay(node.clone(), delay_url.clone(), delay_timeout);
+                }
             }),
-            expand_label,
+            probe_tooltip,
         );
 
         let proxies_shell = self.shell.clone();
@@ -551,61 +524,91 @@ impl OverviewView {
             all_proxies_label,
         );
 
-        let row_toggle_view = cx.weak_entity();
-        let header = div()
+        let can_select =
+            runtime.kernel_running && group.kind == ProxyGroupKind::Select && !group.all.is_empty();
+        let is_expanded = self.outbound_expanded && can_select;
+        let expand_label = rust_i18n::t!("overview.outbound.selector_label").into_owned();
+
+        let header_content = div()
+            .id("overview-outbound-toggle-area")
             .w_full()
             .flex()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(
-                div()
-                    .id("overview-outbound-toggle-area")
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(tokens.primary)
-                            .child(symbol_icon_filled(Symbol::PUBLIC).size(px(20.0))),
-                    )
-                    .child(
-                        Text::title_medium(current_display)
-                            .emphasized(true)
-                            .color(ColorRole::OnSurface),
-                    )
-                    .child(TonalPill::new(group.name.clone()).tone(TonalPillTone::Secondary))
-                    .when_some(current_proto, |row, proto| {
-                        row.child(TonalPill::new(proto).tone(TonalPillTone::Neutral))
-                    }),
+                Text::title_medium(current_display)
+                    .emphasized(true)
+                    .color(ColorRole::OnSurface),
             )
-            .child(
-                div()
-                    .id("overview-outbound-actions")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(LatencyBadge::new(current_delay).testing(current_testing))
-                    .child(probe_btn)
-                    .child(expand_btn)
-                    .child(all_proxies_btn),
-            );
+            .child(TonalPill::new(group.name.clone()).tone(TonalPillTone::Secondary))
+            .when_some(current_proto, |row, proto| {
+                row.child(TonalPill::new(proto).tone(TonalPillTone::Neutral))
+            });
 
-        let quick_switch_panel = is_expanded.then(|| {
+        let trailing_actions = div()
+            .id("overview-outbound-actions")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                LatencyBadge::new(current_delay)
+                    .id("overview-outbound-latency")
+                    .testing(current_testing),
+            )
+            .child(probe_btn)
+            .child(all_proxies_btn);
+
+        let toggle_view = cx.weak_entity();
+        let mut collapsible =
+            editorial_collapsible("overview-outbound-collapsible", expand_label, is_expanded)
+                .disabled(!can_select)
+                .shape(CornerShape::Radii(if is_expanded {
+                    [22.0; 4]
+                } else {
+                    [4.0, 4.0, 24.0, 24.0]
+                }))
+                .colors(CollapsibleColors {
+                    container: Some(gpui::transparent_black()),
+                    disabled_title: Some(tokens.on_surface),
+                    disabled_icon: Some(tokens.on_surface_variant.opacity(0.38)),
+                    ..Default::default()
+                })
+                .leading(
+                    div()
+                        .flex_none()
+                        .text_color(tokens.primary)
+                        .child(symbol_icon_filled(Symbol::PUBLIC).size(px(20.0))),
+                )
+                .header_content(header_content)
+                .trailing(trailing_actions)
+                .content_padding(LogicalEdges {
+                    top: 4.0,
+                    bottom: 14.0,
+                    start: 18.0,
+                    end: 18.0,
+                })
+                .on_open_change(move |open, _, cx| {
+                    let _ = toggle_view.update(cx, |this, cx| {
+                        if this.outbound_expanded != open {
+                            this.outbound_expanded = open;
+                            cx.notify();
+                        }
+                    });
+                });
+
+        if can_select {
             let mut chips = div()
+                .id("overview-outbound-quick-switch")
                 .w_full()
-                .pt(px(12.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -652,31 +655,14 @@ impl OverviewView {
                 );
             }
 
-            div()
-                .id("overview-outbound-quick-switch-wrap")
-                .w_full()
-                .on_click(|_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .child(DisclosureReveal::new(
-                    "overview-outbound-quick-switch",
-                    chips,
-                ))
-        });
+            collapsible = collapsible.content(chips);
+        }
 
         SegmentedRow::new()
             .id("overview-outbound-row")
-            .padding_x(px(18.0))
-            .padding_y(px(8.0))
+            .padding_x(px(0.0))
+            .padding_y(px(0.0))
             .expanded(is_expanded)
-            .when(can_select, |row| {
-                row.on_click(move |_, cx| {
-                    let _ = row_toggle_view.update(cx, |this, cx| {
-                        this.toggle_outbound_expanded(cx);
-                    });
-                })
-            })
-            .child(header)
-            .when_some(quick_switch_panel, |r, panel| r.child(panel))
+            .child(collapsible)
     }
 }

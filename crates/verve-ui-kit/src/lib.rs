@@ -20,7 +20,7 @@ pub use editorial::{
     EditorialSplitButton, EmptyCanvas, FloatingActionDock, HeroTogglePill, HeroToggleTone,
     ModeButtonGroup, ModeOption, MorphLoader, PageCanvas, SegmentedGroup, SegmentedPosition,
     SegmentedRow, SharedAxisTransition, SoftBurstEmblem, TonalPill, TonalPillTone, VerveLogoMark,
-    WavyQuotaBar, editorial_menu_style,
+    WavyQuotaBar, editorial_collapsible, editorial_menu_style, lerp_hsla,
 };
 pub use format::{
     format_bytes, format_bytes_shared, format_duration_hms, format_elapsed_compact,
@@ -30,7 +30,9 @@ pub use format::{
 };
 pub use gpui_base::ScrollbarHandle;
 pub use gpui_material::{
-    Scrollbar, ScrollbarAxis, ScrollbarColors, ScrollbarMode, ScrollbarPlacement, ScrollbarStyle,
+    Collapsible, CollapsibleColors, Scrollbar, ScrollbarAxis, ScrollbarColors, ScrollbarMode,
+    ScrollbarPlacement, ScrollbarStyle, ToolbarExitDirection, ToolbarFling, ToolbarScrollBehavior,
+    ToolbarScrollState,
 };
 pub use primitives::{LatencyBadge, SheetBody, SheetFooter, segmented_group};
 pub use theme::{
@@ -716,5 +718,150 @@ mod tests {
             let _ = window.draw(cx);
         })
         .expect("dark Material scrollbar draw must succeed");
+    }
+
+    #[gpui::test]
+    fn upgraded_expressive_primitives_crossfade_scroll_and_collapse(cx: &mut TestAppContext) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use gpui::{Entity, ScrollHandle};
+        use gpui_material::{Button, ControlSize};
+
+        cx.update(|cx| {
+            let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+            init_ui_kit(light, cx);
+            cx.set_reduce_motion(false);
+        });
+
+        let clicked = Arc::new(AtomicBool::new(false));
+        let clicked_for_view = Arc::clone(&clicked);
+
+        struct UpgradedShowcase {
+            delay_ms: Option<u16>,
+            testing: bool,
+            open: bool,
+            scroll: ScrollHandle,
+            toolbar_scroll: Entity<ToolbarScrollState>,
+            clicked: Arc<AtomicBool>,
+        }
+
+        impl Render for UpgradedShowcase {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let clicked_flag = Arc::clone(&self.clicked);
+                div()
+                    .relative()
+                    .w(px(640.0))
+                    .h(px(480.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                LatencyBadge::new(self.delay_ms)
+                                    .testing(self.testing)
+                                    .id("interactive-latency-badge")
+                                    .tooltip("Click to probe")
+                                    .on_click(move |_, _| {
+                                        clicked_flag.store(true, Ordering::SeqCst);
+                                    }),
+                            )
+                            .child(
+                                editorial_collapsible(
+                                    "showcase-collapsible",
+                                    "Advanced options",
+                                    self.open,
+                                )
+                                .content(div().child("Collapsible body")),
+                            )
+                            .child(
+                                EmptyCanvas::new("Empty state")
+                                    .id("showcase-empty")
+                                    .icon(div().size(px(24.0)))
+                                    .action(
+                                        Button::filled("empty-primary", "Primary")
+                                            .size(ControlSize::Small),
+                                    )
+                                    .secondary_action(
+                                        Button::text("empty-secondary", "Secondary")
+                                            .size(ControlSize::Small),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        FloatingActionDock::new("scroll-dock", "Scroll Actions")
+                            .track_scroll(&self.scroll)
+                            .scroll_state(&self.toolbar_scroll)
+                            .scroll_behavior(ToolbarScrollBehavior {
+                                exit_direction: Some(ToolbarExitDirection::Bottom),
+                                ..Default::default()
+                            })
+                            .child(Button::filled("dock-act", "Go").size(ControlSize::Small)),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_window, cx| UpgradedShowcase {
+            delay_ms: None,
+            testing: true,
+            open: false,
+            scroll: ScrollHandle::new(),
+            toolbar_scroll: cx.new(|_| ToolbarScrollState::new()),
+            clicked: clicked_for_view,
+        });
+
+        // Transition LatencyBadge from testing -> measured Good -> Fair and toggle Collapsible.
+        for (delay_ms, testing, open) in [
+            (None, true, false),
+            (Some(42), false, true),
+            (Some(280), false, false),
+        ] {
+            window
+                .update(cx, |view, window, _| {
+                    view.delay_ms = delay_ms;
+                    view.testing = testing;
+                    view.open = open;
+                    window.refresh();
+                })
+                .expect("update succeeds");
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                let _ = window.draw(cx);
+            })
+            .expect("draw succeeds");
+        }
+
+        // Verify lerp_hsla endpoints and midpoint.
+        let tokens = cx.read(theme_tokens);
+        assert_eq!(
+            lerp_hsla(tokens.surface, tokens.primary, 0.0),
+            tokens.surface
+        );
+        assert_eq!(
+            lerp_hsla(tokens.surface, tokens.primary, 1.0),
+            tokens.primary
+        );
+        let mid = lerp_hsla(tokens.surface, tokens.primary, 0.5);
+        assert_ne!(mid, tokens.surface);
+        assert_ne!(mid, tokens.primary);
+
+        // Verify reduce_motion path snaps cleanly.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        window
+            .update(cx, |view, window, _| {
+                view.delay_ms = Some(600);
+                view.open = true;
+                window.refresh();
+            })
+            .expect("reduced motion update succeeds");
+        cx.update_window(window.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("reduced motion draw succeeds");
     }
 }

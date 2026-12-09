@@ -23,7 +23,7 @@ use verve_core::ProxiesSlice;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
 use verve_ui_kit::{
     AnimatedChevron, LatencyBadge, MorphLoader, ThemeTokens, TonalPill, TonalPillTone,
-    editorial_menu_style,
+    editorial_menu_style, lerp_hsla,
 };
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
@@ -50,6 +50,13 @@ pub(super) struct ProbeSettings {
     pub(super) timeout: Duration,
 }
 
+/// Cached frame motion specs for proxy list rows (`None` when `cx.reduce_motion()` is active).
+#[derive(Clone, Copy)]
+pub(super) struct RowMotion {
+    pub(super) spatial: MotionSpec,
+    pub(super) effects: MotionSpec,
+}
+
 fn kind_pill_tone(kind: &ProxyGroupKind) -> TonalPillTone {
     match kind {
         ProxyGroupKind::Select => TonalPillTone::Primary,
@@ -70,7 +77,7 @@ impl ProxiesView {
         proxies: &ProxiesSlice,
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
-        row_motion: Option<MotionSpec>,
+        row_motion: Option<RowMotion>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -104,7 +111,7 @@ impl ProxiesView {
                 animate(
                     SharedString::from(format!("proxy-group-hdr-bot-r-{}", group.name)),
                     target_r,
-                    motion,
+                    motion.spatial,
                     window,
                     cx,
                 )
@@ -304,7 +311,11 @@ impl ProxiesView {
                             .size(px(18.0))
                             .into_any_element()
                         } else {
-                            LatencyBadge::new(selected_delay).into_any_element()
+                            LatencyBadge::new(selected_delay)
+                                .id(SharedString::from(format!(
+                                    "proxy-group-active-latency-{group_idx}"
+                                )))
+                                .into_any_element()
                         };
                         row.child(
                             div()
@@ -381,22 +392,15 @@ impl ProxiesView {
         let delay_timeout = probe.timeout;
         let test_tooltip =
             rust_i18n::t!("proxies.test_group_tooltip", group = group_name.as_str()).into_owned();
-        let test_icon: AnyElement = if group_under_test {
-            MorphLoader::new(("proxy-group-test-loader", group_idx), test_tooltip.clone())
-                .size(px(18.0))
-                .into_any_element()
-        } else {
-            symbol_icon(Symbol::SPEED).into_any_element()
-        };
         let group_test_btn = Tooltip::plain(
             SharedString::from(format!("proxy-group-test-{group_idx}-tip")),
             IconButton::tonal(
                 SharedString::from(format!("proxy-group-test-{group_idx}")),
                 test_tooltip.clone(),
-                test_icon,
+                symbol_icon(Symbol::SPEED),
             )
             .size(ControlSize::ExtraSmall)
-            .disabled(group_under_test)
+            .loading(group_under_test)
             .on_activate(move |_, _| {
                 group_test_cmd.test_group_delay(
                     group_test_name.clone(),
@@ -480,7 +484,7 @@ impl ProxiesView {
         proxies: &ProxiesSlice,
         probe: &ProbeSettings,
         tokens: &ThemeTokens,
-        tile_motion: Option<MotionSpec>,
+        tile_motion: Option<RowMotion>,
         frame: Div,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -515,33 +519,66 @@ impl ProxiesView {
             let testing = any_testing && proxies.delay_testing.contains(member.as_str());
             let udp = node_meta.is_some_and(|n| n.udp);
 
-            let (bg, hover_bg, title_color, orb_bg, orb_fg, chip_bg, chip_fg) = if is_highlighted {
+            let (sel_t, hi_t) = if let Some(motion) = tile_motion {
+                let sel_t = animate(
+                    SharedString::from(format!("proxy-node-sel-{group_name}-{member}")),
+                    if is_selected { 1.0 } else { 0.0 },
+                    motion.effects,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                let hi_t = animate(
+                    SharedString::from(format!("proxy-node-hi-{group_name}-{member}")),
+                    if is_highlighted { 1.0 } else { 0.0 },
+                    motion.effects,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                (sel_t, hi_t)
+            } else {
+                (
+                    if is_selected { 1.0 } else { 0.0 },
+                    if is_highlighted { 1.0 } else { 0.0 },
+                )
+            };
+
+            let bg = lerp_hsla(
+                lerp_hsla(tokens.surface_container, tokens.primary_container, sel_t),
+                tokens.secondary_container,
+                hi_t,
+            );
+            let orb_bg = lerp_hsla(
+                lerp_hsla(tokens.surface_container_highest, tokens.primary, sel_t),
+                tokens.secondary,
+                hi_t,
+            );
+            let orb_fg = lerp_hsla(
+                lerp_hsla(tokens.on_surface_variant, tokens.on_primary, sel_t),
+                tokens.on_secondary,
+                hi_t,
+            );
+            let title_color = lerp_hsla(
+                lerp_hsla(tokens.on_surface, tokens.on_primary_container, sel_t),
+                tokens.on_secondary_container,
+                hi_t,
+            );
+            let (hover_bg, chip_bg, chip_fg) = if is_highlighted {
                 (
                     tokens.secondary_container,
-                    tokens.secondary_container,
-                    tokens.on_secondary_container,
-                    tokens.secondary,
-                    tokens.on_secondary,
                     tokens.surface_container_low,
                     tokens.on_surface,
                 )
             } else if is_selected {
                 (
                     tokens.primary_container,
-                    tokens.primary_container,
-                    tokens.on_primary_container,
-                    tokens.primary,
-                    tokens.on_primary,
                     tokens.surface_container_low,
                     tokens.on_surface,
                 )
             } else {
                 (
-                    tokens.surface_container,
                     tokens.surface_container_high,
-                    tokens.on_surface,
-                    tokens.surface_container_highest,
-                    tokens.on_surface_variant,
                     tokens.surface_container_highest,
                     tokens.on_surface_variant,
                 )
@@ -556,7 +593,7 @@ impl ProxiesView {
                 animate(
                     SharedString::from(format!("proxy-node-r-{group_name}-{member}")),
                     target_radius,
-                    motion,
+                    motion.spatial,
                     window,
                     cx,
                 )
@@ -575,20 +612,23 @@ impl ProxiesView {
                 symbol_icon(Symbol::BOLT).size(px(13.0))
             };
 
-            let probe_tooltip: SharedString =
-                rust_i18n::t!("proxies.probe_tooltip", node = member.as_str())
-                    .into_owned()
-                    .into();
-            let latency_slot: AnyElement = if testing {
-                MorphLoader::new(
-                    ("proxy-node-loader", group_idx * 100_000 + member_idx),
-                    probe_tooltip.clone(),
-                )
-                .size(px(18.0))
-                .into_any_element()
-            } else {
-                LatencyBadge::new(delay).into_any_element()
-            };
+            let probe_tooltip: SharedString = rust_i18n::t!("proxies.click_to_probe_tooltip")
+                .into_owned()
+                .into();
+            let latency_slot = LatencyBadge::new(delay)
+                .id(SharedString::from(format!(
+                    "proxy-probe-{group_idx}-{member_idx}"
+                )))
+                .testing(testing)
+                .disabled(testing)
+                .tooltip(probe_tooltip)
+                .on_click(move |_, _| {
+                    probe_cmd.test_delay(
+                        probe_node.clone(),
+                        probe_url.as_ref().to_owned(),
+                        delay_timeout,
+                    );
+                });
 
             let mut meta_chips = div()
                 .flex_1()
@@ -703,27 +743,7 @@ impl ProxiesView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(meta_chips)
-                        .child(Tooltip::plain(
-                            SharedString::from(format!("proxy-probe-{group_idx}-{member_idx}-tip")),
-                            IconButton::new(
-                                SharedString::from(format!("proxy-probe-{group_idx}-{member_idx}")),
-                                probe_tooltip.clone(),
-                                symbol_icon(Symbol::SPEED),
-                            )
-                            .size(ControlSize::ExtraSmall)
-                            .disabled(testing)
-                            .on_activate(move |_, _| {
-                                probe_cmd.test_delay(
-                                    probe_node.clone(),
-                                    probe_url.as_ref().to_owned(),
-                                    delay_timeout,
-                                );
-                            }),
-                            probe_tooltip,
-                        )),
+                        .child(meta_chips),
                 );
             row = row.child(node_card);
         }

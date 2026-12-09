@@ -9,7 +9,9 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
-use gpui_material::{Button, ControlSize, Scrollbar, SemanticTone, Text};
+use gpui_material::{
+    Button, ControlSize, Scrollbar, SelectableText, SelectableTextGroup, SemanticTone, Text,
+};
 use gpui_material_symbols::Symbol;
 use verve_core::DiagnosticPreview;
 use verve_ui_kit::{
@@ -70,12 +72,14 @@ pub struct DiagnosticPreviewSheet {
     exporting: bool,
     error_message: Option<String>,
     active_section: DiagnosticSection,
+    selection_group: SelectableTextGroup,
     scroll: ScrollHandle,
 }
 
 impl DiagnosticPreviewSheet {
     /// Creates a new [`DiagnosticPreviewSheet`] and immediately fetches a sanitized preview.
     pub fn new(commands: CommandDispatcher, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let selection_group = SelectableTextGroup::new("diagnostics-preview", cx);
         let mut sheet = Self {
             commands,
             preview: None,
@@ -83,6 +87,7 @@ impl DiagnosticPreviewSheet {
             exporting: false,
             error_message: None,
             active_section: DiagnosticSection::Summary,
+            selection_group,
             scroll: ScrollHandle::new(),
         };
         sheet.reload_preview(window, cx);
@@ -214,10 +219,13 @@ impl DiagnosticPreviewSheet {
     }
 
     fn render_code_block(
+        id: &'static str,
         content: &str,
         empty_label: String,
         mono_font: &SharedString,
         tokens: &ThemeTokens,
+        group: SelectableTextGroup,
+        document_order: u64,
     ) -> AnyElement {
         if content.trim().is_empty() {
             return EmptyCanvas::new(empty_label)
@@ -232,9 +240,10 @@ impl DiagnosticPreviewSheet {
             .bg(tokens.surface_container_lowest)
             .font_family(mono_font.clone())
             .child(
-                Text::body_small(content.to_owned())
+                SelectableText::body_small(id, content.to_owned())
                     .color(ColorRole::OnSurface)
-                    .wrap(),
+                    .group(&group)
+                    .document_order(document_order),
             )
             .into_any_element()
     }
@@ -433,45 +442,63 @@ impl Render for DiagnosticPreviewSheet {
                         .flex_col()
                         .gap(px(14.0))
                         .child(Self::render_code_block(
+                            "diagnostics-preview-summary-text",
                             &preview.summary_text,
                             rust_i18n::t!("settings.maintenance.diagnostics.empty_section")
                                 .into_owned(),
                             &mono_font,
                             &tokens,
+                            self.selection_group.clone(),
+                            0,
                         ))
                         .child(iface_section)
                         .child(Self::render_code_block(
+                            "diagnostics-preview-system-info",
                             &preview.system_info_json,
                             rust_i18n::t!("settings.maintenance.diagnostics.empty_section")
                                 .into_owned(),
                             &mono_font,
                             &tokens,
+                            self.selection_group.clone(),
+                            1,
                         ))
                         .into_any_element()
                 }
                 DiagnosticSection::Settings => Self::render_code_block(
+                    "diagnostics-preview-settings-text",
                     &preview.redacted_settings_toml,
                     rust_i18n::t!("settings.maintenance.diagnostics.empty_section").into_owned(),
                     &mono_font,
                     &tokens,
+                    self.selection_group.clone(),
+                    0,
                 ),
                 DiagnosticSection::Local => Self::render_code_block(
+                    "diagnostics-preview-local-text",
                     &preview.redacted_local_toml,
                     rust_i18n::t!("settings.maintenance.diagnostics.empty_section").into_owned(),
                     &mono_font,
                     &tokens,
+                    self.selection_group.clone(),
+                    0,
                 ),
                 DiagnosticSection::ActiveYaml => Self::render_code_block(
+                    "diagnostics-preview-active-yaml-text",
                     &preview.redacted_active_yaml,
                     rust_i18n::t!("settings.maintenance.diagnostics.empty_section").into_owned(),
                     &mono_font,
                     &tokens,
+                    self.selection_group.clone(),
+                    0,
                 ),
                 DiagnosticSection::RecentLogs => Self::render_code_block(
+                    "diagnostics-preview-recent-logs-text",
                     &preview.recent_logs_tail,
                     rust_i18n::t!("settings.maintenance.diagnostics.empty_section").into_owned(),
                     &mono_font,
                     &tokens,
+                    self.selection_group.clone(),
+                    0,
                 ),
             }
         } else {
@@ -500,46 +527,35 @@ impl Render for DiagnosticPreviewSheet {
             }
         });
 
-        let tokens = theme_tokens(cx);
         let refresh_view = cx.weak_entity();
-        let refresh_label = rust_i18n::t!("common.refresh").into_owned();
         let refresh_busy = self.loading;
-        let refresh_btn = Button::tonal("diagnostics-preview-refresh", refresh_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if refresh_busy {
-                MorphLoader::new("diagnostics-preview-refresh-loader", refresh_label)
-                    .size(px(16.0))
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::REFRESH).into_any_element()
-            })
-            .disabled(refresh_busy)
-            .on_activate(move |window, cx| {
-                let _ = refresh_view.update(cx, |this, cx| {
-                    this.reload_preview(window, cx);
-                });
+        let refresh_btn = Button::tonal(
+            "diagnostics-preview-refresh",
+            rust_i18n::t!("common.refresh").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::REFRESH))
+        .loading(refresh_busy)
+        .on_activate(move |window, cx| {
+            let _ = refresh_view.update(cx, |this, cx| {
+                this.reload_preview(window, cx);
             });
+        });
 
         let export_view = cx.weak_entity();
-        let export_label =
-            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned();
         let export_busy = self.exporting;
-        let export_btn = Button::filled("diagnostics-preview-export", export_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if export_busy {
-                MorphLoader::new("diagnostics-preview-export-loader", export_label)
-                    .size(px(16.0))
-                    .color(tokens.on_primary)
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::DOWNLOAD).into_any_element()
-            })
-            .disabled(export_busy)
-            .on_activate(move |window, cx| {
-                let _ = export_view.update(cx, |this, cx| {
-                    this.export_bundle(window, cx);
-                });
+        let export_btn = Button::filled(
+            "diagnostics-preview-export",
+            rust_i18n::t!("settings.maintenance.diagnostics.export_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::DOWNLOAD))
+        .loading(export_busy)
+        .on_activate(move |window, cx| {
+            let _ = export_view.update(cx, |this, cx| {
+                this.export_bundle(window, cx);
             });
+        });
 
         div()
             .id("diagnostics-preview-sheet")

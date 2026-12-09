@@ -147,19 +147,20 @@
 ### 1. 设计理念
 
 - **原生 Material 3 Expressive（留白序曲 · Editorial Sanctuary）**：
-  - **弹性动效体系（`MotionScheme::Expressive`）**：全面启用 `gpui-material` 表达性弹簧物理参数——空间位移、尺寸、圆角与形变采用带自然回弹的 Spatial 弹簧（Fast / Default / Slow），颜色、不透明度与色阶层级采用临界阻尼、零过冲的 Effects 弹簧；顶层页面切换采用 Fade-through，同级标签采用 Shared-axis，展开行与详情抽屉采用 Container-transform；严格遵循系统「减弱动态效果」偏好（自动回退为 Effects 淡入淡出）。
-  - **纯色阶平面层级，告别嵌套 1px 线框**：以 `gpui-material` 完整 M3 色阶阶梯（`Surface` 主画布、`SurfaceContainerLowest` 沉降日志/代码/数据槽、`SurfaceContainerLow` 常规分组行、`SurfaceContainer` 默认模块、`SurfaceContainerHigh` 顶部悬浮胶囊导航轨/搜索胶囊/悬浮 `SideSheet`、`SurfaceContainerHighest` 底部上下文悬浮操作坞与高对比胶囊）搭配 `DynamicVariant::Expressive`（`Spec2025`）动态种子色建立视觉层次，彻底移除 `1px` 灰线嵌套盒子。
-  - **分段容器律动与交互形变**：列表分组统一采用 M3 Expressive **分段容器（Segmented Containment）**——外侧圆角 `24dp`、内部相邻圆角 `4dp`，悬停/选中/展开时通过弹簧动态形变（`18–22dp` 或全圆胶囊）并切换至 `PrimaryContainer` 色阶；按钮、连接按钮组（`Connected ButtonGroup`）与主控胶囊开关在交互时呈现圆角形变；图标统一采用 `gpui-material-symbols` 可变轴字体，激活态切换为实心填充（`.filled(true)`），非激活态保持清晰描边。
+  - **弹性动效体系（`MotionScheme::Expressive`）**：全面启用 `gpui-material` 表达性弹簧物理参数——空间位移、尺寸、圆角与形变采用带自然回弹的 Spatial 弹簧（Fast / Default / Slow），颜色、不透明度与色阶层级采用临界阻尼、零过冲的 Effects 弹簧；顶层页面切换采用 Fade-through，同级标签采用 Shared-axis，展开行与详情抽屉采用 Container-transform；全部渐进展开/收起区统一使用原生 `gpui_material::Collapsible` 实现双向平滑过渡，异步操作按钮统一采用 `Button::loading`（`ButtonLoadingStyle::Expressive`），`ConfirmDialog` 与 `ModalDialog` 均与 `SideSheet` 同样保留完整的退场动画；严格遵循系统「减弱动态效果」偏好（自动回退为 Effects 淡入淡出）与空闲 `0fps` 静默原则。
+  - **纯色阶平面层级，告别嵌套 1px 线框**：以 `gpui-material` 完整 M3 色阶阶梯（`Surface` 主画布、`SurfaceContainerLowest` 沉降日志/代码/数据槽、`SurfaceContainerLow` 常规分组行、`SurfaceContainer` 默认模块、`SurfaceContainerHigh` 顶部悬浮胶囊导航轨/搜索胶囊/悬浮 `SideSheet`、`SurfaceContainerHighest` 底部无边框高海拔浮层 `Elevation::Level3` 与高对比胶囊）搭配 `DynamicVariant::Expressive`（`Spec2025`）动态种子色建立视觉层次，彻底移除 `1px` 灰线嵌套盒子与悬浮操作坞外框描边。
+  - **分段容器律动与交互形变**：列表分组统一采用 M3 Expressive **分段容器（Segmented Containment，`ListSection` + `ListVariant::Segmented`）**——外侧圆角 `24dp`、内部相邻圆角 `4dp`，支持整行点击与键盘漫游焦点（roving focus），悬停/选中/展开时通过弹簧动态形变（`18–22dp` 或全圆胶囊）并切换至 `PrimaryContainer` 色阶；按钮、连接按钮组（`Connected ButtonGroup`）与主控胶囊开关在交互时呈现圆角形变；图标统一采用 `gpui-material-symbols` 可变轴字体，激活态切换为实心填充（`.filled(true)`），非激活态保持清晰描边。
   - **强对比排版与可读性底线**：借助 `gpui-material` `TypeRole`（`Display` / `Headline` / `Title` / `Body` / `Label`）与等宽数字（tabular numerals）拉大核心遥测指标与普通控件的层级反差，全界面严格保证最小可读字号 `>= 12px`。
 - **严格的 Material 3 内容设计：零说明文案原则**：
   - **禁止浅灰解释性小字与内联说明书**：严禁在标题、开关、卡片或分组下方堆砌浅灰色说明句子或操作教程；单行界面文案简洁直白、动词优先（如「测速本组」「导入订阅」「全部断开」），不加句末标点。
-  - **以视觉可供性与渐进披露替代文字解释**：通过色阶容器切换、实心/描边图标权重、实时等宽数字与状态徽标直接表达运行状态；图标按钮与诊断上下文按需通过悬停 Tooltip、行内展开面板或悬浮 `SideSheet` 披露。
+  - **以视觉可供性与渐进披露替代文字解释**：通过色阶容器切换、实心/描边图标权重、实时等宽数字与状态徽标直接表达运行状态；图标按钮与诊断上下文按需通过悬停 Tooltip、`Collapsible` 展开面板或悬浮 `SideSheet` 披露。
   - **清晰反馈层级，严禁弹窗套弹窗**：
-    - 简单开关与选项 → **页面内联分段行（`SwitchTile` / `ChoiceTile` / 内联行）**，关闭态自动折叠次级表单（系统代理守卫间隔、DNS 覆写表单、全局快捷键录制、外部 TCP 控制）；
+    - 简单开关、选项与数值设置 → **页面内联分段行（`ListSection` + `SwitchTile` / `ChoiceTile` / `NumberInput` / `SliderTile` / `ColorPicker`）**，关闭态经 `Collapsible` 自动折叠次级表单（系统代理守卫间隔、DNS 覆写表单、全局快捷键录制、外部 TCP 控制）；
+    - 编译诊断、覆写跳过与存储告警 → **原生 `Banner` 横幅**；
     - 瞬时确认与外围错误 → **底部居中/固定 `Snackbar`**（可选单个动作按钮；窗口关闭期间托盘等路径产生的错误进入有界环形缓冲，重开窗口后去重回放）；
     - 详情检查、结构化表单、代码编辑与提供者列表 → **悬浮圆角模态抽屉（`SideSheet`，`SheetPlacement::Floating`）**；
-    - 破坏性确认（删除配置、重置设置、关闭全部连接）→ **轻量模态 `Dialog`**；
-    - 无边框空状态仅保留非交互色阶图标、简短中性状态语与明确操作按钮。
+    - 破坏性确认与轻量提示（删除配置、重置设置、关闭全部连接）→ **保留完整退场动效的轻量模态 `ConfirmDialog` / `ModalDialog`**；
+    - 无边框空状态（`EmptyView`）采用表达性 Material 多边形（`SoftBurst`）色阶图标容器，搭配简短中性状态语与明确操作按钮。
 - **零假数据与真实状态绑定**：全部控件直接绑定 `verve-core` 的 `AppSnapshot` 分域切片（`RuntimeSlice`、`TelemetrySlice`、`ProxiesSlice`、`ProfilesSlice`、`ActivitySlice`、`SettingsSlice`）与 `AppCommand`，严格按视图与激活子页持有 RAII `TelemetryLease`。
 
 ### 2. 精简信息架构与壳层布局（8 页 → 5 页）
@@ -174,43 +175,43 @@ flowchart LR
     Shell --> P5["5. 设置 Settings (网络 / 内核 / 常规 / 维护)"]
 ```
 
-- **顶部 Expressive 导航栏（零左侧边栏）**：移除原有可折叠左侧 `NavigationRail` 及侧栏底部流量微件，释放 **100% 水平画布宽度**，以居中留白编辑列承载内容并在窄窗下平滑自适应；同时保留 `Ctrl+1`..`Ctrl+5` 应用内快捷切页：
+- **顶部 Expressive 导航栏与全局命令面板（零左侧边栏）**：移除原有可折叠左侧 `NavigationRail` 及侧栏底部流量微件，释放 **100% 水平画布宽度**，以居中留白编辑列承载内容并在窄窗下平滑自适应；保留 `Ctrl+1`..`Ctrl+5` 应用内快捷切页，并新增原生 **`gpui_material::CommandPalette`（`Ctrl+K`）** 支持键盘优先的页面跳转、路由模式切换、系统代理/TUN 开关、终端代理复制、内核重启与主题切换：
   - *左侧品牌区*：简洁的 Verve 品牌标识（窄窗自动收起文字仅留图标）。
   - *居中悬浮胶囊导航轨*：置于 `SurfaceContainerHigh` 胶囊槽内的 5 页切换器（概览 / 代理 / 配置 / 活动 / 设置），选中项由弹簧驱动的 `PrimaryContainer` 胶囊指示器承托，图标自动切换为实心填充态。
-  - *右侧紧凑内核 `SplitButton` 胶囊与原生窗口控件*：主区显示内核状态圆点与简洁运行态文案（如「内核运行中」/「Running」，不重复拼接端口；悬停 Tooltip 展示内核版本、托管模式、GeoData 下载进度或上一可用修订回退提示，点击快捷重启/控制内核）；尾端可旋转下拉箭头展开快捷菜单（启停/重启内核、出口 IP 检测、浅色/深色快捷切换、复制终端代理命令），紧邻平台原生 `TitleBar` 窗口控制按钮。
-- **底部上下文悬浮操作坞（`ToolbarPlacement::Floating`）**：居中悬浮于画布底部的 `SurfaceContainerHighest` 胶囊工具栏，随当前页面与子标签自动执行容器形变以呈现当下最高频动作，避免页面顶部堆满工具按钮：
-  - 概览：模式轮换、复制终端代理、出口 IP 检测；
-  - 代理：展开/收起节点搜索、全部测速、切换排序（默认 / 延迟）、打开代理提供者抽屉；
-  - 配置：剪贴板粘贴链接、打开全局覆写、全部更新订阅；
-  - 活动：展开/收起筛选搜索、暂停/继续流，以及子页专属动作（连接：全部断开 / 规则：刷新规则 / 日志：导出日志）；
-  - 设置：打开配置目录、导出脱敏诊断包、检查更新。
-- **悬浮模态 `SideSheet`、交互式悬浮滚动条与全局浮层**：所有次级抽屉升级为 `SheetPlacement::Floating` 圆角悬浮模态抽屉（带 `Default Spatial` 弹簧滑入与柔和遮罩）；所有可滚动页面与抽屉挂载零布局占宽的 `gpui-material 0.5.2` 原生 Material 3 交互式滚动条（`gpui_material::Scrollbar`，空闲自动淡出、滚动显形、悬停加宽、拖拽与轨道跳转、自动 RTL 适配，以及减弱动态/隐藏窗口 `0fps` 保护）；保留全局崩溃恢复提示横幅、运行态告警横幅（服务修复 / 重启内核 / 打开设置）、轻量确认弹窗、CHANGELOG 更新对话框与 `SnackbarHost`。
+  - *右侧紧凑内核 `SplitButton` 胶囊与原生窗口控件*：主区显示内核状态圆点（启动、重启或下载 GeoData 期间切换为紧凑 `MorphLoader`）与简洁运行态文案（如「内核运行中」/「Running」，不重复拼接端口；悬停 Tooltip 展示内核版本、托管模式、GeoData 下载进度或上一可用修订回退提示，点击快捷重启/控制内核）；尾端可旋转下拉箭头展开快捷菜单（启停/重启内核、出口 IP 检测、浅色/深色快捷切换、复制终端代理命令），紧邻平台原生 `TitleBar` 窗口控制按钮。
+- **底部上下文悬浮操作坞（`ToolbarPlacement::Floating`）与脏数据保存条**：居中悬浮于画布底部的无边框高海拔胶囊工具栏（移除外层 `1px` 描边，改用纯色阶海拔 `Elevation::Level3`），在可滚动数据页（**代理 / 配置 / 活动**）上支持随滚动自动隐现（`ToolbarScrollBehavior`），按当前页面呈现最高频动作：
+  - 概览：不挂载底部悬浮操作坞（模式切换、出口 IP、终端代理复制与内核控制已就位在画布与顶栏中，为波浪流量地平线留出更充裕的纵向呼吸空间）；
+  - 代理（滚动自动隐现）：精简为全局动作——展开/收起节点搜索、全部测速、打开代理提供者抽屉；
+  - 配置（滚动自动隐现）：剪贴板粘贴链接、打开全局覆写、全部更新订阅；
+  - 活动（滚动自动隐现）：搜索开关（`Ctrl+F`）、暂停/继续流，以及子页专属动作（连接：全部断开 / 规则：刷新规则 / 日志：导出日志）；
+  - 设置：采用上下文底部悬浮**脏数据保存条**（「放弃」/「保存并应用」），仅当表单存在未保存修改时由弹簧弹出。
+- **悬浮模态 `SideSheet`、交互式悬浮滚动条与全局浮层**：所有次级抽屉使用 `SheetPlacement::Floating` 圆角悬浮模态抽屉（带 `Default Spatial` 弹簧滑入与柔和遮罩）；`ConfirmDialog` 与 `ModalDialog` 均与 `SideSheet` 一致保留平滑退场动效；所有可滚动页面与抽屉挂载零布局占宽的 `gpui-material 0.5.2` 原生 Material 3 交互式滚动条（`gpui_material::Scrollbar`，空闲自动淡出、滚动显形、悬停加宽、拖拽与轨道跳转、自动 RTL 适配，以及减弱动态/隐藏窗口 `0fps` 保护）；保留全局崩溃恢复提示横幅、运行态告警横幅（服务修复 / 重启内核 / 打开设置）、`CommandPalette`、CHANGELOG 更新对话框与 `SnackbarHost`。
 - **富交互常驻托盘**：关闭主窗口即销毁 GPUI 窗口释放 GPU 资源，内核与托盘继续常驻后台。托盘提供动态「配置」与「出口节点（含缓存延迟，Rule 模式取订阅顺序首个可见选择组、Global 模式切换为 `GLOBAL`、Direct 模式隐藏）」子菜单，以及代理模式、系统代理、TUN、「更多」子菜单（关闭全部连接、复制终端代理命令、重启内核、更新当前 / 全部订阅、打开数据 / 日志目录）与退出操作。托盘图标反映普通 / 系统代理 / TUN / 内核错误状态，内核运行时提示文字显示当前上传/下载速度（最多每 2 秒刷新一次）。
 
 ### 3. 各页面核心规格
 
-1. **概览（Overview）**：居中留白单栏编辑流，在 `1080×720` 下首屏完整呈现排版主视觉、全宽波浪流量地平线与核心接管控制：
+1. **概览（Overview）**：居中留白单栏编辑流，移除冗余底部 `FloatingActionDock` 后在 `1080×720` 下为排版主视觉、全宽波浪流量地平线（高度增至约 `108px`）与核心接管控制留出充裕纵向呼吸空间：
    - *条件安全横幅*：保留热重载失败回退上一修订警告横幅（`running_previous_revision`）与 Global 模式指向 `DIRECT` 告警横幅（提供一键「选择节点」与「切回规则模式」）。
-   - *排版主视觉与全宽波浪流量地平线（Wavy Activity Horizon）*：顶部状态条直接由内核版本、`:mixed_port`、运行时长与服务就绪胶囊横向展开，右侧衔接按需出口 IP 检测胶囊（探测中切换为 7 形状形变 `LoadingIndicator`，完成后展示 IP、归属地、ISP 与代理/直连标记）。下方直接在 `Surface` 画布上以超大 `Display` 等宽数字呈现瞬时下行/上行速率，配以当前出口节点延迟徽标与内核内存胶囊；紧接全宽无重边框的 DPR 清晰 Canvas **波浪流量地平线**（经柔化滤波与 Fritsch-Carlson 单调三次样条绘制的零下冲平滑上下行双曲线，配合平滑 Y 轴缩放缓动、新采样右缘滑入过渡与空闲 `0fps` 静默，底部展示会话累计上传/下载与 `1m` / `5m` 时间窗切换，持有 `TelemetryKind::Traffic` 租约）。
-   - *形变主控开关与模式组*：并排两个雕塑感大尺寸 **`HeroTogglePill`** 胶囊开关控制「系统代理」与「TUN 接管」——关闭时为全圆胶囊，激活后形变为 `20px` 圆角矩形并切换至 `PrimaryContainer`、实心图标与状态徽标；两者严格反映 `verve-core` 回读的真实 OS 代理与内核 TUN 设备状态（而非仅保存意图；代理守卫暂停或 TUN 设备无法创建时通过清晰状态徽标与可操作错误反馈，不堆砌长段灰字）。下方居中放置 `Connected ButtonGroup`（Rule / Global / Direct）实现弹簧圆角形变切换；终端代理一键复制（支持 `PowerShell` / `Bash` / `Zsh` / `Fish` / `CMD` / `Nushell`，开启 `Allow LAN` 时可在 `127.0.0.1` 与局域网 IP 间切换）由底部悬浮操作坞与内核菜单触达。
+   - *排版主视觉与全宽波浪流量地平线（Wavy Activity Horizon）*：顶部状态条以 `SoftBurstEmblem` 作为实时内核徽记，后接简洁的 `·` 分隔排版元信息行（内核版本、`:mixed_port`、运行时长与内核内存），仅将色阶胶囊留给可交互的出口 IP 检测（探测中切换为 7 形状形变 `LoadingIndicator`，完成后展示 IP、归属地、ISP 与代理/直连标记）与服务状态。下方直接在 `Surface` 画布上以超大 `Display` 等宽数字呈现瞬时下行/上行速率（带与流量曲线滑行节奏一致的短时平滑数值插值，在减弱动态或窗口非活跃时自动跳过）并配以当前出口节点延迟徽标；紧接全宽无重边框的 DPR 清晰 Canvas **波浪流量地平线**（约 `108px` 纵深，经柔化滤波与 Fritsch-Carlson 单调三次样条绘制的零下冲平滑上下行双曲线，配合平滑 Y 轴缩放缓动、新采样右缘滑入过渡与空闲 `0fps` 静默，底部展示会话累计上传/下载与 `1m` / `5m` 时间窗切换，持有 `TelemetryKind::Traffic` 与 `TelemetryKind::Memory` 租约）。
+   - *形变主控开关、模式组与内联终端代理复制*：并排两个雕塑感大尺寸 **`HeroTogglePill`** 胶囊开关控制「系统代理」与「TUN 接管」——关闭时为全圆胶囊，激活后形变为 `20px` 圆角矩形并切换至 `PrimaryContainer`、实心图标与状态徽标；两者严格反映 `verve-core` 回读的真实 OS 代理与内核 TUN 设备状态（而非仅保存意图；代理守卫暂停或 TUN 设备无法创建时通过清晰状态徽标与可操作错误反馈，不堆砌长段灰字）。下方放置 `Connected ButtonGroup`（Rule / Global / Direct）实现弹簧圆角形变切换，并将**终端代理快捷复制 `SplitButton`**（支持 `PowerShell` / `Bash` / `Zsh` / `Fish` / `CMD` / `Nushell`，开启 `Allow LAN` 时可在 `127.0.0.1` 与局域网 IP 间切换）直接内联置于控制/页眉条旁（同时可经内核快捷菜单与 `CommandPalette` 触达）。
    - *两行分段容器摘要（`24dp` 外圆角 / `4dp` 内圆角）*：
-     - 首行（当前激活配置）：配置名与快速切换入口、来源胶囊、已用/总流量与到期天数、单键刷新（刷新中显示形变 `LoadingIndicator`）以及仅针对当前激活配置启用舒缓波浪流动的 `WavyQuotaBar`（`ProgressShape::Wavy`，窗口失焦或开启减少动态时自动暂停）。
-     - 次行（按模式联动的主出口节点）：展示主策略组当前出口节点、协议徽标、延迟胶囊与单节点测速按钮（Rule 模式取订阅声明顺序首个可见策略组，Global 模式自动切换至 `GLOBAL`，Direct 模式展示直连状态行与一键切回规则模式）；点击整行平滑展开内联节点快切芯片面板。
+     - 首行（当前激活配置）：配置名与快速切换入口、来源胶囊、已用/总流量与到期天数、单键刷新（采用原生 `Button::loading` 表达性加载态）以及仅针对当前激活配置启用舒缓波浪流动的 `WavyQuotaBar`（`ProgressShape::Wavy`，窗口失焦或开启减少动态时自动暂停）。
+     - 次行（按模式联动的主出口节点）：展示主策略组当前出口节点、协议徽标、延迟胶囊与单节点测速动作（Rule 模式取订阅声明顺序首个可见策略组，Global 模式自动切换至 `GLOBAL`，Direct 模式展示直连状态行与一键切回规则模式）；点击整行经 `Collapsible` 平滑展开内联节点快切芯片面板。
 2. **代理（Proxies）**：
-   - *条件告警与模式联动*：保留 Global 指向 `DIRECT` 告警横幅；严格按订阅 `proxy-groups`（`GLOBAL.all`）原始声明顺序呈现策略组并按代理模式过滤（Rule 模式隐藏 `GLOBAL`、Global 模式聚焦 `GLOBAL`、Direct 模式呈现无边框空状态与一键切回规则模式）。
-   - *策略组芯片栏与折叠搜索*：顶部横向 `ChipGroup` 切换策略组（展示组名、节点计数、策略类型、手动锁定徽标及清除锁定动作），右侧放置「测速本组」按钮并在测速进行时呈现 7 形状形变 `LoadingIndicator`；通过底部悬浮操作坞切换显隐顶部胶囊 `SearchBar`（默认不区分大小写模糊匹配节点名与协议）。
-   - *分段容器节点列表与虚拟化渲染*：节点行采用 `24dp` 外 / `4dp` 内分段容器栈（选中节点形变圆角并高亮为 `PrimaryContainer` 搭配实心选中标记），展示节点名、核心协议 + UDP 胶囊、分色等宽延迟徽标与单点测速按钮；底层维持展平虚拟列表只渲染可见行，行布局按拓扑、搜索、排序、列数与折叠状态缓存，延迟更新仅重绘延迟徽标。正在测速的节点显示等待状态/形变 `LoadingIndicator` 并禁用重复测速；按延迟排序的策略组在其测速结束前保持原有顺序。策略组测速优先使用组内配置的 `url`，未设置时回退到设置中的默认测速 URL，结果逐个节点实时流式回填。
-   - *底部悬浮操作坞与 Proxy Providers 抽屉*：悬浮操作坞集成搜索开关、全部测速、排序切换（默认 / 延迟 / 名称）、定位当前选中节点与 **Proxy Providers** 悬浮 `SideSheet`（展示各提供者节点数、流量与更新时间、波浪进度条、健康检查、测速等待徽标与单键更新）。
+   - *条件告警与模式联动*：保留 Global 指向 `DIRECT` 告警横幅；严格按订阅 `proxy-groups`（`GLOBAL.all`）原始声明顺序呈现策略组并按代理模式过滤（Rule 模式隐藏 `GLOBAL`、Global 模式聚焦 `GLOBAL`、Direct 模式呈现 `SoftBurst` 容器的 `EmptyView` 与一键切回规则模式）。
+   - *策略组横向芯片条与 `Collapsible` 内联搜索*：顶部横向策略组条支持平滑滚动与左右边缘淡出提示（edge fade cues），随滚动定位当前可视策略组（展示组名、节点计数、策略类型、手动锁定徽标及清除锁定动作），并搭配分组排序、定位当前选中节点与「测速本组」按钮（测速中采用原生 `Button::loading` 表达性加载态）；通过底部悬浮操作坞切换显隐顶部原生 `Collapsible` + `SearchBar::inline`（默认不区分大小写模糊匹配节点名与协议）。
+   - *分段容器节点列表与点击延迟徽标直测*：节点行采用 `24dp` 外 / `4dp` 内分段容器栈（选中节点形变圆角并高亮为 `PrimaryContainer` 搭配实心选中标记），展示节点名、核心协议 + UDP 胶囊与分色等宽 **`LatencyBadge`**；**直接点击 `LatencyBadge` 即可触发单节点测速**（移除冗余的每卡独立测速图标按钮），伴随平滑的色阶背景/徽标色彩过渡与结果流式淡入。底层维持展平虚拟列表只渲染可见行，行布局按拓扑、搜索、排序、列数与折叠状态缓存，延迟更新仅重绘延迟徽标。正在测速的节点显示等待状态并禁用重复测速；按延迟排序的策略组在其测速结束前保持原有顺序。策略组测速优先使用组内配置的 `url`，未设置时回退到设置中的默认测速 URL，结果逐个节点实时流式回填。
+   - *精简悬浮操作坞与 Proxy Providers 抽屉*：底部无边框悬浮操作坞收敛为全局动作（搜索开关、全部测速与 **Proxy Providers** 悬浮 `SideSheet`，抽屉内展示各提供者节点数、流量与更新时间、波浪进度条、健康检查、测速等待徽标与单键更新），并随列表滚动自动隐现（`ToolbarScrollBehavior`）。
 3. **配置（Profiles）**：
-   - *顶部胶囊导入栏与编译横幅*：顶部单行胶囊 `SearchBar` 风格 URL 导入条（输入或粘贴链接回车/点击导入，支持 `clash://` / `clash-verge://` 深度链接）；后台编译失败或跳过出错覆写时在列表上方展示清晰警告横幅（`ProfilesSlice::last_compile_diagnostic`、`ProfilesSlice::last_compile_skipped`），配置在不含失败覆写的情况下继续运行。
-   - *分段容器订阅栈与行内渐进展开*：订阅与本地配置以 `24dp` 外 / `4dp` 内分段容器呈现（当前激活配置高亮为 `PrimaryContainer` 并切换实心图标），展示脱敏主机名与来源徽标、`Merge` / `Script` 徽标、自动更新间隔、相对更新时间、最近刷新失败提示、`ProgressShape::Wavy` 波浪流量进度条与到期日（仅当前激活配置启用舒缓波浪流动，非激活配置保持 `0fps` 静止）、单键刷新（形变 `LoadingIndicator`）与覆写工作台直达按钮；单击配置行平滑展开内联操作区（启用配置、编辑覆写、元信息抽屉、只读详情抽屉、复制链接、打开官网［存在 `profile-web-page-url` 时］、外部打开、上下移动顺序与带确认的删除按钮）。
-   - *悬浮操作坞与本地化 `verve-editor` 悬浮 `SideSheet`*：底部悬浮操作坞提供粘贴链接、新建/导入本地抽屉、全局覆写与全部更新。原生 `verve-editor` 悬浮 `SideSheet`（关闭未保存草稿时触发确认保护）承载原始 YAML / 单配置 Merge / 单配置 Script / 全局 Merge / 全局 Script / 运行时合成配置（`active.yaml`）只读预览；Merge 与 Script 标签页提供 **试运行** 按钮（`ProfileCommand::TrialOverride`，编译中呈现形变 `LoadingIndicator`），底部默认折叠的诊断与 QuickJS 控制台面板展示每个发生变化的顶层键（新增 / 删除 / 修改，以及列表与映射元素数量变化）、对应用控制字段的被忽略修改、其他执行失败并被跳过的覆写（警告标签，不可跳转），以及按 `StageLog` 级别着色的脚本输出。
+   - *顶部胶囊导入栏与原生 `Banner` 编译告警*：顶部单行胶囊 `SearchBar` 风格 URL 导入条（输入或粘贴链接回车/点击导入，支持 `clash://` / `clash-verge://` 深度链接）；后台编译失败或跳过出错覆写时在列表上方以原生 **`Banner`** 展示清晰诊断与跳过提示（`ProfilesSlice::last_compile_diagnostic`、`ProfilesSlice::last_compile_skipped`），配置在不含失败覆写的情况下继续运行。
+   - *分段容器订阅栈与精简尾端动作*：订阅与本地配置以 `24dp` 外 / `4dp` 内分段容器呈现，当前激活配置直接以 `PrimaryContainer` 高亮与实心图标表明状态（移除冗余的「激活」徽标），展示脱敏主机名与来源徽标、`Merge` / `Script` 徽标、自动更新间隔、相对更新时间、最近刷新失败提示、`ProgressShape::Wavy` 波浪流量进度条与到期日（仅当前激活配置启用舒缓波浪流动，非激活配置保持 `0fps` 静止）；尾端保持精简操作——单键刷新（原生 `Button::loading`）、覆写工作台直达按钮与 `⋯` 更多菜单（收纳编辑元信息抽屉、只读详情抽屉、复制链接、打开官网［存在 `profile-web-page-url` 时］、外部打开、上下移动顺序与带确认的删除按钮）。
+   - *滚动隐现悬浮操作坞与 `verve-editor` 悬浮 `SideSheet`*：底部悬浮操作坞支持 `ToolbarScrollBehavior` 滚动自动隐现，提供粘贴链接、新建/导入本地抽屉、全局覆写与全部更新。元信息抽屉的高级网络字段与本地化 `verve-editor` 悬浮 `SideSheet`（关闭未保存草稿时触发确认保护，承载原始 YAML / 单配置 Merge / 单配置 Script / 全局 Merge / 全局 Script / 运行时合成配置 `active.yaml` 只读预览）底部的诊断与 QuickJS `StageLog` 控制台面板均采用原生 `Collapsible` 实现平滑展开/收起；Merge 与 Script 标签页提供 **试运行** 按钮（`ProfileCommand::TrialOverride`，采用原生 `Button::loading` 表达性加载态），展示顶层键变化摘要、对应用控制字段的被忽略修改、其他失败并跳过的覆写（警告标签，不可跳转）及按级别着色的脚本输出。
 4. **活动（Activity）**：
-   - *顶部连接按钮组与严格 `TelemetryLease`*：顶部以 **`Connected ButtonGroup`** 切换「连接 / 规则 / 日志」（附实时计数）并搭配上下文筛选 `ChipGroup`，严格仅当前激活子标签持有对应 RAII `TelemetryLease`（连接持有 `TelemetryKind::Connections`，日志持有 `TelemetryKind::Logs`，规则不持有流租约）；筛选胶囊 `SearchBar` 由底部悬浮操作坞按需展开。
-   - *连接*：活跃 / 已关闭（200 条环形缓冲）与协议（全部 / TCP / UDP）筛选芯片搭配内联速率与连接统计；虚拟滚动分段容器列表/响应式表格（窄窗自动隐藏次要列，排序与过滤在 `TelemetryHub` 后台线程执行，UI 零卡顿）展示协议色阶徽标、等宽目标主机、代理链、命中规则、进程、实时速率与累计流量；点击行滑出悬浮 `ConnectionDetailSheet`（完整链路、源/目标地址、进程路径、Sniff Host、一键「添加快捷规则」写入 `verve-compiler` Quick Rules 层且刷新订阅不丢失，以及断开单条连接）；底部悬浮操作坞提供筛选、暂停/继续与全部断开（含确认）。
-   - *规则*：目标策略筛选芯片与生效计数胶囊；虚拟滚动分段容器列表（类型徽标、等宽 Payload、策略色阶徽标）支持单条点击复制与一键跳转至对应代理组；提供 **快捷规则（Quick Rules）** 管理悬浮 `SideSheet`（查看、手动新增与删除）和 **Rule Providers** 悬浮 `SideSheet`（单项与全部更新）；底部悬浮操作坞提供筛选、抽屉入口与刷新规则。
-   - *日志*：日志级别筛选芯片（全部 / Debug / Info / Warn / Error）与计数胶囊；虚拟化倒序等宽日志流沉降于 `SurfaceContainerLowest` 圆角容器槽内（内部单行采用 `SurfaceContainerLow` 卡片行、级别色阶徽标与点击复制）；底部悬浮操作坞提供筛选、暂停/继续、清空与导出纯文本日志。
+   - *顶部连接按钮组、指标筛选条与 `Ctrl+F` 折叠搜索*：顶部以 **`Connected ButtonGroup`** 切换「连接 / 规则 / 日志」（附实时计数），严格仅当前激活子标签持有对应 RAII `TelemetryLease`（连接持有 `TelemetryKind::Connections`，日志持有 `TelemetryKind::Logs`，规则不持有流租约）。协议、活跃/已关闭、目标策略与日志级别筛选芯片统一收敛进顶部指标筛选条，移除操作坞内狭小的搜索输入框——点击底部悬浮操作坞搜索开关或按 **`Ctrl+F`** 即于顶部平滑展开全宽原生 `Collapsible` + `SearchBar::inline`，使底部操作坞保持紧凑并在滚动时自动隐现（`ToolbarScrollBehavior`）。
+   - *连接*：顶部指标条呈现活跃 / 已关闭（200 条环形缓冲）与协议（全部 / TCP / UDP）筛选芯片及实时速率/连接统计；虚拟滚动分段容器列表/响应式表格（窄窗自动隐藏次要列，排序与过滤在 `TelemetryHub` 后台线程执行，UI 零卡顿）展示协议色阶徽标、等宽目标主机、代理链、命中规则、进程、实时速率与累计流量；点击行滑出悬浮 `ConnectionDetailSheet`（启用 `SelectableText` 支持局部划选复制，展示完整链路、源/目标地址、进程路径、Sniff Host、一键「添加快捷规则」写入 `verve-compiler` Quick Rules 层且刷新订阅不丢失，以及断开单条连接）；紧凑底部悬浮操作坞提供搜索（`Ctrl+F`）、暂停/继续与全部断开（含确认）。
+   - *规则*：顶部条展示目标策略筛选芯片与生效计数胶囊；虚拟滚动分段容器列表（类型徽标、等宽 Payload、策略色阶徽标）支持单条点击复制与一键跳转至对应代理组；提供 **快捷规则（Quick Rules）** 管理悬浮 `SideSheet`（查看、手动新增与删除）和 **Rule Providers** 悬浮 `SideSheet`（单项与全部更新）；紧凑底部悬浮操作坞提供搜索（`Ctrl+F`）、抽屉入口与刷新规则。
+   - *日志*：顶部条展示日志级别筛选芯片（全部 / Debug / Info / Warn / Error）与计数胶囊；虚拟化倒序等宽日志流沉降于 `SurfaceContainerLowest` 圆角容器槽内（内部单行采用 `SurfaceContainerLow` 卡片行、级别色阶徽标，并启用 **`SelectableText`** 支持局部文本划选复制及整行复制）；紧凑底部悬浮操作坞提供搜索（`Ctrl+F`）、暂停/继续、清空与导出纯文本日志。
 5. **设置（Settings）**：
-   - *顶部连接按钮组与存储告警横幅*：居中 **`Connected ButtonGroup`** 切换四大分类（网络 / 内核 / 常规 / 维护），全部分类上方保留 `SettingsSlice::store_notices` 警告横幅（提示 `settings.toml` / `local.toml` 从备份恢复路径，或因由更新版本 Verve 写入而以只读模式打开）。
-   - *分段容器表单与渐进披露*：全部设置项收敛进 `24dp` 外 / `4dp` 内分段容器列表（`SwitchTile`、`ChoiceTile` 与内联输入行），零说明性副标题；次级子表单在主开关关闭时默认折叠，开启后平滑展开（系统代理守卫间隔、DNS 覆写常用项表单、全局快捷键交互式按键录制器［`录制` / `Esc` 取消 / `清除`］与默认折叠的外部 TCP 控制器）。复杂子视图统一由悬浮模态 `SideSheet` 承载：DNS 原始 YAML 编辑器（含未保存确认保护）、DNS 查询与缓存清理抽屉（解析 `A`/`AAAA`/`CNAME`/`TXT`/`MX`/`HTTPS` 与清理 FakeIP/DNS 缓存）、运行配置只读预览、本地加密备份/恢复、WebDAV 配置与历史快照、多客户端迁移导入（由维护页右侧的客户端下拉菜单触发，标注自动检测到的已安装客户端，并支持目录浏览与 FlClash / Clash Mi 的 `.zip` 备份选择）与脱敏诊断预览。
-   - *底部悬浮操作坞与关于维护*：底部悬浮操作坞直达打开配置/日志目录、导出脱敏诊断包与检查更新（命中新版本弹出含自动检查更新复选框、跳过该版本、稍后提醒我与下载/立即安装的 CHANGELOG 更新对话框；恢复默认设置确认归入「数据与维护」分组末尾，维护页底部保留极简「关于」分组）。
+   - *顶部连接按钮组与存储告警横幅*：居中 **`Connected ButtonGroup`** 切换四大分类（网络 / 内核 / 常规 / 维护），全部分类上方保留 `SettingsSlice::store_notices` 原生告警横幅（提示 `settings.toml` / `local.toml` 从备份恢复路径，或因由更新版本 Verve 写入而以只读模式打开）。
+   - *原生分段表单控件与 `Collapsible` 渐进披露*：全部设置分组迁移至原生 **`ListSection`（`ListVariant::Segmented`）** 搭配 `SwitchTile` 与 `ChoiceTile`，提供整行可点击与键盘漫游焦点，保持零说明性副标题；主题强调色选择由自定义 HEX 色块行升级为原生 **`ColorPicker`**（预设色板 + 交互式取色器 + HEX 输入）；数值项（`mixed_port`、代理守卫间隔、`MTU`、测速超时、WebDAV 间隔）升级为原生 **`NumberInput` / `SliderTile`**；次级子表单统一由原生 **`Collapsible`** 驱动平滑展开/收起（系统代理守卫间隔、DNS 覆写常用项表单、全局快捷键交互式按键录制器［`录制` / `Esc` 取消 / `清除`］与默认折叠的外部 TCP 控制器）。复杂子视图统一由悬浮模态 `SideSheet` 承载：DNS 原始 YAML 编辑器（含未保存确认保护）、DNS 查询与缓存清理抽屉（解析 `A`/`AAAA`/`CNAME`/`TXT`/`MX`/`HTTPS` 与清理 FakeIP/DNS 缓存）、运行配置只读预览、本地加密备份/恢复、WebDAV 配置与历史快照、多客户端迁移导入（由维护页右侧的客户端下拉菜单触发，标注自动检测到的已安装客户端，并支持目录浏览与 FlClash / Clash Mi 的 `.zip` 备份选择）与启用 **`SelectableText`** 支持局部划选复制的脱敏诊断预览。
+   - *上下文悬浮脏数据保存条与极简「关于」*：当表单存在未保存修改时，画布底部由弹簧浮出上下文**脏数据保存条**（「放弃」/「保存并应用」），未修改时完全隐去；「数据与维护」区聚合打开配置/日志目录、导出脱敏诊断包、检查更新（命中新版本弹出含自动检查更新复选框、跳过该版本、稍后提醒我与下载/立即安装的 CHANGELOG 更新对话框）以及分组末尾的恢复默认设置确认；维护页底部以极简「关于」分组收束，展示 **`SoftBurstEmblem`** 品牌徽记、版本与更新状态、自动检查更新开关及独立的 GitHub 仓库行。

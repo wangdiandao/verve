@@ -1,9 +1,9 @@
 //! In-app GPUI keyboard actions and keybindings for [`crate::shell::AppShell`].
 //!
-//! Binds `Ctrl+1`..`Ctrl+5` for top-level route navigation and `Ctrl+B` for toggling compact
-//! top navigation bar mode. All bindings are scoped to
-//! `VerveShell && !Input && !HotkeyRecorder` so they never interfere with text inputs,
-//! the YAML/JS code editor, or the live global hotkey recorder.
+//! Binds `Ctrl+1`..`Ctrl+5` for top-level route navigation, `Ctrl+B` for toggling compact
+//! top navigation bar mode, and `Ctrl+K` (`Cmd+K` on macOS) for opening the command palette.
+//! All bindings are scoped to `VerveShell && !Input && !HotkeyRecorder` so they never interfere
+//! with text inputs, the YAML/JS code editor, or the live global hotkey recorder.
 
 use gpui::{App, Global, KeyBinding};
 
@@ -31,6 +31,8 @@ gpui::actions!(
         NavigateSettings,
         /// Toggle navigation sidebar collapse (`Ctrl+B`).
         ToggleSidebar,
+        /// Open or toggle the shell command palette (`Ctrl+K` / `Cmd+K`).
+        OpenCommandPalette,
     ]
 );
 
@@ -53,6 +55,7 @@ pub fn bind_shell_shortcuts(cx: &mut App) {
         KeyBinding::new("ctrl-4", NavigateActivity, Some(SHELL_SHORTCUT_PREDICATE)),
         KeyBinding::new("ctrl-5", NavigateSettings, Some(SHELL_SHORTCUT_PREDICATE)),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some(SHELL_SHORTCUT_PREDICATE)),
+        KeyBinding::new("ctrl-k", OpenCommandPalette, Some(SHELL_SHORTCUT_PREDICATE)),
     ];
 
     #[cfg(target_os = "macos")]
@@ -63,6 +66,7 @@ pub fn bind_shell_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-4", NavigateActivity, Some(SHELL_SHORTCUT_PREDICATE)),
         KeyBinding::new("cmd-5", NavigateSettings, Some(SHELL_SHORTCUT_PREDICATE)),
         KeyBinding::new("cmd-b", ToggleSidebar, Some(SHELL_SHORTCUT_PREDICATE)),
+        KeyBinding::new("cmd-k", OpenCommandPalette, Some(SHELL_SHORTCUT_PREDICATE)),
     ]);
 
     cx.bind_keys(bindings);

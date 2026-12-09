@@ -75,6 +75,37 @@ shell:
   kernel_more_actions: "内核更多操作"
   close_sheet: "关闭侧边栏"
 
+command_palette:
+  accessible_label: "命令面板"
+  placeholder: "输入命令或搜索…"
+  empty: "未找到匹配的命令"
+  groups:
+    navigation: "页面导航"
+    routing: "路由与网络"
+    actions: "快捷操作"
+  items:
+    go_overview: "前往概览"
+    go_proxies: "前往代理"
+    go_profiles: "前往配置"
+    go_activity: "前往活动"
+    go_settings: "前往设置"
+    mode_rule: "切换为规则模式"
+    mode_global: "切换为全局模式"
+    mode_direct: "切换为直连模式"
+    toggle_system_proxy: "切换系统代理"
+    enable_system_proxy: "开启系统代理"
+    disable_system_proxy: "关闭系统代理"
+    toggle_tun: "切换 TUN 模式"
+    enable_tun: "开启 TUN 模式"
+    disable_tun: "关闭 TUN 模式"
+    copy_terminal_proxy: "复制终端代理命令"
+    start_kernel: "启动内核"
+    stop_kernel: "停止内核"
+    restart_kernel: "重启内核"
+    toggle_theme_light: "切换为浅色主题"
+    toggle_theme_dark: "切换为深色主题"
+    refresh_all_profiles: "更新全部订阅"
+
 safety:
   global_direct:
     title: "全局模式当前正在全部直连（DIRECT）"
@@ -209,6 +240,7 @@ proxies:
   protocol_group: "策略组"
   protocol_udp: "%{protocol} · UDP"
   probe_tooltip: "测速 %{node}"
+  click_to_probe_tooltip: "点击测试延迟"
   locate_tooltip: "定位当前选中节点"
   test_group_tooltip: "测速分组 %{group}"
   fixed_badge: "已固定：%{node}"
@@ -414,6 +446,7 @@ activity:
   pause: "暂停"
   resume: "继续"
   paused_badge: "已暂停"
+  search_toggle: "切换搜索"
   tab:
     connections: "连接"
     rules: "规则"
@@ -543,6 +576,10 @@ settings:
     newer_title: "%{file} 由更新版本的 Verve 写入"
     newer_body: "其架构版本 %{found} 高于当前版本支持的 %{supported}。本次运行中设置为只读：修改会立即生效，但不会保存。"
   saved_toast: "设置已保存"
+  dirty_bar:
+    unsaved_changes: "有未保存的更改"
+    discard: "放弃"
+    save_apply: "保存并应用"
   category_nav_label: "设置分类"
   category:
     network: "网络与接管"

@@ -449,24 +449,19 @@ impl Render for DnsQuerySheet {
         );
 
         let query_view = cx.weak_entity();
-        let query_label = rust_i18n::t!("settings.dns.query.query_btn").into_owned();
         let query_busy = self.querying;
-        let query_btn = Button::filled("dns-query-submit", query_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if query_busy {
-                MorphLoader::new("dns-query-inline-loader", query_label)
-                    .size(px(16.0))
-                    .color(tokens.on_primary)
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::SEARCH).into_any_element()
-            })
-            .disabled(query_busy)
-            .on_activate(move |window, cx| {
-                let _ = query_view.update(cx, |this, cx| {
-                    this.query_now(window, cx);
-                });
+        let query_btn = Button::filled(
+            "dns-query-submit",
+            rust_i18n::t!("settings.dns.query.query_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::SEARCH))
+        .loading(query_busy)
+        .on_activate(move |window, cx| {
+            let _ = query_view.update(cx, |this, cx| {
+                this.query_now(window, cx);
             });
+        });
 
         let type_view = cx.weak_entity();
         let type_selector = ModeButtonGroup::new(
@@ -484,42 +479,34 @@ impl Render for DnsQuerySheet {
         });
 
         let flush_fakeip_view = cx.weak_entity();
-        let flush_fakeip_label = rust_i18n::t!("settings.dns.query.flush_fakeip_btn").into_owned();
         let flush_fakeip_busy = self.flushing_fakeip;
-        let flush_fakeip_btn = Button::tonal("dns-query-flush-fakeip", flush_fakeip_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if flush_fakeip_busy {
-                MorphLoader::new("dns-query-flush-fakeip-loader", flush_fakeip_label)
-                    .size(px(16.0))
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::DELETE).into_any_element()
-            })
-            .disabled(flush_fakeip_busy)
-            .on_activate(move |window, cx| {
-                let _ = flush_fakeip_view.update(cx, |this, cx| {
-                    this.flush_fakeip_cache(window, cx);
-                });
+        let flush_fakeip_btn = Button::tonal(
+            "dns-query-flush-fakeip",
+            rust_i18n::t!("settings.dns.query.flush_fakeip_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::DELETE))
+        .loading(flush_fakeip_busy)
+        .on_activate(move |window, cx| {
+            let _ = flush_fakeip_view.update(cx, |this, cx| {
+                this.flush_fakeip_cache(window, cx);
             });
+        });
 
         let flush_dns_view = cx.weak_entity();
-        let flush_dns_label = rust_i18n::t!("settings.dns.query.flush_dns_btn").into_owned();
         let flush_dns_busy = self.flushing_dns;
-        let flush_dns_btn = Button::tonal("dns-query-flush-dns", flush_dns_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if flush_dns_busy {
-                MorphLoader::new("dns-query-flush-dns-loader", flush_dns_label)
-                    .size(px(16.0))
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::DELETE).into_any_element()
-            })
-            .disabled(flush_dns_busy)
-            .on_activate(move |window, cx| {
-                let _ = flush_dns_view.update(cx, |this, cx| {
-                    this.flush_dns_cache(window, cx);
-                });
+        let flush_dns_btn = Button::tonal(
+            "dns-query-flush-dns",
+            rust_i18n::t!("settings.dns.query.flush_dns_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::DELETE))
+        .loading(flush_dns_busy)
+        .on_activate(move |window, cx| {
+            let _ = flush_dns_view.update(cx, |this, cx| {
+                this.flush_dns_cache(window, cx);
             });
+        });
 
         let error_banner = self.error_message.as_ref().map(|msg| {
             tonal_banner("dns-query-error", msg.clone(), SemanticTone::Danger)
