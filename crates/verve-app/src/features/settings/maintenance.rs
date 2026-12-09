@@ -1710,10 +1710,32 @@ impl SettingsView {
         // 3. Clash Verge Rev migration row
         let cvr_row = self.render_cvr_import_row(cx);
 
+        // 4. Reset default settings row
+        let reset_view = cx.weak_entity();
+        let reset_btn = Button::tonal(
+            "settings-reset-defaults",
+            rust_i18n::t!("settings.maintenance.updates_reset.reset_defaults_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .tone(SemanticTone::Danger)
+        .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+        .on_activate(move |window, cx| {
+            let _ = reset_view.update(cx, |this, cx| {
+                this.request_reset_default_settings(window, cx);
+            });
+        });
+
+        let reset_row = setting_action_row(
+            rust_i18n::t!("settings.maintenance.updates_reset.reset_defaults_title").into_owned(),
+            None,
+            reset_btn,
+        );
+
         let group = SegmentedGroup::new()
             .row(local_row)
             .row(webdav_row)
-            .row(cvr_row);
+            .row(cvr_row)
+            .row(reset_row);
 
         settings_section(
             rust_i18n::t!("settings.category.maintenance").into_owned(),
@@ -1901,7 +1923,7 @@ impl SettingsView {
         let is_checking = self.maintenance.checking_updates
             || matches!(update_state.stage, UpdateStage::Checking);
         let auto_check_updates = settings.local.auto_check_updates;
-        let skipped_version = settings.local.skipped_update_version.as_deref();
+        let has_available_update = latest_result.is_some_and(|r| r.has_update);
 
         let version_badge = TonalPill::new(
             rust_i18n::t!(
@@ -1912,15 +1934,7 @@ impl SettingsView {
         )
         .tone(TonalPillTone::Secondary);
 
-        let mut status_badges = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(version_badge);
-
-        match &update_state.stage {
+        let status_pill: Option<TonalPill> = match &update_state.stage {
             UpdateStage::Downloading {
                 downloaded_bytes,
                 total_bytes,
@@ -1929,7 +1943,7 @@ impl SettingsView {
                     .filter(|&t| t > 0)
                     .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).round() as u32)
                     .unwrap_or(0);
-                status_badges = status_badges.child(
+                Some(
                     TonalPill::new(
                         rust_i18n::t!(
                             "settings.maintenance.about.downloading_badge",
@@ -1938,89 +1952,79 @@ impl SettingsView {
                         .into_owned(),
                     )
                     .tone(TonalPillTone::Primary),
-                );
+                )
             }
-            UpdateStage::ReadyToInstall { .. } => {
-                status_badges = status_badges.child(
+            UpdateStage::ReadyToInstall { .. } => Some(
+                TonalPill::new(
+                    rust_i18n::t!("settings.maintenance.about.ready_to_install_badge").into_owned(),
+                )
+                .tone(TonalPillTone::Success)
+                .leading_dot(true),
+            ),
+            _ => latest_result.map(|result| {
+                if result.has_update {
                     TonalPill::new(
-                        rust_i18n::t!("settings.maintenance.about.ready_to_install_badge")
+                        rust_i18n::t!(
+                            "settings.maintenance.updates_reset.update_available_title",
+                            latest = result.latest_version.as_str()
+                        )
+                        .into_owned(),
+                    )
+                    .tone(TonalPillTone::Primary)
+                    .leading_dot(true)
+                } else {
+                    TonalPill::new(
+                        rust_i18n::t!("settings.maintenance.updates_reset.up_to_date_title")
                             .into_owned(),
                     )
                     .tone(TonalPillTone::Success)
-                    .leading_dot(true),
-                );
-            }
-            _ => {
-                if let Some(result) = latest_result {
-                    if result.has_update {
-                        status_badges = status_badges.child(
-                            TonalPill::new(
-                                rust_i18n::t!(
-                                    "settings.maintenance.updates_reset.update_available_title",
-                                    latest = result.latest_version.as_str()
-                                )
-                                .into_owned(),
-                            )
-                            .tone(TonalPillTone::Primary)
-                            .leading_dot(true),
-                        );
-                    } else {
-                        status_badges = status_badges.child(
-                            TonalPill::new(
-                                rust_i18n::t!(
-                                    "settings.maintenance.updates_reset.up_to_date_title"
-                                )
-                                .into_owned(),
-                            )
-                            .tone(TonalPillTone::Success),
-                        );
-                    }
+                    .leading_icon(symbol_icon(Symbol::CHECK).size(px(14.0)))
                 }
-            }
-        }
+            }),
+        };
 
-        if let Some(skipped) = skipped_version {
-            status_badges = status_badges.child(
-                TonalPill::new(
-                    rust_i18n::t!("settings.maintenance.about.skipped_hint", version = skipped)
-                        .into_owned(),
+        let mut identity_meta = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .min_w_0()
+            .child(
+                Text::title_large(
+                    rust_i18n::t!("settings.maintenance.about.app_name").into_owned(),
                 )
-                .tone(TonalPillTone::Neutral),
-            );
+                .emphasized(true)
+                .color(ColorRole::OnSurface),
+            )
+            .child(version_badge);
+        if let Some(pill) = status_pill {
+            identity_meta = identity_meta.child(pill);
         }
-
-        let repo_commands = self.commands.clone();
-        let repo_btn = Button::text(
-            "settings-about-github-repo",
-            rust_i18n::t!("settings.maintenance.about.repo_short").into_owned(),
-        )
-        .size(ControlSize::Small)
-        .leading_icon(symbol_icon(Symbol::CODE))
-        .trailing_icon(symbol_icon(Symbol::OPEN_IN_NEW))
-        .on_activate(move |_, _| {
-            if let Err(err) = open_path_or_url_in_os(DEFAULT_GITHUB_REPO_URL) {
-                repo_commands.notify_error(err.to_string());
-            }
-        });
 
         let check_view = cx.weak_entity();
         let check_label =
             rust_i18n::t!("settings.maintenance.about.check_updates_btn").into_owned();
-        let check_btn = Button::tonal("settings-check-updates", check_label.clone())
-            .size(ControlSize::Small)
-            .leading_icon(if is_checking {
-                MorphLoader::new("settings-check-updates-loader", check_label)
-                    .size(px(16.0))
-                    .into_any_element()
-            } else {
-                symbol_icon(Symbol::REFRESH).into_any_element()
-            })
-            .disabled(is_checking)
-            .on_activate(move |window, cx| {
-                let _ = check_view.update(cx, |this, cx| {
-                    this.check_for_updates(window, cx);
-                });
+        let check_icon = if is_checking {
+            MorphLoader::new("settings-check-updates-loader", check_label.clone())
+                .size(px(16.0))
+                .into_any_element()
+        } else {
+            symbol_icon(Symbol::REFRESH).into_any_element()
+        };
+        let check_btn = if has_available_update {
+            Button::text("settings-check-updates", check_label)
+        } else {
+            Button::tonal("settings-check-updates", check_label)
+        }
+        .size(ControlSize::Small)
+        .leading_icon(check_icon)
+        .disabled(is_checking)
+        .on_activate(move |window, cx| {
+            let _ = check_view.update(cx, |this, cx| {
+                this.check_for_updates(window, cx);
             });
+        });
 
         let mut trailing_actions = div()
             .flex()
@@ -2072,37 +2076,11 @@ impl SettingsView {
                         .child(
                             VerveLogoMark::new()
                                 .id("settings-about-logo-mark")
-                                .size(px(48.0)),
+                                .size(px(40.0)),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            Text::title_large(
-                                                rust_i18n::t!(
-                                                    "settings.maintenance.about.app_name"
-                                                )
-                                                .into_owned(),
-                                            )
-                                            .emphasized(true)
-                                            .color(ColorRole::OnSurface),
-                                        )
-                                        .child(status_badges),
-                                )
-                                .child(repo_btn),
-                        ),
+                        .child(identity_meta),
                 )
-                .child(trailing_actions),
+                .child(div().flex_none().child(trailing_actions)),
         );
 
         let auto_check_view = cx.weak_entity();
@@ -2118,30 +2096,30 @@ impl SettingsView {
             },
         );
 
-        let reset_view = cx.weak_entity();
-        let reset_btn = Button::tonal(
-            "settings-reset-defaults",
-            rust_i18n::t!("settings.maintenance.updates_reset.reset_defaults_btn").into_owned(),
+        let repo_commands = self.commands.clone();
+        let repo_btn = Button::text(
+            "settings-about-github-repo",
+            rust_i18n::t!("settings.maintenance.about.repo_short").into_owned(),
         )
         .size(ControlSize::Small)
-        .tone(SemanticTone::Danger)
-        .leading_icon(symbol_icon(Symbol::RESTART_ALT))
-        .on_activate(move |window, cx| {
-            let _ = reset_view.update(cx, |this, cx| {
-                this.request_reset_default_settings(window, cx);
-            });
+        .leading_icon(symbol_icon(Symbol::CODE))
+        .trailing_icon(symbol_icon(Symbol::OPEN_IN_NEW))
+        .on_activate(move |_, _| {
+            if let Err(err) = open_path_or_url_in_os(DEFAULT_GITHUB_REPO_URL) {
+                repo_commands.notify_error(err.to_string());
+            }
         });
 
-        let reset_row = setting_action_row(
-            rust_i18n::t!("settings.maintenance.updates_reset.reset_defaults_title").into_owned(),
+        let repo_row = setting_action_row(
+            rust_i18n::t!("settings.maintenance.about.repo_label").into_owned(),
             None,
-            reset_btn,
+            repo_btn,
         );
 
         let group = SegmentedGroup::new()
             .row(brand_row)
             .row(auto_check_row)
-            .row(reset_row);
+            .row(repo_row);
 
         settings_section(
             rust_i18n::t!("settings.maintenance.about.title").into_owned(),

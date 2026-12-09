@@ -466,3 +466,71 @@ async fn updater_boot_autocheck_skip_download_verify_and_nsis_install_lifecycle(
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn startup_clears_stale_skipped_update_version_and_preserves_future_version() {
+    // 1. Stale skipped version (older than current version) is cleared on startup & persisted.
+    let stale_dir = tempfile::tempdir().unwrap();
+    let stale_mgr = ConfigManager::open(stale_dir.path()).unwrap();
+    let mut local = stale_mgr.load_local().unwrap();
+    local.skipped_update_version = Some("0.3.0".to_owned());
+    stale_mgr.save_local(&local).unwrap();
+
+    let mut stale_handle = AppCoordinator::spawn(
+        ConfigManager::open(stale_dir.path()).unwrap(),
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(V005MockKernel::default()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v005-clear-stale-skip"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        stale_handle
+            .snapshot()
+            .settings
+            .local
+            .skipped_update_version,
+        None
+    );
+    assert_eq!(
+        ConfigManager::open(stale_dir.path())
+            .unwrap()
+            .load_local()
+            .unwrap()
+            .skipped_update_version,
+        None
+    );
+    stale_handle.shutdown().await.unwrap();
+
+    // 2. Future skipped version (> current version) is preserved across startup.
+    let future_dir = tempfile::tempdir().unwrap();
+    let future_mgr = ConfigManager::open(future_dir.path()).unwrap();
+    let mut future_local = future_mgr.load_local().unwrap();
+    future_local.skipped_update_version = Some("99.0.0".to_owned());
+    future_mgr.save_local(&future_local).unwrap();
+
+    let mut future_handle = AppCoordinator::spawn(
+        ConfigManager::open(future_dir.path()).unwrap(),
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(V005MockKernel::default()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("v005-keep-future-skip"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        future_handle
+            .snapshot()
+            .settings
+            .local
+            .skipped_update_version
+            .as_deref(),
+        Some("99.0.0")
+    );
+    future_handle.shutdown().await.unwrap();
+}
