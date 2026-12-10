@@ -72,6 +72,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_set_theme_seed_color(seed_argb);
                 send_reply("set_theme_seed_color", reply, res);
             }
+            SettingsCommand::SetUiDensity { density, reply } => {
+                let res = self.handle_set_ui_density(density);
+                send_reply("set_ui_density", reply, res);
+            }
             SettingsCommand::SetLocale { locale, reply } => {
                 let res = self.handle_set_locale(locale);
                 send_reply("set_locale", reply, res);
@@ -557,6 +561,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     pub(super) fn handle_set_auto_check_updates(&mut self, enabled: bool) -> Result<(), CoreError> {
         self.local.auto_check_updates = enabled;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_ui_density(&mut self, density: String) -> Result<(), CoreError> {
+        let mut candidate = self.local.clone();
+        candidate.ui_density = density;
+        candidate.normalize_and_validate()?;
+        self.local = candidate;
         self.config_manager.save_local(&self.local)?;
         self.snapshots.publish_settings(|settings| {
             settings.local = self.local.clone();

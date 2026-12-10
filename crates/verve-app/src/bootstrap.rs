@@ -25,7 +25,9 @@ use verve_core::{
     CommandBus, CoreError, MihomoCoordinatorBuilder, ProtocolServiceIpcClient, SnapshotStore,
     default_service_ipc_endpoint,
 };
-use verve_ui_kit::{AppearanceMode, DEFAULT_SEED_ARGB, build_material_theme, init_ui_kit};
+use verve_ui_kit::{
+    AppearanceMode, DEFAULT_SEED_ARGB, UiDensity, build_material_theme_with_density, init_ui_kit,
+};
 
 use crate::bridge::{CommandDispatcher, TelemetrySource, UiStore};
 use crate::shell::{
@@ -253,15 +255,18 @@ pub fn run_desktop_app() {
             crate::i18n::apply_locale(&syncable.locale);
             let mode = AppearanceMode::from_config_str(&syncable.theme_mode)
                 .unwrap_or(AppearanceMode::System);
+            let density =
+                UiDensity::from_config_str(&initial_settings.local.ui_density).unwrap_or_default();
             let system_dark = matches!(
                 cx.window_appearance(),
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             );
             init_ui_kit(
-                build_material_theme(
+                build_material_theme_with_density(
                     mode,
                     syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
                     system_dark,
+                    density,
                 ),
                 cx,
             );

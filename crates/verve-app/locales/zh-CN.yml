@@ -211,8 +211,8 @@ overview:
     service_unavailable: "服务不可用"
     service_needs_repair: "服务需修复"
     service_probing: "服务模式"
-    service_direct_ready: "直连（服务就绪）"
-    service_direct: "直连模式"
+    service_direct_ready: "服务就绪"
+    service_direct: "普通模式"
     exit_ip: "出口 IP"
     exit_ip_checking: "检测中…"
     exit_ip_refresh: "检测出口 IP"
@@ -589,6 +589,11 @@ settings:
   appearance:
     title: "主题与外观"
     theme_mode: "主题模式"
+    ui_density: "界面密度"
+  density:
+    compact: "紧凑"
+    standard: "标准"
+    comfortable: "舒适"
   theme:
     light: "浅色"
     dark: "深色"

@@ -36,8 +36,8 @@ use verve_core::{
 };
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState, MorphLoader,
-    SharedAxisTransition, ThemeTokens, VerveLogoMark, apply_theme, build_material_theme,
-    theme_tokens,
+    SharedAxisTransition, ThemeTokens, UiDensity, VerveLogoMark, apply_theme,
+    build_material_theme_with_density, theme_tokens,
 };
 
 use crate::bridge::{
@@ -339,21 +339,25 @@ impl AppShell {
                     cx.notify();
                 }
                 DomainKind::Settings => {
-                    let syncable = store.read(cx).settings().syncable.clone();
-                    if let Some(mode) = AppearanceMode::from_config_str(&syncable.theme_mode) {
-                        let system_dark = matches!(
-                            cx.window_appearance(),
-                            WindowAppearance::Dark | WindowAppearance::VibrantDark
-                        );
-                        apply_theme(
-                            build_material_theme(
-                                mode,
-                                syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
-                                system_dark,
-                            ),
-                            cx,
-                        );
-                    }
+                    let settings = store.read(cx).settings().clone();
+                    let syncable = &settings.syncable;
+                    let mode = AppearanceMode::from_config_str(&syncable.theme_mode)
+                        .unwrap_or(AppearanceMode::System);
+                    let density =
+                        UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
+                    let system_dark = matches!(
+                        cx.window_appearance(),
+                        WindowAppearance::Dark | WindowAppearance::VibrantDark
+                    );
+                    apply_theme(
+                        build_material_theme_with_density(
+                            mode,
+                            syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
+                            system_dark,
+                            density,
+                        ),
+                        cx,
+                    );
                     crate::i18n::apply_locale(&syncable.locale);
                     crate::i18n::sync_editor_labels(cx);
                     this.active_view.notify(cx);
@@ -1848,7 +1852,7 @@ impl Render for AppShell {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use verve_ui_kit::init_ui_kit;
+    use verve_ui_kit::{build_material_theme, init_ui_kit};
 
     fn toast(message: &str, is_error: bool) -> ToastNotification {
         ToastNotification {

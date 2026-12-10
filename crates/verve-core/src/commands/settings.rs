@@ -25,6 +25,14 @@ pub enum SettingsCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Validates and persists machine-local UI `ui_density` (`"compact"`, `"standard"`, or
+    /// `"comfortable"`) in `local.toml`.
+    SetUiDensity {
+        /// Target UI density string.
+        density: String,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Validates and persists UI `locale` (`"zh-CN"` or `"en-US"`) in `settings.toml`.
     SetLocale {
         /// Target locale tag string.
@@ -121,6 +129,17 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Settings(SettingsCommand::SetThemeSeedColor {
                 seed_argb,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Validates and persists `local.ui_density` (`"compact"`, `"standard"`, or `"comfortable"`).
+    pub async fn set_ui_density(&self, density: impl Into<String>) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Settings(SettingsCommand::SetUiDensity {
+                density: density.into(),
                 reply: Some(reply),
             })
         })

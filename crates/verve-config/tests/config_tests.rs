@@ -290,6 +290,7 @@ fn syncable_and_local_configs_round_trip() {
         },
         window_width: Some(1280),
         window_height: Some(800),
+        ui_density: "compact".into(),
     };
 
     let local_encoded = local
@@ -405,6 +406,45 @@ fn locale_normalization_and_validation() {
         SyncableConfig::from_toml_str("locale = \"ja-JP\"\n"),
         Err(ConfigError::InvalidField {
             field: "locale",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn ui_density_normalization_and_validation() {
+    for (raw, expected) in [
+        ("compact", "compact"),
+        (" COMPACT ", "compact"),
+        ("standard", "standard"),
+        ("Standard", "standard"),
+        ("comfortable", "comfortable"),
+        (" Comfortable ", "comfortable"),
+    ] {
+        assert_eq!(verve_config::normalize_ui_density(raw).unwrap(), expected);
+    }
+
+    for invalid in ["", "   ", "dense", "tiny", "125%"] {
+        assert!(matches!(
+            verve_config::normalize_ui_density(invalid),
+            Err(ConfigError::InvalidField {
+                field: "ui_density",
+                ..
+            })
+        ));
+    }
+
+    // Missing `ui_density` in existing `local.toml` falls back to `"standard"`.
+    let default_cfg = LocalMachineConfig::from_toml_str("schema_version = 1\n").unwrap();
+    assert_eq!(default_cfg.ui_density, verve_config::DEFAULT_UI_DENSITY);
+
+    let parsed = LocalMachineConfig::from_toml_str("ui_density = \" COMPACT \"\n").unwrap();
+    assert_eq!(parsed.ui_density, "compact");
+
+    assert!(matches!(
+        LocalMachineConfig::from_toml_str("ui_density = \"huge\"\n"),
+        Err(ConfigError::InvalidField {
+            field: "ui_density",
             ..
         })
     ));

@@ -11,6 +11,23 @@ use crate::schema::{
 /// Default remote collection directory used by WebDAV sync.
 pub const DEFAULT_WEBDAV_REMOTE_DIR: &str = "/verve-backups";
 
+/// Default machine-local Material 3 UI density (`"standard"`).
+pub const DEFAULT_UI_DENSITY: &str = "standard";
+
+/// Validates and canonicalizes a machine-local UI density string (`"compact"`, `"standard"`, or
+/// `"comfortable"`, case-insensitive).
+pub fn normalize_ui_density(raw: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "compact" | "standard" | "comfortable" => Ok(trimmed),
+        _ => Err(ConfigError::InvalidField {
+            field: "ui_density",
+            value: raw.to_owned(),
+            reason: "expected one of \"compact\", \"standard\", or \"comfortable\"".into(),
+        }),
+    }
+}
+
 /// Machine-local WebDAV backup synchronization settings stored in `local.toml`.
 ///
 /// Kept strictly in the machine-local domain so server credentials and backup
@@ -138,6 +155,8 @@ pub struct LocalMachineConfig {
     pub window_width: Option<u32>,
     /// Remembered main window height in logical pixels.
     pub window_height: Option<u32>,
+    /// Machine-local Material 3 UI density (`"compact"`, `"standard"`, or `"comfortable"`).
+    pub ui_density: String,
 }
 
 impl Default for LocalMachineConfig {
@@ -154,6 +173,7 @@ impl Default for LocalMachineConfig {
             webdav: WebDavConfig::default(),
             window_width: None,
             window_height: None,
+            ui_density: DEFAULT_UI_DENSITY.into(),
         }
     }
 }
@@ -223,6 +243,7 @@ impl LocalMachineConfig {
                 self.skipped_update_version = Some(trimmed.to_owned());
             }
         }
+        self.ui_density = normalize_ui_density(&self.ui_density)?;
         self.webdav.normalize_and_validate()?;
         Ok(())
     }

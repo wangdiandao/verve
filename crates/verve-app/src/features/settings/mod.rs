@@ -31,7 +31,8 @@ use verve_core::config::StoreNoticeKind;
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, DockDivider, EditorialHeader, FloatingActionDock,
     ModeButtonGroup, ModeOption, PageCanvas, SegmentedGroup, SharedAxisTransition, ThemeTokens,
-    TonalPill, TonalPillTone, apply_theme, build_material_theme, theme_tokens,
+    TonalPill, TonalPillTone, UiDensity, apply_theme, build_material_theme_with_density,
+    theme_tokens,
 };
 
 pub use client_import_sheet::{ClientImportSheet, note_text as client_import_note_text};
@@ -549,20 +550,23 @@ impl SettingsView {
     }
 
     pub(super) fn sync_appearance_from_store(&self, cx: &mut App) {
-        let syncable = self.store.read(cx).settings().syncable.clone();
+        let settings = self.store.read(cx).settings().clone();
+        let syncable = &settings.syncable;
         crate::i18n::apply_locale(&syncable.locale);
         crate::i18n::sync_editor_labels(cx);
         let mode =
             AppearanceMode::from_config_str(&syncable.theme_mode).unwrap_or(AppearanceMode::System);
+        let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
         let system_dark = matches!(
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         apply_theme(
-            build_material_theme(
+            build_material_theme_with_density(
                 mode,
                 syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
                 system_dark,
+                density,
             ),
             cx,
         );
