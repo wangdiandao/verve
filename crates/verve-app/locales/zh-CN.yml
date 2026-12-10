@@ -672,6 +672,7 @@ settings:
     last_exit_reason_title: "上次内核退出原因"
     repair_banner_title: "需要修复或重装特权服务"
     repair_reason_version: "检测到特权服务协议版本不匹配，请重新安装服务完成升级。"
+    repair_reason_version_mismatch: "检测到特权服务版本不匹配（当前服务 v%{service_version}，应用 v%{app_version}），请重新安装服务完成升级。"
     repair_reason_binary: "特权服务白名单拒绝了当前 Mihomo 内核文件，请修复或重新安装服务。"
     repair_reason_auth: "特权服务对端身份认证失败，请修复或重新安装服务。"
     repair_reason_generic: "特权服务异常，建议修复或重新安装服务。"

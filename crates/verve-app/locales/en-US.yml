@@ -672,6 +672,7 @@ settings:
     last_exit_reason_title: "Last Kernel Exit Reason"
     repair_banner_title: "Privileged Service Repair Required"
     repair_reason_version: "Service protocol version mismatch detected. Reinstall the service to update it."
+    repair_reason_version_mismatch: "Privileged service version mismatch detected (service v%{service_version}, app v%{app_version}). Reinstall the service to update it."
     repair_reason_binary: "The service rejected the current Mihomo binary under its trust policy. Repair or reinstall the service."
     repair_reason_auth: "Peer authentication with the privileged service failed. Repair or reinstall the service."
     repair_reason_generic: "The privileged service requires repair or reinstallation."

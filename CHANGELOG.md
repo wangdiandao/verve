@@ -10,6 +10,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Fixed horizontal segmented navigation bars (`ModeButtonGroup`, such as the Settings category switcher, Activity tabs, and mode bars) flickering between expanded and collapsed overflow states during horizontal window resizing on fractional DPI displays (`125%` / `150%` / `175%`) by giving `ButtonGroup` a cached intrinsic slot width with subpixel rounding headroom and centered alignment instead of a zero-slack shrink-wrapped container.
 - Added a machine-local **Interface Density** (`Compact` / `Standard` / `Comfortable`) selector under **Settings → General → Appearance**, persisted in `local.toml` (`ui_density`) and applied immediately across both `gpui-material` controls (`MaterialTheme::density`) and `verve-ui-kit` container spacing (`PageCanvas`, `SegmentedRow`, `HeroTogglePill`, and `SheetBody`).
 - Clarified the Overview kernel supervision status pill labels (`Direct Mode` / `Direct (Service Ready)` → `User Mode` / `Service Ready`, `直连模式` / `直连（服务就绪）` → `普通模式` / `服务就绪`) so they no longer collide with the Direct proxy routing mode.
+- Hid the redundant **Service Version** pill in **Settings → Network & Takeover** when the installed `verve-service` matches the current app version, surfacing it (and displaying both versions in the repair banner) only on version mismatch.
 
 ## 0.5.1 - 2026-12-09
 

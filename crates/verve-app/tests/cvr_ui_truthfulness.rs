@@ -683,9 +683,29 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
             .is_some()
         );
 
-        // Network category shows service metadata, repair banner, last exit reason, and Repair button.
+        // Network category shows service metadata (including mismatched service version), repair banner,
+        // last exit reason, and Repair button.
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Network, cx));
         let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-service-metadata-row")
+            )
+            .is_some(),
+            "service metadata row must render when mismatched version/staging/restarts exist"
+        );
+        #[cfg(feature = "test-support")]
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-service-version-pill")
+            )
+            .is_some(),
+            "mismatched service version pill must be shown"
+        );
         assert!(
             gpui_base::test_support::find(
                 window,
@@ -709,6 +729,87 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
                 &ElementId::from("settings-service-install")
             )
             .is_some()
+        );
+    })
+    .unwrap();
+
+    // 4. Matching service version hides the redundant version pill while keeping other metadata pills.
+    snapshots.publish_runtime(|r| {
+        r.service_status = ServiceStatus::Available {
+            running_pid: Some(4242),
+        };
+        r.service_version = Some(env!("CARGO_PKG_VERSION").into());
+        r.service_needs_repair = false;
+        r.service_error_kind = None;
+        r.service_supports_staging = true;
+        r.service_restart_count = 0;
+        r.service_last_exit_reason = None;
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives matching service version with staging enabled",
+        |cx| {
+            cx.read(|cx| {
+                let rt = store.read(cx).runtime();
+                !rt.service_needs_repair
+                    && rt.service_version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+                    && rt.service_supports_staging
+            })
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        #[cfg(feature = "test-support")]
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-service-version-pill")
+            )
+            .is_none(),
+            "matching service version pill must stay hidden"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-service-metadata-row")
+            )
+            .is_some(),
+            "other service metadata pills (e.g. isolated staging) must remain visible"
+        );
+    })
+    .unwrap();
+
+    // 5. When only a matching service version is present (no staging or restarts), the metadata row is omitted.
+    snapshots.publish_runtime(|r| {
+        r.service_supports_staging = false;
+        r.service_restart_count = 0;
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives matching service version without other metadata",
+        |cx| {
+            cx.read(|cx| {
+                let rt = store.read(cx).runtime();
+                !rt.service_supports_staging && rt.service_restart_count == 0
+            })
+        },
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-service-metadata-row")
+            )
+            .is_none(),
+            "metadata row must be omitted when only matching service version is present"
         );
         window.remove_window();
     })
