@@ -866,4 +866,158 @@ mod tests {
         })
         .expect("reduced motion draw succeeds");
     }
+
+    #[gpui::test]
+    fn mode_button_group_does_not_oscillate_during_horizontal_resize(cx: &mut TestAppContext) {
+        use gpui::{ElementId, SharedString, size};
+        use gpui_material::ControlSize;
+
+        cx.update(|cx| {
+            let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+            init_ui_kit(light, cx);
+            // Keep motion enabled to mirror real desktop rendering.
+            cx.set_reduce_motion(false);
+        });
+
+        struct SettingsTabsHarness {
+            count_suffix: SharedString,
+        }
+
+        impl Render for SettingsTabsHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let first_label = format!("网络与接管{}", self.count_suffix);
+                let switcher = ModeButtonGroup::new(
+                    "settings-category-tabs",
+                    "设置分类",
+                    [
+                        ModeOption::new("network", first_label).icon(|| div().size(px(16.0))),
+                        ModeOption::new("kernel", "内核与覆写").icon(|| div().size(px(16.0))),
+                        ModeOption::new("general", "常规与外观").icon(|| div().size(px(16.0))),
+                        ModeOption::new("maintenance", "数据与维护").icon(|| div().size(px(16.0))),
+                    ],
+                )
+                .size(ControlSize::Small)
+                .selected("network");
+
+                div().size_full().child(
+                    PageCanvas::new().child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .justify_center()
+                            .pt(px(4.0))
+                            .child(switcher),
+                    ),
+                )
+            }
+        }
+
+        let window = cx.open_window(size(px(1080.0), px(640.0)), |_window, _cx| {
+            SettingsTabsHarness {
+                count_suffix: SharedString::new_static(""),
+            }
+        });
+
+        let group_id = ElementId::from("settings-category-tabs");
+        let overflow_id = ElementId::from((group_id.clone(), "overflow"));
+        let tab_ids: Vec<ElementId> = ["network", "kernel", "general", "maintenance"]
+            .into_iter()
+            .map(|slug| ElementId::from((group_id.clone(), SharedString::from(slug))))
+            .collect();
+
+        for scale in [1.0_f32, 1.25_f32, 1.5_f32, 1.75_f32] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.set_scale_factor(scale);
+                let _ = window.draw(cx);
+            })
+            .expect("set scale factor");
+
+            // Sweep window width down then up by 1px increments across odd/even logical widths.
+            let widths = (760..=820).rev().chain(761..=820).chain(900..=920);
+            for w in widths {
+                cx.simulate_window_resize(window.into(), size(px(w as f32), px(640.0)));
+                for frame in 0..3 {
+                    cx.update_window(window.into(), |_, window, cx| {
+                        let _ = window.draw(cx);
+                        let overflow = gpui_base::test_support::find(window, &[], &overflow_id);
+                        let visible_tabs = tab_ids
+                            .iter()
+                            .filter(|id| gpui_base::test_support::find(window, &[], id).is_some())
+                            .count();
+                        assert!(
+                            overflow.is_none() && visible_tabs == 4,
+                            "ModeButtonGroup collapsed unexpectedly at scale={scale}, width={w}px, frame={frame} (overflow={}, visible_tabs={visible_tabs})",
+                            overflow.is_some(),
+                        );
+                    })
+                    .expect("draw succeeds");
+                    cx.run_until_parked();
+                }
+            }
+        }
+
+        // Verify narrow-width overflow recovers cleanly to all 4 tabs and stays stable when resized.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_scale_factor(1.5);
+            let _ = window.draw(cx);
+        })
+        .expect("set 1.5 scale");
+        cx.simulate_window_resize(window.into(), size(px(420.0), px(640.0)));
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+            })
+            .expect("narrow draw");
+            cx.run_until_parked();
+        }
+        for w in 780..=790 {
+            cx.simulate_window_resize(window.into(), size(px(w as f32), px(640.0)));
+            for frame in 0..3 {
+                cx.update_window(window.into(), |_, window, cx| {
+                    let _ = window.draw(cx);
+                    let overflow = gpui_base::test_support::find(window, &[], &overflow_id);
+                    let visible_tabs = tab_ids
+                        .iter()
+                        .filter(|id| gpui_base::test_support::find(window, &[], id).is_some())
+                        .count();
+                    assert!(
+                        overflow.is_none() && visible_tabs == 4,
+                        "ModeButtonGroup failed to stay expanded after narrow->wide recovery at width={w}px, frame={frame}",
+                    );
+                })
+                .expect("recovery draw");
+                cx.run_until_parked();
+            }
+        }
+
+        // Verify dynamic label growth invalidates the cached slot width without collapsing.
+        window
+            .update(cx, |view, window, cx| {
+                view.count_suffix = SharedString::new_static(" (12345)");
+                cx.notify();
+                window.refresh();
+            })
+            .expect("update dynamic label");
+        for frame in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                let overflow = gpui_base::test_support::find(window, &[], &overflow_id);
+                let visible_tabs = tab_ids
+                    .iter()
+                    .filter(|id| gpui_base::test_support::find(window, &[], id).is_some())
+                    .count();
+                assert!(
+                    overflow.is_none() && visible_tabs == 4,
+                    "ModeButtonGroup collapsed after dynamic label growth on frame={frame}",
+                );
+            })
+            .expect("dynamic label draw");
+            cx.run_until_parked();
+        }
+    }
 }
