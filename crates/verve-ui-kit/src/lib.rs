@@ -39,8 +39,9 @@ pub use primitives::{LatencyBadge, SheetBody, SheetFooter, segmented_group};
 pub use rolling_number::RollingThroughput;
 pub use theme::{
     AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, LatencyBand, SEED_COLOR_PRESETS,
-    ThemeSeedPreset, ThemeTokens, apply_theme, build_material_theme, format_hex_seed_color,
-    init_ui_kit, is_dark_theme, mono_font_family, parse_hex_seed_color, role_color, theme_tokens,
+    ThemeSeedPreset, ThemeTokens, UiDensity, apply_theme, build_material_theme,
+    build_material_theme_with_density, format_hex_seed_color, init_ui_kit, is_dark_theme,
+    mono_font_family, parse_hex_seed_color, role_color, theme_tokens,
 };
 
 #[cfg(test)]
@@ -1019,5 +1020,107 @@ mod tests {
             .expect("dynamic label draw");
             cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn ui_density_scales_material_theme_and_verve_containers(cx: &mut TestAppContext) {
+        use gpui::{ElementId, size};
+
+        assert_eq!(
+            UiDensity::from_config_str(" COMPACT "),
+            Some(UiDensity::Compact)
+        );
+        assert_eq!(
+            UiDensity::from_config_str("standard"),
+            Some(UiDensity::Standard)
+        );
+        assert_eq!(
+            UiDensity::from_config_str("Comfortable"),
+            Some(UiDensity::Comfortable)
+        );
+        assert_eq!(UiDensity::from_config_str("invalid"), None);
+
+        cx.update(|cx| {
+            let theme = build_material_theme_with_density(
+                AppearanceMode::Light,
+                Some(DEFAULT_SEED_ARGB),
+                false,
+                UiDensity::Standard,
+            );
+            init_ui_kit(theme, cx);
+            cx.set_reduce_motion(true);
+        });
+
+        struct DensityProbe;
+
+        impl Render for DensityProbe {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().child(
+                    PageCanvas::new()
+                        .child(HeroTogglePill::new("density-hero", "TUN", false))
+                        .child(
+                            SegmentedGroup::new().row(
+                                SegmentedRow::new()
+                                    .id("density-row")
+                                    .child(div().h(px(20.0)).child("Row")),
+                            ),
+                        ),
+                )
+            }
+        }
+
+        let window = cx.open_window(size(px(900.0), px(600.0)), |_window, _cx| DensityProbe);
+        let row_id = ElementId::from("density-row");
+        let hero_id = ElementId::from("density-hero");
+
+        let mut measure = |density: UiDensity| -> (f32, f32) {
+            cx.update(|cx| {
+                let theme = build_material_theme_with_density(
+                    AppearanceMode::Light,
+                    Some(DEFAULT_SEED_ARGB),
+                    false,
+                    density,
+                );
+                assert_eq!(theme.layout.density, density.to_material_density());
+                apply_theme(theme, cx);
+            });
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                let _ = window.draw(cx);
+                let row_h = f32::from(
+                    gpui_base::test_support::find(window, &[], &row_id)
+                        .expect("density-row rendered")
+                        .bounds()
+                        .size
+                        .height,
+                );
+                let hero_h = f32::from(
+                    gpui_base::test_support::find(window, &[], &hero_id)
+                        .expect("density-hero rendered")
+                        .bounds()
+                        .size
+                        .height,
+                );
+                (row_h, hero_h)
+            })
+            .expect("measure draw")
+        };
+
+        let (compact_row, compact_hero) = measure(UiDensity::Compact);
+        let (standard_row, standard_hero) = measure(UiDensity::Standard);
+        let (comfortable_row, comfortable_hero) = measure(UiDensity::Comfortable);
+
+        assert!(
+            compact_row < standard_row && standard_row < comfortable_row,
+            "SegmentedRow height must increase with density: compact={compact_row}, standard={standard_row}, comfortable={comfortable_row}"
+        );
+        assert!(
+            compact_hero < standard_hero && standard_hero < comfortable_hero,
+            "HeroTogglePill height must increase with density: compact={compact_hero}, standard={standard_hero}, comfortable={comfortable_hero}"
+        );
     }
 }

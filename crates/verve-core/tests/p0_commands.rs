@@ -919,3 +919,56 @@ async fn refresh_profile_tracks_in_flight_state_across_success_and_error() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn set_ui_density_persists_in_local_toml_and_validates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(P0MockKernel::new());
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("p0-ui-density"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    assert_eq!(handle.snapshot().settings.local.ui_density, "standard");
+
+    handle
+        .bus()
+        .set_ui_density(" COMPACT ")
+        .await
+        .expect("compact density succeeds");
+    assert_eq!(handle.snapshot().settings.local.ui_density, "compact");
+
+    // Verify atomic persistence to local.toml.
+    let reloaded = ConfigManager::open(dir.path())
+        .expect("reopen config manager")
+        .load_local()
+        .expect("load local.toml");
+    assert_eq!(reloaded.ui_density, "compact");
+
+    handle
+        .bus()
+        .set_ui_density("comfortable")
+        .await
+        .expect("comfortable density succeeds");
+    assert_eq!(handle.snapshot().settings.local.ui_density, "comfortable");
+
+    let err = handle
+        .bus()
+        .set_ui_density("ultradense")
+        .await
+        .expect_err("invalid density must fail");
+    assert!(matches!(err, CoreError::Config(_)));
+    assert_eq!(handle.snapshot().settings.local.ui_density, "comfortable");
+
+    handle.shutdown().await.unwrap();
+}

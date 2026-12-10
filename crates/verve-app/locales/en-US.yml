@@ -211,8 +211,8 @@ overview:
     service_unavailable: "Service Unavailable"
     service_needs_repair: "Service Needs Repair"
     service_probing: "Service Mode"
-    service_direct_ready: "Direct (Service Ready)"
-    service_direct: "Direct Mode"
+    service_direct_ready: "Service Ready"
+    service_direct: "User Mode"
     exit_ip: "Exit IP"
     exit_ip_checking: "Checking..."
     exit_ip_refresh: "Check Exit IP"
@@ -589,6 +589,11 @@ settings:
   appearance:
     title: "Appearance & Theme"
     theme_mode: "Theme Mode"
+    ui_density: "Interface Density"
+  density:
+    compact: "Compact"
+    standard: "Standard"
+    comfortable: "Comfortable"
   theme:
     light: "Light"
     dark: "Dark"

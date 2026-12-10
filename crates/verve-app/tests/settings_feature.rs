@@ -874,6 +874,38 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_seed_color == Some(ocean.argb)),
     );
 
+    // 2b. General category exposes machine-local Interface Density selector (`settings-ui-density`)
+    //     that updates `MaterialTheme::density` live and persists to `local.toml`.
+    let density_group_id = ElementId::from("settings-ui-density");
+    let compact_id = ElementId::from((density_group_id.clone(), SharedString::from("compact")));
+    let standard_id = ElementId::from((density_group_id.clone(), SharedString::from("standard")));
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        let group = gpui_base::test_support::find(window, &[], &density_group_id)
+            .expect("settings-ui-density group must be observable");
+        assert_eq!(group.label(), Some("界面密度"));
+        assert_eq!(
+            gpui_base::test_support::find(window, &[], &standard_id)
+                .expect("standard density option")
+                .checked(),
+            Some(true)
+        );
+        click_observed_element(window, compact_id.clone(), cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    assert_eq!(
+        cx.read(|cx| gpui_material::material_theme(cx).layout.density),
+        gpui_material::theme::Density::Compact
+    );
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "compact ui_density persisted in local.toml",
+        |cx| cx.read(|cx| store.read(cx).settings().local.ui_density == "compact"),
+    );
+
     // 3. Switch to en-US and verify localized English accessible labels & updated selection
     //    (including all 4 category segments remaining visible without ButtonGroup overflow trap).
     verve_app::i18n::apply_locale("en-US");

@@ -22,7 +22,7 @@ pub use crate::editorial::{
     SoftBurstEmblem, TonalPill, TonalPillTone, WavyQuotaBar, editorial_collapsible, lerp_hsla,
 };
 use crate::format::push_u64;
-use crate::theme::{LatencyBand, with_theme_tokens};
+use crate::theme::{LatencyBand, UiDensity, with_theme_tokens};
 
 type BadgeClickHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
@@ -368,12 +368,15 @@ impl ParentElement for SheetBody {
 }
 
 impl RenderOnce for SheetBody {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let step =
+            UiDensity::from_material_density(current_material_theme(window, cx).layout.density)
+                .spacing_step();
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(14.0 + step * 3.0))
             .pt(px(4.0))
             .children(self.children)
     }

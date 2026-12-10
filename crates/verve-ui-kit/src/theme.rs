@@ -7,7 +7,7 @@ use gpui_base::TypographyTokens;
 use gpui_material::MaterialTheme;
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::{
-    Appearance, Argb, ColorRole, ColorScheme, DynamicVariant, MotionScheme, SpecVersion,
+    Appearance, Argb, ColorRole, ColorScheme, Density, DynamicVariant, MotionScheme, SpecVersion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -134,8 +134,77 @@ impl AppearanceMode {
     }
 }
 
+/// Machine-local Material 3 UI density preference matching `verve-config`'s
+/// `"compact" | "standard" | "comfortable"` contract in `local.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiDensity {
+    /// Tighter desktop spacing (`-4dp` Material delta plus tighter Verve container padding).
+    Compact,
+    /// Default Material 3 spacing (`0dp` delta).
+    #[default]
+    Standard,
+    /// Roomier desktop spacing (`+4dp` Material delta plus roomier Verve container padding).
+    Comfortable,
+}
+
+impl UiDensity {
+    /// Parses a persisted configuration string (`"compact"`, `"standard"`, or `"comfortable"`,
+    /// case-insensitive).
+    pub fn from_config_str(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("compact") {
+            Some(Self::Compact)
+        } else if trimmed.eq_ignore_ascii_case("standard") {
+            Some(Self::Standard)
+        } else if trimmed.eq_ignore_ascii_case("comfortable") {
+            Some(Self::Comfortable)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the canonical lowercase configuration string (`"compact"`, `"standard"`, or
+    /// `"comfortable"`).
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Standard => "standard",
+            Self::Comfortable => "comfortable",
+        }
+    }
+
+    /// Converts this preference into `gpui-material`'s [`Density`] token.
+    pub const fn to_material_density(self) -> Density {
+        match self {
+            Self::Compact => Density::Compact,
+            Self::Standard => Density::Standard,
+            Self::Comfortable => Density::Comfortable,
+        }
+    }
+
+    /// Converts a `gpui-material` [`Density`] token into [`UiDensity`].
+    pub const fn from_material_density(density: Density) -> Self {
+        match density {
+            Density::Compact => Self::Compact,
+            Density::Standard => Self::Standard,
+            Density::Comfortable => Self::Comfortable,
+        }
+    }
+
+    /// Returns the signed unit step (`-1.0`, `0.0`, or `+1.0`) used to scale Verve container
+    /// spacing alongside Material component density.
+    pub const fn spacing_step(self) -> f32 {
+        match self {
+            Self::Compact => -1.0,
+            Self::Standard => 0.0,
+            Self::Comfortable => 1.0,
+        }
+    }
+}
+
 /// Builds a [`MaterialTheme`] for the requested [`AppearanceMode`], optional seed ARGB color,
-/// and current host `system_dark` flag.
+/// and current host `system_dark` flag using [`UiDensity::Standard`].
 ///
 /// Enables Material 3 Expressive spring physics ([`MotionScheme::Expressive`]) and, when
 /// `seed_argb` is supplied, derives a serene TonalSpot dynamic color scheme
@@ -146,6 +215,17 @@ pub fn build_material_theme(
     mode: AppearanceMode,
     seed_argb: Option<u32>,
     system_dark: bool,
+) -> MaterialTheme {
+    build_material_theme_with_density(mode, seed_argb, system_dark, UiDensity::Standard)
+}
+
+/// Builds a [`MaterialTheme`] with the requested [`AppearanceMode`], optional seed ARGB color,
+/// host `system_dark` flag, and machine-local [`UiDensity`].
+pub fn build_material_theme_with_density(
+    mode: AppearanceMode,
+    seed_argb: Option<u32>,
+    system_dark: bool,
+    density: UiDensity,
 ) -> MaterialTheme {
     let appearance = mode.resolve_appearance(system_dark);
     let colors = match seed_argb {
@@ -160,6 +240,7 @@ pub fn build_material_theme(
     };
     MaterialTheme::baseline(appearance)
         .colors(colors)
+        .density(density.to_material_density())
         .motion(MotionScheme::Expressive)
 }
 

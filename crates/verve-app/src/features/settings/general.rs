@@ -20,8 +20,8 @@ use verve_core::sys::{HotkeyAction, HotkeySyncReport};
 use verve_core::{Revision, SettingsSlice};
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption,
-    SEED_COLOR_PRESETS, ThemeSeedPreset, apply_theme, build_material_theme, editorial_collapsible,
-    mono_font_family, theme_tokens,
+    SEED_COLOR_PRESETS, ThemeSeedPreset, UiDensity, apply_theme, build_material_theme_with_density,
+    editorial_collapsible, mono_font_family, theme_tokens,
 };
 
 use super::validators::normalize_optional_text;
@@ -419,14 +419,42 @@ impl SettingsView {
 
     /// Applies an [`AppearanceMode`] live and persists it through [`crate::bridge::CommandDispatcher`].
     pub fn apply_theme_mode(&self, mode: AppearanceMode, cx: &mut App) {
-        let syncable = self.store.read(cx).settings().syncable.clone();
-        let active_seed = syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB));
+        let settings = self.store.read(cx).settings().clone();
+        let active_seed = settings
+            .syncable
+            .theme_seed_color
+            .or(Some(DEFAULT_SEED_ARGB));
+        let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
         let system_dark = matches!(
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
-        apply_theme(build_material_theme(mode, active_seed, system_dark), cx);
+        apply_theme(
+            build_material_theme_with_density(mode, active_seed, system_dark, density),
+            cx,
+        );
         self.commands.set_theme_mode(mode.as_config_str());
+    }
+
+    /// Applies a machine-local [`UiDensity`] live and persists it to `local.toml`.
+    pub fn apply_ui_density(&self, density: UiDensity, cx: &mut App) {
+        let settings = self.store.read(cx).settings().clone();
+        let mode = AppearanceMode::from_config_str(&settings.syncable.theme_mode)
+            .unwrap_or(AppearanceMode::System);
+        let active_seed = settings
+            .syncable
+            .theme_seed_color
+            .or(Some(DEFAULT_SEED_ARGB));
+        let system_dark = matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        apply_theme(
+            build_material_theme_with_density(mode, active_seed, system_dark, density),
+            cx,
+        );
+        cx.refresh_windows();
+        self.commands.set_ui_density(density.as_config_str());
     }
 
     /// Applies an optional ARGB dynamic seed color live, syncs the [`ColorPickerState`], and persists it.
@@ -445,6 +473,7 @@ impl SettingsView {
         let syncable = &settings.syncable;
         let mode =
             AppearanceMode::from_config_str(&syncable.theme_mode).unwrap_or(AppearanceMode::System);
+        let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
         let system_dark = matches!(
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -452,7 +481,7 @@ impl SettingsView {
         let effective_seed = seed_argb.unwrap_or(DEFAULT_SEED_ARGB);
 
         apply_theme(
-            build_material_theme(mode, Some(effective_seed), system_dark),
+            build_material_theme_with_density(mode, Some(effective_seed), system_dark, density),
             cx,
         );
 
@@ -887,11 +916,49 @@ impl SettingsView {
             &tokens,
         );
 
+        let current_density =
+            UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
+        let density_view = cx.weak_entity();
+        let density_selector = ModeButtonGroup::new(
+            "settings-ui-density",
+            rust_i18n::t!("settings.appearance.ui_density").into_owned(),
+            [
+                ModeOption::new(
+                    "compact",
+                    rust_i18n::t!("settings.density.compact").into_owned(),
+                ),
+                ModeOption::new(
+                    "standard",
+                    rust_i18n::t!("settings.density.standard").into_owned(),
+                ),
+                ModeOption::new(
+                    "comfortable",
+                    rust_i18n::t!("settings.density.comfortable").into_owned(),
+                ),
+            ],
+        )
+        .size(ControlSize::Small)
+        .track_color(Some(tokens.surface_container_high))
+        .selected(current_density.as_config_str())
+        .on_change(move |selected, _, cx| {
+            if let Some(density) = UiDensity::from_config_str(selected.as_ref()) {
+                let _ = density_view.update(cx, |this, cx| {
+                    this.apply_ui_density(density, cx);
+                });
+            }
+        });
+
         let section = ListSection::segmented("settings-appearance-list")
             .item(setting_control_item(
                 "settings-theme-mode-row",
                 rust_i18n::t!("settings.appearance.theme_mode").into_owned(),
                 appearance_selector,
+                &tokens,
+            ))
+            .item(setting_control_item(
+                "settings-ui-density-row",
+                rust_i18n::t!("settings.appearance.ui_density").into_owned(),
+                density_selector,
                 &tokens,
             ))
             .item(accent_row);

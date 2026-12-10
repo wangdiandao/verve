@@ -457,6 +457,16 @@ impl CommandDispatcher {
         });
     }
 
+    /// Validates and persists machine-local UI density (`"compact"`, `"standard"`, or
+    /// `"comfortable"`) in `local.toml`.
+    pub fn set_ui_density(&self, density: impl Into<String>) {
+        let bus = self.bus.clone();
+        let density = density.into();
+        self.spawn_unit("set_ui_density", async move {
+            bus.set_ui_density(density).await
+        });
+    }
+
     /// Persists the optional dynamic-color seed ARGB on Tokio and awaits completion.
     pub async fn request_set_theme_seed_color(
         &self,

@@ -34,7 +34,7 @@ use gpui_material::{
 };
 
 use crate::primitives::segmented_group;
-use crate::theme::{KernelHealthState, with_theme_tokens};
+use crate::theme::{KernelHealthState, UiDensity, with_theme_tokens};
 
 static VERVE_LOGO_MARK_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
     Arc::from(
@@ -542,17 +542,23 @@ impl ParentElement for PageCanvas {
 }
 
 impl RenderOnce for PageCanvas {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let step =
+            UiDensity::from_material_density(current_material_theme(window, cx).layout.density)
+                .spacing_step();
+        let pad_x = px(28.0 + step * 6.0);
+        let pad_top = (self.padding_top + px(step * 4.0)).max(px(4.0));
+        let gap = (self.gap + px(step * 6.0)).max(px(10.0));
         div()
             .w_full()
             .max_w(self.max_width)
             .mx_auto()
-            .px(px(28.0))
-            .pt(self.padding_top)
+            .px(pad_x)
+            .pt(pad_top)
             .pb(self.bottom_clearance)
             .flex()
             .flex_col()
-            .gap(self.gap)
+            .gap(gap)
             .children(self.children)
     }
 }
@@ -871,10 +877,16 @@ impl RenderOnce for SegmentedRow {
             (px(target_top_r), px(target_bottom_r), bg, fg)
         };
 
+        let step =
+            UiDensity::from_material_density(current_material_theme(window, cx).layout.density)
+                .spacing_step();
+        let pad_x = (self.padding_x + px(step * 4.0)).max(px(12.0));
+        let pad_y = (self.padding_y + px(step * 4.0)).max(px(8.0));
+
         let base = div()
             .w_full()
-            .px(self.padding_x)
-            .py(self.padding_y)
+            .px(pad_x)
+            .py(pad_y)
             .bg(bg)
             .text_color(fg)
             .rounded_tl(top_r)
@@ -1152,11 +1164,14 @@ impl RenderOnce for HeroTogglePill {
                 )
         });
 
+        let step =
+            UiDensity::from_material_density(current_material_theme(window, cx).layout.density)
+                .spacing_step();
         let mut toggle = ToggleButton::tonal(self.id, self.label, self.checked)
             .size(ControlSize::Medium)
             .full_width(true)
-            .height(px(58.0))
-            .content_padding(LogicalEdges::symmetric(20.0, 4.0))
+            .height(px(58.0 + step * 8.0))
+            .content_padding(LogicalEdges::symmetric(20.0 + step * 4.0, 4.0))
             .disabled(self.disabled)
             .shapes(ControlShapes {
                 resting: Some(CornerShape::Full),
