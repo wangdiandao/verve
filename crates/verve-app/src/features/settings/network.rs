@@ -5,6 +5,8 @@ use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
     Styled, Subscription, Window, div, px,
 };
+#[cfg(any(test, feature = "test-support"))]
+use gpui_base::TestSupportExt as _;
 use gpui_material::theme::{ColorRole, LogicalEdges};
 use gpui_material::{
     Button, ControlSize, ListSection, NumberInputEvent, NumberInputState, SemanticTone, Switch,
@@ -331,6 +333,15 @@ pub(super) fn service_status_badge(
     }
 }
 
+fn mismatched_service_version<'a>(
+    service_version: Option<&'a str>,
+    app_version: &str,
+) -> Option<&'a str> {
+    service_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != app_version)
+}
+
 fn service_repair_detail(runtime: &RuntimeSlice) -> String {
     if let ServiceStatus::Unavailable { reason: Some(msg) } = &runtime.service_status {
         let trimmed = msg.trim();
@@ -340,7 +351,21 @@ fn service_repair_detail(runtime: &RuntimeSlice) -> String {
     }
     match runtime.service_error_kind {
         Some(ServiceErrorKind::UnsupportedVersion) => {
-            rust_i18n::t!("settings.service.repair_reason_version").into_owned()
+            let app_version = env!("CARGO_PKG_VERSION");
+            if let Some(service_version) =
+                mismatched_service_version(runtime.service_version.as_deref(), app_version)
+            {
+                let service_ver = service_version.trim_start_matches(['v', 'V']);
+                let app_ver = app_version.trim_start_matches(['v', 'V']);
+                rust_i18n::t!(
+                    "settings.service.repair_reason_version_mismatch",
+                    service_version = service_ver,
+                    app_version = app_ver,
+                )
+                .into_owned()
+            } else {
+                rust_i18n::t!("settings.service.repair_reason_version").into_owned()
+            }
         }
         Some(ServiceErrorKind::UntrustedBinary) => {
             rust_i18n::t!("settings.service.repair_reason_binary").into_owned()
@@ -1781,12 +1806,11 @@ impl SettingsView {
 
         let mut section = ListSection::segmented("settings-service-list").item(service_mode_row);
 
-        let service_version = runtime
-            .service_version
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        if service_version.is_some()
+        let mismatched_version = mismatched_service_version(
+            runtime.service_version.as_deref(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        if mismatched_version.is_some()
             || runtime.service_restart_count > 0
             || runtime.service_supports_staging
         {
@@ -1798,14 +1822,17 @@ impl SettingsView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0));
-            if let Some(version) = service_version {
-                pills = pills.child(
+            if let Some(version) = mismatched_version {
+                let version_pill = div().id("settings-service-version-pill").child(
                     TonalPill::new(format!(
                         "{} {version}",
                         rust_i18n::t!("settings.service.version_label")
                     ))
-                    .tone(TonalPillTone::Primary),
+                    .tone(TonalPillTone::Error),
                 );
+                #[cfg(any(test, feature = "test-support"))]
+                let version_pill = version_pill.test_support();
+                pills = pills.child(version_pill);
             }
             if runtime.service_supports_staging {
                 pills = pills.child(
@@ -1966,5 +1993,45 @@ mod tests {
             true,
         );
         assert_eq!(state, KernelHealthState::Fault);
+    }
+
+    #[test]
+    fn hides_matching_service_version_and_surfaces_mismatch() {
+        assert_eq!(mismatched_service_version(None, "0.5.1"), None);
+        assert_eq!(mismatched_service_version(Some(""), "0.5.1"), None);
+        assert_eq!(mismatched_service_version(Some("   "), "0.5.1"), None);
+        assert_eq!(mismatched_service_version(Some("0.5.1"), "0.5.1"), None);
+        assert_eq!(mismatched_service_version(Some(" 0.5.1 "), "0.5.1"), None);
+        assert_eq!(
+            mismatched_service_version(Some("0.5.0"), "0.5.1"),
+            Some("0.5.0")
+        );
+    }
+
+    #[test]
+    fn service_repair_detail_includes_versions_on_mismatch() {
+        let mut runtime = RuntimeSlice {
+            service_status: ServiceStatus::Available {
+                running_pid: Some(1234),
+            },
+            service_version: Some("0.4.9".into()),
+            service_needs_repair: true,
+            service_error_kind: Some(ServiceErrorKind::UnsupportedVersion),
+            ..Default::default()
+        };
+
+        let detail = service_repair_detail(&runtime);
+        let expected_app_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            detail.contains("v0.4.9") && detail.contains(&expected_app_ver),
+            "expected repair detail to contain both mismatched versions, got: {detail}"
+        );
+
+        runtime.service_version = None;
+        let fallback = service_repair_detail(&runtime);
+        assert!(
+            !fallback.contains("%{") && !fallback.is_empty(),
+            "expected clean fallback repair detail without unresolved placeholders, got: {fallback}"
+        );
     }
 }
