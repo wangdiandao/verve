@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_material::foundation::animate;
 use gpui_material::theme::MotionSpec;
@@ -318,14 +318,12 @@ impl ProxiesView {
                                 .into_any_element()
                         };
                         row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(active_fg)
-                                .child(current.to_owned()),
+                            div().flex_1().min_w_0().child(
+                                Text::body_medium(current.to_owned())
+                                    .emphasized(true)
+                                    .truncate_to_container()
+                                    .color_override(active_fg),
+                            ),
                         )
                         .child(status_badge)
                     }),
@@ -725,14 +723,12 @@ impl ProxiesView {
                                         .child(orb_icon),
                                 )
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(title_color)
-                                        .child(member.clone()),
+                                    div().flex_1().min_w_0().child(
+                                        Text::title_small(member.clone())
+                                            .emphasized(true)
+                                            .truncate_to_container()
+                                            .color_override(title_color),
+                                    ),
                                 ),
                         )
                         .child(latency_slot),

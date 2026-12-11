@@ -353,9 +353,10 @@ impl ProxyProvidersSheet {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div().min_w_0().truncate().child(
+                        div().min_w_0().max_w_full().child(
                             Text::title_medium(name.clone())
                                 .emphasized(true)
+                                .truncate_to_container()
                                 .color(ColorRole::OnSurface),
                         ),
                     )
@@ -580,9 +581,13 @@ impl ProxyProvidersSheet {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .child(div().flex_1().min_w_0().truncate().child(
-                                Text::body_medium(node_name.clone()).color(ColorRole::OnSurface),
-                            ))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::body_medium(node_name.clone())
+                                        .truncate_to_container()
+                                        .color(ColorRole::OnSurface),
+                                ),
+                            )
                             .child(latency_slot),
                     );
                 }

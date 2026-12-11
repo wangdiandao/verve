@@ -3,9 +3,9 @@
 //! [`SegmentedGroup`] containment.
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, prelude::FluentBuilder, px,
+    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
@@ -433,15 +433,13 @@ impl QuickRulesManageSheet {
                     .justify_between()
                     .gap(px(10.0))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono_font.clone())
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.on_surface)
-                            .child(rule.to_owned()),
+                        div().flex_1().min_w_0().child(
+                            Text::body_small(rule.to_owned())
+                                .emphasized(true)
+                                .font_family(mono_font.clone())
+                                .truncate_to_container()
+                                .color_override(tokens.on_surface),
+                        ),
                     )
                     .child(trailing),
             )
@@ -648,20 +646,21 @@ impl Render for QuickRulesManageSheet {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
                                     .px(px(12.0))
                                     .py(px(8.0))
                                     .rounded(px(12.0))
                                     .bg(tokens.surface_container_lowest)
-                                    .font_family(mono_font.clone())
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if preview.is_ok() {
-                                        tokens.on_surface
-                                    } else {
-                                        tokens.on_surface_variant
-                                    })
-                                    .child(preview_text),
+                                    .child(
+                                        Text::body_small(preview_text)
+                                            .emphasized(true)
+                                            .font_family(mono_font.clone())
+                                            .truncate_to_container()
+                                            .color_override(if preview.is_ok() {
+                                                tokens.on_surface
+                                            } else {
+                                                tokens.on_surface_variant
+                                            }),
+                                    ),
                             )
                             .child(div().flex_none().child(add_btn)),
                     ),

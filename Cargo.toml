@@ -51,7 +51,7 @@ directories = "6.0"
 futures-util = "0.3"
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui-base = "=0.13.0"
-gpui-material = { version = "=0.5.2", features = ["command-palette", "disclosure", "dynamic-color", "expressive-groups", "rich-text", "search", "specialized-inputs", "toolbars", "window-chrome"] }
+gpui-material = { version = "=0.5.3", features = ["command-palette", "disclosure", "dynamic-color", "expressive-groups", "rich-text", "search", "specialized-inputs", "toolbars", "window-chrome"] }
 gpui-material-symbols = { version = "0.3.0", default-features = false, features = ["embed-assets"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 http = "1.5"

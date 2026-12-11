@@ -7,10 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
-    uniform_list,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
@@ -845,27 +844,21 @@ fn render_rule_row(
                 )
                 .child(TonalPill::new(rule.kind.clone()).tone(TonalPillTone::Secondary))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(mono_font.clone())
-                        .text_size(px(13.0))
-                        .font_weight(if payload_is_empty {
-                            FontWeight::NORMAL
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if payload_is_empty {
-                            tokens.on_surface_variant
-                        } else {
-                            tokens.on_surface
-                        })
-                        .child(if payload_is_empty {
+                    div().flex_1().min_w_0().child(
+                        Text::body_small(if payload_is_empty {
                             SharedString::new_static("--")
                         } else {
                             SharedString::from(rule.payload.clone())
+                        })
+                        .emphasized(!payload_is_empty)
+                        .font_family(mono_font.clone())
+                        .truncate_to_container()
+                        .color_override(if payload_is_empty {
+                            tokens.on_surface_variant
+                        } else {
+                            tokens.on_surface
                         }),
+                    ),
                 )
                 .child(TonalPill::new(rule.proxy.clone()).tone(target_tone))
                 .child(

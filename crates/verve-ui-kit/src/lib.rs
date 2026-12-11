@@ -976,6 +976,24 @@ mod tests {
             .expect("narrow draw");
             cx.run_until_parked();
         }
+        // Widening to an intermediate width that still cannot fit all 4 tabs must not
+        // prematurely flash all 4 tabs on any frame (bounded shrink-wrap probing in 0.5.3).
+        cx.simulate_window_resize(window.into(), size(px(450.0), px(640.0)));
+        for frame in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                let visible_tabs = tab_ids
+                    .iter()
+                    .filter(|id| gpui_base::test_support::find(window, &[], id).is_some())
+                    .count();
+                assert!(
+                    visible_tabs < 4,
+                    "ModeButtonGroup prematurely flashed all 4 tabs at intermediate width=450px on frame={frame}",
+                );
+            })
+            .expect("intermediate draw");
+            cx.run_until_parked();
+        }
         for w in 780..=790 {
             cx.simulate_window_resize(window.into(), size(px(w as f32), px(640.0)));
             for frame in 0..3 {
@@ -1122,5 +1140,108 @@ mod tests {
             compact_hero < standard_hero && standard_hero < comfortable_hero,
             "HeroTogglePill height must increase with density: compact={compact_hero}, standard={standard_hero}, comfortable={comfortable_hero}"
         );
+    }
+
+    #[gpui::test]
+    fn single_line_text_and_tonal_pill_fit_cleanly_at_fractional_dpi(cx: &mut TestAppContext) {
+        use gpui::{ElementId, size};
+        use gpui_material::Text;
+
+        cx.update(|cx| {
+            let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+            init_ui_kit(light, cx);
+            cx.set_reduce_motion(true);
+        });
+
+        struct FractionalDpiTextProbe;
+
+        impl Render for FractionalDpiTextProbe {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(640.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(TonalPill::new("服务就绪").leading_dot(true))
+                            .child(Text::label_large(" · 代理").id("natural-route-label")),
+                    )
+                    .child(
+                        div().w(px(120.0)).min_w_0().child(
+                            Text::body_medium(
+                                "very-long-proxy-node-name-that-must-truncate-to-container",
+                            )
+                            .id("constrained-truncate-label")
+                            .truncate_to_container(),
+                        ),
+                    )
+                    .child(
+                        div().w(px(360.0)).min_w_0().child(
+                            Text::title_medium("香港 01 · IPLC")
+                                .id("spacious-truncate-label")
+                                .emphasized(true)
+                                .truncate_to_container(),
+                        ),
+                    )
+            }
+        }
+
+        let window = cx.open_window(size(px(640.0), px(240.0)), |_, _| FractionalDpiTextProbe);
+        let natural_id = ElementId::from("natural-route-label");
+        let constrained_id = ElementId::from("constrained-truncate-label");
+        let spacious_id = ElementId::from("spacious-truncate-label");
+
+        for scale in [1.0_f32, 1.25_f32, 1.5_f32, 1.75_f32] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.set_scale_factor(scale);
+                window.refresh();
+                let _ = window.draw(cx);
+
+                let natural_w = f32::from(
+                    gpui_base::test_support::find(window, &[], &natural_id)
+                        .expect("natural-route-label rendered")
+                        .bounds()
+                        .size
+                        .width,
+                );
+                let constrained_w = f32::from(
+                    gpui_base::test_support::find(window, &[], &constrained_id)
+                        .expect("constrained-truncate-label rendered")
+                        .bounds()
+                        .size
+                        .width,
+                );
+                let spacious_w = f32::from(
+                    gpui_base::test_support::find(window, &[], &spacious_id)
+                        .expect("spacious-truncate-label rendered")
+                        .bounds()
+                        .size
+                        .width,
+                );
+
+                assert!(
+                    natural_w > 0.0,
+                    "natural single-line text width must be positive at scale={scale}, got {natural_w}"
+                );
+                assert!(
+                    constrained_w > 0.0 && constrained_w <= 120.5,
+                    "constrained truncate_to_container must stay within 120px cap at scale={scale}, got {constrained_w}"
+                );
+                assert!(
+                    spacious_w > 0.0 && spacious_w <= 360.5,
+                    "spacious truncate_to_container must render cleanly at scale={scale}, got {spacious_w}"
+                );
+            })
+            .expect("fractional DPI text draw");
+        }
     }
 }
