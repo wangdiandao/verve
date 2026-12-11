@@ -534,3 +534,197 @@ async fn startup_clears_stale_skipped_update_version_and_preserves_future_versio
     );
     future_handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn stale_cancelled_update_download_cannot_clobber_restarted_download() {
+    use std::future::Future;
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+    use verve_core::{
+        UpdateAsset, UpdateDownloadProgressFn, UpdateDownloader, UpdateProgress, UpdateStage,
+    };
+
+    struct GatedUpdateDownloader {
+        attempt: AtomicUsize,
+        first_started: Arc<Notify>,
+        release_first_after_cancel: Arc<Notify>,
+        second_started: Arc<Notify>,
+        emit_second_progress: Arc<Notify>,
+        second_cancelled: Arc<Notify>,
+    }
+
+    impl UpdateDownloader for GatedUpdateDownloader {
+        fn download_installer<'a>(
+            &'a self,
+            asset: &'a UpdateAsset,
+            dest_dir: &'a Path,
+            cancel: CancellationToken,
+            on_progress: UpdateDownloadProgressFn,
+        ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
+            let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
+            let first_started = Arc::clone(&self.first_started);
+            let release_first_after_cancel = Arc::clone(&self.release_first_after_cancel);
+            let second_started = Arc::clone(&self.second_started);
+            let emit_second_progress = Arc::clone(&self.emit_second_progress);
+            let second_cancelled = Arc::clone(&self.second_cancelled);
+            let dest_dir = dest_dir.to_path_buf();
+            let asset_name = asset.name.clone();
+
+            Box::pin(async move {
+                match attempt {
+                    1 => {
+                        first_started.notify_one();
+                        cancel.cancelled().await;
+                        // Stay alive until download #2 is already active, then emit stale progress
+                        // and finish with cancellation to exercise the re-entrancy race.
+                        release_first_after_cancel.notified().await;
+                        on_progress(UpdateProgress {
+                            downloaded_bytes: 9999,
+                            total_bytes: Some(9999),
+                        });
+                        Err(CoreError::UpdateCheck("update download cancelled".into()))
+                    }
+                    2 => {
+                        second_started.notify_one();
+                        emit_second_progress.notified().await;
+                        on_progress(UpdateProgress {
+                            downloaded_bytes: 42,
+                            total_bytes: Some(100),
+                        });
+                        cancel.cancelled().await;
+                        second_cancelled.notify_one();
+                        Err(CoreError::UpdateCheck("update download cancelled".into()))
+                    }
+                    _ => {
+                        tokio::fs::create_dir_all(&dest_dir).await.unwrap();
+                        let path = dest_dir.join(asset_name);
+                        tokio::fs::write(&path, b"installer-v3").await.unwrap();
+                        Ok(path)
+                    }
+                }
+            })
+        }
+    }
+
+    let first_started = Arc::new(Notify::new());
+    let release_first_after_cancel = Arc::new(Notify::new());
+    let second_started = Arc::new(Notify::new());
+    let emit_second_progress = Arc::new(Notify::new());
+    let second_cancelled = Arc::new(Notify::new());
+    let downloader = Arc::new(GatedUpdateDownloader {
+        attempt: AtomicUsize::new(0),
+        first_started: Arc::clone(&first_started),
+        release_first_after_cancel: Arc::clone(&release_first_after_cancel),
+        second_started: Arc::clone(&second_started),
+        emit_second_progress: Arc::clone(&emit_second_progress),
+        second_cancelled: Arc::clone(&second_cancelled),
+    });
+
+    let release = UpdateCheckResult {
+        current_version: "0.0.5".into(),
+        latest_version: "0.1.0".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.1.0".into(),
+        release_notes: None,
+        published_at: None,
+        installer_asset: Some(UpdateAsset {
+            name: "Verve-0.1.0-windows-x64-setup.exe".into(),
+            download_url: "https://github.com/wangdiandao/verve/releases/download/v0.1.0/Verve-0.1.0-windows-x64-setup.exe".into(),
+            size_bytes: Some(100),
+            sha256: None,
+            checksum_url: None,
+        }),
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut handle = AppCoordinator::spawn(
+        ConfigManager::open(dir.path()).unwrap(),
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(V005MockKernel::default()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("updater-download-race"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::new(false))),
+            update_checker: Some(Arc::new(StaticUpdateChecker::new(release))),
+            update_downloader: Some(downloader),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bus = handle.bus().clone();
+
+    bus.check_for_updates().await.unwrap();
+
+    // Start download #1 and wait until it is executing.
+    let bus_1 = bus.clone();
+    let dl1 = tokio::spawn(async move { bus_1.download_update().await });
+    first_started.notified().await;
+
+    // Re-enter with download #2 while #1 is still winding down; this cancels #1 and starts #2.
+    let bus_2 = bus.clone();
+    let dl2 = tokio::spawn(async move { bus_2.download_update().await });
+    second_started.notified().await;
+
+    // Release #1 so its stale progress callback and stale `UpdateDownloaded` arrive while #2 is active.
+    release_first_after_cancel.notify_one();
+    let first_res = dl1.await.unwrap();
+    assert!(first_res.is_err(), "cancelled first download must error");
+
+    // Synchronize on the coordinator loop to guarantee stale `InternalEvent::UpdateDownloaded` has been processed.
+    let _ = bus.get_app_directories().await.unwrap();
+    assert_eq!(
+        handle.snapshot().runtime.update.stage,
+        UpdateStage::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: Some(100),
+        },
+        "stale cancelled download must neither reset stage nor overwrite progress"
+    );
+
+    // Download #2 must still advance progress normally.
+    emit_second_progress.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let stage = handle.snapshot().runtime.update.stage.clone();
+        if stage
+            == (UpdateStage::Downloading {
+                downloaded_bytes: 42,
+                total_bytes: Some(100),
+            })
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "download #2 progress stalled; stage={stage:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Download #2's cancellation token must still be live and cancellable.
+    bus.cancel_update_download().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), second_cancelled.notified())
+        .await
+        .expect("cancelling download #2 must reach its cancellation token");
+    assert!(dl2.await.unwrap().is_err());
+    assert_eq!(
+        handle.snapshot().runtime.update.stage,
+        UpdateStage::Available
+    );
+
+    // A third download after cancellation still completes cleanly.
+    let path = bus.download_update().await.unwrap();
+    assert!(path.is_file());
+    assert_eq!(
+        handle.snapshot().runtime.update.stage,
+        UpdateStage::ReadyToInstall {
+            installer_path: path,
+        }
+    );
+
+    handle.shutdown().await.unwrap();
+}

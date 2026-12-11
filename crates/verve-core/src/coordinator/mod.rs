@@ -133,6 +133,7 @@ pub(super) enum InternalEvent {
         reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
     },
     UpdateDownloaded {
+        download_id: u64,
         cancelled: bool,
         result: Result<PathBuf, CoreError>,
         reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
@@ -164,7 +165,8 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) update_checker: Arc<dyn UpdateChecker>,
     pub(super) update_downloader: Arc<dyn UpdateDownloader>,
     pub(super) update_installer: Arc<dyn UpdateInstaller>,
-    pub(super) update_download_cancel: Option<CancellationToken>,
+    pub(super) active_update_download: Option<(u64, CancellationToken)>,
+    pub(super) next_update_download_id: u64,
     pub(super) exit_ip_lookup: Arc<dyn ExitIpLookup>,
     pub(super) os_events: Option<OsEventBus>,
     pub(super) hotkey_manager: Option<GlobalHotkeyManager>,
@@ -403,7 +405,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             update_checker,
             update_downloader,
             update_installer,
-            update_download_cancel: None,
+            active_update_download: None,
+            next_update_download_id: 1,
             exit_ip_lookup,
             os_events,
             hotkey_manager: None,
@@ -685,33 +688,44 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("check_for_updates", reply, result);
             }
             InternalEvent::UpdateDownloaded {
+                download_id,
                 cancelled,
                 result,
                 reply,
             } => {
-                self.update_download_cancel = None;
-                match &result {
-                    Ok(path) => {
-                        let installer_path = path.clone();
-                        self.snapshots.publish_runtime(|runtime| {
-                            runtime.update.stage = UpdateStage::ReadyToInstall { installer_path };
-                        });
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        self.snapshots.publish_runtime(|runtime| {
-                            if cancelled {
+                let is_current = self
+                    .active_update_download
+                    .as_ref()
+                    .is_some_and(|(active_id, _)| *active_id == download_id);
+                if is_current {
+                    self.active_update_download = None;
+                    match &result {
+                        Ok(path) => {
+                            let installer_path = path.clone();
+                            self.snapshots.publish_runtime(|runtime| {
                                 runtime.update.stage =
-                                    if runtime.update.latest.as_ref().is_some_and(|r| r.has_update)
+                                    UpdateStage::ReadyToInstall { installer_path };
+                            });
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.snapshots.publish_runtime(|runtime| {
+                                if cancelled {
+                                    runtime.update.stage = if runtime
+                                        .update
+                                        .latest
+                                        .as_ref()
+                                        .is_some_and(|r| r.has_update)
                                     {
                                         UpdateStage::Available
                                     } else {
                                         UpdateStage::Idle
                                     };
-                            } else {
-                                runtime.update.stage = UpdateStage::Failed { message: msg };
-                            }
-                        });
+                                } else {
+                                    runtime.update.stage = UpdateStage::Failed { message: msg };
+                                }
+                            });
+                        }
                     }
                 }
                 send_reply("download_update", reply, result);
