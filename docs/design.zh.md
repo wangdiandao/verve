@@ -185,7 +185,7 @@ flowchart LR
   - 配置（滚动自动隐现）：剪贴板粘贴链接、打开全局覆写、全部更新订阅；
   - 活动（滚动自动隐现）：搜索开关（`Ctrl+F`）、暂停/继续流，以及子页专属动作（连接：全部断开 / 规则：刷新规则 / 日志：导出日志）；
   - 设置：采用上下文底部悬浮**脏数据保存条**（「放弃」/「保存并应用」），仅当表单存在未保存修改时由弹簧弹出。
-- **悬浮模态 `SideSheet`、交互式悬浮滚动条与全局浮层**：所有次级抽屉使用 `SheetPlacement::Floating` 圆角悬浮模态抽屉（带 `Default Spatial` 弹簧滑入与柔和遮罩）；`ConfirmDialog` 与 `ModalDialog` 均与 `SideSheet` 一致保留平滑退场动效；所有可滚动页面与抽屉挂载零布局占宽的 `gpui-material 0.5.2` 原生 Material 3 交互式滚动条（`gpui_material::Scrollbar`，空闲自动淡出、滚动显形、悬停加宽、拖拽与轨道跳转、自动 RTL 适配，以及减弱动态/隐藏窗口 `0fps` 保护）；保留全局崩溃恢复提示横幅、运行态告警横幅（服务修复 / 重启内核 / 打开设置）、`CommandPalette`、CHANGELOG 更新对话框与 `SnackbarHost`。
+- **悬浮模态 `SideSheet`、交互式悬浮滚动条与全局浮层**：所有次级抽屉使用 `SheetPlacement::Floating` 圆角悬浮模态抽屉（带 `Default Spatial` 弹簧滑入与柔和遮罩）；`ConfirmDialog` 与 `ModalDialog` 均与 `SideSheet` 一致保留平滑退场动效；所有可滚动页面与抽屉挂载零布局占宽的 `gpui-material` 原生 Material 3 交互式滚动条（`gpui_material::Scrollbar`，空闲自动淡出、滚动显形、悬停加宽、拖拽与轨道跳转、自动 RTL 适配，以及减弱动态/隐藏窗口 `0fps` 保护）；保留全局崩溃恢复提示横幅、运行态告警横幅（服务修复 / 重启内核 / 打开设置）、`CommandPalette`、CHANGELOG 更新对话框与 `SnackbarHost`。
 - **富交互常驻托盘**：关闭主窗口即销毁 GPUI 窗口释放 GPU 资源，内核与托盘继续常驻后台。托盘提供动态「配置」与「出口节点（含缓存延迟，Rule 模式取订阅顺序首个可见选择组、Global 模式切换为 `GLOBAL`、Direct 模式隐藏）」子菜单，以及代理模式、系统代理、TUN、「更多」子菜单（关闭全部连接、复制终端代理命令、重启内核、更新当前 / 全部订阅、打开数据 / 日志目录）与退出操作。托盘图标反映普通 / 系统代理 / TUN / 内核错误状态，内核运行时提示文字显示当前上传/下载速度（最多每 2 秒刷新一次）。
 
 ### 3. 各页面核心规格

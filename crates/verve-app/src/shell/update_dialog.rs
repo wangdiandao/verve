@@ -377,19 +377,18 @@ impl UpdateDialogView {
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(tokens.on_surface)
-                                        .child(
+                                    div().flex_1().min_w_0().child(
+                                        Text::body_medium(
                                             rust_i18n::t!(
                                                 "update_dialog.downloading_label",
                                                 name = asset_name
                                             )
                                             .into_owned(),
-                                        ),
+                                        )
+                                        .emphasized(true)
+                                        .truncate_to_container()
+                                        .color_override(tokens.on_surface),
+                                    ),
                                 )
                                 .child(
                                     div().flex_none().child(

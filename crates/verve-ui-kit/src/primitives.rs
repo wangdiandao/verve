@@ -42,6 +42,7 @@ pub fn segmented_group(group: impl IntoElement) -> Div {
         .flex()
         .flex_row()
         .flex_none()
+        .max_w_full()
         .items_center()
         .child(group)
 }

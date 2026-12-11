@@ -1,10 +1,9 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive UI primitives for Verve.
 //!
-//! Built on top of real `gpui-material 0.5.2` widgets, spring motion, and shape views,
+//! Built on top of real `gpui-material 0.5.3` widgets, spring motion, and shape views,
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
-use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
@@ -19,18 +18,17 @@ use gpui::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
-use gpui_material::foundation::{animate, current_material_theme, font_cache_revision};
+use gpui_material::foundation::{animate, current_material_theme};
 use gpui_material::theme::{
-    ColorRole, CornerShape, Density, Elevation, LogicalEdges, MaterialShape, MotionKind,
-    MotionSpec, MotionSpeed, TypeRole, Typography,
+    ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpec,
+    MotionSpeed, TypeRole,
 };
 use gpui_material::{
     ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonSegmentStyle,
-    ButtonVariant, Collapsible, ContentArrangement, ControlShapes, ControlSize, EmptyView, Icon,
-    LinearProgress, LoadingIndicator, MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape,
-    SemanticTone, SplitButton, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor,
-    ToolbarColors, ToolbarOrientation, ToolbarPlacement, ToolbarScrollBehavior, ToolbarScrollState,
-    Tooltip,
+    ButtonVariant, Collapsible, ControlShapes, ControlSize, EmptyView, Icon, LinearProgress,
+    LoadingIndicator, MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone,
+    SplitButton, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor, ToolbarColors,
+    ToolbarOrientation, ToolbarPlacement, ToolbarScrollBehavior, ToolbarScrollState, Tooltip,
 };
 
 use crate::primitives::segmented_group;
@@ -1325,99 +1323,8 @@ impl ModeButtonGroup {
     }
 }
 
-/// Connected `ButtonGroup` default horizontal gap (`2px` in `gpui-material 0.5.2`).
-const CONNECTED_GROUP_GAP_PX: f32 = 2.0;
-
-/// Extra horizontal headroom added around a shrink-wrapped `ButtonGroup` so physical-pixel
-/// rounding at fractional DPI scales (`125%`, `150%`, `175%`) never leaves `bounds.size.width`
-/// a subpixel narrower than `ButtonGroup`'s strict `required <= available` overflow check.
-const MODE_GROUP_SUBPIXEL_SLACK_PX: f32 = 2.0;
-
-struct ModeGroupWidthCache {
-    size: ControlSize,
-    density: Density,
-    rem_size: Pixels,
-    font_revision: u64,
-    typography: Typography,
-    items: Vec<(SharedString, bool)>,
-    slot_width: Pixels,
-}
-
-fn mode_group_slot_width(
-    id: &ElementId,
-    size: ControlSize,
-    options: &[ModeOption],
-    window: &mut Window,
-    cx: &mut App,
-) -> Pixels {
-    if options.is_empty() {
-        return px(0.0);
-    }
-
-    let theme = current_material_theme(window, cx);
-    let density = theme.layout.density;
-    let rem_size = window.rem_size();
-    let font_revision = font_cache_revision(cx);
-    let state = window.use_keyed_state((id.clone(), "mode-group-width-cache"), cx, |_, _| {
-        RefCell::<Option<ModeGroupWidthCache>>::new(None)
-    });
-
-    let mut slot = state.read(cx).borrow_mut();
-    let cache_valid = slot.as_ref().is_some_and(|cached| {
-        cached.size == size
-            && cached.density == density
-            && cached.rem_size == rem_size
-            && cached.font_revision == font_revision
-            && cached.typography == theme.typography
-            && cached.items.len() == options.len()
-            && cached
-                .items
-                .iter()
-                .zip(options)
-                .all(|((label, has_icon), opt)| {
-                    *label == opt.label && *has_icon == opt.icon.is_some()
-                })
-    });
-    if cache_valid {
-        return slot.as_ref().map_or(px(0.0), |cached| cached.slot_width);
-    }
-
-    let minimum = px(density.interactive_size(1.0));
-    let sum: Pixels = options
-        .iter()
-        .map(|opt| {
-            gpui_material::button_composition::group_label_width(
-                size,
-                opt.label.clone(),
-                None,
-                opt.icon.is_some(),
-                window,
-                cx,
-            )
-            .max(minimum)
-        })
-        .sum();
-    let required = sum + px(CONNECTED_GROUP_GAP_PX) * (options.len().saturating_sub(1) as f32);
-    let slot_width = px(f32::from(required).ceil() + MODE_GROUP_SUBPIXEL_SLACK_PX);
-
-    *slot = Some(ModeGroupWidthCache {
-        size,
-        density,
-        rem_size,
-        font_revision,
-        typography: theme.typography.clone(),
-        items: options
-            .iter()
-            .map(|opt| (opt.label.clone(), opt.icon.is_some()))
-            .collect(),
-        slot_width,
-    });
-    slot_width
-}
-
 impl RenderOnce for ModeButtonGroup {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let slot_width = mode_group_slot_width(&self.id, self.size, &self.options, window, cx);
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let items = self.options.into_iter().map(|opt| {
             let mut item = ButtonGroupItem::new(opt.id, opt.label).disabled(opt.disabled);
             if let Some(factory) = opt.icon {
@@ -1428,7 +1335,6 @@ impl RenderOnce for ModeButtonGroup {
 
         let mut group = ButtonGroup::connected(self.id, self.aria_label, items)
             .size(self.size)
-            .alignment(ContentArrangement::Center)
             .selection(ButtonGroupSelection::SingleRequired, [self.selected]);
 
         if let Some(handler) = self.on_change {
@@ -1450,10 +1356,8 @@ impl RenderOnce for ModeButtonGroup {
         div()
             .flex_none()
             .max_w_full()
-            .when_some(track_bg, |el, bg| {
-                el.py(px(4.0)).px(px(3.0)).rounded_full().bg(bg)
-            })
-            .child(segmented_group(group).w(slot_width).max_w_full())
+            .when_some(track_bg, |el, bg| el.p(px(4.0)).rounded_full().bg(bg))
+            .child(segmented_group(group))
     }
 }
 

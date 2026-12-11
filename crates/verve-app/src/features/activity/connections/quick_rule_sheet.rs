@@ -229,18 +229,17 @@ impl Render for QuickRuleSheet {
                                     }),
                                 ))
                                 .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .font_family(mono_font.clone())
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_selected {
-                                            tokens.on_primary_container
-                                        } else {
-                                            tokens.on_surface
-                                        })
-                                        .child(candidate.payload.clone()),
+                                    div().w_full().min_w_0().child(
+                                        Text::body_small(candidate.payload.clone())
+                                            .emphasized(true)
+                                            .font_family(mono_font.clone())
+                                            .truncate_to_container()
+                                            .color_override(if is_selected {
+                                                tokens.on_primary_container
+                                            } else {
+                                                tokens.on_surface
+                                            }),
+                                    ),
                                 ),
                         ),
                 );
