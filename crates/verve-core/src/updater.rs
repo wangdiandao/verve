@@ -34,6 +34,7 @@ const MAX_CHECKSUM_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_INSTALLER_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_UPDATE_USER_AGENT: &str = concat!("verve/", env!("CARGO_PKG_VERSION"));
+static PART_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Downloadable installer asset resolved from an upstream GitHub Release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,7 +468,11 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
 
             let expected_sha256 = self.resolve_expected_sha256(asset).await?;
             let final_path = dest_dir.join(&safe_name);
-            let part_path = dest_dir.join(format!("{safe_name}.part"));
+            let part_seq = PART_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let part_path = dest_dir.join(format!(
+                "{safe_name}.{}-{part_seq}.part",
+                std::process::id()
+            ));
 
             if cancel.is_cancelled() {
                 return Err(CoreError::UpdateCheck("update download cancelled".into()));
@@ -576,6 +581,11 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                 return Err(CoreError::UpdateCheck(format!(
                     "installer SHA-256 mismatch: expected {expected_sha256}, got {actual}"
                 )));
+            }
+
+            if cancel.is_cancelled() {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(CoreError::UpdateCheck("update download cancelled".into()));
             }
 
             if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {

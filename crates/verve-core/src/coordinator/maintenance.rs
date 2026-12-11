@@ -929,11 +929,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         };
 
-        if let Some(prev_cancel) = self.update_download_cancel.take() {
+        if let Some((_, prev_cancel)) = self.active_update_download.take() {
             prev_cancel.cancel();
         }
+        let download_id = self.next_update_download_id;
+        self.next_update_download_id = self.next_update_download_id.wrapping_add(1).max(1);
         let download_cancel = self.shutdown_token.child_token();
-        self.update_download_cancel = Some(download_cancel.clone());
+        self.active_update_download = Some((download_id, download_cancel.clone()));
 
         let total_hint = asset.size_bytes;
         self.snapshots.publish_runtime(|runtime| {
@@ -950,9 +952,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         tokio::spawn(async move {
             let progress_snapshots = Arc::clone(&snapshots);
+            let progress_cancel = download_cancel.clone();
             let on_progress = Arc::new(move |progress: UpdateProgress| {
+                if progress_cancel.is_cancelled() {
+                    return;
+                }
                 progress_snapshots.publish_runtime(|runtime| {
-                    if matches!(runtime.update.stage, UpdateStage::Downloading { .. }) {
+                    if !progress_cancel.is_cancelled()
+                        && matches!(runtime.update.stage, UpdateStage::Downloading { .. })
+                    {
                         runtime.update.stage = UpdateStage::Downloading {
                             downloaded_bytes: progress.downloaded_bytes,
                             total_bytes: progress.total_bytes,
@@ -966,6 +974,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .await;
             let cancelled = download_cancel.is_cancelled();
             let _ = internal_tx.send(InternalEvent::UpdateDownloaded {
+                download_id,
                 cancelled,
                 result,
                 reply,
@@ -975,7 +984,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Cancels any active installer download task and restores the update stage.
     pub(super) fn handle_cancel_update_download(&mut self) {
-        if let Some(token) = self.update_download_cancel.take() {
+        if let Some((_, token)) = self.active_update_download.take() {
             token.cancel();
         }
         self.snapshots.publish_runtime(|runtime| {
