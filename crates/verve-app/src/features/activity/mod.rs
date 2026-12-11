@@ -797,7 +797,7 @@ impl ActivityView {
                         );
                     }
                     Err(err) => {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 });
             })
@@ -828,7 +828,7 @@ impl ActivityView {
                         );
                     }
                     Err(err) => {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 });
             })
@@ -849,7 +849,7 @@ impl ActivityView {
                             commands.notify_error(err.to_string());
                         }
                     }
-                    Err(err) => commands.notify_error(err.to_string()),
+                    Err(err) => commands.notify_core_error(&err),
                 });
             })
             .detach();

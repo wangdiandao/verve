@@ -725,7 +725,7 @@ impl SettingsView {
                                 }
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.network.network_apply_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -779,7 +779,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.network.network_apply_error = Some(msg.clone());
                                 let committed = format_list_entries(
                                     &this.store.read(cx).settings().syncable.system_proxy_bypass,
@@ -883,7 +883,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.network.tun_apply_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -957,7 +957,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.network.tun_apply_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -991,7 +991,7 @@ impl SettingsView {
                     let _ = weak.update(cx, |this, cx| {
                         this.network.service_mode_toggling = false;
                         if let Err(err) = res {
-                            this.commands.notify_error(err.to_string());
+                            this.commands.notify_core_error(&err);
                         }
                         cx.notify();
                     });
@@ -1027,7 +1027,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1068,7 +1068,7 @@ impl SettingsView {
                                     .notify_info(rust_i18n::t!(toast_key).into_owned());
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1109,7 +1109,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();

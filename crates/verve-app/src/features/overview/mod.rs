@@ -370,7 +370,7 @@ impl OverviewView {
                         cx.notify();
                     });
                     if let Err(err) = result {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 });
             })
@@ -418,7 +418,7 @@ impl OverviewView {
                     let _ = weak.update(cx, |this, cx| {
                         this.kernel_power_busy = false;
                         if let Err(err) = res {
-                            this.commands.notify_error(err.to_string());
+                            this.commands.notify_core_error(&err);
                         }
                         cx.notify();
                     });
@@ -445,7 +445,7 @@ impl OverviewView {
                     let _ = weak.update(cx, |this, cx| {
                         this.kernel_restart_busy = false;
                         if let Err(err) = res {
-                            this.commands.notify_error(err.to_string());
+                            this.commands.notify_core_error(&err);
                         }
                         cx.notify();
                     });
@@ -482,7 +482,7 @@ impl OverviewView {
                     let _ = weak.update(cx, |this, cx| {
                         this.sysproxy_toggling = false;
                         if let Err(err) = res {
-                            this.commands.notify_error(err.to_string());
+                            this.commands.notify_core_error(&err);
                         }
                         cx.notify();
                     });
@@ -514,7 +514,7 @@ impl OverviewView {
                     let _ = weak.update(cx, |this, cx| {
                         this.tun_toggling = false;
                         if let Err(err) = res {
-                            this.commands.notify_error(err.to_string());
+                            this.commands.notify_core_error(&err);
                         }
                         cx.notify();
                     });
@@ -567,7 +567,7 @@ impl OverviewView {
                                 this.exit_ip_error = None;
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.exit_ip_error = Some(msg.clone());
                                 commands.notify_error(msg);
                             }

@@ -161,7 +161,7 @@ impl QuickRuleSheet {
                         shell.close_sheet(window, cx);
                     }
                     Err(err) => {
-                        let msg = err.to_string();
+                        let msg = crate::i18n::localize_core_error(&err);
                         commands.notify_error(msg.clone());
                         let _ = weak.update(cx, |this, cx| {
                             this.submitting = false;

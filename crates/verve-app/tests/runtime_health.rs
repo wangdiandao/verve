@@ -2,8 +2,8 @@
 //! database download.
 
 use verve_app::i18n::apply_locale;
-use verve_app::shell::window::resolve_health_indicator;
-use verve_core::{GeoDataState, KernelRecoveryState, RuntimeSlice};
+use verve_app::shell::window::{resolve_health_indicator, resolve_runtime_alert_message};
+use verve_core::{GeoDataState, KernelRecoveryState, RuntimeSlice, TunUnavailableReason};
 use verve_ui_kit::KernelHealthState;
 
 #[test]
@@ -81,5 +81,33 @@ fn health_indicator_reflects_recovery_and_geo_download() {
     assert_eq!(
         resolve_health_indicator(&RuntimeSlice::default()).0,
         KernelHealthState::Stopped
+    );
+
+    // Canonical TUN runtime errors localize dynamically across locales while raw diagnostics pass through.
+    let tun_fault = RuntimeSlice {
+        last_error: Some(TunUnavailableReason::InsufficientPrivileges.to_string()),
+        ..RuntimeSlice::default()
+    };
+    apply_locale("zh-CN");
+    assert!(
+        resolve_runtime_alert_message(&tun_fault)
+            .unwrap()
+            .contains("Verve 特权服务")
+    );
+    apply_locale("en-US");
+    assert!(
+        resolve_runtime_alert_message(&tun_fault)
+            .unwrap()
+            .contains("Verve Privileged Service")
+    );
+
+    let raw_fault = RuntimeSlice {
+        last_error: Some("Mihomo exited unexpectedly with code 1".into()),
+        ..RuntimeSlice::default()
+    };
+    apply_locale("zh-CN");
+    assert_eq!(
+        resolve_runtime_alert_message(&raw_fault).as_deref(),
+        Some("Mihomo exited unexpectedly with code 1")
     );
 }

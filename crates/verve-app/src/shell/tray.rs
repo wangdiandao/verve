@@ -487,7 +487,7 @@ impl TrayController {
                                 commands.notify_error(err);
                             }
                         }
-                        Err(err) => commands.notify_error(err.to_string()),
+                        Err(err) => commands.notify_core_error(&err),
                     },
                 )
                 .detach();

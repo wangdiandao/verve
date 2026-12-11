@@ -633,7 +633,7 @@ impl AppShell {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -674,7 +674,7 @@ impl AppShell {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1725,17 +1725,17 @@ pub fn resolve_runtime_alert_message(runtime: &RuntimeSlice) -> Option<String> {
         .filter(|s| !s.is_empty());
     if runtime.service_needs_repair {
         if let Some(err) = err {
-            return Some(err.to_owned());
+            return Some(crate::i18n::localize_runtime_error_message(err));
         }
         if let ServiceStatus::Unavailable { reason: Some(msg) } = &runtime.service_status {
             let trimmed = msg.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+                return Some(crate::i18n::localize_runtime_error_message(trimmed));
             }
         }
         return Some(rust_i18n::t!("shell.runtime_alert.service_repair_fallback").into_owned());
     }
-    err.map(str::to_owned)
+    err.map(crate::i18n::localize_runtime_error_message)
 }
 
 /// Resolves the tooltip text attached to the top-bar kernel status split button, including any

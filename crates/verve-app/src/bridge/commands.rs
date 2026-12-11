@@ -110,6 +110,11 @@ impl CommandDispatcher {
         publish_error(&self.error_tx, &self.toast_tx, message.into());
     }
 
+    /// Formats `err` for the active UI locale and emits an error toast notification.
+    pub fn notify_core_error(&self, err: &CoreError) {
+        self.notify_error(crate::i18n::localize_core_error(err));
+    }
+
     /// Returns a reference to the underlying [`CommandBus`].
     pub fn bus(&self) -> &CommandBus {
         &self.bus
@@ -1219,7 +1224,7 @@ impl CommandDispatcher {
         self.tokio.spawn(async move {
             if let Err(err) = fut.await {
                 tracing::warn!(command = label, error = %err, "coordinator command failed");
-                publish_error(&err_tx, &toast_tx, err.to_string());
+                publish_error(&err_tx, &toast_tx, crate::i18n::localize_core_error(&err));
             }
         });
     }

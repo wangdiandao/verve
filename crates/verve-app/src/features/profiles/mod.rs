@@ -282,7 +282,7 @@ impl ProfilesView {
                         cx.notify();
                     });
                     if let Err(err) = result {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 });
             })
@@ -400,10 +400,8 @@ impl ProfilesView {
                     });
                     match result {
                         Ok(Ok(_)) => {}
-                        Ok(Err(err)) => commands.notify_error(err.to_string()),
-                        Err(_) => {
-                            commands.notify_error(verve_core::CoreError::ChannelClosed.to_string())
-                        }
+                        Ok(Err(err)) => commands.notify_core_error(&err),
+                        Err(_) => commands.notify_core_error(&verve_core::CoreError::ChannelClosed),
                     }
                 });
             })
@@ -504,7 +502,7 @@ impl ProfilesView {
                             }
                         }
                         Err(err) => {
-                            commands.notify_error(err.to_string());
+                            commands.notify_core_error(&err);
                         }
                     }
                 });
@@ -682,7 +680,7 @@ impl ProfilesView {
                         }
                     }
                     Err(err) => {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 }
             })

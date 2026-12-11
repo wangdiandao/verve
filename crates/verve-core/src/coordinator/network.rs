@@ -735,7 +735,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         // Confirm the TUN device with the live kernel (start/reload paths above already waited
         // for it). If Mihomo could not create it, revert the intent so the switch, tray and next
         // start stay consistent, and surface an actionable error instead of a fake ON state.
-        if enabled && let Some(message) = self.verify_live_tun_state(false).await {
+        if enabled && let Some(reason) = self.verify_live_tun_state(false).await {
             self.syncable.tun_enabled = false;
             if let Some(active_id) = self.syncable.active_profile_id.clone()
                 && let Err(err) = self
@@ -753,7 +753,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             self.snapshots.publish_runtime(|runtime| {
                 runtime.tun_enabled = false;
-                runtime.last_error = Some(message.clone());
+                runtime.last_error = Some(reason.to_string());
             });
             self.snapshots.publish_settings(|settings| {
                 settings.syncable = self.syncable.clone();
@@ -761,7 +761,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     settings.local = self.local.clone();
                 }
             });
-            return Err(CoreError::TunUnavailable(message));
+            return Err(CoreError::TunUnavailable(reason));
         }
 
         // Optional CVR coexistence policy: turn off OS system proxy when enabling TUN (only once

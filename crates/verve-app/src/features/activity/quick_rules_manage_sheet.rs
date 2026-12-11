@@ -256,7 +256,7 @@ impl QuickRulesManageSheet {
                         });
                     }
                     Err(err) => {
-                        let msg = err.to_string();
+                        let msg = crate::i18n::localize_core_error(&err);
                         commands.notify_error(msg.clone());
                         let _ = weak.update(cx, |this, cx| {
                             this.adding = false;
@@ -311,7 +311,7 @@ impl QuickRulesManageSheet {
                         });
                     }
                     Err(err) => {
-                        let msg = err.to_string();
+                        let msg = crate::i18n::localize_core_error(&err);
                         commands.notify_error(msg.clone());
                         let _ = weak.update(cx, |this, cx| {
                             this.removing_rule = None;

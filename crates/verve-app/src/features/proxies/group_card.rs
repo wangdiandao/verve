@@ -442,7 +442,7 @@ impl ProxiesView {
                                     rust_i18n::t!("proxies.unfix_toast", group = group.as_str())
                                         .into_owned(),
                                 ),
-                                Err(err) => commands.notify_error(err.to_string()),
+                                Err(err) => commands.notify_core_error(&err),
                             }
                         })
                         .detach();

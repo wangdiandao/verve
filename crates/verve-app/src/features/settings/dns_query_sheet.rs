@@ -179,7 +179,7 @@ impl DnsQuerySheet {
                                 this.error_message = None;
                             }
                             Err(err) => {
-                                this.error_message = Some(err.to_string());
+                                this.error_message = Some(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();
@@ -216,7 +216,7 @@ impl DnsQuerySheet {
                                 this.commands.notify_error(
                                     rust_i18n::t!(
                                         "settings.dns.query.flush_fakeip_failed",
-                                        error = err.to_string()
+                                        error = crate::i18n::localize_core_error(&err)
                                     )
                                     .into_owned(),
                                 );
@@ -256,7 +256,7 @@ impl DnsQuerySheet {
                                 this.commands.notify_error(
                                     rust_i18n::t!(
                                         "settings.dns.query.flush_dns_failed",
-                                        error = err.to_string()
+                                        error = crate::i18n::localize_core_error(&err)
                                     )
                                     .into_owned(),
                                 );

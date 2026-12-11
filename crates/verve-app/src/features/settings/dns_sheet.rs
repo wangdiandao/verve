@@ -131,7 +131,7 @@ impl DnsYamlEditorSheet {
                                 this.error_message = Some(diag.to_string());
                             }
                             Err(err) => {
-                                this.error_message = Some(err.to_string());
+                                this.error_message = Some(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();
@@ -342,7 +342,7 @@ impl ActiveRuntimePreviewSheet {
                                 });
                             }
                             Err(err) => {
-                                this.empty_notice = Some(err.to_string());
+                                this.empty_notice = Some(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();

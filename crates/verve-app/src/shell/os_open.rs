@@ -9,7 +9,7 @@ use std::path::Path;
 pub(crate) fn open_path_or_url(target: &str) -> Result<(), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
-        return Err("target path or URL is empty".to_owned());
+        return Err(rust_i18n::t!("errors.sys.shell_open_empty").into_owned());
     }
 
     if trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("mailto:") {
@@ -21,18 +21,19 @@ pub(crate) fn open_path_or_url(target: &str) -> Result<(), String> {
 
 /// Opens a local file or directory path in the OS default editor/file manager.
 pub(crate) fn open_path(path: &Path) -> Result<(), String> {
-    verve_core::sys::open_path(path).map_err(|err| err.to_string())
+    verve_core::sys::open_path(path).map_err(|err| crate::i18n::localize_sys_error(&err))
 }
 
 /// Opens a validated external URL (`http://`, `https://`, or `mailto:`) in the OS default browser.
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
-    verve_core::sys::open_url(url).map_err(|err| err.to_string())
+    verve_core::sys::open_url(url).map_err(|err| crate::i18n::localize_sys_error(&err))
 }
 
 /// Reveals `path` in the OS file manager (selecting the file when supported).
 #[allow(dead_code)]
 pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
-    verve_core::sys::reveal_in_file_manager(path).map_err(|err| err.to_string())
+    verve_core::sys::reveal_in_file_manager(path)
+        .map_err(|err| crate::i18n::localize_sys_error(&err))
 }
 
 #[cfg(test)]
