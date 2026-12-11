@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.5.2 - 2026-12-11
+
 ### Core & Kernel
 
 - Fixed an update-download re-entrancy race where a cancelled installer download finishing after a newer download had started could clear the newer download's cancellation token, reset `UpdateStage` back to `Available` (stalling progress updates), overwrite progress with stale byte counts, or collide on a shared `.part` staging filename.
@@ -18,6 +20,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Added a machine-local **Interface Density** (`Compact` / `Standard` / `Comfortable`) selector under **Settings → General → Appearance**, persisted in `local.toml` (`ui_density`) and applied immediately across both `gpui-material` controls (`MaterialTheme::density`) and `verve-ui-kit` container spacing (`PageCanvas`, `SegmentedRow`, `HeroTogglePill`, and `SheetBody`).
 - Clarified the Overview kernel supervision status pill labels (`Direct Mode` / `Direct (Service Ready)` → `User Mode` / `Service Ready`, `直连模式` / `直连（服务就绪）` → `普通模式` / `服务就绪`) so they no longer collide with the Direct proxy routing mode.
 - Hid the redundant **Service Version** pill in **Settings → Network & Takeover** when the installed `verve-service` matches the current app version, surfacing it (and displaying both versions in the repair banner) only on version mismatch.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.5.1...v0.5.2
 
 ## 0.5.1 - 2026-12-09
 
