@@ -47,7 +47,10 @@ pub use instance::{
     ActivationListener, SingleInstanceGuard, default_activation_endpoint,
     extract_deep_link_from_args, notify_primary_instance, notify_primary_instance_with_url,
 };
-pub use netinfo::{NetworkInterfaceSummary, collect_network_interfaces, flush_dns_cache};
+pub use netinfo::{
+    NetworkInterfaceSummary, TcpPortUsage, collect_network_interfaces, flush_dns_cache,
+    inspect_tcp_port_usage,
+};
 pub use power_net::PowerNetMonitor;
 pub use shell_open::{
     OsShellOpener, ShellOpener, launch_installer, open_path, open_url, reveal_in_file_manager,

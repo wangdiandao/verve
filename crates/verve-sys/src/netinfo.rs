@@ -5,9 +5,23 @@
 //!
 //! Hardware MAC addresses, raw adapter GUIDs, and DNS suffixes are intentionally omitted.
 
+#[cfg(any(windows, test))]
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use serde::{Deserialize, Serialize};
 
 use crate::SysError;
+
+/// Summary of live OS TCP table entries overlapping a candidate local bind port.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpPortUsage {
+    /// Whether at least one active TCP `LISTEN` socket overlaps the candidate address and port.
+    pub has_listener: bool,
+    /// Number of non-listening closing/draining TCP endpoints (`TIME_WAIT`, `FIN_WAIT_1`,
+    /// `FIN_WAIT_2`, `CLOSE_WAIT`, `CLOSING`, `LAST_ACK`, `DELETE_TCB`) overlapping the
+    /// candidate local address and port.
+    pub residual_closing_count: usize,
+}
 
 /// Sanitized summary of a local network interface suitable for diagnostic bundles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +59,37 @@ pub fn collect_network_interfaces() -> Vec<NetworkInterfaceSummary> {
 /// - **Linux**: best-effort `resolvectl flush-caches` (falling back to `systemd-resolve --flush-caches`).
 pub fn flush_dns_cache() -> Result<(), SysError> {
     crate::platform::netinfo::flush_dns_cache()
+}
+
+/// Inspects the OS TCP table for active listeners and residual closing connections overlapping
+/// `port` (with loopback-only vs wildcard semantics determined by `allow_lan`).
+///
+/// - **Windows**: queries `GetExtendedTcpTable` (`AF_INET` and `AF_INET6`) in-process without
+///   spawning shell utilities.
+/// - **macOS / Linux**: returns `Ok(None)` because Unix `bind` does not raise cross-account
+///   `WSAEACCES` on residual `TIME_WAIT` / `FIN_WAIT_2` sockets.
+pub fn inspect_tcp_port_usage(
+    port: u16,
+    allow_lan: bool,
+) -> Result<Option<TcpPortUsage>, SysError> {
+    crate::platform::netinfo::inspect_tcp_port_usage(port, allow_lan)
+}
+
+/// Returns `true` when an IPv4 local address overlaps a bind target on `127.0.0.1` (`!allow_lan`)
+/// or `0.0.0.0` (`allow_lan`).
+#[cfg(any(windows, test))]
+pub(crate) fn ipv4_overlaps_bind_target(addr: Ipv4Addr, allow_lan: bool) -> bool {
+    allow_lan || addr.is_unspecified() || addr == Ipv4Addr::LOCALHOST
+}
+
+/// Returns `true` when an IPv6 local address can overlap an IPv4 bind target via dual-stack
+/// wildcard (`::`) or IPv4-mapped IPv6 (`::ffff:a.b.c.d`) sockets.
+#[cfg(any(windows, test))]
+pub(crate) fn ipv6_overlaps_ipv4_bind_target(addr: Ipv6Addr, allow_lan: bool) -> bool {
+    addr.is_unspecified()
+        || addr
+            .to_ipv4_mapped()
+            .is_some_and(|v4| ipv4_overlaps_bind_target(v4, allow_lan))
 }
 
 /// Sanitizes an OS-supplied adapter label by trimming whitespace, collapsing control characters,
@@ -284,5 +329,106 @@ mod tests {
     #[test]
     fn flush_dns_cache_smoke_test_succeeds() {
         flush_dns_cache().expect("OS DNS cache flush should succeed");
+    }
+
+    #[test]
+    fn bind_target_overlap_matches_loopback_wildcard_and_ipv4_mapped_addresses() {
+        assert!(ipv4_overlaps_bind_target(Ipv4Addr::LOCALHOST, false));
+        assert!(ipv4_overlaps_bind_target(Ipv4Addr::UNSPECIFIED, false));
+        assert!(!ipv4_overlaps_bind_target(
+            Ipv4Addr::new(192, 168, 1, 10),
+            false
+        ));
+        assert!(ipv4_overlaps_bind_target(
+            Ipv4Addr::new(192, 168, 1, 10),
+            true
+        ));
+
+        assert!(ipv6_overlaps_ipv4_bind_target(Ipv6Addr::UNSPECIFIED, false));
+        assert!(!ipv6_overlaps_ipv4_bind_target(Ipv6Addr::LOCALHOST, false));
+        assert!(!ipv6_overlaps_ipv4_bind_target(Ipv6Addr::LOCALHOST, true));
+        assert!(ipv6_overlaps_ipv4_bind_target(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            false
+        ));
+        assert!(!ipv6_overlaps_ipv4_bind_target(
+            Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped(),
+            false
+        ));
+        assert!(ipv6_overlaps_ipv4_bind_target(
+            Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped(),
+            true
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_tcp_port_usage_detects_active_listeners_and_free_ports() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let while_bound = inspect_tcp_port_usage(port, false)
+            .expect("inspect tcp table")
+            .expect("windows returns Some(TcpPortUsage)");
+        assert!(
+            while_bound.has_listener,
+            "active loopback listener on {port} must be detected: {while_bound:?}"
+        );
+
+        let while_bound_lan = inspect_tcp_port_usage(port, true)
+            .expect("inspect tcp table")
+            .expect("windows returns Some(TcpPortUsage)");
+        assert!(
+            while_bound_lan.has_listener,
+            "loopback listener on {port} must also conflict with wildcard bind: {while_bound_lan:?}"
+        );
+
+        drop(listener);
+
+        let after_drop = inspect_tcp_port_usage(port, false)
+            .expect("inspect tcp table")
+            .expect("windows returns Some(TcpPortUsage)");
+        assert!(
+            !after_drop.has_listener,
+            "dropped listener on {port} must no longer report active LISTEN: {after_drop:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_tcp_port_usage_detects_residual_time_wait_after_active_close() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect loopback");
+        let (mut server, _) = listener.accept().expect("accept loopback");
+
+        client.write_all(b"ping").expect("write");
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).expect("read");
+
+        // Server initiates active close first so the local port enters TIME_WAIT on Windows.
+        drop(server);
+        drop(listener);
+        let mut eof_buf = [0u8; 1];
+        let _ = client.read(&mut eof_buf);
+        drop(client);
+
+        let usage = inspect_tcp_port_usage(port, false)
+            .expect("inspect tcp table")
+            .expect("windows returns Some(TcpPortUsage)");
+        assert!(
+            !usage.has_listener,
+            "stopped listener must not report LISTEN: {usage:?}"
+        );
+        assert!(
+            usage.residual_closing_count >= 1,
+            "actively closed loopback server connection on {port} should leave TIME_WAIT/closing state: {usage:?}"
+        );
     }
 }
