@@ -957,7 +957,13 @@ impl RuleProvidersSheet {
                     );
                     commands.notify_core_error(&err);
                 }
-                Err(_) => {
+                Err(join_err) => {
+                    tracing::error!(
+                        command = "update_all_providers",
+                        is_panic = join_err.is_panic(),
+                        error = %join_err,
+                        "coordinator command task failed"
+                    );
                     commands.notify_core_error(&CoreError::ChannelClosed);
                 }
             }
@@ -1000,7 +1006,13 @@ impl RuleProvidersSheet {
                     );
                     commands.notify_core_error(&err);
                 }
-                Err(_) => {
+                Err(join_err) => {
+                    tracing::error!(
+                        command = "update_provider",
+                        is_panic = join_err.is_panic(),
+                        error = %join_err,
+                        "coordinator command task failed"
+                    );
                     commands.notify_core_error(&CoreError::ChannelClosed);
                 }
             }

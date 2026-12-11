@@ -737,7 +737,7 @@ fn parse_json_datetime_unix_secs(val: &JsonValue) -> Option<i64> {
 /// timestamps, or `"YYYY-MM-DD"` date strings (used for `expire`) into Unix seconds.
 fn parse_dart_datetime_or_date_unix_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || !s.is_ascii() {
         return None;
     }
     if let Ok(n) = s.parse::<i64>() {
@@ -869,6 +869,15 @@ mod tests {
             Some(1_735_734_645)
         );
         assert_eq!(parse_dart_datetime_or_date_unix_secs("not-a-date"), None);
+        assert_eq!(parse_dart_datetime_or_date_unix_secs("2026-01-中"), None);
+        assert_eq!(
+            parse_dart_datetime_or_date_unix_secs("2026-01-02 12:34:中"),
+            None
+        );
+        assert_eq!(
+            parse_dart_datetime_or_date_unix_secs("2026-01-02 12:34:56+🚀"),
+            None
+        );
     }
 
     #[test]

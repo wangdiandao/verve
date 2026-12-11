@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Core & Kernel
 
+- Fixed remote subscription import and refresh failing with `coordinator command channel closed` when the server returns a non-ASCII (e.g., Chinese) `Content-Disposition` filename or URL path segment without a `.yaml`/`.yml` extension: `strip_yaml_extension` now matches ASCII suffixes on raw bytes before slicing, preventing mid-codepoint UTF-8 slicing panics. Fixed the same class of non-ASCII UTF-8 byte-slicing panics across YAML/JS editor auto-completion (`verve-editor`), Clash Mi / FlClash migration timestamp parsing, Mihomo RFC 3339 timestamp parsing, update dialog ISO date formatting, and WebDAV snapshot checksum prefixes, and logged `JoinError` / remote-import failures in the desktop UI.
 - Fixed false-positive `mixed_port ... unavailable or already in use (os error 10013 / WSAEACCES)` failures when quickly reopening Verve or restarting/switching ports in Windows Service Mode: `precheck_mixed_port_available` now inspects the live IPv4/IPv6 Windows TCP table (`GetExtendedTcpTable`) on service-mode `WSAEACCES` errors so lingering `SYSTEM`-owned `TIME_WAIT` / `FIN_WAIT_2` connections from the just-stopped kernel no longer block startup, while active `LISTEN` conflicts and Windows excluded port ranges continue to be rejected.
 
 ### UI & UX

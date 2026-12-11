@@ -733,13 +733,14 @@ fn infer_name_from_url(url: &str) -> Option<String> {
 
 fn strip_yaml_extension(name: &str) -> &str {
     let trimmed = name.trim();
-    if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(".yaml") {
-        trimmed[..trimmed.len() - 5].trim()
-    } else if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".yml") {
-        trimmed[..trimmed.len() - 4].trim()
-    } else {
-        trimmed
+    for suffix in [".yaml", ".yml"] {
+        if let Some(prefix_len) = trimmed.len().checked_sub(suffix.len())
+            && trimmed.as_bytes()[prefix_len..].eq_ignore_ascii_case(suffix.as_bytes())
+        {
+            return trimmed[..prefix_len].trim();
+        }
     }
+    trimmed
 }
 
 /// Validates that `raw_yaml` is non-empty and parses as a YAML mapping document.
@@ -1063,6 +1064,39 @@ mod tests {
     }
 
     #[test]
+    fn infers_non_ascii_profile_names_without_yaml_extension_without_panicking() {
+        assert_eq!(strip_yaml_extension("机场"), "机场");
+        assert_eq!(strip_yaml_extension("我的机场节点"), "我的机场节点");
+        assert_eq!(strip_yaml_extension("中.yml"), "中");
+        assert_eq!(strip_yaml_extension("节点🚀.YAML"), "节点🚀");
+        assert_eq!(strip_yaml_extension("节点🚀"), "节点🚀");
+        assert_eq!(
+            infer_profile_name(
+                "https://sub.example.com/get",
+                None,
+                Some("attachment; filename*=UTF-8''%E6%9C%BA%E5%9C%BA")
+            ),
+            Some("机场".into())
+        );
+        assert_eq!(
+            infer_profile_name(
+                "https://sub.example.com/get",
+                None,
+                Some("attachment; filename=\"我的机场\"")
+            ),
+            Some("我的机场".into())
+        );
+        assert_eq!(
+            infer_profile_name(
+                "https://sub.example.com/sub/%E6%9C%BA%E5%9C%BA%E8%AE%A2%E9%98%85?token=abc",
+                None,
+                None
+            ),
+            Some("机场订阅".into())
+        );
+    }
+
+    #[test]
     fn detects_share_link_base64_and_html_bodies_with_actionable_errors() {
         let links = "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388#node\nvmess://eyJ2IjoiMiJ9\n";
         assert_eq!(
@@ -1182,6 +1216,20 @@ mod tests {
             details.web_page_url.as_deref(),
             Some("https://panel.example/user")
         );
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_handles_non_ascii_content_disposition_without_yaml_extension() {
+        let head =
+            b"content-disposition: attachment; filename*=UTF-8''%E6%9C%BA%E5%9C%BA\r\n".to_vec();
+        let (url, server) = serve_once(head, "proxies: []\nrules: []\n").await;
+
+        let details = ReqwestSubscriptionFetcher::new()
+            .fetch_detailed_with_options(&url, &FetchOptions::default())
+            .await
+            .expect("non-ASCII filename without .yaml extension must succeed");
+        let _ = server.await;
+        assert_eq!(details.subscription.suggested_name.as_deref(), Some("机场"));
     }
 
     #[tokio::test]

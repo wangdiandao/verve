@@ -825,7 +825,11 @@ fn clean_inline_markdown(text: &str) -> String {
 
 fn format_iso_date(iso: &str) -> Option<String> {
     let trimmed = iso.trim();
-    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+    if trimmed.len() >= 10
+        && trimmed.as_bytes()[..10].is_ascii()
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+    {
         Some(trimmed[..10].to_owned())
     } else if !trimmed.is_empty() {
         Some(trimmed.to_owned())
@@ -856,6 +860,8 @@ mod tests {
             format_iso_date("2026-12-01T15:30:00Z").as_deref(),
             Some("2026-12-01")
         );
+        assert_eq!(format_iso_date("2026-01-中").as_deref(), Some("2026-01-中"));
+        assert_eq!(format_iso_date("2026-01-1é").as_deref(), Some("2026-01-1é"));
     }
 
     #[test]

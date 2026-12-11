@@ -7,6 +7,7 @@ use lsp_types::{
     TextEdit,
 };
 use ropey::LineType;
+use sum_tree::Bias;
 
 use crate::language::EditorLanguage;
 
@@ -577,7 +578,7 @@ impl MihomoCompletionProvider {
 
     /// Computes context-aware, prefix-filtered completion items for `text` at byte `offset`.
     pub fn complete_at(&self, text: &Rope, offset: usize) -> Vec<CompletionItem> {
-        let offset = offset.min(text.len());
+        let offset = text.clip_offset(offset.min(text.len()), Bias::Left);
         match self.language {
             EditorLanguage::Yaml => complete_yaml(text, offset),
             EditorLanguage::JavaScript => complete_javascript(text, offset),
@@ -669,8 +670,9 @@ fn complete_yaml(text: &Rope, offset: usize) -> Vec<CompletionItem> {
     let indent = leading_spaces(&line_prefix);
 
     let token_start_in_line = line_prefix
-        .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ',')))
-        .map_or(0, |idx| idx + 1);
+        .char_indices()
+        .rfind(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ',')))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let prefix = &line_prefix[token_start_in_line..];
     let before_token = line_prefix[..token_start_in_line].trim_end();
     let replace_start = line_start + token_start_in_line;
@@ -715,10 +717,11 @@ fn complete_javascript(text: &Rope, offset: usize) -> Vec<CompletionItem> {
     let line_prefix = text.slice(line_start..offset).to_string();
 
     let token_start_in_line = line_prefix
-        .rfind(|ch: char| {
+        .char_indices()
+        .rfind(|&(_, ch)| {
             !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '[' | '\'' | '-' | ']'))
         })
-        .map_or(0, |idx| idx + 1);
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
     let prefix = &line_prefix[token_start_in_line..];
     let replace_start = line_start + token_start_in_line;
 
@@ -895,5 +898,22 @@ mod tests {
                 .iter()
                 .any(|item| item.label == "function main(config, profileName)")
         );
+    }
+
+    #[test]
+    fn completions_handle_non_ascii_prefixes_and_mid_char_offsets_without_panicking() {
+        let yaml_provider = MihomoCompletionProvider::new(EditorLanguage::Yaml);
+        let yaml_rope = Rope::from_str("name: 机场m");
+        let items = yaml_provider.complete_at(&yaml_rope, yaml_rope.len());
+        assert!(items.iter().any(|item| item.label == "mixed-port"));
+        // Mid-character byte offset inside '机' (bytes 6..9) must clip safely.
+        let _ = yaml_provider.complete_at(&yaml_rope, 7);
+
+        let js_provider = MihomoCompletionProvider::new(EditorLanguage::JavaScript);
+        let js_rope = Rope::from_str("// 注释🚀config.r");
+        let items = js_provider.complete_at(&js_rope, js_rope.len());
+        assert!(items.iter().any(|item| item.label == "config.rules"));
+        // Mid-character byte offset inside '🚀' must clip safely.
+        let _ = js_provider.complete_at(&js_rope, 10);
     }
 }

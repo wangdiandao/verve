@@ -1373,7 +1373,7 @@ fn normalize_unix_secs(n: i64) -> i64 {
 
 fn parse_datetime_unix_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || !s.is_ascii() {
         return None;
     }
     if let Ok(n) = s.parse::<i64>() {
@@ -1523,5 +1523,8 @@ mod tests {
             parse_datetime_unix_secs("2025-01-01T08:00:00.123+08:00"),
             Some(1_735_689_600)
         );
+        assert_eq!(parse_datetime_unix_secs("2026-01-中"), None);
+        assert_eq!(parse_datetime_unix_secs("2026-01-02 12:34:中"), None);
+        assert_eq!(parse_datetime_unix_secs("2026-01-02 12:34:56+🚀"), None);
     }
 }

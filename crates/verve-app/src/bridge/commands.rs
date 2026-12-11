@@ -1202,10 +1202,14 @@ impl CommandDispatcher {
         T: Send + 'static,
         F: Future<Output = Result<T, CoreError>> + Send + 'static,
     {
-        self.tokio
-            .spawn(fut)
-            .await
-            .map_err(|_| CoreError::ChannelClosed)?
+        self.tokio.spawn(fut).await.map_err(|err| {
+            tracing::error!(
+                is_panic = err.is_panic(),
+                error = %err,
+                "coordinator command task failed"
+            );
+            CoreError::ChannelClosed
+        })?
     }
 
     fn spawn_unit<F>(&self, label: &'static str, fut: F)
