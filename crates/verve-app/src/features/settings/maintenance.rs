@@ -888,7 +888,7 @@ impl SettingsView {
                             let _ = cx.update(|_, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.maintenance.local_backup_busy = false;
-                                    this.commands.notify_error(err.to_string());
+                                    this.commands.notify_core_error(&err);
                                     cx.notify();
                                 });
                             });
@@ -921,7 +921,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1021,7 +1021,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1121,7 +1121,7 @@ impl SettingsView {
                     Ok(()) => {
                         commands.notify_info(rust_i18n::t!("settings.saved_toast").into_owned())
                     }
-                    Err(err) => commands.notify_error(err.to_string()),
+                    Err(err) => commands.notify_core_error(&err),
                 }
             })
             .detach();
@@ -1166,7 +1166,7 @@ impl SettingsView {
                             }
                             Err(err) => {
                                 this.maintenance.webdav_test_state =
-                                    WebDavTestState::Failed(err.to_string());
+                                    WebDavTestState::Failed(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();
@@ -1198,7 +1198,7 @@ impl SettingsView {
                     let _ = cx.update(|_, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.maintenance.webdav_backing_up = false;
-                            this.commands.notify_error(err.to_string());
+                            this.commands.notify_core_error(&err);
                             cx.notify();
                         });
                     });
@@ -1223,7 +1223,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1272,7 +1272,7 @@ impl SettingsView {
                         commands.notify_info(rust_i18n::t!("settings.saved_toast").into_owned());
                     }
                     Err(err) => {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 }
             })
@@ -1295,7 +1295,7 @@ impl SettingsView {
                         );
                     }
                     Err(err) => {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 }
             })
@@ -1330,7 +1330,7 @@ impl SettingsView {
                         }
                     }
                     Err(err) => {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 }
             })
@@ -1393,7 +1393,7 @@ impl SettingsView {
                                 .into_owned(),
                             );
                         }
-                        Err(err) => commands.notify_error(err.to_string()),
+                        Err(err) => commands.notify_core_error(&err),
                     }
                 });
             })
@@ -1434,7 +1434,7 @@ impl SettingsView {
                                 .into_owned(),
                             );
                         }
-                        Err(err) => commands.notify_error(err.to_string()),
+                        Err(err) => commands.notify_core_error(&err),
                     }
                 });
             })
@@ -1476,7 +1476,7 @@ impl SettingsView {
                                 }
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1539,7 +1539,7 @@ impl SettingsView {
                             cx.notify();
                         }
                         Err(err) => {
-                            this.commands.notify_error(err.to_string());
+                            this.commands.notify_core_error(&err);
                         }
                     });
                 });

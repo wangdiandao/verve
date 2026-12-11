@@ -498,7 +498,7 @@ impl SettingsView {
                     Ok(()) => {
                         commands.notify_info(rust_i18n::t!("settings.saved_toast").into_owned())
                     }
-                    Err(err) => commands.notify_error(err.to_string()),
+                    Err(err) => commands.notify_core_error(&err),
                 }
             })
             .detach();
@@ -679,7 +679,7 @@ impl SettingsView {
         };
 
         if let Err(err) = cfg.normalize_and_validate() {
-            self.general.hotkeys_form_error = Some(err.to_string());
+            self.general.hotkeys_form_error = Some(crate::i18n::localize_config_error(&err));
             cx.notify();
             return false;
         }
@@ -725,7 +725,7 @@ impl SettingsView {
                                 }
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.general.hotkeys_form_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -774,7 +774,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.general.hotkeys_form_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }

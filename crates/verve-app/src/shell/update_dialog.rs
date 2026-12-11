@@ -222,7 +222,7 @@ impl UpdateDialogView {
                             }
                         }
                         Err(err) => {
-                            commands.notify_error(err.to_string());
+                            commands.notify_core_error(&err);
                         }
                     }
                 });

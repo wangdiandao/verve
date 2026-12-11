@@ -512,7 +512,7 @@ impl ProfileMetaSheet {
                     Err(err) => {
                         let _ = weak.update(cx, |this, cx| {
                             this.saving = false;
-                            this.error_message = Some(err.to_string());
+                            this.error_message = Some(crate::i18n::localize_core_error(&err));
                             cx.notify();
                         });
                     }

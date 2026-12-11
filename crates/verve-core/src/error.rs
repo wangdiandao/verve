@@ -1,11 +1,61 @@
 //! Domain errors emitted by [`crate::AppCoordinator`] and [`crate::CommandBus`].
 
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use verve_compiler::CompileDiagnostic;
 use verve_config::ConfigError;
 use verve_kernel::KernelError;
 use verve_sync::SyncError;
 use verve_sys::SysError;
+
+/// Common prefix of the canonical English error emitted when TUN is requested but not up.
+pub const TUN_UNAVAILABLE_PREFIX: &str =
+    "TUN mode is enabled but Mihomo could not create the TUN device";
+
+/// Actionable reason why Mihomo failed to bring up the TUN virtual interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunUnavailableReason {
+    /// Neither the privileged `verve-service` daemon nor process elevation is active.
+    InsufficientPrivileges,
+    /// Process or service has privileges, yet Mihomo still failed to create the TUN device
+    /// (for example due to a conflicting VPN adapter or driver).
+    DeviceCreationFailed,
+}
+
+impl TunUnavailableReason {
+    /// Returns the canonical English diagnostic message for logs and headless snapshots.
+    pub const fn as_message(self) -> &'static str {
+        match self {
+            Self::InsufficientPrivileges => {
+                "TUN mode is enabled but Mihomo could not create the TUN device: it requires the Verve Privileged Service (install it in Settings) or running Verve with administrator/root privileges"
+            }
+            Self::DeviceCreationFailed => {
+                "TUN mode is enabled but Mihomo could not create the TUN device; check the kernel log for the TUN error (for example a conflicting TUN adapter, VPN, or driver)"
+            }
+        }
+    }
+
+    /// Recognizes a canonical [`TunUnavailableReason`] message stored in `RuntimeSlice::last_error`.
+    pub fn parse_message(message: &str) -> Option<Self> {
+        let trimmed = message.trim();
+        if trimmed == Self::InsufficientPrivileges.as_message() {
+            Some(Self::InsufficientPrivileges)
+        } else if trimmed == Self::DeviceCreationFailed.as_message() {
+            Some(Self::DeviceCreationFailed)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for TunUnavailableReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_message())
+    }
+}
 
 /// Errors produced by core orchestration, configuration compilation, and kernel control.
 #[derive(Debug, Error)]
@@ -69,9 +119,34 @@ pub enum CoreError {
     /// TUN mode was requested but the running kernel reports that its TUN device is not up
     /// (for example missing privileges or a conflicting TUN adapter).
     #[error("{0}")]
-    TunUnavailable(String),
+    TunUnavailable(TunUnavailableReason),
 
     /// Coordinator command channel or reply channel closed before completing the request.
     #[error("coordinator command channel closed")]
     ChannelClosed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_unavailable_reason_messages_round_trip() {
+        for reason in [
+            TunUnavailableReason::InsufficientPrivileges,
+            TunUnavailableReason::DeviceCreationFailed,
+        ] {
+            let text = reason.to_string();
+            assert!(text.starts_with(TUN_UNAVAILABLE_PREFIX));
+            assert_eq!(TunUnavailableReason::parse_message(&text), Some(reason));
+            assert_eq!(
+                TunUnavailableReason::parse_message(&format!("  {text}\n")),
+                Some(reason)
+            );
+        }
+        assert_eq!(
+            TunUnavailableReason::parse_message("Mihomo exited unexpectedly with code 1"),
+            None
+        );
+    }
 }

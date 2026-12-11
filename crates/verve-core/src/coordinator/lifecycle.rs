@@ -17,7 +17,7 @@ use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 use crate::coordinator::apply::{ApplyPlan, patch_touches_tun, plan_config_apply};
 use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
-use crate::error::CoreError;
+use crate::error::{CoreError, TUN_UNAVAILABLE_PREFIX, TunUnavailableReason};
 use crate::service_ipc::ServiceErrorKind;
 use crate::snapshot::{KernelRecoveryState, ServiceStatus};
 
@@ -39,10 +39,6 @@ const TUN_START_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Per-request timeout for live TUN state probes (`GET /configs`).
 const TUN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Common prefix of the actionable error published when TUN is requested but not actually up.
-pub(super) const TUN_UNAVAILABLE_PREFIX: &str =
-    "TUN mode is enabled but Mihomo could not create the TUN device";
 
 /// Hard total deadline for OS session-ending (logoff/shutdown) cleanup so Windows never kills the
 /// process before OS System Proxy is restored.
@@ -977,7 +973,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ///
     /// Probe failures (controller unreachable) keep the previously published value, except when
     /// waiting after a fresh start where the configured intent is published as a fallback.
-    pub(super) async fn verify_live_tun_state(&mut self, wait_for_device: bool) -> Option<String> {
+    pub(super) async fn verify_live_tun_state(
+        &mut self,
+        wait_for_device: bool,
+    ) -> Option<TunUnavailableReason> {
         let requested = self.syncable.tun_enabled
             && self.kernel_expected_running
             && self.supervisor.is_running();
@@ -1021,10 +1020,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return None;
         }
 
-        let message = self.tun_unavailable_message();
-        tracing::warn!(detail = %message, "kernel reports the TUN device is not up");
-        self.publish_tun_truth(false, Some(message.clone()));
-        Some(message)
+        let reason = self.tun_unavailable_reason();
+        let message = reason.to_string();
+        tracing::warn!(reason = ?reason, detail = %message, "kernel reports the TUN device is not up");
+        self.publish_tun_truth(false, Some(message));
+        Some(reason)
     }
 
     /// Publishes `tun_enabled = live` only when something changed, attaching `error` as
@@ -1052,18 +1052,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Builds an actionable explanation for a TUN device that Mihomo failed to create.
-    pub(super) fn tun_unavailable_message(&self) -> String {
+    /// Classifies why Mihomo failed to create the TUN device.
+    pub(super) fn tun_unavailable_reason(&self) -> TunUnavailableReason {
         let privileged = matches!(self.supervisor, KernelSupervisor::Service(_))
             || verve_sys::is_process_elevated();
         if privileged {
-            format!(
-                "{TUN_UNAVAILABLE_PREFIX}; check the kernel log for the TUN error (for example a conflicting TUN adapter, VPN, or driver)"
-            )
+            TunUnavailableReason::DeviceCreationFailed
         } else {
-            format!(
-                "{TUN_UNAVAILABLE_PREFIX}: it requires the Verve Privileged Service (install it in Settings) or running Verve with administrator/root privileges"
-            )
+            TunUnavailableReason::InsufficientPrivileges
         }
     }
 

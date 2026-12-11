@@ -551,7 +551,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.kernel.binary_path_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -596,7 +596,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.kernel.binary_path_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -857,7 +857,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.kernel.kernel_apply_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -931,7 +931,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.kernel.dns_apply_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -1033,7 +1033,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.kernel.dns_apply_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }
@@ -1081,7 +1081,7 @@ impl SettingsView {
                                     .notify_info(rust_i18n::t!(toast_key).into_owned());
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1116,7 +1116,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1200,7 +1200,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                this.commands.notify_error(err.to_string());
+                                this.commands.notify_core_error(&err);
                             }
                         }
                         cx.notify();
@@ -1341,7 +1341,7 @@ impl SettingsView {
         };
 
         if let Err(err) = cfg.normalize_and_validate() {
-            self.kernel.ext_ctrl_error = Some(err.to_string());
+            self.kernel.ext_ctrl_error = Some(crate::i18n::localize_config_error(&err));
             cx.notify();
             return false;
         }
@@ -1374,7 +1374,7 @@ impl SettingsView {
                                 );
                             }
                             Err(err) => {
-                                let msg = err.to_string();
+                                let msg = crate::i18n::localize_core_error(&err);
                                 this.kernel.ext_ctrl_error = Some(msg.clone());
                                 this.commands.notify_error(msg);
                             }

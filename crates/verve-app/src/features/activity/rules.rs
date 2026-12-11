@@ -955,10 +955,10 @@ impl RuleProvidersSheet {
                         error = %err,
                         "coordinator command failed"
                     );
-                    commands.notify_error(err.to_string());
+                    commands.notify_core_error(&err);
                 }
                 Err(_) => {
-                    commands.notify_error(CoreError::ChannelClosed.to_string());
+                    commands.notify_core_error(&CoreError::ChannelClosed);
                 }
             }
             let _ = this.update(cx, |this, cx| {
@@ -998,10 +998,10 @@ impl RuleProvidersSheet {
                         error = %err,
                         "coordinator command failed"
                     );
-                    commands.notify_error(err.to_string());
+                    commands.notify_core_error(&err);
                 }
                 Err(_) => {
-                    commands.notify_error(CoreError::ChannelClosed.to_string());
+                    commands.notify_core_error(&CoreError::ChannelClosed);
                 }
             }
             let _ = this.update(cx, |this, cx| {

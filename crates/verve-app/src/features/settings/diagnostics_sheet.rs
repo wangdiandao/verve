@@ -149,7 +149,7 @@ impl DiagnosticPreviewSheet {
                                 this.error_message = None;
                             }
                             Err(err) => {
-                                this.error_message = Some(err.to_string());
+                                this.error_message = Some(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();
@@ -198,7 +198,7 @@ impl DiagnosticPreviewSheet {
                                 .into_owned(),
                             );
                         }
-                        Err(err) => commands.notify_error(err.to_string()),
+                        Err(err) => commands.notify_core_error(&err),
                     }
                 });
             })

@@ -167,7 +167,7 @@ impl ClientImportSheet {
                             Err(err) => {
                                 this.plan = None;
                                 this.selected.clear();
-                                this.error = Some(err.to_string());
+                                this.error = Some(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();
@@ -219,7 +219,7 @@ impl ClientImportSheet {
                                 this.selected.clear();
                                 this.report = Some(report);
                             }
-                            Err(err) => this.error = Some(err.to_string()),
+                            Err(err) => this.error = Some(crate::i18n::localize_core_error(&err)),
                         }
                         cx.notify();
                     });

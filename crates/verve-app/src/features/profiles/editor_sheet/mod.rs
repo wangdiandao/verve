@@ -544,7 +544,7 @@ impl OverrideWorkbenchSheet {
                         }
                     }
                     Err(err) => {
-                        commands.notify_error(err.to_string());
+                        commands.notify_core_error(&err);
                     }
                 }
             })
@@ -622,8 +622,9 @@ impl OverrideWorkbenchSheet {
                                 }
                             }
                             Err(err) => {
-                                this.load_error = Some(err.to_string());
-                                this.commands.notify_error(err.to_string());
+                                let msg = crate::i18n::localize_core_error(&err);
+                                this.load_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
                             }
                         }
                         cx.notify();
@@ -707,8 +708,9 @@ impl OverrideWorkbenchSheet {
                                 }
                             }
                             Err(err) => {
-                                this.load_error = Some(err.to_string());
-                                this.commands.notify_error(err.to_string());
+                                let msg = crate::i18n::localize_core_error(&err);
+                                this.load_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
                             }
                         }
                         cx.notify();
@@ -777,8 +779,9 @@ impl OverrideWorkbenchSheet {
                                 this.panel_tab = WorkbenchPanelTab::TestRun;
                             }
                             Err(err) => {
-                                this.load_error = Some(err.to_string());
-                                this.commands.notify_error(err.to_string());
+                                let msg = crate::i18n::localize_core_error(&err);
+                                this.load_error = Some(msg.clone());
+                                this.commands.notify_error(msg);
                             }
                         }
                         cx.notify();
@@ -886,7 +889,7 @@ impl OverrideWorkbenchSheet {
                                 clear_diagnostics(&this.editor_state, cx);
                             }
                             Err(err) => {
-                                this.load_error = Some(err.to_string());
+                                this.load_error = Some(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();

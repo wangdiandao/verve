@@ -1,7 +1,15 @@
 //! Application localization helpers backed by `rust-i18n` (`zh-CN` / `en-US`).
 
+mod errors;
+
 use gpui::App;
 use verve_editor::{EditorLabels, set_editor_labels};
+
+pub use errors::{
+    localize_config_error, localize_core_error, localize_kernel_error,
+    localize_runtime_error_message, localize_sync_error, localize_sys_error,
+    localize_tun_unavailable,
+};
 
 /// Supported desktop UI locales for Verve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

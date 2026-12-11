@@ -30,7 +30,7 @@ pub use coordinator::{
 };
 pub use diagnostics::{DiagnosticPreview, format_logs_text, sanitize_log_text};
 pub use dynamic_kernel::DynamicMihomoKernel;
-pub use error::CoreError;
+pub use error::{CoreError, TUN_UNAVAILABLE_PREFIX, TunUnavailableReason};
 pub use exit_ip::{
     DEFAULT_EXIT_IP_ENDPOINTS, ExitIpInfo, ExitIpLookup, ReqwestExitIpLookup, StaticExitIpLookup,
     parse_exit_ip_json,
