@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Fixed false-positive `mixed_port ... unavailable or already in use (os error 10013 / WSAEACCES)` failures when quickly reopening Verve or restarting/switching ports in Windows Service Mode: `precheck_mixed_port_available` now inspects the live IPv4/IPv6 Windows TCP table (`GetExtendedTcpTable`) on service-mode `WSAEACCES` errors so lingering `SYSTEM`-owned `TIME_WAIT` / `FIN_WAIT_2` connections from the just-stopped kernel no longer block startup, while active `LISTEN` conflicts and Windows excluded port ranges continue to be rejected.
+
 ### UI & UX
 
 - **Natural rolling traffic throughput numbers**: replaced the rapid 74 ms `Effects/Fast` scalar counting and abrupt unit-boundary snaps on the Overview hero download/upload readouts with `RollingThroughput` — featuring OpenType `tnum` uniform tabular digit cells, directional per-digit vertical rolling transitions with subtle right-to-left stagger, smooth width and cross-unit (`B/s` ↔ `KB/s` ↔ `MB/s`) glides, an anchored download minimum width so the adjacent upload readout no longer shifts horizontally, and `0fps` idle/unfocused/reduced-motion settling.

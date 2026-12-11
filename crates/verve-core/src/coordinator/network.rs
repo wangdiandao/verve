@@ -827,7 +827,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let port_changed = candidate.mixed_port != self.syncable.mixed_port;
         if port_changed && self.config.precheck_mixed_port {
-            precheck_mixed_port_available(candidate.mixed_port, candidate.allow_lan).await?;
+            let service_mode = matches!(self.supervisor, KernelSupervisor::Service(_));
+            precheck_mixed_port_available(candidate.mixed_port, candidate.allow_lan, service_mode)
+                .await?;
         }
 
         let prev_syncable = std::mem::replace(&mut self.syncable, candidate);

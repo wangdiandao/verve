@@ -2,17 +2,27 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    ERROR_BUFFER_OVERFLOW, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_NOT_SUPPORTED,
+    ERROR_SUCCESS,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+    GetExtendedTcpTable, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
+    IP_ADAPTER_ADDRESSES_LH, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_CLOSING,
+    MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_FIN_WAIT1, MIB_TCP_STATE_FIN_WAIT2,
+    MIB_TCP_STATE_LAST_ACK, MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_TIME_WAIT, MIB_TCP6ROW_OWNER_PID,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
 };
 
-use crate::netinfo::{NetworkInterfaceSummary, is_tun_like_interface, sanitize_label};
+use crate::netinfo::{
+    NetworkInterfaceSummary, TcpPortUsage, ipv4_overlaps_bind_target,
+    ipv6_overlaps_ipv4_bind_target, is_tun_like_interface, sanitize_label,
+};
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -219,4 +229,208 @@ fn flush_dns_via_dnsapi() -> bool {
     // SAFETY: `dnsapi.dll!DnsFlushResolverCache` has signature `BOOL WINAPI DnsFlushResolverCache(void)`.
     let flush_fn: DnsFlushResolverCacheFn = unsafe { std::mem::transmute(proc_fn) };
     unsafe { flush_fn() != 0 }
+}
+
+/// Inspects live IPv4 and IPv6 Windows TCP tables via `GetExtendedTcpTable`.
+pub(crate) fn inspect_tcp_port_usage(
+    port: u16,
+    allow_lan: bool,
+) -> Result<Option<TcpPortUsage>, crate::SysError> {
+    let mut usage = TcpPortUsage::default();
+    inspect_ipv4_tcp_table(port, allow_lan, &mut usage)?;
+    inspect_ipv6_tcp_table(port, allow_lan, &mut usage)?;
+    Ok(Some(usage))
+}
+
+fn decode_mib_port(raw_port: u32) -> u16 {
+    u16::from_be((raw_port & 0xFFFF) as u16)
+}
+
+fn classify_tcp_state(state: u32, usage: &mut TcpPortUsage) {
+    const LISTEN: u32 = MIB_TCP_STATE_LISTEN as u32;
+    const FIN_WAIT1: u32 = MIB_TCP_STATE_FIN_WAIT1 as u32;
+    const FIN_WAIT2: u32 = MIB_TCP_STATE_FIN_WAIT2 as u32;
+    const CLOSE_WAIT: u32 = MIB_TCP_STATE_CLOSE_WAIT as u32;
+    const CLOSING: u32 = MIB_TCP_STATE_CLOSING as u32;
+    const LAST_ACK: u32 = MIB_TCP_STATE_LAST_ACK as u32;
+    const TIME_WAIT: u32 = MIB_TCP_STATE_TIME_WAIT as u32;
+    const DELETE_TCB: u32 = MIB_TCP_STATE_DELETE_TCB as u32;
+
+    match state {
+        LISTEN => usage.has_listener = true,
+        FIN_WAIT1 | FIN_WAIT2 | CLOSE_WAIT | CLOSING | LAST_ACK | TIME_WAIT | DELETE_TCB => {
+            usage.residual_closing_count += 1;
+        }
+        _ => {}
+    }
+}
+
+fn query_extended_tcp_table(
+    family: u16,
+    allow_not_supported: bool,
+) -> Result<Option<(Vec<AlignedChunk>, usize)>, crate::SysError> {
+    let mut size: u32 = 0;
+    // SAFETY: Querying required byte length with a null output pointer is documented by Win32.
+    let initial_status = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            u32::from(family),
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    match initial_status {
+        ERROR_INSUFFICIENT_BUFFER => {}
+        ERROR_NO_DATA => return Ok(None),
+        ERROR_NOT_SUPPORTED if allow_not_supported => return Ok(None),
+        ERROR_SUCCESS if size == 0 => return Ok(None),
+        other => {
+            return Err(crate::SysError::Io(std::io::Error::from_raw_os_error(
+                other as i32,
+            )));
+        }
+    }
+
+    let mut storage: Vec<AlignedChunk> = Vec::new();
+    for _attempt in 0..4 {
+        let byte_len = (size as usize).max(std::mem::size_of::<AlignedChunk>());
+        let chunks = byte_len.div_ceil(std::mem::size_of::<AlignedChunk>());
+        storage.resize(chunks, AlignedChunk([0u8; 16]));
+        size = (storage.len() * std::mem::size_of::<AlignedChunk>()) as u32;
+
+        // SAFETY: `storage` is 16-byte aligned and `size` matches its allocated byte length.
+        let status = unsafe {
+            GetExtendedTcpTable(
+                storage.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                u32::from(family),
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {
+                let valid_bytes =
+                    (size as usize).min(storage.len() * std::mem::size_of::<AlignedChunk>());
+                return Ok(Some((storage, valid_bytes)));
+            }
+            ERROR_INSUFFICIENT_BUFFER => continue,
+            ERROR_NO_DATA => return Ok(None),
+            ERROR_NOT_SUPPORTED if allow_not_supported => return Ok(None),
+            other => {
+                return Err(crate::SysError::Io(std::io::Error::from_raw_os_error(
+                    other as i32,
+                )));
+            }
+        }
+    }
+
+    Err(crate::SysError::Io(std::io::Error::other(
+        "GetExtendedTcpTable exceeded retry limit after buffer size changes",
+    )))
+}
+
+fn inspect_ipv4_tcp_table(
+    port: u16,
+    allow_lan: bool,
+    usage: &mut TcpPortUsage,
+) -> Result<(), crate::SysError> {
+    const {
+        assert!(
+            std::mem::align_of::<MIB_TCPTABLE_OWNER_PID>() <= std::mem::align_of::<AlignedChunk>()
+        );
+    }
+
+    let Some((storage, valid_bytes)) = query_extended_tcp_table(AF_INET, false)? else {
+        return Ok(());
+    };
+    let rows_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+    if valid_bytes < rows_offset {
+        return Ok(());
+    }
+
+    let table_ptr = storage.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+    // SAFETY: `storage` is 16-byte aligned and at least `rows_offset` bytes long, covering `dwNumEntries`.
+    let num_entries = unsafe { (*table_ptr).dwNumEntries as usize };
+    let max_rows = (valid_bytes - rows_offset) / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let count = num_entries.min(max_rows);
+    if count == 0 {
+        return Ok(());
+    }
+
+    // SAFETY: `rows_offset + count * size_of::<MIB_TCPROW_OWNER_PID>() <= valid_bytes` and properly aligned.
+    let rows = unsafe {
+        let rows_ptr = storage
+            .as_ptr()
+            .cast::<u8>()
+            .add(rows_offset)
+            .cast::<MIB_TCPROW_OWNER_PID>();
+        std::slice::from_raw_parts(rows_ptr, count)
+    };
+
+    for row in rows {
+        if decode_mib_port(row.dwLocalPort) != port {
+            continue;
+        }
+        let local_addr = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+        if ipv4_overlaps_bind_target(local_addr, allow_lan) {
+            classify_tcp_state(row.dwState, usage);
+        }
+    }
+
+    Ok(())
+}
+
+fn inspect_ipv6_tcp_table(
+    port: u16,
+    allow_lan: bool,
+    usage: &mut TcpPortUsage,
+) -> Result<(), crate::SysError> {
+    const {
+        assert!(
+            std::mem::align_of::<MIB_TCP6TABLE_OWNER_PID>() <= std::mem::align_of::<AlignedChunk>()
+        );
+    }
+
+    let Some((storage, valid_bytes)) = query_extended_tcp_table(AF_INET6, true)? else {
+        return Ok(());
+    };
+    let rows_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+    if valid_bytes < rows_offset {
+        return Ok(());
+    }
+
+    let table_ptr = storage.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+    // SAFETY: `storage` is 16-byte aligned and at least `rows_offset` bytes long, covering `dwNumEntries`.
+    let num_entries = unsafe { (*table_ptr).dwNumEntries as usize };
+    let max_rows = (valid_bytes - rows_offset) / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+    let count = num_entries.min(max_rows);
+    if count == 0 {
+        return Ok(());
+    }
+
+    // SAFETY: `rows_offset + count * size_of::<MIB_TCP6ROW_OWNER_PID>() <= valid_bytes` and properly aligned.
+    let rows = unsafe {
+        let rows_ptr = storage
+            .as_ptr()
+            .cast::<u8>()
+            .add(rows_offset)
+            .cast::<MIB_TCP6ROW_OWNER_PID>();
+        std::slice::from_raw_parts(rows_ptr, count)
+    };
+
+    for row in rows {
+        if decode_mib_port(row.dwLocalPort) != port {
+            continue;
+        }
+        let local_addr = Ipv6Addr::from(row.ucLocalAddr);
+        if ipv6_overlaps_ipv4_bind_target(local_addr, allow_lan) {
+            classify_tcp_state(row.dwState, usage);
+        }
+    }
+
+    Ok(())
 }

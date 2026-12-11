@@ -282,8 +282,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         // Precheck mixed_port bindability before launching the kernel so port conflicts produce
         // an actionable error immediately instead of failing obscurely inside Mihomo.
         if self.config.precheck_mixed_port {
-            precheck_mixed_port_available(self.syncable.mixed_port, self.syncable.allow_lan)
-                .await?;
+            let service_mode = matches!(self.supervisor, KernelSupervisor::Service(_));
+            precheck_mixed_port_available(
+                self.syncable.mixed_port,
+                self.syncable.allow_lan,
+                service_mode,
+            )
+            .await?;
         }
 
         // Always recompile `active.yaml` fresh whenever an active profile is selected so changes
@@ -1293,12 +1298,49 @@ pub(super) fn resolve_kernel_binary_resolution_for(
     resolve_mihomo_binary(local.mihomo_binary_path.as_deref())
 }
 
+/// Windows Winsock `WSAEACCES` (`10013`) raw OS error code.
+const WSAEACCES_RAW_ERROR: i32 = 10013;
+
 /// Checks whether `mixed_port` is currently bindable on TCP before starting the kernel or
 /// switching ports, surfacing actionable port-conflict / Windows Hyper-V reservation errors.
+///
+/// In privileged service mode on Windows, `verve-app` runs unelevated while `mihomo` runs under
+/// `verve-service` (`NT AUTHORITY\SYSTEM`). Immediately after stopping `mihomo`, lingering
+/// `SYSTEM`-owned `TIME_WAIT` / `FIN_WAIT_2` connections on `mixed_port` cause unelevated
+/// `TcpListener::bind` probes to fail with `WSAEACCES (10013)` even though `verve-service` can
+/// bind the port immediately in its own security context. When `service_mode` is `true` and
+/// `bind` returns `WSAEACCES`, we inspect the live OS TCP table to distinguish real conflicts
+/// (active `LISTEN` sockets or Windows excluded port ranges) from harmless residual closing
+/// connections.
 pub(super) async fn precheck_mixed_port_available(
     port: u16,
     allow_lan: bool,
+    service_mode: bool,
 ) -> Result<(), CoreError> {
+    tokio::task::spawn_blocking(move || {
+        precheck_mixed_port_sync_with(
+            port,
+            allow_lan,
+            service_mode,
+            |addr| TcpListener::bind(addr).map(drop),
+            verve_sys::inspect_tcp_port_usage,
+        )
+    })
+    .await
+    .map_err(|_| CoreError::ChannelClosed)?
+}
+
+fn precheck_mixed_port_sync_with<FBind, FInspect>(
+    port: u16,
+    allow_lan: bool,
+    service_mode: bool,
+    mut try_bind: FBind,
+    inspect_tcp: FInspect,
+) -> Result<(), CoreError>
+where
+    FBind: FnMut(std::net::SocketAddr) -> std::io::Result<()>,
+    FInspect: FnOnce(u16, bool) -> Result<Option<verve_sys::TcpPortUsage>, verve_sys::SysError>,
+{
     if port == 0 {
         return Err(CoreError::InvalidInput(
             "mixed_port must be greater than 0".into(),
@@ -1309,15 +1351,224 @@ pub(super) async fn precheck_mixed_port_available(
     } else {
         std::net::SocketAddr::from(([127, 0, 0, 1], port))
     };
-    tokio::task::spawn_blocking(move || match TcpListener::bind(addr) {
-        Ok(listener) => {
-            drop(listener);
-            Ok(())
+
+    let err = match try_bind(addr) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if service_mode && err.raw_os_error() == Some(WSAEACCES_RAW_ERROR) {
+        match inspect_tcp(port, allow_lan) {
+            Ok(Some(usage)) if !usage.has_listener && usage.residual_closing_count > 0 => {
+                tracing::info!(
+                    port,
+                    %addr,
+                    residual_closing_count = usage.residual_closing_count,
+                    "ignoring cross-context WSAEACCES during service-mode mixed_port precheck: no active TCP listener, only residual closing connections"
+                );
+                return Ok(());
+            }
+            Ok(Some(usage)) if !usage.has_listener => {
+                // The last residual TIME_WAIT / FIN_WAIT_2 socket may have drained between the
+                // initial bind probe and inspecting the TCP table; retry once to rule out a
+                // transient race before rejecting as a reserved/excluded port range.
+                if try_bind(addr).is_ok() {
+                    return Ok(());
+                }
+            }
+            Ok(Some(_)) => {
+                // Active TCP listener detected on a conflicting address/port: genuine conflict.
+            }
+            Ok(None) => {}
+            Err(inspect_err) => {
+                tracing::warn!(
+                    port,
+                    %addr,
+                    error = %inspect_err,
+                    "failed to inspect OS TCP table after service-mode WSAEACCES"
+                );
+            }
         }
-        Err(err) => Err(CoreError::InvalidInput(format!(
-            "mixed_port {port} is unavailable or already in use ({addr}): {err}"
-        ))),
-    })
-    .await
-    .map_err(|_| CoreError::ChannelClosed)?
+    }
+
+    Err(CoreError::InvalidInput(format!(
+        "mixed_port {port} is unavailable or already in use ({addr}): {err}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io;
+
+    use verve_sys::{SysError, TcpPortUsage};
+
+    use super::*;
+
+    #[test]
+    fn precheck_rejects_zero_port_without_probing() {
+        let called = Cell::new(false);
+        let err = precheck_mixed_port_sync_with(
+            0,
+            false,
+            true,
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+            |_, _| {
+                called.set(true);
+                Ok(None)
+            },
+        )
+        .expect_err("port 0 must fail");
+        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn precheck_service_mode_allows_cross_context_wsaeacces_with_only_residual_closing_sockets() {
+        let res = precheck_mixed_port_sync_with(
+            7897,
+            false,
+            true,
+            |_| Err(io::Error::from_raw_os_error(WSAEACCES_RAW_ERROR)),
+            |port, allow_lan| {
+                assert_eq!(port, 7897);
+                assert!(!allow_lan);
+                Ok(Some(TcpPortUsage {
+                    has_listener: false,
+                    residual_closing_count: 5,
+                }))
+            },
+        );
+        assert!(
+            res.is_ok(),
+            "residual closing sockets should not block service-mode start: {res:?}"
+        );
+    }
+
+    #[test]
+    fn precheck_service_mode_still_rejects_wsaeacces_when_active_listener_exists() {
+        let err = precheck_mixed_port_sync_with(
+            7897,
+            false,
+            true,
+            |_| Err(io::Error::from_raw_os_error(WSAEACCES_RAW_ERROR)),
+            |_, _| {
+                Ok(Some(TcpPortUsage {
+                    has_listener: true,
+                    residual_closing_count: 5,
+                }))
+            },
+        )
+        .expect_err("active listener must still fail precheck");
+        assert!(matches!(err, CoreError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn precheck_service_mode_still_rejects_excluded_port_range_with_no_tcp_entries() {
+        let bind_attempts = Cell::new(0usize);
+        let err = precheck_mixed_port_sync_with(
+            7897,
+            false,
+            true,
+            |_| {
+                bind_attempts.set(bind_attempts.get() + 1);
+                Err(io::Error::from_raw_os_error(WSAEACCES_RAW_ERROR))
+            },
+            |_, _| {
+                Ok(Some(TcpPortUsage {
+                    has_listener: false,
+                    residual_closing_count: 0,
+                }))
+            },
+        )
+        .expect_err("persistent WSAEACCES with no TCP entries must fail as excluded/blocked port");
+        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert_eq!(
+            bind_attempts.get(),
+            2,
+            "must retry once to rule out draining race"
+        );
+    }
+
+    #[test]
+    fn precheck_service_mode_succeeds_when_retry_binds_after_last_closing_socket_drains() {
+        let bind_attempts = Cell::new(0usize);
+        let res = precheck_mixed_port_sync_with(
+            7897,
+            false,
+            true,
+            |_| {
+                let attempt = bind_attempts.get() + 1;
+                bind_attempts.set(attempt);
+                if attempt == 1 {
+                    Err(io::Error::from_raw_os_error(WSAEACCES_RAW_ERROR))
+                } else {
+                    Ok(())
+                }
+            },
+            |_, _| {
+                Ok(Some(TcpPortUsage {
+                    has_listener: false,
+                    residual_closing_count: 0,
+                }))
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(bind_attempts.get(), 2);
+    }
+
+    #[test]
+    fn precheck_user_mode_rejects_wsaeacces_without_bypassing() {
+        let inspected = Cell::new(false);
+        let err = precheck_mixed_port_sync_with(
+            7897,
+            false,
+            false,
+            |_| Err(io::Error::from_raw_os_error(WSAEACCES_RAW_ERROR)),
+            |_, _| {
+                inspected.set(true);
+                Ok(Some(TcpPortUsage {
+                    has_listener: false,
+                    residual_closing_count: 2,
+                }))
+            },
+        )
+        .expect_err("user mode must reject WSAEACCES because mihomo runs in the same user context");
+        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert!(!inspected.get());
+    }
+
+    #[test]
+    fn precheck_service_mode_rejects_non_wsaeacces_and_inspection_errors() {
+        let inspected = Cell::new(false);
+        let addr_in_use_err = precheck_mixed_port_sync_with(
+            7897,
+            true,
+            true,
+            |_| Err(io::Error::from_raw_os_error(10048)),
+            |_, _| {
+                inspected.set(true);
+                Ok(Some(TcpPortUsage {
+                    has_listener: false,
+                    residual_closing_count: 1,
+                }))
+            },
+        )
+        .expect_err("WSAEADDRINUSE must fail immediately");
+        assert!(matches!(addr_in_use_err, CoreError::InvalidInput(_)));
+        assert!(!inspected.get());
+
+        let inspect_err = precheck_mixed_port_sync_with(
+            7897,
+            false,
+            true,
+            |_| Err(io::Error::from_raw_os_error(WSAEACCES_RAW_ERROR)),
+            |_, _| Err(SysError::Io(io::Error::other("table unavailable"))),
+        )
+        .expect_err("TCP table inspection failure must fail closed");
+        assert!(matches!(inspect_err, CoreError::InvalidInput(_)));
+    }
 }
