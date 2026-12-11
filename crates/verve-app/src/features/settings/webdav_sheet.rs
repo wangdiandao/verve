@@ -309,11 +309,7 @@ impl Render for WebDavHistorySheet {
                     rust_i18n::t!("common.none").into_owned()
                 };
                 let size_str = format_bytes(meta.size_bytes);
-                let short_sha = if meta.checksum_sha256.len() >= 8 {
-                    &meta.checksum_sha256[..8]
-                } else {
-                    meta.checksum_sha256.as_str()
-                };
+                let short_sha = short_checksum_prefix(&meta.checksum_sha256);
 
                 let restore_view = cx.weak_entity();
                 let restore_id = meta.id.clone();
@@ -421,5 +417,28 @@ impl Render for WebDavHistorySheet {
                 )
             })
             .child(list_body)
+    }
+}
+
+fn short_checksum_prefix(checksum: &str) -> &str {
+    checksum
+        .char_indices()
+        .nth(8)
+        .map_or(checksum, |(idx, _)| &checksum[..idx])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_checksum_prefix;
+
+    #[test]
+    fn short_checksum_prefix_handles_ascii_and_non_ascii_safely() {
+        assert_eq!(short_checksum_prefix("abcdef0123456789"), "abcdef01");
+        assert_eq!(short_checksum_prefix("short"), "short");
+        assert_eq!(short_checksum_prefix("中中中"), "中中中");
+        assert_eq!(
+            short_checksum_prefix("一二三四五六七八九十"),
+            "一二三四五六七八"
+        );
     }
 }

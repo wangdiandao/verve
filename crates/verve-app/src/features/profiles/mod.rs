@@ -400,8 +400,31 @@ impl ProfilesView {
                     });
                     match result {
                         Ok(Ok(_)) => {}
-                        Ok(Err(err)) => commands.notify_core_error(&err),
-                        Err(_) => commands.notify_core_error(&verve_core::CoreError::ChannelClosed),
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                command = if is_deep_link {
+                                    "import_deep_link"
+                                } else {
+                                    "import_remote_profile"
+                                },
+                                error = %err,
+                                "coordinator command failed"
+                            );
+                            commands.notify_core_error(&err);
+                        }
+                        Err(join_err) => {
+                            tracing::error!(
+                                command = if is_deep_link {
+                                    "import_deep_link"
+                                } else {
+                                    "import_remote_profile"
+                                },
+                                is_panic = join_err.is_panic(),
+                                error = %join_err,
+                                "coordinator command task failed"
+                            );
+                            commands.notify_core_error(&verve_core::CoreError::ChannelClosed);
+                        }
                     }
                 });
             })

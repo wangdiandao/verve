@@ -646,7 +646,7 @@ where
 /// Parses an RFC 3339 timestamp string into Unix epoch milliseconds.
 fn parse_rfc3339_to_unix_ms(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if s.len() < 20 {
+    if !s.is_ascii() || s.len() < 20 {
         return None;
     }
     let bytes = s.as_bytes();
@@ -1120,5 +1120,11 @@ mod tests {
         assert_eq!(nx.status_label(), "NXDOMAIN");
         assert!(nx.answers.is_empty());
         assert_eq!(nx.comment, None);
+    }
+
+    #[test]
+    fn parse_rfc3339_rejects_non_ascii_timestamps_without_panicking() {
+        assert_eq!(parse_rfc3339_to_unix_ms("2026-01-02T12:34:中Z"), None);
+        assert_eq!(parse_rfc3339_to_unix_ms("2026-01-02T12:34:56+🚀:00"), None);
     }
 }
