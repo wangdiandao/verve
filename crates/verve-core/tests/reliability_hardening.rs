@@ -48,6 +48,12 @@ struct ReliabilityKernelState {
     delays: Mutex<BTreeMap<String, Result<u16, String>>>,
     /// Live TUN state reported by `fetch_tun_active` (`None` = kernel cannot report it).
     tun_active: Mutex<Option<bool>>,
+    /// When `true`, `patch_config` succeeds instead of returning `Unsupported`.
+    support_patch: AtomicBool,
+    patch_calls: AtomicUsize,
+    /// When set alongside `support_patch`, `patch_config` spawns a delayed flip of `tun_active`
+    /// to `Some(true)` to simulate Mihomo creating the Wintun adapter asynchronously.
+    patch_tun_ready_delay: Mutex<Option<Duration>>,
 }
 
 #[derive(Clone)]
@@ -96,6 +102,9 @@ impl ReliabilityMockKernel {
                 delay_started: None,
                 delays: Mutex::new(delays),
                 tun_active: Mutex::new(None),
+                support_patch: AtomicBool::new(false),
+                patch_calls: AtomicUsize::new(0),
+                patch_tun_ready_delay: Mutex::new(None),
             }),
         }
     }
@@ -114,6 +123,9 @@ impl ReliabilityMockKernel {
             delay_started: Some(delay_started),
             delays: Mutex::new(base.state.delays.lock().unwrap().clone()),
             tun_active: Mutex::new(None),
+            support_patch: AtomicBool::new(false),
+            patch_calls: AtomicUsize::new(0),
+            patch_tun_ready_delay: Mutex::new(None),
         };
         inner
             .delays
@@ -147,6 +159,23 @@ impl ProxyKernel for ReliabilityMockKernel {
 
     async fn set_mode(&self, mode: ProxyMode) -> Result<(), KernelError> {
         self.state.set_mode_calls.lock().unwrap().push(mode);
+        Ok(())
+    }
+
+    async fn patch_config(&self, _patch: &serde_json::Value) -> Result<(), KernelError> {
+        if !self.state.support_patch.load(Ordering::SeqCst) {
+            return Err(KernelError::Unsupported(
+                "mock kernel does not implement PATCH /configs",
+            ));
+        }
+        self.state.patch_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(delay) = *self.state.patch_tun_ready_delay.lock().unwrap() {
+            let state = Arc::clone(&self.state);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                *state.tun_active.lock().unwrap() = Some(true);
+            });
+        }
         Ok(())
     }
 
@@ -1010,6 +1039,302 @@ async fn tun_switch_reflects_live_kernel_tun_state_and_reverts_intent_on_device_
         wait_until(|| !handle.snapshot().runtime.tun_enabled).await,
         "periodic read-back must publish the lost TUN device"
     );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tun_cold_boot_grace_window_suppresses_premature_error_across_readbacks_and_network_changes()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let os_events = OsEventBus::new(16);
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    // Simulate cold-boot Wintun PnP initialization: Mihomo answers its controller while the TUN
+    // adapter is still coming up (`tun.enable == false`).
+    *kernel.state.tun_active.lock().unwrap() = Some(false);
+
+    let dummy_bin = create_dummy_file(dir.path(), "dummy-mihomo.bin", b"fake-mihomo-binary");
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+    let mut syncable = cfg_mgr.load_syncable().unwrap();
+    syncable.tun_enabled = true;
+    syncable.system_proxy_enabled = true;
+    cfg_mgr.save_syncable(&syncable).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://tun-cold-boot",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("tun-cold-boot"),
+            kernel_binary_path: Some(dummy_bin),
+            kernel_watchdog_interval: Duration::from_millis(25),
+            sysproxy_guard_interval_override: Some(Duration::from_millis(30)),
+            tun_start_verify_timeout_override: Some(Duration::from_millis(800)),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            os_events: Some(os_events.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    handle
+        .bus()
+        .import_local_profile(
+            "p1",
+            "P1",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+
+    // Starting the kernel must return promptly without stalling on the TUN grace window, apply
+    // system proxy right away, keep TUN truthfully OFF, and NOT emit a premature error.
+    let started = Instant::now();
+    handle.bus().start_kernel().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "start_kernel must not block on the TUN startup grace window (took {:?})",
+        started.elapsed()
+    );
+    let snap = handle.snapshot();
+    assert!(snap.runtime.kernel_running);
+    assert!(snap.runtime.system_proxy_enabled);
+    assert!(sysproxy_backend.snapshot().enable);
+    assert!(!snap.runtime.tun_enabled);
+    assert!(
+        snap.runtime.last_error.is_none(),
+        "premature TUN error published during startup grace window: {:?}",
+        snap.runtime.last_error
+    );
+
+    // Emit OS network_changed events and let several periodic read-backs run while Wintun is still
+    // starting: none of them may emit a premature DeviceCreationFailed error.
+    os_events.emit(OsEvent::NetworkChanged);
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    os_events.emit(OsEvent::NetworkChanged);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mid = handle.snapshot();
+    assert!(!mid.runtime.tun_enabled);
+    assert!(
+        mid.runtime.last_error.is_none(),
+        "read-back or network_changed emitted premature TUN error during grace window: {:?}",
+        mid.runtime.last_error
+    );
+
+    // Wintun finishes starting within the grace window: the coordinator must pick it up
+    // automatically and flip `runtime.tun_enabled` ON with zero errors.
+    *kernel.state.tun_active.lock().unwrap() = Some(true);
+    assert!(
+        wait_until(|| handle.snapshot().runtime.tun_enabled).await,
+        "TUN switch must turn ON automatically once the device finishes coming up"
+    );
+    assert!(handle.snapshot().runtime.last_error.is_none());
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tun_startup_grace_window_reports_failure_after_deadline_and_sysproxy_toggle_preserves_tun_error()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    *kernel.state.tun_active.lock().unwrap() = Some(false);
+
+    let dummy_bin = create_dummy_file(dir.path(), "dummy-mihomo.bin", b"fake-mihomo-binary");
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+    let mut syncable = cfg_mgr.load_syncable().unwrap();
+    syncable.tun_enabled = true;
+    syncable.system_proxy_enabled = true;
+    cfg_mgr.save_syncable(&syncable).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://tun-grace-timeout",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("tun-grace-timeout"),
+            kernel_binary_path: Some(dummy_bin),
+            kernel_watchdog_interval: Duration::from_millis(25),
+            sysproxy_guard_interval_override: Some(Duration::from_millis(30)),
+            tun_start_verify_timeout_override: Some(Duration::from_millis(120)),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    handle
+        .bus()
+        .import_local_profile(
+            "p1",
+            "P1",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+
+    // Once the grace window expires with TUN still down, the real failure must be published.
+    assert!(
+        wait_until(|| {
+            handle
+                .snapshot()
+                .runtime
+                .last_error
+                .as_deref()
+                .is_some_and(|err| err.contains("TUN device"))
+        })
+        .await,
+        "expired startup grace window must report TUN device failure"
+    );
+    assert!(!handle.snapshot().runtime.tun_enabled);
+
+    // Toggling OS System Proxy must not clobber the active TUN-unavailable error.
+    handle.bus().set_system_proxy(false).await.unwrap();
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("TUN device")),
+        "disabling system proxy must preserve active TUN error"
+    );
+    handle.bus().set_system_proxy(true).await.unwrap();
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .last_error
+            .as_deref()
+            .is_some_and(|err| err.contains("TUN device")),
+        "enabling system proxy must preserve active TUN error"
+    );
+
+    // When the device later comes up, periodic read-back turns TUN ON and clears the stale error.
+    *kernel.state.tun_active.lock().unwrap() = Some(true);
+    assert!(
+        wait_until(|| {
+            let snap = handle.snapshot();
+            snap.runtime.tun_enabled && snap.runtime.last_error.is_none()
+        })
+        .await,
+        "TUN recovery must clear the stale TUN error"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_tun_toggle_via_patch_waits_for_async_device_creation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sysproxy_backend = InMemorySystemProxyBackend::default();
+    let kernel = Arc::new(ReliabilityMockKernel::new());
+    kernel.state.support_patch.store(true, Ordering::SeqCst);
+
+    let dummy_bin = create_dummy_file(dir.path(), "dummy-mihomo.bin", b"fake-mihomo-binary");
+    let ipc = Arc::new(InstantMockServiceIpc::new());
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+    // Enable DNS override up front so toggling TUN only changes the `tun` mapping and uses the
+    // in-place `PATCH /configs` apply plan.
+    let mut syncable = cfg_mgr.load_syncable().unwrap();
+    syncable.dns.enabled = true;
+    cfg_mgr.save_syncable(&syncable).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://tun-patch-toggle",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("tun-patch-toggle"),
+            kernel_binary_path: Some(dummy_bin),
+            kernel_watchdog_interval: Duration::from_millis(30),
+            sysproxy_guard_interval_override: Some(Duration::from_millis(40)),
+            tun_start_verify_timeout_override: Some(Duration::from_millis(250)),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(sysproxy_backend.clone())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    handle
+        .bus()
+        .import_local_profile(
+            "p1",
+            "P1",
+            "mixed-port: 7897\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile("p1").await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+
+    // 1. Explicit toggle via PATCH /configs when Wintun finishes ~60ms later must wait and succeed.
+    *kernel.state.tun_active.lock().unwrap() = Some(false);
+    *kernel.state.patch_tun_ready_delay.lock().unwrap() = Some(Duration::from_millis(60));
+    handle
+        .bus()
+        .set_tun_enabled(true)
+        .await
+        .expect("explicit TUN toggle must wait for async Wintun creation");
+    assert!(
+        kernel.state.patch_calls.load(Ordering::SeqCst) >= 1,
+        "TUN toggle with DNS already active must use PATCH /configs"
+    );
+    let snap = handle.snapshot();
+    assert!(snap.runtime.tun_enabled);
+    assert!(snap.settings.syncable.tun_enabled);
+    assert!(snap.runtime.last_error.is_none());
+
+    // 2. Explicit toggle via PATCH /configs when device never comes up must time out and revert.
+    handle.bus().set_tun_enabled(false).await.unwrap();
+    *kernel.state.tun_active.lock().unwrap() = Some(false);
+    *kernel.state.patch_tun_ready_delay.lock().unwrap() = None;
+    let err = handle
+        .bus()
+        .set_tun_enabled(true)
+        .await
+        .expect_err("explicit TUN toggle must fail after timeout when device stays down");
+    assert!(matches!(err, CoreError::TunUnavailable(_)), "{err:?}");
+    let after = handle.snapshot();
+    assert!(!after.runtime.tun_enabled);
+    assert!(!after.settings.syncable.tun_enabled);
 
     handle.shutdown().await.unwrap();
 }

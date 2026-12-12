@@ -175,6 +175,9 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) last_auto_update_check_unix_secs: Option<i64>,
     pub(super) last_sysproxy_guard_check: Instant,
     pub(super) last_runtime_readback: Instant,
+    /// Non-blocking grace window while waiting for Mihomo/Wintun to bring up the TUN device
+    /// after kernel start, clean restart, or an in-place TUN `PATCH /configs`.
+    tun_start_verify: Option<lifecycle::TunStartVerifyState>,
     /// Recent times the System Proxy Guard found the OS proxy changed away from Verve.
     pub(super) sysproxy_guard_tampers: VecDeque<Instant>,
     /// Whether the guard stopped re-applying because of repeated external changes.
@@ -415,6 +418,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             last_auto_update_check_unix_secs: None,
             last_sysproxy_guard_check: Instant::now(),
             last_runtime_readback: Instant::now(),
+            tun_start_verify: None,
             sysproxy_guard_tampers: VecDeque::new(),
             sysproxy_guard_paused: false,
             crash_tracker: recovery::CrashTracker::default(),
@@ -538,6 +542,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 () = sleep_until_optional(self.crash_restart_due), if self.crash_restart_due.is_some() => {
                     self.run_scheduled_crash_restart().await;
                     self.sync_log_stream_level();
+                }
+                () = sleep_until_optional(self.tun_start_verify_next_poll()), if self.tun_start_verify.is_some() => {
+                    self.poll_tun_start_verify().await;
                 }
                 _ = watchdog_tick.tick() => {
                     self.check_kernel_liveness().await;

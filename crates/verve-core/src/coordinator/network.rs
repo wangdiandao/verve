@@ -241,7 +241,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         self.reconcile_sysproxy_state(guard_due).await;
         if readback_due {
-            self.verify_live_tun_state(false).await;
+            self.verify_live_tun_state_readback().await;
         }
     }
 
@@ -456,7 +456,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.sysproxy_applied && self.syncable.sysproxy_guard_enabled,
             )
             .await;
-            self.verify_live_tun_state(false).await;
+            self.verify_live_tun_state_readback().await;
 
             if let Err(err) = self.refresh_proxies_internal().await {
                 tracing::debug!(
@@ -660,6 +660,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     match self.preflight_compile_profile(&active_id).await {
                         Ok(()) => match self.stop_supervisor().await {
                             Ok(()) => {
+                                self.clear_tun_start_verification();
                                 self.kernel_expected_running = false;
                                 self.remove_stale_unix_socket();
                                 self.snapshots.publish_runtime(|runtime| {
@@ -732,11 +733,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.sync_supervisor_kind(self.local.service_mode_enabled);
         }
 
-        // Confirm the TUN device with the live kernel (start/reload paths above already waited
-        // for it). If Mihomo could not create it, revert the intent so the switch, tray and next
-        // start stay consistent, and surface an actionable error instead of a fake ON state.
-        if enabled && let Some(reason) = self.verify_live_tun_state(false).await {
+        // Confirm the TUN device with the live kernel (waiting inline if the start/reload above
+        // armed a startup grace window). If Mihomo could not create it, revert the intent so the
+        // switch, tray and next start stay consistent, and surface an actionable error instead of
+        // a fake ON state.
+        if enabled && let Some(reason) = self.confirm_tun_enabled_blocking().await {
             self.syncable.tun_enabled = false;
+            self.clear_tun_start_verification();
             if let Some(active_id) = self.syncable.active_profile_id.clone()
                 && let Err(err) = self
                     .compile_reload_and_refresh_active(&active_id, None)
@@ -787,7 +790,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
         self.publish_sysproxy_readback().await;
         if !enabled {
-            self.verify_live_tun_state(false).await;
+            self.clear_tun_start_verification();
+            self.verify_live_tun_state_readback().await;
         }
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();

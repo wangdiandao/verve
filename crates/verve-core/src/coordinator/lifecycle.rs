@@ -28,17 +28,39 @@ pub(super) const WATCHDOG_IPC_FAILURE_THRESHOLD: u32 = 3;
 /// Per-probe fallback timeout when checking Mihomo's control plane during a service IPC hiccup.
 const WATCHDOG_CONTROL_PLANE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Maximum time to wait for Mihomo to report its TUN device up after a fresh kernel start.
+/// Maximum time to wait for Mihomo to report its TUN device up after a fresh kernel start, clean
+/// restart, or in-place TUN `PATCH /configs` (non-blocking startup grace window).
 ///
-/// Mihomo serves its controller concurrently with applying the initial config, so `GET /configs`
-/// can briefly report `tun.enable == false` before the device has been created.
-const TUN_START_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Mihomo serves its controller concurrently with applying the initial config, and on a Windows
+/// cold boot the OS PnP subsystem can take 10+ seconds to start the Wintun adapter while other
+/// boot drivers and services initialize.
+const TUN_START_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Poll interval while waiting for the TUN device after a fresh kernel start.
+/// Maximum time to wait inline when the user explicitly toggles TUN ON and Mihomo creates the
+/// device asynchronously (via `PATCH /configs` or Direct -> Service promotion).
+const TUN_TOGGLE_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Poll interval while waiting for the TUN device to come up.
 const TUN_START_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Per-request timeout for live TUN state probes (`GET /configs`).
 const TUN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Tracks an active non-blocking TUN startup/reload verification grace window.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TunStartVerifyState {
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) next_poll: tokio::time::Instant,
+    /// Whether at least one probe during this grace window explicitly saw `tun.enable == false`.
+    pub(super) confirmed_down: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunProbeOutcome {
+    Up,
+    Down,
+    ProbeFailed,
+}
 
 /// Hard total deadline for OS session-ending (logoff/shutdown) cleanup so Windows never kills the
 /// process before OS System Proxy is restored.
@@ -235,7 +257,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         // Publish the TUN switch from Mihomo's live state rather than the configured intent, so a
         // device that could not be created (missing privileges, adapter conflict) never shows ON.
-        self.verify_live_tun_state(true).await;
+        // If Wintun/TUN is still coming up (common on Windows cold boot), arm a non-blocking grace
+        // window instead of stalling system proxy takeover or emitting premature errors.
+        self.begin_tun_start_verification().await;
 
         // Re-apply desired OS system proxy intent now that the kernel is ready to accept traffic.
         if self.syncable.system_proxy_enabled
@@ -349,6 +373,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             let _ = self.supervisor.refresh_running().await;
             self.remove_stale_unix_socket();
+            self.clear_tun_start_verification();
             self.kernel_expected_running = false;
             self.snapshots.publish_runtime(|runtime| {
                 runtime.kernel_running = false;
@@ -370,6 +395,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn handle_stop_kernel(&mut self) -> Result<(), CoreError> {
         let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
+        self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;
 
@@ -502,6 +528,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         service_failure: Option<(ServiceErrorKind, String)>,
     ) {
         let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
+        self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;
 
@@ -592,8 +619,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 );
             }
             // Mihomo applies `PUT /configs` synchronously, so the TUN state is final here; a
-            // patched TUN device may still be coming up.
-            self.verify_live_tun_state(wait_for_tun).await;
+            // patched TUN device may still be coming up and uses the non-blocking grace window.
+            if wait_for_tun {
+                self.begin_tun_start_verification().await;
+            } else {
+                self.verify_live_tun_state_readback().await;
+            }
         } else if let Some(secret) = post_reload_secret {
             self.kernel.set_secret(secret);
         }
@@ -749,8 +780,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 running_pid: Some(pid),
             };
         });
-        // A clean restart re-creates the TUN device; wait for it like a fresh start.
-        self.verify_live_tun_state(true).await;
+        // A clean restart re-creates the TUN device; wait for it via the startup grace window.
+        self.begin_tun_start_verification().await;
         Ok(pid)
     }
 
@@ -855,6 +886,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         // If recovery failed and the kernel is no longer running, immediately disable OS System
         // Proxy and publish dead runtime state so user internet is never blackholed.
         if !recovered && !self.supervisor.refresh_running().await.unwrap_or(false) {
+            self.clear_tun_start_verification();
             self.kernel_expected_running = false;
             self.disable_os_sysproxy_best_effort("reload_rollback_failed")
                 .await;
@@ -881,6 +913,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn handle_shutdown(&mut self) -> Result<(), CoreError> {
         let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
         self.shutdown_token.cancel();
+        self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;
         self.crash_restart_due = None;
@@ -917,6 +950,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn handle_session_ending(&mut self) -> Result<(), CoreError> {
         let deadline = tokio::time::Instant::now() + SESSION_ENDING_HARD_DEADLINE;
         self.shutdown_token.cancel();
+        self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;
         if let Some(ref mgr) = self.hotkey_manager {
@@ -962,55 +996,215 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         stop_res
     }
 
-    /// Confirms the live TUN state with the running kernel and publishes it to
-    /// `RuntimeSlice::tun_enabled`.
+    fn tun_start_verify_timeout(&self) -> Duration {
+        self.config
+            .tun_start_verify_timeout_override
+            .unwrap_or(TUN_START_VERIFY_TIMEOUT)
+    }
+
+    fn tun_toggle_verify_timeout(&self) -> Duration {
+        self.config
+            .tun_start_verify_timeout_override
+            .unwrap_or(TUN_TOGGLE_VERIFY_TIMEOUT)
+    }
+
+    fn tun_verify_poll_interval(timeout: Duration) -> Duration {
+        TUN_START_VERIFY_POLL_INTERVAL.min((timeout / 4).max(Duration::from_millis(10)))
+    }
+
+    /// Cancels any active non-blocking TUN startup/reload verification grace window.
+    pub(super) fn clear_tun_start_verification(&mut self) {
+        self.tun_start_verify = None;
+    }
+
+    /// Returns the next scheduled poll instant when a TUN startup grace window is active.
+    pub(super) fn tun_start_verify_next_poll(&self) -> Option<tokio::time::Instant> {
+        self.tun_start_verify.map(|state| state.next_poll)
+    }
+
+    fn tun_requested_while_running(&self) -> bool {
+        self.syncable.tun_enabled && self.kernel_expected_running && self.supervisor.is_running()
+    }
+
+    async fn probe_tun_active_once(&mut self) -> TunProbeOutcome {
+        match tokio::time::timeout(TUN_PROBE_TIMEOUT, self.kernel.fetch_tun_active()).await {
+            Ok(Ok(Some(true) | None)) => TunProbeOutcome::Up,
+            Ok(Ok(Some(false))) => TunProbeOutcome::Down,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "live TUN state probe failed");
+                TunProbeOutcome::ProbeFailed
+            }
+            Err(_) => {
+                tracing::debug!("live TUN state probe timed out");
+                TunProbeOutcome::ProbeFailed
+            }
+        }
+    }
+
+    fn report_tun_unavailable(&self) -> TunUnavailableReason {
+        let reason = self.tun_unavailable_reason();
+        let message = reason.to_string();
+        tracing::warn!(reason = ?reason, detail = %message, "kernel reports the TUN device is not up");
+        self.publish_tun_truth(false, Some(message));
+        reason
+    }
+
+    /// Starts (or immediately completes) non-blocking TUN verification after a fresh kernel start,
+    /// clean restart, or in-place TUN `PATCH /configs`.
     ///
-    /// - TUN not requested or kernel stopped: publishes `false`.
-    /// - Kernel reports the device up (or cannot report live state): publishes `true`.
-    /// - Kernel reports the device down: publishes `false` plus an actionable `last_error` and
-    ///   returns that message. With `wait_for_device`, polls up to [`TUN_START_VERIFY_TIMEOUT`]
-    ///   first because Mihomo answers its controller before the initial config is fully applied.
+    /// Probes once immediately so already-ready devices publish `tun_enabled = true` with zero
+    /// latency; if the device is not up yet (for example Wintun PnP initialization during a
+    /// Windows cold boot), arms a non-blocking grace window polled by `run_loop` so neither
+    /// system proxy takeover nor coordinator commands stall and premature `DeviceCreationFailed`
+    /// alerts are suppressed until the grace window expires.
+    pub(super) async fn begin_tun_start_verification(&mut self) {
+        if !self.tun_requested_while_running() {
+            self.clear_tun_start_verification();
+            self.publish_tun_truth(false, None);
+            return;
+        }
+
+        match self.probe_tun_active_once().await {
+            TunProbeOutcome::Up => {
+                self.clear_tun_start_verification();
+                self.publish_tun_truth(true, None);
+            }
+            outcome @ (TunProbeOutcome::Down | TunProbeOutcome::ProbeFailed) => {
+                let confirmed_down = matches!(outcome, TunProbeOutcome::Down);
+                let timeout = self.tun_start_verify_timeout();
+                if timeout.is_zero() {
+                    self.clear_tun_start_verification();
+                    if confirmed_down {
+                        self.report_tun_unavailable();
+                    } else {
+                        self.publish_tun_truth(true, None);
+                    }
+                    return;
+                }
+
+                self.publish_tun_truth(false, None);
+                let now = tokio::time::Instant::now();
+                let deadline = now + timeout;
+                let poll = Self::tun_verify_poll_interval(timeout);
+                let next_poll = (now + poll).min(deadline);
+                self.tun_start_verify = Some(TunStartVerifyState {
+                    deadline,
+                    next_poll,
+                    confirmed_down,
+                });
+                tracing::debug!(
+                    timeout_ms = timeout.as_millis(),
+                    confirmed_down,
+                    "TUN device not yet reported up after kernel start/reload; entering async grace window"
+                );
+            }
+        }
+    }
+
+    /// Advances an active non-blocking TUN startup verification grace window on its poll tick or
+    /// when triggered early by a periodic read-back / OS network transition event.
+    pub(super) async fn poll_tun_start_verify(&mut self) {
+        let Some(mut state) = self.tun_start_verify else {
+            return;
+        };
+        if !self.tun_requested_while_running() {
+            self.clear_tun_start_verification();
+            self.publish_tun_truth(false, None);
+            return;
+        }
+
+        match self.probe_tun_active_once().await {
+            TunProbeOutcome::Up => {
+                self.clear_tun_start_verification();
+                self.publish_tun_truth(true, None);
+                return;
+            }
+            TunProbeOutcome::Down => {
+                state.confirmed_down = true;
+            }
+            TunProbeOutcome::ProbeFailed => {}
+        }
+
+        let now = tokio::time::Instant::now();
+        if now < state.deadline {
+            let poll = Self::tun_verify_poll_interval(self.tun_start_verify_timeout());
+            state.next_poll = (now + poll).min(state.deadline);
+            self.tun_start_verify = Some(state);
+            return;
+        }
+
+        self.clear_tun_start_verification();
+        if state.confirmed_down {
+            self.report_tun_unavailable();
+        } else {
+            self.publish_tun_truth(true, None);
+        }
+    }
+
+    /// Confirms live TUN state on periodic read-back, OS wake/network events, or synchronous
+    /// `PUT /configs` reloads.
     ///
-    /// Probe failures (controller unreachable) keep the previously published value, except when
-    /// waiting after a fresh start where the configured intent is published as a fallback.
-    pub(super) async fn verify_live_tun_state(
-        &mut self,
-        wait_for_device: bool,
-    ) -> Option<TunUnavailableReason> {
-        let requested = self.syncable.tun_enabled
-            && self.kernel_expected_running
-            && self.supervisor.is_running();
-        if !requested {
+    /// While a startup/reload grace window is active, advances that grace window instead of
+    /// emitting premature `DeviceCreationFailed` warnings (and clears it immediately as soon as
+    /// Mihomo reports the TUN device up).
+    pub(super) async fn verify_live_tun_state_readback(&mut self) {
+        if self.tun_start_verify.is_some() {
+            self.poll_tun_start_verify().await;
+            return;
+        }
+
+        if !self.tun_requested_while_running() {
+            self.publish_tun_truth(false, None);
+            return;
+        }
+
+        match self.probe_tun_active_once().await {
+            TunProbeOutcome::Up => self.publish_tun_truth(true, None),
+            TunProbeOutcome::Down => {
+                self.report_tun_unavailable();
+            }
+            TunProbeOutcome::ProbeFailed => {}
+        }
+    }
+
+    /// Synchronously confirms that TUN came up for an explicit user `SetTunEnabled(true)` command.
+    ///
+    /// If the preceding start/reload armed an async grace window (for example a `PATCH /configs`
+    /// or Direct -> Service restart where Mihomo creates Wintun concurrently), waits inline up to
+    /// [`TUN_TOGGLE_VERIFY_TIMEOUT`] (consuming the grace window) before deciding success or
+    /// returning [`TunUnavailableReason`]. For synchronous `PUT /configs` reloads with no pending
+    /// grace window, probes once immediately with zero wait.
+    pub(super) async fn confirm_tun_enabled_blocking(&mut self) -> Option<TunUnavailableReason> {
+        let pending = self.tun_start_verify.take();
+        if !self.tun_requested_while_running() {
             self.publish_tun_truth(false, None);
             return None;
         }
 
-        let deadline = tokio::time::Instant::now()
-            + if wait_for_device {
-                TUN_START_VERIFY_TIMEOUT
-            } else {
-                Duration::ZERO
-            };
-        let mut confirmed_down = false;
+        let wait_for_device = pending.is_some();
+        let timeout = if wait_for_device {
+            self.tun_toggle_verify_timeout()
+        } else {
+            Duration::ZERO
+        };
+        let poll = Self::tun_verify_poll_interval(timeout);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut confirmed_down = pending.is_some_and(|state| state.confirmed_down);
+
         loop {
-            match tokio::time::timeout(TUN_PROBE_TIMEOUT, self.kernel.fetch_tun_active()).await {
-                Ok(Ok(Some(true) | None)) => {
+            match self.probe_tun_active_once().await {
+                TunProbeOutcome::Up => {
                     self.publish_tun_truth(true, None);
                     return None;
                 }
-                Ok(Ok(Some(false))) => confirmed_down = true,
-                Ok(Err(err)) => {
-                    tracing::debug!(error = %err, "live TUN state probe failed");
-                }
-                Err(_) => {
-                    tracing::debug!("live TUN state probe timed out");
-                }
+                TunProbeOutcome::Down => confirmed_down = true,
+                TunProbeOutcome::ProbeFailed => {}
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
             }
-            tokio::time::sleep(TUN_START_VERIFY_POLL_INTERVAL.min(deadline - now)).await;
+            tokio::time::sleep(poll.min(deadline - now)).await;
         }
 
         if !confirmed_down {
@@ -1020,11 +1214,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return None;
         }
 
-        let reason = self.tun_unavailable_reason();
-        let message = reason.to_string();
-        tracing::warn!(reason = ?reason, detail = %message, "kernel reports the TUN device is not up");
-        self.publish_tun_truth(false, Some(message));
-        Some(reason)
+        Some(self.report_tun_unavailable())
     }
 
     /// Publishes `tun_enabled = live` only when something changed, attaching `error` as
@@ -1204,7 +1394,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.last_sysproxy_guard_check = Instant::now();
         self.snapshots.publish_runtime(|runtime| {
             runtime.system_proxy_enabled = true;
-            runtime.last_error = None;
+            clear_non_tun_last_error(runtime);
         });
         Ok(())
     }
@@ -1218,7 +1408,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.sysproxy_applied = false;
         self.snapshots.publish_runtime(|runtime| {
             runtime.system_proxy_enabled = false;
-            runtime.last_error = None;
+            clear_non_tun_last_error(runtime);
         });
         Ok(())
     }
@@ -1247,6 +1437,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         }
         self.sysproxy_applied = false;
+    }
+}
+
+/// Clears `runtime.last_error` unless it carries an active TUN-unavailable diagnostic, so an
+/// unrelated System Proxy takeover or toggle does not wipe out a TUN failure notice.
+fn clear_non_tun_last_error(runtime: &mut crate::snapshot::RuntimeSlice) {
+    if !runtime
+        .last_error
+        .as_deref()
+        .is_some_and(|err| err.starts_with(TUN_UNAVAILABLE_PREFIX))
+    {
+        runtime.last_error = None;
     }
 }
 
@@ -1566,5 +1768,18 @@ mod tests {
         )
         .expect_err("TCP table inspection failure must fail closed");
         assert!(matches!(inspect_err, CoreError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn clear_non_tun_last_error_preserves_tun_diagnostic_and_clears_others() {
+        let mut runtime = crate::snapshot::RuntimeSlice::default();
+        let tun_err = TunUnavailableReason::DeviceCreationFailed.to_string();
+        runtime.last_error = Some(tun_err.clone());
+        clear_non_tun_last_error(&mut runtime);
+        assert_eq!(runtime.last_error.as_deref(), Some(tun_err.as_str()));
+
+        runtime.last_error = Some("system proxy failed".to_owned());
+        clear_non_tun_last_error(&mut runtime);
+        assert!(runtime.last_error.is_none());
     }
 }
