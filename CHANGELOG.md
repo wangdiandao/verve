@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Fixed false-positive TUN device creation errors (`DeviceCreationFailed`) right after a Windows cold boot when PnP takes longer than 5 seconds to bring up the Wintun adapter: kernel start, clean restart, and in-place TUN `PATCH /configs` now use a non-blocking 20-second startup verification grace window polled every 250 ms on the coordinator loop (never stalling OS system proxy takeover or coordinator commands, while suppressing premature errors from periodic read-backs and `network_changed` events until the grace window expires), explicit TUN toggles wait up to 10 seconds when creating the adapter asynchronously, and enabling/disabling OS System Proxy no longer clears an active TUN-unavailable diagnostic.
+
 ## 0.5.2 - 2026-12-11
 
 ### Core & Kernel

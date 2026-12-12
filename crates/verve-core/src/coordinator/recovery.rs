@@ -229,6 +229,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         // The kernel went down with the old service process: publish it as stopped (without a
         // crash or system proxy teardown) and start it again on the current supervisor.
+        self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
         self.snapshots.publish_runtime(|runtime| {

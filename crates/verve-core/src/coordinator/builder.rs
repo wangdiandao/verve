@@ -87,6 +87,9 @@ pub struct CoordinatorConfig {
     pub kernel_watchdog_interval: Duration,
     /// Optional override for System Proxy Guard check interval (primarily for fast tests).
     pub sysproxy_guard_interval_override: Option<Duration>,
+    /// Optional override for the TUN device startup/toggle verification grace window
+    /// (primarily for fast deterministic tests).
+    pub tun_start_verify_timeout_override: Option<Duration>,
     /// First automatic restart delay after an unexpected kernel exit; later attempts double it
     /// (1 s, 2 s, 4 s by default) until more than three crashes within 60 s stop the retries.
     pub crash_restart_base_delay: Duration,
@@ -178,6 +181,10 @@ impl fmt::Debug for CoordinatorConfig {
                 "sysproxy_guard_interval_override",
                 &self.sysproxy_guard_interval_override,
             )
+            .field(
+                "tun_start_verify_timeout_override",
+                &self.tun_start_verify_timeout_override,
+            )
             .field("crash_restart_base_delay", &self.crash_restart_base_delay)
             .field("geo_data_sources", &self.geo_data_sources)
             .field("bundled_geo_data_dir", &self.bundled_geo_data_dir)
@@ -233,6 +240,7 @@ impl Default for CoordinatorConfig {
             precheck_mixed_port: false,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
             sysproxy_guard_interval_override: None,
+            tun_start_verify_timeout_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: Vec::new(),
             bundled_geo_data_dir: None,
@@ -638,6 +646,7 @@ impl MihomoCoordinatorBuilder {
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
+            tun_start_verify_timeout_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
             bundled_geo_data_dir: self.bundled_geo_data_dir,
@@ -726,6 +735,7 @@ impl MihomoCoordinatorBuilder {
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
+            tun_start_verify_timeout_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
             bundled_geo_data_dir: self.bundled_geo_data_dir,
