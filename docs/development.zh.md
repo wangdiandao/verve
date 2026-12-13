@@ -108,6 +108,18 @@ Verve 在 [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json) 中统
 
 拉取脚本会在解压前严格校验下载归档的 SHA-256 摘要，原子落盘后通过 `mihomo -v` 验证版本。发布打包复用同一脚本并将 `mihomo.exe` / `mihomo` 与 `verve-app` 同目录打包作为内置侧车。运行时内核探测优先级为：（1）`local.mihomo_binary_path` 显式路径（可在 **设置 > 内核与覆写** 配置）、（2）`VERVE_MIHOMO_BIN` 环境变量、（3）当前可执行文件同目录的内置侧车、（4）系统 `PATH` 与平台默认安装路径。
 
+检查或升级上游 Mihomo 版本：
+
+```sh
+# 仅检查 MetaCubeX/mihomo 是否有更新的稳定版本
+python scripts/update-mihomo.py --check
+# 下载各平台归档、校验 SHA-256，并同步更新 scripts/mihomo-sidecar.json、
+# assets/THIRD-PARTY-LICENSES.txt 与 CHANGELOG.md
+python scripts/update-mihomo.py
+```
+
+定时工作流 [`.github/workflows/mihomo-update.yml`](../.github/workflows/mihomo-update.yml) 每日自动执行（亦支持 `workflow_dispatch` 手动触发），在检测到新的稳定版 Mihomo 时自动更新上述文件并创建或更新 PR。若使用默认 `GITHUB_TOKEN` 创建 PR，需在仓库 **Settings → Actions → General** 中启用「Allow GitHub Actions to create and approve pull requests」。
+
 <a id="windows-nsis-build"></a>
 
 ## Windows NSIS 安装包构建

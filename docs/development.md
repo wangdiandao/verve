@@ -108,6 +108,18 @@ Verve pins official `MetaCubeX/mihomo` release assets and SHA-256 checksums in [
 
 Both scripts strictly verify the downloaded archive's SHA-256 digest against `scripts/mihomo-sidecar.json` before extraction, install atomically, and check `mihomo -v`. Release packaging invokes the same script with the release output directory so `mihomo.exe` / `mihomo` ships alongside `verve-app` as a sibling sidecar. At runtime, binary resolution prioritizes: (1) explicit `local.mihomo_binary_path` (configurable in **Settings > Kernel & Overrides**), (2) `VERVE_MIHOMO_BIN`, (3) the sibling sidecar next to the executable, and (4) `PATH` / platform standard install paths.
 
+To check for or apply a newer upstream Mihomo release:
+
+```sh
+# Check whether a newer MetaCubeX/mihomo release is available
+python scripts/update-mihomo.py --check
+# Download all pinned platform assets, verify SHA-256 digests, and update
+# scripts/mihomo-sidecar.json, assets/THIRD-PARTY-LICENSES.txt, and CHANGELOG.md
+python scripts/update-mihomo.py
+```
+
+The scheduled GitHub Actions workflow [`.github/workflows/mihomo-update.yml`](../.github/workflows/mihomo-update.yml) runs `scripts/update-mihomo.py` daily (and via `workflow_dispatch`) to open or update a pull request whenever a newer stable Mihomo release is published. Repository Settings -> Actions -> General must allow GitHub Actions to create pull requests for the workflow to open PRs with `GITHUB_TOKEN`.
+
 <a id="windows-nsis-build"></a>
 
 ## Windows NSIS installer build
