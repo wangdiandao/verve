@@ -51,7 +51,7 @@ pub use webdav_sheet::WebDavHistorySheet;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::{symbol_icon, symbol_icon_state};
-use crate::shell::{ShellHandle, build_theme_from_settings};
+use crate::shell::{ShellHandle, build_theme_from_settings_with_contrast};
 
 /// Renders an Editorial Sanctuary section: emphasized [`EditorialHeader`] (`TitleMedium`) above a
 /// borderless [`SegmentedGroup`] (`24px` outer / `4px` inner radii on `surface_container_low`).
@@ -552,8 +552,10 @@ impl SettingsView {
         let settings = self.store.read(cx).settings().clone();
         crate::i18n::apply_locale(&settings.syncable.locale);
         crate::i18n::sync_editor_labels(cx);
+        crate::i18n::sync_material_strings(cx);
+        let contrast = gpui_material::current_contrast(cx);
         apply_theme(
-            build_theme_from_settings(&settings, window.appearance()),
+            build_theme_from_settings_with_contrast(&settings, window.appearance(), contrast),
             cx,
         );
         cx.refresh_windows();

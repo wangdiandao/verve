@@ -7,7 +7,8 @@ use gpui_base::TypographyTokens;
 use gpui_material::MaterialTheme;
 use gpui_material::foundation::color as argb_to_hsla;
 use gpui_material::theme::{
-    Appearance, Argb, ColorRole, ColorScheme, Density, DynamicVariant, MotionScheme, SpecVersion,
+    Appearance, Argb, ColorRole, ColorScheme, ContrastLevel, Density, DynamicVariant, MotionScheme,
+    SpecVersion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -220,23 +221,41 @@ pub fn build_material_theme(
 }
 
 /// Builds a [`MaterialTheme`] with the requested [`AppearanceMode`], optional seed ARGB color,
-/// host `system_dark` flag, and machine-local [`UiDensity`].
+/// host `system_dark` flag, and machine-local [`UiDensity`] at [`ContrastLevel::Standard`].
 pub fn build_material_theme_with_density(
     mode: AppearanceMode,
     seed_argb: Option<u32>,
     system_dark: bool,
     density: UiDensity,
 ) -> MaterialTheme {
+    build_material_theme_with_options(
+        mode,
+        seed_argb,
+        system_dark,
+        density,
+        ContrastLevel::Standard,
+    )
+}
+
+/// Builds a [`MaterialTheme`] with the requested [`AppearanceMode`], optional seed ARGB color,
+/// host `system_dark` flag, machine-local [`UiDensity`], and accessibility [`ContrastLevel`].
+pub fn build_material_theme_with_options(
+    mode: AppearanceMode,
+    seed_argb: Option<u32>,
+    system_dark: bool,
+    density: UiDensity,
+    contrast: ContrastLevel,
+) -> MaterialTheme {
     let appearance = mode.resolve_appearance(system_dark);
     let colors = match seed_argb {
         Some(argb) => ColorScheme::from_seed_with(
             Argb::from_u32(argb),
             appearance,
-            0.0,
+            contrast.value(),
             DynamicVariant::TonalSpot,
             SpecVersion::Spec2021,
         ),
-        None => ColorScheme::baseline(appearance),
+        None => ColorScheme::baseline_with_contrast(appearance, contrast),
     };
     MaterialTheme::baseline(appearance)
         .colors(colors)
@@ -426,6 +445,7 @@ struct CachedThemeTokens {
     primary: Argb,
     secondary: Argb,
     surface: Argb,
+    on_surface: Argb,
     error: Argb,
     tokens: ThemeTokens,
 }
@@ -439,6 +459,7 @@ impl CachedThemeTokens {
             primary: theme.colors.color(ColorRole::Primary),
             secondary: theme.colors.color(ColorRole::Secondary),
             surface: theme.colors.color(ColorRole::Surface),
+            on_surface: theme.colors.color(ColorRole::OnSurface),
             error: theme.colors.color(ColorRole::Error),
             tokens: ThemeTokens::from_theme(theme),
         }
@@ -449,6 +470,7 @@ impl CachedThemeTokens {
             && self.primary == theme.colors.color(ColorRole::Primary)
             && self.secondary == theme.colors.color(ColorRole::Secondary)
             && self.surface == theme.colors.color(ColorRole::Surface)
+            && self.on_surface == theme.colors.color(ColorRole::OnSurface)
             && self.error == theme.colors.color(ColorRole::Error)
     }
 }

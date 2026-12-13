@@ -35,9 +35,9 @@ use verve_core::{
     ServiceStatus, SettingsSlice,
 };
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState, MorphLoader,
-    SharedAxisTransition, ThemeTokens, UiDensity, VerveLogoMark, apply_theme,
-    build_material_theme_with_density, theme_tokens,
+    AppearanceMode, ContrastLevel, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState,
+    MorphLoader, SharedAxisTransition, ThemeTokens, UiDensity, VerveLogoMark, apply_theme,
+    build_material_theme_with_options, theme_tokens,
 };
 
 use crate::bridge::{
@@ -231,15 +231,27 @@ pub(crate) const fn is_dark_window_appearance(appearance: WindowAppearance) -> b
     )
 }
 
-/// Builds the active [`MaterialTheme`] from `settings` and the host window `appearance`.
+/// Builds the active [`MaterialTheme`] from `settings` and the host window `appearance`
+/// at [`ContrastLevel::Standard`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_theme_from_settings(
     settings: &SettingsSlice,
     appearance: WindowAppearance,
 ) -> MaterialTheme {
+    build_theme_from_settings_with_contrast(settings, appearance, ContrastLevel::Standard)
+}
+
+/// Builds the active [`MaterialTheme`] from `settings`, the host window `appearance`,
+/// and the resolved accessibility [`ContrastLevel`].
+pub(crate) fn build_theme_from_settings_with_contrast(
+    settings: &SettingsSlice,
+    appearance: WindowAppearance,
+    contrast: ContrastLevel,
+) -> MaterialTheme {
     let mode = AppearanceMode::from_config_str(&settings.syncable.theme_mode)
         .unwrap_or(AppearanceMode::System);
     let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
-    build_material_theme_with_density(
+    build_material_theme_with_options(
         mode,
         settings
             .syncable
@@ -247,6 +259,7 @@ pub(crate) fn build_theme_from_settings(
             .or(Some(DEFAULT_SEED_ARGB)),
         is_dark_window_appearance(appearance),
         density,
+        contrast,
     )
 }
 
@@ -368,12 +381,18 @@ impl AppShell {
                 }
                 DomainKind::Settings => {
                     let settings = store.read(cx).settings().clone();
+                    let contrast = gpui_material::current_contrast(cx);
                     apply_theme(
-                        build_theme_from_settings(&settings, window.appearance()),
+                        build_theme_from_settings_with_contrast(
+                            &settings,
+                            window.appearance(),
+                            contrast,
+                        ),
                         cx,
                     );
                     crate::i18n::apply_locale(&settings.syncable.locale);
                     crate::i18n::sync_editor_labels(cx);
+                    crate::i18n::sync_material_strings(cx);
                     this.notify_theme_dependents(cx);
                 }
                 DomainKind::Telemetry
@@ -447,15 +466,20 @@ impl AppShell {
     }
 
     /// Synchronizes the active [`MaterialTheme`] with a changed OS window `appearance`
-    /// when `syncable.theme_mode` is set to `"system"`.
+    /// when `syncable.theme_mode` is set to `"system"`, and refreshes OS high-contrast state.
     pub fn sync_system_appearance(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
+        let prev_contrast = gpui_material::current_contrast(cx);
+        let contrast = gpui_material::sync_system_contrast(cx);
         let settings = self.store.read(cx).settings().clone();
         let mode = AppearanceMode::from_config_str(&settings.syncable.theme_mode)
             .unwrap_or(AppearanceMode::System);
-        if mode != AppearanceMode::System {
+        if mode != AppearanceMode::System && contrast == prev_contrast {
             return;
         }
-        apply_theme(build_theme_from_settings(&settings, appearance), cx);
+        apply_theme(
+            build_theme_from_settings_with_contrast(&settings, appearance, contrast),
+            cx,
+        );
         self.notify_theme_dependents(cx);
     }
 
@@ -1585,7 +1609,9 @@ impl AppShell {
         .accessible_label(rust_i18n::t!("command_palette.accessible_label").into_owned())
         .placeholder(rust_i18n::t!("command_palette.placeholder").into_owned())
         .empty_label(rust_i18n::t!("command_palette.empty").into_owned())
+        .clear_label(rust_i18n::t!("material.clear").into_owned())
         .close_label(rust_i18n::t!("shell.window.close").into_owned())
+        .scrim_top_inset(px(TITLE_BAR_HEIGHT_PX))
         .layer(1)
         .scrim_opacity(scrim_opacity)
         .on_select(move |item, window, cx| match item.id().as_ref() {
@@ -2126,5 +2152,23 @@ mod tests {
             &settings,
             WindowAppearance::Light
         )));
+
+        let standard = build_theme_from_settings_with_contrast(
+            &settings,
+            WindowAppearance::Light,
+            ContrastLevel::Standard,
+        );
+        let high = build_theme_from_settings_with_contrast(
+            &settings,
+            WindowAppearance::Light,
+            ContrastLevel::High,
+        );
+        assert_ne!(
+            standard
+                .colors
+                .color(gpui_material::theme::ColorRole::Primary),
+            high.colors.color(gpui_material::theme::ColorRole::Primary),
+            "high contrast theme must derive distinct higher-contrast roles"
+        );
     }
 }

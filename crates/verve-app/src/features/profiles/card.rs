@@ -445,6 +445,7 @@ impl ProfilesView {
             .size(ControlSize::ExtraSmall),
             overflow_items,
         )
+        .accessible_label(more_label.clone())
         .appearance(editorial_menu_style());
         actions = actions.child(Tooltip::plain(
             ("profile-more-tip", idx),

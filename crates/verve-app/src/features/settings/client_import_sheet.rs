@@ -819,10 +819,12 @@ impl SettingsView {
     ) -> ListItem {
         let view = cx.weak_entity();
         let outer_density = material_theme(cx).layout.density;
+        let choose_client_label =
+            rust_i18n::t!("settings.maintenance.client_import.choose_client_btn").into_owned();
         let trigger = ThemeScope::new(
             Button::tonal(
                 "settings-client-import-trigger",
-                rust_i18n::t!("settings.maintenance.client_import.choose_client_btn").into_owned(),
+                choose_client_label.clone(),
             )
             .size(ControlSize::Small)
             .leading_icon(symbol_icon(Symbol::MOVE_TO_INBOX))
@@ -832,8 +834,9 @@ impl SettingsView {
 
         // `gpui_material::Menu` caps its scroll viewport at `min(viewport_h * 0.7, 420px)`.
         // Rendering the 9-client list under `Density::Compact` (44px rows + 12px editorial
-        // surface padding = 408px) keeps all 9 items and the rounded bottom corners unclipped
-        // on standard desktop windows while still scrolling cleanly on very short viewports.
+        // surface padding = 408px) keeps all 9 items visible without scrolling on standard
+        // desktop windows, while still scrolling cleanly (with unclipped rounded corners and
+        // shadows in `gpui-material 0.6.0`) on very short viewports.
         let item_style = MenuItemStyle {
             shape: Some(CornerRole::Medium.shape()),
             ..Default::default()
@@ -877,6 +880,7 @@ impl SettingsView {
                         .collect::<Vec<_>>()
                 },
             )
+            .accessible_label(choose_client_label)
             .anchor(Anchor::TopRight)
             .appearance(editorial_menu_style()),
         )

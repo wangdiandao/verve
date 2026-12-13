@@ -225,7 +225,7 @@ impl OverviewView {
                     format!("overview-terminal-shell-{}", shell.id_str()),
                     shell.label(),
                 )
-                .checked(active_shell == shell)
+                .radio(active_shell == shell)
                 .on_activate(move |_, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.set_terminal_shell(shell, cx);

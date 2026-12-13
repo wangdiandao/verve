@@ -194,7 +194,7 @@ pub(crate) fn render_collapsible_search_bar(
                 })
                 .child(symbol_icon(Symbol::SEARCH).size(px(18.0))),
         )
-        .input(move |field| field.clear_label(clear_label));
+        .clear_label(clear_label);
 
     let mut collapsible = gpui_base::Collapsible::new()
         .w_full()
