@@ -251,6 +251,9 @@ mod tests {
 
     #[test]
     fn localizes_actionable_errors_and_preserves_technical_details() {
+        let _locale_guard = crate::i18n::LOCALE_TEST_LOCK
+            .write()
+            .expect("acquire locale write lock");
         apply_locale("zh-CN");
 
         assert!(localize_core_error(&CoreError::NoActiveProfile).contains("活动配置"));

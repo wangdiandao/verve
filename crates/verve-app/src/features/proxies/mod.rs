@@ -1154,12 +1154,12 @@ impl Render for ProxiesView {
             .placeholder(rust_i18n::t!("proxies.search_placeholder").into_owned())
             .leading(symbol_icon(Symbol::SEARCH))
             .clear_button(true)
+            .clear_label(clear_label)
             .style(SearchStyle {
                 container: Some(tokens.surface_container_high),
                 content: Some(tokens.on_surface_variant),
                 ..Default::default()
-            })
-            .input(move |field| field.clear_label(clear_label));
+            });
 
             let mut collapsible = BaseCollapsible::new()
                 .w_full()

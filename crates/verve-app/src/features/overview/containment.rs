@@ -149,7 +149,7 @@ impl OverviewView {
                     format!("overview-profile-opt-{}", entry.id),
                     entry.name.clone(),
                 )
-                .checked(is_active)
+                .radio(is_active)
                 .on_activate(move |_, _| {
                     activate_commands.activate_profile(target_id.clone());
                 })
@@ -166,6 +166,7 @@ impl OverviewView {
                     .trailing_icon(symbol_icon(Symbol::ARROW_DROP_DOWN)),
                 profile_menu_items,
             )
+            .accessible_label(current_profile_label)
             .appearance(editorial_menu_style()),
         );
 

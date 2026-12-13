@@ -33,4 +33,4 @@ pub use window::{
     AppDataDir, AppShell, default_main_window_options, default_main_window_options_with_size,
     resolve_health_indicator, resolve_runtime_alert_message, resolve_saved_window_size,
 };
-pub(crate) use window::{build_theme_from_settings, is_dark_window_appearance};
+pub(crate) use window::{build_theme_from_settings_with_contrast, is_dark_window_appearance};

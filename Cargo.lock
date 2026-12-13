@@ -2847,9 +2847,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea85e35d31f2155a7190415f05573aae0751fae147c96b59203c7affff0416fc"
+checksum = "ca9d7fcfa442d56e10b588979f9c172b9ccd8d215fb24c8cfdaf8da24276d546"
 dependencies = [
  "gpui-material-components",
  "gpui-material-extras",
@@ -2860,9 +2860,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material-components"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a12d5213353428abb057082f614984f249aa19ece3571e94becf8fc4a92c2d36"
+checksum = "e7d550d81328390c9787d1f6bcde307948c18012b4c8225940230fc116cee192"
 dependencies = [
  "gpui-base",
  "gpui-material-foundation",
@@ -2873,9 +2873,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material-extras"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6af5c504667e5ca3f7d33f37fea70dac7dbf9cecbbe50a68a6e3dfd4fa76e6b6"
+checksum = "e9cf7376e5cf7840ac69ec425746f6dfe73f8647cafbf2b5c20c98de3fe39b13"
 dependencies = [
  "gpui-base",
  "gpui-material-components",
@@ -2888,9 +2888,9 @@ dependencies = [
 
 [[package]]
 name = "gpui-material-foundation"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bcc5a1954b8f9e1509e289d18b9829820fcce83925a12d59292584a3e5951e0"
+checksum = "343690be5589e24c274806e4894f826ae9a8697e38d9be0143dc6ea2031a3416"
 dependencies = [
  "gpui-base",
  "gpui-material-theme",
@@ -2939,9 +2939,9 @@ checksum = "d384c2022f21c457cdbd07e5c73bc9924d39ec8572d0f060dec035291f5e1513"
 
 [[package]]
 name = "gpui-material-theme"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62d92b33604328b6fcfdff70ee2b6a81eb81edb66147f9692f67634087137942"
+checksum = "54db2ad835eab737bf7dcd4c4647f4daa62d40b9f5f8c4d580b284d5674c5839"
 dependencies = [
  "material-color-utils",
 ]

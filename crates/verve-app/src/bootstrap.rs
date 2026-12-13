@@ -29,8 +29,9 @@ use verve_ui_kit::{apply_theme, init_ui_kit};
 
 use crate::bridge::{CommandDispatcher, TelemetrySource, UiStore};
 use crate::shell::{
-    AppDataDir, AppShell, PendingCrashNotice, TrayController, build_theme_from_settings,
-    default_main_window_options_with_size, resolve_saved_window_size,
+    AppDataDir, AppShell, PendingCrashNotice, TrayController,
+    build_theme_from_settings_with_contrast, default_main_window_options_with_size,
+    resolve_saved_window_size,
 };
 
 /// Application-lifetime GPUI global retaining the strong [`Entity<TrayController>`] handle so
@@ -252,9 +253,14 @@ pub fn run_desktop_app() {
             let initial_window_size = resolve_saved_window_size(&initial_settings.local);
             crate::i18n::apply_locale(&syncable.locale);
             init_ui_kit(
-                build_theme_from_settings(&initial_settings, cx.window_appearance()),
+                build_theme_from_settings_with_contrast(
+                    &initial_settings,
+                    cx.window_appearance(),
+                    gpui_material::system_contrast(),
+                ),
                 cx,
             );
+            crate::i18n::sync_material_strings(cx);
             verve_editor::init(cx);
             crate::i18n::sync_editor_labels(cx);
 
@@ -270,11 +276,16 @@ pub fn run_desktop_app() {
             let open_store = store.clone();
             let open_commands = commands.clone();
             let open_window = Rc::new(move |cx: &mut App| {
-                // Re-sync against the current OS appearance when opening or reopening a window
-                // (e.g. after silent start or while hidden in the tray).
+                // Re-sync against the current OS appearance and high-contrast preference when
+                // opening or reopening a window (e.g. after silent start or while hidden in tray).
                 let current_settings = open_store.read(cx).settings().clone();
+                let contrast = gpui_material::sync_system_contrast(cx);
                 apply_theme(
-                    build_theme_from_settings(&current_settings, cx.window_appearance()),
+                    build_theme_from_settings_with_contrast(
+                        &current_settings,
+                        cx.window_appearance(),
+                        contrast,
+                    ),
                     cx,
                 );
                 let remembered = cx

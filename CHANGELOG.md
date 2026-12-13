@@ -11,6 +11,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### UI & UX
 
+- Upgraded `gpui-material` to `0.6.0` and optimized Verve's Material 3 Expressive controls and accessibility:
+  - Replaced `ModeButtonGroup`'s shrink-wrap container workaround (`segmented_group`) with native `ButtonGroupWidth::FitContent` and enabled `ButtonGroup::sliding_indicator(true)` for continuous spring-animated active capsule transitions across all connected segmented switchers.
+  - Synchronized `gpui-material`'s built-in `MaterialStrings` with Verve's active `zh-CN` / `en-US` locale at startup and on language switches, localizing `ColorPicker` (including its new interactive 2D HSV color area canvas), `NumberInput` steppers, `TextField` password/clear controls, `CommandPalette`, `SearchBar`, `Menu`, and overlay labels.
+  - Configured `CommandPalette` with `scrim_top_inset` (keeping the 56 px client-drawn title bar and window caption buttons interactive above the scrim) and localized `clear_label` (benefiting from upstream's single clear/close header fix).
+  - Simplified `SearchBar::inline` clear button labeling in Activity and Proxies onto native `SearchBar::clear_label`, removed the obsolete `EditorialSplitButton` `test_support` wrapper now that `SplitButton` exposes native group identity, upgraded mutually exclusive dropdown menus (Overview profile switcher, terminal proxy shell selector, and Proxy group sort menu) to `MenuItem::radio` with `Menu::accessible_label` across app menus, and benefited from upstream's unclipped rounded corners and drop shadows on scrollable `Menu` overlays.
+  - Added OS high-contrast detection and sync (`system_contrast` / `sync_system_contrast` / `ContrastLevel`) to Verve's dynamic theme builder (`build_material_theme_with_options`) and deduplicated `verve-ui-kit` color interpolation and activation-key helpers onto `gpui_material::foundation::{mix_color, is_activation_key}`.
 - Fixed **Follow System** (`system`) theme mode not updating when the operating system switches between Light and Dark appearance while Verve is running or resident in the system tray: `AppShell` now subscribes to GPUI `observe_window_appearance` updates, `open_window` re-syncs the active theme against the current OS appearance before reopening a window from silent start or the tray, and settings theme helpers resolve against the active window's live appearance while preserving custom seed colors and machine-local UI density.
 
 ## 0.5.2 - 2026-12-11

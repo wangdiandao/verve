@@ -11,7 +11,7 @@ use gpui::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt as _;
-use gpui_material::foundation::{current_material_theme, motion_duration};
+use gpui_material::foundation::{current_material_theme, is_activation_key, motion_duration};
 use gpui_material::theme::{MotionKind, MotionSpeed};
 use gpui_material::{Text, Tooltip};
 
@@ -35,8 +35,9 @@ struct LatencyCrossfadeState {
     started_at: Option<Instant>,
 }
 
-/// Wraps a `gpui_material::ButtonGroup` (which internally applies `w_full()`) so it shrink-wraps
-/// cleanly to its intrinsic content width inside horizontal headers and toolbars.
+/// Wraps a horizontal segmented control in a non-stretching flex container clamped to its parent's
+/// width. For [`gpui_material::ButtonGroup`], prefer native
+/// [`gpui_material::ButtonGroupWidth::FitContent`].
 pub fn segmented_group(group: impl IntoElement) -> Div {
     div()
         .flex()
@@ -315,9 +316,7 @@ impl RenderOnce for LatencyBadge {
                     handler(window, cx);
                 })
                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    if !ev.keystroke.modifiers.modified()
-                        && matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                    {
+                    if is_activation_key(ev) {
                         cx.stop_propagation();
                         key_handler(window, cx);
                     }

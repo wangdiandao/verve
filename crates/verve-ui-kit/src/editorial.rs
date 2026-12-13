@@ -1,6 +1,6 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive UI primitives for Verve.
 //!
-//! Built on top of real `gpui-material 0.5.3` widgets, spring motion, and shape views,
+//! Built on top of real `gpui-material 0.6.0` widgets, spring motion, and shape views,
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
@@ -12,26 +12,25 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AccessibleAction, Anchor, AnyElement, App, ElementId, Entity, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, Radians, RenderOnce, Rgba, Role,
-    ScrollHandle, SharedString, SpringConfig, SpringState, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Radians, RenderOnce, Role, ScrollHandle,
+    SharedString, SpringConfig, SpringState, StatefulInteractiveElement, Styled, Window, div, px,
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
-use gpui_material::foundation::{animate, current_material_theme};
+use gpui_material::foundation::{animate, current_material_theme, is_activation_key, mix_color};
 use gpui_material::theme::{
     ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpec,
     MotionSpeed, TypeRole,
 };
 use gpui_material::{
-    ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonSegmentStyle,
-    ButtonVariant, Collapsible, ControlShapes, ControlSize, EmptyView, Icon, LinearProgress,
-    LoadingIndicator, MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape, SemanticTone,
-    SplitButton, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor, ToolbarColors,
-    ToolbarOrientation, ToolbarPlacement, ToolbarScrollBehavior, ToolbarScrollState, Tooltip,
+    ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
+    ButtonSegmentStyle, ButtonVariant, Collapsible, ControlShapes, ControlSize, EmptyView, Icon,
+    LinearProgress, LoadingIndicator, MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape,
+    SemanticTone, SplitButton, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor,
+    ToolbarColors, ToolbarOrientation, ToolbarPlacement, ToolbarScrollBehavior, ToolbarScrollState,
+    Tooltip,
 };
 
-use crate::primitives::segmented_group;
 use crate::theme::{KernelHealthState, UiDensity, with_theme_tokens};
 
 static VERVE_LOGO_MARK_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
@@ -51,22 +50,7 @@ static SPLIT_CHEVRON_SVG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
 /// Linearly interpolates two [`Hsla`] colors in sRGB space to avoid hue-wheel sweep artifacts
 /// when crossfading between neutral surfaces and chromatic M3 tonal containers.
 pub fn lerp_hsla(from: Hsla, to: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0.0, 1.0);
-    if t <= 0.0 {
-        return from;
-    }
-    if t >= 1.0 {
-        return to;
-    }
-    let a: Rgba = from.into();
-    let b: Rgba = to.into();
-    Rgba {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-    .into()
+    mix_color(from, to, t)
 }
 
 fn motion_spring_config(spec: MotionSpec) -> Option<SpringConfig> {
@@ -234,10 +218,6 @@ fn animate_from(
         window.request_animation_frame();
     }
     (value, running)
-}
-
-fn is_activate_key(ev: &KeyDownEvent) -> bool {
-    !ev.keystroke.modifiers.modified() && matches!(ev.keystroke.key.as_str(), "enter" | "space")
 }
 
 // ============================================================================
@@ -448,23 +428,12 @@ impl RenderOnce for EditorialSplitButton {
             split = split.on_activate(move |window, cx| handler(window, cx));
         }
 
-        let element = match self.tooltip {
+        match self.tooltip {
             Some(tip) => {
                 Tooltip::plain((self.id.clone(), "tooltip"), split, tip).into_any_element()
             }
             None => split.into_any_element(),
-        };
-
-        #[cfg(any(test, feature = "test-support"))]
-        return div()
-            .id(self.id)
-            .flex_none()
-            .test_support()
-            .child(element)
-            .into_any_element();
-
-        #[cfg(not(any(test, feature = "test-support")))]
-        element
+        }
     }
 }
 
@@ -926,7 +895,7 @@ impl RenderOnce for SegmentedRow {
                     let focus_a11y = row_focus.clone();
                     el.on_click(move |_, window, cx| handler(window, cx))
                         .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                            if is_activate_key(ev) {
+                            if is_activation_key(ev) {
                                 handler_key(window, cx);
                                 cx.stop_propagation();
                             }
@@ -1335,6 +1304,8 @@ impl RenderOnce for ModeButtonGroup {
 
         let mut group = ButtonGroup::connected(self.id, self.aria_label, items)
             .size(self.size)
+            .width(ButtonGroupWidth::FitContent)
+            .sliding_indicator(true)
             .selection(ButtonGroupSelection::SingleRequired, [self.selected]);
 
         if let Some(handler) = self.on_change {
@@ -1357,7 +1328,7 @@ impl RenderOnce for ModeButtonGroup {
             .flex_none()
             .max_w_full()
             .when_some(track_bg, |el, bg| el.p(px(4.0)).rounded_full().bg(bg))
-            .child(segmented_group(group))
+            .child(group)
     }
 }
 

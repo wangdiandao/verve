@@ -632,6 +632,9 @@ fn floating_dock_auto_hides_on_downward_scroll_and_reveals_on_upward_scroll(
 fn group_strip_chevron_scroll_animates_smoothly_cancels_on_manual_scroll_and_settles_idle(
     cx: &mut TestAppContext,
 ) {
+    let _locale_guard = crate::i18n::LOCALE_TEST_LOCK
+        .read()
+        .expect("acquire locale read lock");
     let specs = [
         ("Group-01-HongKong-Primary", 4),
         ("Group-02-Japan-Tokyo-Ultra", 4),

@@ -19,7 +19,7 @@ use verve_core::sys::{HotkeyAction, HotkeySyncReport};
 use verve_core::{Revision, SettingsSlice};
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption,
-    SEED_COLOR_PRESETS, ThemeSeedPreset, UiDensity, apply_theme, build_material_theme_with_density,
+    SEED_COLOR_PRESETS, ThemeSeedPreset, UiDensity, apply_theme, build_material_theme_with_options,
     editorial_collapsible, mono_font_family, theme_tokens,
 };
 
@@ -426,8 +426,9 @@ impl SettingsView {
             .or(Some(DEFAULT_SEED_ARGB));
         let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
         let system_dark = is_dark_window_appearance(window.appearance());
+        let contrast = gpui_material::current_contrast(cx);
         apply_theme(
-            build_material_theme_with_density(mode, active_seed, system_dark, density),
+            build_material_theme_with_options(mode, active_seed, system_dark, density, contrast),
             cx,
         );
         self.commands.set_theme_mode(mode.as_config_str());
@@ -443,8 +444,9 @@ impl SettingsView {
             .theme_seed_color
             .or(Some(DEFAULT_SEED_ARGB));
         let system_dark = is_dark_window_appearance(window.appearance());
+        let contrast = gpui_material::current_contrast(cx);
         apply_theme(
-            build_material_theme_with_density(mode, active_seed, system_dark, density),
+            build_material_theme_with_options(mode, active_seed, system_dark, density, contrast),
             cx,
         );
         cx.refresh_windows();
@@ -469,10 +471,17 @@ impl SettingsView {
             AppearanceMode::from_config_str(&syncable.theme_mode).unwrap_or(AppearanceMode::System);
         let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
         let system_dark = is_dark_window_appearance(window.appearance());
+        let contrast = gpui_material::current_contrast(cx);
         let effective_seed = seed_argb.unwrap_or(DEFAULT_SEED_ARGB);
 
         apply_theme(
-            build_material_theme_with_density(mode, Some(effective_seed), system_dark, density),
+            build_material_theme_with_options(
+                mode,
+                Some(effective_seed),
+                system_dark,
+                density,
+                contrast,
+            ),
             cx,
         );
 
@@ -990,6 +999,7 @@ impl SettingsView {
                 let tag = locale.as_config_str();
                 crate::i18n::apply_locale(tag);
                 crate::i18n::sync_editor_labels(cx);
+                crate::i18n::sync_material_strings(cx);
                 locale_commands.set_locale(tag);
                 cx.refresh_windows();
             }

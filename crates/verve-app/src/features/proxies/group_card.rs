@@ -342,7 +342,7 @@ impl ProxiesView {
                 format!("proxy-group-sort-{group_idx}-{}", mode.id_str()),
                 mode.localized_label(),
             )
-            .checked(sort_mode == mode)
+            .radio(sort_mode == mode)
             .on_activate(move |_, cx| {
                 let _ = sort_view.update(cx, |this, cx| {
                     this.set_group_sort_mode(sort_group.clone(), mode, cx);
@@ -351,17 +351,19 @@ impl ProxiesView {
         })
         .collect();
 
+        let sort_label = sort_mode.localized_label();
         let sort_control = Menu::new(
             SharedString::from(format!("proxy-group-sort-menu-{group_idx}")),
             Button::new(
                 SharedString::from(format!("proxy-group-sort-{group_idx}")),
-                sort_mode.localized_label(),
+                sort_label.clone(),
             )
             .size(ControlSize::ExtraSmall)
             .variant(ButtonVariant::Text)
             .leading_icon(symbol_icon(Symbol::SORT)),
             sort_menu_items,
         )
+        .accessible_label(sort_label)
         .appearance(editorial_menu_style());
 
         let locate_view = cx.weak_entity();

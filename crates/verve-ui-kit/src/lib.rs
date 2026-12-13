@@ -30,6 +30,7 @@ pub use format::{
     write_elapsed_compact, write_throughput_bps,
 };
 pub use gpui_base::ScrollbarHandle;
+pub use gpui_material::theme::ContrastLevel;
 pub use gpui_material::{
     Collapsible, CollapsibleColors, Scrollbar, ScrollbarAxis, ScrollbarColors, ScrollbarMode,
     ScrollbarPlacement, ScrollbarStyle, ToolbarExitDirection, ToolbarFling, ToolbarScrollBehavior,
@@ -40,8 +41,8 @@ pub use rolling_number::RollingThroughput;
 pub use theme::{
     AppearanceMode, DEFAULT_SEED_ARGB, KernelHealthState, LatencyBand, SEED_COLOR_PRESETS,
     ThemeSeedPreset, ThemeTokens, UiDensity, apply_theme, build_material_theme,
-    build_material_theme_with_density, format_hex_seed_color, init_ui_kit, is_dark_theme,
-    mono_font_family, parse_hex_seed_color, role_color, theme_tokens,
+    build_material_theme_with_density, build_material_theme_with_options, format_hex_seed_color,
+    init_ui_kit, is_dark_theme, mono_font_family, parse_hex_seed_color, role_color, theme_tokens,
 };
 
 #[cfg(test)]
