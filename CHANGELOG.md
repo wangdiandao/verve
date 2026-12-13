@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-13
+
 ### Core & Kernel
 
 - Updated bundled Mihomo kernel from `v1.19.34` to `v1.19.35`.
@@ -18,6 +20,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
   - Simplified `SearchBar::inline` clear button labeling in Activity and Proxies onto native `SearchBar::clear_label`, removed the obsolete `EditorialSplitButton` `test_support` wrapper now that `SplitButton` exposes native group identity, upgraded mutually exclusive dropdown menus (Overview profile switcher, terminal proxy shell selector, and Proxy group sort menu) to `MenuItem::radio` with `Menu::accessible_label` across app menus, and benefited from upstream's unclipped rounded corners and drop shadows on scrollable `Menu` overlays.
   - Added OS high-contrast detection and sync (`system_contrast` / `sync_system_contrast` / `ContrastLevel`) to Verve's dynamic theme builder (`build_material_theme_with_options`) and deduplicated `verve-ui-kit` color interpolation and activation-key helpers onto `gpui_material::foundation::{mix_color, is_activation_key}`.
 - Fixed **Follow System** (`system`) theme mode not updating when the operating system switches between Light and Dark appearance while Verve is running or resident in the system tray: `AppShell` now subscribes to GPUI `observe_window_appearance` updates, `open_window` re-syncs the active theme against the current OS appearance before reopening a window from silent start or the tray, and settings theme helpers resolve against the active window's live appearance while preserving custom seed colors and machine-local UI density.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.5.2...v0.6.0
 
 ## 0.5.2 - 2026-12-11
 
