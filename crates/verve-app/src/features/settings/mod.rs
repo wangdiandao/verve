@@ -16,7 +16,7 @@ mod webdav_sheet;
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowAppearance, div, prelude::FluentBuilder, px,
+    div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
@@ -29,9 +29,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::DomainKind;
 use verve_core::config::StoreNoticeKind;
 use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, DockDivider, EditorialHeader, FloatingActionDock,
-    ModeButtonGroup, ModeOption, PageCanvas, SegmentedGroup, SharedAxisTransition, ThemeTokens,
-    TonalPill, TonalPillTone, UiDensity, apply_theme, build_material_theme_with_density,
+    DockDivider, EditorialHeader, FloatingActionDock, ModeButtonGroup, ModeOption, PageCanvas,
+    SegmentedGroup, SharedAxisTransition, ThemeTokens, TonalPill, TonalPillTone, apply_theme,
     theme_tokens,
 };
 
@@ -51,8 +50,8 @@ pub use validators::{
 pub use webdav_sheet::WebDavHistorySheet;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
-use crate::shell::ShellHandle;
 use crate::shell::nav::{symbol_icon, symbol_icon_state};
+use crate::shell::{ShellHandle, build_theme_from_settings};
 
 /// Renders an Editorial Sanctuary section: emphasized [`EditorialHeader`] (`TitleMedium`) above a
 /// borderless [`SegmentedGroup`] (`24px` outer / `4px` inner radii on `surface_container_low`).
@@ -549,25 +548,12 @@ impl SettingsView {
         .child(save_btn)
     }
 
-    pub(super) fn sync_appearance_from_store(&self, cx: &mut App) {
+    pub(super) fn sync_appearance_from_store(&self, window: &Window, cx: &mut App) {
         let settings = self.store.read(cx).settings().clone();
-        let syncable = &settings.syncable;
-        crate::i18n::apply_locale(&syncable.locale);
+        crate::i18n::apply_locale(&settings.syncable.locale);
         crate::i18n::sync_editor_labels(cx);
-        let mode =
-            AppearanceMode::from_config_str(&syncable.theme_mode).unwrap_or(AppearanceMode::System);
-        let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
-        let system_dark = matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
         apply_theme(
-            build_material_theme_with_density(
-                mode,
-                syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
-                system_dark,
-                density,
-            ),
+            build_theme_from_settings(&settings, window.appearance()),
             cx,
         );
         cx.refresh_windows();

@@ -24,15 +24,15 @@ use gpui_material::window_chrome::{
 };
 use gpui_material::{
     Banner, BannerColors, Button, CommandGroup, CommandItem, CommandPalette, CommandPaletteState,
-    ControlSize, IconName, MenuItem, Scaffold, SemanticTone, Snackbar, SnackbarHost, SnackbarId,
-    Text, Tooltip,
+    ControlSize, IconName, MaterialTheme, MenuItem, Scaffold, SemanticTone, Snackbar, SnackbarHost,
+    SnackbarId, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ConfigManager, LocalMachineConfig};
 use verve_core::kernel::ProxyMode;
 use verve_core::{
     DomainKind, GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceControlAction,
-    ServiceStatus,
+    ServiceStatus, SettingsSlice,
 };
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState, MorphLoader,
@@ -223,6 +223,33 @@ pub(crate) struct ActiveAppShell(pub(crate) WeakEntity<AppShell>);
 
 impl Global for ActiveAppShell {}
 
+/// Returns `true` when `appearance` represents a dark OS window appearance.
+pub(crate) const fn is_dark_window_appearance(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+/// Builds the active [`MaterialTheme`] from `settings` and the host window `appearance`.
+pub(crate) fn build_theme_from_settings(
+    settings: &SettingsSlice,
+    appearance: WindowAppearance,
+) -> MaterialTheme {
+    let mode = AppearanceMode::from_config_str(&settings.syncable.theme_mode)
+        .unwrap_or(AppearanceMode::System);
+    let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
+    build_material_theme_with_density(
+        mode,
+        settings
+            .syncable
+            .theme_seed_color
+            .or(Some(DEFAULT_SEED_ARGB)),
+        is_dark_window_appearance(appearance),
+        density,
+    )
+}
+
 /// Root window view hosting Concept C's zero-sidebar Top Expressive Navigation Bar,
 /// full-width editorial feature outlet, floating detached side sheet, modal/confirm dialogs,
 /// and error Snackbar.
@@ -246,6 +273,7 @@ pub struct AppShell {
     shell_handle: ShellHandle,
     focus_handle: FocusHandle,
     _store_sub: Subscription,
+    _appearance_sub: Subscription,
     _command_palette_sub: Subscription,
     _error_task: gpui::Task<()>,
 }
@@ -340,31 +368,13 @@ impl AppShell {
                 }
                 DomainKind::Settings => {
                     let settings = store.read(cx).settings().clone();
-                    let syncable = &settings.syncable;
-                    let mode = AppearanceMode::from_config_str(&syncable.theme_mode)
-                        .unwrap_or(AppearanceMode::System);
-                    let density =
-                        UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
-                    let system_dark = matches!(
-                        cx.window_appearance(),
-                        WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    );
                     apply_theme(
-                        build_material_theme_with_density(
-                            mode,
-                            syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
-                            system_dark,
-                            density,
-                        ),
+                        build_theme_from_settings(&settings, window.appearance()),
                         cx,
                     );
-                    crate::i18n::apply_locale(&syncable.locale);
+                    crate::i18n::apply_locale(&settings.syncable.locale);
                     crate::i18n::sync_editor_labels(cx);
-                    this.active_view.notify(cx);
-                    this.sheet_host.update(cx, |_, cx| cx.notify());
-                    this.confirm_host.update(cx, |_, cx| cx.notify());
-                    this.modal_host.update(cx, |_, cx| cx.notify());
-                    cx.notify();
+                    this.notify_theme_dependents(cx);
                 }
                 DomainKind::Telemetry
                 | DomainKind::Activity
@@ -372,6 +382,10 @@ impl AppShell {
                 | DomainKind::Profiles => {}
             },
         );
+
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            this.sync_system_appearance(window.appearance(), cx);
+        });
 
         let toast_rx = commands.subscribe_toasts();
         let snackbar_weak = snackbar_host.downgrade();
@@ -424,11 +438,33 @@ impl AppShell {
             shell_handle,
             focus_handle,
             _store_sub: store_sub,
+            _appearance_sub: appearance_sub,
             _command_palette_sub: command_palette_sub,
             _error_task: error_task,
         };
         shell.maybe_auto_prompt_update(window, cx);
         shell
+    }
+
+    /// Synchronizes the active [`MaterialTheme`] with a changed OS window `appearance`
+    /// when `syncable.theme_mode` is set to `"system"`.
+    pub fn sync_system_appearance(&mut self, appearance: WindowAppearance, cx: &mut Context<Self>) {
+        let settings = self.store.read(cx).settings().clone();
+        let mode = AppearanceMode::from_config_str(&settings.syncable.theme_mode)
+            .unwrap_or(AppearanceMode::System);
+        if mode != AppearanceMode::System {
+            return;
+        }
+        apply_theme(build_theme_from_settings(&settings, appearance), cx);
+        self.notify_theme_dependents(cx);
+    }
+
+    fn notify_theme_dependents(&self, cx: &mut Context<Self>) {
+        self.active_view.notify(cx);
+        self.sheet_host.update(cx, |_, cx| cx.notify());
+        self.confirm_host.update(cx, |_, cx| cx.notify());
+        self.modal_host.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     fn maybe_auto_prompt_update(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2049,5 +2085,46 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn build_theme_from_settings_follows_system_and_respects_explicit_modes() {
+        let mut settings = SettingsSlice::default();
+        settings.syncable.theme_mode = "system".to_owned();
+        settings.syncable.theme_seed_color = Some(0xFF9C_413D);
+        settings.local.ui_density = "compact".to_owned();
+
+        let light = build_theme_from_settings(&settings, WindowAppearance::Light);
+        assert!(!verve_ui_kit::is_dark_theme(&light));
+        assert_eq!(
+            UiDensity::from_material_density(light.layout.density),
+            UiDensity::Compact
+        );
+
+        let vibrant_light = build_theme_from_settings(&settings, WindowAppearance::VibrantLight);
+        assert!(!verve_ui_kit::is_dark_theme(&vibrant_light));
+
+        let dark = build_theme_from_settings(&settings, WindowAppearance::Dark);
+        assert!(verve_ui_kit::is_dark_theme(&dark));
+        assert_eq!(
+            UiDensity::from_material_density(dark.layout.density),
+            UiDensity::Compact
+        );
+
+        let vibrant_dark = build_theme_from_settings(&settings, WindowAppearance::VibrantDark);
+        assert!(verve_ui_kit::is_dark_theme(&vibrant_dark));
+
+        // Explicit modes ignore OS appearance changes.
+        settings.syncable.theme_mode = "light".to_owned();
+        assert!(!verve_ui_kit::is_dark_theme(&build_theme_from_settings(
+            &settings,
+            WindowAppearance::Dark
+        )));
+
+        settings.syncable.theme_mode = "dark".to_owned();
+        assert!(verve_ui_kit::is_dark_theme(&build_theme_from_settings(
+            &settings,
+            WindowAppearance::Light
+        )));
     }
 }
