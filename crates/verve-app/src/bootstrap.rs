@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Entity, Global, QuitMode, TaskExt as _, WindowAppearance};
+use gpui::{App, AppContext, Entity, Global, QuitMode, TaskExt as _};
 use gpui_material::MaterialRoot;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -25,13 +25,11 @@ use verve_core::{
     CommandBus, CoreError, MihomoCoordinatorBuilder, ProtocolServiceIpcClient, SnapshotStore,
     default_service_ipc_endpoint,
 };
-use verve_ui_kit::{
-    AppearanceMode, DEFAULT_SEED_ARGB, UiDensity, build_material_theme_with_density, init_ui_kit,
-};
+use verve_ui_kit::{apply_theme, init_ui_kit};
 
 use crate::bridge::{CommandDispatcher, TelemetrySource, UiStore};
 use crate::shell::{
-    AppDataDir, AppShell, PendingCrashNotice, TrayController,
+    AppDataDir, AppShell, PendingCrashNotice, TrayController, build_theme_from_settings,
     default_main_window_options_with_size, resolve_saved_window_size,
 };
 
@@ -253,21 +251,8 @@ pub fn run_desktop_app() {
                 (cli_silent || initial_settings.local.silent_start) && initial_deep_link.is_none();
             let initial_window_size = resolve_saved_window_size(&initial_settings.local);
             crate::i18n::apply_locale(&syncable.locale);
-            let mode = AppearanceMode::from_config_str(&syncable.theme_mode)
-                .unwrap_or(AppearanceMode::System);
-            let density =
-                UiDensity::from_config_str(&initial_settings.local.ui_density).unwrap_or_default();
-            let system_dark = matches!(
-                cx.window_appearance(),
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            );
             init_ui_kit(
-                build_material_theme_with_density(
-                    mode,
-                    syncable.theme_seed_color.or(Some(DEFAULT_SEED_ARGB)),
-                    system_dark,
-                    density,
-                ),
+                build_theme_from_settings(&initial_settings, cx.window_appearance()),
                 cx,
             );
             verve_editor::init(cx);
@@ -285,6 +270,13 @@ pub fn run_desktop_app() {
             let open_store = store.clone();
             let open_commands = commands.clone();
             let open_window = Rc::new(move |cx: &mut App| {
+                // Re-sync against the current OS appearance when opening or reopening a window
+                // (e.g. after silent start or while hidden in the tray).
+                let current_settings = open_store.read(cx).settings().clone();
+                apply_theme(
+                    build_theme_from_settings(&current_settings, cx.window_appearance()),
+                    cx,
+                );
                 let remembered = cx
                     .try_global::<crate::shell::window::LastWindowSize>()
                     .and_then(|g| g.0)

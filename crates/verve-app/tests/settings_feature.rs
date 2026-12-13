@@ -679,7 +679,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     cx.update_window(window.into(), |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.apply_seed_color(None, window, cx);
-            v.apply_theme_mode(AppearanceMode::Dark, cx);
+            v.apply_theme_mode(AppearanceMode::Dark, window, cx);
         });
         let _ = window.draw(cx);
     })

@@ -1927,3 +1927,201 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppContext) {
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(TestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-system-theme"),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let custom_seed = 0xFF9C_413D;
+    rt.block_on(async {
+        handle.bus().set_theme_mode("system").await.unwrap();
+        handle
+            .bus()
+            .set_theme_seed_color(Some(custom_seed))
+            .await
+            .unwrap();
+        handle.bus().set_ui_density("compact").await.unwrap();
+    });
+
+    cx.update(|cx| {
+        let light = verve_ui_kit::build_material_theme_with_density(
+            AppearanceMode::System,
+            Some(custom_seed),
+            false,
+            verve_ui_kit::UiDensity::Compact,
+        );
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+
+    let initial_light_surface = cx.read(|cx| theme_tokens(cx).surface);
+    let expected_dark_primary =
+        verve_ui_kit::ThemeTokens::from_theme(&verve_ui_kit::build_material_theme_with_density(
+            AppearanceMode::Dark,
+            Some(custom_seed),
+            true,
+            verve_ui_kit::UiDensity::Compact,
+        ))
+        .primary;
+
+    // 1. In "system" mode, OS switching to Dark immediately switches theme while preserving seed & density.
+    cx.update_window(window.into(), |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.sync_system_appearance(gpui::WindowAppearance::Dark, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let dark_tokens = cx.read(theme_tokens);
+    assert!(
+        dark_tokens.is_dark,
+        "system mode must switch to Dark when OS appearance turns Dark"
+    );
+    assert_ne!(dark_tokens.surface, initial_light_surface);
+    assert_eq!(
+        dark_tokens.primary, expected_dark_primary,
+        "system theme sync must preserve configured seed color"
+    );
+    assert_eq!(
+        verve_ui_kit::UiDensity::from_material_density(
+            cx.read(|cx| gpui_material::material_theme(cx).layout.density)
+        ),
+        verve_ui_kit::UiDensity::Compact,
+        "system theme sync must preserve machine-local UI density"
+    );
+
+    // 2. Switching OS back to Light returns the theme to Light.
+    cx.update_window(window.into(), |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.sync_system_appearance(gpui::WindowAppearance::Light, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|cx| theme_tokens(cx).is_dark),
+        "system mode must return to Light when OS appearance turns Light"
+    );
+
+    // 3. Explicit "light" mode ignores OS Dark transitions.
+    commands.set_theme_mode("light");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "theme_mode persisted as light",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_mode == "light"),
+    );
+
+    cx.update_window(window.into(), |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.sync_system_appearance(gpui::WindowAppearance::Dark, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !cx.read(|cx| theme_tokens(cx).is_dark),
+        "explicit Light mode must ignore OS Dark appearance changes"
+    );
+
+    // 4. Explicit "dark" mode ignores OS Light transitions.
+    commands.set_theme_mode("dark");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "theme_mode persisted as dark",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_mode == "dark"),
+    );
+    assert!(cx.read(|cx| theme_tokens(cx).is_dark));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.sync_system_appearance(gpui::WindowAppearance::Light, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.read(|cx| theme_tokens(cx).is_dark),
+        "explicit Dark mode must ignore OS Light appearance changes"
+    );
+
+    // 5. Returning to "system" mode resumes reacting to OS appearance changes.
+    commands.set_theme_mode("system");
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "theme_mode restored to system",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_mode == "system"),
+    );
+    assert!(!cx.read(|cx| theme_tokens(cx).is_dark));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.sync_system_appearance(gpui::WindowAppearance::VibrantDark, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        cx.read(|cx| theme_tokens(cx).is_dark),
+        "returning to system mode must resume following OS appearance changes"
+    );
+
+    cx.update_window(window.into(), |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

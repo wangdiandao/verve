@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    Keystroke, ParentElement, SharedString, Styled, Subscription, Window, WindowAppearance, div,
-    px,
+    Keystroke, ParentElement, SharedString, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::{Argb, ColorRole, LogicalEdges};
 use gpui_material::{
@@ -29,6 +28,7 @@ use super::{
     SettingsView, editorial_collapsible_colors, editorial_list_section, setting_content_item,
     setting_control_item, setting_switch_tile, tonal_banner, validation_error_pill,
 };
+use crate::shell::is_dark_window_appearance;
 use crate::shell::nav::{symbol_icon, symbol_icon_state};
 use crate::shell::shortcuts::HOTKEY_RECORDER_KEY_CONTEXT;
 
@@ -418,17 +418,14 @@ impl SettingsView {
     }
 
     /// Applies an [`AppearanceMode`] live and persists it through [`crate::bridge::CommandDispatcher`].
-    pub fn apply_theme_mode(&self, mode: AppearanceMode, cx: &mut App) {
+    pub fn apply_theme_mode(&self, mode: AppearanceMode, window: &Window, cx: &mut App) {
         let settings = self.store.read(cx).settings().clone();
         let active_seed = settings
             .syncable
             .theme_seed_color
             .or(Some(DEFAULT_SEED_ARGB));
         let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
-        let system_dark = matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+        let system_dark = is_dark_window_appearance(window.appearance());
         apply_theme(
             build_material_theme_with_density(mode, active_seed, system_dark, density),
             cx,
@@ -437,7 +434,7 @@ impl SettingsView {
     }
 
     /// Applies a machine-local [`UiDensity`] live and persists it to `local.toml`.
-    pub fn apply_ui_density(&self, density: UiDensity, cx: &mut App) {
+    pub fn apply_ui_density(&self, density: UiDensity, window: &Window, cx: &mut App) {
         let settings = self.store.read(cx).settings().clone();
         let mode = AppearanceMode::from_config_str(&settings.syncable.theme_mode)
             .unwrap_or(AppearanceMode::System);
@@ -445,10 +442,7 @@ impl SettingsView {
             .syncable
             .theme_seed_color
             .or(Some(DEFAULT_SEED_ARGB));
-        let system_dark = matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+        let system_dark = is_dark_window_appearance(window.appearance());
         apply_theme(
             build_material_theme_with_density(mode, active_seed, system_dark, density),
             cx,
@@ -474,10 +468,7 @@ impl SettingsView {
         let mode =
             AppearanceMode::from_config_str(&syncable.theme_mode).unwrap_or(AppearanceMode::System);
         let density = UiDensity::from_config_str(&settings.local.ui_density).unwrap_or_default();
-        let system_dark = matches!(
-            cx.window_appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+        let system_dark = is_dark_window_appearance(window.appearance());
         let effective_seed = seed_argb.unwrap_or(DEFAULT_SEED_ARGB);
 
         apply_theme(
@@ -857,10 +848,10 @@ impl SettingsView {
         .size(ControlSize::Small)
         .track_color(Some(tokens.surface_container_high))
         .selected(current_mode.as_config_str())
-        .on_change(move |selected, _, cx| {
+        .on_change(move |selected, window, cx| {
             if let Some(mode) = AppearanceMode::from_config_str(selected.as_ref()) {
                 let _ = mode_view.update(cx, |this, cx| {
-                    this.apply_theme_mode(mode, cx);
+                    this.apply_theme_mode(mode, window, cx);
                 });
             }
         });
@@ -940,10 +931,10 @@ impl SettingsView {
         .size(ControlSize::Small)
         .track_color(Some(tokens.surface_container_high))
         .selected(current_density.as_config_str())
-        .on_change(move |selected, _, cx| {
+        .on_change(move |selected, window, cx| {
             if let Some(density) = UiDensity::from_config_str(selected.as_ref()) {
                 let _ = density_view.update(cx, |this, cx| {
-                    this.apply_ui_density(density, cx);
+                    this.apply_ui_density(density, window, cx);
                 });
             }
         });

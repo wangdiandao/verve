@@ -1007,12 +1007,12 @@ impl SettingsView {
                 let res = commands
                     .request_restore_local_backup(src_path, passphrase)
                     .await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.maintenance.local_backup_busy = false;
                         match res {
                             Ok(()) => {
-                                this.sync_appearance_from_store(cx);
+                                this.sync_appearance_from_store(window, cx);
                                 this.commands.notify_info(
                                     rust_i18n::t!(
                                         "settings.maintenance.local_backup.restored_toast"
@@ -1525,11 +1525,11 @@ impl SettingsView {
         window
             .spawn(cx, async move |cx| {
                 let res = commands.request_reset_default_settings(true).await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |this, cx| match res {
                         Ok(()) => {
                             this.clear_all_dirty();
-                            this.sync_appearance_from_store(cx);
+                            this.sync_appearance_from_store(window, cx);
                             this.commands.notify_info(
                                 rust_i18n::t!(
                                     "settings.maintenance.updates_reset.reset_done_toast"
