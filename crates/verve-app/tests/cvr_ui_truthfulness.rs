@@ -421,6 +421,55 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
     })
     .unwrap();
 
+    // 5. Service Mode enabled + service Unreachable (os error 2): alert banner renders Repair
+    //    Service action rather than a futile Restart Kernel button.
+    snapshots.publish_settings(|s| {
+        s.local.service_mode_enabled = true;
+    });
+    snapshots.publish_runtime(|r| {
+        r.kernel_running = false;
+        r.service_needs_repair = false;
+        r.service_status = ServiceStatus::Unavailable {
+            reason: Some("kernel I/O error: os error 2".into()),
+        };
+        r.service_error_kind = Some(ServiceErrorKind::Unreachable);
+        r.last_error = Some("kernel error: kernel I/O error: os error 2".into());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives unreachable service state in service mode",
+        |cx| {
+            cx.read(|cx| {
+                let s = store.read(cx);
+                s.settings().local.service_mode_enabled
+                    && s.runtime().service_error_kind == Some(ServiceErrorKind::Unreachable)
+            })
+        },
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("shell-alert-repair-service")
+            )
+            .is_some(),
+            "Repair Service action must be rendered when service is unreachable in Service Mode"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("shell-alert-restart-kernel")
+            )
+            .is_none(),
+            "Restart Kernel must not be primary action when service is unreachable in Service Mode"
+        );
+    })
+    .unwrap();
+
     // Render cleanly in zh-CN as well.
     verve_app::i18n::apply_locale("zh-CN");
     cx.update_window(window.into(), |_, window, cx| {
@@ -730,6 +779,70 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
             )
             .is_some()
         );
+
+        // Dismissing the exit-reason banner hides it across both Network and Kernel categories.
+        settings_view.update(cx, |v, cx| v.dismiss_service_last_exit_reason(cx));
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-service-last-exit-reason")
+            )
+            .is_none(),
+            "dismissed last exit reason banner must hide in Network settings"
+        );
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-kernel-service-last-exit-reason")
+            )
+            .is_none(),
+            "dismissed last exit reason banner must stay hidden in Kernel settings"
+        );
+    })
+    .unwrap();
+
+    // 3b. Benign intentional stop ("stopped by client request") is never shown as a warning banner.
+    snapshots.publish_runtime(|r| {
+        r.service_last_exit_reason = Some("stopped by client request".into());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives benign client-stop exit reason",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).runtime().service_last_exit_reason.as_deref()
+                    == Some("stopped by client request")
+            })
+        },
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-kernel-service-last-exit-reason")
+            )
+            .is_none(),
+            "intentional client stop must not render a warning banner"
+        );
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Network, cx));
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-service-last-exit-reason")
+            )
+            .is_none(),
+            "intentional client stop must not render a warning banner in Network settings"
+        );
     })
     .unwrap();
 
@@ -889,7 +1002,8 @@ fn overview_guards_system_proxy_when_stopped_and_surfaces_toggle_errors(cx: &mut
     });
     let overview = cx.read(|cx| host.read(cx).view.clone());
 
-    // 1. With kernel stopped, System Proxy switch is disabled and enabling emits a truthful error toast.
+    // 1. With kernel stopped, both System Proxy and TUN switches are disabled and enabling either
+    //    emits a truthful error toast.
     let _ = drain_toasts(&toast_rx);
     cx.update_window(window.into(), |_, window, cx| {
         let _ = window.draw(cx);
@@ -901,18 +1015,73 @@ fn overview_guards_system_proxy_when_stopped_and_surfaces_toggle_errors(cx: &mut
             Some(true),
             "overview-system-proxy switch must be disabled while kernel is stopped"
         );
+        let tun = gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode"))
+            .expect("overview-tun-mode switch should be rendered");
+        assert_eq!(
+            tun.disabled(),
+            Some(true),
+            "overview-tun-mode switch must be disabled while kernel is stopped"
+        );
 
         let accepted = overview.update(cx, |v, cx| v.set_system_proxy(true, window, cx));
         assert!(!accepted);
+        let tun_accepted = overview.update(cx, |v, cx| v.set_tun_enabled(true, window, cx));
+        assert!(!tun_accepted);
     })
     .unwrap();
 
     let sysproxy_toasts = drain_toasts(&toast_rx);
     assert!(
-        sysproxy_toasts.iter().any(|t| t.is_error),
-        "attempting to enable System Proxy while stopped must emit an error toast"
+        sysproxy_toasts.iter().filter(|t| t.is_error).count() >= 2,
+        "attempting to enable System Proxy or TUN while stopped must emit error toasts: {sysproxy_toasts:?}"
     );
     assert!(!cx.read(|cx| store.read(cx).runtime().system_proxy_enabled));
+    assert!(!cx.read(|cx| store.read(cx).runtime().tun_enabled));
+
+    // 1b. When an active profile exists and the kernel is cleanly stopped (non-error), Overview
+    //     shows an explicit stopped-kernel banner with a direct Start Kernel button.
+    snapshots.publish_runtime(|r| {
+        r.active_profile_id = Some("main".into());
+        r.kernel_running = false;
+        r.last_error = None;
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives active profile while cleanly stopped",
+        |cx| cx.read(|cx| store.read(cx).runtime().active_profile_id.is_some()),
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-kernel-stopped-banner")
+            )
+            .is_some(),
+            "cleanly stopped kernel with active profile must show overview-kernel-stopped-banner"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("overview-stopped-start-kernel")
+            )
+            .is_some(),
+            "stopped-kernel banner must provide a direct Start Kernel action button"
+        );
+    })
+    .unwrap();
+    snapshots.publish_runtime(|r| {
+        r.active_profile_id = None;
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore clears active_profile_id before no-profile start test",
+        |cx| cx.read(|cx| store.read(cx).runtime().active_profile_id.is_none()),
+    );
 
     // 2. Starting kernel with no active profile emits real backend error and clears busy flag.
     let _ = drain_toasts(&toast_rx);

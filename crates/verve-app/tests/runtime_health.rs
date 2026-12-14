@@ -2,8 +2,14 @@
 //! database download.
 
 use verve_app::i18n::apply_locale;
-use verve_app::shell::window::{resolve_health_indicator, resolve_runtime_alert_message};
-use verve_core::{GeoDataState, KernelRecoveryState, RuntimeSlice, TunUnavailableReason};
+use verve_app::shell::window::{
+    resolve_health_indicator, resolve_runtime_alert_message,
+    resolve_runtime_alert_message_for_mode, service_unavailable_in_service_mode,
+};
+use verve_core::{
+    GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceErrorKind, ServiceStatus,
+    TunUnavailableReason,
+};
 use verve_ui_kit::KernelHealthState;
 
 #[test]
@@ -128,4 +134,29 @@ fn health_indicator_reflects_recovery_and_geo_download() {
     apply_locale("en-US");
     let en_auth_msg = resolve_runtime_alert_message(&service_auth_fault).unwrap();
     assert!(en_auth_msg.contains("Privileged service") && !en_auth_msg.contains("os error 5"));
+
+    // Unreachable service (`os error 2`) in Service Mode surfaces actionable service-recovery
+    // messaging instead of raw OS I/O text, while Direct Mode does not flag service recovery.
+    let service_unreachable = RuntimeSlice {
+        service_status: ServiceStatus::Unavailable {
+            reason: Some("kernel I/O error: os error 2".into()),
+        },
+        service_error_kind: Some(ServiceErrorKind::Unreachable),
+        last_error: Some("kernel error: kernel I/O error: os error 2".into()),
+        ..RuntimeSlice::default()
+    };
+    assert!(service_unavailable_in_service_mode(
+        &service_unreachable,
+        true
+    ));
+    assert!(!service_unavailable_in_service_mode(
+        &service_unreachable,
+        false
+    ));
+    apply_locale("zh-CN");
+    let zh_unreach = resolve_runtime_alert_message_for_mode(&service_unreachable, true).unwrap();
+    assert!(zh_unreach.contains("特权服务") && !zh_unreach.contains("os error 2"));
+    apply_locale("en-US");
+    let en_unreach = resolve_runtime_alert_message_for_mode(&service_unreachable, true).unwrap();
+    assert!(en_unreach.contains("privileged service") && !en_unreach.contains("os error 2"));
 }

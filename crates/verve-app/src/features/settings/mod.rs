@@ -360,6 +360,7 @@ pub struct SettingsView {
     kernel: kernel::KernelSectionState,
     general: general::GeneralSectionState,
     maintenance: maintenance::MaintenanceSectionState,
+    dismissed_service_exit_reason: Option<String>,
     _store_sub: Subscription,
 }
 
@@ -382,7 +383,19 @@ impl SettingsView {
         initial_category: SettingsCategory,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+        let store_sub = cx.subscribe(&store, |this, store, ev: &DomainChanged, cx| {
+            if matches!(ev.0, DomainKind::Runtime) {
+                let current_reason = store
+                    .read(cx)
+                    .runtime()
+                    .service_last_exit_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if this.dismissed_service_exit_reason.as_deref() != current_reason {
+                    this.dismissed_service_exit_reason = None;
+                }
+            }
             if matches!(ev.0, DomainKind::Settings | DomainKind::Runtime) {
                 cx.notify();
             }
@@ -406,8 +419,45 @@ impl SettingsView {
             kernel: kernel::KernelSectionState::new(&initial_ext_ctrl),
             general: general::GeneralSectionState::default(),
             maintenance: maintenance::MaintenanceSectionState::default(),
+            dismissed_service_exit_reason: None,
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns the non-benign `service_last_exit_reason` that should be surfaced to the user,
+    /// hiding intentional user stops (`"stopped by client request"`) and reasons dismissed by
+    /// the user in the current session.
+    pub(super) fn visible_service_last_exit_reason(
+        &self,
+        runtime: &verve_core::RuntimeSlice,
+    ) -> Option<String> {
+        let reason = runtime
+            .service_last_exit_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if reason.eq_ignore_ascii_case("stopped by client request") {
+            return None;
+        }
+        if self.dismissed_service_exit_reason.as_deref() == Some(reason) {
+            return None;
+        }
+        Some(reason.to_owned())
+    }
+
+    /// Dismisses the currently displayed `service_last_exit_reason` warning banner until a new
+    /// exit reason arrives.
+    pub fn dismiss_service_last_exit_reason(&mut self, cx: &mut Context<Self>) {
+        self.dismissed_service_exit_reason = self
+            .store
+            .read(cx)
+            .runtime()
+            .service_last_exit_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        cx.notify();
     }
 
     /// Returns the currently selected [`SettingsCategory`].

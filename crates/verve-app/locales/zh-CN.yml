@@ -55,6 +55,8 @@ shell:
     kernel_error_title: "内核 / 运行时错误"
     kernel_restarting_title: "内核意外退出，正在自动重启"
     service_repair_title: "特权服务需要修复"
+    service_unavailable_title: "特权服务未运行"
+    service_unavailable_message: "特权服务未安装或未运行，无法在服务模式下启动内核。请修复或重新安装服务以恢复。"
     service_repair_fallback: "特权服务版本不匹配或当前内核未通过校验，请修复或重新安装服务以恢复服务/TUN 模式。"
     restart_kernel: "重启内核"
     repair_service: "修复服务"
@@ -203,6 +205,9 @@ overview:
     guard_paused: "其他应用反复修改系统代理，守护已暂停。切换一次系统代理开关即可重新接管。"
   tun:
     title: "TUN 模式"
+    requires_kernel: "启动内核后方可开启 TUN 模式"
+  kernel_stopped:
+    title: "代理内核未运行"
   terminal_proxy:
     copy: "复制"
     copied: "已复制 %{shell} 代理命令到剪贴板"
@@ -705,6 +710,7 @@ settings:
     staging_supported: "隔离暂存"
     unavailable_reason_title: "服务不可用详情"
     last_exit_reason_title: "上次内核退出原因"
+    dismiss_last_exit: "关闭提示"
     repair_banner_title: "需要修复或重装特权服务"
     repair_reason_version: "检测到特权服务协议版本不匹配，请重新安装服务完成升级。"
     repair_reason_version_mismatch: "检测到特权服务版本不匹配（当前服务 v%{service_version}，应用 v%{app_version}），请重新安装服务完成升级。"

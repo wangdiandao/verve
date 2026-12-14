@@ -138,6 +138,7 @@ struct FakeService {
     fail_start: AtomicBool,
     pid: AtomicU32,
     starts: AtomicUsize,
+    last_exit_reason: Mutex<Option<String>>,
 }
 
 impl Default for FakeService {
@@ -148,6 +149,7 @@ impl Default for FakeService {
             fail_start: AtomicBool::new(false),
             pid: AtomicU32::new(9000),
             starts: AtomicUsize::new(0),
+            last_exit_reason: Mutex::new(None),
         }
     }
 }
@@ -172,6 +174,7 @@ impl ServiceIpcClient for FakeService {
             }
             self.starts.fetch_add(1, Ordering::SeqCst);
             self.running.store(true, Ordering::SeqCst);
+            *self.last_exit_reason.lock().unwrap() = None;
             Ok(self.pid.fetch_add(1, Ordering::SeqCst) + 1)
         })
     }
@@ -226,7 +229,7 @@ impl ServiceIpcClient for FakeService {
                 supports_stage_runtime: false,
                 supports_graceful_stop: true,
                 feature_flags: default_feature_flags(),
-                last_exit_reason: None,
+                last_exit_reason: self.last_exit_reason.lock().unwrap().clone(),
                 restart_count: 0,
                 staged_config_path: None,
             })
@@ -850,4 +853,103 @@ async fn bundled_geo_databases_seed_offline_without_network_download() {
 
     h.handle.shutdown().await.expect("shutdown");
     server.abort();
+}
+
+#[tokio::test]
+async fn service_install_after_unavailable_boot_auto_starts_kernel_and_clears_error() {
+    let kept = Arc::new(AtomicBool::new(false));
+    let kept_for_backend = Arc::clone(&kept);
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, move |config, service, sysproxy| {
+        service.available.store(false, Ordering::SeqCst);
+        config.service_control_backend = Some(Arc::new(RepairingInstaller {
+            service: Arc::clone(service),
+            sysproxy: sysproxy.clone(),
+            downtime: Duration::from_millis(50),
+            sysproxy_kept_during_install: kept_for_backend,
+        }));
+    });
+    h.activate(&yaml).await;
+
+    // 1. Initial start fails because verve-service is unreachable.
+    let err = h
+        .handle
+        .bus()
+        .start_kernel()
+        .await
+        .expect_err("start must fail while service is unavailable");
+    assert!(matches!(err, CoreError::Kernel(_)));
+    let failed_snap = h.handle.snapshot();
+    assert!(!failed_snap.runtime.kernel_running);
+    assert!(failed_snap.runtime.last_error.is_some());
+    assert!(matches!(
+        failed_snap.runtime.service_status,
+        verve_core::ServiceStatus::Unavailable { .. }
+    ));
+
+    // 2. Installing/repairing the service brings it online, clears the stale error, and
+    //    automatically starts the kernel for the active profile.
+    tokio::time::timeout(
+        WAIT,
+        h.handle.bus().service_action(ServiceControlAction::Install),
+    )
+    .await
+    .expect("install finishes")
+    .expect("install succeeds");
+
+    let snap = h.handle.snapshot();
+    assert!(
+        snap.runtime.kernel_running,
+        "kernel must auto-start after service repair succeeds following a failed start"
+    );
+    assert!(
+        snap.runtime.last_error.is_none(),
+        "stale startup error must be cleared after service recovery: {:?}",
+        snap.runtime.last_error
+    );
+    assert!(matches!(
+        snap.runtime.service_status,
+        verve_core::ServiceStatus::Available {
+            running_pid: Some(_)
+        }
+    ));
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn bootstrap_service_probe_preserves_running_pid_and_clears_stale_exit_reason() {
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |_config, service, _sysproxy| {
+        *service.last_exit_reason.lock().unwrap() = Some("stopped by client request".into());
+    });
+    h.activate(&yaml).await;
+
+    tokio::time::timeout(WAIT, h.handle.bus().bootstrap_runtime())
+        .await
+        .expect("bootstrap finishes")
+        .expect("bootstrap succeeds");
+
+    // Allow the background post-bootstrap ServiceProbe task to deliver its InternalEvent.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let snap = h.handle.snapshot();
+        if snap.runtime.service_version.is_some() {
+            assert!(snap.runtime.kernel_running);
+            assert!(matches!(
+                snap.runtime.service_status,
+                verve_core::ServiceStatus::Available {
+                    running_pid: Some(_)
+                }
+            ));
+            assert!(
+                snap.runtime.service_last_exit_reason.is_none(),
+                "running kernel must not show stale pre-start exit reason: {:?}",
+                snap.runtime.service_last_exit_reason
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "service probe did not complete");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    h.handle.shutdown().await.expect("shutdown");
 }

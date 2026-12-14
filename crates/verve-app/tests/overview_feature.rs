@@ -1216,7 +1216,11 @@ fn overview_default_1080x720_fits_viewport_without_dock_and_deduplicates_switche
 
         let tun = gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode"))
             .expect("overview-tun-mode switch must render");
-        assert_ne!(tun.disabled(), Some(true));
+        assert_eq!(
+            tun.disabled(),
+            Some(true),
+            "overview-tun-mode switch must be disabled while kernel is stopped"
+        );
         assert!(
             gpui_base::test_support::find(window, &[], &ElementId::from("overview-tun-mode-pill"))
                 .is_none(),

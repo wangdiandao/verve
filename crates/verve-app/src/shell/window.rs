@@ -278,6 +278,7 @@ pub struct AppShell {
     nav_transition_seq: u64,
     dismissed_alert_key: Option<String>,
     alert_action_busy: bool,
+    kernel_action_busy: bool,
     sheet_host: Entity<SideSheetHost>,
     confirm_host: Entity<ConfirmDialogHost>,
     modal_host: Entity<ModalDialogHost>,
@@ -372,7 +373,11 @@ impl AppShell {
             window,
             |this, store, ev: &DomainChanged, window, cx| match ev.0 {
                 DomainKind::Runtime => {
-                    let current_key = runtime_alert_key(store.read(cx).runtime());
+                    let (runtime, service_mode) = {
+                        let s = store.read(cx);
+                        (s.runtime().clone(), s.settings().local.service_mode_enabled)
+                    };
+                    let current_key = runtime_alert_key_for_mode(&runtime, service_mode);
                     if this.dismissed_alert_key != current_key {
                         this.dismissed_alert_key = None;
                     }
@@ -380,7 +385,15 @@ impl AppShell {
                     cx.notify();
                 }
                 DomainKind::Settings => {
-                    let settings = store.read(cx).settings().clone();
+                    let (runtime, settings) = {
+                        let s = store.read(cx);
+                        (s.runtime().clone(), s.settings().clone())
+                    };
+                    let current_key =
+                        runtime_alert_key_for_mode(&runtime, settings.local.service_mode_enabled);
+                    if this.dismissed_alert_key != current_key {
+                        this.dismissed_alert_key = None;
+                    }
                     let contrast = gpui_material::current_contrast(cx);
                     apply_theme(
                         build_theme_from_settings_with_contrast(
@@ -449,6 +462,7 @@ impl AppShell {
             nav_transition_seq: 0,
             dismissed_alert_key: None,
             alert_action_busy: false,
+            kernel_action_busy: false,
             sheet_host,
             confirm_host,
             modal_host,
@@ -647,22 +661,85 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Returns the currently visible runtime alert message (when `last_error` or
-    /// `service_needs_repair` is active and has not been dismissed for this state).
+    /// Returns the currently visible runtime alert message (when `last_error`,
+    /// `service_needs_repair`, or an unreachable service in Service Mode is active and has not
+    /// been dismissed for this state).
     #[must_use]
     pub fn active_runtime_alert_message(&self, cx: &App) -> Option<String> {
-        let runtime = self.store.read(cx).runtime();
-        let key = runtime_alert_key(runtime)?;
+        let store = self.store.read(cx);
+        let runtime = store.runtime();
+        let service_mode = store.settings().local.service_mode_enabled;
+        let key = runtime_alert_key_for_mode(runtime, service_mode)?;
         if self.dismissed_alert_key.as_deref() == Some(key.as_str()) {
             return None;
         }
-        resolve_runtime_alert_message(runtime)
+        resolve_runtime_alert_message_for_mode(runtime, service_mode)
     }
 
     /// Dismisses the currently displayed runtime alert banner until a new error or repair state arrives.
     pub fn dismiss_runtime_alert(&mut self, cx: &mut Context<Self>) {
-        self.dismissed_alert_key = runtime_alert_key(self.store.read(cx).runtime());
+        let store = self.store.read(cx);
+        self.dismissed_alert_key = runtime_alert_key_for_mode(
+            store.runtime(),
+            store.settings().local.service_mode_enabled,
+        );
         cx.notify();
+    }
+
+    /// Triggers kernel start, stop, or restart from the top-bar split button with an in-flight
+    /// guard and visible loading spinner.
+    pub fn trigger_topbar_kernel_action(
+        &mut self,
+        action: TopbarKernelAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.kernel_action_busy || self.alert_action_busy {
+            return false;
+        }
+        self.kernel_action_busy = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res: Result<(), verve_core::CoreError> = match action {
+                    TopbarKernelAction::Start => commands.request_start_kernel().await.map(|_| ()),
+                    TopbarKernelAction::Stop => commands.request_stop_kernel().await,
+                    TopbarKernelAction::Restart => {
+                        commands.request_restart_kernel().await.map(|_| ())
+                    }
+                };
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.kernel_action_busy = false;
+                        match res {
+                            Ok(()) => {
+                                let toast_key = match action {
+                                    TopbarKernelAction::Start => {
+                                        "settings.kernel.kernel_started_toast"
+                                    }
+                                    TopbarKernelAction::Stop => {
+                                        "settings.kernel.kernel_stopped_toast"
+                                    }
+                                    TopbarKernelAction::Restart => {
+                                        "shell.runtime_alert.restarted_toast"
+                                    }
+                                };
+                                this.commands
+                                    .notify_info(rust_i18n::t!(toast_key).into_owned());
+                            }
+                            Err(err) => {
+                                this.commands.notify_core_error(&err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
     }
 
     /// Triggers kernel restart from the runtime alert banner with an in-flight guard.
@@ -1056,8 +1133,16 @@ impl AppShell {
         runtime: &RuntimeSlice,
         compact: bool,
         tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (health_state, health_label) = resolve_health_indicator(runtime);
+        let (resolved_health_state, resolved_health_label) = resolve_health_indicator(runtime);
+        let is_busy = self.kernel_action_busy || self.alert_action_busy;
+        let health_state = if is_busy {
+            KernelHealthState::Starting
+        } else {
+            resolved_health_state
+        };
+        let health_label = resolved_health_label;
         // Calm Concept C split button: secondary_container background + small crisp status dot
         // (primary green when running, outline when stopped, warning when starting, small error
         // dot ONLY on fault — never a loud red top-bar alarm pill).
@@ -1070,9 +1155,9 @@ impl AppShell {
         let running = runtime.kernel_running;
         let mixed_port = runtime.mixed_port;
 
-        let cmds_primary = self.commands.clone();
-        let cmds_toggle = self.commands.clone();
-        let cmds_restart = self.commands.clone();
+        let weak_primary = cx.weak_entity();
+        let weak_toggle = cx.weak_entity();
+        let weak_restart = cx.weak_entity();
         let cmds_copy = self.commands.clone();
         let cmds_theme = self.commands.clone();
         let next_theme_mode = if tokens.is_dark { "light" } else { "dark" };
@@ -1101,20 +1186,25 @@ impl AppShell {
         let menu_items = vec![
             MenuItem::new("kernel-menu-toggle", toggle_label)
                 .leading(move || symbol_icon(toggle_symbol).size(px(18.0)))
-                .on_activate(move |_, _| {
-                    if running {
-                        cmds_toggle.stop_kernel();
+                .on_activate(move |window, cx| {
+                    let action = if running {
+                        TopbarKernelAction::Stop
                     } else {
-                        cmds_toggle.start_kernel();
-                    }
+                        TopbarKernelAction::Start
+                    };
+                    let _ = weak_toggle.update(cx, |shell, cx| {
+                        shell.trigger_topbar_kernel_action(action, window, cx);
+                    });
                 }),
             MenuItem::new(
                 "kernel-menu-restart",
                 rust_i18n::t!("overview.restart_kernel").into_owned(),
             )
             .leading(|| symbol_icon(Symbol::RESTART_ALT).size(px(18.0)))
-            .on_activate(move |_, _| {
-                cmds_restart.restart_kernel();
+            .on_activate(move |window, cx| {
+                let _ = weak_restart.update(cx, |shell, cx| {
+                    shell.trigger_topbar_kernel_action(TopbarKernelAction::Restart, window, cx);
+                });
             }),
             MenuItem::new(
                 "kernel-menu-copy-proxy",
@@ -1191,15 +1281,18 @@ impl AppShell {
         .leading_content(leading_content)
         .disabled(is_starting)
         .when_some(split_tooltip, |btn, tip| btn.tooltip(tip))
-        .on_activate(move |_, _| {
+        .on_activate(move |window, cx| {
             if is_starting {
                 return;
             }
-            if running {
-                cmds_primary.restart_kernel();
+            let action = if running {
+                TopbarKernelAction::Restart
             } else {
-                cmds_primary.start_kernel();
-            }
+                TopbarKernelAction::Start
+            };
+            let _ = weak_primary.update(cx, |shell, cx| {
+                shell.trigger_topbar_kernel_action(action, window, cx);
+            });
         });
 
         split.into_any_element()
@@ -1249,7 +1342,7 @@ impl AppShell {
             .flex()
             .flex_row()
             .items_center()
-            .child(self.render_kernel_split_button(runtime, compact_split, tokens));
+            .child(self.render_kernel_split_button(runtime, compact_split, tokens, cx));
 
         TitleBar::new("verve-top-nav")
             .show_title(false)
@@ -1278,15 +1371,20 @@ impl AppShell {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let key = runtime_alert_key(runtime)?;
+        let service_mode_enabled = self.store.read(cx).settings().local.service_mode_enabled;
+        let key = runtime_alert_key_for_mode(runtime, service_mode_enabled)?;
         if self.dismissed_alert_key.as_deref() == Some(key.as_str()) {
             return None;
         }
-        let message = resolve_runtime_alert_message(runtime)?;
+        let message = resolve_runtime_alert_message_for_mode(runtime, service_mode_enabled)?;
 
-        let needs_repair = runtime.service_needs_repair;
-        let title = if needs_repair {
+        let service_unavailable =
+            service_unavailable_in_service_mode(runtime, service_mode_enabled);
+        let needs_service_recovery = runtime.service_needs_repair || service_unavailable;
+        let title = if runtime.service_needs_repair {
             rust_i18n::t!("shell.runtime_alert.service_repair_title").into_owned()
+        } else if service_unavailable {
+            rust_i18n::t!("shell.runtime_alert.service_unavailable_title").into_owned()
         } else if matches!(
             runtime.kernel_recovery,
             KernelRecoveryState::Restarting { .. }
@@ -1295,14 +1393,14 @@ impl AppShell {
         } else {
             rust_i18n::t!("shell.runtime_alert.kernel_error_title").into_owned()
         };
-        let icon = if needs_repair {
+        let icon = if needs_service_recovery {
             symbol_icon(Symbol::BUILD)
         } else {
             symbol_icon(Symbol::ERROR)
         };
 
         let primary_weak = cx.weak_entity();
-        let primary_btn = if needs_repair {
+        let primary_btn = if needs_service_recovery {
             Button::filled(
                 "shell-alert-repair-service",
                 rust_i18n::t!("shell.runtime_alert.repair_service").into_owned(),
@@ -1333,14 +1431,14 @@ impl AppShell {
         };
 
         let settings_weak = cx.weak_entity();
-        let target_category = if needs_repair {
+        let target_category = if needs_service_recovery {
             SettingsCategory::Network
         } else {
             SettingsCategory::Kernel
         };
         let settings_btn = Button::text(
             "shell-alert-open-settings",
-            if needs_repair {
+            if needs_service_recovery {
                 rust_i18n::t!("shell.runtime_alert.open_service_settings").into_owned()
             } else {
                 rust_i18n::t!("shell.runtime_alert.open_kernel_settings").into_owned()
@@ -1704,18 +1802,50 @@ fn dispatch_toast_snackbar(
     }
 }
 
-fn runtime_alert_key(runtime: &RuntimeSlice) -> Option<String> {
+/// Kernel lifecycle action invoked from the top-bar split button or its dropdown menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopbarKernelAction {
+    /// Start the supervised proxy kernel.
+    Start,
+    /// Stop the supervised proxy kernel.
+    Stop,
+    /// Restart the supervised proxy kernel cleanly.
+    Restart,
+}
+
+/// Returns `true` when Service Mode is enabled but `verve-service` is currently unreachable or
+/// timed out (so restarting the kernel alone cannot recover until the service is installed/started).
+#[must_use]
+pub fn service_unavailable_in_service_mode(
+    runtime: &RuntimeSlice,
+    service_mode_enabled: bool,
+) -> bool {
+    service_mode_enabled
+        && !runtime.kernel_running
+        && matches!(runtime.service_status, ServiceStatus::Unavailable { .. })
+        && matches!(
+            runtime.service_error_kind,
+            Some(verve_core::ServiceErrorKind::Unreachable | verve_core::ServiceErrorKind::Timeout)
+        )
+}
+
+fn runtime_alert_key_for_mode(
+    runtime: &RuntimeSlice,
+    service_mode_enabled: bool,
+) -> Option<String> {
     let err = runtime
         .last_error
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if err.is_none() && !runtime.service_needs_repair {
+    let service_unavailable = service_unavailable_in_service_mode(runtime, service_mode_enabled);
+    if err.is_none() && !runtime.service_needs_repair && !service_unavailable {
         return None;
     }
     Some(format!(
-        "{}|{}",
+        "{}|{}|{}",
         runtime.service_needs_repair,
+        service_unavailable,
         err.unwrap_or("")
     ))
 }
@@ -1774,6 +1904,21 @@ pub fn resolve_health_indicator(runtime: &RuntimeSlice) -> (KernelHealthState, S
         KernelHealthState::Stopped,
         rust_i18n::t!("shell.health.stopped").into_owned(),
     )
+}
+
+/// Resolves the human-readable alert message for [`RuntimeSlice::last_error`],
+/// [`RuntimeSlice::service_needs_repair`], or an unreachable service in Service Mode.
+#[must_use]
+pub fn resolve_runtime_alert_message_for_mode(
+    runtime: &RuntimeSlice,
+    service_mode_enabled: bool,
+) -> Option<String> {
+    if !runtime.service_needs_repair
+        && service_unavailable_in_service_mode(runtime, service_mode_enabled)
+    {
+        return Some(rust_i18n::t!("shell.runtime_alert.service_unavailable_message").into_owned());
+    }
+    resolve_runtime_alert_message(runtime)
 }
 
 /// Resolves the human-readable alert message for [`RuntimeSlice::last_error`] or

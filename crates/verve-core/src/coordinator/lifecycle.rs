@@ -98,11 +98,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         .then(|| self.syncable.external_controller.secret.clone())
     }
 
-    /// Async boot/runtime bootstrap: probes `verve-service` in the background, adopts any
-    /// already-running service-supervised kernel, starts the kernel if an active profile is
-    /// configured, and applies desired OS system proxy intent once ready.
-    pub(super) async fn handle_bootstrap_runtime(&mut self) -> Result<(), CoreError> {
-        // Probe privileged service status asynchronously so UI does not stay `Unknown`.
+    /// Spawns a background probe of `verve-service` metadata and publishes the result to `RuntimeSlice`.
+    pub(super) fn spawn_service_probe(&self) {
         if let Some(client) = self.config.service_ipc_client.clone() {
             let tx = self.internal_tx.clone();
             tokio::spawn(async move {
@@ -110,7 +107,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let _ = tx.send(InternalEvent::ServiceProbe { probe });
             });
         }
+    }
 
+    /// Async boot/runtime bootstrap: adopts any already-running service-supervised kernel, starts
+    /// the kernel if an active profile is configured, applies desired OS system proxy intent once
+    /// ready, and probes `verve-service` metadata afterwards so stale pre-start probes never
+    /// overwrite the live running PID or re-inject a cleared `last_exit_reason`.
+    pub(super) async fn handle_bootstrap_runtime(&mut self) -> Result<(), CoreError> {
+        let res = self.bootstrap_runtime_inner().await;
+        self.spawn_service_probe();
+        res
+    }
+
+    async fn bootstrap_runtime_inner(&mut self) -> Result<(), CoreError> {
         if matches!(self.supervisor, KernelSupervisor::Service(_)) {
             let _ = self.supervisor.refresh_running().await;
             if self.reconcile_existing_running_kernel().await?.is_some() {
@@ -241,6 +250,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 };
                 runtime.service_error_kind = None;
                 runtime.service_needs_repair = false;
+                runtime.service_last_exit_reason = None;
             }
             runtime.last_error = None;
         });
@@ -420,6 +430,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         });
         self.clear_proxies_slice();
+        self.clear_live_telemetry_rates();
         // If restoring the OS proxy failed it may still point at the dead port; show the truth so
         // the user can switch it off.
         self.publish_sysproxy_readback().await;
@@ -536,6 +547,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .await;
         self.remove_stale_unix_socket();
         self.clear_proxies_slice();
+        self.clear_live_telemetry_rates();
 
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_running = false;
@@ -892,6 +904,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .await;
             self.remove_stale_unix_socket();
             self.clear_proxies_slice();
+            self.clear_live_telemetry_rates();
             let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
             self.snapshots.publish_runtime(|runtime| {
                 runtime.kernel_running = false;
@@ -1364,6 +1377,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             KernelSupervisor::Service(_) => Ok(()),
         }
+    }
+
+    /// Resets transient live throughput/memory readouts when the kernel stops so Overview does
+    /// not freeze on stale non-zero speeds, while preserving cumulative totals and chart history.
+    pub(super) fn clear_live_telemetry_rates(&self) {
+        let snap = self.snapshots.snapshot();
+        let current = &snap.telemetry;
+        if current.download_bps == 0 && current.upload_bps == 0 && current.memory_bytes == 0 {
+            return;
+        }
+        self.snapshots.publish_telemetry(|telemetry| {
+            telemetry.download_bps = 0;
+            telemetry.upload_bps = 0;
+            telemetry.memory_bytes = 0;
+        });
     }
 
     pub(super) fn remove_stale_unix_socket(&self) {

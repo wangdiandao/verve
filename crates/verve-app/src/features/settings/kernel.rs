@@ -2149,22 +2149,24 @@ impl SettingsView {
 
         let mut section = ListSection::segmented("settings-kernel-runtime-list");
 
-        if let Some(exit_reason) = runtime
-            .service_last_exit_reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(exit_reason) = self.visible_service_last_exit_reason(&runtime) {
+            let dismiss_view = cx.weak_entity();
             section = section.item(setting_content_item(
                 "settings-kernel-last-exit-row",
                 rust_i18n::t!("settings.service.last_exit_reason_title").into_owned(),
                 tonal_banner(
                     "settings-kernel-service-last-exit-reason",
-                    exit_reason.to_owned(),
+                    exit_reason,
                     SemanticTone::Warning,
                 )
                 .title(rust_i18n::t!("settings.service.last_exit_reason_title").into_owned())
-                .icon(symbol_icon(Symbol::WARNING)),
+                .icon(symbol_icon(Symbol::WARNING))
+                .dismiss_label(rust_i18n::t!("settings.service.dismiss_last_exit").into_owned())
+                .on_dismiss(move |_, cx| {
+                    let _ = dismiss_view.update(cx, |this, cx| {
+                        this.dismiss_service_last_exit_reason(cx);
+                    });
+                }),
                 &tokens,
             ));
         }

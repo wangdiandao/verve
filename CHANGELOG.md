@@ -4,6 +4,16 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Automatically start the proxy kernel and clear stale startup errors after a successful privileged service install/repair when Service Mode is enabled with an active profile and startup had been blocked by an unavailable or broken service.
+- Fixed a startup race where the background `verve-service` metadata probe could overwrite a freshly started kernel's `service_status` PID and re-inject a stale `service_last_exit_reason` (such as `stopped by client request`), cleared `service_last_exit_reason` whenever the kernel enters a healthy running state, logged failed manual start/restart attempts, and reset live throughput/memory readouts to zero when the kernel stops.
+
+### UI & UX
+
+- Surfaced actionable service-recovery messaging and a one-click **Repair Service** action in the top runtime alert banner when Service Mode is enabled and `verve-service` is unreachable (`os error 2`), instead of displaying raw OS I/O errors with a futile **Restart Kernel** button; added in-flight loading and toast feedback to top-bar kernel split-button start/stop/restart actions.
+- Added a clear **Proxy kernel is stopped** banner with a direct **Start Kernel** button on Overview when an active profile is cleanly stopped, disabled the Overview TUN switch with a localized tooltip while the kernel is stopped (matching System Proxy), suppressed benign `stopped by client request` warning banners in Settings, and added a dismiss button to the **Last Kernel Exit Reason** warning banner in both Kernel and Network settings.
+
 ## 0.6.1 - 2026-12-14
 
 ### System & Service
