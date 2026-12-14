@@ -347,6 +347,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 geo_data: GeoDataState::Idle,
                 running_previous_revision: None,
                 last_error: None,
+                last_fault: None,
             }),
             profiles: Arc::new(ProfilesSlice {
                 revision: 0,
@@ -669,15 +670,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     });
                 }
                 if let Err(ref err) = result {
-                    let msg = err.to_string();
                     self.snapshots.publish_runtime(|runtime| {
-                        runtime.last_error = Some(msg);
+                        runtime.set_core_error(err);
                     });
                 } else if ends_maintenance && service_healthy {
                     // Clear stale service/startup errors once install/repair brings the service
                     // back online cleanly; any subsequent kernel start error will re-populate it.
                     self.snapshots.publish_runtime(|runtime| {
-                        runtime.last_error = None;
+                        runtime.clear_error();
                     });
                 }
                 if ends_maintenance {

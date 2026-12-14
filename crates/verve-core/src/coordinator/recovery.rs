@@ -76,15 +76,25 @@ pub(crate) enum DeferredStart {
     Bootstrap(Option<oneshot::Sender<Result<(), CoreError>>>),
 }
 
-/// Errors that a plain restart cannot fix (configuration or installation problems).
+/// Errors that a plain restart cannot fix (configuration, port conflict, or installation/service problems).
 fn is_permanent_start_error(err: &CoreError) -> bool {
-    matches!(
-        err,
+    match err {
         CoreError::Compile(_)
-            | CoreError::NoActiveProfile
-            | CoreError::KernelBinaryNotFound
-            | CoreError::ProfileNotFound(_)
-    )
+        | CoreError::NoActiveProfile
+        | CoreError::KernelBinaryNotFound
+        | CoreError::ProfileNotFound(_)
+        | CoreError::PortInUse { .. }
+        | CoreError::ServiceUnavailable { .. }
+        | CoreError::Kernel(verve_kernel::KernelError::ServiceUnavailable) => true,
+        CoreError::Kernel(verve_kernel::KernelError::ServiceIpc { kind, .. }) => matches!(
+            kind,
+            verve_kernel::ServiceErrorKind::Unreachable
+                | verve_kernel::ServiceErrorKind::Unauthorized
+                | verve_kernel::ServiceErrorKind::UnsupportedVersion
+                | verve_kernel::ServiceErrorKind::UntrustedBinary
+        ),
+        _ => false,
+    }
 }
 
 impl<K: ProxyKernel> AppCoordinator<K> {
@@ -118,7 +128,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         retry_at_unix_secs: retry_at,
                         reason: reason.clone(),
                     };
-                    runtime.last_error = Some(reason);
+                    runtime.set_fault(
+                        crate::snapshot::RuntimeFault::kernel_failed(Some(reason.clone())),
+                        reason,
+                    );
                 });
             }
             CrashDecision::GiveUp { crashes } => {
@@ -134,7 +147,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 );
                 self.snapshots.publish_runtime(|runtime| {
                     runtime.kernel_recovery = KernelRecoveryState::GaveUp { crashes, reason };
-                    runtime.last_error = Some(message);
+                    runtime.set_fault(
+                        crate::snapshot::RuntimeFault {
+                            code: crate::snapshot::RuntimeFaultCode::KernelRecoveryGaveUp {
+                                crashes,
+                            },
+                            detail: Some(message.clone()),
+                            primary_action: Some(crate::snapshot::RecoveryAction::RestartKernel),
+                            secondary_action: Some(
+                                crate::snapshot::RecoveryAction::OpenKernelSettings,
+                            ),
+                        },
+                        message,
+                    );
                 });
             }
         }
@@ -172,7 +197,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             crashes: 0,
                             reason: reason.clone(),
                         };
-                        runtime.last_error = Some(reason);
+                        runtime.set_core_error(&err);
                     });
                 } else {
                     self.schedule_crash_restart(reason);
@@ -277,9 +302,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.publish_sysproxy_readback().await;
                 let reason = format!("kernel restart after service maintenance failed: {err}");
                 if is_permanent_start_error(&err) {
-                    let msg = reason.clone();
                     self.snapshots
-                        .publish_runtime(|runtime| runtime.last_error = Some(msg));
+                        .publish_runtime(|runtime| runtime.set_core_error(&err));
                 } else {
                     self.schedule_crash_restart(reason);
                 }
@@ -311,8 +335,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     fn publish_start_error<T>(&self, res: &Result<T, CoreError>) {
         if let Err(err) = res {
             tracing::warn!(error = %err, "kernel start/restart failed");
-            let msg = err.to_string();
-            self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+            self.snapshots.publish_runtime(|r| r.set_core_error(err));
         }
     }
 }
@@ -379,6 +402,16 @@ mod tests {
     fn permanent_start_errors_are_not_retried() {
         assert!(is_permanent_start_error(&CoreError::KernelBinaryNotFound));
         assert!(is_permanent_start_error(&CoreError::NoActiveProfile));
+        assert!(is_permanent_start_error(&CoreError::PortInUse {
+            port: 7897,
+            detail: "in use".into(),
+        }));
+        assert!(is_permanent_start_error(&CoreError::Kernel(
+            verve_kernel::KernelError::ServiceIpc {
+                kind: verve_kernel::ServiceErrorKind::Unauthorized,
+                message: "denied".into(),
+            }
+        )));
         assert!(!is_permanent_start_error(&CoreError::Kernel(
             verve_kernel::KernelError::Timeout
         )));

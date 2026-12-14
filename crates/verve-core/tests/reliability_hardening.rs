@@ -1454,7 +1454,10 @@ async fn port_precheck_fast_mode_switch_deep_link_sha256_service_dynamic_binary_
         .update_network_settings(busy_port, false, false, Vec::new())
         .await
         .expect_err("bound port must fail precheck");
-    assert!(matches!(port_err, CoreError::InvalidInput(_)));
+    assert!(matches!(
+        port_err,
+        CoreError::PortInUse { port, .. } if port == busy_port
+    ));
     assert_eq!(handle.snapshot().runtime.mixed_port, 7897);
 
     // Switch to a guaranteed-free ephemeral port so start_kernel succeeds even if 7897 is busy.

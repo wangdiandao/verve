@@ -443,6 +443,115 @@ impl DnsQueryResult {
     }
 }
 
+/// Structured machine-readable classification of `verve-service` IPC / protocol errors.
+///
+/// Carried directly by [`KernelError::ServiceIpc`] and published in `RuntimeSlice::service_error_kind`
+/// so core orchestration and desktop UI can distinguish transient unavailability from actionable
+/// repair/reinstall conditions without string parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceErrorKind {
+    /// Client and service protocol/app versions are incompatible (requires service reinstall/upgrade).
+    UnsupportedVersion,
+    /// OS-level peer authentication failed (requires service repair/reinstall).
+    Unauthorized,
+    /// Request arguments or staged runtime assets failed service validation.
+    InvalidArgument,
+    /// Mihomo binary path/hash failed service allowlist policy (requires service reinstall).
+    UntrustedBinary,
+    /// A supervised kernel process is already active.
+    AlreadyRunning,
+    /// No supervised kernel process is currently running.
+    NotRunning,
+    /// Service failed to spawn or stabilize the Mihomo kernel process.
+    SpawnFailed,
+    /// Unexpected internal error inside `verve-service`.
+    Internal,
+    /// IPC connect, write, or response read timed out.
+    Timeout,
+    /// Service daemon is not installed, stopped, or unreachable on its IPC endpoint.
+    Unreachable,
+}
+
+impl ServiceErrorKind {
+    /// Returns `true` when this error strongly indicates the user should run Service Repair / Reinstall.
+    pub const fn needs_service_repair(self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedVersion | Self::UntrustedBinary | Self::Unauthorized
+        )
+    }
+
+    /// Recovers the structured [`ServiceErrorKind`] from a [`KernelError`] returned by [`crate::ServiceIpcClient`].
+    pub fn from_kernel_error(err: &KernelError) -> Self {
+        match err {
+            KernelError::ServiceIpc { kind, .. } => *kind,
+            KernelError::Timeout => Self::Timeout,
+            KernelError::NotRunning => Self::NotRunning,
+            KernelError::AlreadyRunning { .. } => Self::AlreadyRunning,
+            KernelError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
+                Self::Unauthorized
+            }
+            KernelError::ServiceUnavailable | KernelError::Io(_) => Self::Unreachable,
+            KernelError::Protocol(msg) => Self::parse_protocol_message(msg),
+            _ => Self::Internal,
+        }
+    }
+
+    /// Best-effort parser for legacy mock or unstructured [`KernelError::Protocol`] strings.
+    pub fn parse_protocol_message(msg: &str) -> Self {
+        let trimmed = msg.trim();
+        for (variant, tag, kind) in [
+            (
+                "UnsupportedVersion:",
+                "[code=unsupported_version]",
+                Self::UnsupportedVersion,
+            ),
+            ("Unauthorized:", "[code=unauthorized]", Self::Unauthorized),
+            (
+                "InvalidArgument:",
+                "[code=invalid_argument]",
+                Self::InvalidArgument,
+            ),
+            (
+                "UntrustedBinary:",
+                "[code=untrusted_binary]",
+                Self::UntrustedBinary,
+            ),
+            (
+                "AlreadyRunning:",
+                "[code=already_running]",
+                Self::AlreadyRunning,
+            ),
+            ("NotRunning:", "[code=not_running]", Self::NotRunning),
+            ("SpawnFailed:", "[code=spawn_failed]", Self::SpawnFailed),
+            ("Internal:", "[code=internal]", Self::Internal),
+        ] {
+            if trimmed.starts_with(variant) || trimmed.starts_with(tag) || trimmed.contains(tag) {
+                return kind;
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("protocol version mismatch") || lower.contains("unsupported protocol") {
+            Self::UnsupportedVersion
+        } else if lower.contains("untrusted") || lower.contains("allowlist") {
+            Self::UntrustedBinary
+        } else if lower.contains("unauthorized") || lower.contains("permission denied") {
+            Self::Unauthorized
+        } else if lower.contains("already running") {
+            Self::AlreadyRunning
+        } else if lower.contains("not running") {
+            Self::NotRunning
+        } else if lower.contains("spawn") {
+            Self::SpawnFailed
+        } else if lower.contains("timed out") || lower.contains("timeout") {
+            Self::Timeout
+        } else {
+            Self::Internal
+        }
+    }
+}
+
 /// Errors produced by kernel supervision and control-plane operations.
 #[derive(Debug, Error)]
 pub enum KernelError {
@@ -461,6 +570,14 @@ pub enum KernelError {
     /// Privileged `verve-service` supervision backend is unavailable in this build.
     #[error("privileged service supervisor is not available")]
     ServiceUnavailable,
+    /// Structured error returned by the privileged `verve-service` IPC daemon.
+    #[error("{kind:?}: {message}")]
+    ServiceIpc {
+        /// Machine-readable service IPC error classification.
+        kind: ServiceErrorKind,
+        /// Human-readable diagnostic message from the service or peer verification.
+        message: String,
+    },
     /// Control-plane endpoint configuration or connection error.
     #[error("kernel control endpoint error: {0}")]
     ControlEndpoint(String),
