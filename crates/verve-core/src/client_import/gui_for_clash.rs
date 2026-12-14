@@ -229,6 +229,7 @@ fn plan_gfc_profiles(
                             use_proxy: false,
                             user_agent,
                             timeout_secs: None,
+                            accept_invalid_certs: false,
                         },
                         yaml: None,
                         merge_yaml: None,

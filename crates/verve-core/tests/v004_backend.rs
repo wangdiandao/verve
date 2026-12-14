@@ -772,6 +772,7 @@ async fn update_profile_meta_and_refresh_all_profiles_forward_options_and_record
             use_proxy: true,
             user_agent: Some(ref ua),
             timeout_secs: Some(45),
+            ..
         } if url == "https://sub.example.com/a-v2.yaml" && ua == "CustomAgent/2.0"
     ));
 

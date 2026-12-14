@@ -325,6 +325,7 @@ async fn plan_maps_cvr_data_read_only_and_keeps_a_busy_port() {
             use_proxy: true,
             user_agent: Some("clash-verge/v2.0.0".into()),
             timeout_secs: Some(30),
+            accept_invalid_certs: false,
         }
     );
     let merge = a.merge_yaml.as_deref().expect("merge with converted rules");
@@ -780,6 +781,7 @@ async fn clash_verge_plan_and_apply_maps_chains_open_dashboard_and_inline_dns() 
             use_proxy: true,
             user_agent: Some("clash-verge/v1.3.8".into()),
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(sub.usage, Some((12, 34, Some(5000), Some(1_850_000_000))));
@@ -1400,6 +1402,7 @@ async fn nyanpasu_v2_plan_and_apply_handles_modular_profiles_transforms_and_clas
             use_proxy: true,
             user_agent: Some("nyanpasu/2.0.1".into()),
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(sub.updated_at_unix_secs, Some(1_740_000_000));

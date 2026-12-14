@@ -675,6 +675,9 @@ async fn network_tun_seed_autolaunch_restart_and_service_actions() {
                 dns_hijack: vec!["any:53".into()],
                 mtu: 1500,
                 route_exclude_address: vec!["10.0.0.0/8".into()],
+                exclude_interface: Vec::new(),
+                include_interface: Vec::new(),
+                auto_detect_interface: None,
             },
             Some("verve-tun0".into()),
         )

@@ -245,6 +245,7 @@ pub fn format_logs_text(logs: &VecDeque<LogEntry>) -> String {
             LogLevel::Info => "INFO",
             LogLevel::Warning => "WARN",
             LogLevel::Error => "ERROR",
+            LogLevel::Silent => "SILENT",
         };
         out.push('[');
         out.push_str(&time);

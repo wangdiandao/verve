@@ -1140,6 +1140,7 @@ impl SettingsView {
             remote_dir,
             backup_passphrase: phrase_e.read(cx).value().to_string(),
             auto_sync_interval_mins,
+            use_proxy: settings.local.webdav.use_proxy,
         })
     }
 

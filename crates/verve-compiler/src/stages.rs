@@ -1268,5 +1268,6 @@ fn log_level_str(level: LogLevel) -> &'static str {
         LogLevel::Info => "info",
         LogLevel::Warning => "warning",
         LogLevel::Error => "error",
+        LogLevel::Silent => "silent",
     }
 }

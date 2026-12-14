@@ -867,6 +867,9 @@ impl SettingsView {
             dns_hijack: dns_hijack.clone(),
             mtu,
             route_exclude_address: route_exclude_address.clone(),
+            exclude_interface: current_tun.exclude_interface.clone(),
+            include_interface: current_tun.include_interface.clone(),
+            auto_detect_interface: current_tun.auto_detect_interface,
         };
 
         self.network.tun_mtu_error = None;

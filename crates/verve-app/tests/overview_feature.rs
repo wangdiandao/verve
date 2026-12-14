@@ -207,6 +207,7 @@ fn seed_rich_overview_snapshot(snapshots: &verve_core::SnapshotStore) {
                     use_proxy: false,
                     user_agent: None,
                     timeout_secs: None,
+                    accept_invalid_certs: false,
                 },
                 file_name: "remote-main.yaml".into(),
                 merge_file_name: None,

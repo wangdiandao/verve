@@ -250,6 +250,7 @@ fn plan_cvr_profiles(ctx: &mut ReadContext<'_>, index: &Mapping, plan: &mut Clie
                 timeout_secs: get_u64(&item.option, "timeout_seconds")
                     .filter(|secs| *secs > 0)
                     .map(|secs| secs.clamp(1, 300)),
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -633,6 +634,7 @@ fn plan_clash_verge_profiles(
                 use_proxy: get_bool(&item.option, "self_proxy").unwrap_or(false),
                 user_agent: get_str(&item.option, "user_agent").map(str::to_owned),
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -1096,6 +1098,7 @@ fn plan_nyanpasu_v1_profiles(
                 use_proxy: get_bool(&item.option, "self_proxy").unwrap_or(false),
                 user_agent: get_str(&item.option, "user_agent").map(str::to_owned),
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -1383,6 +1386,7 @@ fn plan_nyanpasu_v2_profiles(
                     use_proxy: get_bool(&option, "self_proxy").unwrap_or(false),
                     user_agent: get_str(&option, "user_agent").map(str::to_owned),
                     timeout_secs: None,
+                    accept_invalid_certs: false,
                 };
                 let usage = subscription.as_ref().map(parse_usage);
                 plan.profiles.push(ClientProfilePlan {

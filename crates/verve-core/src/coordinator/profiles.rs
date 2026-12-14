@@ -539,6 +539,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 use_proxy: false,
                 user_agent: None,
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             file_name: file_name.clone(),
             merge_file_name: None,
@@ -1001,6 +1002,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             use_proxy: cur_use_proxy,
             user_agent: cur_ua,
             timeout_secs: cur_timeout,
+            ..
         } = &mut entry.source
         {
             if let Some(new_url) = url {

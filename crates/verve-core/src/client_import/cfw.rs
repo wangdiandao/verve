@@ -495,6 +495,7 @@ fn plan_profiles(
                 use_proxy: use_proxy_default,
                 user_agent,
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };

@@ -643,6 +643,7 @@ pub(super) fn localized_group_kind(kind: &ProxyGroupKind) -> String {
         ProxyGroupKind::Fallback => rust_i18n::t!("proxies.kind.fallback").into_owned(),
         ProxyGroupKind::LoadBalance => rust_i18n::t!("proxies.kind.load_balance").into_owned(),
         ProxyGroupKind::Relay => rust_i18n::t!("proxies.kind.relay").into_owned(),
+        ProxyGroupKind::Smart => "Smart".to_owned(),
         ProxyGroupKind::Direct => rust_i18n::t!("proxies.kind.direct").into_owned(),
         ProxyGroupKind::Reject => rust_i18n::t!("proxies.kind.reject").into_owned(),
         ProxyGroupKind::Unknown(other) => other.clone(),

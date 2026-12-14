@@ -313,6 +313,7 @@ async fn flclash_v0_shared_preferences_plans_and_applies_via_coordinator() {
             use_proxy: false,
             user_agent: None,
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(p1.updated_at_unix_secs, Some(1_735_689_600));
@@ -552,6 +553,7 @@ async fn flclash_v1_sqlite_backup_zip_reads_tables_scripts_and_dns_override_keys
             use_proxy: false,
             user_agent: None,
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(p.usage, Some((5, 15, Some(500), Some(1_800_000_000))));
@@ -762,6 +764,7 @@ async fn clash_mi_directory_and_backup_zip_plan_and_apply() {
             use_proxy: false,
             user_agent: Some("clash-mi/1.0".into()),
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(remote.updated_at_unix_secs, Some(1_738_555_506));
@@ -984,6 +987,7 @@ kernel:
             use_proxy: false,
             user_agent: Some("CustomSubUA/2.0".into()),
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(

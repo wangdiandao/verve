@@ -818,6 +818,7 @@ fn plan_profiles(
                 use_proxy: item.use_proxy,
                 user_agent: item.user_agent,
                 timeout_secs: item.timeout_secs,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };

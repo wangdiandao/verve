@@ -497,6 +497,7 @@ impl ServiceIpcClient for ProtocolServiceIpcClient {
                     last_exit_reason: status.last_exit_reason,
                     restart_count: status.restart_count,
                     staged_config_path: status.staged_config_path,
+                    policy: None,
                 }),
                 other => Err(KernelError::Protocol(format!(
                     "expected Status response, got {other:?}"

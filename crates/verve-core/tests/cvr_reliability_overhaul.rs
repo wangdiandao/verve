@@ -298,6 +298,7 @@ impl ServiceIpcClient for ConfigurableServiceIpc {
                 last_exit_reason: None,
                 restart_count: 0,
                 staged_config_path: None,
+                policy: None,
             })
         })
     }

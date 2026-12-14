@@ -346,6 +346,7 @@ fn plan_v0_profiles(
                 use_proxy: false,
                 user_agent: None,
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -632,6 +633,7 @@ fn load_v1_sqlite_profiles(
                 use_proxy: false,
                 user_agent: None,
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };

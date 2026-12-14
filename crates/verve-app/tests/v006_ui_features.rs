@@ -663,6 +663,7 @@ fn proxies_unfix_and_profiles_copy_url_and_reorder(cx: &mut TestAppContext) {
         use_proxy: false,
         user_agent: None,
         timeout_secs: None,
+        accept_invalid_certs: false,
     };
     snapshots.publish_profiles(|p| {
         p.profiles = synced_profiles;

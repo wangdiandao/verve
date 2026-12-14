@@ -999,6 +999,8 @@ impl SettingsView {
             fallback: parse_list_entries(fb_e.read(cx).value().as_ref()),
             hosts: parse_hosts_entries(hosts_e.read(cx).value().as_ref()),
             raw_yaml: current_dns.raw_yaml.clone(),
+            sniffer_enabled: current_dns.sniffer_enabled,
+            fallback_filter_geoip: current_dns.fallback_filter_geoip,
         };
 
         self.kernel.dns_apply_error = None;

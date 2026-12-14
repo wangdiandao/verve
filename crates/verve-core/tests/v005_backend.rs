@@ -335,6 +335,7 @@ async fn local_and_webdav_encrypted_backup_and_restore_preserve_local_config() {
         remote_dir: "/verve-backups".into(),
         backup_passphrase: "cloud-pass".into(),
         auto_sync_interval_mins: Some(30),
+        use_proxy: false,
     };
     bus.update_webdav_settings(webdav.clone()).await.unwrap();
     bus.test_webdav_connection(webdav).await.unwrap();
