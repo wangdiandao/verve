@@ -3,20 +3,22 @@
 mod model;
 mod supervisor;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
 pub use model::{
     ClosedConnectionInfo, ConfigDiagnostic, ConnectionInfo, ControlEndpoint, DnsAnswer,
-    DnsQueryResult, KernelCapabilities, KernelError, LogEntry, LogLevel, MemorySample,
-    ProviderKind, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode, ProxyProviderInfo,
-    ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, ServiceErrorKind, TelemetryEvent,
-    TelemetryKind, TelemetryStream, TrafficSample,
+    DnsQueryResult, KernelCapabilities, KernelConfigReadback, KernelError, LogEntry, LogLevel,
+    MemorySample, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode,
+    ProxyProviderInfo, ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, ServiceErrorKind,
+    TelemetryEvent, TelemetryKind, TelemetryStream, TrafficSample,
 };
 pub use supervisor::{
     DIRECT_PID_FILE_NAME, DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor,
-    RemoteKernelStatus, RemoteServiceInfo, ServiceIpcClient, StagedRuntimePaths,
+    RemoteKernelStatus, RemoteServiceInfo, RemoteServicePolicy, ServiceIpcClient,
+    StagedRuntimePaths,
 };
 
 /// Abstract control-plane contract implemented by concrete proxy kernel adapters.
@@ -62,14 +64,26 @@ pub trait ProxyKernel: Send + Sync + 'static {
         async { Err(KernelError::Unsupported("patch_config")) }
     }
 
+    /// Reads back live runtime configuration state from the running kernel (for example Mihomo's
+    /// `GET /configs`), including TUN status, routing mode, mixed port, LAN access, and IPv6.
+    ///
+    /// Returns `Ok(None)` when the kernel cannot report live runtime configuration. Kernels that
+    /// do not override this method return `Ok(None)`.
+    fn fetch_config(
+        &self,
+    ) -> impl Future<Output = Result<Option<KernelConfigReadback>, KernelError>> + Send {
+        async { Ok(None) }
+    }
+
     /// Reports whether the running kernel actually has its TUN device up (for example Mihomo's
     /// `GET /configs` → `tun.enable`, which Mihomo resets to `false` when creating the device
     /// fails).
     ///
     /// Returns `Ok(None)` when the kernel cannot report live TUN state; callers then fall back to
-    /// the configured intent. Kernels that do not override this method return `Ok(None)`.
+    /// the configured intent. Defaults to reading [`KernelConfigReadback::tun_enabled`] from
+    /// [`Self::fetch_config`].
     fn fetch_tun_active(&self) -> impl Future<Output = Result<Option<bool>, KernelError>> + Send {
-        async { Ok(None) }
+        async { Ok(self.fetch_config().await?.map(|cfg| cfg.tun_enabled)) }
     }
 
     /// Fetches the current proxy group and outbound node topology.
@@ -83,6 +97,9 @@ pub trait ProxyKernel: Send + Sync + 'static {
     }
 
     /// Runs a health check across all nodes of external proxy provider `name`.
+    ///
+    /// When `url` is empty or whitespace-only, adapters should omit the `url` query override so
+    /// the provider's own configured `health-check.url` is respected.
     fn health_check_proxy_provider(
         &self,
         name: &str,
@@ -131,6 +148,21 @@ pub trait ProxyKernel: Send + Sync + 'static {
         url: &str,
         timeout: Duration,
     ) -> impl Future<Output = Result<u16, KernelError>> + Send;
+
+    /// Measures round-trip latencies (in milliseconds) for all reachable proxies in `group`
+    /// against `url` (for example Mihomo's `GET /group/{group}/delay`), triggering immediate
+    /// re-evaluation of automated groups (`URLTest`, `Fallback`, `Smart`).
+    ///
+    /// Kernels that do not override this method return [`KernelError::Unsupported`].
+    fn test_group_delay(
+        &self,
+        group: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<BTreeMap<String, u16>, KernelError>> + Send {
+        let _ = (group, url, timeout);
+        async { Err(KernelError::Unsupported("test_group_delay")) }
+    }
 
     /// Fetches active routing rules and external rule provider summaries.
     fn fetch_rules(&self) -> impl Future<Output = Result<RuleSnapshot, KernelError>> + Send;
@@ -300,5 +332,123 @@ mod tests {
         )
         .expect("snapshots without test_url still deserialize");
         assert_eq!(legacy.test_url, None);
+    }
+
+    #[test]
+    fn smart_group_silent_log_config_readback_and_service_policy_round_trip() {
+        assert!(LogLevel::Error < LogLevel::Silent);
+        assert_eq!(
+            serde_json::to_string(&LogLevel::Silent).unwrap(),
+            "\"silent\""
+        );
+        assert_eq!(
+            serde_json::from_str::<LogLevel>("\"silent\"").unwrap(),
+            LogLevel::Silent
+        );
+
+        let smart = ProxyGroupKind::Smart;
+        let smart_json = serde_json::to_string(&smart).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProxyGroupKind>(&smart_json).unwrap(),
+            ProxyGroupKind::Smart
+        );
+
+        let readback = KernelConfigReadback {
+            tun_enabled: true,
+            mode: Some(ProxyMode::Rule),
+            mixed_port: Some(7897),
+            allow_lan: Some(false),
+            ipv6: Some(true),
+        };
+        let rb_json = serde_json::to_string(&readback).unwrap();
+        assert_eq!(
+            serde_json::from_str::<KernelConfigReadback>(&rb_json).unwrap(),
+            readback
+        );
+        assert_eq!(
+            serde_json::from_str::<KernelConfigReadback>("{}").unwrap(),
+            KernelConfigReadback::default()
+        );
+
+        let policy = RemoteServicePolicy {
+            trusted_dirs: vec![std::path::PathBuf::from("/opt/verve")],
+            pinned_sha256_count: 1,
+            allow_sha256: vec!["abc123".into()],
+            runtime_dir: Some(std::path::PathBuf::from("/var/run/verve")),
+        };
+        let info = RemoteServiceInfo {
+            policy: Some(policy.clone()),
+            ..RemoteServiceInfo::default()
+        };
+        assert_eq!(info.policy, Some(policy));
+    }
+
+    #[tokio::test]
+    async fn default_proxy_kernel_methods_are_backwards_compatible() {
+        struct MinimalKernel;
+
+        impl ProxyKernel for MinimalKernel {
+            fn capabilities(&self) -> KernelCapabilities {
+                KernelCapabilities::default()
+            }
+
+            async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+                Ok(())
+            }
+
+            async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+                Ok(())
+            }
+
+            async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+                Ok(ProxyTopology::default())
+            }
+
+            async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+                Ok(())
+            }
+
+            async fn test_delay(
+                &self,
+                _name: &str,
+                _url: &str,
+                _timeout: Duration,
+            ) -> Result<u16, KernelError> {
+                Ok(1)
+            }
+
+            async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+                Ok(RuleSnapshot::default())
+            }
+
+            async fn update_provider(
+                &self,
+                _kind: ProviderKind,
+                _name: &str,
+            ) -> Result<(), KernelError> {
+                Ok(())
+            }
+
+            async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+                Ok(())
+            }
+
+            async fn open_telemetry(
+                &self,
+                _kind: TelemetryKind,
+            ) -> Result<TelemetryStream, KernelError> {
+                Err(KernelError::Unsupported("open_telemetry"))
+            }
+        }
+
+        let kernel = MinimalKernel;
+        assert_eq!(kernel.fetch_config().await.unwrap(), None);
+        assert_eq!(kernel.fetch_tun_active().await.unwrap(), None);
+        assert!(matches!(
+            kernel
+                .test_group_delay("Auto", "https://example.com", Duration::from_secs(1))
+                .await,
+            Err(KernelError::Unsupported("test_group_delay"))
+        ));
     }
 }

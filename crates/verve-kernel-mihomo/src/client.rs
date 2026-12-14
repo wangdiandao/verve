@@ -1,5 +1,6 @@
 //! `MihomoKernel` control-plane client implementing [`verve_kernel::ProxyKernel`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -14,16 +15,17 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use verve_kernel::{
-    ConfigDiagnostic, ControlEndpoint, DnsQueryResult, KernelCapabilities, KernelError, LogLevel,
-    ProviderKind, ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot,
-    TelemetryEvent, TelemetryKind, TelemetryStream,
+    ConfigDiagnostic, ControlEndpoint, DnsQueryResult, KernelCapabilities, KernelConfigReadback,
+    KernelError, LogLevel, ProviderKind, ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology,
+    RuleSnapshot, TelemetryEvent, TelemetryKind, TelemetryStream,
 };
 
 use crate::preflight::PreflightCache;
 use crate::schema::{
     ConfigsResponse, DelayResponse, DnsQueryResponse, ErrorMessageResponse, PatchModeRequest,
     ProxiesResponse, ProxyProvidersResponse, ReloadConfigRequest, RuleProvidersResponse,
-    RulesResponse, SelectProxyRequest, VersionResponse, into_rule_snapshot, parse_telemetry_frame,
+    RulesResponse, SelectProxyRequest, VersionResponse, decode_group_delay_response,
+    into_rule_snapshot, parse_telemetry_frame,
 };
 use crate::transport::{
     HttpResponse, IpcStream, encode_segment, open_websocket, send_http_request,
@@ -452,7 +454,7 @@ impl ProxyKernel for MihomoKernel {
         .await
     }
 
-    async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {
+    async fn fetch_config(&self) -> Result<Option<KernelConfigReadback>, KernelError> {
         let raw: ConfigsResponse = self
             .request_json(
                 Method::GET,
@@ -461,7 +463,11 @@ impl ProxyKernel for MihomoKernel {
                 self.config.request_timeout,
             )
             .await?;
-        Ok(Some(raw.tun.is_some_and(|tun| tun.enable)))
+        Ok(Some(raw.into_readback()))
+    }
+
+    async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {
+        Ok(self.fetch_config().await?.map(|cfg| cfg.tun_enabled))
     }
 
     async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
@@ -508,15 +514,24 @@ impl ProxyKernel for MihomoKernel {
         let timeout_ms = u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let path = format!(
-            "/providers/proxies/{}/healthcheck?url={}&timeout={timeout_ms}",
-            encode_segment(name),
-            encode_segment(url)
-        );
+        let trimmed_url = url.trim();
+        let path = if trimmed_url.is_empty() {
+            format!(
+                "/providers/proxies/{}/healthcheck?timeout={timeout_ms}",
+                encode_segment(name),
+            )
+        } else {
+            format!(
+                "/providers/proxies/{}/healthcheck?url={}&timeout={timeout_ms}",
+                encode_segment(name),
+                encode_segment(trimmed_url),
+            )
+        };
         let http_timeout = self
             .config
             .request_timeout
-            .max(timeout.saturating_add(Duration::from_secs(2)));
+            .max(self.effective_reload_timeout())
+            .max(timeout.saturating_add(Duration::from_secs(15)));
         self.request_empty(Method::GET, &path, None::<&()>, http_timeout)
             .await
     }
@@ -573,6 +588,46 @@ impl ProxyKernel for MihomoKernel {
             KernelError::Protocol(format!(
                 "measured delay {}ms for `{name}` exceeds u16::MAX",
                 resp.delay
+            ))
+        })
+    }
+
+    async fn test_group_delay(
+        &self,
+        group: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<BTreeMap<String, u16>, KernelError> {
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let trimmed_url = url.trim();
+        let path = if trimmed_url.is_empty() {
+            format!(
+                "/group/{}/delay?timeout={timeout_ms}",
+                encode_segment(group),
+            )
+        } else {
+            format!(
+                "/group/{}/delay?url={}&timeout={timeout_ms}",
+                encode_segment(group),
+                encode_segment(trimmed_url),
+            )
+        };
+        let http_timeout = self
+            .config
+            .request_timeout
+            .max(timeout.saturating_add(Duration::from_secs(10)));
+
+        let resp = self
+            .request_raw(Method::GET, &path, None::<&()>, http_timeout)
+            .await?;
+        if !resp.status.is_success() {
+            return Err(api_status_error(&Method::GET, &path, resp));
+        }
+        decode_group_delay_response(&resp.body).map_err(|err| {
+            KernelError::Protocol(format!(
+                "failed to decode JSON response for GET {path}: {err}"
             ))
         })
     }
@@ -730,6 +785,7 @@ fn telemetry_path(kind: TelemetryKind, log_level: LogLevel) -> &'static str {
             LogLevel::Info => "/logs?level=info",
             LogLevel::Warning => "/logs?level=warning",
             LogLevel::Error => "/logs?level=error",
+            LogLevel::Silent => "/logs?level=silent",
         },
     }
 }
@@ -811,18 +867,24 @@ where
                             open.last_activity = seen;
                             open.next_ping = seen + ping_interval;
                             let remaining = idle_timeout;
-                            if let Ok(Err(err)) = tokio::time::timeout(
+                            match tokio::time::timeout(
                                 remaining,
                                 open.ws.send(Message::Pong(payload)),
                             )
                             .await
                             {
-                                return Some((
-                                    Err(KernelError::Protocol(format!(
-                                        "telemetry websocket pong reply failed: {err}"
-                                    ))),
-                                    WsState::Closed,
-                                ));
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    return Some((
+                                        Err(KernelError::Protocol(format!(
+                                            "telemetry websocket pong reply failed: {err}"
+                                        ))),
+                                        WsState::Closed,
+                                    ));
+                                }
+                                Err(_) => {
+                                    return Some((Err(KernelError::Timeout), WsState::Closed));
+                                }
                             }
                         }
                         Some(Ok(Message::Pong(_) | Message::Frame(_))) => {
@@ -1027,6 +1089,45 @@ mod tests {
             telemetry_path(TelemetryKind::Traffic, LogLevel::Debug),
             "/traffic"
         );
+        assert_eq!(
+            telemetry_path(TelemetryKind::Logs, LogLevel::Silent),
+            "/logs?level=silent"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_stream_propagates_timeout_when_pong_send_blocks() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        // Tiny duplex buffer: server sends a Ping and then stops reading, so the client's Pong
+        // reply cannot flush and must surface `KernelError::Timeout` instead of hanging silently.
+        let (client_io, server_io) = tokio::io::duplex(64);
+        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+
+        let server_task = tokio::spawn(async move {
+            // 120-byte ping payload exceeds the 64-byte duplex write buffer on the return Pong.
+            let payload = Bytes::from(vec![b'p'; 120]);
+            let _ = server_ws.send(Message::Ping(payload)).await;
+            // Hold the server half open without reading so client Pong write blocks.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(server_ws);
+        });
+
+        let mut stream = telemetry_stream_from_ws_with_timeouts(
+            TelemetryKind::Traffic,
+            client_ws,
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+        );
+        let err = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("pong timeout must fire promptly")
+            .expect("stream must yield timeout error")
+            .expect_err("stalled pong reply must surface Timeout");
+        assert!(matches!(err, KernelError::Timeout));
+        assert!(stream.next().await.is_none());
+        server_task.abort();
     }
 
     #[tokio::test]
