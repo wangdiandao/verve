@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
-use crate::http::{OutboundHttpOptions, build_outbound_client};
+use crate::http::{OutboundHttpOptions, build_outbound_client, format_reqwest_error};
 use crate::subscription::{ProxyCredentials, read_response_bytes_capped};
 
 const EXIT_IP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -202,7 +202,12 @@ async fn probe_single_endpoint(
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|err| format!("request to `{endpoint}` failed: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "request to `{endpoint}` failed: {}",
+                format_reqwest_error(err)
+            )
+        })?;
 
     if !resp.status().is_success() {
         return Err(format!(

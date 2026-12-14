@@ -50,7 +50,8 @@ pub use local::LocalDirectoryBackend;
 pub use memory::InMemoryBackupBackend;
 pub use webdav::{
     DEFAULT_WEBDAV_TIMEOUT, DEFAULT_WEBDAV_TRANSFER_TIMEOUT, MAX_ARCHIVE_DOWNLOAD_BYTES,
-    MAX_PROPFIND_RESPONSE_BYTES, WebDavBackend, WebDavEndpoint,
+    MAX_PROPFIND_RESPONSE_BYTES, WebDavBackend, WebDavDirectBypass, WebDavDnsLookup,
+    WebDavEndpoint,
 };
 
 /// Metadata describing an immutable encrypted backup snapshot.

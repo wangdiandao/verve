@@ -5,8 +5,7 @@
 //!
 //! Hardware MAC addresses, raw adapter GUIDs, and DNS suffixes are intentionally omitted.
 
-#[cfg(any(windows, test))]
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,11 +41,51 @@ pub struct NetworkInterfaceSummary {
     pub is_tun_like: bool,
 }
 
+/// Local source IP addresses belonging to the primary non-TUN physical outbound interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhysicalOutboundAddrs {
+    /// Usable unicast IPv4 address of the highest-priority physical interface with an IPv4 default gateway.
+    pub ipv4: Option<Ipv4Addr>,
+    /// Global-unicast IPv6 address of the highest-priority physical interface with an IPv6 default gateway.
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+impl PhysicalOutboundAddrs {
+    /// Preferred local bind address: IPv4 when available, otherwise IPv6.
+    pub fn preferred(self) -> Option<IpAddr> {
+        self.ipv4
+            .map(IpAddr::V4)
+            .or_else(|| self.ipv6.map(IpAddr::V6))
+    }
+}
+
+/// Candidate physical adapter metadata used to pick the best non-TUN outbound source IP.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhysicalOutboundCandidate {
+    pub(crate) ipv4_metric: u32,
+    pub(crate) ipv4: Option<Ipv4Addr>,
+    pub(crate) ipv6_metric: u32,
+    pub(crate) ipv6: Option<Ipv6Addr>,
+}
+
 /// Collects a sanitized snapshot of local network interfaces on this host.
 pub fn collect_network_interfaces() -> Vec<NetworkInterfaceSummary> {
     let mut interfaces = crate::platform::netinfo::collect();
     sort_interfaces(&mut interfaces);
     interfaces
+}
+
+/// Discovers the local source IP(s) of the primary physical (non-loopback, non-TUN) interface
+/// with an active default gateway, suitable for binding direct sockets to bypass an active TUN
+/// default route.
+///
+/// - **Windows**: inspects active non-TUN adapters via `GetAdaptersAddresses` with
+///   `GAA_FLAG_INCLUDE_GATEWAYS` and picks the lowest-metric interface carrying a default gateway.
+/// - **macOS / Linux**: returns [`PhysicalOutboundAddrs::default()`] (source-IP binding alone does
+///   not bypass policy-routed Linux/macOS TUN interfaces without interface-scoped socket options).
+pub fn discover_physical_outbound_addrs() -> PhysicalOutboundAddrs {
+    crate::platform::netinfo::discover_physical_outbound_addrs()
 }
 
 /// Flushes the operating system DNS resolver cache.
@@ -73,6 +112,76 @@ pub fn inspect_tcp_port_usage(
     allow_lan: bool,
 ) -> Result<Option<TcpPortUsage>, SysError> {
     crate::platform::netinfo::inspect_tcp_port_usage(port, allow_lan)
+}
+
+/// Returns `true` when `ip` lies in the RFC 2544 benchmarking range (`198.18.0.0/15`), which
+/// Mihomo and Clash use for IPv4 Fake-IP pools.
+#[cfg(any(windows, test))]
+pub(crate) fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+/// Returns `true` when `ip` lies in the RFC 5180 benchmarking range (`2001:2::/48`), which Mihomo
+/// uses as its default IPv6 Fake-IP pool.
+#[cfg(any(windows, test))]
+pub(crate) fn is_fake_ip_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0
+}
+
+/// Returns `true` when `ip` is a usable non-loopback, non-link-local, non-Fake-IP IPv4 address
+/// suitable for binding an outbound physical socket.
+#[cfg(any(windows, test))]
+pub(crate) fn is_usable_physical_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !is_fake_ip_v4(ip)
+}
+
+/// Returns `true` when `ip` is a global-unicast, non-Fake-IP IPv6 address suitable for binding an
+/// outbound physical socket.
+#[cfg(any(windows, test))]
+pub(crate) fn is_usable_physical_ipv6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_link_local
+        && !is_unique_local
+        && !is_fake_ip_v6(ip)
+}
+
+/// Selects the lowest-metric usable IPv4 and IPv6 addresses across physical adapter candidates.
+#[cfg(any(windows, test))]
+pub(crate) fn select_physical_outbound_addrs(
+    candidates: impl IntoIterator<Item = PhysicalOutboundCandidate>,
+) -> PhysicalOutboundAddrs {
+    let mut best_v4: Option<(u32, Ipv4Addr)> = None;
+    let mut best_v6: Option<(u32, Ipv6Addr)> = None;
+
+    for candidate in candidates {
+        if let Some(ip) = candidate.ipv4.filter(|&ip| is_usable_physical_ipv4(ip))
+            && best_v4.is_none_or(|(metric, _)| candidate.ipv4_metric < metric)
+        {
+            best_v4 = Some((candidate.ipv4_metric, ip));
+        }
+        if let Some(ip) = candidate.ipv6.filter(|&ip| is_usable_physical_ipv6(ip))
+            && best_v6.is_none_or(|(metric, _)| candidate.ipv6_metric < metric)
+        {
+            best_v6 = Some((candidate.ipv6_metric, ip));
+        }
+    }
+
+    PhysicalOutboundAddrs {
+        ipv4: best_v4.map(|(_, ip)| ip),
+        ipv6: best_v6.map(|(_, ip)| ip),
+    }
 }
 
 /// Returns `true` when an IPv4 local address overlaps a bind target on `127.0.0.1` (`!allow_lan`)
@@ -430,5 +539,54 @@ mod tests {
             usage.residual_closing_count >= 1,
             "actively closed loopback server connection on {port} should leave TIME_WAIT/closing state: {usage:?}"
         );
+    }
+
+    #[test]
+    fn select_physical_outbound_addrs_prefers_lowest_metric_and_rejects_unusable_ips() {
+        let selected = select_physical_outbound_addrs([
+            PhysicalOutboundCandidate {
+                ipv4_metric: 50,
+                ipv4: Some(Ipv4Addr::new(192, 168, 1, 20)),
+                ipv6_metric: 50,
+                ipv6: Some("fe80::1".parse().unwrap()),
+            },
+            PhysicalOutboundCandidate {
+                ipv4_metric: 10,
+                ipv4: Some(Ipv4Addr::new(198, 18, 0, 1)),
+                ipv6_metric: 10,
+                ipv6: Some("2001:2::1".parse().unwrap()),
+            },
+            PhysicalOutboundCandidate {
+                ipv4_metric: 25,
+                ipv4: Some(Ipv4Addr::new(10, 18, 172, 140)),
+                ipv6_metric: 25,
+                ipv6: Some("240e:3b7:1234::1".parse().unwrap()),
+            },
+            PhysicalOutboundCandidate {
+                ipv4_metric: 5,
+                ipv4: Some(Ipv4Addr::new(169, 254, 1, 1)),
+                ipv6_metric: 5,
+                ipv6: Some("fd00::1".parse().unwrap()),
+            },
+        ]);
+
+        assert_eq!(selected.ipv4, Some(Ipv4Addr::new(10, 18, 172, 140)));
+        assert_eq!(selected.ipv6, Some("240e:3b7:1234::1".parse().unwrap()));
+        assert_eq!(
+            selected.preferred(),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 18, 172, 140)))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discover_physical_outbound_addrs_never_returns_tun_or_loopback() {
+        let addrs = discover_physical_outbound_addrs();
+        if let Some(v4) = addrs.ipv4 {
+            assert!(is_usable_physical_ipv4(v4), "unexpected ipv4: {v4}");
+        }
+        if let Some(v6) = addrs.ipv6 {
+            assert!(is_usable_physical_ipv6(v6), "unexpected ipv6: {v6}");
+        }
     }
 }

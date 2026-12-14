@@ -49,8 +49,8 @@ pub use instance::{
     extract_deep_link_from_args, notify_primary_instance, notify_primary_instance_with_url,
 };
 pub use netinfo::{
-    NetworkInterfaceSummary, TcpPortUsage, collect_network_interfaces, flush_dns_cache,
-    inspect_tcp_port_usage,
+    NetworkInterfaceSummary, PhysicalOutboundAddrs, TcpPortUsage, collect_network_interfaces,
+    discover_physical_outbound_addrs, flush_dns_cache, inspect_tcp_port_usage,
 };
 pub use power_net::PowerNetMonitor;
 pub use shell_open::{

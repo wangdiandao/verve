@@ -113,6 +113,10 @@ pub(crate) fn flush_dns_cache() -> Result<(), crate::SysError> {
     }
 }
 
+pub(crate) fn discover_physical_outbound_addrs() -> crate::netinfo::PhysicalOutboundAddrs {
+    crate::netinfo::PhysicalOutboundAddrs::default()
+}
+
 pub(crate) fn inspect_tcp_port_usage(
     _port: u16,
     _allow_lan: bool,

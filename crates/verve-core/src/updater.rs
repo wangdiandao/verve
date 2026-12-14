@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
-use crate::http::send_get_with_proxy_fallback;
+use crate::http::{format_reqwest_error, send_get_with_proxy_fallback};
 use crate::subscription::{ProxyCredentials, read_response_bytes_capped};
 
 /// Canonical GitHub repository URL for Verve.
@@ -297,7 +297,12 @@ impl UpdateChecker for GitHubUpdateChecker {
                 proxy_ref,
             )
             .await
-            .map_err(|err| CoreError::UpdateCheck(format!("update check request failed: {err}")))?;
+            .map_err(|err| {
+                CoreError::UpdateCheck(format!(
+                    "update check request failed: {}",
+                    format_reqwest_error(err)
+                ))
+            })?;
 
             // Repository with no formal GitHub Release yet (for example during 0.0.x milestones)
             // returns 404: treat as already up-to-date rather than surfacing an HTTP error.
@@ -419,7 +424,10 @@ impl ReqwestUpdateDownloader {
             .send_get_with_fallback(checksum_url, Some(UPDATE_CHECKSUM_TIMEOUT), kernel_proxy)
             .await
             .map_err(|err| {
-                CoreError::UpdateCheck(format!("failed to download checksum manifest: {err}"))
+                CoreError::UpdateCheck(format!(
+                    "failed to download checksum manifest: {}",
+                    format_reqwest_error(err)
+                ))
             })?;
         if !resp.status().is_success() {
             return Err(CoreError::UpdateCheck(format!(
@@ -490,7 +498,10 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                 .send_get_with_fallback(&asset.download_url, None, proxy_ref)
                 .await
                 .map_err(|err| {
-                    CoreError::UpdateCheck(format!("installer download request failed: {err}"))
+                    CoreError::UpdateCheck(format!(
+                        "installer download request failed: {}",
+                        format_reqwest_error(err)
+                    ))
                 })?;
 
             if !resp.status().is_success() {
@@ -535,7 +546,10 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                     };
 
                     let chunk = next_chunk.map_err(|err| {
-                        CoreError::UpdateCheck(format!("installer stream read failed: {err}"))
+                        CoreError::UpdateCheck(format!(
+                            "installer stream read failed: {}",
+                            format_reqwest_error(err)
+                        ))
                     })?;
                     let Some(bytes) = chunk else {
                         break;

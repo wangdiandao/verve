@@ -8,8 +8,8 @@ use tokio::sync::oneshot;
 use verve_config::{ConfigError, SyncableConfig, WebDavConfig};
 use verve_kernel::{KernelSupervisor, ProxyKernel, ProxyMode, RuleSnapshot};
 use verve_sync::{
-    BackupMeta, DynBackupBackend, WebDavBackend, WebDavEndpoint, create_encrypted_archive,
-    export_encrypted_archive_to_file, restore_encrypted_archive,
+    BackupMeta, DynBackupBackend, WebDavBackend, WebDavDirectBypass, WebDavEndpoint,
+    create_encrypted_archive, export_encrypted_archive_to_file, restore_encrypted_archive,
     restore_encrypted_archive_from_file,
 };
 use verve_sys::{is_process_elevated, trim_process_working_set};
@@ -18,6 +18,7 @@ use crate::commands::{ActivityCommand, AppDirectories, MaintenanceCommand, Setti
 use crate::coordinator::builder::default_auto_launch_backend;
 use crate::coordinator::lifecycle::flush_dns_cache_best_effort;
 use crate::coordinator::network::probe_service_status_detailed;
+use crate::coordinator::profiles::make_kernel_dns_lookup;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
@@ -836,6 +837,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
         let custom_backend = self.backup_backend.clone();
         let kernel_proxy = self.running_kernel_proxy();
+        let direct_bypass_inputs = self.capture_webdav_direct_bypass_inputs(&webdav);
         let cancel = self.shutdown_token.child_token();
         tokio::spawn(async move {
             let work = async move {
@@ -843,7 +845,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let _ = custom.list_snapshots_boxed().await?;
                     return Ok(());
                 }
-                let backend = build_webdav_backend(&webdav, kernel_proxy.as_ref())?;
+                let direct_bypass = resolve_webdav_direct_bypass_async(direct_bypass_inputs).await;
+                let backend = build_webdav_backend(&webdav, kernel_proxy.as_ref(), direct_bypass)?;
                 backend.test_connection().await?;
                 Ok(())
             };
@@ -1285,12 +1288,37 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.apply_restored_syncable(next).await
     }
 
+    fn capture_webdav_direct_bypass_inputs(
+        &self,
+        cfg: &WebDavConfig,
+    ) -> Option<crate::subscription::DirectDnsLookup> {
+        if cfg.use_proxy {
+            return None;
+        }
+        let snapshot = self.snapshots.snapshot();
+        let runtime = &snapshot.runtime;
+        let tun_active = self.supervisor.is_running()
+            && (runtime.tun_enabled || (self.syncable.tun_enabled && runtime.tun_verifying));
+        tun_active.then(|| make_kernel_dns_lookup(Arc::clone(&self.kernel)))
+    }
+
     fn resolve_backup_backend(&self) -> Result<Arc<dyn DynBackupBackend>, CoreError> {
         if let Some(ref custom) = self.backup_backend {
             return Ok(Arc::clone(custom));
         }
         let kernel_proxy = self.running_kernel_proxy();
-        let backend = build_webdav_backend(&self.local.webdav, kernel_proxy.as_ref())?;
+        let direct_bypass = self
+            .capture_webdav_direct_bypass_inputs(&self.local.webdav)
+            .and_then(|dns_lookup| {
+                verve_sys::discover_physical_outbound_addrs()
+                    .preferred()
+                    .map(|local_addr| WebDavDirectBypass {
+                        local_addr,
+                        dns_lookup: Some(dns_lookup),
+                    })
+            });
+        let backend =
+            build_webdav_backend(&self.local.webdav, kernel_proxy.as_ref(), direct_bypass)?;
         Ok(Arc::new(backend))
     }
 
@@ -1462,9 +1490,27 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 }
 
+async fn resolve_webdav_direct_bypass_async(
+    dns_lookup: Option<crate::subscription::DirectDnsLookup>,
+) -> Option<WebDavDirectBypass> {
+    let dns_lookup = dns_lookup?;
+    tokio::task::spawn_blocking(move || {
+        verve_sys::discover_physical_outbound_addrs()
+            .preferred()
+            .map(|local_addr| WebDavDirectBypass {
+                local_addr,
+                dns_lookup: Some(dns_lookup),
+            })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 fn build_webdav_backend(
     cfg: &WebDavConfig,
     kernel_proxy: Option<&(String, Option<ProxyCredentials>)>,
+    direct_bypass: Option<WebDavDirectBypass>,
 ) -> Result<WebDavBackend, CoreError> {
     if cfg.url.trim().is_empty() {
         return Err(CoreError::InvalidInput(
@@ -1483,7 +1529,10 @@ fn build_webdav_backend(
         cfg.remote_dir.clone(),
     )
     .with_proxy_url(proxy_url);
-    Ok(WebDavBackend::new(endpoint)?)
+    Ok(WebDavBackend::new_with_direct_bypass(
+        endpoint,
+        direct_bypass,
+    )?)
 }
 
 fn format_proxy_url_with_auth(proxy_url: &str, auth: Option<&ProxyCredentials>) -> String {

@@ -6,6 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -143,6 +147,29 @@ impl WebDavEndpoint {
     }
 }
 
+/// Asynchronous real-IP DNS lookup callback `(host, want_ipv6) -> Vec<IpAddr>` used by
+/// [`WebDavDirectBypass`] to resolve hostnames outside TUN Fake-IP interception.
+pub type WebDavDnsLookup =
+    Arc<dyn Fn(String, bool) -> Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send>> + Send + Sync>;
+
+/// Physical-interface + real-IP DNS bypass applied to direct WebDAV connections while TUN is active.
+#[derive(Clone)]
+pub struct WebDavDirectBypass {
+    /// Physical non-TUN local IP address to bind direct outbound WebDAV sockets to.
+    pub local_addr: IpAddr,
+    /// Optional real-IP DNS lookup callback (typically backed by `ProxyKernel::query_dns`).
+    pub dns_lookup: Option<WebDavDnsLookup>,
+}
+
+impl fmt::Debug for WebDavDirectBypass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebDavDirectBypass")
+            .field("local_addr", &self.local_addr)
+            .field("has_dns_lookup", &self.dns_lookup.is_some())
+            .finish()
+    }
+}
+
 /// WebDAV backup backend implementing [`BackupBackend`].
 #[derive(Clone)]
 pub struct WebDavBackend {
@@ -187,6 +214,16 @@ impl fmt::Debug for WebDavBackend {
 impl WebDavBackend {
     /// Validates `endpoint` and constructs a ready-to-use [`WebDavBackend`].
     pub fn new(endpoint: WebDavEndpoint) -> Result<Self, SyncError> {
+        Self::new_with_direct_bypass(endpoint, None)
+    }
+
+    /// Validates `endpoint` and constructs a [`WebDavBackend`], optionally binding direct
+    /// (non-proxied) connections to a physical non-TUN interface IP + real-IP DNS resolver while
+    /// TUN is active.
+    pub fn new_with_direct_bypass(
+        endpoint: WebDavEndpoint,
+        direct_bypass: Option<WebDavDirectBypass>,
+    ) -> Result<Self, SyncError> {
         let raw_trimmed = endpoint.url.trim();
         if !(raw_trimmed.starts_with("http://") || raw_trimmed.starts_with("https://")) {
             return Err(SyncError::InvalidConfig(
@@ -217,18 +254,28 @@ impl WebDavBackend {
 
         let mut builder =
             Client::builder().user_agent(format!("verve/{}", env!("CARGO_PKG_VERSION")));
-        if let Some(ref proxy_url) = endpoint.proxy_url {
-            let trimmed = proxy_url.trim();
-            if !trimmed.is_empty() {
-                let proxy = reqwest::Proxy::all(trimmed).map_err(|err| {
-                    SyncError::InvalidConfig(format!("invalid WebDAV proxy URL: {err}"))
-                })?;
-                builder = builder.proxy(proxy);
-            } else {
-                builder = builder.no_proxy();
-            }
+        let explicit_proxy = endpoint
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(trimmed) = explicit_proxy {
+            let proxy = reqwest::Proxy::all(trimmed).map_err(|err| {
+                SyncError::InvalidConfig(format!("invalid WebDAV proxy URL: {err}"))
+            })?;
+            builder = builder.no_proxy().proxy(proxy);
         } else {
             builder = builder.no_proxy();
+            if let Some(bypass) =
+                direct_bypass.filter(|b| should_apply_direct_local_addr(&base_url, b.local_addr))
+            {
+                builder = builder
+                    .local_address(bypass.local_addr)
+                    .dns_resolver(Arc::new(WebDavDirectResolver {
+                        want_ipv6: bypass.local_addr.is_ipv6(),
+                        dns_lookup: bypass.dns_lookup,
+                    }));
+            }
         }
         let client = builder.build().map_err(|err| {
             SyncError::Backend(format!("failed to build WebDAV HTTP client: {err}"))
@@ -1028,8 +1075,122 @@ fn scrub_webdav_url(raw: &str) -> String {
     format!("{scheme_and_sep}{host_port}{path}")
 }
 
+struct WebDavDirectResolver {
+    want_ipv6: bool,
+    dns_lookup: Option<WebDavDnsLookup>,
+}
+
+impl reqwest::dns::Resolve for WebDavDirectResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let want_ipv6 = self.want_ipv6;
+        let dns_lookup = self.dns_lookup.clone();
+        Box::pin(async move {
+            if let Some(lookup) = dns_lookup {
+                let resolved: Vec<SocketAddr> = lookup(host.clone(), want_ipv6)
+                    .await
+                    .into_iter()
+                    .filter(|ip| is_usable_direct_ip(*ip, want_ipv6))
+                    .map(|ip| SocketAddr::new(ip, 0))
+                    .collect();
+                if !resolved.is_empty() {
+                    let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+                    return Ok(addrs);
+                }
+            }
+
+            let system_addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| is_usable_direct_ip(addr.ip(), want_ipv6))
+                .collect();
+            if !system_addrs.is_empty() {
+                let addrs: reqwest::dns::Addrs = Box::new(system_addrs.into_iter());
+                return Ok(addrs);
+            }
+
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!(
+                    "no real {} address resolved for `{host}` while bypassing TUN",
+                    if want_ipv6 { "IPv6" } else { "IPv4" }
+                ),
+            )) as Box<dyn std::error::Error + Send + Sync>)
+        })
+    }
+}
+
+fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                || (s[0] == 0xfc00 && (s[1] & 0xc000) == 0)
+        }
+    }
+}
+
+fn is_usable_direct_ip(ip: IpAddr, want_ipv6: bool) -> bool {
+    ip.is_ipv6() == want_ipv6 && !ip.is_unspecified() && !is_fake_ip(ip)
+}
+
+fn should_apply_direct_local_addr(url: &str, local_addr: IpAddr) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return ip.is_ipv6() == local_addr.is_ipv6() && !ip.is_loopback() && !is_fake_ip(ip);
+    }
+    true
+}
+
 fn format_reqwest_error(err: reqwest::Error) -> String {
-    err.without_url().to_string()
+    let sanitized = err.without_url();
+    let mut parts = vec![scrub_urls_in_error_text(&sanitized.to_string())];
+    let mut current = std::error::Error::source(&sanitized);
+    while let Some(source) = current {
+        let cleaned = scrub_urls_in_error_text(&source.to_string());
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|existing| existing == trimmed) {
+            parts.push(trimmed.to_owned());
+        }
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
+fn scrub_urls_in_error_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_owned();
+    }
+    text.split_whitespace()
+        .map(|token| {
+            let trimmed = token.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '(' | ')' | '[' | ']' | '"' | '\'' | '`' | ',' | ';' | ':'
+                )
+            });
+            if let Ok(parsed) = reqwest::Url::parse(trimmed)
+                && matches!(parsed.scheme(), "http" | "https")
+            {
+                token.replacen(trimmed, &scrub_webdav_url(trimmed), 1)
+            } else {
+                token.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 async fn read_response_bytes_bounded(
@@ -1345,5 +1506,83 @@ mod tests {
             "unexpected error: {err}"
         );
         server_archive.abort();
+    }
+
+    #[tokio::test]
+    async fn webdav_surfaces_error_source_chain_without_leaking_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            drop(sock);
+        });
+
+        let endpoint = WebDavEndpoint::new(
+            format!("http://alice:TOPSECRET@{addr}/dav?token=MY_QUERY_SECRET"),
+            "alice",
+            "TOPSECRET",
+            "/verve-backups",
+        );
+        let backend = WebDavBackend::new(endpoint).expect("build backend");
+        let err = backend
+            .test_connection()
+            .await
+            .expect_err("abrupt server drop must fail");
+        let _ = server.await;
+
+        let msg = err.to_string();
+        assert!(!msg.contains("TOPSECRET"), "password must not leak: {msg}");
+        assert!(
+            !msg.contains("MY_QUERY_SECRET"),
+            "query token must not leak: {msg}"
+        );
+        assert!(
+            msg.contains("error sending request:") && !msg.ends_with("error sending request"),
+            "WebDAV error must include underlying transport cause: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn webdav_direct_bypass_filters_fake_ips_and_connects_real_ip() {
+        let (base_url, server) = spawn_raw_http_server(
+            b"HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        let port = reqwest::Url::parse(&base_url)
+            .expect("url")
+            .port()
+            .expect("port");
+        let dns_lookup: WebDavDnsLookup = Arc::new(|host, want_ipv6| {
+            Box::pin(async move {
+                assert_eq!(host, "dav-bypass.invalid");
+                assert!(!want_ipv6);
+                vec![
+                    "198.18.0.185".parse().unwrap(),
+                    "127.0.0.1".parse().unwrap(),
+                ]
+            })
+        });
+        let backend = WebDavBackend::new_with_direct_bypass(
+            WebDavEndpoint::new(
+                format!("http://dav-bypass.invalid:{port}/dav"),
+                "",
+                "",
+                "/verve-backups",
+            ),
+            Some(WebDavDirectBypass {
+                local_addr: "127.0.0.1".parse().unwrap(),
+                dns_lookup: Some(dns_lookup),
+            }),
+        )
+        .expect("build backend");
+        backend
+            .test_connection()
+            .await
+            .expect("direct bypass WebDAV probe should succeed");
+        server.abort();
     }
 }
