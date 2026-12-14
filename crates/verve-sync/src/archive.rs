@@ -12,7 +12,7 @@ use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use verve_config::{ConfigManager, SyncableConfig, atomic_write_bytes};
+use verve_config::{ConfigManager, SchemaDomain, SyncableConfig, atomic_write_bytes};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -285,6 +285,13 @@ pub fn restore_encrypted_archive(
     archive: &[u8],
     passphrase: &str,
 ) -> Result<SyncableConfig, SyncError> {
+    if manager.is_read_only(SchemaDomain::Syncable) {
+        return Err(SyncError::InvalidConfig(
+            "syncable configuration is read-only (written by a newer Verve version); refusing to restore backup"
+                .into(),
+        ));
+    }
+
     if passphrase.is_empty() {
         return Err(SyncError::InvalidConfig(
             "backup decryption passphrase must not be empty".into(),
@@ -365,28 +372,83 @@ pub fn restore_encrypted_archive(
         }
     }
 
-    // Write restored profile files atomically, then prune unreferenced profile files.
-    let mut restored_profile_names = BTreeSet::new();
-    for (file_name, bytes) in &profiles {
-        let dest = manager.profile_path(file_name)?;
-        atomic_write_bytes(&dest, bytes)?;
-        restored_profile_names.insert(file_name.clone());
-    }
-    prune_unlisted_files(&manager.profiles_dir(), &restored_profile_names)?;
-
-    // Write restored override files atomically, then prune unreferenced override files.
-    let mut restored_override_names = BTreeSet::new();
-    for (file_name, bytes) in &overrides {
-        let dest = manager.override_path(file_name)?;
-        atomic_write_bytes(&dest, bytes)?;
-        restored_override_names.insert(file_name.clone());
-    }
-    prune_unlisted_files(&manager.overrides_dir(), &restored_override_names)?;
-
-    // Finally commit settings.toml atomically.
-    manager.save_syncable(&restored)?;
+    // Snapshot existing profiles/ and overrides/ before mutating disk, write restored files,
+    // commit settings.toml, and roll back on any failure so existing user data is never lost.
+    apply_restore_files_and_commit(manager, &profiles, &overrides, || {
+        manager.save_syncable(&restored)?;
+        Ok(())
+    })?;
 
     Ok(restored)
+}
+
+fn snapshot_regular_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, SyncError> {
+    let mut snapshot = BTreeMap::new();
+    if !dir.is_dir() {
+        return Ok(snapshot);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            snapshot.insert(name.to_owned(), std::fs::read(&path)?);
+        }
+    }
+    Ok(snapshot)
+}
+
+fn rollback_directory_files(dir: &Path, previous: &BTreeMap<String, Vec<u8>>) {
+    for (file_name, bytes) in previous {
+        let _ = atomic_write_bytes(&dir.join(file_name), bytes);
+    }
+    let keep: BTreeSet<String> = previous.keys().cloned().collect();
+    let _ = prune_unlisted_files(dir, &keep);
+}
+
+fn apply_restore_files_and_commit<F>(
+    manager: &ConfigManager,
+    profiles: &BTreeMap<String, Vec<u8>>,
+    overrides: &BTreeMap<String, Vec<u8>>,
+    commit_settings: F,
+) -> Result<(), SyncError>
+where
+    F: FnOnce() -> Result<(), SyncError>,
+{
+    let profiles_dir = manager.profiles_dir();
+    let overrides_dir = manager.overrides_dir();
+    let prev_profiles = snapshot_regular_files(&profiles_dir)?;
+    let prev_overrides = snapshot_regular_files(&overrides_dir)?;
+
+    let stage_and_commit = || -> Result<(), SyncError> {
+        for (file_name, bytes) in profiles {
+            let dest = manager.profile_path(file_name)?;
+            atomic_write_bytes(&dest, bytes)?;
+        }
+        for (file_name, bytes) in overrides {
+            let dest = manager.override_path(file_name)?;
+            atomic_write_bytes(&dest, bytes)?;
+        }
+        commit_settings()?;
+        Ok(())
+    };
+
+    if let Err(err) = stage_and_commit() {
+        rollback_directory_files(&profiles_dir, &prev_profiles);
+        rollback_directory_files(&overrides_dir, &prev_overrides);
+        return Err(err);
+    }
+
+    // Only prune stale files after settings.toml has been durably committed.
+    let restored_profile_names: BTreeSet<String> = profiles.keys().cloned().collect();
+    prune_unlisted_files(&profiles_dir, &restored_profile_names)?;
+
+    let restored_override_names: BTreeSet<String> = overrides.keys().cloned().collect();
+    prune_unlisted_files(&overrides_dir, &restored_override_names)?;
+
+    Ok(())
 }
 
 /// Entries of a decrypted backup ZIP payload, validated but not yet written to disk.
@@ -617,5 +679,109 @@ mod tests {
             Err(SyncError::InvalidArchive(_))
         ));
         assert!(parse_archive_payload(b"not a zip".to_vec()).is_err());
+    }
+
+    #[test]
+    fn restore_rejects_read_only_syncable_domain_without_modifying_files() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+
+        let src = ConfigManager::open(src_dir.path()).unwrap();
+        src.write_profile_yaml("from-backup.yaml", "mixed-port: 7890\n")
+            .unwrap();
+        src.write_override_file(ConfigManager::GLOBAL_MERGE_FILE, "allow-lan: true\n")
+            .unwrap();
+        let mut src_cfg = SyncableConfig::default();
+        src_cfg.profiles.push(verve_config::ProfileEntry {
+            id: "from-backup".into(),
+            name: "Backup".into(),
+            source: verve_config::ProfileSource::Local,
+            file_name: "from-backup.yaml".into(),
+            merge_file_name: None,
+            script_file_name: None,
+        });
+        src.save_syncable(&src_cfg).unwrap();
+
+        let (archive, _) = create_encrypted_archive_with_params(
+            &src,
+            "test-pass",
+            ArchiveKdfParams::fast_for_tests(),
+        )
+        .unwrap();
+
+        // Prepare destination with a future schema_version so syncable domain becomes read-only.
+        let dst = ConfigManager::open(dst_dir.path()).unwrap();
+        let future_toml = "schema_version = 999\nmixed_port = 18888\n";
+        std::fs::write(dst.settings_path(), future_toml).unwrap();
+        dst.write_profile_yaml("existing.yaml", "mixed-port: 18888\n")
+            .unwrap();
+        dst.write_override_file("existing.merge.yaml", "ipv6: true\n")
+            .unwrap();
+
+        let (_, notice) = dst.load_syncable_or_recover().unwrap();
+        assert!(notice.is_some());
+        assert!(dst.is_read_only(SchemaDomain::Syncable));
+
+        let err = restore_encrypted_archive(&dst, &archive, "test-pass")
+            .expect_err("read-only syncable domain must reject restore");
+        assert!(matches!(err, SyncError::InvalidConfig(_)), "{err}");
+
+        // Existing settings.toml, profiles/, and overrides/ must be completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(dst.settings_path()).unwrap(),
+            future_toml
+        );
+        assert_eq!(
+            dst.read_profile_yaml("existing.yaml").unwrap(),
+            "mixed-port: 18888\n"
+        );
+        assert_eq!(
+            dst.read_override_file("existing.merge.yaml").unwrap(),
+            "ipv6: true\n"
+        );
+        assert!(!dst.profile_path("from-backup.yaml").unwrap().exists());
+    }
+
+    #[test]
+    fn restore_rolls_back_profiles_and_overrides_when_commit_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::open(dir.path()).unwrap();
+        manager
+            .write_profile_yaml("keep.yaml", "original-profile\n")
+            .unwrap();
+        manager
+            .write_override_file("keep.merge.yaml", "original-override\n")
+            .unwrap();
+
+        let mut new_profiles = BTreeMap::new();
+        new_profiles.insert("keep.yaml".into(), b"overwritten-profile\n".to_vec());
+        new_profiles.insert("added.yaml".into(), b"new-profile\n".to_vec());
+
+        let mut new_overrides = BTreeMap::new();
+        new_overrides.insert("keep.merge.yaml".into(), b"overwritten-override\n".to_vec());
+        new_overrides.insert("added.merge.yaml".into(), b"new-override\n".to_vec());
+
+        let err = apply_restore_files_and_commit(&manager, &new_profiles, &new_overrides, || {
+            Err(SyncError::Backend(
+                "simulated settings commit failure".into(),
+            ))
+        })
+        .expect_err("failed commit must return error");
+        assert!(
+            err.to_string()
+                .contains("simulated settings commit failure")
+        );
+
+        // Rollback must restore original contents and remove newly introduced files.
+        assert_eq!(
+            manager.read_profile_yaml("keep.yaml").unwrap(),
+            "original-profile\n"
+        );
+        assert_eq!(
+            manager.read_override_file("keep.merge.yaml").unwrap(),
+            "original-override\n"
+        );
+        assert!(!manager.profile_path("added.yaml").unwrap().exists());
+        assert!(!manager.override_path("added.merge.yaml").unwrap().exists());
     }
 }

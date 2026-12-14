@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::net::SocketAddr;
 
 use rand::RngExt;
@@ -50,7 +51,7 @@ pub fn generate_controller_secret() -> String {
 /// socket and leaves TCP external control disabled (`enabled = false`). When enabled,
 /// a non-empty strong `secret` (at least [`MIN_EXTERNAL_CONTROLLER_SECRET_LEN`] characters)
 /// and valid `host:port` socket address are enforced.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalControllerConfig {
     /// Whether Mihomo exposes an external HTTP/WebSocket TCP controller.
@@ -63,6 +64,26 @@ pub struct ExternalControllerConfig {
     pub cors_allow_origins: Vec<String>,
     /// Whether `external-controller-cors.allow-private-network` is enabled.
     pub cors_allow_private_network: bool,
+}
+
+impl fmt::Debug for ExternalControllerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_secret = if self.secret.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("ExternalControllerConfig")
+            .field("enabled", &self.enabled)
+            .field("listen_addr", &self.listen_addr)
+            .field("secret", &redacted_secret)
+            .field("cors_allow_origins", &self.cors_allow_origins)
+            .field(
+                "cors_allow_private_network",
+                &self.cors_allow_private_network,
+            )
+            .finish()
+    }
 }
 
 impl Default for ExternalControllerConfig {
@@ -200,4 +221,31 @@ fn is_valid_cors_origin(origin: &str) -> bool {
         return !rest.is_empty();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_controller_config_debug_redacts_secret() {
+        let cfg = ExternalControllerConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:9090".into(),
+            secret: "TopSecretBearerToken12345".into(),
+            cors_allow_origins: vec!["https://yacd.example.com".into()],
+            cors_allow_private_network: false,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            !rendered.contains("TopSecretBearerToken12345"),
+            "ExternalControllerConfig Debug leaked secret: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("127.0.0.1:9090"));
+
+        let empty = ExternalControllerConfig::default();
+        let empty_rendered = format!("{empty:?}");
+        assert!(!empty_rendered.contains("[REDACTED]"));
+    }
 }

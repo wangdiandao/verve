@@ -13,7 +13,6 @@
 //! mirror fallback, verifies it against the published `.sha256sum`, and writes it atomically.
 //! Later refreshes are left to the kernel's own geo update.
 
-use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,6 +20,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
+use verve_config::atomic_write_bytes;
 
 use crate::error::CoreError;
 
@@ -327,7 +327,7 @@ pub fn seed_missing_geo_files(bundled_dir: &Path, runtime_dir: &Path, files: &[G
             continue;
         }
         let target = runtime_dir.join(file.name);
-        match write_atomic(&target, &data) {
+        match atomic_write_bytes(&target, &data) {
             Ok(()) => {
                 tracing::info!(
                     file = file.name,
@@ -411,7 +411,7 @@ impl GeoDataDownloader {
                 continue;
             };
             let target = dir.join(file.name);
-            match tokio::task::spawn_blocking(move || write_atomic(&target, &bytes)).await {
+            match tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &bytes)).await {
                 Ok(Ok(())) => written += 1,
                 Ok(Err(err)) => errors.push(format!("{}: {err}", file.name)),
                 Err(err) => errors.push(format!("{}: write task failed: {err}", file.name)),
@@ -570,19 +570,6 @@ fn check_format(file: &GeoFile, data: &[u8]) -> Result<(), String> {
     } else {
         Err(format!("{} is not a valid geo database", file.upstream))
     }
-}
-
-/// Same-directory `tempfile -> sync_all -> atomic rename` write.
-fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = target
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    std::fs::create_dir_all(&parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&parent)?;
-    tmp.write_all(data)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(target).map_err(|err| err.error)?;
-    Ok(())
 }
 
 fn is_loopback_url(url: &str) -> bool {
