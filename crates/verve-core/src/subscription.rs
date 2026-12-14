@@ -1,15 +1,19 @@
 //! Remote subscription fetching, response header parsing, deep-link parsing, and YAML validation.
 
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use percent_encoding::percent_decode_str;
+use verve_kernel::DnsQueryResult;
 
 use crate::error::CoreError;
+use crate::http::format_reqwest_error;
 
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(20);
+const DIRECT_BYPASS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default subscription `User-Agent`, overridable per profile.
 ///
 /// Airport panels (V2Board/Xboard/SSPanel and friends) select the response format by matching
@@ -157,6 +161,87 @@ impl ProxyCredentials {
     }
 }
 
+/// Asynchronous real-IP DNS lookup callback `(host, want_ipv6) -> Vec<IpAddr>` used by
+/// [`DirectBypass`] to resolve hostnames outside TUN Fake-IP interception.
+pub type DirectDnsLookup =
+    Arc<dyn Fn(String, bool) -> Pin<Box<dyn Future<Output = Vec<IpAddr>> + Send>> + Send + Sync>;
+
+/// Physical-interface + real-IP DNS bypass applied to [`FetchRoute::Direct`] while TUN is active.
+///
+/// When TUN (`auto-route` / `strict-route` + `fake-ip`) is running, `.no_proxy()` alone still
+/// enters the virtual tunnel and routes through the active proxy rules. Binding outbound sockets to
+/// a non-TUN physical interface IP and resolving real (non-Fake-IP) addresses via the running
+/// kernel's `/dns/query` keeps direct subscription fetches genuinely direct.
+#[derive(Clone)]
+pub struct DirectBypass {
+    /// Primary physical non-TUN local IP address to bind direct outbound sockets to.
+    pub local_addr: IpAddr,
+    /// Optional alternate-family physical local IP (for example IPv6 on a dual-stack host)
+    /// tried if the primary family cannot resolve or reach an IPv6-only/IPv4-only endpoint.
+    pub fallback_local_addr: Option<IpAddr>,
+    dns_lookup: Option<DirectDnsLookup>,
+}
+
+impl DirectBypass {
+    /// Creates a [`DirectBypass`] bound to `local_addr` using filtered OS DNS resolution.
+    pub fn new(local_addr: IpAddr) -> Self {
+        Self {
+            local_addr,
+            fallback_local_addr: None,
+            dns_lookup: None,
+        }
+    }
+
+    /// Creates a [`DirectBypass`] bound to `local_addr` backed by an explicit real-IP DNS lookup.
+    pub fn with_dns_lookup(local_addr: IpAddr, dns_lookup: DirectDnsLookup) -> Self {
+        Self {
+            local_addr,
+            fallback_local_addr: None,
+            dns_lookup: Some(dns_lookup),
+        }
+    }
+
+    /// Attaches an alternate-family physical local IP (ignoring same-family duplicates).
+    pub fn with_fallback_local_addr(mut self, fallback: Option<IpAddr>) -> Self {
+        self.fallback_local_addr =
+            fallback.filter(|addr| addr.is_ipv6() != self.local_addr.is_ipv6());
+        self
+    }
+
+    /// Returns `true` when an explicit real-IP DNS lookup callback is attached.
+    pub fn has_dns_lookup(&self) -> bool {
+        self.dns_lookup.is_some()
+    }
+
+    fn with_primary_addr(&self, local_addr: IpAddr) -> Self {
+        Self {
+            local_addr,
+            fallback_local_addr: None,
+            dns_lookup: self.dns_lookup.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for DirectBypass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectBypass")
+            .field("local_addr", &self.local_addr)
+            .field("fallback_local_addr", &self.fallback_local_addr)
+            .field("has_dns_lookup", &self.dns_lookup.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for DirectBypass {
+    fn eq(&self, other: &Self) -> bool {
+        self.local_addr == other.local_addr
+            && self.fallback_local_addr == other.fallback_local_addr
+            && self.dns_lookup.is_some() == other.dns_lookup.is_some()
+    }
+}
+
+impl Eq for DirectBypass {}
+
 /// HTTP request options applied when downloading a remote subscription profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchOptions {
@@ -168,6 +253,8 @@ pub struct FetchOptions {
     pub proxy_auth: Option<ProxyCredentials>,
     /// OS proxy URL (`http://host:port`) used when `use_proxy` is `false`; `None` connects directly.
     pub system_proxy: Option<String>,
+    /// Optional physical-interface + real-IP DNS bypass applied to [`FetchRoute::Direct`] while TUN is active.
+    pub direct_bypass: Option<DirectBypass>,
     /// Optional custom `User-Agent` header overriding the default Verve agent string.
     pub user_agent: Option<String>,
     /// Maximum HTTP request duration before timing out.
@@ -183,6 +270,7 @@ impl Default for FetchOptions {
             proxy_port: 7897,
             proxy_auth: None,
             system_proxy: None,
+            direct_bypass: None,
             user_agent: None,
             timeout: SUBSCRIPTION_TIMEOUT,
             accept_invalid_certs: false,
@@ -275,17 +363,26 @@ impl ReqwestSubscriptionFetcher {
         Ok(self.client.get_or_init(|| built))
     }
 
-    fn build_client(&self, options: &FetchOptions) -> Result<reqwest::Client, CoreError> {
+    fn build_client(
+        &self,
+        url: &str,
+        options: &FetchOptions,
+    ) -> Result<reqwest::Client, CoreError> {
         let custom_ua = options
             .user_agent
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let direct_bypass = (options.route() == FetchRoute::Direct)
+            .then_some(options.direct_bypass.as_ref())
+            .flatten()
+            .filter(|bypass| should_apply_direct_bypass(url, bypass.local_addr));
 
         if options.route() == FetchRoute::Direct
             && custom_ua.is_none()
             && options.timeout == SUBSCRIPTION_TIMEOUT
             && !options.accept_invalid_certs
+            && direct_bypass.is_none()
         {
             return Ok(self.default_client()?.clone());
         }
@@ -313,11 +410,54 @@ impl ReqwestSubscriptionFetcher {
             let proxy = reqwest::Proxy::all(proxy_url)
                 .map_err(|err| CoreError::Subscription(format!("invalid system proxy: {err}")))?;
             builder = builder.proxy(proxy);
+        } else if let Some(bypass) = direct_bypass {
+            builder = builder
+                .connect_timeout(options.timeout.min(DIRECT_BYPASS_CONNECT_TIMEOUT))
+                .local_address(bypass.local_addr)
+                .dns_resolver(Arc::new(DirectBypassResolver {
+                    want_ipv6: bypass.local_addr.is_ipv6(),
+                    dns_lookup: bypass.dns_lookup.clone(),
+                }));
         }
 
         builder
             .build()
             .map_err(|err| CoreError::Subscription(format!("failed to build HTTP client: {err}")))
+    }
+
+    async fn send_get_hop(
+        &self,
+        url: &str,
+        options: &FetchOptions,
+    ) -> Result<reqwest::Response, CoreError> {
+        let client = self.build_client(url, options)?;
+        match client.get(url).send().await {
+            Ok(resp) => Ok(resp),
+            Err(primary_err) => {
+                let fallback_addr = (options.route() == FetchRoute::Direct)
+                    .then_some(options.direct_bypass.as_ref())
+                    .flatten()
+                    .and_then(|bypass| bypass.fallback_local_addr)
+                    .filter(|&addr| should_apply_direct_bypass(url, addr));
+                if let (Some(bypass), Some(alt_addr)) =
+                    (options.direct_bypass.as_ref(), fallback_addr)
+                {
+                    let alt_options = FetchOptions {
+                        direct_bypass: Some(bypass.with_primary_addr(alt_addr)),
+                        ..options.clone()
+                    };
+                    if let Ok(alt_client) = self.build_client(url, &alt_options)
+                        && let Ok(resp) = alt_client.get(url).send().await
+                    {
+                        return Ok(resp);
+                    }
+                }
+                Err(CoreError::Subscription(format!(
+                    "HTTP request failed: {}",
+                    format_reqwest_error(primary_err)
+                )))
+            }
+        }
     }
 }
 
@@ -391,8 +531,6 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
                 ));
             }
 
-            let client = self.build_client(options)?;
-
             let mut current_url = trimmed.to_owned();
             let mut userinfo_header: Option<String> = None;
             let mut profile_title: Option<String> = None;
@@ -403,12 +541,7 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
             let response = {
                 let mut hops = 0usize;
                 loop {
-                    let resp = client.get(&current_url).send().await.map_err(|err| {
-                        CoreError::Subscription(format!(
-                            "HTTP request failed: {}",
-                            err.without_url()
-                        ))
-                    })?;
+                    let resp = self.send_get_hop(&current_url, options).await?;
 
                     let headers = resp.headers();
                     if let Some(h) = header_to_string(headers, "subscription-userinfo")
@@ -530,6 +663,110 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
             })
         })
     }
+}
+
+/// Custom `reqwest` DNS resolver that resolves real (non-Fake-IP) addresses via the running
+/// kernel's upstream DNS before falling back to filtered OS resolution.
+struct DirectBypassResolver {
+    want_ipv6: bool,
+    dns_lookup: Option<DirectDnsLookup>,
+}
+
+impl reqwest::dns::Resolve for DirectBypassResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let want_ipv6 = self.want_ipv6;
+        let dns_lookup = self.dns_lookup.clone();
+        Box::pin(async move {
+            if let Some(lookup) = dns_lookup {
+                let resolved: Vec<SocketAddr> = lookup(host.clone(), want_ipv6)
+                    .await
+                    .into_iter()
+                    .filter(|ip| is_usable_direct_target_ip(*ip, want_ipv6))
+                    .map(|ip| SocketAddr::new(ip, 0))
+                    .collect();
+                if !resolved.is_empty() {
+                    let addrs: reqwest::dns::Addrs = Box::new(resolved.into_iter());
+                    return Ok(addrs);
+                }
+            }
+
+            let system_addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|addr| is_usable_direct_target_ip(addr.ip(), want_ipv6))
+                .collect();
+            if !system_addrs.is_empty() {
+                let addrs: reqwest::dns::Addrs = Box::new(system_addrs.into_iter());
+                return Ok(addrs);
+            }
+
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                format!(
+                    "no real {} address resolved for `{host}` while bypassing TUN",
+                    if want_ipv6 { "IPv6" } else { "IPv4" }
+                ),
+            )) as Box<dyn std::error::Error + Send + Sync>)
+        })
+    }
+}
+
+/// Extracts real (non-Fake-IP) IPv4 or IPv6 addresses from a kernel [`DnsQueryResult`].
+pub(crate) fn extract_dns_ips(result: &DnsQueryResult, want_ipv6: bool) -> Vec<IpAddr> {
+    if result.status != 0 {
+        return Vec::new();
+    }
+    let expected_type = if want_ipv6 { 28 } else { 1 };
+    let mut out = Vec::new();
+    for answer in &result.answers {
+        if answer.record_type != expected_type {
+            continue;
+        }
+        let Ok(ip) = answer.data.trim().parse::<IpAddr>() else {
+            continue;
+        };
+        if is_usable_direct_target_ip(ip, want_ipv6) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Returns `true` when `ip` belongs to standard Clash/Mihomo Fake-IP ranges (`198.18.0.0/15`,
+/// `2001:2::/48`, or `fc00::/18`).
+pub(crate) fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                || (s[0] == 0xfc00 && (s[1] & 0xc000) == 0)
+        }
+    }
+}
+
+fn is_usable_direct_target_ip(ip: IpAddr, want_ipv6: bool) -> bool {
+    ip.is_ipv6() == want_ipv6 && !ip.is_unspecified() && !is_fake_ip(ip)
+}
+
+fn should_apply_direct_bypass(url: &str, local_addr: IpAddr) -> bool {
+    if crate::http::is_loopback_url(url) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        return ip.is_ipv6() == local_addr.is_ipv6() && !ip.is_loopback() && !is_fake_ip(ip);
+    }
+    true
 }
 
 /// Decodes raw subscription response bytes into a Rust `String`, handling UTF-8 (with optional
@@ -739,11 +976,12 @@ pub(crate) async fn read_response_bytes_capped(
         .map_or(0, |n| n.min(max_bytes).min(64 * 1024));
     let mut buf = Vec::with_capacity(initial_cap);
 
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| format!("failed to read response body: {}", err.without_url()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        format!(
+            "failed to read response body: {}",
+            format_reqwest_error(err)
+        )
+    })? {
         let next_len = buf.len().saturating_add(chunk.len());
         if next_len > max_bytes {
             return Err(format!(
@@ -1936,5 +2174,178 @@ mod tests {
         assert!(!is_non_network_subscription_error(
             &CoreError::Subscription("request timed out".into())
         ));
+    }
+
+    #[test]
+    fn extract_dns_ips_skips_cname_and_fake_ips() {
+        use verve_kernel::DnsAnswer;
+
+        let v4_result = DnsQueryResult {
+            status: 0,
+            answers: vec![
+                DnsAnswer {
+                    name: "sub.example.".into(),
+                    record_type: 5,
+                    ttl: 600,
+                    data: "edge.example.".into(),
+                },
+                DnsAnswer {
+                    name: "edge.example.".into(),
+                    record_type: 1,
+                    ttl: 1,
+                    data: "198.18.0.185".into(),
+                },
+                DnsAnswer {
+                    name: "edge.example.".into(),
+                    record_type: 1,
+                    ttl: 60,
+                    data: "23.129.140.247".into(),
+                },
+            ],
+            comment: None,
+        };
+        assert_eq!(
+            extract_dns_ips(&v4_result, false),
+            vec!["23.129.140.247".parse::<IpAddr>().unwrap()]
+        );
+
+        let v6_result = DnsQueryResult {
+            status: 0,
+            answers: vec![
+                DnsAnswer {
+                    name: "sub.example.".into(),
+                    record_type: 28,
+                    ttl: 1,
+                    data: "2001:2::6d".into(),
+                },
+                DnsAnswer {
+                    name: "sub.example.".into(),
+                    record_type: 28,
+                    ttl: 1,
+                    data: "fc00::12".into(),
+                },
+                DnsAnswer {
+                    name: "sub.example.".into(),
+                    record_type: 28,
+                    ttl: 60,
+                    data: "2606:4700::6810:1".into(),
+                },
+            ],
+            comment: None,
+        };
+        assert_eq!(
+            extract_dns_ips(&v6_result, true),
+            vec!["2606:4700::6810:1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn direct_bypass_skips_loopback_and_mismatched_ip_families() {
+        let local_v4: IpAddr = "10.18.172.140".parse().unwrap();
+        let local_v6: IpAddr = "240e:3b7::1".parse().unwrap();
+
+        assert!(should_apply_direct_bypass(
+            "https://sub.example/link",
+            local_v4
+        ));
+        assert!(should_apply_direct_bypass(
+            "https://23.129.140.247/link",
+            local_v4
+        ));
+        assert!(!should_apply_direct_bypass(
+            "http://127.0.0.1:8080/sub",
+            local_v4
+        ));
+        assert!(!should_apply_direct_bypass(
+            "http://localhost:8080/sub",
+            local_v4
+        ));
+        assert!(!should_apply_direct_bypass(
+            "http://[::1]:8080/sub",
+            local_v6
+        ));
+        assert!(!should_apply_direct_bypass(
+            "https://[2606:4700::1]/sub",
+            local_v4
+        ));
+        assert!(!should_apply_direct_bypass(
+            "https://23.129.140.247/sub",
+            local_v6
+        ));
+        assert!(!should_apply_direct_bypass(
+            "https://198.18.0.185/sub",
+            local_v4
+        ));
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_uses_direct_bypass_resolver_and_dual_stack_fallback() {
+        let (raw_url, server) = serve_once(Vec::new(), "proxies: []\nrules: []\n").await;
+        let parsed = reqwest::Url::parse(&raw_url).expect("valid server url");
+        let port = parsed.port().expect("ephemeral port");
+        let host_url = format!("http://sub-bypass.invalid:{port}/api/v1/client/subscribe?token=x");
+
+        let lookup: DirectDnsLookup = Arc::new(|host, want_ipv6| {
+            Box::pin(async move {
+                assert_eq!(host, "sub-bypass.invalid");
+                if want_ipv6 {
+                    vec!["2001:2::6d".parse().unwrap()]
+                } else {
+                    vec![
+                        "198.18.0.185".parse().unwrap(),
+                        "127.0.0.1".parse().unwrap(),
+                    ]
+                }
+            })
+        });
+        let options = FetchOptions {
+            direct_bypass: Some(
+                DirectBypass::with_dns_lookup("::1".parse().unwrap(), lookup)
+                    .with_fallback_local_addr(Some("127.0.0.1".parse().unwrap())),
+            ),
+            ..FetchOptions::default()
+        };
+
+        let details = ReqwestSubscriptionFetcher::new()
+            .fetch_detailed_with_options(&host_url, &options)
+            .await
+            .expect("direct bypass should filter fake IPs and fall back across IP families");
+        let _ = server.await;
+        assert!(details.subscription.raw_yaml.starts_with("proxies:"));
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_surfaces_error_source_chain_without_leaking_url_tokens() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            drop(sock);
+        });
+
+        let url = format!("http://{addr}/link/SUPER_SECRET_TOKEN_999?clash=3");
+        let err = ReqwestSubscriptionFetcher::new()
+            .fetch_detailed_with_options(&url, &FetchOptions::default())
+            .await
+            .expect_err("abrupt server close must fail");
+        let _ = server.await;
+
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("SUPER_SECRET_TOKEN_999"),
+            "subscription token must not leak in error: {msg}"
+        );
+        assert!(
+            msg.contains("error sending request:")
+                && msg.len()
+                    > "subscription error: HTTP request failed: error sending request".len(),
+            "error must include underlying transport cause: {msg}"
+        );
     }
 }

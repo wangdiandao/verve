@@ -7,12 +7,13 @@ use windows_sys::Win32::Foundation::{
     ERROR_SUCCESS,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    GetExtendedTcpTable, IF_TYPE_PROP_VIRTUAL, IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL,
-    IP_ADAPTER_ADDRESSES_LH, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_CLOSING,
-    MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_FIN_WAIT1, MIB_TCP_STATE_FIN_WAIT2,
-    MIB_TCP_STATE_LAST_ACK, MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_TIME_WAIT, MIB_TCP6ROW_OWNER_PID,
-    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetExtendedTcpTable, IF_TYPE_PROP_VIRTUAL,
+    IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH, MIB_TCP_STATE_CLOSE_WAIT,
+    MIB_TCP_STATE_CLOSING, MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_FIN_WAIT1,
+    MIB_TCP_STATE_FIN_WAIT2, MIB_TCP_STATE_LAST_ACK, MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_TIME_WAIT,
+    MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_ALL,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Networking::WinSock::{
@@ -20,22 +21,26 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 use crate::netinfo::{
-    NetworkInterfaceSummary, TcpPortUsage, ipv4_overlaps_bind_target,
-    ipv6_overlaps_ipv4_bind_target, is_tun_like_interface, sanitize_label,
+    NetworkInterfaceSummary, PhysicalOutboundAddrs, PhysicalOutboundCandidate, TcpPortUsage,
+    ipv4_overlaps_bind_target, ipv6_overlaps_ipv4_bind_target, is_tun_like_interface,
+    is_usable_physical_ipv4, is_usable_physical_ipv6, sanitize_label,
+    select_physical_outbound_addrs,
 };
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct AlignedChunk([u8; 16]);
 
-pub(crate) fn collect() -> Vec<NetworkInterfaceSummary> {
+fn query_adapters_addresses<T>(
+    flags: u32,
+    parse: impl FnOnce(*const IP_ADAPTER_ADDRESSES_LH) -> T,
+) -> Option<T> {
     const {
         assert!(
             std::mem::align_of::<IP_ADAPTER_ADDRESSES_LH>() <= std::mem::align_of::<AlignedChunk>()
         );
     }
 
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut buf_len: u32 = 16 * 1024;
     let mut storage: Vec<AlignedChunk> = Vec::new();
 
@@ -58,22 +63,157 @@ pub(crate) fn collect() -> Vec<NetworkInterfaceSummary> {
 
         match status {
             ERROR_SUCCESS => {
-                return parse_adapter_list(storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>());
+                return Some(parse(storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()));
             }
             ERROR_BUFFER_OVERFLOW => continue,
-            ERROR_NO_DATA => return Vec::new(),
+            ERROR_NO_DATA => return None,
             other => {
                 tracing::warn!(
                     error_code = other,
                     "GetAdaptersAddresses failed while collecting network interfaces"
                 );
-                return Vec::new();
+                return None;
             }
         }
     }
 
     tracing::warn!("GetAdaptersAddresses exceeded retry limit after buffer size changes");
-    Vec::new()
+    None
+}
+
+pub(crate) fn collect() -> Vec<NetworkInterfaceSummary> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    query_adapters_addresses(flags, parse_adapter_list).unwrap_or_default()
+}
+
+pub(crate) fn discover_physical_outbound_addrs() -> PhysicalOutboundAddrs {
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+    query_adapters_addresses(flags, parse_physical_outbound_candidates)
+        .map(select_physical_outbound_addrs)
+        .unwrap_or_default()
+}
+
+fn parse_physical_outbound_candidates(
+    head: *const IP_ADAPTER_ADDRESSES_LH,
+) -> Vec<PhysicalOutboundCandidate> {
+    let mut candidates = Vec::new();
+    let mut current = head;
+
+    while !current.is_null() {
+        // SAFETY: `current` points to a valid IP_ADAPTER_ADDRESSES_LH node owned by `storage`.
+        let adapter = unsafe { &*current };
+
+        let is_up = adapter.OperStatus == IfOperStatusUp;
+        let is_loopback = adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+        let name = sanitize_label(&wide_ptr_to_string(adapter.FriendlyName));
+        let description = sanitize_label(&wide_ptr_to_string(adapter.Description));
+        let is_tunnel_type =
+            adapter.IfType == IF_TYPE_TUNNEL || adapter.IfType == IF_TYPE_PROP_VIRTUAL;
+        let is_tun_like =
+            !is_loopback && is_tun_like_interface(is_tunnel_type, &name, &description);
+
+        if is_up && !is_loopback && !is_tun_like {
+            let mut has_v4_gw = false;
+            let mut has_v6_gw = false;
+            let mut gw = adapter.FirstGatewayAddress;
+            while !gw.is_null() {
+                // SAFETY: `gw` is a valid IP_ADAPTER_GATEWAY_ADDRESS_LH node within `storage`.
+                let addr = unsafe { &(*gw).Address };
+                if !addr.lpSockaddr.is_null() && addr.iSockaddrLength > 0 {
+                    let sockaddr_len = addr.iSockaddrLength as usize;
+                    // SAFETY: `lpSockaddr` is non-null with at least `iSockaddrLength` bytes.
+                    let family = unsafe { (*addr.lpSockaddr).sa_family };
+                    if family == AF_INET && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN>() {
+                        // SAFETY: Family is AF_INET and buffer covers SOCKADDR_IN.
+                        let sin = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                        // SAFETY: Reading the 4-byte network-order representation of IN_ADDR.
+                        let octets = unsafe {
+                            let b = sin.sin_addr.S_un.S_un_b;
+                            [b.s_b1, b.s_b2, b.s_b3, b.s_b4]
+                        };
+                        if !Ipv4Addr::from(octets).is_unspecified() {
+                            has_v4_gw = true;
+                        }
+                    } else if family == AF_INET6
+                        && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN6>()
+                    {
+                        // SAFETY: Family is AF_INET6 and buffer covers SOCKADDR_IN6.
+                        let sin6 = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN6>()) };
+                        // SAFETY: Reading the 16-byte network-order representation of IN6_ADDR.
+                        let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                        if !Ipv6Addr::from(bytes).is_unspecified() {
+                            has_v6_gw = true;
+                        }
+                    }
+                }
+                // SAFETY: Advances to the next gateway node in the linked list.
+                gw = unsafe { (*gw).Next };
+            }
+
+            if has_v4_gw || has_v6_gw {
+                let mut ipv4 = None;
+                let mut ipv6 = None;
+                let mut unicast = adapter.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    // SAFETY: `unicast` is a valid IP_ADAPTER_UNICAST_ADDRESS_LH node within `storage`.
+                    let addr = unsafe { &(*unicast).Address };
+                    if !addr.lpSockaddr.is_null() && addr.iSockaddrLength > 0 {
+                        let sockaddr_len = addr.iSockaddrLength as usize;
+                        // SAFETY: `lpSockaddr` is non-null with at least `iSockaddrLength` bytes.
+                        let family = unsafe { (*addr.lpSockaddr).sa_family };
+                        if has_v4_gw
+                            && ipv4.is_none()
+                            && family == AF_INET
+                            && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN>()
+                        {
+                            // SAFETY: Family is AF_INET and buffer covers SOCKADDR_IN.
+                            let sin = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                            // SAFETY: Reading the 4-byte network-order representation of IN_ADDR.
+                            let octets = unsafe {
+                                let b = sin.sin_addr.S_un.S_un_b;
+                                [b.s_b1, b.s_b2, b.s_b3, b.s_b4]
+                            };
+                            let candidate_ip = Ipv4Addr::from(octets);
+                            if is_usable_physical_ipv4(candidate_ip) {
+                                ipv4 = Some(candidate_ip);
+                            }
+                        } else if has_v6_gw
+                            && ipv6.is_none()
+                            && family == AF_INET6
+                            && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN6>()
+                        {
+                            // SAFETY: Family is AF_INET6 and buffer covers SOCKADDR_IN6.
+                            let sin6 = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN6>()) };
+                            // SAFETY: Reading the 16-byte network-order representation of IN6_ADDR.
+                            let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                            let candidate_ip = Ipv6Addr::from(bytes);
+                            if is_usable_physical_ipv6(candidate_ip) {
+                                ipv6 = Some(candidate_ip);
+                            }
+                        }
+                    }
+                    // SAFETY: Advances to the next unicast address node in the linked list.
+                    unicast = unsafe { (*unicast).Next };
+                }
+
+                if ipv4.is_some() || ipv6.is_some() {
+                    candidates.push(PhysicalOutboundCandidate {
+                        ipv4_metric: adapter.Ipv4Metric,
+                        ipv4,
+                        ipv6_metric: adapter.Ipv6Metric,
+                        ipv6,
+                    });
+                }
+            }
+        }
+
+        current = adapter.Next;
+    }
+
+    candidates
 }
 
 fn parse_adapter_list(head: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<NetworkInterfaceSummary> {

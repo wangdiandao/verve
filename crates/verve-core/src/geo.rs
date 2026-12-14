@@ -22,7 +22,9 @@ use sha2::{Digest, Sha256};
 use verve_config::atomic_write_bytes;
 
 use crate::error::CoreError;
-use crate::http::{OutboundHttpOptions, build_outbound_client, is_loopback_url};
+use crate::http::{
+    OutboundHttpOptions, build_outbound_client, format_reqwest_error, is_loopback_url,
+};
 use crate::subscription::ProxyCredentials;
 
 /// Subdirectory next to the application executable holding bundled default geo databases.
@@ -473,10 +475,14 @@ pub fn seed_missing_geo_files(bundled_dir: &Path, runtime_dir: &Path, files: &[G
 }
 
 /// Bounded, checksum-verified downloader for `meta-rules-dat` geo databases.
+///
+/// Keeps a reusable `.no_proxy()` direct client and builds fresh kernel-proxy / OS-proxy clients
+/// per download batch so dynamic OS proxy changes are always respected instead of freezing
+/// whatever proxy existed at boot time.
 #[derive(Debug, Clone)]
 pub struct GeoDataDownloader {
     direct_client: reqwest::Client,
-    os_proxy_client: Option<reqwest::Client>,
+    loopback_only: bool,
     sources: Vec<String>,
 }
 
@@ -490,8 +496,8 @@ impl GeoDataDownloader {
     ///
     /// Loopback-only source lists (local mirrors and tests) bypass any configured HTTP proxy.
     /// Remote sources try any supplied running kernel proxy first (via
-    /// [`Self::download_missing_with_proxy`]), then OS system proxy, and finally an explicit
-    /// direct (`.no_proxy()`) fallback.
+    /// [`Self::download_missing_with_proxy`]), then the live OS system proxy, and finally an
+    /// explicit direct (`.no_proxy()`) fallback.
     pub fn new(sources: Vec<String>) -> Result<Self, CoreError> {
         let loopback_only = !sources.is_empty() && sources.iter().all(|s| is_loopback_url(s));
         let direct_client = build_outbound_client(
@@ -500,23 +506,9 @@ impl GeoDataDownloader {
                 .no_proxy(true),
         )
         .map_err(|err| CoreError::GeoData(format!("failed to build direct HTTP client: {err}")))?;
-        let os_proxy_client = if loopback_only {
-            None
-        } else {
-            Some(
-                build_outbound_client(
-                    OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
-                        .connect_timeout(CONNECT_TIMEOUT)
-                        .no_proxy(false),
-                )
-                .map_err(|err| {
-                    CoreError::GeoData(format!("failed to build OS-proxy HTTP client: {err}"))
-                })?,
-            )
-        };
         Ok(Self {
             direct_client,
-            os_proxy_client,
+            loopback_only,
             sources,
         })
     }
@@ -559,6 +551,16 @@ impl GeoDataDownloader {
             )
             .ok()
         });
+        let os_proxy_client = (!self.loopback_only)
+            .then(|| {
+                build_outbound_client(
+                    OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .no_proxy(false),
+                )
+                .ok()
+            })
+            .flatten();
         let count = u32::try_from(files.len()).unwrap_or(u32::MAX);
         let mut written = 0;
         let mut errors = Vec::new();
@@ -574,6 +576,7 @@ impl GeoDataDownloader {
                         index,
                         count,
                         kernel_client.as_ref(),
+                        os_proxy_client.as_ref(),
                         on_progress,
                     )
                     .await
@@ -606,6 +609,7 @@ impl GeoDataDownloader {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_verified_across_routes(
         &self,
         source: &str,
@@ -613,6 +617,7 @@ impl GeoDataDownloader {
         index: u32,
         count: u32,
         kernel_client: Option<&reqwest::Client>,
+        os_proxy_client: Option<&reqwest::Client>,
         on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
     ) -> Result<Vec<u8>, String> {
         let mut clients: Vec<&reqwest::Client> = Vec::with_capacity(3);
@@ -622,7 +627,7 @@ impl GeoDataDownloader {
             if let Some(kc) = kernel_client {
                 clients.push(kc);
             }
-            if let Some(os) = self.os_proxy_client.as_ref() {
+            if let Some(os) = os_proxy_client {
                 clients.push(os);
             }
             clients.push(&self.direct_client);
@@ -711,43 +716,48 @@ impl GeoDataDownloader {
         max_bytes: u64,
         on_chunk: &mut (dyn FnMut(u64, Option<u64>) + Send),
     ) -> Result<Vec<u8>, GeoFetchError> {
-        let fetch =
-            async {
-                let mut response = client.get(url).send().await.map_err(|err| {
-                    GeoFetchError::Transport(format!("request to {url} failed: {err}"))
-                })?;
-                if !response.status().is_success() {
-                    let status = response.status();
-                    let msg = format!("{url} returned HTTP {status}");
-                    if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
-                        || status.is_server_error()
-                    {
-                        return Err(GeoFetchError::Transport(msg));
-                    }
-                    return Err(GeoFetchError::Fatal(msg));
+        let fetch = async {
+            let mut response = client.get(url).send().await.map_err(|err| {
+                GeoFetchError::Transport(format!(
+                    "request to {url} failed: {}",
+                    format_reqwest_error(err)
+                ))
+            })?;
+            if !response.status().is_success() {
+                let status = response.status();
+                let msg = format!("{url} returned HTTP {status}");
+                if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                    || status.is_server_error()
+                {
+                    return Err(GeoFetchError::Transport(msg));
                 }
-                let total = response.content_length();
-                if total.is_some_and(|len| len > max_bytes) {
+                return Err(GeoFetchError::Fatal(msg));
+            }
+            let total = response.content_length();
+            if total.is_some_and(|len| len > max_bytes) {
+                return Err(GeoFetchError::Fatal(format!(
+                    "{url} is larger than the {max_bytes}-byte limit"
+                )));
+            }
+            let capacity = usize::try_from(total.unwrap_or(0).min(max_bytes)).unwrap_or(0);
+            let mut body = Vec::with_capacity(capacity);
+            while let Some(chunk) = response.chunk().await.map_err(|err| {
+                GeoFetchError::Transport(format!(
+                    "reading {url} failed: {}",
+                    format_reqwest_error(err)
+                ))
+            })? {
+                let next_len = body.len() as u64 + chunk.len() as u64;
+                if next_len > max_bytes {
                     return Err(GeoFetchError::Fatal(format!(
-                        "{url} is larger than the {max_bytes}-byte limit"
+                        "{url} exceeded the {max_bytes}-byte limit"
                     )));
                 }
-                let capacity = usize::try_from(total.unwrap_or(0).min(max_bytes)).unwrap_or(0);
-                let mut body = Vec::with_capacity(capacity);
-                while let Some(chunk) = response.chunk().await.map_err(|err| {
-                    GeoFetchError::Transport(format!("reading {url} failed: {err}"))
-                })? {
-                    let next_len = body.len() as u64 + chunk.len() as u64;
-                    if next_len > max_bytes {
-                        return Err(GeoFetchError::Fatal(format!(
-                            "{url} exceeded the {max_bytes}-byte limit"
-                        )));
-                    }
-                    body.extend_from_slice(&chunk);
-                    on_chunk(next_len, total);
-                }
-                Ok(body)
-            };
+                body.extend_from_slice(&chunk);
+                on_chunk(next_len, total);
+            }
+            Ok(body)
+        };
         tokio::time::timeout(timeout, fetch).await.map_err(|_| {
             GeoFetchError::Transport(format!("{url} timed out after {}s", timeout.as_secs()))
         })?

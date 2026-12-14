@@ -19,9 +19,10 @@ use crate::coordinator::{
 use crate::error::CoreError;
 use crate::snapshot::ProfileRefreshFailure;
 use crate::subscription::{
-    FetchOptions, FetchRoute, FetchedSubscriptionDetails, ProxyCredentials, SubscriptionFetcher,
-    generate_profile_id, infer_profile_name, is_non_network_subscription_error,
-    is_supported_http_url, parse_deep_link_import_url, validate_profile_yaml,
+    DirectBypass, DirectDnsLookup, FetchOptions, FetchRoute, FetchedSubscriptionDetails,
+    ProxyCredentials, SubscriptionFetcher, extract_dns_ips, generate_profile_id,
+    infer_profile_name, is_non_network_subscription_error, is_supported_http_url,
+    parse_deep_link_import_url, validate_profile_yaml,
 };
 
 /// Maximum number of concurrent remote profile fetches during `RefreshAllProfiles`.
@@ -70,12 +71,15 @@ fn log_host(url: &str) -> &str {
 pub(super) struct RouteProbeInputs {
     pub(super) mixed_port: u16,
     pub(super) kernel_running: bool,
+    pub(super) tun_active: bool,
+    pub(super) kernel_dns: Option<DirectDnsLookup>,
     pub(super) config_manager: ConfigManager,
     pub(super) sysproxy_manager: SystemProxyManager<SharedSystemProxyBackend>,
 }
 
-/// Resolves active subscription download routes (`active.yaml` auth + OS proxy query) inside
-/// `spawn_blocking` so `run_loop` never blocks on WinINET or disk reads.
+/// Resolves active subscription download routes (`active.yaml` auth, OS proxy query, and TUN
+/// physical-interface bypass) inside `spawn_blocking` so `run_loop` never blocks on WinINET,
+/// adapter queries, or disk reads.
 pub(super) async fn resolve_fetch_routes_async(inputs: RouteProbeInputs) -> FetchRoutes {
     tokio::task::spawn_blocking(move || {
         let kernel = inputs.kernel_running.then(|| {
@@ -94,10 +98,64 @@ pub(super) async fn resolve_fetch_routes_async(inputs: RouteProbeInputs) -> Fetc
             .get_current()
             .ok()
             .and_then(|os| system_proxy_url(os.enable, &os.host, os.port, inputs.mixed_port));
-        FetchRoutes { kernel, system }
+        let direct_bypass = inputs
+            .tun_active
+            .then(|| {
+                let addrs = verve_sys::discover_physical_outbound_addrs();
+                addrs.preferred().map(|local_addr| {
+                    let fallback = match local_addr {
+                        std::net::IpAddr::V4(_) => addrs.ipv6.map(std::net::IpAddr::V6),
+                        std::net::IpAddr::V6(_) => addrs.ipv4.map(std::net::IpAddr::V4),
+                    };
+                    let bypass = match inputs.kernel_dns {
+                        Some(lookup) => DirectBypass::with_dns_lookup(local_addr, lookup),
+                        None => DirectBypass::new(local_addr),
+                    };
+                    bypass.with_fallback_local_addr(fallback)
+                })
+            })
+            .flatten();
+        FetchRoutes {
+            kernel,
+            system,
+            direct_bypass,
+        }
     })
     .await
     .unwrap_or_default()
+}
+
+/// Builds a [`DirectDnsLookup`] backed by `kernel.query_dns` for resolving real (non-Fake-IP)
+/// hosts while TUN is active.
+pub(super) fn make_kernel_dns_lookup<K: ProxyKernel>(kernel: Arc<K>) -> DirectDnsLookup {
+    Arc::new(move |host: String, want_ipv6: bool| {
+        let kernel = Arc::clone(&kernel);
+        Box::pin(async move {
+            let record_type = if want_ipv6 { "AAAA" } else { "A" };
+            match tokio::time::timeout(Duration::from_secs(5), kernel.query_dns(&host, record_type))
+                .await
+            {
+                Ok(Ok(result)) => extract_dns_ips(&result, want_ipv6),
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        %host,
+                        record_type,
+                        error = %err,
+                        "kernel DNS lookup failed while bypassing TUN for direct fetch"
+                    );
+                    Vec::new()
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        %host,
+                        record_type,
+                        "kernel DNS lookup timed out while bypassing TUN for direct fetch"
+                    );
+                    Vec::new()
+                }
+            }
+        })
+    })
 }
 
 /// Routes that can carry a subscription download right now.
@@ -107,6 +165,8 @@ pub(super) struct FetchRoutes {
     pub(super) kernel: Option<(u16, Option<ProxyCredentials>)>,
     /// OS proxy URL (`http://host:port`) when the system proxy is enabled and is not Verve's own.
     pub(super) system: Option<String>,
+    /// Physical-interface + real-IP DNS bypass applied to [`FetchRoute::Direct`] while TUN is active.
+    pub(super) direct_bypass: Option<DirectBypass>,
 }
 
 impl FetchRoutes {
@@ -115,10 +175,11 @@ impl FetchRoutes {
             use_proxy: false,
             proxy_auth: None,
             system_proxy: None,
+            direct_bypass: None,
             ..base.clone()
         };
         match route {
-            FetchRoute::Direct => {}
+            FetchRoute::Direct => options.direct_bypass = self.direct_bypass.clone(),
             FetchRoute::KernelProxy => {
                 let (port, auth) = self.kernel.clone()?;
                 options.use_proxy = true;
@@ -725,9 +786,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     fn capture_route_probe_inputs(&self) -> RouteProbeInputs {
+        let snapshot = self.snapshots.snapshot();
+        let runtime = &snapshot.runtime;
+        let kernel_running = self.supervisor.is_running();
+        let tun_active = kernel_running
+            && (runtime.tun_enabled || (self.syncable.tun_enabled && runtime.tun_verifying));
+        let kernel_dns = tun_active.then(|| make_kernel_dns_lookup(Arc::clone(&self.kernel)));
         RouteProbeInputs {
             mixed_port: self.syncable.mixed_port,
-            kernel_running: self.supervisor.is_running(),
+            kernel_running,
+            tun_active,
+            kernel_dns,
             config_manager: self.config_manager.clone(),
             sysproxy_manager: self.sysproxy_manager.clone(),
         }
@@ -1120,6 +1189,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         entry.name = trimmed_name.clone();
         let mut url_changed = false;
+        let mut invalidated_urls: Vec<String> = Vec::new();
         if let ProfileSource::Remote {
             url: cur_url,
             update_interval_mins: cur_interval,
@@ -1129,6 +1199,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             ..
         } = &mut entry.source
         {
+            invalidated_urls.push(cur_url.clone());
             if let Some(new_url) = url {
                 let trimmed = new_url.trim();
                 if !is_supported_http_url(trimmed) {
@@ -1140,6 +1211,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     url_changed = true;
                 }
                 *cur_url = trimmed.to_owned();
+                if !invalidated_urls.iter().any(|u| u == cur_url) {
+                    invalidated_urls.push(cur_url.clone());
+                }
             }
             *cur_interval = update_interval_mins.filter(|&mins| mins > 0);
             *cur_use_proxy = use_proxy;
@@ -1159,8 +1233,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.in_flight_profile_refreshes.remove(profile_id);
         }
 
-        // Editing the fetch settings (URL, proxy, UA, timeout) invalidates the failure backoff so
-        // the next scheduler tick retries with the new settings immediately.
+        // Editing fetch settings (URL, use_proxy, UA, timeout) invalidates both the failure
+        // backoff and any remembered route so the newly chosen preferred route is honored at once.
+        if !invalidated_urls.is_empty()
+            && let Ok(mut memory) = self.fetch_route_memory.lock()
+        {
+            for invalidated in &invalidated_urls {
+                memory.remove(invalidated);
+            }
+        }
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
             profiles.refresh_failures.remove(profile_id);
@@ -1418,6 +1499,7 @@ mod tests {
         FetchRoutes {
             kernel: Some((port, None)),
             system: None,
+            direct_bypass: None,
         }
     }
 
@@ -1432,6 +1514,7 @@ mod tests {
         FetchRoutes {
             kernel: Some((7899, Some(credentials()))),
             system: Some("http://10.0.0.2:8080".into()),
+            direct_bypass: Some(DirectBypass::new("10.18.172.140".parse().unwrap())),
         }
     }
 
@@ -1518,10 +1601,22 @@ mod tests {
             ]
         );
         let calls = fetcher.calls();
+        assert!(
+            calls[0].direct_bypass.is_some(),
+            "direct route receives the TUN physical-interface bypass"
+        );
+        assert!(
+            calls[1].direct_bypass.is_none(),
+            "kernel proxy route never binds a physical outbound bypass address"
+        );
         assert_eq!(
             calls[1].proxy_auth.as_ref().map(|a| a.username.as_str()),
             Some("verve"),
             "kernel proxy requests carry the first authentication credential"
+        );
+        assert!(
+            calls[2].direct_bypass.is_none(),
+            "system proxy route never binds a physical outbound bypass address"
         );
         assert_eq!(
             calls[2].system_proxy.as_deref(),
@@ -1661,6 +1756,7 @@ mod tests {
         let routes = FetchRoutes {
             kernel: None,
             system: Some(format!("http://127.0.0.1:{proxy_port}")),
+            direct_bypass: None,
         };
         let memory = RouteMemory::default();
         let fetcher = crate::subscription::ReqwestSubscriptionFetcher::new();
@@ -1693,6 +1789,7 @@ mod tests {
         let routes = FetchRoutes {
             kernel: Some((proxy_port, Some(credentials()))),
             system: None,
+            direct_bypass: None,
         };
         let fetcher = crate::subscription::ReqwestSubscriptionFetcher::new();
         fetch_with_route_fallback(&fetcher, &url, &options, &routes, &RouteMemory::default())
