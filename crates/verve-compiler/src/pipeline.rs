@@ -8,7 +8,7 @@ use verve_config::atomic_write_bytes;
 use verve_kernel::ConfigDiagnostic;
 
 use crate::authority::ProtectedFields;
-use crate::merge::parse_yaml_object;
+use crate::merge::parse_yaml_object_with_warnings;
 use crate::normalize::NormalizeStage;
 use crate::stages::{
     GlobalMergeStage, GlobalScriptStage, ProfileMergeStage, ProfileScriptStage, QuickRulesStage,
@@ -219,19 +219,23 @@ impl CompilerPipeline {
         on_override_failure: OverrideFailure,
         stop_before: Option<usize>,
     ) -> Result<RunState, CompileDiagnostic> {
-        let root_map = parse_yaml_object(raw_profile_yaml, "parse", false)?.ok_or_else(|| {
-            CompileDiagnostic {
+        let parsed = parse_yaml_object_with_warnings(raw_profile_yaml, "parse", false)?
+            .ok_or_else(|| CompileDiagnostic {
                 stage: "parse".into(),
                 line: None,
                 column: None,
                 message: "profile YAML must not be empty".into(),
-            }
-        })?;
+            })?;
+        let root_map = parsed.map;
+        let parse_warnings = parsed.warnings;
 
         let protected = ProtectedFields::for_runtime(&ctx.runtime);
         let mut state = RunState {
             doc: Value::Object(root_map),
-            logs: Vec::new(),
+            logs: parse_warnings
+                .into_iter()
+                .map(|msg| StageLog::warning("parse", msg))
+                .collect(),
             diagnostics: Vec::new(),
             skipped: Vec::new(),
         };

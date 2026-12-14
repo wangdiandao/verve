@@ -13,8 +13,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CANCELMODE,
-    WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage,
+    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WNDCLASSW,
 };
 
 use crate::SysError;
@@ -166,6 +166,12 @@ impl NativeTray {
                     }
                 };
 
+                let taskbar_created_msg = {
+                    let msg_name = wide_null("TaskbarCreated");
+                    // SAFETY: `msg_name` is a NUL-terminated UTF-16 string.
+                    unsafe { RegisterWindowMessageW(msg_name.as_ptr()) }
+                };
+
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 // SAFETY: Standard Win32 message loop using `windows-sys`.
                 while unsafe { GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
@@ -208,6 +214,11 @@ impl NativeTray {
                     unsafe {
                         TranslateMessage(&raw const msg);
                         DispatchMessageW(&raw const msg);
+                    }
+                    if taskbar_created_msg != 0 && msg.message == taskbar_created_msg {
+                        // Explorer restarted and recreated the taskbar: re-apply our latest
+                        // desired icon state, menu, and tooltip after `tray-icon` re-registers.
+                        objects.reapply_after_taskbar_created();
                     }
                 }
             })?;

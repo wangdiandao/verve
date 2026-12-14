@@ -16,7 +16,8 @@ pub use model::{
 pub use normalize::NormalizeStage;
 pub use pipeline::CompilerPipeline;
 pub use script::{
-    NoopScriptEngine, QuickJsScriptEngine, SandboxLimits, ScriptEngine, ScriptOutput,
+    MAX_SCRIPT_LOG_LINE_BYTES, MAX_SCRIPT_LOG_TOTAL_BYTES, NoopScriptEngine, QuickJsScriptEngine,
+    SandboxLimits, ScriptEngine, ScriptOutput,
 };
 pub use stages::{
     CompilerStage, GlobalMergeStage, GlobalScriptStage, ProfileMergeStage, ProfileScriptStage,

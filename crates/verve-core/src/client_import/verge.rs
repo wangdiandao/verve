@@ -160,17 +160,52 @@ fn plan_cvr_profiles(ctx: &mut ReadContext<'_>, index: &Mapping, plan: &mut Clie
     let by_uid: BTreeMap<&str, &CvrItem> =
         items.iter().map(|item| (item.uid.as_str(), item)).collect();
 
-    // Global Merge / Script: always applied by CVR.
+    // Global Merge / Script: CVR v1.x uses hardcoded `"Merge"` / `"Script"` UIDs, while CVR v2.x
+    // can also specify an ordered top-level `chain` list of merge/script UIDs.
+    let mut seen_global = HashSet::new();
+    let mut global_merges: Vec<(String, String)> = Vec::new();
+    let mut global_scripts: Vec<(String, String)> = Vec::new();
+
     if let Some(item) = by_uid.get(CVR_GLOBAL_MERGE_UID)
+        && seen_global.insert(item.uid.clone())
         && let Some(text) = ctx.read_file_in_dir("profiles", &item.file)
     {
-        plan.global_merge = meaningful_merge(&text);
+        global_merges.push((item.file.clone(), text));
     }
     if let Some(item) = by_uid.get(CVR_GLOBAL_SCRIPT_UID)
+        && seen_global.insert(item.uid.clone())
         && let Some(text) = ctx.read_file_in_dir("profiles", &item.file)
+        && let Some(script) = meaningful_script(&text)
     {
-        plan.global_script = meaningful_script(&text);
+        global_scripts.push((item.name.clone(), script));
     }
+    let chain_uids = get(index, "chain")
+        .and_then(string_list)
+        .map(dedup_chain_uids)
+        .unwrap_or_default();
+    for uid in &chain_uids {
+        if !seen_global.insert(uid.clone()) {
+            continue;
+        }
+        let Some(item) = by_uid.get(uid.as_str()) else {
+            continue;
+        };
+        let is_merge =
+            item.kind == "merge" || item.file.ends_with(".yaml") || item.file.ends_with(".yml");
+        let is_script = item.kind == "script" || item.file.ends_with(".js");
+        if is_merge {
+            if let Some(text) = ctx.read_file_in_dir("profiles", &item.file) {
+                global_merges.push((item.file.clone(), text));
+            }
+        } else if is_script
+            && let Some(text) = ctx.read_file_in_dir("profiles", &item.file)
+            && let Some(script) = meaningful_script(&text)
+        {
+            global_scripts.push((item.name.clone(), script));
+        }
+    }
+    plan.global_merge = combine_merge_chain("Global", &global_merges, &mut ctx.notes);
+    plan.global_script = combine_script_chain("Global", &global_scripts, &mut ctx.notes);
 
     let mut existing = ctx.existing_profiles();
 
@@ -245,11 +280,14 @@ fn plan_cvr_profiles(ctx: &mut ReadContext<'_>, index: &Mapping, plan: &mut Clie
                 update_interval_mins: get_u64(&item.option, "update_interval")
                     .and_then(|mins| u32::try_from(mins).ok())
                     .filter(|mins| *mins > 0),
-                use_proxy: get_bool(&item.option, "self_proxy").unwrap_or(false),
+                use_proxy: get_bool(&item.option, "self_proxy")
+                    .or_else(|| get_bool(&item.option, "with_proxy"))
+                    .unwrap_or(false),
                 user_agent: get_str(&item.option, "user_agent").map(str::to_owned),
                 timeout_secs: get_u64(&item.option, "timeout_seconds")
                     .filter(|secs| *secs > 0)
                     .map(|secs| secs.clamp(1, 300)),
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -630,9 +668,12 @@ fn plan_clash_verge_profiles(
                 update_interval_mins: get_u64(&item.option, "update_interval")
                     .and_then(|mins| u32::try_from(mins).ok())
                     .filter(|mins| *mins > 0),
-                use_proxy: get_bool(&item.option, "self_proxy").unwrap_or(false),
+                use_proxy: get_bool(&item.option, "self_proxy")
+                    .or_else(|| get_bool(&item.option, "with_proxy"))
+                    .unwrap_or(false),
                 user_agent: get_str(&item.option, "user_agent").map(str::to_owned),
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -1093,9 +1134,12 @@ fn plan_nyanpasu_v1_profiles(
                 update_interval_mins: get_u64(&item.option, "update_interval")
                     .and_then(|mins| u32::try_from(mins).ok())
                     .filter(|mins| *mins > 0),
-                use_proxy: get_bool(&item.option, "self_proxy").unwrap_or(false),
+                use_proxy: get_bool(&item.option, "self_proxy")
+                    .or_else(|| get_bool(&item.option, "with_proxy"))
+                    .unwrap_or(false),
                 user_agent: get_str(&item.option, "user_agent").map(str::to_owned),
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -1383,6 +1427,7 @@ fn plan_nyanpasu_v2_profiles(
                     use_proxy: get_bool(&option, "self_proxy").unwrap_or(false),
                     user_agent: get_str(&option, "user_agent").map(str::to_owned),
                     timeout_secs: None,
+                    accept_invalid_certs: false,
                 };
                 let usage = subscription.as_ref().map(parse_usage);
                 plan.profiles.push(ClientProfilePlan {

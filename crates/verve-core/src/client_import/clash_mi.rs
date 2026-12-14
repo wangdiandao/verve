@@ -401,6 +401,7 @@ fn plan_clash_mi_profiles(
                 use_proxy: false,
                 user_agent,
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };

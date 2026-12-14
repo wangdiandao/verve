@@ -14,7 +14,7 @@ use verve_core::config::DEFAULT_DNS_RAW_YAML;
 use verve_core::{CoreError, OverrideTarget};
 use verve_editor::{
     CodeEditor, EditorDiagnostic, EditorDiagnosticSeverity, EditorLanguage, EditorState,
-    apply_diagnostics, clear_diagnostics, create_editor_state, set_soft_wrap,
+    apply_diagnostics, clear_diagnostics, create_editor_state, editor_is_dirty, set_soft_wrap,
 };
 use verve_ui_kit::{TonalPill, TonalPillTone, theme_tokens};
 
@@ -80,9 +80,10 @@ impl DnsYamlEditorSheet {
         self.editor_state.read(cx).value().to_string()
     }
 
-    /// Returns `true` when the editor buffer differs from the last saved DNS YAML content.
+    /// Returns `true` when the editor buffer differs from the last saved DNS YAML content,
+    /// using zero-clone rope comparison.
     pub fn is_dirty(&self, cx: &gpui::App) -> bool {
-        self.current_content(cx) != self.saved_content
+        editor_is_dirty(&self.editor_state, &self.saved_content, cx)
     }
 
     /// Returns the current inline error message, if any.

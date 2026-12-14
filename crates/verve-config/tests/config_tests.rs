@@ -145,6 +145,9 @@ fn syncable_and_local_configs_round_trip() {
             dns_hijack: vec![" any:53 ".into(), "".into()],
             mtu: 1500,
             route_exclude_address: vec![" 192.168.0.0/16 ".into(), "   ".into()],
+            exclude_interface: vec![" Tailscale ".into(), "".into()],
+            include_interface: Vec::new(),
+            auto_detect_interface: Some(false),
         },
         active_profile_id: Some("prof-remote".into()),
         profiles: vec![
@@ -165,6 +168,7 @@ fn syncable_and_local_configs_round_trip() {
                     use_proxy: true,
                     user_agent: Some("CustomAgent/1.0".into()),
                     timeout_secs: Some(30),
+                    accept_invalid_certs: true,
                 },
                 file_name: "work.yaml".into(),
                 merge_file_name: None,
@@ -197,6 +201,8 @@ fn syncable_and_local_configs_round_trip() {
             fallback: vec![" https://1.1.1.1/dns-query ".into()],
             hosts: BTreeMap::from([(" my.local ".into(), " 127.0.0.1 ".into())]),
             raw_yaml: DEFAULT_DNS_RAW_YAML.into(),
+            sniffer_enabled: true,
+            fallback_filter_geoip: Some(false),
         },
         log_retention_days: 14,
         hotkeys: HotkeysConfig {
@@ -287,6 +293,7 @@ fn syncable_and_local_configs_round_trip() {
             remote_dir: "/verve-backups".into(),
             backup_passphrase: "vault".into(),
             auto_sync_interval_mins: Some(60),
+            use_proxy: true,
         },
         window_width: Some(1280),
         window_height: Some(800),
@@ -710,12 +717,14 @@ fn remote_profile_options_defaults_and_validation() {
             use_proxy,
             user_agent,
             timeout_secs,
+            accept_invalid_certs,
         } => {
             assert_eq!(url, "https://example.com/sub.yaml");
             assert_eq!(*update_interval_mins, None);
             assert!(!*use_proxy);
             assert_eq!(*user_agent, None);
             assert_eq!(*timeout_secs, None);
+            assert!(!*accept_invalid_certs);
         }
         other => panic!("expected Remote source, got {other:?}"),
     }
@@ -731,6 +740,7 @@ fn remote_profile_options_defaults_and_validation() {
                 use_proxy: false,
                 user_agent: None,
                 timeout_secs: Some(bad_timeout),
+                accept_invalid_certs: false,
             },
             file_name: "p1.yaml".into(),
             merge_file_name: None,
@@ -1128,6 +1138,7 @@ fn sanitization_redacts_secrets_passwords_passphrases_and_subscription_urls() {
                 use_proxy: false,
                 user_agent: Some("Verve/0.0.6".into()),
                 timeout_secs: Some(20),
+                accept_invalid_certs: false,
             },
             file_name: "sub1.yaml".into(),
             merge_file_name: None,
@@ -1176,6 +1187,7 @@ fn sanitization_redacts_secrets_passwords_passphrases_and_subscription_urls() {
             remote_dir: "/verve-backups".into(),
             backup_passphrase: "my-vault-passphrase".into(),
             auto_sync_interval_mins: Some(30),
+            use_proxy: false,
         },
         ..Default::default()
     };
@@ -1305,4 +1317,231 @@ proxy_mode = "rule"
             .iter()
             .any(|f| f == "www.msftconnecttest.com")
     );
+}
+
+#[test]
+fn state_store_handles_u64_above_i64_max_without_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StateStore::open(&dir.path().join("state.db")).unwrap();
+
+    store
+        .upsert_profile_usage(&ProfileUsage {
+            profile_id: "unlimited".into(),
+            upload_bytes: u64::MAX,
+            download_bytes: (i64::MAX as u64) + 42,
+            total_bytes: Some(u64::MAX),
+            expire_unix_secs: None,
+            updated_at_unix_secs: 1_700_000_000,
+        })
+        .expect("large u64 usage values must not fail SQLite write");
+
+    let saved = store.get_profile_usage("unlimited").unwrap().unwrap();
+    assert_eq!(saved.upload_bytes, i64::MAX as u64);
+    assert_eq!(saved.download_bytes, i64::MAX as u64);
+    assert_eq!(saved.total_bytes, None);
+}
+
+#[test]
+fn file_name_validation_rejects_windows_reserved_illegal_chars_and_overlong() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConfigManager::open(dir.path()).unwrap();
+
+    let overlong = format!("{}.yaml", "a".repeat(252));
+    for bad in [
+        "CON",
+        "con.yaml",
+        "NUL.yaml",
+        "PRN.merge.yaml",
+        "AUX.js",
+        "COM1.yaml",
+        "lpt9.yaml",
+        "foo:bar.yaml",
+        "bad<name>.yaml",
+        "bad|name.yaml",
+        "bad?name.yaml",
+        "bad*name.yaml",
+        "bad\"name.yaml",
+        "trailing-dot.yaml.",
+        "ctrl\x07.yaml",
+        overlong.as_str(),
+    ] {
+        assert!(
+            manager.profile_path(bad).is_err(),
+            "expected unsafe file name `{bad}` to be rejected"
+        );
+    }
+    assert!(manager.profile_path("console.yaml").is_ok());
+    assert!(manager.profile_path("com10.yaml").is_ok());
+}
+
+#[test]
+fn duplicate_profiles_quick_rules_and_controller_port_conflict_are_rejected() {
+    let make_profile = |id: &str, file: &str| ProfileEntry {
+        id: id.into(),
+        name: format!("Profile {id}"),
+        source: ProfileSource::Local,
+        file_name: file.into(),
+        merge_file_name: None,
+        script_file_name: None,
+    };
+
+    let mut dup_id = SyncableConfig {
+        profiles: vec![make_profile("p1", "a.yaml"), make_profile("p1", "b.yaml")],
+        ..Default::default()
+    };
+    assert!(matches!(
+        dup_id.normalize_and_validate(),
+        Err(ConfigError::InvalidField {
+            field: "profiles.id",
+            ..
+        })
+    ));
+
+    let mut dup_file = SyncableConfig {
+        profiles: vec![
+            make_profile("p1", "Same.yaml"),
+            make_profile("p2", "same.yaml"),
+        ],
+        ..Default::default()
+    };
+    assert!(matches!(
+        dup_file.normalize_and_validate(),
+        Err(ConfigError::InvalidField {
+            field: "profiles.file_name",
+            ..
+        })
+    ));
+
+    for bad_rule in [
+        "",
+        "DOMAIN,example.com\nDOMAIN,evil.com,DIRECT",
+        "INVALID_NO_COMMA",
+        "DOMAIN,,DIRECT",
+        "MATCH,DIRECT",
+        "FINAL,PROXY",
+    ] {
+        let mut cfg = SyncableConfig {
+            quick_rules: vec![bad_rule.into()],
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                cfg.normalize_and_validate(),
+                Err(ConfigError::InvalidField {
+                    field: "quick_rules",
+                    ..
+                })
+            ),
+            "expected bad quick rule `{bad_rule}` to fail"
+        );
+    }
+
+    let mut port_conflict = SyncableConfig {
+        mixed_port: 9090,
+        external_controller: ExternalControllerConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:9090".into(),
+            secret: "verve-strong-secret-9090".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        port_conflict.normalize_and_validate(),
+        Err(ConfigError::InvalidField {
+            field: "external_controller.listen_addr",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn dns_validates_default_nameserver_and_cidr_and_local_validates_tun_interface() {
+    let mut bad_cidr = DnsConfig::safe_defaults();
+    bad_cidr.fake_ip_range = "198.18.0.1/33".into();
+    assert!(matches!(
+        bad_cidr.normalize_and_validate(),
+        Err(ConfigError::InvalidField {
+            field: "dns.fake_ip_range",
+            ..
+        })
+    ));
+
+    let mut bad_ns = DnsConfig::safe_defaults();
+    bad_ns.default_nameserver = vec!["https://dns.google/dns-query".into()];
+    assert!(matches!(
+        bad_ns.normalize_and_validate(),
+        Err(ConfigError::InvalidField {
+            field: "dns.default_nameserver",
+            ..
+        })
+    ));
+
+    let mut good_ns = DnsConfig::safe_defaults();
+    good_ns.default_nameserver = vec![
+        "223.5.5.5".into(),
+        "119.29.29.29:53".into(),
+        "tls://1.1.1.1:853".into(),
+        "https://1.1.1.1/dns-query".into(),
+        "[2400:3200::1]:53".into(),
+        "system".into(),
+    ];
+    good_ns.normalize_and_validate().unwrap();
+
+    for bad_iface in ["bad iface", "eth/0", "tun:0", "a".repeat(80).as_str()] {
+        let mut local = LocalMachineConfig {
+            tun_interface_name: Some(bad_iface.into()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                local.normalize_and_validate(),
+                Err(ConfigError::InvalidField {
+                    field: "tun_interface_name",
+                    ..
+                })
+            ),
+            "expected bad tun_interface_name `{bad_iface}` to fail"
+        );
+    }
+}
+
+#[test]
+fn sanitize_redacts_extended_yaml_keys_and_url_path_tokens() {
+    let yaml = "\
+authentication:
+  - user1:superpass1
+proxies:
+  - name: wg1
+    type: wireguard
+    pre-shared-key: wg-psk-secret-1
+    preshared-key: wg-psk-secret-2
+    protocol-param: ssr-proto-secret
+    tls:
+      key: tls-private-key-val
+dns:
+  nameserver:
+    - https://dns.nextdns.io/a1b2c3
+    - https://sub.example.com/link/AbCdEf123456
+    - https://sub.example.com/api/v1/0123456789abcdef0123456789abcdef/clash.yaml
+";
+    let scrubbed = sanitize_yaml_secrets(yaml);
+    for forbidden in [
+        "superpass1",
+        "wg-psk-secret-1",
+        "wg-psk-secret-2",
+        "ssr-proto-secret",
+        "tls-private-key-val",
+        "a1b2c3",
+        "AbCdEf123456",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        assert!(
+            !scrubbed.contains(forbidden),
+            "sanitized YAML leaked `{forbidden}`:\n{scrubbed}"
+        );
+    }
+    assert!(scrubbed.contains("dns.nextdns.io/<REDACTED>"));
+    assert!(scrubbed.contains("sub.example.com/link/<REDACTED>"));
+    assert!(scrubbed.contains("sub.example.com/api/v1/<REDACTED>/clash.yaml"));
 }

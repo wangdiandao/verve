@@ -29,17 +29,17 @@
     },
     {
       "stage": "normalize",
-      "message": "proxy group `HK only` has no members; added `DIRECT`",
-      "level": "warning"
-    },
-    {
-      "stage": "normalize",
       "message": "proxy group `Provider`: removed unknown members `gone-provider`",
       "level": "warning"
     },
     {
       "stage": "normalize",
       "message": "proxy group `Everything`: removed unknown members `hk`",
+      "level": "warning"
+    },
+    {
+      "stage": "normalize",
+      "message": "proxy group `HK only` has no members; added `DIRECT`",
       "level": "warning"
     },
     {

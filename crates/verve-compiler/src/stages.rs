@@ -1,13 +1,14 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use verve_config::{
     DEFAULT_FAKE_IP_FILTERS, DEFAULT_FAKE_IP_RANGE6, DEFAULT_PROXY_SERVER_NAMESERVERS,
-    DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU,
+    DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU, MIN_TUN_MTU, validate_tun_interface_name,
 };
 use verve_kernel::{ControlEndpoint, LogLevel, ProxyMode};
 
-use crate::merge::{apply_merge_yaml, parse_yaml_object, prepend_list_items};
+use crate::merge::{apply_merge_yaml, is_match_rule, parse_yaml_object, prepend_list_items};
 use crate::{CompileContext, CompileDiagnostic, SandboxLimits, ScriptEngine, StageLog};
 
 /// Pluggable immutable transformation stage inside [`crate::CompilerPipeline`].
@@ -268,18 +269,41 @@ impl CompilerStage for QuickRulesStage {
             message: "compiled document root must remain a mapping".into(),
         })?;
 
-        let items: Vec<Value> = ctx
-            .quick_rules
-            .iter()
-            .map(|rule| Value::String(rule.clone()))
-            .collect();
-        let count = items.len();
-        prepend_list_items(root_map, "rules", items, self.name())?;
+        let mut items = Vec::with_capacity(ctx.quick_rules.len());
+        let mut logs = Vec::new();
+        for raw_rule in &ctx.quick_rules {
+            match normalize_quick_rule(raw_rule) {
+                Ok(normalized) => {
+                    if is_match_rule(&normalized) {
+                        logs.push(StageLog::warning(
+                            self.name(),
+                            format!(
+                                "ignored quick rule `{normalized}`: MATCH/FINAL cannot be prepended ahead of profile rules"
+                            ),
+                        ));
+                        continue;
+                    }
+                    items.push(Value::String(normalized));
+                }
+                Err(reason) => {
+                    logs.push(StageLog::warning(
+                        self.name(),
+                        format!("ignored malformed quick rule `{raw_rule}`: {reason}"),
+                    ));
+                }
+            }
+        }
 
-        Ok(vec![StageLog::info(
-            self.name(),
-            format!("prepended {count} quick rule(s)"),
-        )])
+        let count = items.len();
+        if count > 0 {
+            prepend_list_items(root_map, "rules", items, self.name())?;
+            logs.push(StageLog::info(
+                self.name(),
+                format!("prepended {count} quick rule(s)"),
+            ));
+        }
+
+        Ok(logs)
     }
 }
 
@@ -346,6 +370,8 @@ impl CompilerStage for RuntimeInjectionStage {
         }
 
         sanitize_bind_address(root_map, runtime.allow_lan);
+        check_listeners_port_collisions(root_map, runtime, self.name(), &mut logs);
+        ensure_loopback_skip_auth_prefixes(root_map, self.name(), &mut logs);
 
         // 2. Authoritative core runtime settings.
         root_map.insert(
@@ -374,9 +400,12 @@ impl CompilerStage for RuntimeInjectionStage {
         // Dangling proxy-group references and rule policies are repaired afterwards by
         // [`crate::NormalizeStage`], which also reports every fix.
 
-        // 6. Optional curated / raw YAML DNS override.
+        // 6. Optional curated / raw YAML DNS override and optional domain sniffer.
         if runtime.dns.enabled {
             apply_dns_override(root_map, &runtime.dns, runtime.ipv6, self.name())?;
+        }
+        if runtime.dns.sniffer_enabled {
+            apply_sniffer_injection(root_map);
         }
 
         // 7. Authoritative TUN injection + CVR `use_tun` DNS invariant.
@@ -385,8 +414,20 @@ impl CompilerStage for RuntimeInjectionStage {
         if runtime.tun_enabled {
             apply_tun_injection(root_map, runtime, self.name())?;
             enforce_tun_dns_invariant(root_map, runtime.ipv6, self.name())?;
-        } else if let Some(Value::Object(tun_map)) = root_map.get_mut("tun") {
-            tun_map.insert("enable".into(), Value::Bool(false));
+        } else {
+            match root_map.get_mut("tun") {
+                Some(Value::Object(tun_map)) => {
+                    tun_map.insert("enable".into(), Value::Bool(false));
+                }
+                Some(Value::Null) | None => {}
+                Some(_) => {
+                    root_map.remove("tun");
+                    logs.push(StageLog::warning(
+                        self.name(),
+                        "removed malformed non-mapping `tun` field while TUN is disabled",
+                    ));
+                }
+            }
         }
 
         logs.push(StageLog::info(self.name(), format!(
@@ -402,12 +443,171 @@ impl CompilerStage for RuntimeInjectionStage {
     }
 }
 
-fn is_loopback_bind(addr: &str) -> bool {
+pub(crate) fn is_loopback_bind(addr: &str) -> bool {
     let trimmed = addr.trim();
-    trimmed.eq_ignore_ascii_case("localhost")
-        || trimmed == "127.0.0.1"
-        || trimmed == "::1"
-        || trimmed == "[::1]"
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    false
+}
+
+fn ensure_loopback_skip_auth_prefixes(
+    root_map: &mut Map<String, Value>,
+    stage: &str,
+    logs: &mut Vec<StageLog>,
+) {
+    let has_auth = root_map
+        .get("authentication")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| !entries.is_empty());
+    if !has_auth {
+        return;
+    }
+
+    let prefixes = match root_map.get_mut("skip-auth-prefixes") {
+        Some(Value::Array(arr)) => arr,
+        _ => {
+            root_map.insert("skip-auth-prefixes".into(), Value::Array(Vec::new()));
+            match root_map.get_mut("skip-auth-prefixes") {
+                Some(Value::Array(arr)) => arr,
+                _ => unreachable!("inserted skip-auth-prefixes array"),
+            }
+        }
+    };
+
+    let mut added = Vec::new();
+    for required in ["127.0.0.1/8", "::1/128"] {
+        let present = prefixes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|p| p.trim().eq_ignore_ascii_case(required));
+        if !present {
+            prefixes.push(Value::String(required.to_owned()));
+            added.push(required);
+        }
+    }
+    if !added.is_empty() {
+        logs.push(StageLog::info(
+            stage,
+            format!(
+                "ensured loopback `skip-auth-prefixes` ({}) because `authentication` is configured",
+                added.join(", ")
+            ),
+        ));
+    }
+}
+
+fn check_listeners_port_collisions(
+    root_map: &mut Map<String, Value>,
+    runtime: &crate::RuntimeInjectionConfig,
+    stage: &str,
+    logs: &mut Vec<StageLog>,
+) {
+    let ext_port = if runtime.external_controller.enabled {
+        runtime
+            .external_controller
+            .listen_addr
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|addr| addr.port())
+    } else {
+        None
+    };
+
+    let Some(Value::Array(listeners)) = root_map.get_mut("listeners") else {
+        return;
+    };
+
+    let mut stripped = Vec::new();
+    listeners.retain(|entry| {
+        let Some(obj) = entry.as_object() else {
+            return true;
+        };
+        let port = obj.get("port").and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+        });
+        let Some(port) = port else {
+            return true;
+        };
+        let label = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>")
+            .to_owned();
+        if port == runtime.mixed_port {
+            stripped.push(format!("{label} (port {port} collides with mixed-port)"));
+            return false;
+        }
+        if ext_port == Some(port) {
+            stripped.push(format!(
+                "{label} (port {port} collides with external-controller)"
+            ));
+            return false;
+        }
+        true
+    });
+
+    if !stripped.is_empty() {
+        logs.push(StageLog::warning(
+            stage,
+            format!(
+                "removed conflicting `listeners` entry/entries: {}",
+                stripped.join(", ")
+            ),
+        ));
+    }
+}
+
+fn apply_sniffer_injection(root_map: &mut Map<String, Value>) {
+    let sniffer_map = match root_map.get_mut("sniffer") {
+        Some(Value::Object(map)) => map,
+        _ => {
+            root_map.insert("sniffer".into(), Value::Object(Map::new()));
+            match root_map.get_mut("sniffer") {
+                Some(Value::Object(map)) => map,
+                _ => unreachable!("inserted sniffer object"),
+            }
+        }
+    };
+    sniffer_map.insert("enable".into(), Value::Bool(true));
+    sniffer_map
+        .entry("parse-pure-ip".to_owned())
+        .or_insert(Value::Bool(true));
+    sniffer_map
+        .entry("override-destination".to_owned())
+        .or_insert(Value::Bool(true));
+    sniffer_map.entry("sniff".to_owned()).or_insert_with(|| {
+        json!({
+            "HTTP": {
+                "ports": [80, "8080-8880"],
+                "override-destination": true
+            },
+            "TLS": {
+                "ports": [443, 8443]
+            },
+            "QUIC": {
+                "ports": [443, 8443]
+            }
+        })
+    });
+    sniffer_map
+        .entry("skip-domain".to_owned())
+        .or_insert_with(|| json!(["Mijia Cloud", "+.push.apple.com"]));
 }
 
 fn sanitize_bind_address(root_map: &mut Map<String, Value>, allow_lan: bool) {
@@ -466,9 +666,15 @@ fn apply_authoritative_control_plane(
         );
         root_map.insert("external-controller-cors".into(), Value::Object(cors_map));
     } else {
-        // Strip any TCP external controller, secret, and CORS keys from raw subscriptions
-        // or user overrides so the local Named Pipe / UDS control plane stays default and secure.
+        // Strip any TCP external controller, TLS/DoH/UI, secret, and CORS keys from raw
+        // subscriptions or user overrides so the local Named Pipe / UDS control plane stays
+        // default and secure.
         root_map.remove("external-controller");
+        root_map.remove("external-controller-tls");
+        root_map.remove("external-doh-server");
+        root_map.remove("external-ui");
+        root_map.remove("external-ui-url");
+        root_map.remove("external-ui-name");
         root_map.remove("secret");
         root_map.remove("external-controller-cors");
     }
@@ -520,10 +726,32 @@ fn apply_tun_injection(
     let stack = if runtime.tun.stack.trim().is_empty() {
         "mixed".to_owned()
     } else {
-        runtime.tun.stack.trim().to_owned()
+        let normalized = runtime.tun.stack.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "system" | "gvisor" | "mixed") {
+            return Err(CompileDiagnostic {
+                stage: stage.to_owned(),
+                line: None,
+                column: None,
+                message: format!(
+                    "invalid `tun.stack` `{}`: expected one of \"system\", \"gvisor\", or \"mixed\"",
+                    runtime.tun.stack
+                ),
+            });
+        }
+        normalized
     };
     let mtu = if runtime.tun.mtu == 0 {
         DEFAULT_TUN_MTU
+    } else if runtime.tun.mtu < MIN_TUN_MTU {
+        return Err(CompileDiagnostic {
+            stage: stage.to_owned(),
+            line: None,
+            column: None,
+            message: format!(
+                "invalid `tun.mtu` `{}`: MTU must be at least {MIN_TUN_MTU}",
+                runtime.tun.mtu
+            ),
+        });
     } else {
         runtime.tun.mtu
     };
@@ -531,7 +759,10 @@ fn apply_tun_injection(
     tun_map.insert("enable".into(), Value::Bool(true));
     tun_map.insert("stack".into(), Value::String(stack));
     tun_map.insert("auto-route".into(), Value::Bool(runtime.tun.auto_route));
-    tun_map.insert("auto-detect-interface".into(), Value::Bool(true));
+    tun_map.insert(
+        "auto-detect-interface".into(),
+        Value::Bool(runtime.tun.effective_auto_detect_interface()),
+    );
     tun_map.insert("strict-route".into(), Value::Bool(runtime.tun.strict_route));
     tun_map.insert("mtu".into(), Value::Number(mtu.into()));
 
@@ -550,10 +781,28 @@ fn apply_tun_injection(
             string_list_value(&runtime.tun.route_exclude_address),
         );
     }
+    if !runtime.tun.exclude_interface.is_empty() {
+        tun_map.insert(
+            "exclude-interface".into(),
+            string_list_value(&runtime.tun.exclude_interface),
+        );
+    }
+    if !runtime.tun.include_interface.is_empty() {
+        tun_map.insert(
+            "include-interface".into(),
+            string_list_value(&runtime.tun.include_interface),
+        );
+    }
 
     if let Some(ref name) = runtime.tun.interface_name {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
+            validate_tun_interface_name(trimmed).map_err(|err| CompileDiagnostic {
+                stage: stage.to_owned(),
+                line: None,
+                column: None,
+                message: err.to_string(),
+            })?;
             tun_map.insert("device".into(), Value::String(trimmed.to_owned()));
         }
     }
@@ -624,15 +873,34 @@ fn enforce_tun_dns_invariant(
             }
         }
 
-        let has_fake_ip_filter = dns_map
-            .get("fake-ip-filter")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty());
-        if !has_fake_ip_filter {
-            dns_map.insert(
-                "fake-ip-filter".into(),
-                str_slice_value(DEFAULT_FAKE_IP_FILTERS),
-            );
+        let is_whitelist = dns_map
+            .get("fake-ip-filter-mode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("whitelist"));
+
+        // Never inject blacklist defaults into `fake-ip-filter-mode: whitelist` (that would
+        // invert Fake-IP behavior). In blacklist/default mode, merge missing NCSI/LAN/NTP/STUN
+        // defaults into any existing subscription filter list.
+        if !is_whitelist {
+            match dns_map.get_mut("fake-ip-filter") {
+                Some(Value::Array(items)) => {
+                    for required in DEFAULT_FAKE_IP_FILTERS {
+                        let exists = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|entry| entry.trim().eq_ignore_ascii_case(required));
+                        if !exists {
+                            items.push(Value::String((*required).to_owned()));
+                        }
+                    }
+                }
+                _ => {
+                    dns_map.insert(
+                        "fake-ip-filter".into(),
+                        str_slice_value(DEFAULT_FAKE_IP_FILTERS),
+                    );
+                }
+            }
         }
     }
 
@@ -699,8 +967,21 @@ fn apply_dns_override(
                 message: "DNS raw YAML override must not be empty".into(),
             })?;
 
+        // Extract top-level `hosts:` regardless of whether the raw YAML wrapped `dns:` or not.
+        if let Some(hosts_section) = parsed_map.remove("hosts") {
+            if !hosts_section.is_object() {
+                return Err(CompileDiagnostic {
+                    stage: stage.to_owned(),
+                    line: None,
+                    column: None,
+                    message: "`hosts` section in raw DNS override YAML must be a mapping".into(),
+                });
+            }
+            root_map.insert("hosts".into(), hosts_section);
+        }
+
         let mut dns_map = if let Some(dns_section) = parsed_map.remove("dns") {
-            let map = match dns_section {
+            match dns_section {
                 Value::Object(map) => map,
                 _ => {
                     return Err(CompileDiagnostic {
@@ -710,20 +991,7 @@ fn apply_dns_override(
                         message: "`dns` section in raw DNS override YAML must be a mapping".into(),
                     });
                 }
-            };
-            if let Some(hosts_section) = parsed_map.remove("hosts") {
-                if !hosts_section.is_object() {
-                    return Err(CompileDiagnostic {
-                        stage: stage.to_owned(),
-                        line: None,
-                        column: None,
-                        message: "`hosts` section in raw DNS override YAML must be a mapping"
-                            .into(),
-                    });
-                }
-                root_map.insert("hosts".into(), hosts_section);
             }
-            map
         } else {
             parsed_map
         };
@@ -736,6 +1004,22 @@ fn apply_dns_override(
             dns_map
                 .entry("proxy-server-nameserver".to_owned())
                 .or_insert(proxy_ns);
+        }
+        // Prevent bootstrap deadlock when `respect-rules: true` is configured without
+        // `proxy-server-nameserver`.
+        let respect_rules = dns_map
+            .get("respect-rules")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_proxy_server_ns = dns_map
+            .get("proxy-server-nameserver")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        if respect_rules && !has_proxy_server_ns {
+            dns_map.insert(
+                "proxy-server-nameserver".into(),
+                str_slice_value(DEFAULT_PROXY_SERVER_NAMESERVERS),
+            );
         }
         if let Some(policy) = preserved_nameserver_policy {
             dns_map
@@ -837,8 +1121,11 @@ fn apply_dns_override(
     if !dns.fallback.is_empty() {
         dns_map.insert("fallback".into(), string_list_value(&dns.fallback));
         let mut fallback_filter = Map::new();
-        fallback_filter.insert("geoip".into(), Value::Bool(true));
-        fallback_filter.insert("geoip-code".into(), Value::String("CN".into()));
+        let use_geoip = dns.effective_fallback_filter_geoip();
+        fallback_filter.insert("geoip".into(), Value::Bool(use_geoip));
+        if use_geoip {
+            fallback_filter.insert("geoip-code".into(), Value::String("CN".into()));
+        }
         fallback_filter.insert(
             "ipcidr".into(),
             str_slice_value(&["240.0.0.0/4", "0.0.0.0/32"]),
@@ -908,7 +1195,7 @@ fn run_script_stage(
                 output
                     .console_logs
                     .into_iter()
-                    .map(|message| StageLog::info(stage_name, message)),
+                    .map(|message| console_line_to_stage_log(stage_name, message)),
             );
             if !output.config.is_object() {
                 return Err(CompileDiagnostic {
@@ -925,13 +1212,23 @@ fn run_script_stage(
             logs.extend(
                 partial_logs
                     .into_iter()
-                    .map(|message| StageLog::info(stage_name, message)),
+                    .map(|message| console_line_to_stage_log(stage_name, message)),
             );
             if diag.stage.is_empty() {
                 diag.stage = stage_name.to_owned();
             }
             Err(diag)
         }
+    }
+}
+
+fn console_line_to_stage_log(stage_name: &'static str, message: String) -> StageLog {
+    if message.starts_with("[warn] ") {
+        StageLog::warning(stage_name, message)
+    } else if message.starts_with("[error] ") {
+        StageLog::error(stage_name, message)
+    } else {
+        StageLog::info(stage_name, message)
     }
 }
 
@@ -971,5 +1268,6 @@ fn log_level_str(level: LogLevel) -> &'static str {
         LogLevel::Info => "info",
         LogLevel::Warning => "warning",
         LogLevel::Error => "error",
+        LogLevel::Silent => "silent",
     }
 }

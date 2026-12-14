@@ -376,6 +376,103 @@ fn install_service(
 }
 
 #[cfg(not(windows))]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct UnixInstallConfig {
+    #[serde(default)]
+    ipc_endpoint: Option<String>,
+    #[serde(default)]
+    trusted_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    allowed_sha256_hex: Vec<String>,
+    #[serde(default)]
+    runtime_dir: Option<PathBuf>,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+#[cfg(not(windows))]
+fn stage_unix_service_binary(current_exe: &Path, install_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    crate::platform::ensure_protected_dir(install_dir)?;
+    let _ = std::fs::set_permissions(install_dir, std::fs::Permissions::from_mode(0o755));
+    let dest = install_dir.join("verve-service");
+    let same_file = match (
+        std::fs::canonicalize(current_exe),
+        std::fs::canonicalize(&dest),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same_file {
+        return Ok(dest);
+    }
+
+    let tmp = install_dir.join(format!(".verve-service.tmp.{}", std::process::id()));
+    std::fs::copy(current_exe, &tmp)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    if let Err(err) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(dest)
+}
+
+#[cfg(not(windows))]
+fn wait_for_unix_service_ipc_ready(
+    endpoint: &str,
+    timeout: std::time::Duration,
+) -> Result<(), CliError> {
+    use tokio::net::UnixStream;
+    use verve_protocol::{IpcRequest, IpcResponse, PROTOCOL_VERSION};
+
+    use crate::ipc::{read_frame, write_frame};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let endpoint = endpoint.to_owned();
+    rt.block_on(async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_err: Option<String> = None;
+
+        while tokio::time::Instant::now() < deadline {
+            match UnixStream::connect(&endpoint).await {
+                Ok(mut stream) => {
+                    let handshake = IpcRequest::Handshake {
+                        client_proto_ver: PROTOCOL_VERSION,
+                    };
+                    let probe = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        write_frame(&mut stream, &handshake).await?;
+                        read_frame::<_, IpcResponse>(&mut stream).await
+                    })
+                    .await;
+                    match probe {
+                        Ok(Ok(Some(IpcResponse::HandshakeAck { .. }))) => return Ok(()),
+                        Ok(Ok(other)) => {
+                            last_err = Some(format!("unexpected handshake reply: {other:?}"));
+                        }
+                        Ok(Err(err)) => last_err = Some(err.to_string()),
+                        Err(_) => last_err = Some("handshake probe timed out".into()),
+                    }
+                }
+                Err(err) => last_err = Some(err.to_string()),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
+        Err(CliError::ServiceManager(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "installed service '{SERVICE_LABEL}' did not become ready at '{endpoint}' within {}s (last error: {})",
+                timeout.as_secs(),
+                last_err.unwrap_or_else(|| "unknown".into())
+            ),
+        )))
+    })
+}
+
+#[cfg(not(windows))]
 fn install_service(
     ipc_endpoint: Option<String>,
     trusted_dirs: Vec<PathBuf>,
@@ -383,35 +480,89 @@ fn install_service(
     runtime_dir: Option<PathBuf>,
     owner: Option<String>,
 ) -> Result<(), CliError> {
+    use std::os::unix::fs::PermissionsExt;
+
     let manager = <dyn ServiceManager>::native()?;
     let label = ServiceLabel::from_str(SERVICE_LABEL)?;
-    let program = std::env::current_exe()?;
+    let current_exe = std::env::current_exe()?;
 
     // Stop any running previous installation for idempotent upgrades.
     let _ = manager.stop(ServiceStopCtx {
         label: label.clone(),
     });
 
+    let install_dir = crate::platform::default_service_install_dir();
+    let config_path = install_dir.join("install_config.json");
+    let previous = std::fs::read(&config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<UnixInstallConfig>(&raw).ok());
+
+    let effective_owner = owner.or_else(|| previous.as_ref().and_then(|p| p.owner.clone()));
+    let effective_endpoint =
+        ipc_endpoint.or_else(|| previous.as_ref().and_then(|p| p.ipc_endpoint.clone()));
+    let effective_runtime_dir =
+        runtime_dir.or_else(|| previous.as_ref().and_then(|p| p.runtime_dir.clone()));
+
+    let mut effective_trusted = trusted_dirs;
+    if effective_trusted.is_empty()
+        && let Some(prev) = previous.as_ref()
+    {
+        for dir in &prev.trusted_dirs {
+            if dir.is_dir() && !effective_trusted.contains(dir) {
+                effective_trusted.push(dir.clone());
+            }
+        }
+    }
+
+    let effective_sha256 = if allowed_sha256_hex.is_empty() {
+        previous
+            .as_ref()
+            .map(|p| p.allowed_sha256_hex.clone())
+            .unwrap_or_default()
+    } else {
+        allowed_sha256_hex
+    };
+
+    // Stage the service binary into a root-owned protected directory (aligned with Windows).
+    let program = stage_unix_service_binary(&current_exe, &install_dir)?;
+    crate::platform::ensure_protected_dir(
+        effective_runtime_dir
+            .as_deref()
+            .unwrap_or(&crate::platform::default_service_runtime_dir()),
+    )?;
+
+    let saved_cfg = UnixInstallConfig {
+        ipc_endpoint: effective_endpoint.clone(),
+        trusted_dirs: effective_trusted.clone(),
+        allowed_sha256_hex: effective_sha256.clone(),
+        runtime_dir: effective_runtime_dir.clone(),
+        owner: effective_owner.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&saved_cfg) {
+        let _ = std::fs::write(&config_path, bytes);
+        let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+    }
+
     // Intentionally do NOT forward `--log-file` from the installer invocation into the
     // installed systemd/launchd daemon so it uses its root-owned default log path.
     let mut args: Vec<OsString> = vec![OsString::from("--daemon")];
-    if let Some(endpoint) = ipc_endpoint {
+    if let Some(ref endpoint) = effective_endpoint {
         args.push(OsString::from("--ipc-endpoint"));
         args.push(OsString::from(endpoint));
     }
-    for dir in trusted_dirs {
+    for dir in &effective_trusted {
         args.push(OsString::from("--trusted-dir"));
-        args.push(dir.into_os_string());
+        args.push(dir.as_os_str().to_os_string());
     }
-    for hex in allowed_sha256_hex {
+    for hex in &effective_sha256 {
         args.push(OsString::from("--allow-sha256"));
         args.push(OsString::from(hex));
     }
-    if let Some(dir) = runtime_dir {
+    if let Some(ref dir) = effective_runtime_dir {
         args.push(OsString::from("--runtime-dir"));
-        args.push(dir.into_os_string());
+        args.push(dir.as_os_str().to_os_string());
     }
-    if let Some(uid) = owner {
+    if let Some(ref uid) = effective_owner {
         args.push(OsString::from("--owner"));
         args.push(OsString::from(uid));
     }
@@ -428,6 +579,9 @@ fn install_service(
         restart_policy: RestartPolicy::default(),
     })?;
     manager.start(ServiceStartCtx { label })?;
+
+    let probe_endpoint = effective_endpoint.unwrap_or_else(default_service_endpoint);
+    wait_for_unix_service_ipc_ready(&probe_endpoint, std::time::Duration::from_secs(15))?;
 
     Ok(())
 }
@@ -447,6 +601,8 @@ fn uninstall_service() -> Result<(), CliError> {
         tracing::debug!(error = %err, "ignoring pre-uninstall service stop error (service may already be stopped)");
     }
     manager.uninstall(ServiceUninstallCtx { label })?;
+    let install_dir = crate::platform::default_service_install_dir();
+    let _ = std::fs::remove_file(install_dir.join("install_config.json"));
     Ok(())
 }
 

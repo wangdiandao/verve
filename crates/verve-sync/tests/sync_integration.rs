@@ -43,6 +43,7 @@ fn seed_source_manager(dir: &std::path::Path) -> ConfigManager {
                 use_proxy: true,
                 user_agent: Some("verve-test/1.0".into()),
                 timeout_secs: Some(20),
+                accept_invalid_certs: false,
             },
             file_name: "work.yaml".into(),
             merge_file_name: Some("work.merge.yaml".into()),
@@ -450,4 +451,163 @@ async fn webdav_backend_full_lifecycle_against_mock_server() {
         client.pull_snapshot(&meta.id).await,
         Err(SyncError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn webdav_retries_transient_423_429_503_and_cleans_orphan_on_meta_put_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let put_attempts = Arc::new(AtomicUsize::new(0));
+    let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_meta = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let put_attempts_srv = Arc::clone(&put_attempts);
+    let deleted_srv = Arc::clone(&deleted_paths);
+    let fail_meta_srv = Arc::clone(&fail_meta);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let put_attempts = Arc::clone(&put_attempts_srv);
+            let deleted = Arc::clone(&deleted_srv);
+            let fail_meta = Arc::clone(&fail_meta_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let put_attempts = Arc::clone(&put_attempts);
+                    let deleted = Arc::clone(&deleted);
+                    let fail_meta = Arc::clone(&fail_meta);
+                    async move {
+                        let method = req.method().as_str().to_owned();
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        match method.as_str() {
+                            "PROPFIND" => {
+                                // Pretend collection already exists (207) so MKCOL is skipped!
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::MULTI_STATUS)
+                                        .body(Full::new(Bytes::from_static(
+                                            b"<d:multistatus xmlns:d=\"DAV:\"/>",
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                            "MKCOL" => {
+                                // Should not be called when PROPFIND already succeeded.
+                                Ok(Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                            "PUT" => {
+                                if path.ends_with(".meta.json") && fail_meta.load(Ordering::Relaxed)
+                                {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
+                                }
+                                let n = put_attempts.fetch_add(1, Ordering::Relaxed);
+                                if n == 0 {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::TOO_MANY_REQUESTS)
+                                        .header("Retry-After", "0")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
+                                }
+                                Ok(Response::builder()
+                                    .status(StatusCode::CREATED)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                            "DELETE" => {
+                                deleted.lock().unwrap().push(path);
+                                Ok(Response::builder()
+                                    .status(StatusCode::NO_CONTENT)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                            _ => Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap()),
+                        }
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    let client = WebDavBackend::new(WebDavEndpoint::new(
+        format!("http://{addr}/dav"),
+        "",
+        "",
+        "/verve-backups",
+    ))
+    .unwrap();
+    let meta = verve_sync::BackupMeta {
+        id: "verve-backup-1700000000-deadbeef".into(),
+        created_at_unix_secs: 1_700_000_000,
+        size_bytes: 4,
+        checksum_sha256: "deadbeef".into(),
+    };
+
+    // First PUT returns 429 with Retry-After: 0, second succeeds!
+    client.push_snapshot(b"test", &meta).await.unwrap();
+    assert!(put_attempts.load(Ordering::Relaxed) >= 2);
+
+    // Now fail .meta.json PUT -> must clean up orphan .verve-backup via DELETE!
+    fail_meta.store(true, Ordering::Relaxed);
+    assert!(client.push_snapshot(b"test", &meta).await.is_err());
+    let deleted = deleted_paths.lock().unwrap();
+    assert!(
+        deleted
+            .iter()
+            .any(|p| p.ends_with("verve-backup-1700000000-deadbeef.verve-backup")),
+        "expected orphan cleanup DELETE, got {deleted:?}"
+    );
+    server.abort();
+}
+
+#[test]
+fn restore_validates_referenced_overrides_exist_and_caps_file_size() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src = seed_source_manager(src_dir.path());
+    let dst = ConfigManager::open(dst_dir.path()).unwrap();
+
+    // Remove work.merge.yaml before packing so archive references a missing override.
+    src.remove_override_file("work.merge.yaml").unwrap();
+    let (archive, _) =
+        create_encrypted_archive_with_params(&src, "pass", ArchiveKdfParams::fast_for_tests())
+            .unwrap();
+
+    let err = restore_encrypted_archive(&dst, &archive, "pass")
+        .expect_err("missing referenced override must fail restore");
+    assert!(
+        matches!(err, SyncError::InvalidArchive(ref m) if m.contains("work.merge.yaml")),
+        "unexpected error: {err}"
+    );
+
+    // LocalDirectoryBackend::list_snapshots stream-hashes files without .meta.json sidecar.
+    let store_dir = tempfile::tempdir().unwrap();
+    let archive_path = store_dir
+        .path()
+        .join("verve-backup-1700000000-abcd1234.verve-backup");
+    std::fs::write(&archive_path, &archive).unwrap();
+    let backend = LocalDirectoryBackend::new(store_dir.path());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listed = rt.block_on(backend.list_snapshots()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].size_bytes, archive.len() as u64);
+    assert_eq!(listed[0].checksum_sha256, verve_sync::sha256_hex(&archive));
 }

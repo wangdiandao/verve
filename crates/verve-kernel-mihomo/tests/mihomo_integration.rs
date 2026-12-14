@@ -167,7 +167,7 @@ async fn handle_http_request(
         ("GET", "/version") => (StatusCode::OK, r#"{"meta":true,"version":"v1.19.33"}"#.into()),
         ("GET", "/configs") => (
             StatusCode::OK,
-            r#"{"mixed-port":7897,"mode":"rule","tun":{"enable":true,"device":"Mihomo","stack":"mixed"}}"#
+            r#"{"mixed-port":7897,"mode":"rule","allow-lan":false,"ipv6":true,"tun":{"enable":true,"device":"Mihomo","stack":"mixed"}}"#
                 .into(),
         ),
         ("PATCH", "/configs") => {
@@ -242,6 +242,16 @@ async fn handle_http_request(
             assert!(pq.contains("timeout=2500"));
             (StatusCode::OK, r#"{"delay":37}"#.into())
         }
+        ("GET", pq) if pq.starts_with("/group/Proxy%20%E8%8A%82%E7%82%B9/delay?") => {
+            assert!(pq.contains("timeout=2500"));
+            if pq.contains("url=") {
+                assert!(pq.contains("url=https%3A%2F%2Fcp%2Ecloudflare%2Ecom%2Fgenerate%5F204"));
+            }
+            (
+                StatusCode::OK,
+                r#"{"香港 01/VIP": 41, "tokyo-01": 89}"#.into(),
+            )
+        }
         ("GET", "/rules") => (
             StatusCode::OK,
             r#"{"rules":[{"type":"DOMAIN-SUFFIX","payload":"example.com","proxy":"Proxy 节点"},{"type":"MATCH","payload":"","proxy":"DIRECT"}]}"#.into(),
@@ -261,8 +271,10 @@ async fn handle_http_request(
             r#"{"providers":{"default":{"name":"default","vehicleType":"Compatible","proxies":[]},"sub one":{"name":"sub one","vehicleType":"HTTP","updatedAt":"2026-11-25T10:00:00Z","proxies":[{"name":"tokyo-01"}],"subscriptionInfo":{"Upload":10,"Download":20,"Total":1000,"Expire":1900000000}}}}"#.into(),
         ),
         ("GET", pq) if pq.starts_with("/providers/proxies/sub%20one/healthcheck?") => {
-            assert!(pq.contains("url=https%3A%2F%2Fcp%2Ecloudflare%2Ecom%2Fgenerate%5F204"));
             assert!(pq.contains("timeout=2500"));
+            if pq.contains("url=") {
+                assert!(pq.contains("url=https%3A%2F%2Fcp%2Ecloudflare%2Ecom%2Fgenerate%5F204"));
+            }
             (StatusCode::NO_CONTENT, String::new())
         }
         ("PUT", "/providers/proxies/sub%20one") => {
@@ -466,6 +478,7 @@ where
                 ))
                 .await;
         }
+        "/logs?level=silent" => {}
         _ => {}
     }
     let _ = ws.close(None).await;
@@ -585,6 +598,21 @@ async fn mock_ipc_rest_control_plane_round_trip() {
             .expect("GET /configs succeeds"),
         Some(true)
     );
+    let readback = kernel
+        .fetch_config()
+        .await
+        .expect("fetch_config succeeds")
+        .expect("MihomoKernel reports config readback");
+    assert_eq!(
+        readback,
+        verve_kernel::KernelConfigReadback {
+            tun_enabled: true,
+            mode: Some(ProxyMode::Rule),
+            mixed_port: Some(7897),
+            allow_lan: Some(false),
+            ipv6: Some(true),
+        }
+    );
 
     let cfg_path = Path::new("/tmp/verve-active.yaml");
     kernel
@@ -605,7 +633,8 @@ async fn mock_ipc_rest_control_plane_round_trip() {
     assert_eq!(topology.groups[0].kind, ProxyGroupKind::Select);
     assert_eq!(topology.groups[0].now.as_deref(), Some("香港 01/VIP"));
     assert_eq!(topology.nodes["香港 01/VIP"].latest_delay_ms, Some(64));
-    assert_eq!(topology.nodes["tokyo-01"].latest_delay_ms, Some(95));
+    // Latest history entry is `{"delay": 0}` (failed), so stale 95ms must NOT be resurrected.
+    assert_eq!(topology.nodes["tokyo-01"].latest_delay_ms, None);
     assert!(!topology.nodes["tokyo-01"].alive);
 
     kernel
@@ -683,6 +712,33 @@ async fn mock_ipc_rest_control_plane_round_trip() {
         .expect("test_delay succeeds");
     assert_eq!(delay, 37);
 
+    let group_delays = kernel
+        .test_group_delay(
+            "Proxy 节点",
+            "https://cp.cloudflare.com/generate_204",
+            Duration::from_millis(2500),
+        )
+        .await
+        .expect("test_group_delay succeeds");
+    assert_eq!(group_delays.get("香港 01/VIP"), Some(&41));
+    assert_eq!(group_delays.get("tokyo-01"), Some(&89));
+
+    let group_delays_default_url = kernel
+        .test_group_delay("Proxy 节点", "  ", Duration::from_millis(2500))
+        .await
+        .expect("test_group_delay with empty url succeeds");
+    assert_eq!(group_delays_default_url.len(), 2);
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|(m, pq, _)| {
+                m == "GET" && pq == "/group/Proxy%20%E8%8A%82%E7%82%B9/delay?timeout=2500"
+            })
+    );
+
     let rules = kernel.fetch_rules().await.expect("fetch_rules succeeds");
     assert_eq!(rules.rules.len(), 2);
     assert_eq!(rules.providers.len(), 1);
@@ -730,6 +786,22 @@ async fn mock_ipc_rest_control_plane_round_trip() {
         )
         .await
         .expect("health check proxy provider succeeds");
+
+    // Empty url must omit `url=` query parameter so provider's own health-check.url is used.
+    kernel
+        .health_check_proxy_provider("sub one", "", Duration::from_millis(2500))
+        .await
+        .expect("health check proxy provider with empty url succeeds");
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|(m, pq, _)| {
+                m == "GET" && pq == "/providers/proxies/sub%20one/healthcheck?timeout=2500"
+            })
+    );
 
     kernel
         .close_connection(Some("conn 1/abc"))

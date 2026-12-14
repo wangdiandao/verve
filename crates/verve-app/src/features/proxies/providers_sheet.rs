@@ -2,13 +2,19 @@
 //! external proxy providers (`ProxiesSlice::providers`) using M3 Expressive segmented containment,
 //! wavy subscription quota progress, and 7-shape morphing loaders.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
+
+/// Number of provider nodes rendered per page when an external provider is expanded,
+/// avoiding building thousands of eager GPUI divs for large subscriptions.
+pub const PROVIDER_NODES_PAGE_SIZE: usize = 60;
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
+#[cfg(any(test, feature = "test-support"))]
+use gpui_base::TestSupportExt as _;
 use gpui_material::theme::ColorRole;
 use gpui_material::{Button, ControlSize, IconButton, Scrollbar, SemanticTone, Text, Tooltip};
 use gpui_material_symbols::Symbol;
@@ -90,6 +96,7 @@ pub struct ProxyProvidersSheet {
     commands: CommandDispatcher,
     scroll: ScrollHandle,
     expanded_providers: HashSet<String>,
+    expanded_node_limits: HashMap<String, usize>,
     updating_providers: HashSet<String>,
     updating_all: bool,
     _store_sub: Subscription,
@@ -115,6 +122,7 @@ impl ProxyProvidersSheet {
             commands,
             scroll: ScrollHandle::new(),
             expanded_providers: HashSet::new(),
+            expanded_node_limits: HashMap::new(),
             updating_providers: HashSet::new(),
             updating_all: false,
             _store_sub: store_sub,
@@ -133,9 +141,36 @@ impl ProxyProvidersSheet {
         cx: &mut Context<Self>,
     ) {
         let name = provider_name.into();
-        if !self.expanded_providers.remove(&name) {
+        if self.expanded_providers.remove(&name) {
+            self.expanded_node_limits.remove(&name);
+        } else {
+            self.expanded_node_limits
+                .insert(name.clone(), PROVIDER_NODES_PAGE_SIZE);
             self.expanded_providers.insert(name);
         }
+        cx.notify();
+    }
+
+    /// Returns how many nodes are currently shown for an expanded provider.
+    pub fn visible_node_limit(&self, provider_name: &str) -> usize {
+        self.expanded_node_limits
+            .get(provider_name)
+            .copied()
+            .unwrap_or(PROVIDER_NODES_PAGE_SIZE)
+    }
+
+    /// Reveals the next page of nodes for `provider_name`.
+    pub fn show_more_provider_nodes(
+        &mut self,
+        provider_name: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = provider_name.into();
+        let entry = self
+            .expanded_node_limits
+            .entry(name)
+            .or_insert(PROVIDER_NODES_PAGE_SIZE);
+        *entry = entry.saturating_add(PROVIDER_NODES_PAGE_SIZE);
         cx.notify();
     }
 
@@ -538,13 +573,15 @@ impl ProxyProvidersSheet {
 
             if is_expanded {
                 let total_nodes = provider.proxies.len();
+                let visible_limit = self.visible_node_limit(&name).min(total_nodes);
                 let mut node_list = div().flex().flex_col().gap(px(2.0)).w_full();
-                for (node_idx, node_name) in provider.proxies.iter().enumerate() {
+                for (node_idx, node_name) in provider.proxies.iter().take(visible_limit).enumerate()
+                {
                     let delay = nodes
                         .get(node_name.as_str())
                         .and_then(|node| node.latest_delay_ms);
                     let testing = delay_testing.contains(node_name.as_str());
-                    let pos = SegmentedPosition::for_index(node_idx, total_nodes);
+                    let pos = SegmentedPosition::for_index(node_idx, visible_limit);
                     let (top_r, bot_r) = match pos {
                         SegmentedPosition::First => (px(14.0), px(4.0)),
                         SegmentedPosition::Middle => (px(4.0), px(4.0)),
@@ -563,32 +600,56 @@ impl ProxyProvidersSheet {
                         LatencyBadge::new(delay).into_any_element()
                     };
 
+                    let node_row = div()
+                        .id(SharedString::from(format!(
+                            "proxy-provider-node-{idx}-{node_idx}"
+                        )))
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded_tl(top_r)
+                        .rounded_tr(top_r)
+                        .rounded_bl(bot_r)
+                        .rounded_br(bot_r)
+                        .bg(tokens.surface_container_lowest)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Text::body_medium(node_name.clone())
+                                    .truncate_to_container()
+                                    .color(ColorRole::OnSurface),
+                            ),
+                        )
+                        .child(latency_slot);
+                    #[cfg(any(test, feature = "test-support"))]
+                    let node_row = node_row.test_support();
+                    node_list = node_list.child(node_row);
+                }
+                if visible_limit < total_nodes {
+                    let remaining = total_nodes - visible_limit;
+                    let more_view = cx.weak_entity();
+                    let more_name = name.clone();
                     node_list = node_list.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "proxy-provider-node-{idx}-{node_idx}"
-                            )))
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded_tl(top_r)
-                            .rounded_tr(top_r)
-                            .rounded_bl(bot_r)
-                            .rounded_br(bot_r)
-                            .bg(tokens.surface_container_lowest)
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Text::body_medium(node_name.clone())
-                                        .truncate_to_container()
-                                        .color(ColorRole::OnSurface),
-                                ),
+                        div().w_full().pt(px(6.0)).flex().justify_center().child(
+                            Button::tonal(
+                                SharedString::from(format!("proxy-provider-more-{idx}")),
+                                rust_i18n::t!(
+                                    "proxies.providers.show_more_nodes",
+                                    remaining = remaining
+                                )
+                                .into_owned(),
                             )
-                            .child(latency_slot),
+                            .size(ControlSize::ExtraSmall)
+                            .on_activate(move |_, cx| {
+                                let _ = more_view.update(cx, |this, cx| {
+                                    this.show_more_provider_nodes(more_name.clone(), cx);
+                                });
+                            }),
+                        ),
                     );
                 }
                 content = content.child(DisclosureReveal::new(

@@ -31,7 +31,8 @@ use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use super::ProxiesView;
 use super::model::{
     ArrangedGroup, PROXY_CARD_BOTTOM_PADDING, PROXY_NODE_CARD_HEIGHT, ProxyListLayout,
-    ProxyListRow, ProxySortMode, is_group_fixed, is_group_selectable, localized_group_kind,
+    ProxyListRow, ProxySortMode, is_builtin_proxy, is_group_clickable, is_group_fixed,
+    localized_group_kind, resolve_group_leaf,
 };
 
 /// Wide editorial gallery column width matching `PageCanvas::new().wide()`.
@@ -48,6 +49,7 @@ const GROUP_OUTER_RADIUS: f32 = 24.0;
 pub(super) struct ProbeSettings {
     pub(super) url: String,
     pub(super) timeout: Duration,
+    pub(super) kernel_running: bool,
 }
 
 /// Cached frame motion specs for proxy list rows (`None` when `cx.reduce_motion()` is active).
@@ -63,6 +65,7 @@ fn kind_pill_tone(kind: &ProxyGroupKind) -> TonalPillTone {
         ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::LoadBalance => {
             TonalPillTone::Secondary
         }
+        ProxyGroupKind::Smart => TonalPillTone::Tertiary,
         _ => TonalPillTone::Neutral,
     }
 }
@@ -197,15 +200,27 @@ impl ProxiesView {
         } else {
             None
         };
-        let selected_delay = active_now
+        let resolved_leaf = active_now
             .as_deref()
+            .and_then(|name| resolve_group_leaf(name, &proxies.groups))
+            .map(str::to_owned);
+        let delay_target = resolved_leaf.as_deref().or(active_now.as_deref());
+        let active_is_builtin = delay_target.is_some_and(is_builtin_proxy);
+        let selected_delay = delay_target
             .and_then(|name| proxies.nodes.get(name))
-            .and_then(|node| node.latest_delay_ms);
+            .and_then(|node| node.latest_delay_ms)
+            .or_else(|| {
+                active_now
+                    .as_deref()
+                    .and_then(|name| proxies.nodes.get(name))
+                    .and_then(|node| node.latest_delay_ms)
+            });
         let any_testing = !proxies.delay_testing.is_empty();
         let selected_testing = any_testing
-            && active_now
-                .as_deref()
-                .is_some_and(|name| proxies.delay_testing.contains(name));
+            && (delay_target.is_some_and(|name| proxies.delay_testing.contains(name))
+                || active_now
+                    .as_deref()
+                    .is_some_and(|name| proxies.delay_testing.contains(name)));
         let group_under_test = any_testing
             && group
                 .all
@@ -303,29 +318,43 @@ impl ProxiesView {
                         )
                     })
                     .when_some(active_now.as_deref(), |row, current| {
-                        let status_badge: AnyElement = if selected_testing {
-                            MorphLoader::new(
-                                ("proxy-group-active-loader", group_idx),
-                                rust_i18n::t!("proxies.probe_tooltip", node = current).into_owned(),
+                        let active_display = match resolved_leaf.as_deref() {
+                            Some(leaf) if leaf != current => format!("{current} → {leaf}"),
+                            _ => current.to_owned(),
+                        };
+                        let status_badge: Option<AnyElement> = if active_is_builtin {
+                            None
+                        } else if selected_testing {
+                            Some(
+                                MorphLoader::new(
+                                    ("proxy-group-active-loader", group_idx),
+                                    rust_i18n::t!(
+                                        "proxies.probe_tooltip",
+                                        node = delay_target.unwrap_or(current)
+                                    )
+                                    .into_owned(),
+                                )
+                                .size(px(18.0))
+                                .into_any_element(),
                             )
-                            .size(px(18.0))
-                            .into_any_element()
                         } else {
-                            LatencyBadge::new(selected_delay)
-                                .id(SharedString::from(format!(
-                                    "proxy-group-active-latency-{group_idx}"
-                                )))
-                                .into_any_element()
+                            Some(
+                                LatencyBadge::new(selected_delay)
+                                    .id(SharedString::from(format!(
+                                        "proxy-group-active-latency-{group_idx}"
+                                    )))
+                                    .into_any_element(),
+                            )
                         };
                         row.child(
                             div().flex_1().min_w_0().child(
-                                Text::body_medium(current.to_owned())
+                                Text::body_medium(active_display)
                                     .emphasized(true)
                                     .truncate_to_container()
                                     .color_override(active_fg),
                             ),
                         )
-                        .child(status_badge)
+                        .when_some(status_badge, |r, badge| r.child(badge))
                     }),
             );
 
@@ -400,6 +429,7 @@ impl ProxiesView {
                 symbol_icon(Symbol::SPEED),
             )
             .size(ControlSize::ExtraSmall)
+            .disabled(!probe.kernel_running)
             .loading(group_under_test)
             .on_activate(move |_, _| {
                 group_test_cmd.test_group_delay(
@@ -492,9 +522,10 @@ impl ProxiesView {
         let group_idx = arranged.display_index;
         let group_name = &group.name;
         let active_now = group.now.as_deref();
-        let is_selectable = is_group_selectable(&group.kind);
+        let is_clickable = is_group_clickable(&group.kind);
         let highlighted = self.highlighted_target();
         let delay_timeout = probe.timeout;
+        let kernel_running = probe.kernel_running;
         let group_test_url: Arc<str> = Arc::from(group.effective_test_url(&probe.url));
         let any_testing = !proxies.delay_testing.is_empty();
         let mut protocol_group_label: Option<SharedString> = None;
@@ -506,42 +537,84 @@ impl ProxiesView {
             let is_selected = active_now == Some(member.as_str());
             let is_highlighted = highlighted == Some((group_name.as_str(), member.as_str()));
 
-            let node_meta = proxies.nodes.get(member.as_str());
-            let protocol: SharedString = match node_meta {
-                Some(n) => SharedString::from(n.protocol.clone()),
-                None => protocol_group_label
+            let member_is_nested_group = proxies.groups.iter().any(|g| g.name == *member);
+            let nested_leaf = member_is_nested_group
+                .then(|| resolve_group_leaf(member.as_str(), &proxies.groups))
+                .flatten()
+                .filter(|&leaf| leaf != member.as_str());
+            let effective_node_name = nested_leaf.unwrap_or(member.as_str());
+            let member_is_builtin =
+                is_builtin_proxy(member.as_str()) || is_builtin_proxy(effective_node_name);
+
+            let node_meta = proxies
+                .nodes
+                .get(member.as_str())
+                .or_else(|| nested_leaf.and_then(|leaf| proxies.nodes.get(leaf)));
+            let protocol: SharedString = if member_is_nested_group {
+                protocol_group_label
                     .get_or_insert_with(|| {
                         SharedString::from(rust_i18n::t!("proxies.protocol_group").into_owned())
                     })
-                    .clone(),
+                    .clone()
+            } else {
+                match node_meta {
+                    Some(n) => SharedString::from(n.protocol.clone()),
+                    None => protocol_group_label
+                        .get_or_insert_with(|| {
+                            SharedString::from(rust_i18n::t!("proxies.protocol_group").into_owned())
+                        })
+                        .clone(),
+                }
             };
-            let delay = node_meta.and_then(|n| n.latest_delay_ms);
-            let testing = any_testing && proxies.delay_testing.contains(member.as_str());
+            let delay = proxies
+                .nodes
+                .get(effective_node_name)
+                .and_then(|n| n.latest_delay_ms)
+                .or_else(|| {
+                    proxies
+                        .nodes
+                        .get(member.as_str())
+                        .and_then(|n| n.latest_delay_ms)
+                });
+            let testing = any_testing
+                && (proxies.delay_testing.contains(member.as_str())
+                    || nested_leaf.is_some_and(|leaf| proxies.delay_testing.contains(leaf)));
             let udp = node_meta.is_some_and(|n| n.udp);
 
-            let (sel_t, hi_t) = if let Some(motion) = tile_motion {
-                let sel_t = animate(
-                    SharedString::from(format!("proxy-node-sel-{group_name}-{member}")),
-                    if is_selected { 1.0 } else { 0.0 },
-                    motion.effects,
-                    window,
-                    cx,
+            let anim_slot = if tile_motion.is_some() {
+                self.node_anim_slots.borrow_mut().slot_for(
+                    group_name.as_str(),
+                    member.as_str(),
+                    is_selected || is_highlighted,
                 )
-                .clamp(0.0, 1.0);
-                let hi_t = animate(
-                    SharedString::from(format!("proxy-node-hi-{group_name}-{member}")),
-                    if is_highlighted { 1.0 } else { 0.0 },
-                    motion.effects,
-                    window,
-                    cx,
-                )
-                .clamp(0.0, 1.0);
-                (sel_t, hi_t)
             } else {
-                (
+                None
+            };
+
+            let (sel_t, hi_t) = match (tile_motion, anim_slot) {
+                (Some(motion), Some(slot)) => {
+                    let sel_t = animate(
+                        ("proxy-node-sel", slot),
+                        if is_selected { 1.0 } else { 0.0 },
+                        motion.effects,
+                        window,
+                        cx,
+                    )
+                    .clamp(0.0, 1.0);
+                    let hi_t = animate(
+                        ("proxy-node-hi", slot),
+                        if is_highlighted { 1.0 } else { 0.0 },
+                        motion.effects,
+                        window,
+                        cx,
+                    )
+                    .clamp(0.0, 1.0);
+                    (sel_t, hi_t)
+                }
+                _ => (
                     if is_selected { 1.0 } else { 0.0 },
                     if is_highlighted { 1.0 } else { 0.0 },
-                )
+                ),
             };
 
             let bg = lerp_hsla(
@@ -589,21 +662,20 @@ impl ProxiesView {
             } else {
                 16.0_f32
             };
-            let tile_radius = px(if let Some(motion) = tile_motion {
-                animate(
-                    SharedString::from(format!("proxy-node-r-{group_name}-{member}")),
+            let tile_radius = px(match (tile_motion, anim_slot) {
+                (Some(motion), Some(slot)) => animate(
+                    ("proxy-node-r", slot),
                     target_radius,
                     motion.spatial,
                     window,
                     cx,
                 )
-                .clamp(12.0, 24.0)
-            } else {
-                target_radius
+                .clamp(12.0, 24.0),
+                _ => target_radius,
             });
 
             let probe_cmd = self.commands.clone();
-            let probe_node = member.clone();
+            let probe_node = effective_node_name.to_owned();
             let probe_url = Arc::clone(&group_test_url);
 
             let orb_icon = if is_selected {
@@ -612,23 +684,28 @@ impl ProxiesView {
                 symbol_icon(Symbol::BOLT).size(px(13.0))
             };
 
-            let probe_tooltip: SharedString = rust_i18n::t!("proxies.click_to_probe_tooltip")
-                .into_owned()
-                .into();
-            let latency_slot = LatencyBadge::new(delay)
-                .id(SharedString::from(format!(
-                    "proxy-probe-{group_idx}-{member_idx}"
-                )))
-                .testing(testing)
-                .disabled(testing)
-                .tooltip(probe_tooltip)
-                .on_click(move |_, _| {
-                    probe_cmd.test_delay(
-                        probe_node.clone(),
-                        probe_url.as_ref().to_owned(),
-                        delay_timeout,
-                    );
-                });
+            let latency_slot: Option<AnyElement> = (!member_is_builtin).then(|| {
+                let probe_tooltip: SharedString = rust_i18n::t!("proxies.click_to_probe_tooltip")
+                    .into_owned()
+                    .into();
+                let mut badge = LatencyBadge::new(delay)
+                    .id(SharedString::from(format!(
+                        "proxy-probe-{group_idx}-{member_idx}"
+                    )))
+                    .testing(testing)
+                    .disabled(testing || !kernel_running)
+                    .tooltip(probe_tooltip);
+                if kernel_running {
+                    badge = badge.on_click(move |_, _| {
+                        probe_cmd.test_delay(
+                            probe_node.clone(),
+                            probe_url.as_ref().to_owned(),
+                            delay_timeout,
+                        );
+                    });
+                }
+                badge.into_any_element()
+            });
 
             let mut meta_chips = div()
                 .flex_1()
@@ -651,6 +728,23 @@ impl ProxiesView {
                                 .color_override(chip_fg),
                         ),
                 );
+            if let Some(leaf) = nested_leaf {
+                meta_chips = meta_chips.child(
+                    div()
+                        .flex_shrink(1.0)
+                        .min_w_0()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(tokens.tertiary_container)
+                        .child(
+                            Text::label_medium(leaf.to_owned())
+                                .emphasized(true)
+                                .truncate_to_container()
+                                .color_override(tokens.on_tertiary_container),
+                        ),
+                );
+            }
             if udp {
                 let (udp_bg, udp_fg) = (tokens.secondary_container, tokens.on_secondary_container);
                 meta_chips = meta_chips.child(
@@ -679,7 +773,7 @@ impl ProxiesView {
                 .py(px(10.0))
                 .rounded(tile_radius)
                 .bg(bg)
-                .when(is_selectable, |c| {
+                .when(is_clickable, |c| {
                     let select_cmd = self.commands.clone();
                     let select_view = cx.weak_entity();
                     let select_group = group_name.clone();
@@ -733,7 +827,7 @@ impl ProxiesView {
                                     ),
                                 ),
                         )
-                        .child(latency_slot),
+                        .when_some(latency_slot, |r, slot| r.child(slot)),
                 )
                 .child(
                     div()

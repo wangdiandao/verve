@@ -154,6 +154,12 @@ fn load_overrides(
         if !seen_ids.insert(id.clone()) {
             continue;
         }
+        let disabled = get_bool(item, "disabled") == Some(true)
+            || get_bool(item, "enabled") == Some(false)
+            || get_bool(item, "enable") == Some(false);
+        if disabled {
+            continue;
+        }
         let name = get_str(item, "name").unwrap_or(&id).to_owned();
         let ext = get_str(item, "ext")
             .unwrap_or_default()
@@ -178,9 +184,7 @@ fn load_overrides(
             let Some(script) = meaningful_script(&text) else {
                 continue;
             };
-            if client == ImportClient::Sparkle {
-                warn_sparkle_js_helpers(&name, &script, &mut ctx.notes);
-            }
+            warn_party_js_helpers(client, &name, &script, &mut ctx.notes);
             OverrideBody::Js(script)
         } else {
             let parsed = match parse_mapping(&text) {
@@ -513,16 +517,25 @@ fn combine_js_overrides(
     }
 }
 
-fn warn_sparkle_js_helpers(name: &str, script: &str, notes: &mut Vec<ClientImportNote>) {
+fn warn_party_js_helpers(
+    client: ImportClient,
+    name: &str,
+    script: &str,
+    notes: &mut Vec<ClientImportNote>,
+) {
     let used: Vec<&str> = SPARKLE_JS_HELPERS
         .into_iter()
         .filter(|(_, needle)| script.contains(needle))
         .map(|(label, _)| label)
         .collect();
     if !used.is_empty() {
+        let client_label = match client {
+            ImportClient::Sparkle => "Sparkle",
+            _ => "Clash Party",
+        };
         notes.push(ClientImportNote::PartialMapping {
             detail: format!(
-                "Sparkle JS override `{name}` references helper(s) [{}] that are not available \
+                "{client_label} JS override `{name}` references helper(s) [{}] that are not available \
                  in Verve's QuickJS sandbox; review before enabling",
                 used.join(", ")
             ),
@@ -818,6 +831,7 @@ fn plan_profiles(
                 use_proxy: item.use_proxy,
                 user_agent: item.user_agent,
                 timeout_secs: item.timeout_secs,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };

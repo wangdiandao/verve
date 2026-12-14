@@ -996,6 +996,7 @@ async fn diagnostics_preview_zip_bundle_redacts_all_secrets_and_exports_logs_tex
             use_proxy: false,
             user_agent: None,
             timeout_secs: None,
+            accept_invalid_certs: false,
         },
         file_name: "remote-1.yaml".into(),
         merge_file_name: None,
@@ -1015,6 +1016,7 @@ async fn diagnostics_preview_zip_bundle_redacts_all_secrets_and_exports_logs_tex
         remote_dir: "verve-backups".into(),
         backup_passphrase: "VaultMasterPassphrase77".into(),
         auto_sync_interval_mins: Some(60),
+        use_proxy: false,
     };
     config_manager.save_local(&local).expect("save local");
 
@@ -1159,10 +1161,10 @@ rules:
         .expect("export logs text");
     assert_eq!(exported_count, 2);
     let logs_txt = std::fs::read_to_string(&logs_txt_path).expect("read exported logs");
-    assert!(logs_txt.contains("[01:02:03.456] [INFO] connected via Bearer TopSecretCtrl#9999\n"));
-    assert!(
-        logs_txt.contains("[01:02:04.000] [ERROR] upstream failed for VaultMasterPassphrase77\n")
-    );
+    assert!(logs_txt.contains("[01:02:03.456] [INFO] connected via Bearer <REDACTED>\n"));
+    assert!(logs_txt.contains("[01:02:04.000] [ERROR] upstream failed for <REDACTED>\n"));
+    assert!(!logs_txt.contains("TopSecretCtrl#9999"));
+    assert!(!logs_txt.contains("VaultMasterPassphrase77"));
 
     handle.shutdown().await.expect("shutdown");
 }

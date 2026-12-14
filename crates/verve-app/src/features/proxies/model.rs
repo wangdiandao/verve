@@ -7,7 +7,8 @@ use std::time::Duration;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
 
 pub use crate::bridge::proxy_groups::{
-    GLOBAL_PROXY_GROUP, select_primary_selector_group, visible_groups_for_mode,
+    GLOBAL_PROXY_GROUP, GlobalModeSafetyIssue, global_mode_safety_issue, is_builtin_proxy,
+    resolve_group_leaf, select_primary_selector_group, visible_groups_for_mode,
 };
 
 const DEFAULT_DELAY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
@@ -79,6 +80,21 @@ pub fn compute_grid_columns(viewport_width_px: f32) -> usize {
 /// Returns `true` when users can manually switch the active outbound node for `kind`.
 pub const fn is_group_selectable(kind: &ProxyGroupKind) -> bool {
     matches!(kind, ProxyGroupKind::Select)
+}
+
+/// Returns `true` when an automated proxy group supports manually pinning (`fixed`) a node via
+/// `select_proxy` (`URLTest`, `Fallback`, or `Smart`).
+pub const fn is_group_pinnable(kind: &ProxyGroupKind) -> bool {
+    matches!(
+        kind,
+        ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::Smart
+    )
+}
+
+/// Returns `true` when clicking a member tile in a group of `kind` dispatches `select_proxy`
+/// (either manual switching for `Select` or pinning `fixed` for `URLTest`/`Fallback`/`Smart`).
+pub const fn is_group_clickable(kind: &ProxyGroupKind) -> bool {
+    is_group_selectable(kind) || is_group_pinnable(kind)
 }
 
 /// Returns `true` when an automated proxy group currently has a manually pinned (`fixed`) node.
@@ -643,6 +659,7 @@ pub(super) fn localized_group_kind(kind: &ProxyGroupKind) -> String {
         ProxyGroupKind::Fallback => rust_i18n::t!("proxies.kind.fallback").into_owned(),
         ProxyGroupKind::LoadBalance => rust_i18n::t!("proxies.kind.load_balance").into_owned(),
         ProxyGroupKind::Relay => rust_i18n::t!("proxies.kind.relay").into_owned(),
+        ProxyGroupKind::Smart => rust_i18n::t!("proxies.kind.smart").into_owned(),
         ProxyGroupKind::Direct => rust_i18n::t!("proxies.kind.direct").into_owned(),
         ProxyGroupKind::Reject => rust_i18n::t!("proxies.kind.reject").into_owned(),
         ProxyGroupKind::Unknown(other) => other.clone(),

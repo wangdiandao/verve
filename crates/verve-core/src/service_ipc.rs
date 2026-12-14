@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub use verve_kernel::ServiceErrorKind;
 use verve_kernel::{
-    KernelError, RemoteKernelStatus, RemoteServiceInfo, ServiceIpcClient, StagedRuntimePaths,
+    KernelError, RemoteKernelStatus, RemoteServiceInfo, RemoteServicePolicy, ServiceIpcClient,
+    StagedRuntimePaths,
 };
 use verve_protocol::{
     FRAME_HEADER_LEN, IpcRequest, IpcResponse, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
@@ -255,7 +256,6 @@ struct HandshakeSummary {
     capabilities: ServiceCapabilities,
     service_version: String,
     feature_flags: Vec<String>,
-    #[allow(dead_code)]
     policy: ServicePolicySummary,
 }
 
@@ -497,6 +497,17 @@ impl ServiceIpcClient for ProtocolServiceIpcClient {
                     last_exit_reason: status.last_exit_reason,
                     restart_count: status.restart_count,
                     staged_config_path: status.staged_config_path,
+                    policy: Some(RemoteServicePolicy {
+                        trusted_dirs: handshake
+                            .policy
+                            .trusted_dirs
+                            .into_iter()
+                            .map(PathBuf::from)
+                            .collect(),
+                        pinned_sha256_count: handshake.policy.pinned_sha256_count,
+                        allow_sha256: Vec::new(),
+                        runtime_dir: handshake.policy.runtime_dir.map(PathBuf::from),
+                    }),
                 }),
                 other => Err(KernelError::Protocol(format!(
                     "expected Status response, got {other:?}"

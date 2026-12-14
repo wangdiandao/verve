@@ -1,5 +1,8 @@
 //! Normalized host OS events and broadcast event bus.
 
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -23,11 +26,14 @@ pub enum OsEvent {
     HotkeyTriggered(HotkeyAction),
 }
 
-/// Broadcast bus for delivering [`OsEvent`] and deep-link URL notifications to subscribers.
+/// Broadcast bus for delivering [`OsEvent`], suspend notifications, and deep-link URL notifications
+/// to subscribers, plus an optional completion acknowledgement signal for OS session shutdown.
 #[derive(Debug, Clone)]
 pub struct OsEventBus {
     tx: broadcast::Sender<OsEvent>,
     deep_link_tx: broadcast::Sender<String>,
+    suspend_tx: broadcast::Sender<()>,
+    session_end_ack: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Default for OsEventBus {
@@ -42,7 +48,13 @@ impl OsEventBus {
         let cap = capacity.max(1);
         let (tx, _rx) = broadcast::channel(cap);
         let (deep_link_tx, _deep_rx) = broadcast::channel(cap);
-        Self { tx, deep_link_tx }
+        let (suspend_tx, _suspend_rx) = broadcast::channel(cap);
+        Self {
+            tx,
+            deep_link_tx,
+            suspend_tx,
+            session_end_ack: Arc::new((Mutex::new(false), Condvar::new())),
+        }
     }
 
     /// Emits `event` to all active subscribers and returns the number of notified receivers.
@@ -53,6 +65,49 @@ impl OsEventBus {
     /// Subscribes to future [`OsEvent`] notifications emitted on this bus.
     pub fn subscribe(&self) -> broadcast::Receiver<OsEvent> {
         self.tx.subscribe()
+    }
+
+    /// Emits a host power-suspend notification (e.g. Windows `PBT_APMSUSPEND` / S0ix entry)
+    /// without breaking exhaustive matches on [`OsEvent`].
+    pub fn emit_suspend(&self) -> usize {
+        self.suspend_tx.send(()).unwrap_or(0)
+    }
+
+    /// Subscribes to host power-suspend notifications emitted on this bus.
+    pub fn subscribe_suspend(&self) -> broadcast::Receiver<()> {
+        self.suspend_tx.subscribe()
+    }
+
+    /// Signals to the OS session-end handler (for example Windows `WM_ENDSESSION`) that urgent
+    /// shutdown cleanup (such as restoring WinINET system proxy settings) has completed so the
+    /// OS shutdown wait can finish immediately.
+    pub fn notify_session_end_complete(&self) {
+        let (lock, cv) = &*self.session_end_ack;
+        let mut completed = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *completed = true;
+        cv.notify_all();
+    }
+
+    /// Resets the session-end completion acknowledgement flag before emitting
+    /// [`OsEvent::SessionEnding`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn reset_session_end_ack(&self) {
+        let (lock, _) = &*self.session_end_ack;
+        let mut completed = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *completed = false;
+    }
+
+    /// Waits up to `timeout` for [`Self::notify_session_end_complete`] to be invoked.
+    ///
+    /// Returns `true` if acknowledged before `timeout`, or `false` if the wait timed out.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn wait_for_session_end_ack(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.session_end_ack;
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (completed, _) = cv
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .unwrap_or_else(|p| p.into_inner());
+        *completed
     }
 
     /// Emits a forwarded deep-link URL (for example `clash://install-config?...`) to subscribers.

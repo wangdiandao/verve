@@ -254,6 +254,7 @@ impl ProfileMetaSheet {
                     use_proxy,
                     user_agent,
                     timeout_secs,
+                    ..
                 } => (
                     true,
                     url.clone(),

@@ -127,13 +127,14 @@ fn shape(value: &Value) -> ValueShape {
 fn delta(before: &Value, after: &Value) -> Option<ItemDelta> {
     match (before, after) {
         (Value::Array(old), Value::Array(new)) => {
-            // Multiset comparison keyed by canonical JSON text: reordering is not a change.
+            // Multiset comparison keyed by canonical key-sorted JSON text: reordering list
+            // items or object keys inside list items is not reported as removed+added.
             let mut counts: HashMap<String, isize> = HashMap::new();
             for item in old {
-                *counts.entry(item.to_string()).or_default() += 1;
+                *counts.entry(canonical_json(item)).or_default() += 1;
             }
             for item in new {
-                *counts.entry(item.to_string()).or_default() -= 1;
+                *counts.entry(canonical_json(item)).or_default() -= 1;
             }
             let mut out = ItemDelta::default();
             for count in counts.into_values() {
@@ -154,6 +155,46 @@ fn delta(before: &Value, after: &Value) -> Option<ItemDelta> {
                 .count(),
         }),
         _ => None,
+    }
+}
+
+fn canonical_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            out.push('{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(encoded_key) = serde_json::to_string(k) {
+                    out.push_str(&encoded_key);
+                }
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        scalar => {
+            out.push_str(&scalar.to_string());
+        }
     }
 }
 

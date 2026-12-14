@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{App, AppContext, Entity, Global, QuitMode, TaskExt as _};
 use gpui_material::MaterialRoot;
@@ -144,6 +145,67 @@ fn spawn_backend(data_dir: &Path, os_events: OsEventBus) -> Result<BootBackend, 
     })
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn show_windows_fatal_error_box(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+
+    let wide_title: Vec<u16> = OsStr::new(title)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_message: Vec<u16> = OsStr::new(message)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide_message` and `wide_title` are valid NUL-terminated UTF-16 buffers that outlive
+    // the synchronous Win32 `MessageBoxW` call, and `hwnd` may be null for an unowned modal dialog.
+    unsafe {
+        let _ = MessageBoxW(
+            std::ptr::null_mut(),
+            wide_message.as_ptr(),
+            wide_title.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+fn format_fatal_startup_error(summary: &str, data_dir: &Path) -> String {
+    let logs_dir = data_dir.join("logs");
+    format!("{summary}\n\nLogs: {}", logs_dir.display())
+}
+
+fn report_fatal_startup_error(summary: &str, data_dir: &Path) {
+    let message = format_fatal_startup_error(summary, data_dir);
+    tracing::error!("{message}");
+    #[cfg(all(windows, not(debug_assertions)))]
+    show_windows_fatal_error_box("Verve", &message);
+}
+
+fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected fatal error".to_owned()
+    }
+}
+
 /// Launches the desktop Verve application with single-instance lock, Tokio core, GPUI shell, and tray.
 pub fn run_desktop_app() {
     let args: Vec<String> = std::env::args().collect();
@@ -181,8 +243,10 @@ pub fn run_desktop_app() {
         }
     };
 
-    // Only the primary instance offers (and acknowledges) crash records from previous runs.
-    let crash_notice = crate::crash::take_unreported_crash(&data_dir);
+    // Only the primary instance offers crash records from previous runs.
+    // Acknowledgement (`runtime/crash-notice.ack`) is deferred until the crash banner is actually
+    // rendered in an opened window (or dismissed) so `silent_start` never silently eats a crash.
+    let crash_notice = crate::crash::find_unreported_crash(&data_dir);
 
     let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -190,7 +254,10 @@ pub fn run_desktop_app() {
     {
         Ok(rt) => rt,
         Err(err) => {
-            tracing::error!(error = %err, "failed to build Tokio runtime; exiting");
+            report_fatal_startup_error(
+                &format!("Failed to initialize background runtime: {err}"),
+                &data_dir,
+            );
             return;
         }
     };
@@ -198,6 +265,7 @@ pub fn run_desktop_app() {
     let os_events = OsEventBus::default();
     let mut os_rx = os_events.subscribe();
     let mut deep_link_rx = os_events.subscribe_deep_links();
+    let session_ending_handled = Arc::new(AtomicBool::new(false));
 
     let mut power_net_monitor = match PowerNetMonitor::start(os_events.clone()) {
         Ok(monitor) => Some(monitor),
@@ -220,10 +288,9 @@ pub fn run_desktop_app() {
     let backend = match tokio_rt.block_on(async { spawn_backend(&data_dir, os_events.clone()) }) {
         Ok(backend) => backend,
         Err(err) => {
-            tracing::error!(
-                error = %err,
-                data_dir = %data_dir.display(),
-                "failed to initialize Verve backend coordinator; exiting"
+            report_fatal_startup_error(
+                &format!("Failed to initialize Verve backend: {err}"),
+                &data_dir,
             );
             if let Some(mut monitor) = power_net_monitor.take() {
                 monitor.shutdown();
@@ -241,185 +308,200 @@ pub fn run_desktop_app() {
     let tokio_handle = tokio_rt.handle().clone();
 
     let app_data_dir = data_dir.clone();
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx: &mut App| {
-            cx.set_global(AppDataDir(app_data_dir));
-            cx.set_global(PendingCrashNotice(crash_notice));
-            let initial_settings = snapshots.snapshot().settings.clone();
-            let syncable = initial_settings.syncable.clone();
-            let start_silently =
-                (cli_silent || initial_settings.local.silent_start) && initial_deep_link.is_none();
-            let initial_window_size = resolve_saved_window_size(&initial_settings.local);
-            crate::i18n::apply_locale(&syncable.locale);
-            init_ui_kit(
-                build_theme_from_settings_with_contrast(
-                    &initial_settings,
-                    cx.window_appearance(),
-                    gpui_material::system_contrast(),
-                ),
-                cx,
-            );
-            crate::i18n::sync_material_strings(cx);
-            verve_editor::init(cx);
-            crate::i18n::sync_editor_labels(cx);
-
-            let store = cx.new(|cx| UiStore::new(snapshots, telemetry, tokio_handle.clone(), cx));
-            let session_bus = bus.clone();
-            let session_tokio = tokio_handle.clone();
-            let commands = CommandDispatcher::new(bus, tokio_handle);
-
-            let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (tray_rich_tx, tray_rich_rx) = tokio::sync::mpsc::unbounded_channel();
-            let tray_backend = create_platform_tray_with_rich_actions(tray_tx, tray_rich_tx);
-
-            let open_store = store.clone();
-            let open_commands = commands.clone();
-            let open_window = Rc::new(move |cx: &mut App| {
-                // Re-sync against the current OS appearance and high-contrast preference when
-                // opening or reopening a window (e.g. after silent start or while hidden in tray).
-                let current_settings = open_store.read(cx).settings().clone();
-                let contrast = gpui_material::sync_system_contrast(cx);
-                apply_theme(
+    let session_os_events = os_events.clone();
+    let session_flag_for_app = Arc::clone(&session_ending_handled);
+    let gpui_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        gpui_platform::application()
+            .with_quit_mode(QuitMode::Explicit)
+            .run(move |cx: &mut App| {
+                cx.set_global(AppDataDir(app_data_dir));
+                cx.set_global(PendingCrashNotice(crash_notice));
+                let initial_settings = snapshots.snapshot().settings.clone();
+                let syncable = initial_settings.syncable.clone();
+                let start_silently = (cli_silent || initial_settings.local.silent_start)
+                    && initial_deep_link.is_none();
+                let initial_window_size = resolve_saved_window_size(&initial_settings.local);
+                crate::i18n::apply_locale(&syncable.locale);
+                init_ui_kit(
                     build_theme_from_settings_with_contrast(
-                        &current_settings,
+                        &initial_settings,
                         cx.window_appearance(),
-                        contrast,
+                        gpui_material::system_contrast(),
                     ),
                     cx,
                 );
-                let remembered = cx
-                    .try_global::<crate::shell::window::LastWindowSize>()
-                    .and_then(|g| g.0)
-                    .or(initial_window_size);
-                let opts = default_main_window_options_with_size(cx, remembered);
-                let store = open_store.clone();
-                let commands = open_commands.clone();
-                MaterialRoot::open_window(opts, cx, move |window, cx| {
-                    cx.new(|cx| AppShell::new(store, commands, window, cx))
-                })
-            });
+                crate::i18n::sync_material_strings(cx);
+                verve_editor::init(cx);
+                crate::i18n::sync_editor_labels(cx);
 
-            let tray = cx.new(|cx| {
-                TrayController::new_with_rich_actions(
-                    tray_backend,
-                    tray_rx,
-                    Some(tray_rich_rx),
-                    store,
-                    commands.clone(),
-                    open_window,
-                    None,
-                    cx,
-                )
-            });
-            cx.set_global(AppTray(tray.clone()));
-            let quit_tray = tray.downgrade();
-            cx.set_global(crate::shell::AppQuitHandler(Rc::new(move |cx| {
-                let _ = quit_tray.update(cx, |ctrl, cx| ctrl.quit_immediately(cx));
-            })));
+                let store = cx.new(|cx| UiStore::new(snapshots, telemetry, tokio_handle.clone(), cx));
+                let session_bus = bus.clone();
+                let session_tokio = tokio_handle.clone();
+                let commands = CommandDispatcher::new(bus, tokio_handle);
 
-            if start_silently {
-                tracing::info!("silent start active; staying resident in system tray");
-            } else {
-                let open_task = tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx));
-                cx.spawn(async move |_| {
-                    if let Err(err) = open_task.await {
-                        tracing::error!(error = %err, "failed to open initial AppShell window");
+                let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (tray_rich_tx, tray_rich_rx) = tokio::sync::mpsc::unbounded_channel();
+                let tray_backend = create_platform_tray_with_rich_actions(tray_tx, tray_rich_tx);
+
+                let open_store = store.clone();
+                let open_commands = commands.clone();
+                let open_window = Rc::new(move |cx: &mut App| {
+                    // Re-sync against the current OS appearance and high-contrast preference when
+                    // opening or reopening a window (e.g. after silent start or while hidden in tray).
+                    let current_settings = open_store.read(cx).settings().clone();
+                    let contrast = gpui_material::sync_system_contrast(cx);
+                    apply_theme(
+                        build_theme_from_settings_with_contrast(
+                            &current_settings,
+                            cx.window_appearance(),
+                            contrast,
+                        ),
+                        cx,
+                    );
+                    let remembered = cx
+                        .try_global::<crate::shell::window::LastWindowSize>()
+                        .and_then(|g| g.0)
+                        .or(initial_window_size);
+                    let opts = default_main_window_options_with_size(cx, remembered);
+                    let store = open_store.clone();
+                    let commands = open_commands.clone();
+                    MaterialRoot::open_window(opts, cx, move |window, cx| {
+                        cx.new(|cx| AppShell::new(store, commands, window, cx))
+                    })
+                });
+
+                let tray = cx.new(|cx| {
+                    TrayController::new_with_rich_actions(
+                        tray_backend,
+                        tray_rx,
+                        Some(tray_rich_rx),
+                        store,
+                        commands.clone(),
+                        open_window,
+                        None,
+                        cx,
+                    )
+                });
+                cx.set_global(AppTray(tray.clone()));
+                let quit_tray = tray.downgrade();
+                cx.set_global(crate::shell::AppQuitHandler(Rc::new(move |cx| {
+                    let _ = quit_tray.update(cx, |ctrl, cx| ctrl.quit_immediately(cx));
+                })));
+
+                if start_silently {
+                    tracing::info!("silent start active; staying resident in system tray");
+                } else {
+                    let open_task = tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx));
+                    cx.spawn(async move |_| {
+                        if let Err(err) = open_task.await {
+                            tracing::error!(error = %err, "failed to open initial AppShell window");
+                        }
+                    })
+                    .detach();
+                }
+
+                if let Some(url) = initial_deep_link {
+                    tracing::info!("processing cold-start clash:// deep-link import");
+                    commands.notify_info(rust_i18n::t!("profiles.importing_toast").into_owned());
+                    commands.import_deep_link(url);
+                }
+
+                let weak_tray = tray.downgrade();
+                cx.spawn(async move |cx| {
+                    loop {
+                        match os_rx.recv().await {
+                            Ok(OsEvent::ActivatePrimaryInstance) => {
+                                if weak_tray
+                                    .update(cx, |ctrl, cx| {
+                                        ctrl.show_or_focus_window(cx).detach_and_log_err(cx);
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow)) => {
+                                if weak_tray
+                                    .update(cx, |ctrl, cx| {
+                                        ctrl.handle_action(
+                                            verve_core::sys::TrayAction::ToggleWindow,
+                                            cx,
+                                        );
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(OsEvent::SessionEnding) => {
+                                if !session_flag_for_app.swap(true, Ordering::SeqCst) {
+                                    tracing::info!(
+                                        "OS session ending received; coordinating urgent sysproxy cleanup and quit"
+                                    );
+                                    let cleanup_bus = session_bus.clone();
+                                    let cleanup_task = session_tokio.spawn(async move {
+                                        // If the coordinator already handled `SessionEnding`, this
+                                        // returns promptly when the command channel closes; otherwise
+                                        // it performs the urgent cleanup once within 2s.
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_secs(2),
+                                            cleanup_bus.session_ending(),
+                                        )
+                                        .await;
+                                    });
+                                    let _ = cleanup_task.await;
+                                    session_os_events.notify_session_end_complete();
+                                    cx.update(|cx| cx.quit());
+                                }
+                                break;
+                            }
+                            Ok(
+                                OsEvent::HotkeyTriggered(_)
+                                | OsEvent::WakeUp
+                                | OsEvent::NetworkChanged,
+                            ) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "OS event broadcast lagged; continuing");
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
                     }
                 })
                 .detach();
-            }
 
-            if let Some(url) = initial_deep_link {
-                tracing::info!("processing cold-start clash:// deep-link import");
-                commands.notify_info(rust_i18n::t!("profiles.importing_toast").into_owned());
-                commands.import_deep_link(url);
-            }
-
-            let weak_tray = tray.downgrade();
-            cx.spawn(async move |cx| {
-                loop {
-                    match os_rx.recv().await {
-                        Ok(OsEvent::ActivatePrimaryInstance) => {
-                            if weak_tray
-                                .update(cx, |ctrl, cx| {
-                                    ctrl.show_or_focus_window(cx).detach_and_log_err(cx);
-                                })
-                                .is_err()
-                            {
-                                break;
+                let weak_tray_dl = tray.downgrade();
+                let dl_commands = commands.clone();
+                cx.spawn(async move |cx| {
+                    loop {
+                        match deep_link_rx.recv().await {
+                            Ok(url) => {
+                                if weak_tray_dl
+                                    .update(cx, |ctrl, cx| {
+                                        ctrl.show_or_focus_window(cx).detach_and_log_err(cx);
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                dl_commands.notify_info(
+                                    rust_i18n::t!("profiles.importing_toast").into_owned(),
+                                );
+                                dl_commands.import_deep_link(url);
                             }
-                        }
-                        Ok(OsEvent::HotkeyTriggered(HotkeyAction::ToggleWindow)) => {
-                            if weak_tray
-                                .update(cx, |ctrl, cx| {
-                                    ctrl.handle_action(
-                                        verve_core::sys::TrayAction::ToggleWindow,
-                                        cx,
-                                    );
-                                })
-                                .is_err()
-                            {
-                                break;
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(skipped, "deep-link broadcast lagged; continuing");
                             }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
-                        Ok(OsEvent::SessionEnding) => {
-                            tracing::info!(
-                                "OS session ending received; dispatching urgent sysproxy cleanup and kernel stop"
-                            );
-                            let cleanup_bus = session_bus.clone();
-                            let cleanup_task = session_tokio.spawn(async move {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
-                                    cleanup_bus.session_ending(),
-                                )
-                                .await;
-                            });
-                            let _ = cleanup_task.await;
-                            cx.update(|cx| cx.quit());
-                            break;
-                        }
-                        Ok(
-                            OsEvent::HotkeyTriggered(_) | OsEvent::WakeUp | OsEvent::NetworkChanged,
-                        ) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "OS event broadcast lagged; continuing");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                }
-            })
-            .detach();
+                })
+                .detach();
+            });
+    }));
 
-            let weak_tray_dl = tray.downgrade();
-            let dl_commands = commands.clone();
-            cx.spawn(async move |cx| {
-                loop {
-                    match deep_link_rx.recv().await {
-                        Ok(url) => {
-                            if weak_tray_dl
-                                .update(cx, |ctrl, cx| {
-                                    ctrl.show_or_focus_window(cx).detach_and_log_err(cx);
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                            dl_commands.notify_info(
-                                rust_i18n::t!("profiles.importing_toast").into_owned(),
-                            );
-                            dl_commands.import_deep_link(url);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(skipped, "deep-link broadcast lagged; continuing");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            })
-            .detach();
-        });
-
+    if session_ending_handled.load(Ordering::SeqCst) {
+        os_events.notify_session_end_complete();
+    }
     if let Some(mut monitor) = power_net_monitor.take() {
         monitor.shutdown();
     }
@@ -427,6 +509,14 @@ pub fn run_desktop_app() {
         tokio_rt.block_on(listener.shutdown());
     }
     (backend.shutdown_fn)(&tokio_rt);
+
+    if let Err(payload) = gpui_run {
+        let reason = extract_panic_message(payload.as_ref());
+        report_fatal_startup_error(
+            &format!("Verve failed to initialize graphics or encountered a fatal error: {reason}"),
+            &data_dir,
+        );
+    }
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde_yaml_ng::{Mapping, Value};
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use verve_config::{
     DnsConfig, HotkeysConfig, ProfileEntry, ProfileSource, SyncableConfig, TunConfig,
     normalize_hotkey_shortcut,
@@ -139,12 +139,13 @@ impl<'a> ReadContext<'a> {
 /// On-disk handle for a binary file extracted from a [`SourceReader`] (e.g. `database.sqlite`).
 ///
 /// For directory sources this points directly at the existing file (preserving SQLite `-wal`/`-shm`
-/// sidecars); for `.zip` archives it holds a [`NamedTempFile`] removed automatically on drop.
+/// sidecars); for `.zip` archives it holds a [`TempDir`] containing the extracted database plus
+/// any sibling `-wal`/`-shm` sidecars, removed automatically on drop.
 pub(super) enum ExtractedFile {
     /// Existing regular file inside a directory source.
     Existing(PathBuf),
-    /// Temporary file extracted from a `.zip` archive (cleaned up on drop).
-    Temp(NamedTempFile),
+    /// Temporary directory extracted from a `.zip` archive (cleaned up on drop).
+    TempDir { _dir: TempDir, path: PathBuf },
 }
 
 impl ExtractedFile {
@@ -152,7 +153,7 @@ impl ExtractedFile {
     pub(super) fn path(&self) -> &Path {
         match self {
             Self::Existing(path) => path.as_path(),
-            Self::Temp(tmp) => tmp.path(),
+            Self::TempDir { path, .. } => path.as_path(),
         }
     }
 }
@@ -242,6 +243,15 @@ impl SourceReader {
             {
                 entries.entry(norm).or_insert(idx);
             }
+        }
+        // Unwrap a single synthetic top-level directory (e.g. `backup/config.json`) unless it is
+        // already a known client content subfolder.
+        if let Some(prefix) = common_single_top_dir(&entries) {
+            let strip = format!("{prefix}/");
+            entries = entries
+                .into_iter()
+                .filter_map(|(k, v)| k.strip_prefix(&strip).map(|rest| (rest.to_owned(), v)))
+                .collect();
         }
         Ok(Self {
             root: path.to_path_buf(),
@@ -392,26 +402,29 @@ impl SourceReader {
                 let Some(&idx) = entries.get(&norm) else {
                     return Ok(None);
                 };
-                let entry = archive
-                    .by_index(idx)
-                    .map_err(|err| io::Error::other(err.to_string()))?;
-                if entry.size() > MAX_SQLITE_DB_BYTES {
-                    return Err(io::Error::other(format!(
-                        "file is larger than {} MiB",
-                        MAX_SQLITE_DB_BYTES >> 20
-                    )));
+                let dir = TempDir::new()?;
+                let base_name = norm.rsplit('/').next().unwrap_or(&norm);
+                let dest_path = dir.path().join(base_name);
+                extract_zip_entry_capped(archive, idx, &dest_path, MAX_SQLITE_DB_BYTES)?;
+
+                // Extract optional SQLite WAL/SHM sidecars alongside the database so uncommitted
+                // WAL frames in `.zip` backups are preserved when opened read-only.
+                for suffix in ["-wal", "-shm"] {
+                    let sidecar_rel = format!("{norm}{suffix}");
+                    if let Some(&sidecar_idx) = entries.get(&sidecar_rel) {
+                        let sidecar_dest = dir.path().join(format!("{base_name}{suffix}"));
+                        extract_zip_entry_capped(
+                            archive,
+                            sidecar_idx,
+                            &sidecar_dest,
+                            MAX_SQLITE_DB_BYTES,
+                        )?;
+                    }
                 }
-                let mut tmp = NamedTempFile::new()?;
-                let mut limited = entry.take(MAX_SQLITE_DB_BYTES + 1);
-                let copied = io::copy(&mut limited, tmp.as_file_mut())?;
-                if copied > MAX_SQLITE_DB_BYTES {
-                    return Err(io::Error::other(format!(
-                        "file is larger than {} MiB",
-                        MAX_SQLITE_DB_BYTES >> 20
-                    )));
-                }
-                tmp.as_file_mut().flush()?;
-                Ok(Some(ExtractedFile::Temp(tmp)))
+                Ok(Some(ExtractedFile::TempDir {
+                    _dir: dir,
+                    path: dest_path,
+                }))
             }
         }
     }
@@ -497,6 +510,57 @@ impl SourceReader {
 /// Checks whether `path` is a `.zip` backup archive matching `client`'s expected layout.
 pub(super) fn looks_like_client_zip(client: ImportClient, path: &Path) -> bool {
     SourceReader::open_zip(path).is_ok_and(|reader| reader.zip_matches_client(client))
+}
+
+fn common_single_top_dir(entries: &HashMap<String, usize>) -> Option<String> {
+    let mut shared: Option<&str> = None;
+    for path in entries.keys() {
+        let (first, rest) = path.split_once('/')?;
+        if first.is_empty() || rest.is_empty() {
+            return None;
+        }
+        match shared {
+            None => shared = Some(first),
+            Some(prev) if prev == first => {}
+            Some(_) => return None,
+        }
+    }
+    let top = shared?;
+    if matches!(
+        top,
+        "profiles" | "override" | "rules" | "providers" | "profilePatchs"
+    ) {
+        return None;
+    }
+    Some(top.to_owned())
+}
+
+fn extract_zip_entry_capped(
+    archive: &mut ZipArchive<File>,
+    idx: usize,
+    dest: &Path,
+    max_bytes: u64,
+) -> io::Result<()> {
+    let entry = archive
+        .by_index(idx)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    if entry.size() > max_bytes {
+        return Err(io::Error::other(format!(
+            "file is larger than {} MiB",
+            max_bytes >> 20
+        )));
+    }
+    let mut out = File::create(dest)?;
+    let mut limited = entry.take(max_bytes + 1);
+    let copied = io::copy(&mut limited, &mut out)?;
+    if copied > max_bytes {
+        let _ = std::fs::remove_file(dest);
+        return Err(io::Error::other(format!(
+            "file is larger than {} MiB",
+            max_bytes >> 20
+        )));
+    }
+    out.flush()
 }
 
 /// Validates a single relative file name (no separators, drive letters, or parent segments).
@@ -670,12 +734,57 @@ pub(super) fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-/// Opens a SQLite database in read-only mode (for example FlClash's `database.sqlite`).
+/// Opens a SQLite database in read-only mode (for example FlClash's `database.sqlite`), falling
+/// back to SQLite `immutable=1` URI mode when WAL/SHM creation fails on a read-only or locked
+/// directory.
 pub(super) fn open_readonly_sqlite(path: &Path) -> Result<rusqlite::Connection, rusqlite::Error> {
-    rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let first_err = match rusqlite::Connection::open_with_flags(path, flags) {
+        Ok(conn) => match conn.query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0)) {
+            Ok(_) => return Ok(conn),
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+
+    // Fallback: URI `?mode=ro&immutable=1` avoids creating `-shm` on read-only media or locked
+    // live WAL databases.
+    let uri = sqlite_immutable_ro_uri(path);
+    let uri_flags = flags | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    match rusqlite::Connection::open_with_flags(uri, uri_flags) {
+        Ok(conn) => {
+            if conn
+                .query_row("PRAGMA schema_version", [], |row| row.get::<_, i64>(0))
+                .is_ok()
+            {
+                return Ok(conn);
+            }
+            Err(first_err)
+        }
+        Err(_) => Err(first_err),
+    }
+}
+
+fn sqlite_immutable_ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    if !raw.starts_with('/') {
+        // Windows drive paths (`C:/...`) require a leading `/` in `file:///C:/...` URIs.
+        encoded.push_str("///");
+    }
+    for byte in raw.bytes() {
+        match byte {
+            b'?' => encoded.push_str("%3F"),
+            b'#' => encoded.push_str("%23"),
+            b'%' => encoded.push_str("%25"),
+            b' ' => encoded.push_str("%20"),
+            _ => encoded.push(byte as char),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
 }
 
 /// Compiles a bounded regular expression (for example Clash for Windows `reg:` parser matchers).
@@ -1060,6 +1169,7 @@ pub(super) fn apply_hotkey_bindings(
 
 #[cfg(test)]
 mod tests {
+    use tempfile::NamedTempFile;
     use zip::write::SimpleFileOptions;
 
     use super::*;

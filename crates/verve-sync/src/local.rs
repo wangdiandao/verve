@@ -1,10 +1,12 @@
 //! Local filesystem directory [`BackupBackend`] storing encrypted `.verve-backup`
 //! archives alongside `.meta.json` sidecar descriptors via atomic writes.
 
-use std::io::ErrorKind;
+use std::fmt::Write as _;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use sha2::{Digest, Sha256};
 use verve_config::{atomic_write_bytes, atomic_write_str};
 
 use crate::{BackupBackend, BackupMeta, SyncError, sha256_hex, validate_snapshot_id};
@@ -88,7 +90,7 @@ impl BackupBackend for LocalDirectoryBackend {
                 let meta = match meta {
                     Some(parsed) => parsed,
                     None => {
-                        let bytes = std::fs::read(&path)?;
+                        let (size_bytes, checksum_sha256) = stream_sha256_file(&path)?;
                         let modified_secs = entry
                             .metadata()
                             .ok()
@@ -99,8 +101,8 @@ impl BackupBackend for LocalDirectoryBackend {
                         BackupMeta {
                             id: id.to_owned(),
                             created_at_unix_secs: modified_secs,
-                            size_bytes: bytes.len() as u64,
-                            checksum_sha256: sha256_hex(&bytes),
+                            size_bytes,
+                            checksum_sha256,
                         }
                     }
                 };
@@ -190,4 +192,25 @@ impl BackupBackend for LocalDirectoryBackend {
         })
         .await
     }
+}
+
+fn stream_sha256_file(path: &Path) -> Result<(u64, String), SyncError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok((total, hex))
 }

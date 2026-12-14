@@ -89,6 +89,7 @@ pub const fn log_level_tag(level: LogLevel) -> &'static str {
         LogLevel::Info => "INFO",
         LogLevel::Warning => "WARN",
         LogLevel::Error => "ERROR",
+        LogLevel::Silent => "SILENT",
     }
 }
 
@@ -132,7 +133,9 @@ fn level_pill_colors(level: LogLevel, tokens: &ThemeTokens) -> (Hsla, Hsla) {
         LogLevel::Error => (tokens.error_container, tokens.on_error_container),
         LogLevel::Warning => (tokens.warning_container, tokens.on_warning_container),
         LogLevel::Info => (tokens.info_container, tokens.on_info_container),
-        LogLevel::Debug => (tokens.surface_container_high, tokens.on_surface_variant),
+        LogLevel::Debug | LogLevel::Silent => {
+            (tokens.surface_container_high, tokens.on_surface_variant)
+        }
     }
 }
 

@@ -232,6 +232,7 @@ impl ServiceIpcClient for FakeService {
                 last_exit_reason: self.last_exit_reason.lock().unwrap().clone(),
                 restart_count: 0,
                 staged_config_path: None,
+                policy: None,
             })
         })
     }

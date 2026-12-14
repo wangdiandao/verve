@@ -507,6 +507,7 @@ impl Render for WebDavConfigSheet {
         let tokens = theme_tokens(cx);
         let (
             webdav_enabled,
+            webdav_use_proxy,
             url_e,
             user_e,
             pass_e,
@@ -523,6 +524,7 @@ impl Render for WebDavConfigSheet {
             let inputs = v.maintenance.ensure_inputs(&settings, window, cx);
             (
                 settings.local.webdav.enabled,
+                settings.local.webdav.use_proxy,
                 inputs.webdav_url.clone(),
                 inputs.webdav_username.clone(),
                 inputs.webdav_password.clone(),
@@ -547,6 +549,20 @@ impl Render for WebDavConfigSheet {
             move |enabled, window, cx| {
                 enable_view.update(cx, |this, cx| {
                     this.toggle_webdav_enabled(enabled, window, cx);
+                });
+            },
+        );
+
+        let proxy_view = self.settings_view.clone();
+        let use_proxy_row = setting_switch_tile(
+            "settings-webdav-use-proxy",
+            rust_i18n::t!("settings.maintenance.webdav.use_proxy").into_owned(),
+            webdav_use_proxy,
+            false,
+            &tokens,
+            move |use_proxy, window, cx| {
+                proxy_view.update(cx, |this, cx| {
+                    this.toggle_webdav_use_proxy(use_proxy, window, cx);
                 });
             },
         );
@@ -656,6 +672,7 @@ impl Render for WebDavConfigSheet {
 
         let form_list = ListSection::segmented("settings-webdav-form-list")
             .item(enable_row)
+            .item(use_proxy_row)
             .item(setting_content_item(
                 "settings-webdav-url-row",
                 rust_i18n::t!("settings.maintenance.webdav.url_label").into_owned(),
@@ -1086,6 +1103,7 @@ impl SettingsView {
     fn collect_webdav_config_from_form(
         &mut self,
         enabled_override: Option<bool>,
+        use_proxy_override: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<WebDavConfig> {
@@ -1103,6 +1121,7 @@ impl SettingsView {
         };
 
         let enabled = enabled_override.unwrap_or(settings.local.webdav.enabled);
+        let use_proxy = use_proxy_override.unwrap_or(settings.local.webdav.use_proxy);
         let url_raw = url_e.read(cx).value().trim().to_owned();
         if (!url_raw.is_empty() || enabled) && validate_http_url(&url_raw).is_none() {
             self.maintenance.webdav_url_error =
@@ -1140,6 +1159,7 @@ impl SettingsView {
             remote_dir,
             backup_passphrase: phrase_e.read(cx).value().to_string(),
             auto_sync_interval_mins,
+            use_proxy,
         })
     }
 
@@ -1150,7 +1170,25 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(cfg) = self.collect_webdav_config_from_form(Some(enabled), window, cx) else {
+        let Some(cfg) = self.collect_webdav_config_from_form(Some(enabled), None, window, cx)
+        else {
+            return false;
+        };
+        self.maintenance.clear_dirty();
+        self.commands.update_webdav_settings(cfg);
+        cx.notify();
+        true
+    }
+
+    /// Toggles whether WebDAV backup requests route through Verve's local proxy.
+    pub fn toggle_webdav_use_proxy(
+        &mut self,
+        use_proxy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(cfg) = self.collect_webdav_config_from_form(None, Some(use_proxy), window, cx)
+        else {
             return false;
         };
         self.maintenance.clear_dirty();
@@ -1164,7 +1202,7 @@ impl SettingsView {
         if self.maintenance.webdav_saving {
             return false;
         }
-        let Some(cfg) = self.collect_webdav_config_from_form(None, window, cx) else {
+        let Some(cfg) = self.collect_webdav_config_from_form(None, None, window, cx) else {
             return false;
         };
         self.maintenance.clear_dirty();
@@ -1198,7 +1236,7 @@ impl SettingsView {
         if self.maintenance.webdav_testing {
             return false;
         }
-        let Some(cfg) = self.collect_webdav_config_from_form(None, window, cx) else {
+        let Some(cfg) = self.collect_webdav_config_from_form(None, None, window, cx) else {
             return false;
         };
         if cfg.url.is_empty() {
@@ -1246,7 +1284,7 @@ impl SettingsView {
         if self.maintenance.webdav_backing_up {
             return false;
         }
-        let Some(cfg) = self.collect_webdav_config_from_form(None, window, cx) else {
+        let Some(cfg) = self.collect_webdav_config_from_form(None, None, window, cx) else {
             return false;
         };
         let passphrase = cfg.backup_passphrase.clone();

@@ -51,11 +51,10 @@ pub(crate) fn normalize_pipe_name(pipe: &str) -> Result<String, KernelError> {
     }
 }
 
-/// Bounded retry backoff schedule (ms) for Windows Named Pipe transient errors
-/// (`ERROR_FILE_NOT_FOUND` while pipe listener recreates during reload/startup,
-/// and `ERROR_PIPE_BUSY` when all server pipe instances are momentarily occupied).
-#[cfg(windows)]
-const PIPE_TRANSIENT_BACKOFF_MS: [u64; 5] = [50, 75, 100, 125, 150];
+/// Bounded retry backoff schedule (ms) for transient local IPC connect errors during
+/// kernel startup/reload (`ERROR_FILE_NOT_FOUND` / `ERROR_PIPE_BUSY` on Windows Named Pipes,
+/// `ENOENT` / `ECONNREFUSED` / `EAGAIN` / `EINTR` on Unix Domain Sockets).
+const IPC_TRANSIENT_BACKOFF_MS: [u64; 5] = [50, 75, 100, 125, 150];
 
 #[cfg(windows)]
 fn is_transient_pipe_error(err: &std::io::Error) -> bool {
@@ -64,6 +63,17 @@ fn is_transient_pipe_error(err: &std::io::Error) -> bool {
         Some(code)
             if code == windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32
                 || code == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32
+    )
+}
+
+#[cfg(unix)]
+fn is_transient_unix_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
     )
 }
 
@@ -84,13 +94,13 @@ pub(crate) async fn connect_ipc(
                         Ok(client) => return Ok(client),
                         Err(err)
                             if is_transient_pipe_error(&err)
-                                && attempt < PIPE_TRANSIENT_BACKOFF_MS.len() =>
+                                && attempt < IPC_TRANSIENT_BACKOFF_MS.len() =>
                         {
                             let now = tokio::time::Instant::now();
                             if now >= deadline {
                                 return Err(KernelError::Timeout);
                             }
-                            let delay = Duration::from_millis(PIPE_TRANSIENT_BACKOFF_MS[attempt])
+                            let delay = Duration::from_millis(IPC_TRANSIENT_BACKOFF_MS[attempt])
                                 .min(deadline - now);
                             attempt += 1;
                             tracing::debug!(
@@ -121,13 +131,46 @@ pub(crate) async fn connect_ipc(
     {
         match endpoint {
             ControlEndpoint::UnixSocket(path) => {
-                match tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path)).await {
-                    Ok(Ok(stream)) => Ok(stream),
-                    Ok(Err(err)) => Err(KernelError::ControlEndpoint(format!(
-                        "failed to connect unix socket `{}`: {err}",
-                        path.display()
-                    ))),
-                    Err(_) => Err(KernelError::Timeout),
+                let deadline = tokio::time::Instant::now() + timeout;
+                let mut attempt = 0usize;
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(KernelError::Timeout);
+                    }
+                    let remaining = deadline - now;
+                    match tokio::time::timeout(remaining, tokio::net::UnixStream::connect(path))
+                        .await
+                    {
+                        Ok(Ok(stream)) => return Ok(stream),
+                        Ok(Err(err))
+                            if is_transient_unix_error(&err)
+                                && attempt < IPC_TRANSIENT_BACKOFF_MS.len() =>
+                        {
+                            let now_after = tokio::time::Instant::now();
+                            if now_after >= deadline {
+                                return Err(KernelError::Timeout);
+                            }
+                            let delay = Duration::from_millis(IPC_TRANSIENT_BACKOFF_MS[attempt])
+                                .min(deadline - now_after);
+                            attempt += 1;
+                            tracing::debug!(
+                                socket = %path.display(),
+                                attempt,
+                                error = %err,
+                                delay_ms = delay.as_millis(),
+                                "transient unix socket connect error; retrying"
+                            );
+                            tokio::time::sleep(delay).await;
+                        }
+                        Ok(Err(err)) => {
+                            return Err(KernelError::ControlEndpoint(format!(
+                                "failed to connect unix socket `{}`: {err}",
+                                path.display()
+                            )));
+                        }
+                        Err(_) => return Err(KernelError::Timeout),
+                    }
                 }
             }
             ControlEndpoint::NamedPipe(pipe) => Err(KernelError::ControlEndpoint(format!(
@@ -323,6 +366,30 @@ mod tests {
         .await
         .expect_err("unix socket must fail cleanly on windows");
         assert!(matches!(err, KernelError::ControlEndpoint(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_ipc_retries_transient_unix_socket_until_listener_appears() {
+        let sock_path =
+            std::env::temp_dir().join(format!("verve-uds-retry-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let endpoint = ControlEndpoint::UnixSocket(sock_path.clone());
+
+        let server_path = sock_path.clone();
+        let server_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let listener =
+                tokio::net::UnixListener::bind(&server_path).expect("bind delayed unix listener");
+            let (_stream, _) = listener.accept().await.expect("accept retried client");
+        });
+
+        let client = connect_ipc(&endpoint, Duration::from_secs(2))
+            .await
+            .expect("connect_ipc must recover from transient ENOENT");
+        drop(client);
+        server_task.await.expect("server task completed");
+        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[cfg(unix)]

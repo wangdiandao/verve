@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use verve_core::sys::{OsSystemProxyBackend, SystemProxyBackend, SystemProxyManager};
+
 /// File-name prefix of crash records inside the logs directory.
 pub const CRASH_FILE_PREFIX: &str = "crash-";
 
@@ -36,8 +38,9 @@ pub struct CrashNotice {
     pub count: usize,
 }
 
-/// Installs a panic hook writing a crash record into `logs_dir` before delegating to the
-/// previously installed hook (which prints to stderr).
+/// Installs a panic hook writing a crash record into `logs_dir` and performing best-effort
+/// synchronous OS system-proxy restoration before delegating to the previously installed hook
+/// (which prints to stderr).
 pub fn install_panic_hook(logs_dir: PathBuf) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -46,6 +49,53 @@ pub fn install_panic_hook(logs_dir: PathBuf) {
         }
         previous(info);
     }));
+}
+
+fn should_skip_panic_sysproxy_restore() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    std::env::var("VERVE_DRY_RUN_SYSPROXY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Performs best-effort synchronous OS system-proxy restoration using `backend` when a takeover
+/// marker exists in `<data_dir>/runtime`, catching any nested panic so crash reporting never
+/// aborts prematurely.
+pub fn restore_sysproxy_on_panic_with_backend<B: SystemProxyBackend>(
+    data_dir: &Path,
+    backend: B,
+) -> bool {
+    let runtime_dir = data_dir.join("runtime");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let manager = SystemProxyManager::with_backend(runtime_dir, backend);
+        manager.heal_if_crashed()
+    }));
+    match result {
+        Ok(Ok(restored)) => restored,
+        Ok(Err(err)) => {
+            tracing::error!(error = %err, "panic hook failed to restore OS system proxy");
+            false
+        }
+        Err(_) => {
+            tracing::error!("panic hook caught nested panic while restoring OS system proxy");
+            false
+        }
+    }
+}
+
+fn restore_sysproxy_on_panic(logs_dir: &Path) {
+    if should_skip_panic_sysproxy_restore() {
+        return;
+    }
+    let Some(data_dir) = logs_dir.parent() else {
+        return;
+    };
+    let restored = restore_sysproxy_on_panic_with_backend(data_dir, OsSystemProxyBackend);
+    if restored {
+        tracing::warn!("panic hook restored OS system proxy from takeover marker");
+    }
 }
 
 fn record_panic(logs_dir: &Path, info: &PanicHookInfo<'_>) {
@@ -72,6 +122,9 @@ fn record_panic(logs_dir: &Path, info: &PanicHookInfo<'_>) {
             "panicked at {location}: {message} (crash record could not be written)"
         ),
     }
+    // Best-effort synchronous OS system-proxy restoration so an unexpected panic never strands
+    // the user offline pointing at a dead local proxy port.
+    restore_sysproxy_on_panic(logs_dir);
 }
 
 /// Formats the crash record body.
@@ -138,9 +191,13 @@ pub fn crash_records(logs_dir: &Path) -> Vec<PathBuf> {
     records
 }
 
-/// Returns crash records newer than the acknowledged one in `data_dir` and acknowledges them, so
-/// the notice is offered once per crash.
-pub fn take_unreported_crash(data_dir: &Path) -> Option<CrashNotice> {
+/// Returns crash records newer than the acknowledged one in `data_dir` without writing the
+/// acknowledgement file yet.
+///
+/// Call [`acknowledge_crash_notice`] once the notice is actually presented to the user (or
+/// explicitly dismissed) so silent tray startups never swallow crash notices unseen.
+#[must_use]
+pub fn find_unreported_crash(data_dir: &Path) -> Option<CrashNotice> {
     let logs_dir = data_dir.join("logs");
     let ack_path = data_dir.join("runtime").join(ACK_FILE);
     let acknowledged = std::fs::read_to_string(&ack_path)
@@ -156,15 +213,6 @@ pub fn take_unreported_crash(data_dir: &Path) -> Option<CrashNotice> {
         })
         .collect();
     let latest = unreported.first()?.clone();
-    let latest_name = latest.file_name()?.to_string_lossy().into_owned();
-
-    let ack_written = ack_path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&ack_path, latest_name.as_bytes()));
-    if let Err(err) = ack_written {
-        tracing::warn!(error = %err, "failed to acknowledge crash record");
-    }
     tracing::warn!(
         count = unreported.len(),
         latest = %latest.display(),
@@ -175,6 +223,29 @@ pub fn take_unreported_crash(data_dir: &Path) -> Option<CrashNotice> {
         latest,
         count: unreported.len(),
     })
+}
+
+/// Persists `runtime/crash-notice.ack` for `notice` so the same crash records are not offered
+/// again on subsequent launches.
+pub fn acknowledge_crash_notice(data_dir: &Path, notice: &CrashNotice) -> std::io::Result<()> {
+    let Some(latest_name) = notice.latest.file_name().map(|n| n.to_string_lossy()) else {
+        return Ok(());
+    };
+    let ack_path = data_dir.join("runtime").join(ACK_FILE);
+    if let Some(parent) = ack_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&ack_path, latest_name.as_bytes())
+}
+
+/// Returns crash records newer than the acknowledged one in `data_dir` and acknowledges them, so
+/// the notice is offered once per crash.
+pub fn take_unreported_crash(data_dir: &Path) -> Option<CrashNotice> {
+    let notice = find_unreported_crash(data_dir)?;
+    if let Err(err) = acknowledge_crash_notice(data_dir, &notice) {
+        tracing::warn!(error = %err, "failed to acknowledge crash record");
+    }
+    Some(notice)
 }
 
 /// Formats a UTC timestamp as `YYYY{d}MM{d}DD{sep}hh{t}mm{t}ss{suffix}`.
@@ -284,5 +355,48 @@ mod tests {
         let data = tempfile::tempdir().expect("tempdir");
         assert_eq!(take_unreported_crash(data.path()), None);
         assert!(!data.path().join("runtime").join(ACK_FILE).exists());
+    }
+
+    #[test]
+    fn find_unreported_crash_defers_ack_until_acknowledged() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let logs = data.path().join("logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+        std::fs::write(logs.join("crash-20261205-100000.log"), "panic\n").expect("write");
+
+        // Simulates silent_start launch: reading unreported crashes must NOT write .ack yet.
+        let first = find_unreported_crash(data.path()).expect("unreported crash");
+        assert!(!data.path().join("runtime").join(ACK_FILE).exists());
+        let second = find_unreported_crash(data.path()).expect("still unreported");
+        assert_eq!(first, second);
+
+        // Once shown or dismissed, acknowledge writes .ack and suppresses future notices.
+        acknowledge_crash_notice(data.path(), &first).expect("acknowledge");
+        assert!(data.path().join("runtime").join(ACK_FILE).exists());
+        assert_eq!(find_unreported_crash(data.path()), None);
+    }
+
+    #[test]
+    fn restore_sysproxy_on_panic_heals_live_takeover_marker() {
+        use verve_core::sys::{InMemorySystemProxyBackend, SystemProxySnapshot};
+
+        let data = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = data.path().join("runtime");
+        let original = SystemProxySnapshot {
+            enable: false,
+            host: String::new(),
+            port: 0,
+            bypass: String::new(),
+        };
+        let backend = InMemorySystemProxyBackend::new(original.clone());
+        let mgr = SystemProxyManager::with_backend(&runtime_dir, backend.clone());
+        mgr.enable("127.0.0.1", 7897, &["localhost".into()])
+            .expect("enable takeover");
+        assert!(backend.snapshot().enable);
+
+        let restored = restore_sysproxy_on_panic_with_backend(data.path(), backend.clone());
+        assert!(restored);
+        assert_eq!(backend.snapshot(), original);
+        assert!(!mgr.marker_path().exists());
     }
 }

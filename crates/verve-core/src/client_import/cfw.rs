@@ -495,6 +495,7 @@ fn plan_profiles(
                 use_proxy: use_proxy_default,
                 user_agent,
                 timeout_secs: None,
+                accept_invalid_certs: false,
             },
             None => ProfileSource::Local,
         };
@@ -691,7 +692,8 @@ fn plan_mixin(
         notes.push(ClientImportNote::PartialMapping {
             detail: "Clash for Windows YAML Mixin performs shallow top-level replacement whereas \
                      Verve Global Merge deep-merges nested mappings (and CFW's GUI Mixin switch \
-                     is stored in Chromium LevelDB); verify Global Merge after import"
+                     is stored in Chromium LevelDB); Global Merge was imported disabled so you can \
+                     review and enable it safely"
                 .into(),
         });
     }

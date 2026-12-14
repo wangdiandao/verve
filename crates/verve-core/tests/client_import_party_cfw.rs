@@ -392,6 +392,7 @@ async fn clash_party_plan_and_apply_covers_overrides_rules_age_and_settings() {
             use_proxy: true,
             user_agent: Some("clash-party/1.5".into()),
             timeout_secs: Some(45),
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(
@@ -447,6 +448,7 @@ async fn clash_party_plan_and_apply_covers_overrides_rules_age_and_settings() {
             use_proxy: false,
             user_agent: None,
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
 
@@ -719,6 +721,7 @@ hosts:
             use_proxy: false,
             user_agent: Some("sparkle-client/1.0".into()),
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
 
@@ -935,6 +938,7 @@ async fn cfw_plan_and_apply_handles_yaml_mixin_parsers_diff3_and_leveldb_tun_not
             use_proxy: true,
             user_agent: Some("CFW-Custom-UA".into()),
             timeout_secs: None,
+            accept_invalid_certs: false,
         }
     );
     assert_eq!(
@@ -1056,7 +1060,12 @@ async fn cfw_plan_and_apply_handles_yaml_mixin_parsers_diff3_and_leveldb_tun_not
     let settings = handle.snapshot().settings.syncable.clone();
     assert_eq!(settings.profiles.len(), 3);
     assert_eq!(settings.mixed_port, port);
-    assert!(settings.global_merge_enabled && !settings.global_script_enabled);
+    assert!(!settings.global_merge_enabled && !settings.global_script_enabled);
+    let saved_global_merge = bus
+        .read_override_content(OverrideTarget::GlobalMerge)
+        .await
+        .unwrap();
+    assert!(saved_global_merge.contains("store-selected: true"));
     assert!(settings.dns.enabled);
     assert_eq!(settings.locale, "zh-CN");
     assert_eq!(settings.theme_mode, "dark");

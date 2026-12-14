@@ -370,6 +370,7 @@ fn golden_0_0_1_v0_settings_and_local_migrate_with_atomic_backup_and_idempotency
             use_proxy: false,
             user_agent: None,
             timeout_secs: None,
+            accept_invalid_certs: false,
         } if url == "https://example.org/v001.yaml"
     ));
 
@@ -447,6 +448,7 @@ fn golden_0_0_3_0_0_4_0_0_5_and_0_0_6_configs_load_losslessly_and_round_trip() {
             use_proxy: true,
             user_agent: Some(ua),
             timeout_secs: Some(25),
+            accept_invalid_certs: false,
         } if url == "https://example.com/sub-004.yaml" && ua == "Verve/0.0.4"
     ));
     let rt_004 = SyncableConfig::from_toml_str(&cfg_004.to_toml_string().unwrap()).unwrap();

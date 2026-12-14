@@ -23,7 +23,9 @@ pub use external_controller::{
     MIN_EXTERNAL_CONTROLLER_SECRET_LEN, generate_controller_secret,
 };
 pub use hotkeys::{HotkeysConfig, normalize_hotkey_shortcut};
-pub use tun::{DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU, MIN_TUN_MTU, TunConfig};
+pub use tun::{
+    DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU, MIN_TUN_MTU, TunConfig, validate_tun_interface_name,
+};
 
 /// Origin metadata for an imported or local proxy profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +49,9 @@ pub enum ProfileSource {
         /// Optional custom HTTP timeout in seconds (`1..=300`) for subscription fetches.
         #[serde(default)]
         timeout_secs: Option<u64>,
+        /// Whether TLS certificate verification errors should be ignored for this subscription.
+        #[serde(default)]
+        accept_invalid_certs: bool,
     },
 }
 
@@ -393,6 +398,65 @@ impl SyncableConfig {
         }
         self.hotkeys.normalize_and_validate()?;
         self.external_controller.normalize_and_validate()?;
+        if self.external_controller.enabled
+            && let Ok(addr) = self
+                .external_controller
+                .listen_addr
+                .parse::<std::net::SocketAddr>()
+            && addr.port() == self.mixed_port
+        {
+            return Err(ConfigError::InvalidField {
+                field: "external_controller.listen_addr",
+                value: self.external_controller.listen_addr.clone(),
+                reason: format!(
+                    "external controller port {} conflicts with mixed_port",
+                    self.mixed_port
+                ),
+            });
+        }
+
+        let mut normalized_quick_rules = Vec::with_capacity(self.quick_rules.len());
+        for raw_rule in &self.quick_rules {
+            let trimmed = raw_rule.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::InvalidField {
+                    field: "quick_rules",
+                    value: raw_rule.clone(),
+                    reason: "quick rule must not be empty".into(),
+                });
+            }
+            if trimmed.contains(['\r', '\n']) {
+                return Err(ConfigError::InvalidField {
+                    field: "quick_rules",
+                    value: raw_rule.clone(),
+                    reason: "quick rule must be a single line".into(),
+                });
+            }
+            let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+            if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+                return Err(ConfigError::InvalidField {
+                    field: "quick_rules",
+                    value: raw_rule.clone(),
+                    reason: "quick rule must contain at least 2 non-empty comma-separated parts"
+                        .into(),
+                });
+            }
+            let rule_type = parts[0].to_ascii_uppercase();
+            if matches!(rule_type.as_str(), "MATCH" | "FINAL") {
+                return Err(ConfigError::InvalidField {
+                    field: "quick_rules",
+                    value: raw_rule.clone(),
+                    reason: "MATCH/FINAL rules are not allowed in quick_rules because they short-circuit all subsequent rules".into(),
+                });
+            }
+            let mut rebuilt = Vec::with_capacity(parts.len());
+            rebuilt.push(rule_type);
+            for part in &parts[1..] {
+                rebuilt.push((*part).to_owned());
+            }
+            normalized_quick_rules.push(rebuilt.join(","));
+        }
+        self.quick_rules = normalized_quick_rules;
 
         let mut cleaned_web_urls = BTreeMap::new();
         for (id, raw_url) in &self.profile_web_page_urls {
@@ -412,12 +476,22 @@ impl SyncableConfig {
         }
         self.profile_web_page_urls = cleaned_web_urls;
 
+        let mut seen_profile_ids = HashSet::with_capacity(self.profiles.len());
+        let mut seen_profile_files = HashSet::with_capacity(self.profiles.len());
         for profile in &mut self.profiles {
-            if profile.id.trim().is_empty() {
+            let trimmed_id = profile.id.trim();
+            if trimmed_id.is_empty() {
                 return Err(ConfigError::InvalidField {
                     field: "profiles.id",
                     value: profile.id.clone(),
                     reason: "profile id must not be empty".into(),
+                });
+            }
+            if !seen_profile_ids.insert(trimmed_id.to_owned()) {
+                return Err(ConfigError::InvalidField {
+                    field: "profiles.id",
+                    value: profile.id.clone(),
+                    reason: "duplicate profile id".into(),
                 });
             }
             if profile.name.trim().is_empty() {
@@ -428,6 +502,13 @@ impl SyncableConfig {
                 });
             }
             validate_safe_file_name("profiles.file_name", &profile.file_name)?;
+            if !seen_profile_files.insert(profile.file_name.to_ascii_lowercase()) {
+                return Err(ConfigError::InvalidField {
+                    field: "profiles.file_name",
+                    value: profile.file_name.clone(),
+                    reason: "duplicate profile file_name".into(),
+                });
+            }
             if let Some(merge_file) = &profile.merge_file_name {
                 validate_safe_file_name("profiles.merge_file_name", merge_file)?;
             }

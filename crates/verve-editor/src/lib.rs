@@ -25,7 +25,10 @@ pub use completion::MihomoCompletionProvider;
 pub use diagnostics::{
     EditorDiagnostic, EditorDiagnosticSeverity, apply_diagnostics, clear_diagnostics, jump_to_line,
 };
-pub use editor::{A11Y_VALUE_EXPOSE_MAX_BYTES, CodeEditor, create_editor_state, set_soft_wrap};
+pub use editor::{
+    A11Y_VALUE_EXPOSE_MAX_BYTES, CodeEditor, EditorStateExt, create_editor_state,
+    editor_equals_str, editor_is_dirty, editor_is_large_document, set_soft_wrap,
+};
 pub use gpui_base::input::{EditorState, InputEvent};
 pub use gutter::GutterStyle;
 pub use highlighter::{

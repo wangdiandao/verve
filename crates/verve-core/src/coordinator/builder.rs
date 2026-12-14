@@ -862,8 +862,32 @@ pub(super) fn default_auto_launch_backend(
     }
     let exe = std::env::current_exe().map_err(|err| CoreError::Sys(SysError::Io(err)))?;
     let args: &[&str] = if silent_start { &["--silent"] } else { &[] };
-    let backend = OsAutoLaunchBackend::new("Verve", &exe, args)?;
+    // Keep debug (`cargo run`) builds separate from installed release builds so development
+    // sessions never overwrite `HKCU\Run\Verve`.
+    let app_name = if verve_config::is_dev_build() {
+        verve_config::DEV_APP_NAME
+    } else {
+        verve_config::APP_NAME
+    };
+    let backend = OsAutoLaunchBackend::new(app_name, &exe, args)?;
     Ok(Arc::new(backend))
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedAutoLaunchBackend(pub(crate) Arc<dyn AutoLaunchBackend>);
+
+impl AutoLaunchBackend for SharedAutoLaunchBackend {
+    fn is_enabled(&self) -> Result<bool, SysError> {
+        self.0.is_enabled()
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<(), SysError> {
+        self.0.set_enabled(enabled)
+    }
+
+    fn is_disabled_by_os(&self) -> Result<bool, SysError> {
+        self.0.is_disabled_by_os()
+    }
 }
 
 /// Loads `settings.toml` and `local.toml` for startup, recovering from corrupt files and

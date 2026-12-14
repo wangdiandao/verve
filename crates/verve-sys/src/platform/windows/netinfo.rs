@@ -169,10 +169,18 @@ pub(crate) fn flush_dns_cache() -> Result<(), crate::SysError> {
     );
 
     use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-    let status = Command::new("ipconfig")
+    let ipconfig_path = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("ipconfig.exe");
+
+    let status = Command::new(ipconfig_path)
         .arg("/flushdns")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())

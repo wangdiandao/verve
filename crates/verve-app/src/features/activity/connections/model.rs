@@ -129,10 +129,21 @@ impl SortDirection {
     }
 }
 
+/// Returns `true` for IP/Geo rule types that should include `,no-resolve` so prepended quick
+/// rules do not trigger premature local DNS resolution for domain traffic.
+#[must_use]
+pub fn rule_type_needs_no_resolve(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_uppercase().as_str(),
+        "IP-CIDR" | "IP-CIDR6" | "GEOIP"
+    )
+}
+
 /// Pre-computed declarative quick-rule match candidate derived from a [`ConnectionInfo`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickRuleCandidate {
-    /// Mihomo rule matcher keyword (e.g. `"DOMAIN"`, `"DOMAIN-SUFFIX"`, `"PROCESS-NAME"`, `"IP-CIDR"`).
+    /// Mihomo rule matcher keyword (e.g. `"DOMAIN"`, `"DOMAIN-SUFFIX"`, `"PROCESS-NAME"`,
+    /// `"PROCESS-PATH"`, `"IP-CIDR"`, `"IP-CIDR6"`).
     pub kind: String,
     /// Matcher payload (e.g. `"api.github.com"`, `"github.com"`, `"chrome.exe"`, `"1.1.1.1/32"`).
     pub payload: String,
@@ -140,8 +151,16 @@ pub struct QuickRuleCandidate {
 
 impl QuickRuleCandidate {
     /// Formats this candidate into a complete Mihomo rule line targeting `policy`.
+    ///
+    /// Automatically appends `,no-resolve` for `IP-CIDR`, `IP-CIDR6`, and `GEOIP` candidates so
+    /// prepended quick rules never force premature local DNS resolution.
     pub fn format_rule(&self, policy: &str) -> String {
-        format!("{},{},{}", self.kind, self.payload, policy.trim())
+        let policy = policy.trim();
+        if rule_type_needs_no_resolve(&self.kind) {
+            format!("{},{},{},no-resolve", self.kind, self.payload, policy)
+        } else {
+            format!("{},{},{}", self.kind, self.payload, policy)
+        }
     }
 }
 
@@ -227,11 +246,15 @@ pub fn extract_domain_suffix(host: &str) -> Option<String> {
 }
 
 /// Pre-computes ordered declarative quick-rule candidates (`DOMAIN`, `DOMAIN-SUFFIX`,
-/// `PROCESS-NAME`, and `IP-CIDR`) from `conn`.
+/// `PROCESS-NAME`, `PROCESS-PATH`, and `IP-CIDR` / `IP-CIDR6`) from `conn`.
 pub fn build_quick_rule_candidates(conn: &ConnectionInfo) -> Vec<QuickRuleCandidate> {
     let mut candidates = Vec::new();
     let mut push_unique = |kind: &str, payload: String| {
-        if payload.is_empty() || payload.contains(',') || payload.contains(['\r', '\n']) {
+        let allow_comma = kind.eq_ignore_ascii_case("PROCESS-PATH");
+        if payload.is_empty()
+            || payload.contains(['\r', '\n'])
+            || (!allow_comma && payload.contains(','))
+        {
             return;
         }
         let exists = candidates.iter().any(|c: &QuickRuleCandidate| {
@@ -267,47 +290,111 @@ pub fn build_quick_rule_candidates(conn: &ConnectionInfo) -> Vec<QuickRuleCandid
         push_unique("PROCESS-NAME", process.to_owned());
     }
 
+    let process_path = conn.process_path.trim();
+    if !process_path.is_empty() {
+        push_unique("PROCESS-PATH", process_path.to_owned());
+    }
+
     let dest_ip = conn
         .destination_ip
         .as_deref()
         .and_then(parse_ip_candidate)
         .or_else(|| parse_ip_candidate(primary_host));
     if let Some(ip) = dest_ip {
-        let cidr = match ip {
-            IpAddr::V4(v4) => format!("{v4}/32"),
-            IpAddr::V6(v6) => format!("{v6}/128"),
+        let (kind, cidr) = match ip {
+            IpAddr::V4(v4) => ("IP-CIDR", format!("{v4}/32")),
+            IpAddr::V6(v6) => ("IP-CIDR6", format!("{v6}/128")),
         };
-        push_unique("IP-CIDR", cidr);
+        push_unique(kind, cidr);
     }
 
     candidates
 }
 
-pub(crate) fn connection_matches(
+/// Pre-tokenized multi-term connection search query.
+pub(crate) struct PreparedConnectionQuery<'a> {
+    tokens: Vec<(&'a str, Option<String>)>,
+}
+
+impl<'a> PreparedConnectionQuery<'a> {
+    pub(crate) fn new(query: &'a str) -> Self {
+        let tokens = query
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(prepare_search_needle)
+            .collect();
+        Self { tokens }
+    }
+}
+
+fn port_matches_token(port: u16, needle: &str) -> bool {
+    let mut buf = [0u8; 5];
+    let mut n = port;
+    let mut len = 0usize;
+    if n == 0 {
+        buf[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            buf[len] = b'0' + (n % 10) as u8;
+            n /= 10;
+            len += 1;
+        }
+        buf[..len].reverse();
+    }
+    let port_str = std::str::from_utf8(&buf[..len]).unwrap_or("");
+    port_str.contains(needle)
+}
+
+fn connection_matches_token(
     conn: &ConnectionInfo,
-    protocol: ProtocolFilter,
     needle: &str,
     needle_lower: Option<&str>,
 ) -> bool {
-    if !protocol.matches(&conn.network) {
-        return false;
-    }
-    if needle.is_empty() {
-        return true;
-    }
     contains_ignore_case(&conn.host, needle, needle_lower)
         || contains_ignore_case(&conn.sniff_host, needle, needle_lower)
         || conn
             .destination_ip
             .as_deref()
             .is_some_and(|ip| contains_ignore_case(ip, needle, needle_lower))
+        || conn
+            .destination_port
+            .is_some_and(|port| port_matches_token(port, needle))
+        || contains_ignore_case(&conn.source_ip, needle, needle_lower)
+        || contains_ignore_case(&conn.source_port, needle, needle_lower)
         || contains_ignore_case(&conn.process, needle, needle_lower)
+        || contains_ignore_case(&conn.process_path, needle, needle_lower)
+        || contains_ignore_case(&conn.conn_type, needle, needle_lower)
         || contains_ignore_case(&conn.rule, needle, needle_lower)
         || contains_ignore_case(&conn.rule_payload, needle, needle_lower)
         || conn
             .chains
             .iter()
             .any(|c| contains_ignore_case(c, needle, needle_lower))
+}
+
+pub(crate) fn connection_matches_prepared(
+    conn: &ConnectionInfo,
+    protocol: ProtocolFilter,
+    query: &PreparedConnectionQuery<'_>,
+) -> bool {
+    if !protocol.matches(&conn.network) {
+        return false;
+    }
+    query.tokens.iter().all(|(needle, needle_lower)| {
+        connection_matches_token(conn, needle, needle_lower.as_deref())
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn connection_matches(
+    conn: &ConnectionInfo,
+    protocol: ProtocolFilter,
+    needle: &str,
+    _needle_lower: Option<&str>,
+) -> bool {
+    let prepared = PreparedConnectionQuery::new(needle);
+    connection_matches_prepared(conn, protocol, &prepared)
 }
 
 pub(crate) fn compare_active_connections(
@@ -380,8 +467,8 @@ pub(crate) fn compare_closed_connections(
         .then_with(|| a.info.id.cmp(&b.info.id))
 }
 
-/// Filters `connections` by protocol and case-insensitive substring query, then sorts by
-/// `(sort_column, sort_direction)` with deterministic tie-breaking by connection `id`.
+/// Filters `connections` by protocol and case-insensitive whitespace-tokenized query, then sorts
+/// by `(sort_column, sort_direction)` with deterministic tie-breaking by connection `id`.
 pub fn filter_and_sort_connections(
     connections: &[ConnectionInfo],
     query: &str,
@@ -390,12 +477,11 @@ pub fn filter_and_sort_connections(
     sort_direction: SortDirection,
     _now_unix_ms: u64,
 ) -> Vec<ConnectionInfo> {
-    let (needle, needle_lower) = prepare_search_needle(query);
-    let needle_lower = needle_lower.as_deref();
+    let prepared = PreparedConnectionQuery::new(query);
 
     let mut filtered: Vec<ConnectionInfo> = connections
         .iter()
-        .filter(|conn| connection_matches(conn, protocol, needle, needle_lower))
+        .filter(|conn| connection_matches_prepared(conn, protocol, &prepared))
         .cloned()
         .collect();
 
@@ -514,6 +600,17 @@ mod tests {
             candidates[1].format_rule("Proxy"),
             "DOMAIN-SUFFIX,github.com,Proxy"
         );
+        assert_eq!(
+            candidates[3].format_rule("Proxy"),
+            "IP-CIDR,140.82.121.4/32,Proxy,no-resolve"
+        );
+
+        let mut path_conn = conn.clone();
+        path_conn.process_path = r"C:\Users\Doe, John\chrome.exe".into();
+        let path_candidates = build_quick_rule_candidates(&path_conn);
+        assert!(path_candidates.iter().any(|c| {
+            c.kind == "PROCESS-PATH" && c.payload == r"C:\Users\Doe, John\chrome.exe"
+        }));
 
         let v6_conn = sample_conn(
             "2",
@@ -528,12 +625,17 @@ mod tests {
             0,
             1_000,
         );
+        let v6_candidates = build_quick_rule_candidates(&v6_conn);
         assert_eq!(
-            build_quick_rule_candidates(&v6_conn),
+            v6_candidates,
             vec![QuickRuleCandidate {
-                kind: "IP-CIDR".into(),
+                kind: "IP-CIDR6".into(),
                 payload: "2606:4700:4700::1111/128".into(),
             }]
+        );
+        assert_eq!(
+            v6_candidates[0].format_rule("DIRECT"),
+            "IP-CIDR6,2606:4700:4700::1111/128,DIRECT,no-resolve"
         );
     }
 
@@ -666,5 +768,66 @@ mod tests {
             by_dur.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             vec!["c2", "c3", "c1"]
         );
+    }
+
+    #[test]
+    fn connection_matches_extended_fields_and_multi_term_queries() {
+        let mut conn = sample_conn(
+            "c-ext",
+            "api.github.com",
+            "",
+            Some("140.82.121.4"),
+            "code.exe",
+            "tcp",
+            100,
+            50,
+            1_000,
+            500,
+            1_000,
+        );
+        conn.process_path = r"C:\Program Files\VSCode\code.exe".into();
+        conn.source_ip = "192.168.1.50".into();
+        conn.source_port = "61234".into();
+        conn.destination_port = Some(8443);
+        conn.conn_type = "SOCKS5".into();
+
+        assert!(connection_matches(
+            &conn,
+            ProtocolFilter::All,
+            "vscode",
+            None
+        ));
+        assert!(connection_matches(
+            &conn,
+            ProtocolFilter::All,
+            "192.168.1.50",
+            None
+        ));
+        assert!(connection_matches(
+            &conn,
+            ProtocolFilter::All,
+            "61234",
+            None
+        ));
+        assert!(connection_matches(&conn, ProtocolFilter::All, "8443", None));
+        assert!(connection_matches(
+            &conn,
+            ProtocolFilter::All,
+            "socks5",
+            None
+        ));
+        // Multi-term whitespace-tokenized query (all tokens must match).
+        assert!(connection_matches(
+            &conn,
+            ProtocolFilter::Tcp,
+            "vscode 8443 socks5",
+            None
+        ));
+        assert!(!connection_matches(
+            &conn,
+            ProtocolFilter::Tcp,
+            "vscode 9999",
+            None
+        ));
     }
 }

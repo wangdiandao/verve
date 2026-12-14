@@ -10,14 +10,16 @@ pub mod providers_sheet;
 mod scroll_tests;
 
 pub use model::{
-    ArrangedGroup, GLOBAL_PROXY_GROUP, ProxyLayoutKey, ProxyListLayout, ProxyListRow,
-    ProxySortMode, build_proxy_list_layout, compute_grid_columns, filter_group_members,
-    is_group_fixed, is_group_selectable, proxy_layout_key, proxy_topology_fingerprint,
-    select_primary_selector_group, sort_group_members, visible_groups_for_mode,
+    ArrangedGroup, GLOBAL_PROXY_GROUP, GlobalModeSafetyIssue, ProxyLayoutKey, ProxyListLayout,
+    ProxyListRow, ProxySortMode, build_proxy_list_layout, compute_grid_columns,
+    filter_group_members, global_mode_safety_issue, is_builtin_proxy, is_group_clickable,
+    is_group_fixed, is_group_pinnable, is_group_selectable, proxy_layout_key,
+    proxy_topology_fingerprint, resolve_group_leaf, select_primary_selector_group,
+    sort_group_members, visible_groups_for_mode,
 };
 pub use providers_sheet::ProxyProvidersSheet;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,7 +47,7 @@ use verve_ui_kit::{
 };
 
 use crate::bridge::proxy_groups::{
-    find_global_proxy_group, is_global_mode_on_direct, visible_indexed_groups_for_mode,
+    find_global_proxy_group, visible_indexed_groups_for_mode_with_hidden,
 };
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::i18n::{AppLocale, current_locale};
@@ -67,6 +69,81 @@ const GROUP_STRIP_STEP_VIEWPORT_RATIO: f32 = 0.65;
 const GROUP_STRIP_FADE_WIDTH_PX: f32 = 28.0;
 const GROUP_STRIP_ANIM_SCALE_PX: f32 = 200.0;
 const DOCK_SCROLL_SETTLE_DELTA_PX: f32 = 40.0;
+/// Hard upper bound on concurrent GPUI animation slots used by proxy node tiles across all
+/// groups, preventing unbounded animation-table growth on subscriptions with thousands of nodes.
+pub(super) const MAX_ANIMATED_NODE_SLOTS: usize = 16;
+
+/// Bounded ring-buffer mapping recently selected/highlighted `(group, member)` pairs to a small
+/// fixed pool of GPUI animation slot indices (`0..MAX_ANIMATED_NODE_SLOTS`).
+#[derive(Default)]
+pub(super) struct BoundedNodeAnimSlots {
+    entries: Vec<String>,
+    cursor: usize,
+}
+
+impl BoundedNodeAnimSlots {
+    /// Looks up an existing slot for `(group, member)` or allocates one when `should_track` is
+    /// `true`. Unselected, unhighlighted nodes outside the ring return `None` so they register
+    /// zero GPUI animation entries.
+    pub(super) fn slot_for(
+        &mut self,
+        group: &str,
+        member: &str,
+        should_track: bool,
+    ) -> Option<usize> {
+        if let Some(ix) = self.entries.iter().position(|entry| {
+            entry
+                .split_once('\0')
+                .is_some_and(|(g, m)| g == group && m == member)
+        }) {
+            return Some(ix);
+        }
+        if !should_track {
+            return None;
+        }
+        let mut key = String::with_capacity(group.len() + 1 + member.len());
+        key.push_str(group);
+        key.push('\0');
+        key.push_str(member);
+        if self.entries.len() < MAX_ANIMATED_NODE_SLOTS {
+            let ix = self.entries.len();
+            self.entries.push(key);
+            Some(ix)
+        } else {
+            let ix = self.cursor % MAX_ANIMATED_NODE_SLOTS;
+            self.entries[ix] = key;
+            self.cursor = (ix + 1) % MAX_ANIMATED_NODE_SLOTS;
+            Some(ix)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(test)]
+mod anim_slot_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_node_anim_slots_caps_animation_keys_across_thousands_of_nodes() {
+        let mut slots = BoundedNodeAnimSlots::default();
+        // Unselected/unhighlighted nodes never allocate animation keys.
+        for i in 0..2_000 {
+            assert_eq!(slots.slot_for("Proxy", &format!("node-{i}"), false), None);
+        }
+        assert_eq!(slots.len(), 0);
+
+        // Even after tracking 1,000 distinct selections, slots remain strictly bounded.
+        for i in 0..1_000 {
+            let slot = slots.slot_for("Proxy", &format!("node-{i}"), true);
+            assert!(slot.is_some_and(|s| s < MAX_ANIMATED_NODE_SLOTS));
+        }
+        assert_eq!(slots.len(), MAX_ANIMATED_NODE_SLOTS);
+    }
+}
 
 /// Active spring scroll state for the horizontal group chip strip when stepped via chevrons.
 #[derive(Debug, Clone, Copy)]
@@ -134,17 +211,19 @@ pub struct ProxiesView {
     layout: Rc<ProxyListLayout>,
     row_sizes: Rc<Vec<Size<Pixels>>>,
     layout_builds: usize,
-    topology_cache: Option<(Revision, ProxyMode, u64)>,
+    topology_cache: Option<(Revision, ProxyMode, bool, u64)>,
     pending_reveal: Option<(String, Option<String>)>,
     search_state: Option<Entity<TextFieldState>>,
     _search_sub: Option<Subscription>,
     search_query: String,
     search_open: bool,
+    show_hidden_groups: bool,
     active_group: Option<String>,
     collapsed_groups: HashSet<String>,
     group_sort_modes: HashMap<String, ProxySortMode>,
     highlighted_target: Option<(String, String)>,
     highlighted_group: Option<String>,
+    pub(super) node_anim_slots: RefCell<BoundedNodeAnimSlots>,
     _store_sub: Subscription,
 }
 
@@ -187,11 +266,13 @@ impl ProxiesView {
             _search_sub: None,
             search_query: String::new(),
             search_open: false,
+            show_hidden_groups: false,
             active_group: None,
             collapsed_groups: HashSet::new(),
             group_sort_modes: HashMap::new(),
             highlighted_target: None,
             highlighted_group: None,
+            node_anim_slots: RefCell::new(BoundedNodeAnimSlots::default()),
             _store_sub: store_sub,
         }
     }
@@ -359,23 +440,64 @@ impl ProxiesView {
         }
     }
 
-    /// Expands `group_name`, clears any search filter hiding it, highlights its card, and schedules
-    /// scrolling to its header row. Returns `true` if `group_name` exists in `ProxiesSlice::groups`.
+    /// Returns `true` when hidden proxy groups (`hidden: true`) are currently shown.
+    pub fn show_hidden_groups(&self) -> bool {
+        self.show_hidden_groups
+    }
+
+    /// Toggles visibility of proxy groups marked `hidden: true`.
+    pub fn toggle_show_hidden_groups(&mut self, cx: &mut Context<Self>) {
+        self.show_hidden_groups = !self.show_hidden_groups;
+        self.topology_cache = None;
+        self.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
+        cx.notify();
+    }
+
+    /// Expands `group_name`, clears any search filter hiding it, reveals hidden groups if needed,
+    /// highlights its card, and schedules scrolling to its header row.
+    ///
+    /// Returns `true` if `group_name` is visible under the active [`ProxyMode`] (revealing
+    /// `hidden: true` groups automatically), or `false` if it does not exist or is filtered out
+    /// by the current proxy mode (e.g., `Direct` mode or a non-`GLOBAL` group under `Global`).
     pub fn focus_group(
         &mut self,
         group_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let exists = self
-            .store
-            .read(cx)
-            .proxies()
-            .groups
-            .iter()
-            .any(|g| g.name == group_name);
-        if !exists {
+        let (mode, target_exists, target_hidden, visible_when_hidden_shown) = {
+            let store = self.store.read(cx);
+            let mode = store.runtime().proxy_mode;
+            let groups = &store.proxies().groups;
+            let target = groups.iter().find(|g| g.name == group_name);
+            let exists = target.is_some();
+            let hidden = target.is_some_and(|g| g.hidden);
+            let visible = visible_indexed_groups_for_mode_with_hidden(groups, mode, true)
+                .into_iter()
+                .any(|(_, g)| g.name == group_name);
+            (mode, exists, hidden, visible)
+        };
+        if !target_exists {
             return false;
+        }
+        if !visible_when_hidden_shown {
+            self.commands.notify_info(
+                rust_i18n::t!(
+                    "proxies.group_hidden_by_mode_toast",
+                    group = group_name,
+                    mode = match mode {
+                        ProxyMode::Rule => rust_i18n::t!("mode.rule").into_owned(),
+                        ProxyMode::Global => rust_i18n::t!("mode.global").into_owned(),
+                        ProxyMode::Direct => rust_i18n::t!("mode.direct").into_owned(),
+                    }
+                )
+                .into_owned(),
+            );
+            return false;
+        }
+        if target_hidden && !self.show_hidden_groups {
+            self.show_hidden_groups = true;
+            self.topology_cache = None;
         }
 
         self.collapsed_groups.remove(group_name);
@@ -468,14 +590,17 @@ impl ProxiesView {
         columns: usize,
     ) {
         let topology = match self.topology_cache {
-            Some((revision, cached_mode, fingerprint))
-                if revision == proxies.revision && cached_mode == mode =>
+            Some((revision, cached_mode, cached_show_hidden, fingerprint))
+                if revision == proxies.revision
+                    && cached_mode == mode
+                    && cached_show_hidden == self.show_hidden_groups =>
             {
                 fingerprint
             }
             _ => {
                 let fingerprint = proxy_topology_fingerprint(visible, &proxies.nodes);
-                self.topology_cache = Some((proxies.revision, mode, fingerprint));
+                self.topology_cache =
+                    Some((proxies.revision, mode, self.show_hidden_groups, fingerprint));
                 fingerprint
             }
         };
@@ -818,7 +943,16 @@ impl Render for ProxiesView {
             mode_commands.set_proxy_mode(mode);
         });
 
-        let visible_groups = visible_indexed_groups_for_mode(&proxies.groups, runtime.proxy_mode);
+        let has_hidden_groups = runtime.proxy_mode == ProxyMode::Rule
+            && proxies
+                .groups
+                .iter()
+                .any(|g| g.hidden && g.name != GLOBAL_PROXY_GROUP);
+        let visible_groups = visible_indexed_groups_for_mode_with_hidden(
+            &proxies.groups,
+            runtime.proxy_mode,
+            self.show_hidden_groups,
+        );
 
         let mut top_strip = div()
             .w_full()
@@ -832,18 +966,32 @@ impl Render for ProxiesView {
             .gap(px(12.0))
             .child(div().w_full().flex().justify_center().child(mode_bar));
 
-        if is_global_mode_on_direct(runtime.proxy_mode, &proxies.groups) {
+        if let Some(issue) = global_mode_safety_issue(runtime.proxy_mode, &proxies.groups) {
             let global_group_name = find_global_proxy_group(&proxies.groups)
                 .map(|g| g.name.clone())
                 .unwrap_or_else(|| GLOBAL_PROXY_GROUP.to_owned());
             let locate_view = cx.weak_entity();
             let switch_cmd = self.commands.clone();
+            let (tone, title_key, msg_key, icon_sym) = match issue {
+                GlobalModeSafetyIssue::Direct => (
+                    SemanticTone::Warning,
+                    "safety.global_direct.title",
+                    "safety.global_direct.message",
+                    Symbol::WARNING,
+                ),
+                GlobalModeSafetyIssue::Reject => (
+                    SemanticTone::Danger,
+                    "safety.global_reject.title",
+                    "safety.global_reject.message",
+                    Symbol::BLOCK,
+                ),
+            };
             let choose_btn = Button::tonal(
                 "proxies-global-direct-choose",
                 rust_i18n::t!("safety.global_direct.choose_proxy").into_owned(),
             )
             .size(ControlSize::Small)
-            .tone(SemanticTone::Warning)
+            .tone(tone)
             .on_activate(move |window, cx| {
                 let _ = locate_view.update(cx, |this, cx| {
                     this.locate_selected_node(&global_group_name, window, cx);
@@ -854,23 +1002,23 @@ impl Render for ProxiesView {
                 rust_i18n::t!("safety.global_direct.switch_rule").into_owned(),
             )
             .size(ControlSize::Small)
-            .tone(SemanticTone::Warning)
+            .tone(tone)
             .on_activate(move |_, _| {
                 switch_cmd.set_proxy_mode(ProxyMode::Rule);
             });
             top_strip = top_strip.child(
                 Banner::new(
                     "proxies-global-direct-banner",
-                    rust_i18n::t!("safety.global_direct.message").into_owned(),
+                    rust_i18n::t!(msg_key).into_owned(),
                 )
-                .title(rust_i18n::t!("safety.global_direct.title").into_owned())
-                .tone(SemanticTone::Warning)
+                .title(rust_i18n::t!(title_key).into_owned())
+                .tone(tone)
                 .shape(CornerShape::Radii([20.0; 4]))
                 .colors(BannerColors {
                     border: Some(gpui::transparent_black()),
                     ..Default::default()
                 })
-                .icon(symbol_icon(Symbol::WARNING))
+                .icon(symbol_icon(icon_sym))
                 .actions_content(
                     div()
                         .flex()
@@ -1217,10 +1365,40 @@ impl Render for ProxiesView {
         )
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::SPEED))
+        .disabled(!runtime.kernel_running)
         .loading(any_testing)
         .on_activate(move |_, _| {
             test_all_commands.test_all_groups_delay(test_all_url.clone(), delay_timeout);
             test_all_commands.notify_info(rust_i18n::t!("proxies.testing_all_toast").into_owned());
+        });
+
+        let hidden_toggle_btn = has_hidden_groups.then(|| {
+            let toggle_view = cx.weak_entity();
+            let label = if self.show_hidden_groups {
+                rust_i18n::t!("proxies.hide_hidden_groups").into_owned()
+            } else {
+                rust_i18n::t!("proxies.show_hidden_groups").into_owned()
+            };
+            let icon = if self.show_hidden_groups {
+                symbol_icon(Symbol::VISIBILITY)
+            } else {
+                symbol_icon(Symbol::VISIBILITY_OFF)
+            };
+            Tooltip::plain(
+                "proxies-toggle-hidden-tip",
+                if self.show_hidden_groups {
+                    IconButton::tonal("proxies-toggle-hidden", label.clone(), icon)
+                } else {
+                    IconButton::standard("proxies-toggle-hidden", label.clone(), icon)
+                }
+                .size(ControlSize::Small)
+                .on_activate(move |_, cx| {
+                    let _ = toggle_view.update(cx, |this, cx| {
+                        this.toggle_show_hidden_groups(cx);
+                    });
+                }),
+                label,
+            )
         });
 
         let refresh_commands = self.commands.clone();
@@ -1255,7 +1433,7 @@ impl Render for ProxiesView {
                 providers_btn.trailing_icon(Badge::standalone_count(provider_count, 99));
         }
 
-        let floating_dock = FloatingActionDock::new(
+        let mut floating_dock = FloatingActionDock::new(
             "proxies-floating-dock",
             rust_i18n::t!("proxies.title").into_owned(),
         )
@@ -1265,10 +1443,14 @@ impl Render for ProxiesView {
             ..Default::default()
         })
         .child(search_toggle_btn)
-        .child(test_all_btn)
-        .child(DockDivider::new())
-        .child(refresh_btn)
-        .child(providers_btn);
+        .child(test_all_btn);
+        if let Some(btn) = hidden_toggle_btn {
+            floating_dock = floating_dock.child(btn);
+        }
+        let floating_dock = floating_dock
+            .child(DockDivider::new())
+            .child(refresh_btn)
+            .child(providers_btn);
 
         let body: AnyElement = if search_active && !rendered_any_group {
             let clear_view = cx.weak_entity();
@@ -1300,6 +1482,7 @@ impl Render for ProxiesView {
             let probe = ProbeSettings {
                 url: delay_url,
                 timeout: delay_timeout,
+                kernel_running: runtime.kernel_running,
             };
             let list = v_virtual_list(
                 cx.entity(),

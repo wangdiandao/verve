@@ -816,7 +816,13 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
 
             let qr = detail.update(cx, |d, cx| d.open_quick_rule(window, cx));
             assert!(sheet_host.read(cx).is_open(cx));
-            assert_eq!(qr.read(cx).candidates().len(), 4);
+            assert_eq!(qr.read(cx).candidates().len(), 5);
+            assert!(
+                qr.read(cx)
+                    .candidates()
+                    .iter()
+                    .any(|c| c.kind == "PROCESS-PATH")
+            );
             let options = qr.read(cx).policy_options(cx);
             assert!(options.contains(&"DIRECT".to_owned()));
             assert!(options.contains(&"REJECT".to_owned()));
@@ -1294,26 +1300,34 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     }
     assert!(saw_added_toast, "adding quick rule must emit info snackbar");
 
-    // Add a MATCH rule and then delete the first rule
+    // MATCH is rejected so quick rules cannot shadow all subsequent rules; IP-CIDR auto-appends `,no-resolve`
     cx.update_window(window.into(), |_, window, cx| {
         assert!(manage_sheet.read(cx).payload().is_empty());
         manage_sheet.update(cx, |s, cx| {
             s.select_rule_type("MATCH", cx);
             s.select_policy("DIRECT", cx);
         });
+        assert!(manage_sheet.read(cx).preview_rule().is_err());
+        assert!(!manage_sheet.update(cx, |s, cx| s.add_rule(window, cx)));
+
+        manage_sheet.update(cx, |s, cx| {
+            s.select_rule_type("IP-CIDR", cx);
+            s.set_payload("1.1.1.1/32", window, cx);
+            s.select_policy("DIRECT", cx);
+        });
         assert_eq!(
             manage_sheet.read(cx).preview_rule().as_deref(),
-            Ok("MATCH,DIRECT")
+            Ok("IP-CIDR,1.1.1.1/32,DIRECT,no-resolve")
         );
         assert!(manage_sheet.update(cx, |s, cx| s.add_rule(window, cx)));
         let _ = window.draw(cx);
     })
-    .expect("add MATCH quick rule");
+    .expect("add IP-CIDR quick rule with no-resolve");
 
     wait_until(
         cx,
         Duration::from_secs(3),
-        "MATCH quick rule persisted",
+        "IP-CIDR quick rule persisted",
         |cx| {
             cx.read(|cx| {
                 !manage_sheet.read(cx).is_busy() && manage_sheet.read(cx).saved_rules(cx).len() == 2
@@ -1327,7 +1341,9 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
             s.remove_rule("DOMAIN-SUFFIX,example.com,Proxy", window, cx)
         }));
         // Busy guard blocks concurrent deletion
-        assert!(!manage_sheet.update(cx, |s, cx| s.remove_rule("MATCH,DIRECT", window, cx)));
+        assert!(!manage_sheet.update(cx, |s, cx| {
+            s.remove_rule("IP-CIDR,1.1.1.1/32,DIRECT,no-resolve", window, cx)
+        }));
         let _ = window.draw(cx);
     })
     .expect("delete quick rule");
@@ -1339,7 +1355,8 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
         |cx| {
             cx.read(|cx| {
                 !manage_sheet.read(cx).is_busy()
-                    && store.read(cx).settings().syncable.quick_rules == vec!["MATCH,DIRECT"]
+                    && store.read(cx).settings().syncable.quick_rules
+                        == vec!["IP-CIDR,1.1.1.1/32,DIRECT,no-resolve"]
             })
         },
     );

@@ -47,6 +47,8 @@ pub(super) struct NetworkDirty {
     pub(super) tun_mtu: bool,
     pub(super) tun_dns_hijack: bool,
     pub(super) tun_exclude_routes: bool,
+    pub(super) tun_exclude_interface: bool,
+    pub(super) tun_include_interface: bool,
     pub(super) tun_interface: bool,
 }
 
@@ -56,7 +58,12 @@ impl NetworkDirty {
     }
 
     pub(super) const fn any_tun(&self) -> bool {
-        self.tun_mtu || self.tun_dns_hijack || self.tun_exclude_routes || self.tun_interface
+        self.tun_mtu
+            || self.tun_dns_hijack
+            || self.tun_exclude_routes
+            || self.tun_exclude_interface
+            || self.tun_include_interface
+            || self.tun_interface
     }
 
     pub(super) const fn any(&self) -> bool {
@@ -71,6 +78,8 @@ pub(super) struct NetworkInputs {
     pub(super) tun_mtu: Entity<NumberInputState>,
     pub(super) tun_dns_hijack: Entity<TextFieldState>,
     pub(super) tun_exclude_routes: Entity<TextFieldState>,
+    pub(super) tun_exclude_interface: Entity<TextFieldState>,
+    pub(super) tun_include_interface: Entity<TextFieldState>,
     pub(super) tun_interface: Entity<TextFieldState>,
     _subs: Vec<Subscription>,
 }
@@ -160,6 +169,20 @@ impl NetworkSectionState {
                         rust_i18n::t!("settings.tun.exclude_routes_placeholder").into_owned(),
                     )
             });
+            let tun_exclude_interface = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(format_list_entries(&syncable.tun.exclude_interface))
+                    .placeholder(
+                        rust_i18n::t!("settings.tun.exclude_interface_placeholder").into_owned(),
+                    )
+            });
+            let tun_include_interface = cx.new(|cx| {
+                TextFieldState::new(window, cx)
+                    .default_value(format_list_entries(&syncable.tun.include_interface))
+                    .placeholder(
+                        rust_i18n::t!("settings.tun.include_interface_placeholder").into_owned(),
+                    )
+            });
             let tun_interface = cx.new(|cx| {
                 TextFieldState::new(window, cx)
                     .default_value(local.tun_interface_name.clone().unwrap_or_default())
@@ -209,6 +232,24 @@ impl NetworkSectionState {
                         cx.notify();
                     }
                 }),
+                cx.subscribe(
+                    &tun_exclude_interface,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.network.dirty.tun_exclude_interface = true;
+                            cx.notify();
+                        }
+                    },
+                ),
+                cx.subscribe(
+                    &tun_include_interface,
+                    |this, _, ev: &TextFieldEvent, cx| {
+                        if matches!(ev, TextFieldEvent::Change) {
+                            this.network.dirty.tun_include_interface = true;
+                            cx.notify();
+                        }
+                    },
+                ),
                 cx.subscribe(&tun_interface, |this, _, ev: &TextFieldEvent, cx| {
                     if matches!(ev, TextFieldEvent::Change) {
                         this.network.dirty.tun_interface = true;
@@ -226,6 +267,8 @@ impl NetworkSectionState {
                 tun_mtu,
                 tun_dns_hijack,
                 tun_exclude_routes,
+                tun_exclude_interface,
+                tun_include_interface,
                 tun_interface,
                 _subs: subs,
             });
@@ -276,6 +319,20 @@ impl NetworkSectionState {
                 cx,
             );
             sync_single_input(
+                &inputs.tun_exclude_interface,
+                self.dirty.tun_exclude_interface,
+                &format_list_entries(&syncable.tun.exclude_interface),
+                window,
+                cx,
+            );
+            sync_single_input(
+                &inputs.tun_include_interface,
+                self.dirty.tun_include_interface,
+                &format_list_entries(&syncable.tun.include_interface),
+                window,
+                cx,
+            );
+            sync_single_input(
                 &inputs.tun_interface,
                 self.dirty.tun_interface,
                 local.tun_interface_name.as_deref().unwrap_or(""),
@@ -302,6 +359,20 @@ impl NetworkSectionState {
             inputs.tun_exclude_routes.update(cx, |state, cx| {
                 state.set_placeholder(
                     rust_i18n::t!("settings.tun.exclude_routes_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.tun_exclude_interface.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.tun.exclude_interface_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.tun_include_interface.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.tun.include_interface_placeholder").into_owned(),
                     window,
                     cx,
                 );
@@ -493,6 +564,18 @@ impl SettingsView {
             reset_single_input(
                 &inputs.tun_exclude_routes,
                 &format_list_entries(&syncable.tun.route_exclude_address),
+                window,
+                cx,
+            );
+            reset_single_input(
+                &inputs.tun_exclude_interface,
+                &format_list_entries(&syncable.tun.exclude_interface),
+                window,
+                cx,
+            );
+            reset_single_input(
+                &inputs.tun_include_interface,
+                &format_list_entries(&syncable.tun.include_interface),
                 window,
                 cx,
             );
@@ -833,12 +916,14 @@ impl SettingsView {
             return false;
         }
         let settings = self.store.read(cx).settings().clone();
-        let (mtu_ent, hijack_ent, exclude_ent, iface_ent) = {
+        let (mtu_ent, hijack_ent, exclude_ent, exclude_if_ent, include_if_ent, iface_ent) = {
             let inputs = self.network.ensure_inputs(&settings, window, cx);
             (
                 inputs.tun_mtu.clone(),
                 inputs.tun_dns_hijack.clone(),
                 inputs.tun_exclude_routes.clone(),
+                inputs.tun_exclude_interface.clone(),
+                inputs.tun_include_interface.clone(),
                 inputs.tun_interface.clone(),
             )
         };
@@ -853,6 +938,8 @@ impl SettingsView {
 
         let dns_hijack = parse_list_entries(hijack_ent.read(cx).value().as_ref());
         let route_exclude_address = parse_list_entries(exclude_ent.read(cx).value().as_ref());
+        let exclude_interface = parse_list_entries(exclude_if_ent.read(cx).value().as_ref());
+        let include_interface = parse_list_entries(include_if_ent.read(cx).value().as_ref());
         let tun_interface_name = normalize_optional_text(iface_ent.read(cx).value().as_ref());
 
         let current_tun = &settings.syncable.tun;
@@ -867,6 +954,9 @@ impl SettingsView {
             dns_hijack: dns_hijack.clone(),
             mtu,
             route_exclude_address: route_exclude_address.clone(),
+            exclude_interface: exclude_interface.clone(),
+            include_interface: include_interface.clone(),
+            auto_detect_interface: current_tun.auto_detect_interface,
         };
 
         self.network.tun_mtu_error = None;
@@ -891,6 +981,8 @@ impl SettingsView {
                                 this.network.dirty.tun_mtu = false;
                                 this.network.dirty.tun_dns_hijack = false;
                                 this.network.dirty.tun_exclude_routes = false;
+                                this.network.dirty.tun_exclude_interface = false;
+                                this.network.dirty.tun_include_interface = false;
                                 this.network.dirty.tun_interface = false;
                                 mtu_ent.update(cx, |state, cx| {
                                     state.set_value(f64::from(mtu), window, cx)
@@ -901,6 +993,20 @@ impl SettingsView {
                                 exclude_ent.update(cx, |state, cx| {
                                     state.set_value(
                                         format_list_entries(&route_exclude_address),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                exclude_if_ent.update(cx, |state, cx| {
+                                    state.set_value(
+                                        format_list_entries(&exclude_interface),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                include_if_ent.update(cx, |state, cx| {
+                                    state.set_value(
+                                        format_list_entries(&include_interface),
                                         window,
                                         cx,
                                     )
@@ -932,12 +1038,14 @@ impl SettingsView {
             return;
         }
         let settings = self.store.read(cx).settings().clone();
-        let (mtu_ent, hijack_ent, exclude_ent, iface_ent) = {
+        let (mtu_ent, hijack_ent, exclude_ent, exclude_if_ent, include_if_ent, iface_ent) = {
             let inputs = self.network.ensure_inputs(&settings, window, cx);
             (
                 inputs.tun_mtu.clone(),
                 inputs.tun_dns_hijack.clone(),
                 inputs.tun_exclude_routes.clone(),
+                inputs.tun_exclude_interface.clone(),
+                inputs.tun_include_interface.clone(),
                 inputs.tun_interface.clone(),
             )
         };
@@ -963,6 +1071,8 @@ impl SettingsView {
                                 this.network.dirty.tun_mtu = false;
                                 this.network.dirty.tun_dns_hijack = false;
                                 this.network.dirty.tun_exclude_routes = false;
+                                this.network.dirty.tun_exclude_interface = false;
+                                this.network.dirty.tun_include_interface = false;
                                 this.network.dirty.tun_interface = false;
                                 mtu_ent.update(cx, |state, cx| {
                                     state.set_value(f64::from(defaults_for_ui.mtu), window, cx)
@@ -977,6 +1087,20 @@ impl SettingsView {
                                 exclude_ent.update(cx, |state, cx| {
                                     state.set_value(
                                         format_list_entries(&defaults_for_ui.route_exclude_address),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                exclude_if_ent.update(cx, |state, cx| {
+                                    state.set_value(
+                                        format_list_entries(&defaults_for_ui.exclude_interface),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                include_if_ent.update(cx, |state, cx| {
+                                    state.set_value(
+                                        format_list_entries(&defaults_for_ui.include_interface),
                                         window,
                                         cx,
                                     )
@@ -1645,6 +1769,42 @@ impl SettingsView {
             &tokens,
         );
 
+        let exclude_interface_field = editorial_text_field(
+            "settings-tun-exclude-interface",
+            rust_i18n::t!("settings.tun.exclude_interface_label").into_owned(),
+            &inputs.tun_exclude_interface,
+            &tokens,
+        );
+        let include_interface_field = editorial_text_field(
+            "settings-tun-include-interface",
+            rust_i18n::t!("settings.tun.include_interface_label").into_owned(),
+            &inputs.tun_include_interface,
+            &tokens,
+        );
+        let interfaces_row = setting_content_item(
+            "settings-tun-interfaces-row",
+            rust_i18n::t!("settings.tun.exclude_interface_label").into_owned(),
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .child(exclude_interface_field),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .child(include_interface_field),
+                ),
+            &tokens,
+        );
+
         let apply_view = cx.weak_entity();
         let tun_busy = self.network.tun_saving;
         let apply_btn = Button::filled(
@@ -1718,6 +1878,7 @@ impl SettingsView {
             .item(auto_disable_row)
             .item(mtu_iface_row)
             .item(routes_row)
+            .item(interfaces_row)
             .item(action_row);
 
         editorial_list_section(

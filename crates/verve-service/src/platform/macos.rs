@@ -1,7 +1,7 @@
 //! macOS-specific process supervision, Unix socket ACLs, peer credential checks, and path safety.
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
@@ -18,6 +18,16 @@ pub(crate) fn default_service_runtime_dir() -> PathBuf {
         std::env::temp_dir().join(format!("verve-service-runtime-{}", unsafe {
             libc::geteuid()
         }))
+    }
+}
+
+/// Default root-owned directory where `--install` copies `verve-service` and its install metadata.
+pub(crate) fn default_service_install_dir() -> PathBuf {
+    // SAFETY: `geteuid()` is always safe to call.
+    if unsafe { libc::geteuid() } == 0 {
+        PathBuf::from("/usr/local/libexec/verve")
+    } else {
+        std::env::temp_dir().join(format!("verve-service-bin-{}", unsafe { libc::geteuid() }))
     }
 }
 
@@ -38,15 +48,53 @@ pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Ensures `dir` exists as a non-symlink directory with restricted permissions (`0o750`).
-pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
-    if is_reparse_or_symlink(dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to use symlink directory '{}'", dir.display()),
-        ));
+/// Rejects any symbolic link along `dir` or its checked ancestor segments below system mount
+/// prefixes (`/`, `/var`, `/private`, `/private/var`, `/tmp`, `/private/tmp`, `/usr`, `/usr/local`).
+fn reject_symlink_ancestry(dir: &Path) -> io::Result<()> {
+    const SYSTEM_ANCHORS: &[&str] = &[
+        "/",
+        "/var",
+        "/var/lib",
+        "/var/run",
+        "/private",
+        "/private/var",
+        "/private/var/lib",
+        "/private/var/run",
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/usr",
+        "/usr/local",
+        "/usr/local/libexec",
+    ];
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        let s = p.to_string_lossy();
+        if SYSTEM_ANCHORS.iter().any(|anchor| *anchor == s) {
+            break;
+        }
+        if is_reparse_or_symlink(p) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use directory '{}' because '{}' is a symbolic link",
+                    dir.display(),
+                    p.display()
+                ),
+            ));
+        }
+        cur = p.parent();
     }
+    Ok(())
+}
+
+/// Ensures `dir` exists as a non-symlink directory (verifying parent ancestry) with restricted
+/// permissions (`0o750`).
+pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
+    reject_symlink_ancestry(dir)?;
     std::fs::create_dir_all(dir)?;
+    reject_symlink_ancestry(dir)?;
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
     Ok(())
 }
@@ -65,6 +113,37 @@ pub(crate) fn configure_kernel_command(cmd: &mut Command, _owner: Option<&str>) 
             Ok(())
         });
     }
+}
+
+/// Grants the recorded `--owner` user `connect(2)` access to Mihomo's `-ext-ctl-unix` socket
+/// created by the root kernel under `umask(0o077)`.
+///
+/// Verifies `socket_path` is a real Unix socket (never following symlinks), `chown`s it to
+/// `owner_uid` when running as root, and enforces `0o600` permissions so strictly root and the
+/// owner can connect. Returns `Ok(true)` once applied, or `Ok(false)` if the socket does not
+/// exist yet.
+pub(crate) fn grant_unix_kernel_socket_access(
+    socket_path: &Path,
+    owner: Option<&str>,
+) -> io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(socket_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to adjust permissions on non-socket path '{}'",
+                socket_path.display()
+            ),
+        ));
+    }
+
+    let owner_uid = owner.and_then(|raw| raw.trim().parse::<u32>().ok());
+    apply_unix_socket_permissions(socket_path, owner_uid)?;
+    Ok(true)
 }
 
 /// Terminates the isolated kernel process group on macOS.
@@ -108,16 +187,16 @@ fn query_macos_process_exe(pid: i32) -> Option<String> {
         }
     }
 
-    // Fallback to `ps -p <pid> -o comm=`.
+    // Fallback to `ps -p <pid> -o command=` (avoids `comm=` truncation on long paths).
     let output = std::process::Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let comm = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if comm.is_empty() { None } else { Some(comm) }
+    let cmdline = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    cmdline.split_whitespace().next().map(str::to_owned)
 }
 
 fn macos_exe_matches(actual_exe: &str, expected_exe: &str) -> bool {
