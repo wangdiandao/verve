@@ -17,7 +17,7 @@ use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
 use crate::coordinator::apply::{ApplyPlan, patch_touches_tun, plan_config_apply};
 use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
-use crate::error::{CoreError, TUN_UNAVAILABLE_PREFIX, TunUnavailableReason};
+use crate::error::{CoreError, TunUnavailableReason};
 use crate::service_ipc::ServiceErrorKind;
 use crate::snapshot::{KernelRecoveryState, ServiceStatus};
 
@@ -98,13 +98,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         .then(|| self.syncable.external_controller.secret.clone())
     }
 
+    /// Advances the monotonic service-probe epoch so in-flight `ServiceProbe` / `CheckStatus`
+    /// results captured prior to this lifecycle transition are ignored upon arrival.
+    pub(super) fn bump_service_probe_epoch(&mut self) -> u64 {
+        self.service_probe_epoch = self.service_probe_epoch.wrapping_add(1);
+        self.service_probe_epoch
+    }
+
     /// Spawns a background probe of `verve-service` metadata and publishes the result to `RuntimeSlice`.
     pub(super) fn spawn_service_probe(&self) {
         if let Some(client) = self.config.service_ipc_client.clone() {
             let tx = self.internal_tx.clone();
+            let epoch = self.service_probe_epoch;
             tokio::spawn(async move {
                 let probe = probe_service_status_detailed(Some(client)).await;
-                let _ = tx.send(InternalEvent::ServiceProbe { probe });
+                let _ = tx.send(InternalEvent::ServiceProbe { epoch, probe });
             });
         }
     }
@@ -250,9 +258,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 };
                 runtime.service_error_kind = None;
                 runtime.service_needs_repair = false;
-                runtime.service_last_exit_reason = None;
+                runtime.set_service_last_exit_reason(None);
             }
-            runtime.clear_error();
+            runtime.clear_kernel_fault();
         });
 
         if let Some(active_id) = self.syncable.active_profile_id.clone() {
@@ -285,6 +293,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_start_kernel(&mut self) -> Result<u32, CoreError> {
+        self.bump_service_probe_epoch();
         let _ = self.supervisor.refresh_running().await;
         if let Some(adopted_pid) = self.reconcile_existing_running_kernel().await? {
             return Ok(adopted_pid);
@@ -397,11 +406,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.clear_running_previous_revision();
+        self.bump_service_probe_epoch();
         self.publish_kernel_running_and_sync(pid).await;
         Ok(pid)
     }
 
     pub(super) async fn handle_stop_kernel(&mut self) -> Result<(), CoreError> {
+        self.bump_service_probe_epoch();
         let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
         self.clear_tun_start_verification();
@@ -424,8 +435,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.system_proxy_enabled = false;
             runtime.tun_enabled = false;
             runtime.running_previous_revision = None;
+            runtime.clear_all_faults();
             if is_service && matches!(runtime.service_status, ServiceStatus::Available { .. }) {
                 runtime.service_status = ServiceStatus::Available { running_pid: None };
+            }
+            if stop_res.is_ok() {
+                runtime.set_service_last_exit_reason(None);
             }
         });
         self.clear_proxies_slice();
@@ -598,8 +613,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         profile_id: &str,
         post_reload_secret: Option<Option<String>>,
     ) -> Result<CommittedConfig, CoreError> {
-        // A configuration change gives a crashing kernel a fresh automatic-restart budget.
-        self.crash_tracker.reset();
         let previous_yaml = if self.supervisor.is_running() {
             tokio::fs::read_to_string(self.config_manager.runtime_dir().join("active.yaml"))
                 .await
@@ -616,11 +629,33 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 return Err(err);
             }
         };
+        self.apply_committed_and_refresh_active(
+            profile_id,
+            previous_yaml.as_deref(),
+            &committed,
+            post_reload_secret,
+        )
+        .await?;
+        Ok(committed)
+    }
+
+    /// Applies an already committed `active.yaml` to the running kernel (using the cheapest safe
+    /// `Noop` / `PATCH /configs` / transactional `PUT /configs` plan), reapplies saved node
+    /// selections, refreshes proxy topology, and verifies live TUN state.
+    pub(super) async fn apply_committed_and_refresh_active(
+        &mut self,
+        profile_id: &str,
+        previous_yaml: Option<&str>,
+        committed: &CommittedConfig,
+        post_reload_secret: Option<Option<String>>,
+    ) -> Result<(), CoreError> {
+        // A configuration change gives a crashing kernel a fresh automatic-restart budget.
+        self.crash_tracker.reset();
         if self.supervisor.is_running() {
-            let plan = previous_yaml.as_deref().map_or(ApplyPlan::Reload, |old| {
+            let plan = previous_yaml.map_or(ApplyPlan::Reload, |old| {
                 plan_config_apply(old, &committed.yaml)
             });
-            let wait_for_tun = self.apply_committed_config(plan, &committed).await?;
+            let wait_for_tun = self.apply_committed_config(plan, committed).await?;
             if let Some(secret) = post_reload_secret {
                 self.kernel.set_secret(secret);
             }
@@ -642,7 +677,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         } else if let Some(secret) = post_reload_secret {
             self.kernel.set_secret(secret);
         }
-        Ok(committed)
+        Ok(())
     }
 
     /// Applies an already committed `active.yaml` to the running kernel according to `plan`.
@@ -1092,7 +1127,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     if confirmed_down {
                         self.report_tun_unavailable();
                     } else {
-                        self.publish_tun_truth(true, None);
+                        tracing::warn!(
+                            "live TUN probe failed during startup verification; keeping tun_enabled = false until confirmed"
+                        );
+                        self.publish_tun_truth(false, None);
                     }
                     return;
                 }
@@ -1152,7 +1190,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if state.confirmed_down {
             self.report_tun_unavailable();
         } else {
-            self.publish_tun_truth(true, None);
+            tracing::warn!(
+                "TUN startup verification grace window expired without a successful probe; keeping tun_enabled = false"
+            );
+            self.publish_tun_truth(false, None);
         }
     }
 
@@ -1224,7 +1265,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         if !confirmed_down {
             if wait_for_device {
-                self.publish_tun_truth(true, None);
+                tracing::warn!(
+                    "TUN toggle verification could not confirm device state because probes failed; keeping tun_enabled = false"
+                );
+                self.publish_tun_truth(false, None);
             }
             return None;
         }
@@ -1232,25 +1276,24 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Some(self.report_tun_unavailable())
     }
 
-    /// Publishes `tun_enabled = live` only when something changed, attaching `error` as
-    /// `last_error` / `last_fault` (or clearing a stale TUN-unavailable error once the device is
-    /// confirmed up).
+    /// Publishes `tun_enabled = live` only when something changed, attaching `error` into the
+    /// orthogonal `tun_fault` slot (or clearing `tun_fault` once the device is confirmed up).
     fn publish_tun_truth(&self, live: bool, error: Option<TunUnavailableReason>) {
         let snapshot = self.snapshots.snapshot();
         let runtime = &snapshot.runtime;
-        let clear_stale_tun_error = live && is_tun_fault(runtime);
-        let error_msg = error.map(|r| r.to_string());
-        let error_changed = error_msg.is_some() && runtime.last_error != error_msg;
+        let clear_stale_tun_error = live && runtime.tun_fault.is_some();
+        let next_fault = error.map(crate::snapshot::RuntimeFault::from_tun_unavailable);
+        let error_changed = next_fault.is_some() && runtime.tun_fault != next_fault;
         if runtime.tun_enabled == live && !clear_stale_tun_error && !error_changed {
             return;
         }
         self.snapshots.publish_runtime(|runtime| {
             runtime.tun_enabled = live;
             if clear_stale_tun_error {
-                runtime.clear_error();
+                runtime.clear_tun_fault();
             }
             if let Some(reason) = error {
-                runtime.set_fault(
+                runtime.set_tun_fault(
                     crate::snapshot::RuntimeFault::from_tun_unavailable(reason),
                     reason.to_string(),
                 );
@@ -1425,7 +1468,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.last_sysproxy_guard_check = Instant::now();
         self.snapshots.publish_runtime(|runtime| {
             runtime.system_proxy_enabled = true;
-            clear_non_tun_last_error(runtime);
+            runtime.clear_sysproxy_fault();
         });
         Ok(())
     }
@@ -1439,7 +1482,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.sysproxy_applied = false;
         self.snapshots.publish_runtime(|runtime| {
             runtime.system_proxy_enabled = false;
-            clear_non_tun_last_error(runtime);
+            runtime.clear_sysproxy_fault();
         });
         Ok(())
     }
@@ -1468,24 +1511,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         }
         self.sysproxy_applied = false;
-    }
-}
-
-fn is_tun_fault(runtime: &crate::snapshot::RuntimeSlice) -> bool {
-    matches!(
-        runtime.last_fault.as_ref().map(|f| &f.code),
-        Some(crate::snapshot::RuntimeFaultCode::TunUnavailable { .. })
-    ) || runtime
-        .last_error
-        .as_deref()
-        .is_some_and(|err| err.starts_with(TUN_UNAVAILABLE_PREFIX))
-}
-
-/// Clears `runtime.last_error` / `last_fault` unless it carries an active TUN-unavailable
-/// diagnostic, so an unrelated System Proxy takeover or toggle does not wipe out a TUN failure.
-fn clear_non_tun_last_error(runtime: &mut crate::snapshot::RuntimeSlice) {
-    if !is_tun_fault(runtime) {
-        runtime.clear_error();
     }
 }
 
@@ -1815,15 +1840,39 @@ mod tests {
     }
 
     #[test]
-    fn clear_non_tun_last_error_preserves_tun_diagnostic_and_clears_others() {
+    fn orthogonal_fault_slots_do_not_clobber_each_other() {
         let mut runtime = crate::snapshot::RuntimeSlice::default();
-        let tun_err = TunUnavailableReason::DeviceCreationFailed.to_string();
-        runtime.last_error = Some(tun_err.clone());
-        clear_non_tun_last_error(&mut runtime);
-        assert_eq!(runtime.last_error.as_deref(), Some(tun_err.as_str()));
+        let tun_err = TunUnavailableReason::DeviceCreationFailed;
+        runtime.set_tun_fault(
+            crate::snapshot::RuntimeFault::from_tun_unavailable(tun_err),
+            tun_err.to_string(),
+        );
+        runtime.set_sysproxy_fault(
+            crate::snapshot::RuntimeFault::from_core_error(&CoreError::Sys(
+                verve_sys::SysError::Proxy("registry locked".into()),
+            )),
+            "system proxy error: registry locked".into(),
+        );
 
-        runtime.last_error = Some("system proxy failed".to_owned());
-        clear_non_tun_last_error(&mut runtime);
+        // Clearing sysproxy fault preserves TUN fault and promotes it to primary.
+        runtime.clear_sysproxy_fault();
+        assert!(runtime.sysproxy_fault.is_none());
+        assert_eq!(
+            runtime.last_error.as_deref(),
+            Some(tun_err.to_string().as_str())
+        );
+
+        // Clearing kernel fault also preserves TUN fault.
+        runtime.clear_kernel_fault();
+        assert!(runtime.tun_fault.is_some());
+        assert_eq!(
+            runtime.last_error.as_deref(),
+            Some(tun_err.to_string().as_str())
+        );
+
+        // Clearing TUN fault clears everything.
+        runtime.clear_tun_fault();
         assert!(runtime.last_error.is_none());
+        assert!(runtime.last_fault.is_none());
     }
 }

@@ -86,9 +86,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             SettingsCommand::SetServiceMode { enabled, reply } => {
                 let res = self.handle_set_service_mode(enabled).await;
-                if let Err(ref err) = res {
-                    self.snapshots.publish_runtime(|r| r.set_core_error(err));
-                }
                 send_reply("set_service_mode", reply, res);
             }
             SettingsCommand::ServiceAction { action, reply } => {
@@ -117,6 +114,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             SettingsCommand::SetSkippedUpdateVersion { version, reply } => {
                 let res = self.handle_set_skipped_update_version(version);
                 send_reply("set_skipped_update_version", reply, res);
+            }
+            SettingsCommand::SetWindowGeometry {
+                width,
+                height,
+                reply,
+            } => {
+                let res = self.handle_set_window_geometry(width, height);
+                send_reply("set_window_geometry", reply, res);
             }
             SettingsCommand::ResetDefaultSettings {
                 preserve_profiles,
@@ -372,6 +377,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ///   `service_mode_enabled = false`, disables TUN if unprivileged on Windows, and falls back
     ///   to Direct mode while publishing a clear `last_error`.
     pub(super) async fn handle_set_service_mode(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.bump_service_probe_epoch();
         if enabled {
             let probe = probe_service_status_detailed(self.config.service_ipc_client.clone()).await;
             self.snapshots.publish_runtime(|runtime| {
@@ -380,34 +386,40 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             match &probe.status {
                 ServiceStatus::Available { .. } if !probe.needs_repair => {}
                 ServiceStatus::Available { .. } => {
-                    return Err(CoreError::ServiceUnavailable {
+                    let err = CoreError::ServiceUnavailable {
                         kind: probe
                             .error_kind
                             .unwrap_or(crate::service_ipc::ServiceErrorKind::UnsupportedVersion),
                         detail: "verve-service version or policy mismatch detected; please repair or reinstall the service before enabling Service Mode"
                             .into(),
-                    });
+                    };
+                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
+                    return Err(err);
                 }
                 ServiceStatus::Unavailable { reason } => {
                     let detail = reason
                         .as_deref()
                         .map(|r| format!(": {r}"))
                         .unwrap_or_default();
-                    return Err(CoreError::ServiceUnavailable {
+                    let err = CoreError::ServiceUnavailable {
                         kind: probe
                             .error_kind
                             .unwrap_or(crate::service_ipc::ServiceErrorKind::Unreachable),
                         detail: format!(
                             "verve-service is unavailable; please install or start the service first{detail}"
                         ),
-                    });
+                    };
+                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
+                    return Err(err);
                 }
                 ServiceStatus::Unknown => {
-                    return Err(CoreError::ServiceUnavailable {
+                    let err = CoreError::ServiceUnavailable {
                         kind: crate::service_ipc::ServiceErrorKind::Unreachable,
                         detail: "verve-service status is unknown; please verify service installation first"
                             .into(),
-                    });
+                    };
+                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
+                    return Err(err);
                 }
             }
         }
@@ -415,13 +427,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let prev_local = self.local.clone();
         let prev_syncable = self.syncable.clone();
         let mut disabled_unprivileged_tun = false;
+        let requires_elevated_direct_tun =
+            verve_sys::PlatformCapabilities::current().requires_elevated_direct_tun();
 
-        // Guard against the unprivileged Windows TUN trap when switching Service -> Direct:
+        // Guard against the unprivileged Direct TUN trap when switching Service -> Direct:
         // Direct Mihomo without Admin privileges cannot open Wintun, so disable TUN cleanly
         // before restarting in Direct Mode (rolling it back if Direct start fails).
-        if !enabled && cfg!(windows) && self.syncable.tun_enabled && !is_process_elevated() {
+        if !enabled
+            && requires_elevated_direct_tun
+            && self.syncable.tun_enabled
+            && !is_process_elevated()
+        {
             tracing::info!(
-                "disabling unprivileged TUN mode while switching from Service Mode to Direct Mode on Windows"
+                "disabling unprivileged TUN mode while switching from Service Mode to Direct Mode"
             );
             self.syncable.tun_enabled = false;
             disabled_unprivileged_tun = true;
@@ -436,7 +454,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .unwrap_or_else(|_| self.supervisor.is_running());
 
         if was_running && want_service != is_service {
-            self.handle_stop_kernel().await?;
+            if let Err(err) = self.handle_stop_kernel().await {
+                self.snapshots.publish_runtime(|r| r.set_core_error(&err));
+                return Err(err);
+            }
             self.local.service_mode_enabled = enabled;
             self.sync_supervisor_kind(enabled);
 
@@ -449,9 +470,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     self.local.service_mode_enabled = false;
                     self.sync_supervisor_kind(false);
 
-                    // Disable TUN when falling back to unprivileged Direct mode on Windows so
-                    // Direct Mihomo can recover traffic cleanly.
-                    if cfg!(windows) && self.syncable.tun_enabled && !is_process_elevated() {
+                    // Disable TUN when falling back to unprivileged Direct mode so Direct Mihomo
+                    // can recover traffic cleanly.
+                    if requires_elevated_direct_tun
+                        && self.syncable.tun_enabled
+                        && !is_process_elevated()
+                    {
                         self.syncable.tun_enabled = false;
                         let _ = self.config_manager.save_syncable(&self.syncable);
                         self.snapshots.publish_settings(|settings| {
@@ -475,7 +499,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let msg = format!(
                         "Service Mode startup failed and fell back to Direct Mode: {start_err}"
                     );
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    let mut fault = crate::snapshot::RuntimeFault::from_core_error(&start_err);
+                    fault.detail = Some(msg.clone());
+                    self.snapshots
+                        .publish_runtime(|r| r.set_kernel_fault(fault, msg));
                     return Err(start_err);
                 }
 
@@ -505,6 +532,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         runtime.tun_enabled = false;
                     });
                 }
+                self.snapshots
+                    .publish_runtime(|r| r.set_core_error(&start_err));
                 return Err(start_err);
             }
         } else {
@@ -596,6 +625,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         candidate.skipped_update_version = version;
         candidate.normalize_and_validate()?;
         self.local = candidate;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_window_geometry(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CoreError> {
+        if width == 0 || height == 0 {
+            return Err(CoreError::InvalidInput(
+                "window width and height must be greater than 0".into(),
+            ));
+        }
+        if self.local.window_width == Some(width) && self.local.window_height == Some(height) {
+            return Ok(());
+        }
+        self.local.window_width = Some(width);
+        self.local.window_height = Some(height);
         self.config_manager.save_local(&self.local)?;
         self.snapshots.publish_settings(|settings| {
             settings.local = self.local.clone();
@@ -1072,6 +1123,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         &mut self,
         restored: SyncableConfig,
     ) -> Result<(), CoreError> {
+        let prev_ext_ctrl = self.syncable.external_controller.clone();
         self.syncable = restored;
 
         if self.syncable.system_proxy_enabled && self.supervisor.is_running() {
@@ -1094,7 +1146,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .map(|entry| entry.name.clone())
                 });
 
-        let live_tun_enabled = self.supervisor.is_running() && self.syncable.tun_enabled;
+        let running = self.supervisor.is_running();
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
@@ -1109,7 +1161,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
             runtime.mixed_port = self.syncable.mixed_port;
             runtime.system_proxy_enabled = self.sysproxy_applied;
-            runtime.tun_enabled = live_tun_enabled;
+            if !running {
+                runtime.tun_enabled = false;
+            }
             runtime.active_profile_id = self.syncable.active_profile_id.clone();
             runtime.active_profile_name = active_profile_name;
         });
@@ -1122,15 +1176,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             tracing::warn!(error = %err, "failed to re-sync global hotkeys after config restore");
         }
 
-        if self.supervisor.is_running()
+        let controller_changed = prev_ext_ctrl.enabled != self.syncable.external_controller.enabled
+            || prev_ext_ctrl.listen_addr != self.syncable.external_controller.listen_addr
+            || prev_ext_ctrl.secret != self.syncable.external_controller.secret;
+
+        if running
             && let Some(active_id) = self.syncable.active_profile_id.clone()
             && self.syncable.profiles.iter().any(|p| p.id == active_id)
         {
-            let _ = self
-                .compile_reload_and_refresh_active(&active_id, Some(new_secret))
-                .await?;
+            if controller_changed {
+                tracing::info!(
+                    "external_controller changed during config restore; restarting kernel so restored controller settings take effect"
+                );
+                let _ = self.handle_restart_kernel().await?;
+            } else {
+                let _ = self
+                    .compile_reload_and_refresh_active(&active_id, Some(new_secret))
+                    .await?;
+            }
         } else {
             self.kernel.set_secret(new_secret);
+            if running {
+                self.verify_live_tun_state_readback().await;
+            }
         }
 
         Ok(())

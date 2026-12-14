@@ -1063,6 +1063,21 @@ impl CommandDispatcher {
             .await
     }
 
+    /// Persists the restored main window dimensions through the single-writer coordinator.
+    pub fn set_window_geometry(&self, width: u32, height: u32) {
+        let bus = self.bus.clone();
+        self.tokio.spawn(async move {
+            if let Err(err) = bus.set_window_geometry(width, height).await {
+                tracing::warn!(
+                    width,
+                    height,
+                    error = %err,
+                    "failed to persist window geometry"
+                );
+            }
+        });
+    }
+
     /// Performs an on-demand egress IP lookup (via local proxy if kernel is running and mode != Direct).
     pub async fn lookup_exit_ip(&self) -> Result<ExitIpInfo, CoreError> {
         let bus = self.bus.clone();

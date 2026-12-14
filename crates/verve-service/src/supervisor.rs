@@ -522,7 +522,7 @@ impl ServiceSupervisor {
 
         stop_child(entry).await;
         self.remove_orphan_pid_record();
-        self.last_exit_reason = Some("stopped by client request".into());
+        self.last_exit_reason = Some(verve_protocol::CLIENT_STOP_EXIT_REASON.into());
         IpcResponse::Stopped
     }
 

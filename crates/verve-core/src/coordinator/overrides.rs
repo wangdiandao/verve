@@ -194,6 +194,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let compiled_yaml = outcome.yaml.take().unwrap_or_default();
         if affects_active_runtime {
             let runtime_dir = self.config_manager.runtime_dir();
+            let previous_yaml = if self.supervisor.is_running() {
+                tokio::fs::read_to_string(runtime_dir.join("active.yaml"))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let kernel = Arc::clone(&self.kernel);
             match CompilerPipeline::commit_yaml(
                 compiled_yaml,
@@ -212,17 +219,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         &outcome.warnings,
                         &committed.logs,
                     );
-                    if self.supervisor.is_running() {
-                        self.reload_or_rollback_active(&committed).await?;
-                        self.apply_saved_selections(&compile_profile_id).await;
-                        if let Err(err) = self.refresh_proxies_internal().await {
-                            tracing::warn!(
-                                profile_id = %compile_profile_id,
-                                error = %err,
-                                "post-reload proxy topology refresh failed transiently after override save"
-                            );
-                        }
-                    }
+                    self.apply_committed_and_refresh_active(
+                        &compile_profile_id,
+                        previous_yaml.as_deref(),
+                        &committed,
+                        None,
+                    )
+                    .await?;
                     outcome.yaml = Some(committed.yaml);
                     Ok(outcome.into_report())
                 }

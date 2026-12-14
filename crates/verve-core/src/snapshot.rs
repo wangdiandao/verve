@@ -360,6 +360,37 @@ fn clean_optional_detail(detail: Option<String>) -> Option<String> {
     })
 }
 
+/// Typed classification of the last supervised kernel exit reported by `verve-service`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KernelExitKind {
+    /// The kernel was stopped cleanly at Verve's explicit request (`IpcRequest::StopKernel`).
+    ClientStopped,
+    /// The kernel exited unexpectedly or with a diagnostic reason.
+    Crashed {
+        /// Diagnostic exit reason reported by `verve-service`.
+        reason: String,
+    },
+}
+
+impl KernelExitKind {
+    /// Classifies a raw `last_exit_reason` string reported by `verve-service`.
+    #[must_use]
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case(verve_protocol::CLIENT_STOP_EXIT_REASON) {
+            Some(Self::ClientStopped)
+        } else {
+            Some(Self::Crashed {
+                reason: trimmed.to_owned(),
+            })
+        }
+    }
+}
+
 /// Runtime kernel status, routing mode, and active endpoint summary slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSlice {
@@ -411,6 +442,10 @@ pub struct RuntimeSlice {
     /// Diagnostic exit reason reported by `verve-service` for its last supervised kernel exit.
     #[serde(default)]
     pub service_last_exit_reason: Option<String>,
+    /// Typed classification of [`Self::service_last_exit_reason`] distinguishing clean client
+    /// stops from unexpected kernel crashes.
+    #[serde(default)]
+    pub service_last_exit: Option<KernelExitKind>,
     /// Cumulative restart count reported by `verve-service`.
     #[serde(default)]
     pub service_restart_count: u32,
@@ -435,6 +470,15 @@ pub struct RuntimeSlice {
     /// Cleared on the next successful config apply, kernel start/restart, or stop.
     #[serde(default)]
     pub running_previous_revision: Option<String>,
+    /// Scoped kernel lifecycle/configuration fault (start, restart, compile, port, service IPC).
+    #[serde(default)]
+    pub kernel_fault: Option<RuntimeFault>,
+    /// Scoped TUN device availability/privilege fault.
+    #[serde(default)]
+    pub tun_fault: Option<RuntimeFault>,
+    /// Scoped OS system proxy takeover/restore fault.
+    #[serde(default)]
+    pub sysproxy_fault: Option<RuntimeFault>,
     /// Most recent runtime/lifecycle error message, if any.
     pub last_error: Option<String>,
     /// Structured representation of the most recent runtime/lifecycle fault, if any.
@@ -443,22 +487,114 @@ pub struct RuntimeSlice {
 }
 
 impl RuntimeSlice {
-    /// Records a typed [`CoreError`] into both `last_error` and structured `last_fault`.
+    /// Updates both `service_last_exit_reason` and its typed classification `service_last_exit`.
+    pub fn set_service_last_exit_reason(&mut self, reason: Option<String>) {
+        self.service_last_exit = reason.as_deref().and_then(KernelExitKind::from_reason);
+        self.service_last_exit_reason = reason;
+    }
+
+    /// Records a typed [`CoreError`] into the matching orthogonal fault slot and refreshes
+    /// `last_fault` / `last_error`.
     pub fn set_core_error(&mut self, err: &CoreError) {
-        self.last_error = Some(err.to_string());
-        self.last_fault = Some(RuntimeFault::from_core_error(err));
+        let fault = RuntimeFault::from_core_error(err);
+        self.set_fault(fault, err.to_string());
     }
 
-    /// Records a structured [`RuntimeFault`] together with its canonical diagnostic message.
+    /// Records a structured [`RuntimeFault`] into the matching orthogonal fault slot together with
+    /// its canonical diagnostic message.
     pub fn set_fault(&mut self, fault: RuntimeFault, message: String) {
-        self.last_error = Some(message);
-        self.last_fault = Some(fault);
+        match fault.code {
+            RuntimeFaultCode::TunUnavailable { .. } => self.set_tun_fault(fault, message),
+            RuntimeFaultCode::SystemProxyFailed => self.set_sysproxy_fault(fault, message),
+            _ => self.set_kernel_fault(fault, message),
+        }
     }
 
-    /// Clears both `last_error` and `last_fault`.
-    pub fn clear_error(&mut self) {
+    /// Records a kernel-domain fault without clobbering orthogonal TUN or system proxy faults.
+    pub fn set_kernel_fault(&mut self, fault: RuntimeFault, message: String) {
+        self.kernel_fault = Some(fault);
+        self.sync_primary_fault(Some(message));
+    }
+
+    /// Records a TUN-domain fault without clobbering orthogonal kernel or system proxy faults.
+    pub fn set_tun_fault(&mut self, fault: RuntimeFault, message: String) {
+        let promoted = self.kernel_fault.is_none();
+        self.tun_fault = Some(fault);
+        self.sync_primary_fault(promoted.then_some(message));
+    }
+
+    /// Records a system-proxy-domain fault without clobbering orthogonal kernel or TUN faults.
+    pub fn set_sysproxy_fault(&mut self, fault: RuntimeFault, message: String) {
+        let promoted = self.kernel_fault.is_none() && self.tun_fault.is_none();
+        self.sysproxy_fault = Some(fault);
+        self.sync_primary_fault(promoted.then_some(message));
+    }
+
+    /// Clears only the kernel-domain fault, preserving active TUN or system proxy faults.
+    pub fn clear_kernel_fault(&mut self) {
+        self.kernel_fault = None;
+        self.sync_primary_fault(None);
+    }
+
+    /// Clears only the TUN-domain fault, preserving active kernel or system proxy faults.
+    pub fn clear_tun_fault(&mut self) {
+        self.tun_fault = None;
+        // Also clear legacy unslotted `last_error`/`last_fault` if it held a TUN diagnostic.
+        if self.kernel_fault.is_none()
+            && self.sysproxy_fault.is_none()
+            && (matches!(
+                self.last_fault.as_ref().map(|f| &f.code),
+                Some(RuntimeFaultCode::TunUnavailable { .. })
+            ) || self
+                .last_error
+                .as_deref()
+                .is_some_and(|e| TunUnavailableReason::parse_message(e).is_some()))
+        {
+            self.last_fault = None;
+            self.last_error = None;
+        } else {
+            self.sync_primary_fault(None);
+        }
+    }
+
+    /// Clears only the system-proxy-domain fault, preserving active kernel or TUN faults.
+    pub fn clear_sysproxy_fault(&mut self) {
+        self.sysproxy_fault = None;
+        self.sync_primary_fault(None);
+    }
+
+    /// Clears all orthogonal fault slots along with `last_error` and `last_fault`.
+    pub fn clear_all_faults(&mut self) {
+        self.kernel_fault = None;
+        self.tun_fault = None;
+        self.sysproxy_fault = None;
         self.last_error = None;
         self.last_fault = None;
+    }
+
+    /// Clears the kernel-domain fault (and any unslotted legacy `last_error`), while preserving
+    /// any active orthogonal TUN or system proxy fault.
+    pub fn clear_error(&mut self) {
+        self.clear_kernel_fault();
+    }
+
+    fn sync_primary_fault(&mut self, explicit_message: Option<String>) {
+        let primary = self
+            .kernel_fault
+            .clone()
+            .or_else(|| self.tun_fault.clone())
+            .or_else(|| self.sysproxy_fault.clone());
+        match primary {
+            Some(fault) => {
+                let message = explicit_message.unwrap_or_else(|| fault_summary_message(&fault));
+                self.last_fault = Some(fault);
+                self.last_error = Some(message);
+            }
+            None => {
+                self.last_fault = None;
+                self.last_error = None;
+            }
+        }
     }
 
     /// Returns `true` when Service Mode is enabled, the kernel is stopped, and `verve-service` is
@@ -538,7 +674,13 @@ impl RuntimeSlice {
             KernelRecoveryState::Idle => {}
         }
 
-        if let Some(fault) = self.last_fault.clone() {
+        if let Some(fault) = self
+            .kernel_fault
+            .clone()
+            .or_else(|| self.tun_fault.clone())
+            .or_else(|| self.sysproxy_fault.clone())
+            .or_else(|| self.last_fault.clone())
+        {
             return Some(fault);
         }
 
@@ -596,6 +738,7 @@ impl Default for RuntimeSlice {
             service_error_kind: None,
             service_supports_staging: false,
             service_last_exit_reason: None,
+            service_last_exit: None,
             service_restart_count: 0,
             kernel_binary: MihomoBinaryResolution::NotFound,
             update: UpdateRuntimeState::default(),
@@ -603,9 +746,47 @@ impl Default for RuntimeSlice {
             sysproxy_guard_paused: false,
             geo_data: GeoDataState::Idle,
             running_previous_revision: None,
+            kernel_fault: None,
+            tun_fault: None,
+            sysproxy_fault: None,
             last_error: None,
             last_fault: None,
         }
+    }
+}
+
+fn fault_summary_message(fault: &RuntimeFault) -> String {
+    if let RuntimeFaultCode::TunUnavailable { reason } = fault.code {
+        return reason.to_string();
+    }
+    if let Some(detail) = fault
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return detail.to_owned();
+    }
+    match fault.code {
+        RuntimeFaultCode::NoActiveProfile => CoreError::NoActiveProfile.to_string(),
+        RuntimeFaultCode::KernelBinaryNotFound => CoreError::KernelBinaryNotFound.to_string(),
+        RuntimeFaultCode::PortInUse { port } => format!("mixed_port {port} is unavailable"),
+        RuntimeFaultCode::CompileFailed => "configuration compilation failed".to_owned(),
+        RuntimeFaultCode::TunUnavailable { reason } => reason.to_string(),
+        RuntimeFaultCode::SystemProxyFailed => "system proxy error".to_owned(),
+        RuntimeFaultCode::GeoDataFailed => "geo database download failed".to_owned(),
+        RuntimeFaultCode::ServiceNeedsRepair { .. } => {
+            "verve-service requires repair or reinstallation".to_owned()
+        }
+        RuntimeFaultCode::ServiceUnavailable { .. } => "verve-service is unavailable".to_owned(),
+        RuntimeFaultCode::KernelRecoveryRestarting {
+            attempt,
+            max_attempts,
+        } => format!("kernel exited unexpectedly; restarting ({attempt}/{max_attempts})"),
+        RuntimeFaultCode::KernelRecoveryGaveUp { crashes } => {
+            format!("kernel automatic restart stopped after {crashes} crashes")
+        }
+        RuntimeFaultCode::KernelFailed => "kernel error".to_owned(),
     }
 }
 
@@ -1036,5 +1217,70 @@ mod tests {
             ipc_untrusted.primary_action,
             Some(RecoveryAction::RepairService)
         );
+    }
+
+    #[test]
+    fn scoped_fault_slots_isolate_kernel_tun_and_sysproxy_domains() {
+        let mut rt = RuntimeSlice::default();
+        rt.set_core_error(&CoreError::Sys(verve_sys::SysError::Proxy(
+            "WinINET busy".into(),
+        )));
+        rt.set_core_error(&CoreError::TunUnavailable(
+            TunUnavailableReason::DeviceCreationFailed,
+        ));
+        rt.set_core_error(&CoreError::PortInUse {
+            port: 7897,
+            detail: "in use".into(),
+        });
+
+        assert_eq!(
+            rt.active_fault(false).map(|f| f.code),
+            Some(RuntimeFaultCode::PortInUse { port: 7897 })
+        );
+
+        rt.clear_kernel_fault();
+        assert_eq!(
+            rt.active_fault(false).map(|f| f.code),
+            Some(RuntimeFaultCode::TunUnavailable {
+                reason: TunUnavailableReason::DeviceCreationFailed,
+            })
+        );
+
+        rt.clear_tun_fault();
+        assert_eq!(
+            rt.active_fault(false).map(|f| f.code),
+            Some(RuntimeFaultCode::SystemProxyFailed)
+        );
+
+        rt.clear_sysproxy_fault();
+        assert!(rt.active_fault(false).is_none());
+        assert!(rt.last_error.is_none());
+        assert!(rt.last_fault.is_none());
+    }
+
+    #[test]
+    fn kernel_exit_kind_classifies_client_stop_and_crash_reasons() {
+        assert_eq!(KernelExitKind::from_reason(""), None);
+        assert_eq!(KernelExitKind::from_reason("   "), None);
+        assert_eq!(
+            KernelExitKind::from_reason(verve_protocol::CLIENT_STOP_EXIT_REASON),
+            Some(KernelExitKind::ClientStopped)
+        );
+        assert_eq!(
+            KernelExitKind::from_reason("STOPPED BY CLIENT REQUEST"),
+            Some(KernelExitKind::ClientStopped)
+        );
+        assert_eq!(
+            KernelExitKind::from_reason("signal 9"),
+            Some(KernelExitKind::Crashed {
+                reason: "signal 9".into(),
+            })
+        );
+
+        let mut rt = RuntimeSlice::default();
+        rt.set_service_last_exit_reason(Some(verve_protocol::CLIENT_STOP_EXIT_REASON.into()));
+        assert_eq!(rt.service_last_exit, Some(KernelExitKind::ClientStopped));
+        rt.set_service_last_exit_reason(None);
+        assert_eq!(rt.service_last_exit, None);
     }
 }

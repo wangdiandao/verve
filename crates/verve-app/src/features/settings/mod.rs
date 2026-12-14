@@ -425,21 +425,28 @@ impl SettingsView {
     }
 
     /// Returns the non-benign `service_last_exit_reason` that should be surfaced to the user,
-    /// hiding intentional user stops (`"stopped by client request"`) and reasons dismissed by
+    /// hiding intentional user stops (`KernelExitKind::ClientStopped`) and reasons dismissed by
     /// the user in the current session.
     pub(super) fn visible_service_last_exit_reason(
         &self,
         runtime: &verve_core::RuntimeSlice,
     ) -> Option<String> {
-        let reason = runtime
-            .service_last_exit_reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        if reason.eq_ignore_ascii_case("stopped by client request") {
-            return None;
-        }
-        if self.dismissed_service_exit_reason.as_deref() == Some(reason) {
+        let reason = match runtime.service_last_exit.as_ref() {
+            Some(verve_core::KernelExitKind::ClientStopped) => return None,
+            Some(verve_core::KernelExitKind::Crashed { reason }) => reason.trim(),
+            None => {
+                let raw = runtime
+                    .service_last_exit_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                if raw.eq_ignore_ascii_case(verve_core::protocol::CLIENT_STOP_EXIT_REASON) {
+                    return None;
+                }
+                raw
+            }
+        };
+        if reason.is_empty() || self.dismissed_service_exit_reason.as_deref() == Some(reason) {
             return None;
         }
         Some(reason.to_owned())
