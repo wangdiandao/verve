@@ -18,9 +18,10 @@ use thiserror::Error;
 
 pub use archive::{
     ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC, ArchiveKdfParams, ArchiveManifest,
-    create_encrypted_archive, create_encrypted_archive_with_params,
-    export_encrypted_archive_to_file, restore_encrypted_archive,
-    restore_encrypted_archive_from_file, sha256_hex, validate_snapshot_id,
+    MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, create_encrypted_archive,
+    create_encrypted_archive_with_params, export_encrypted_archive_to_file,
+    restore_encrypted_archive, restore_encrypted_archive_from_file, sha256_hex,
+    validate_snapshot_id,
 };
 /// Fuzzing entry points (enabled only by the `fuzzing` feature used by `fuzz/`).
 #[cfg(feature = "fuzzing")]
@@ -48,7 +49,8 @@ pub mod fuzzing {
 pub use local::LocalDirectoryBackend;
 pub use memory::InMemoryBackupBackend;
 pub use webdav::{
-    MAX_ARCHIVE_DOWNLOAD_BYTES, MAX_PROPFIND_RESPONSE_BYTES, WebDavBackend, WebDavEndpoint,
+    DEFAULT_WEBDAV_TIMEOUT, DEFAULT_WEBDAV_TRANSFER_TIMEOUT, MAX_ARCHIVE_DOWNLOAD_BYTES,
+    MAX_PROPFIND_RESPONSE_BYTES, WebDavBackend, WebDavEndpoint,
 };
 
 /// Metadata describing an immutable encrypted backup snapshot.

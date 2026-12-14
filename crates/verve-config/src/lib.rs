@@ -21,7 +21,7 @@ pub use manager::{
     PORTABLE_DATA_DIR, PORTABLE_MARKER_FILE, instance_app_id, is_dev_build, is_portable_install,
     portable_data_dir, portable_data_dir_for_exe,
 };
-pub use recovery::{StoreNotice, StoreNoticeKind, rolling_backup_path};
+pub use recovery::{SaveOutcome, StoreNotice, StoreNoticeKind, rolling_backup_path};
 pub use sanitize::{
     REDACTED_PLACEHOLDER, sanitize_url_credentials_and_query, sanitize_yaml_secrets,
 };
@@ -40,4 +40,5 @@ pub use syncable::{
     MIN_DELAY_TEST_TIMEOUT_MS, MIN_EXTERNAL_CONTROLLER_SECRET_LEN,
     MIN_SYSPROXY_GUARD_INTERVAL_SECS, MIN_TUN_MTU, ProfileEntry, ProfileSource, SyncableConfig,
     TunConfig, generate_controller_secret, normalize_hotkey_shortcut, normalize_locale,
+    validate_tun_interface_name,
 };

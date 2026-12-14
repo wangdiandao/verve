@@ -38,6 +38,9 @@ const MAX_KDF_PARALLELISM: u32 = 16;
 const MAX_ARCHIVE_ENTRIES: usize = 1_024;
 const MAX_UNCOMPRESSED_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 
+/// Maximum encrypted backup archive file size accepted by [`restore_encrypted_archive_from_file`] (`64 MiB`).
+pub const MAX_ENCRYPTED_ARCHIVE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Argon2id key derivation parameters embedded into each encrypted backup archive header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveKdfParams {
@@ -362,12 +365,28 @@ pub fn restore_encrypted_archive(
     }
     let restored = SyncableConfig::from_toml_str(&settings_toml)?;
 
-    // Validate all referenced profile YAMLs exist before touching disk.
+    // Validate all referenced profile YAMLs and per-profile overrides exist before touching disk.
     for entry in &restored.profiles {
         if !profiles.contains_key(&entry.file_name) {
             return Err(SyncError::InvalidArchive(format!(
                 "backup archive is missing profile YAML `profiles/{}` referenced by `{}`",
                 entry.file_name, entry.id
+            )));
+        }
+        if let Some(ref merge_file) = entry.merge_file_name
+            && !overrides.contains_key(merge_file)
+        {
+            return Err(SyncError::InvalidArchive(format!(
+                "backup archive is missing merge override `overrides/{merge_file}` referenced by `{}`",
+                entry.id
+            )));
+        }
+        if let Some(ref script_file) = entry.script_file_name
+            && !overrides.contains_key(script_file)
+        {
+            return Err(SyncError::InvalidArchive(format!(
+                "backup archive is missing script override `overrides/{script_file}` referenced by `{}`",
+                entry.id
             )));
         }
     }
@@ -408,6 +427,17 @@ fn rollback_directory_files(dir: &Path, previous: &BTreeMap<String, Vec<u8>>) {
     let _ = prune_unlisted_files(dir, &keep);
 }
 
+fn rollback_settings_file(path: &Path, previous: Option<&[u8]>) {
+    match previous {
+        Some(bytes) => {
+            let _ = atomic_write_bytes(path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn apply_restore_files_and_commit<F>(
     manager: &ConfigManager,
     profiles: &BTreeMap<String, Vec<u8>>,
@@ -417,12 +447,38 @@ fn apply_restore_files_and_commit<F>(
 where
     F: FnOnce() -> Result<(), SyncError>,
 {
+    apply_restore_files_with_pruner(
+        manager,
+        profiles,
+        overrides,
+        commit_settings,
+        prune_unlisted_files,
+    )
+}
+
+fn apply_restore_files_with_pruner<F, P>(
+    manager: &ConfigManager,
+    profiles: &BTreeMap<String, Vec<u8>>,
+    overrides: &BTreeMap<String, Vec<u8>>,
+    commit_settings: F,
+    mut pruner: P,
+) -> Result<(), SyncError>
+where
+    F: FnOnce() -> Result<(), SyncError>,
+    P: FnMut(&Path, &BTreeSet<String>) -> Result<(), SyncError>,
+{
     let profiles_dir = manager.profiles_dir();
     let overrides_dir = manager.overrides_dir();
+    let settings_path = manager.settings_path();
     let prev_profiles = snapshot_regular_files(&profiles_dir)?;
     let prev_overrides = snapshot_regular_files(&overrides_dir)?;
+    let prev_settings = match std::fs::read(&settings_path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(SyncError::Io(err)),
+    };
 
-    let stage_and_commit = || -> Result<(), SyncError> {
+    let stage_commit_and_prune = || -> Result<(), SyncError> {
         for (file_name, bytes) in profiles {
             let dest = manager.profile_path(file_name)?;
             atomic_write_bytes(&dest, bytes)?;
@@ -432,21 +488,22 @@ where
             atomic_write_bytes(&dest, bytes)?;
         }
         commit_settings()?;
+
+        let restored_profile_names: BTreeSet<String> = profiles.keys().cloned().collect();
+        pruner(&profiles_dir, &restored_profile_names)?;
+
+        let restored_override_names: BTreeSet<String> = overrides.keys().cloned().collect();
+        pruner(&overrides_dir, &restored_override_names)?;
+
         Ok(())
     };
 
-    if let Err(err) = stage_and_commit() {
+    if let Err(err) = stage_commit_and_prune() {
+        rollback_settings_file(&settings_path, prev_settings.as_deref());
         rollback_directory_files(&profiles_dir, &prev_profiles);
         rollback_directory_files(&overrides_dir, &prev_overrides);
         return Err(err);
     }
-
-    // Only prune stale files after settings.toml has been durably committed.
-    let restored_profile_names: BTreeSet<String> = profiles.keys().cloned().collect();
-    prune_unlisted_files(&profiles_dir, &restored_profile_names)?;
-
-    let restored_override_names: BTreeSet<String> = overrides.keys().cloned().collect();
-    prune_unlisted_files(&overrides_dir, &restored_override_names)?;
 
     Ok(())
 }
@@ -483,6 +540,7 @@ pub(crate) fn parse_archive_payload(zip_bytes: Vec<u8>) -> Result<ArchivePayload
     let mut settings_raw: Option<String> = None;
     let mut profiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut seen_entries: BTreeSet<String> = BTreeSet::new();
     let mut total_uncompressed: u64 = 0;
 
     for idx in 0..zip.len() {
@@ -502,6 +560,11 @@ pub(crate) fn parse_archive_payload(zip_bytes: Vec<u8>) -> Result<ArchivePayload
                 "unsafe archive entry path `{name}`"
             )));
         }
+        if !seen_entries.insert(name.to_ascii_lowercase()) {
+            return Err(SyncError::InvalidArchive(format!(
+                "duplicate archive entry `{name}`"
+            )));
+        }
 
         let mut buf = Vec::new();
         let remaining = MAX_UNCOMPRESSED_TOTAL_BYTES.saturating_sub(total_uncompressed);
@@ -517,9 +580,15 @@ pub(crate) fn parse_archive_payload(zip_bytes: Vec<u8>) -> Result<ArchivePayload
         }
 
         if name == "manifest.json" {
-            let _: ArchiveManifest = serde_json::from_slice(&buf).map_err(|err| {
+            let manifest: ArchiveManifest = serde_json::from_slice(&buf).map_err(|err| {
                 SyncError::InvalidArchive(format!("malformed manifest.json: {err}"))
             })?;
+            if manifest.format_version != u32::from(ARCHIVE_FORMAT_VERSION) {
+                return Err(SyncError::InvalidArchive(format!(
+                    "unsupported manifest format_version {} (expected {})",
+                    manifest.format_version, ARCHIVE_FORMAT_VERSION
+                )));
+            }
         } else if name == "settings.toml" {
             let text = String::from_utf8(buf).map_err(|err| {
                 SyncError::InvalidArchive(format!("settings.toml is not valid UTF-8: {err}"))
@@ -559,13 +628,30 @@ pub fn export_encrypted_archive_to_file(
     Ok(meta)
 }
 
-/// Reads an encrypted backup archive from `src_path`, decrypts it, and restores it into `manager`.
+/// Reads an encrypted backup archive from `src_path` (capped at [`MAX_ENCRYPTED_ARCHIVE_FILE_BYTES`]),
+/// decrypts it, and restores it into `manager`.
 pub fn restore_encrypted_archive_from_file(
     manager: &ConfigManager,
     passphrase: &str,
     src_path: &Path,
 ) -> Result<SyncableConfig, SyncError> {
-    let bytes = std::fs::read(src_path)?;
+    let file = std::fs::File::open(src_path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_ENCRYPTED_ARCHIVE_FILE_BYTES
+    {
+        return Err(SyncError::InvalidArchive(format!(
+            "encrypted archive file exceeds maximum allowed size ({} > {MAX_ENCRYPTED_ARCHIVE_FILE_BYTES} bytes)",
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ENCRYPTED_ARCHIVE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > MAX_ENCRYPTED_ARCHIVE_FILE_BYTES {
+        return Err(SyncError::InvalidArchive(format!(
+            "encrypted archive file exceeds maximum allowed size ({MAX_ENCRYPTED_ARCHIVE_FILE_BYTES} bytes)"
+        )));
+    }
     restore_encrypted_archive(manager, &bytes, passphrase)
 }
 
@@ -783,5 +869,88 @@ mod tests {
         );
         assert!(!manager.profile_path("added.yaml").unwrap().exists());
         assert!(!manager.override_path("added.merge.yaml").unwrap().exists());
+    }
+
+    #[test]
+    fn restore_rolls_back_settings_profiles_and_overrides_when_prune_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ConfigManager::open(dir.path()).unwrap();
+        let orig_cfg = SyncableConfig {
+            mixed_port: 17111,
+            ..Default::default()
+        };
+        manager.save_syncable(&orig_cfg).unwrap();
+        manager
+            .write_profile_yaml("orig.yaml", "original-profile\n")
+            .unwrap();
+        manager
+            .write_override_file("orig.merge.yaml", "original-override\n")
+            .unwrap();
+
+        let new_cfg = SyncableConfig {
+            mixed_port: 17222,
+            ..Default::default()
+        };
+        let mut new_profiles = BTreeMap::new();
+        new_profiles.insert("restored.yaml".into(), b"restored-profile\n".to_vec());
+        let new_overrides = BTreeMap::new();
+
+        let err = apply_restore_files_with_pruner(
+            &manager,
+            &new_profiles,
+            &new_overrides,
+            || {
+                manager.save_syncable(&new_cfg)?;
+                Ok(())
+            },
+            |_dir, _keep| {
+                Err(SyncError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated locked file during prune",
+                )))
+            },
+        )
+        .expect_err("prune failure must propagate");
+        assert!(err.to_string().contains("simulated locked file"));
+
+        assert_eq!(manager.load_syncable().unwrap().mixed_port, 17111);
+        assert_eq!(
+            manager.read_profile_yaml("orig.yaml").unwrap(),
+            "original-profile\n"
+        );
+        assert_eq!(
+            manager.read_override_file("orig.merge.yaml").unwrap(),
+            "original-override\n"
+        );
+        assert!(!manager.profile_path("restored.yaml").unwrap().exists());
+    }
+
+    #[test]
+    fn payload_parser_rejects_duplicate_entries_and_unknown_manifest_version() {
+        let dup_zip = zip_with(&[
+            ("settings.toml", b"schema_version = 1\n"),
+            ("profiles/a.yaml", b"proxies: []\n"),
+            ("profiles/A.yaml", b"proxies: []\n"),
+        ]);
+        assert!(matches!(
+            parse_archive_payload(dup_zip),
+            Err(SyncError::InvalidArchive(msg)) if msg.contains("duplicate")
+        ));
+
+        let bad_manifest = serde_json::to_vec(&ArchiveManifest {
+            format_version: 99,
+            created_at_unix_secs: 1,
+            app_version: "9.9.9".into(),
+            files: vec!["settings.toml".into()],
+        })
+        .unwrap();
+        let bad_ver_zip = zip_with(&[
+            ("manifest.json", &bad_manifest),
+            ("settings.toml", b"schema_version = 1\n"),
+        ]);
+        assert!(matches!(
+            parse_archive_payload(bad_ver_zip),
+            Err(SyncError::InvalidArchive(msg)) if msg.contains("format_version")
+        ));
     }
 }

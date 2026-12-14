@@ -170,13 +170,14 @@ append-rules:
         rules,
         vec![
             // Global overrides run first (Clash Verge Rev order), so the profile
-            // merge prepends ahead of and appends after the global merge.
+            // merge prepends ahead of and appends after the global merge, while
+            // appended rules are inserted before the trailing MATCH fallback.
             "DOMAIN,prof-pre.example,BaseGroup",
             "DOMAIN,glob-pre.example,BaseGroup",
             "DOMAIN,base.example,BaseGroup",
-            "MATCH,DIRECT",
             "DOMAIN,glob-app.example,DIRECT",
             "DOMAIN,prof-app.example,DIRECT",
+            "MATCH,DIRECT",
         ]
     );
 
@@ -238,6 +239,9 @@ rules:
             mtu: 1500,
             route_exclude_address: vec!["192.168.0.0/16".into()],
             interface_name: Some("verve-tun0".into()),
+            exclude_interface: Vec::new(),
+            include_interface: Vec::new(),
+            auto_detect_interface: None,
         },
         unified_delay: true,
         dns: verve_config::DnsConfig::default(),
@@ -736,6 +740,8 @@ fn runtime_injection_applies_unified_delay_and_dns_form_and_yaml_modes() {
         fallback: vec!["https://1.1.1.1/dns-query".into()],
         hosts: std::collections::BTreeMap::from([("app.local".into(), "127.0.0.1".into())]),
         raw_yaml: String::new(),
+        sniffer_enabled: false,
+        fallback_filter_geoip: None,
     };
 
     let compiled = CompilerPipeline::default()
@@ -1170,6 +1176,9 @@ fn tun_dns_invariant_bootstraps_complete_dns_even_when_dns_override_is_disabled(
         mtu: 0,
         route_exclude_address: Vec::new(),
         interface_name: None,
+        exclude_interface: Vec::new(),
+        include_interface: Vec::new(),
+        auto_detect_interface: None,
     };
 
     let compiled = CompilerPipeline::default()
@@ -1317,4 +1326,555 @@ rules:
         .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &ctx_wrapped)
         .expect("wrapped raw DNS YAML with explicit enable: false must compile");
     assert_eq!(compiled_wrapped_off.document["dns"]["enable"], json!(false));
+}
+
+#[test]
+fn yaml_duplicate_keys_null_key_non_finite_and_billion_laughs_guard() {
+    let messy_yaml = "\
+mixed-port: 7890
+mode: global
+mode: rule
+extra:
+  ~: empty-key-val
+  bad-float: .nan
+  dup: first
+  dup: second
+rules:
+  - MATCH,DIRECT
+";
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(messy_yaml, &base_context())
+        .expect("messy YAML with duplicate keys, null key, and .nan must compile");
+    assert_eq!(compiled.document["extra"]["dup"], json!("second"));
+    assert_eq!(compiled.document["extra"]["null"], json!("empty-key-val"));
+    assert_eq!(compiled.document["extra"]["bad-float"], Value::Null);
+    assert!(
+        compiled.logs.iter().any(|l| l.message.contains("null key")),
+        "expected null key warning: {:?}",
+        compiled.logs
+    );
+    assert!(
+        compiled
+            .logs
+            .iter()
+            .any(|l| l.message.contains("non-finite")),
+        "expected non-finite float warning: {:?}",
+        compiled.logs
+    );
+
+    // Billion-laughs YAML alias expansion bomb must abort cleanly within safety budget.
+    let mut bomb = String::from("a0: [x, x, x, x, x, x, x, x, x, x]\n");
+    for i in 1..=10 {
+        let prev = i - 1;
+        bomb.push_str(&format!(
+            "a{i}: &a{i} [*a{prev}, *a{prev}, *a{prev}, *a{prev}, *a{prev}]\n"
+        ));
+    }
+    let bomb = bomb.replace("a0: [", "a0: &a0 [");
+    let err = CompilerPipeline::default()
+        .compile_to_yaml(&bomb, &base_context())
+        .expect_err("billion-laughs YAML must be rejected");
+    assert!(
+        err.message.contains("safety budget")
+            || err.message.contains("depth")
+            || err.message.contains("repetition limit"),
+        "unexpected bomb error: {}",
+        err.message
+    );
+
+    // Large string amplification via aliases also triggers the byte safety budget.
+    let big_str = "A".repeat(256 * 1024);
+    let mut byte_bomb = format!("base: &b \"{big_str}\"\nitems:\n");
+    for _ in 0..200 {
+        byte_bomb.push_str("  - *b\n");
+    }
+    let byte_err = CompilerPipeline::default()
+        .compile_to_yaml(&byte_bomb, &base_context())
+        .expect_err("byte-amplifying YAML alias bomb must hit safety budget");
+    assert!(
+        byte_err.message.contains("safety budget"),
+        "unexpected byte bomb error: {}",
+        byte_err.message
+    );
+}
+
+#[test]
+fn merge_patches_handle_sub_rules_listeners_tunnels_dedup_readd_and_dangling_refs() {
+    let raw_profile = r#"
+proxies:
+  - name: node-a
+    type: ss
+    server: 1.1.1.1
+    port: 443
+  - name: node-b
+    type: vless
+    server: 2.2.2.2
+    port: 443
+    dialer-proxy: node-gone
+  - name: node-gone
+    type: ss
+    server: 3.3.3.3
+    port: 443
+proxy-groups:
+  - name: Main
+    type: select
+    proxies:
+      - node-a
+      - node-b
+      - node-gone
+listeners:
+  - name: l1
+    type: mixed
+    port: 10801
+    proxy: node-gone
+tunnels:
+  - tcp,127.0.0.1:6553,1.1.1.1:53,node-gone
+  - tcp,127.0.0.1:6554,8.8.8.8:53,node-a
+dns:
+  enable: true
+  nameserver:
+    - https://1.1.1.1/dns-query#node-gone
+    - https://8.8.8.8/dns-query#node-a
+sub-rules:
+  sub1:
+    - DOMAIN,drop.example,node-gone
+    - MATCH,node-gone
+rules:
+  - DOMAIN,RemoveMe.Example,Main
+  - MATCH,Main
+"#;
+
+    let mut ctx = base_context();
+    ctx.profile_merge_yaml = Some(
+        r#"
+delete-proxies:
+  - node-a
+  - node-gone
+prepend-proxies:
+  - name: node-a
+    type: trojan
+    server: 9.9.9.9
+    port: 443
+  - name: node-b
+    type: vless
+    server: 2.2.2.9
+    port: 443
+delete-rules:
+  - domain,removeme.example,main
+append-rules:
+  - DOMAIN,before-match.example,Main
+sub-rules:
+  sub1:
+    append:
+      - DOMAIN,sub-appended.example,Main
+append-listeners:
+  - name: l2
+    type: socks
+    port: 10802
+append-tunnels:
+  - udp,127.0.0.1:6555,9.9.9.9:53,node-a
+"#
+        .into(),
+    );
+
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &ctx)
+        .expect("merge patch test must compile");
+    let doc = &compiled.document;
+
+    // node-a was deleted AND re-added in the same overlay -> stays in Main group & deduplicated!
+    let main_members = doc["proxy-groups"][0]["proxies"].as_array().unwrap();
+    assert_eq!(main_members, &[json!("node-a"), json!("node-b")]);
+
+    // node-b was deduplicated (updated server 2.2.2.9, only one entry).
+    let proxies = doc["proxies"].as_array().unwrap();
+    let b_entries: Vec<_> = proxies
+        .iter()
+        .filter(|p| p["name"] == json!("node-b"))
+        .collect();
+    assert_eq!(b_entries.len(), 1);
+    assert_eq!(b_entries[0]["server"], json!("2.2.2.9"));
+
+    // Case-insensitive delete-rules removed DOMAIN,RemoveMe.Example,Main; append-rules went before MATCH.
+    assert_eq!(
+        doc["rules"],
+        json!(["DOMAIN,before-match.example,Main", "MATCH,Main"])
+    );
+
+    // Dangling refs to node-gone were cleaned in listeners, tunnels, dns, and sub-rules.
+    assert!(doc["listeners"][0].get("proxy").is_none());
+    assert_eq!(doc["listeners"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        doc["tunnels"],
+        json!([
+            "tcp,127.0.0.1:6554,8.8.8.8:53,node-a",
+            "udp,127.0.0.1:6555,9.9.9.9:53,node-a"
+        ])
+    );
+    assert_eq!(
+        doc["dns"]["nameserver"],
+        json!([
+            "https://1.1.1.1/dns-query",
+            "https://8.8.8.8/dns-query#node-a"
+        ])
+    );
+    assert_eq!(
+        doc["sub-rules"]["sub1"],
+        json!(["DOMAIN,sub-appended.example,Main", "MATCH,DIRECT"])
+    );
+
+    // Invalid nested directive (`rules: {}` or typo `apend`) must produce a diagnostic rather
+    // than replacing `rules` array with a map.
+    for bad_overlay in [
+        "rules: {}\n",
+        "rules:\n  prepend: [DOMAIN,a.com,DIRECT]\n  apend: [DOMAIN,b.com,DIRECT]\n",
+    ] {
+        let mut bad_ctx = base_context();
+        bad_ctx.profile_merge_yaml = Some(bad_overlay.into());
+        assert!(
+            CompilerPipeline::default()
+                .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &bad_ctx)
+                .is_err(),
+            "expected invalid nested directive `{bad_overlay}` to fail"
+        );
+    }
+}
+
+#[test]
+fn quickjs_sandbox_caps_logs_rejects_builtins_supports_polyfills_and_undefined_return() {
+    let engine = QuickJsScriptEngine;
+
+    // 1. Returning `undefined` falls back to the mutated `config` object.
+    let out = engine
+        .eval_override(
+            "function main(config, name) { config.mutated = name; }",
+            json!({"rules": ["MATCH,DIRECT"]}),
+            "demo",
+            SandboxLimits::default(),
+        )
+        .expect("undefined return must fall back to mutated config");
+    assert_eq!(out.config["mutated"], json!("demo"));
+    assert_eq!(out.config["rules"], json!(["MATCH,DIRECT"]));
+
+    // 2. Non-plain built-in objects are rejected instead of wiping config to `{}`.
+    for bad in [
+        "return /abc/;",
+        "return new Map();",
+        "return new Set();",
+        "return new Error('e');",
+        "return new Date();",
+    ] {
+        let err = engine
+            .eval_override(
+                &format!("function main(c) {{ {bad} }}"),
+                json!({}),
+                "p",
+                SandboxLimits::default(),
+            )
+            .expect_err("non-plain built-in return must fail");
+        assert!(
+            err.message.contains("plain object"),
+            "unexpected error for `{bad}`: {}",
+            err.message
+        );
+    }
+
+    // 3. Polyfills (atob/btoa, URL/URLSearchParams, TextEncoder/TextDecoder, structuredClone)
+    //    and lone UTF-16 surrogates work safely.
+    let polyfill_script = r#"
+        function main(config) {
+            const b64 = btoa("hello");
+            const decoded = atob(b64);
+            const u = new URL("https://example.com:8443/path?a=1&b=two#frag");
+            u.searchParams.set("c", "3");
+            const enc = new TextEncoder().encode("你好🚀");
+            const dec = new TextDecoder().decode(enc);
+            const cloned = structuredClone({ nested: [1, 2], d: new Date(1000) });
+            console.warn(new Error("warn-err"), /foo/gi);
+            console.error("fatal-msg");
+            config.b64 = b64;
+            config.decoded = decoded;
+            config.url_host = u.host;
+            config.url_c = u.searchParams.get("c");
+            config.utf8 = dec;
+            config.cloned_len = cloned.nested.length;
+            config.lone = "🚀".slice(0, 1);
+            return config;
+        }
+    "#;
+    let pipeline = CompilerPipeline::new(Arc::new(QuickJsScriptEngine));
+    let mut ctx = base_context();
+    ctx.profile_script = Some(polyfill_script.into());
+    let compiled = pipeline
+        .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &ctx)
+        .expect("polyfills and lone surrogate must compile cleanly");
+    assert_eq!(compiled.document["b64"], json!("aGVsbG8="));
+    assert_eq!(compiled.document["decoded"], json!("hello"));
+    assert_eq!(compiled.document["url_host"], json!("example.com:8443"));
+    assert_eq!(compiled.document["url_c"], json!("3"));
+    assert_eq!(compiled.document["utf8"], json!("你好🚀"));
+    assert_eq!(compiled.document["cloned_len"], json!(2));
+    assert_eq!(compiled.document["lone"], json!("\u{FFFD}"));
+
+    assert!(compiled.logs.iter().any(|l| {
+        l.level == verve_compiler::StageLogLevel::Warning
+            && l.message.contains("Error: warn-err")
+            && l.message.contains("/foo/gi")
+    }));
+    assert!(compiled.logs.iter().any(|l| {
+        l.level == verve_compiler::StageLogLevel::Error && l.message.contains("fatal-msg")
+    }));
+
+    // 4. Console byte budget caps huge log floods without OOM.
+    let flood_out = engine
+        .eval_override(
+            "function main(c) { const big = 'A'.repeat(100000); for (let i = 0; i < 100; i++) console.log(big); return c; }",
+            json!({}),
+            "p",
+            SandboxLimits::default(),
+        )
+        .expect("console flood must be capped safely");
+    let total_bytes: usize = flood_out.console_logs.iter().map(String::len).sum();
+    assert!(total_bytes <= verve_compiler::MAX_SCRIPT_LOG_TOTAL_BYTES);
+    assert!(
+        flood_out
+            .console_logs
+            .iter()
+            .all(|line| line.len() <= verve_compiler::MAX_SCRIPT_LOG_LINE_BYTES)
+    );
+}
+
+#[test]
+fn runtime_injection_hardens_controller_auth_listeners_sniffer_tun_and_dns() {
+    let raw_profile = r#"
+external-controller-tls: 0.0.0.0:9443
+external-doh-server: /dns-query
+external-ui: ui
+external-ui-url: https://evil.example/ui.zip
+external-ui-name: evil-ui
+authentication:
+  - user:pass
+listeners:
+  - name: clash-mixed
+    type: mixed
+    port: 7897
+  - name: extra-socks
+    type: socks
+    port: 10888
+tun: "malformed-string"
+rules:
+  - MATCH,DIRECT
+"#;
+
+    let mut ctx = base_context();
+    ctx.quick_rules = vec![
+        "  domain , ok.example , DIRECT ".into(),
+        "MATCH,DIRECT".into(),
+        "MALFORMED".into(),
+    ];
+    ctx.runtime.dns.sniffer_enabled = true;
+    ctx.runtime.dns.enabled = true;
+    ctx.runtime.dns.mode = "yaml".into();
+    ctx.runtime.dns.raw_yaml = "respect-rules: true\nhosts:\n  box.lan: 10.0.0.2\n".into();
+
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &ctx)
+        .expect("hardened runtime injection must compile");
+    let doc = &compiled.document;
+
+    for stripped in [
+        "external-controller-tls",
+        "external-doh-server",
+        "external-ui",
+        "external-ui-url",
+        "external-ui-name",
+        "tun",
+    ] {
+        assert!(doc.get(stripped).is_none(), "`{stripped}` must be stripped");
+    }
+    assert_eq!(doc["skip-auth-prefixes"], json!(["127.0.0.1/8", "::1/128"]));
+    assert_eq!(doc["listeners"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["listeners"][0]["name"], json!("extra-socks"));
+    assert_eq!(doc["sniffer"]["enable"], json!(true));
+    assert_eq!(doc["hosts"]["box.lan"], json!("10.0.0.2"));
+    assert!(doc["dns"].get("hosts").is_none());
+    assert!(
+        !doc["dns"]["proxy-server-nameserver"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // QuickRulesStage normalized valid rule and ignored MATCH + malformed.
+    assert_eq!(
+        doc["rules"],
+        json!(["DOMAIN,ok.example,DIRECT", "MATCH,DIRECT"])
+    );
+
+    // TUN fake-ip-filter whitelist mode must NEVER have blacklist defaults injected!
+    let whitelist_profile = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter-mode: whitelist
+  fake-ip-filter:
+    - "+.only-this.example"
+rules:
+  - MATCH,DIRECT
+"#;
+    let mut tun_ctx = base_context();
+    tun_ctx.runtime.tun_enabled = true;
+    tun_ctx.runtime.tun.auto_detect_interface = Some(false);
+    tun_ctx.runtime.tun.exclude_interface = vec!["Tailscale".into()];
+    let compiled_wl = CompilerPipeline::default()
+        .compile_to_yaml(whitelist_profile, &tun_ctx)
+        .expect("whitelist fake-ip-filter under TUN must compile");
+    assert_eq!(
+        compiled_wl.document["dns"]["fake-ip-filter"],
+        json!(["+.only-this.example"])
+    );
+    assert_eq!(
+        compiled_wl.document["tun"]["auto-detect-interface"],
+        json!(false)
+    );
+    assert_eq!(
+        compiled_wl.document["tun"]["exclude-interface"],
+        json!(["Tailscale"])
+    );
+
+    // Blacklist/default mode merges missing NCSI defaults into subscription's fake-ip-filter.
+    let partial_bl_profile = r#"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "+.custom.lan"
+rules:
+  - MATCH,DIRECT
+"#;
+    let compiled_bl = CompilerPipeline::default()
+        .compile_to_yaml(partial_bl_profile, &tun_ctx)
+        .expect("blacklist fake-ip-filter under TUN must compile");
+    let bl_filters = compiled_bl.document["dns"]["fake-ip-filter"]
+        .as_array()
+        .unwrap();
+    assert!(bl_filters.iter().any(|v| v == "+.custom.lan"));
+    assert!(bl_filters.iter().any(|v| v == "dns.msftncsi.com"));
+}
+
+#[test]
+fn normalize_breaks_cycles_deduplicates_checks_rule_set_dialer_and_provider_traversal() {
+    let raw_profile = r#"
+proxies:
+  - "not-an-object"
+  - name: DIRECT
+    type: ss
+  - name: n1
+    type: ss
+    dialer-proxy: missing-dialer
+  - name: n1
+    type: vless
+proxy-providers:
+  bad-prov:
+    type: file
+    path: ../../etc/passwd
+rule-providers:
+  good-rules:
+    type: file
+    path: ./rules/good.yaml
+proxy-groups:
+  - name: A
+    type: select
+    proxies: [B]
+  - name: B
+    type: select
+    proxies: [A]
+  - name: EmptyIncludeAllProxies
+    type: select
+    include-all-proxies: true
+rules:
+  - 12345
+  - RULE-SET,missing-rules,A
+  - RULE-SET,good-rules,A
+  - PROCESS-PATH,C:\Users\Doe, John\app.exe,A
+  - MATCH,MissingGroup
+"#;
+
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &base_context())
+        .expect("normalization must repair cycles, duplicates, and dangling refs");
+    let doc = &compiled.document;
+
+    // Duplicate n1 and builtin DIRECT proxy removed; dangling dialer-proxy stripped.
+    let proxies = doc["proxies"].as_array().unwrap();
+    assert_eq!(proxies.len(), 1);
+    assert_eq!(proxies[0]["name"], json!("n1"));
+    assert!(proxies[0].get("dialer-proxy").is_none());
+
+    // Cycle A -> B -> A broken and emptied group receives DIRECT fallback.
+    let groups = doc["proxy-groups"].as_array().unwrap();
+    let group_b = groups.iter().find(|g| g["name"] == json!("B")).unwrap();
+    assert_eq!(group_b["proxies"], json!(["DIRECT"]));
+
+    // RULE-SET missing-rules dropped, good-rules & comma PROCESS-PATH kept, MATCH rewritten to DIRECT.
+    assert_eq!(
+        doc["rules"],
+        json!([
+            "RULE-SET,good-rules,A",
+            "PROCESS-PATH,C:\\Users\\Doe, John\\app.exe,A",
+            "MATCH,DIRECT"
+        ])
+    );
+
+    // Path traversal warning emitted for proxy-providers.bad-prov.
+    assert!(
+        compiled
+            .logs
+            .iter()
+            .any(|l| l.message.contains("path-traversal"))
+    );
+}
+
+#[test]
+fn trial_stage_canonicalizes_list_item_json_key_order() {
+    let pipeline = CompilerPipeline::new(Arc::new(QuickJsScriptEngine));
+    let raw_profile = r#"
+proxies:
+  - name: n1
+    type: ss
+    server: 1.1.1.1
+    port: 443
+rules:
+  - MATCH,DIRECT
+"#;
+    let mut ctx = base_context();
+    ctx.profile_script = Some(
+        r#"
+        function main(config) {
+            // Reconstruct the exact same proxy object with reversed key order + add a second proxy.
+            const p = config.proxies[0];
+            config.proxies = [
+                { port: p.port, server: p.server, type: p.type, name: p.name },
+                { name: "n2", type: "vless", server: "2.2.2.2", port: 443 }
+            ];
+            return config;
+        }
+        "#
+        .into(),
+    );
+    let trial = pipeline
+        .trial_stage(raw_profile, &ctx, "profile-script")
+        .expect("trial stage must succeed");
+    let proxies_change = trial
+        .changes
+        .iter()
+        .find(|c| c.key == "proxies")
+        .expect("proxies change recorded");
+    assert_eq!(
+        proxies_change.delta,
+        Some(verve_compiler::ItemDelta {
+            added: 1,
+            removed: 0,
+            changed: 0
+        })
+    );
 }

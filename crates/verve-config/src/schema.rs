@@ -94,6 +94,7 @@ where
     T: DeserializeOwned,
     F: FnMut(u32, &mut toml::Table) -> Result<(), ConfigError>,
 {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut table: toml::Table = toml::from_str(raw)?;
     let original_version = extract_schema_version(&table)?;
 
@@ -151,7 +152,8 @@ fn extract_schema_version(table: &toml::Table) -> Result<u32, ConfigError> {
     }
 }
 
-/// Validates that `name` is a single, non-empty relative file name without path separators.
+/// Validates that `name` is a single, non-empty relative file name safe on all platforms
+/// (Windows, macOS, and Linux).
 pub(crate) fn validate_safe_file_name(field: &'static str, name: &str) -> Result<(), ConfigError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed != name {
@@ -161,11 +163,42 @@ pub(crate) fn validate_safe_file_name(field: &'static str, name: &str) -> Result
             reason: "file name must be non-empty without leading or trailing whitespace".into(),
         });
     }
+    if name.len() > 255 {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: name.to_owned(),
+            reason: "file name must not exceed 255 bytes".into(),
+        });
+    }
+    if name.ends_with('.') {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: name.to_owned(),
+            reason: "file name must not end with a dot".into(),
+        });
+    }
     if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return Err(ConfigError::InvalidField {
             field,
             value: name.to_owned(),
             reason: "file name must not contain path separators or traversal segments".into(),
+        });
+    }
+    if name
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: name.to_owned(),
+            reason: "file name contains illegal or control characters".into(),
+        });
+    }
+    if is_windows_reserved_name(name) {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: name.to_owned(),
+            reason: "file name uses a reserved Windows device name".into(),
         });
     }
     let mut components = std::path::Path::new(name).components();
@@ -177,6 +210,36 @@ pub(crate) fn validate_safe_file_name(field: &'static str, name: &str) -> Result
             reason: "file name must be a single normal path component".into(),
         }),
     }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 #[cfg(test)]

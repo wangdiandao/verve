@@ -33,7 +33,6 @@ proxy-groups:
 - name: Everything
   type: select
   include-all: true
-  proxies: []
 rules:
 - DOMAIN-SUFFIX,jp.example,jp
 - DOMAIN-SUFFIX,group.example,HK only

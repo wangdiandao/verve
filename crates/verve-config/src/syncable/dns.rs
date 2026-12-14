@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +105,10 @@ pub struct DnsConfig {
     pub hosts: BTreeMap<String, String>,
     /// Raw Mihomo `dns` YAML document used when `mode == "yaml"`.
     pub raw_yaml: String,
+    /// Whether Mihomo TLS/HTTP/QUIC domain sniffing (`sniffer`) is injected when compiled.
+    pub sniffer_enabled: bool,
+    /// Optional override for `dns.fallback-filter.geoip` in curated form mode (`None` defaults to `true`).
+    pub fallback_filter_geoip: Option<bool>,
 }
 
 impl Default for DnsConfig {
@@ -136,6 +141,16 @@ impl DnsConfig {
             ],
             hosts: BTreeMap::new(),
             raw_yaml: DEFAULT_DNS_RAW_YAML.into(),
+            sniffer_enabled: false,
+            fallback_filter_geoip: None,
+        }
+    }
+
+    /// Returns the effective `fallback-filter.geoip` boolean (`true` when `None`).
+    pub const fn effective_fallback_filter_geoip(&self) -> bool {
+        match self.fallback_filter_geoip {
+            Some(value) => value,
+            None => true,
         }
     }
 
@@ -169,11 +184,15 @@ impl DnsConfig {
         self.fake_ip_range = if fake_ip_range.is_empty() {
             DEFAULT_FAKE_IP_RANGE.to_owned()
         } else {
+            validate_cidr("dns.fake_ip_range", &fake_ip_range)?;
             fake_ip_range
         };
 
         self.fake_ip_filter = clean_string_list(&self.fake_ip_filter);
         self.default_nameserver = clean_string_list(&self.default_nameserver);
+        for entry in &self.default_nameserver {
+            validate_default_nameserver(entry)?;
+        }
         self.nameserver = clean_string_list(&self.nameserver);
         self.direct_nameserver = clean_string_list(&self.direct_nameserver);
         self.fallback = clean_string_list(&self.fallback);
@@ -225,4 +244,80 @@ impl DnsConfig {
         copy.raw_yaml = sanitize_yaml_secrets(&copy.raw_yaml);
         copy
     }
+}
+
+fn validate_cidr(field: &'static str, raw: &str) -> Result<(), ConfigError> {
+    let Some((ip_part, prefix_part)) = raw.split_once('/') else {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: raw.to_owned(),
+            reason: "expected a valid CIDR range such as `198.18.0.1/16`".into(),
+        });
+    };
+    let ip: IpAddr = ip_part.parse().map_err(|_| ConfigError::InvalidField {
+        field,
+        value: raw.to_owned(),
+        reason: "CIDR network address is not a valid IP address".into(),
+    })?;
+    let max_prefix: u8 = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix: u8 = prefix_part.parse().map_err(|_| ConfigError::InvalidField {
+        field,
+        value: raw.to_owned(),
+        reason: "CIDR prefix length must be a valid integer".into(),
+    })?;
+    if prefix > max_prefix {
+        return Err(ConfigError::InvalidField {
+            field,
+            value: raw.to_owned(),
+            reason: format!("CIDR prefix length must be between 0 and {max_prefix}"),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that a `default-nameserver` bootstrap entry uses a numeric IP address
+/// (bare IP, `IP:port`, `[IPv6]:port`, `scheme://IP...`, `system`, or `dhcp://...`)
+/// rather than a domain hostname that would cause a bootstrap resolution loop.
+fn validate_default_nameserver(entry: &str) -> Result<(), ConfigError> {
+    let without_tag = entry.split('#').next().unwrap_or(entry).trim();
+    if without_tag.eq_ignore_ascii_case("system") {
+        return Ok(());
+    }
+    if let Some(rest) = without_tag.strip_prefix("dhcp://") {
+        if !rest.trim().is_empty() {
+            return Ok(());
+        }
+        return Err(ConfigError::InvalidField {
+            field: "dns.default_nameserver",
+            value: entry.to_owned(),
+            reason: "dhcp:// default-nameserver must specify an interface or `system`".into(),
+        });
+    }
+
+    let host_port = if let Some((_, rest)) = without_tag.split_once("://") {
+        let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+        match authority.rfind('@') {
+            Some(idx) => &authority[idx + 1..],
+            None => authority,
+        }
+    } else {
+        without_tag
+    };
+
+    if host_port.parse::<IpAddr>().is_ok() || host_port.parse::<SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    if let Some(stripped) = host_port
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        && stripped.parse::<IpAddr>().is_ok()
+    {
+        return Ok(());
+    }
+
+    Err(ConfigError::InvalidField {
+        field: "dns.default_nameserver",
+        value: entry.to_owned(),
+        reason: "default_nameserver entries must be IP or IP:port (domain hostnames are not allowed as bootstrap resolvers)".into(),
+    })
 }

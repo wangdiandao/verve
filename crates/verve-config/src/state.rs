@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::ConfigError;
+use crate::atomic::{persist_temp_with_retry, rename_with_retry};
+use crate::recovery::{StoreNotice, StoreNoticeKind, unique_broken_path, with_suffix};
 use crate::schema::{
     CURRENT_STATE_DB_SCHEMA_VERSION, MigrationReport, SchemaDomain, backup_path_for_version,
 };
-use crate::{ConfigError, atomic_write_bytes};
 
 /// Traffic usage and expiration metadata recorded for a subscription profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,11 +48,59 @@ pub struct StateStore {
 }
 
 impl StateStore {
+    /// Returns `true` when `err` indicates on-disk SQLite corruption (`SQLITE_CORRUPT` or
+    /// `SQLITE_NOTADB`).
+    pub fn is_corruption_error(err: &ConfigError) -> bool {
+        match err {
+            ConfigError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _)) => matches!(
+                ffi_err.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ),
+            _ => false,
+        }
+    }
+
     /// Opens (or creates) `state.db` at `path` with WAL journaling enabled, enforcing
     /// forward-only transactional schema migrations and rejecting future schema versions.
     pub fn open(path: &Path) -> Result<Self, ConfigError> {
         let (store, _report) = Self::open_with_report(path)?;
         Ok(store)
+    }
+
+    /// Opens (or creates) `state.db` at `path`, automatically recovering from on-disk SQLite
+    /// corruption (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, or failed `PRAGMA quick_check(1)`).
+    ///
+    /// When corruption is detected, `state.db` and its `-wal` / `-shm` sidecars are quarantined
+    /// to `<path>.broken-<ts>` (and sibling `-wal`/`-shm` suffixes), a fresh database is created,
+    /// and a [`StoreNotice`] with [`StoreNoticeKind::Recovered`] is returned. Non-corruption
+    /// errors (such as [`ConfigError::UnsupportedSchemaVersion`] or I/O permission errors) are
+    /// propagated untouched.
+    pub fn open_or_recover(path: &Path) -> Result<(Self, Option<StoreNotice>), ConfigError> {
+        let corruption_reason = match Self::open_with_report(path) {
+            Ok((store, _report)) => match verify_quick_check(&store.conn) {
+                Ok(()) => return Ok((store, None)),
+                Err(reason) => {
+                    drop(store);
+                    reason
+                }
+            },
+            Err(err) if Self::is_corruption_error(&err) => err.to_string(),
+            Err(err) => return Err(err),
+        };
+
+        let moved_to = quarantine_corrupt_sqlite_files(path);
+        let fresh = Self::open(path)?;
+        Ok((
+            fresh,
+            Some(StoreNotice {
+                file: SchemaDomain::StateDb.as_str().to_owned(),
+                kind: StoreNoticeKind::Recovered {
+                    error: corruption_reason,
+                    backup: None,
+                    moved_to,
+                },
+            }),
+        ))
     }
 
     /// Opens (or creates) `state.db` at `path`, returning both the [`StateStore`] handle
@@ -94,8 +145,7 @@ impl StateStore {
 
             let mut current = found_version;
             while current < CURRENT_STATE_DB_SCHEMA_VERSION {
-                apply_migration_step(&mut conn, current)?;
-                current += 1;
+                current = apply_migration_step(&mut conn, current)?;
             }
             existed_non_empty
         } else {
@@ -161,13 +211,16 @@ impl StateStore {
     }
 
     /// Inserts or updates subscription traffic and expiration metadata for `usage.profile_id`.
+    ///
+    /// Values exceeding SQLite's signed 64-bit integer range (`i64::MAX`) are handled cleanly
+    /// instead of failing: `upload_bytes` and `download_bytes` saturate at `i64::MAX`, and
+    /// `total_bytes > i64::MAX` is stored as `NULL` (`None`, representing unlimited quota).
     pub fn upsert_profile_usage(&self, usage: &ProfileUsage) -> Result<(), ConfigError> {
-        let upload = u64_to_sql_i64("upload_bytes", usage.upload_bytes)?;
-        let download = u64_to_sql_i64("download_bytes", usage.download_bytes)?;
+        let upload = saturate_u64_to_sql_i64(usage.upload_bytes);
+        let download = saturate_u64_to_sql_i64(usage.download_bytes);
         let total = usage
             .total_bytes
-            .map(|value| u64_to_sql_i64("total_bytes", value))
-            .transpose()?;
+            .and_then(|value| i64::try_from(value).ok());
 
         self.conn.execute(
             "INSERT INTO profile_usage (
@@ -196,28 +249,29 @@ impl StateStore {
         Ok(())
     }
 
-    /// Updates `updated_at_unix_secs` for `profile_id`, preserving any previously
-    /// recorded traffic/expiration fields or inserting a fresh zero-usage row if absent.
+    /// Atomically updates `updated_at_unix_secs` for `profile_id` in a single SQL upsert,
+    /// preserving any previously recorded traffic/expiration fields or inserting a fresh
+    /// zero-usage row if absent.
     pub fn touch_profile_updated_at(
         &self,
         profile_id: &str,
         updated_at_unix_secs: i64,
     ) -> Result<ProfileUsage, ConfigError> {
-        let record = match self.get_profile_usage(profile_id)? {
-            Some(mut existing) => {
-                existing.updated_at_unix_secs = updated_at_unix_secs;
-                existing
-            }
-            None => ProfileUsage {
-                profile_id: profile_id.to_owned(),
-                upload_bytes: 0,
-                download_bytes: 0,
-                total_bytes: None,
-                expire_unix_secs: None,
-                updated_at_unix_secs,
-            },
-        };
-        self.upsert_profile_usage(&record)?;
+        let record = self.conn.query_row(
+            "INSERT INTO profile_usage (
+                profile_id,
+                upload_bytes,
+                download_bytes,
+                total_bytes,
+                expire_unix_secs,
+                updated_at_unix_secs
+             ) VALUES (?1, 0, 0, NULL, NULL, ?2)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                updated_at_unix_secs = excluded.updated_at_unix_secs
+             RETURNING profile_id, upload_bytes, download_bytes, total_bytes, expire_unix_secs, updated_at_unix_secs",
+            params![profile_id, updated_at_unix_secs],
+            row_to_profile_usage,
+        )?;
         Ok(record)
     }
 
@@ -251,9 +305,10 @@ impl StateStore {
         Ok(usages)
     }
 
-    /// Deletes usage and proxy selection metadata associated with `profile_id`.
+    /// Deletes usage and proxy selection metadata associated with `profile_id` inside an
+    /// `IMMEDIATE` transaction so WAL write-lock contention honors `busy_timeout`.
     pub fn remove_profile_metadata(&self, profile_id: &str) -> Result<(), ConfigError> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM profile_usage WHERE profile_id = ?1",
             params![profile_id],
@@ -369,6 +424,38 @@ impl StateStore {
     }
 }
 
+fn verify_quick_check(conn: &rusqlite::Connection) -> Result<(), String> {
+    match conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0)) {
+        Ok(result) if result.eq_ignore_ascii_case("ok") => Ok(()),
+        Ok(other) => Err(format!("SQLite quick_check failed: {other}")),
+        Err(err) => Err(format!("SQLite quick_check error: {err}")),
+    }
+}
+
+fn quarantine_corrupt_sqlite_files(path: &Path) -> Option<PathBuf> {
+    let broken = unique_broken_path(path);
+    let moved_main = match rename_with_retry(path, &broken) {
+        Ok(()) => Some(broken.clone()),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            None
+        }
+    };
+
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = with_suffix(path, suffix);
+        if sidecar.exists() {
+            let target = with_suffix(&broken, suffix);
+            if rename_with_retry(&sidecar, &target).is_err() {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+    }
+
+    moved_main
+}
+
 fn configure_pragmas(conn: &rusqlite::Connection) -> Result<(), ConfigError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -405,26 +492,64 @@ fn write_sqlite_backup(conn: &rusqlite::Connection, backup_path: &Path) -> Resul
         .prefix(".verve-state-bak-")
         .tempdir_in(parent)?;
     let staged_path = staging_dir.path().join("snapshot.db");
-    let staged_str = staged_path.to_str().ok_or_else(|| {
+
+    if let Some(staged_str) = staged_path.to_str() {
+        // Fast zero-RAM-copy path: VACUUM INTO directly on the same filesystem, fsync, then rename.
+        conn.execute("VACUUM INTO ?1", params![staged_str])?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&staged_path)?
+            .sync_all()?;
+        rename_with_retry(&staged_path, backup_path).map_err(|err| ConfigError::Persist {
+            path: backup_path.to_path_buf(),
+            source: err,
+        })?;
+        return Ok(());
+    }
+
+    // Fallback for non-UTF-8 destination directories on Unix: VACUUM INTO a UTF-8 system temp
+    // directory, then stream-copy (without loading the full DB into RAM) into a same-dir temp file.
+    let fallback_dir = tempfile::Builder::new()
+        .prefix(".verve-state-bak-")
+        .tempdir()?;
+    let fallback_path = fallback_dir.path().join("snapshot.db");
+    let fallback_str = fallback_path.to_str().ok_or_else(|| {
         ConfigError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "SQLite backup staging path is not valid UTF-8",
+            ErrorKind::InvalidInput,
+            "SQLite fallback temp path is not valid UTF-8",
         ))
     })?;
+    conn.execute("VACUUM INTO ?1", params![fallback_str])?;
 
-    conn.execute("VACUUM INTO ?1", params![staged_str])?;
-    let bytes = std::fs::read(&staged_path)?;
-    atomic_write_bytes(backup_path, &bytes)?;
-    Ok(())
+    let mut src = std::fs::File::open(&fallback_path)?;
+    let mut dst = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.as_file().sync_all()?;
+    persist_temp_with_retry(dst, backup_path)
 }
 
 fn apply_migration_step(
     conn: &mut rusqlite::Connection,
     from_version: u32,
-) -> Result<(), ConfigError> {
-    match from_version {
+) -> Result<u32, ConfigError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Re-check `PRAGMA user_version` inside the IMMEDIATE write lock so concurrent openers
+    // never race or apply the same migration step twice.
+    let current_version = read_user_version(&tx)?;
+    if current_version > CURRENT_STATE_DB_SCHEMA_VERSION {
+        return Err(ConfigError::UnsupportedSchemaVersion {
+            domain: SchemaDomain::StateDb,
+            found: current_version,
+            max_supported: CURRENT_STATE_DB_SCHEMA_VERSION,
+        });
+    }
+    if current_version > from_version {
+        return Ok(current_version);
+    }
+
+    match current_version {
         0 => {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS profile_usage (
                     profile_id TEXT PRIMARY KEY,
@@ -463,7 +588,7 @@ fn apply_migration_step(
             )?;
             tx.execute_batch("PRAGMA user_version = 1;")?;
             tx.commit()?;
-            Ok(())
+            Ok(1)
         }
         other => Err(ConfigError::UnsupportedSchemaVersion {
             domain: SchemaDomain::StateDb,
@@ -505,12 +630,8 @@ fn row_to_profile_usage(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileUsag
     })
 }
 
-fn u64_to_sql_i64(field: &'static str, value: u64) -> Result<i64, ConfigError> {
-    i64::try_from(value).map_err(|_| ConfigError::InvalidField {
-        field,
-        value: value.to_string(),
-        reason: "value exceeds SQLite signed 64-bit integer range".into(),
-    })
+fn saturate_u64_to_sql_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 fn sql_i64_to_u64(column: usize, value: i64) -> rusqlite::Result<u64> {

@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::recovery::{ReadOnlyFlags, StoreNotice, backup_before_save, load_or_recover};
+use crate::recovery::{
+    ReadOnlyFlags, SaveOutcome, StoreNotice, backup_before_save, load_or_recover,
+};
 use crate::schema::{
     CURRENT_LOCAL_SCHEMA_VERSION, CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain,
     backup_path_for_version, validate_safe_file_name,
@@ -307,20 +309,32 @@ impl ConfigManager {
     /// file to `settings.toml.bak`.
     ///
     /// Does nothing (returns `Ok`) while `settings.toml` is read-only because it was written by
-    /// a newer Verve (see [`Self::load_syncable_or_recover`]).
+    /// a newer Verve (see [`Self::load_syncable_or_recover`]). Use [`Self::save_syncable_checked`]
+    /// when callers need to distinguish a real write from a read-only no-op.
     pub fn save_syncable(&self, config: &SyncableConfig) -> Result<(), ConfigError> {
+        let _ = self.save_syncable_checked(config)?;
+        Ok(())
+    }
+
+    /// Atomically persists `config` to `settings.toml`, returning [`SaveOutcome::SkippedReadOnly`]
+    /// instead of silently discarding writes when `settings.toml` is in read-only mode.
+    pub fn save_syncable_checked(
+        &self,
+        config: &SyncableConfig,
+    ) -> Result<SaveOutcome, ConfigError> {
         if self.is_read_only(SchemaDomain::Syncable) {
-            return Ok(());
+            return Ok(SaveOutcome::SkippedReadOnly);
         }
         let toml = config.to_toml_string()?;
         let path = self.settings_path();
         backup_before_save(&path, &toml, SyncableConfig::from_toml_str_with_report)?;
-        atomic_write_str(&path, &toml)
+        atomic_write_str(&path, &toml)?;
+        Ok(SaveOutcome::Saved)
     }
 
     /// Loads `settings.toml` for startup without failing on bad content.
     ///
-    /// A corrupt file is moved aside and replaced by the newest readable backup
+    /// A corrupt file is quarantined and replaced by the newest readable backup
     /// (`settings.toml.bak`, then `settings.toml.v<N>.bak`) or defaults; a file with a newer
     /// `schema_version` is left untouched and `settings.toml` becomes read-only for this
     /// manager (and its clones). Either case returns a [`StoreNotice`].
@@ -332,13 +346,11 @@ impl ConfigManager {
             SchemaDomain::Syncable,
             &path,
             SyncableConfig::from_toml_str_with_report,
+            SyncableConfig::to_toml_string,
             || self.load_syncable_with_report(),
         )?;
         if recovered.read_only {
             self.read_only.set(SchemaDomain::Syncable);
-        }
-        if recovered.needs_save {
-            atomic_write_str(&path, &recovered.value.to_toml_string()?)?;
         }
         Ok((recovered.value, recovered.notice))
     }
@@ -396,15 +408,27 @@ impl ConfigManager {
     }
 
     /// Atomically persists `config` to `local.toml`, first copying the previous readable file
-    /// to `local.toml.bak`. Does nothing while `local.toml` is read-only.
+    /// to `local.toml.bak`. Does nothing while `local.toml` is read-only. Use
+    /// [`Self::save_local_checked`] to inspect whether the save was skipped.
     pub fn save_local(&self, config: &LocalMachineConfig) -> Result<(), ConfigError> {
+        let _ = self.save_local_checked(config)?;
+        Ok(())
+    }
+
+    /// Atomically persists `config` to `local.toml`, returning [`SaveOutcome::SkippedReadOnly`]
+    /// when `local.toml` is in read-only mode.
+    pub fn save_local_checked(
+        &self,
+        config: &LocalMachineConfig,
+    ) -> Result<SaveOutcome, ConfigError> {
         if self.is_read_only(SchemaDomain::Local) {
-            return Ok(());
+            return Ok(SaveOutcome::SkippedReadOnly);
         }
         let toml = config.to_toml_string()?;
         let path = self.local_path();
         backup_before_save(&path, &toml, LocalMachineConfig::from_toml_str_with_report)?;
-        atomic_write_str(&path, &toml)
+        atomic_write_str(&path, &toml)?;
+        Ok(SaveOutcome::Saved)
     }
 
     /// Loads `local.toml` for startup without failing on bad content; see
@@ -417,13 +441,11 @@ impl ConfigManager {
             SchemaDomain::Local,
             &path,
             LocalMachineConfig::from_toml_str_with_report,
+            LocalMachineConfig::to_toml_string,
             || self.load_local_with_report(),
         )?;
         if recovered.read_only {
             self.read_only.set(SchemaDomain::Local);
-        }
-        if recovered.needs_save {
-            atomic_write_str(&path, &recovered.value.to_toml_string()?)?;
         }
         Ok((recovered.value, recovered.notice))
     }
@@ -482,6 +504,15 @@ impl ConfigManager {
         &self,
     ) -> Result<(StateStore, MigrationReport), ConfigError> {
         StateStore::open_with_report(&self.state_db_path())
+    }
+
+    /// Opens the SQLite WAL runtime metadata store at `state.db`, automatically quarantining
+    /// and rebuilding the database if on-disk corruption (`SQLITE_CORRUPT` / `SQLITE_NOTADB`)
+    /// is detected.
+    pub fn open_state_store_or_recover(
+        &self,
+    ) -> Result<(StateStore, Option<StoreNotice>), ConfigError> {
+        StateStore::open_or_recover(&self.state_db_path())
     }
 }
 

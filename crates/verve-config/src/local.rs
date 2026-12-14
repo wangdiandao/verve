@@ -8,6 +8,7 @@ use crate::sanitize::{REDACTED_PLACEHOLDER, sanitize_url_credentials_and_query};
 use crate::schema::{
     CURRENT_LOCAL_SCHEMA_VERSION, MigrationReport, SchemaDomain, parse_and_migrate_toml,
 };
+use crate::syncable::validate_tun_interface_name;
 
 /// Default remote collection directory used by WebDAV sync.
 pub const DEFAULT_WEBDAV_REMOTE_DIR: &str = "/verve-backups";
@@ -50,6 +51,8 @@ pub struct WebDavConfig {
     pub backup_passphrase: String,
     /// Optional automatic backup interval in minutes (`None` or `Some(0)` disables).
     pub auto_sync_interval_mins: Option<u32>,
+    /// Whether WebDAV requests should route through the local Verve proxy.
+    pub use_proxy: bool,
 }
 
 impl fmt::Debug for WebDavConfig {
@@ -73,6 +76,7 @@ impl fmt::Debug for WebDavConfig {
             .field("remote_dir", &self.remote_dir)
             .field("backup_passphrase", &redacted_passphrase)
             .field("auto_sync_interval_mins", &self.auto_sync_interval_mins)
+            .field("use_proxy", &self.use_proxy)
             .finish()
     }
 }
@@ -87,6 +91,7 @@ impl Default for WebDavConfig {
             remote_dir: DEFAULT_WEBDAV_REMOTE_DIR.into(),
             backup_passphrase: String::new(),
             auto_sync_interval_mins: None,
+            use_proxy: false,
         }
     }
 }
@@ -253,8 +258,11 @@ impl LocalMachineConfig {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 self.tun_interface_name = None;
-            } else if trimmed != name {
-                self.tun_interface_name = Some(trimmed.to_owned());
+            } else {
+                validate_tun_interface_name(trimmed)?;
+                if trimmed != name {
+                    self.tun_interface_name = Some(trimmed.to_owned());
+                }
             }
         }
         if let Some(ver) = &self.skipped_update_version {
@@ -304,6 +312,7 @@ mod tests {
             remote_dir: "/verve-backups".into(),
             backup_passphrase: "vault-master-passphrase".into(),
             auto_sync_interval_mins: Some(30),
+            use_proxy: false,
         };
         let rendered = format!("{cfg:?}");
         for forbidden in [
