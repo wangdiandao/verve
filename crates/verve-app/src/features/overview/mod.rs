@@ -41,7 +41,7 @@ pub use crate::features::profile_metrics::{
     ProfileExpiryStatus, QuotaSummary, compute_quota_summary, resolve_profile_expiry,
 };
 
-use crate::bridge::proxy_groups::is_global_mode_on_direct;
+use crate::bridge::proxy_groups::{GlobalModeSafetyIssue, global_mode_safety_issue};
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::features::profile_metrics::current_unix_secs;
 use crate::shell::nav::{RouteId, symbol_icon};
@@ -704,17 +704,31 @@ impl Render for OverviewView {
             now_unix_secs,
         };
 
-        let global_direct_banner = is_global_mode_on_direct(runtime.proxy_mode, &proxies.groups)
-            .then(|| {
+        let global_direct_banner = global_mode_safety_issue(runtime.proxy_mode, &proxies.groups)
+            .map(|issue| {
                 let shell = self.shell.clone();
                 let commands = self.commands.clone();
+                let (tone, title_key, msg_key, icon_sym) = match issue {
+                    GlobalModeSafetyIssue::Direct => (
+                        SemanticTone::Warning,
+                        "safety.global_direct.title",
+                        "safety.global_direct.message",
+                        Symbol::WARNING,
+                    ),
+                    GlobalModeSafetyIssue::Reject => (
+                        SemanticTone::Danger,
+                        "safety.global_reject.title",
+                        "safety.global_reject.message",
+                        Symbol::BLOCK,
+                    ),
+                };
                 let choose_btn = Button::new(
                     "overview-global-direct-choose",
                     rust_i18n::t!("safety.global_direct.choose_proxy").into_owned(),
                 )
                 .size(ControlSize::Small)
                 .variant(ButtonVariant::FilledTonal)
-                .tone(SemanticTone::Warning)
+                .tone(tone)
                 .on_activate(move |window, cx| {
                     shell.navigate(RouteId::Proxies, window, cx);
                 });
@@ -724,22 +738,22 @@ impl Render for OverviewView {
                 )
                 .size(ControlSize::Small)
                 .variant(ButtonVariant::Outlined)
-                .tone(SemanticTone::Warning)
+                .tone(tone)
                 .on_activate(move |_, _| {
                     commands.set_proxy_mode(ProxyMode::Rule);
                 });
                 Banner::new(
                     "overview-global-direct-banner",
-                    rust_i18n::t!("safety.global_direct.message").into_owned(),
+                    rust_i18n::t!(msg_key).into_owned(),
                 )
-                .title(rust_i18n::t!("safety.global_direct.title").into_owned())
-                .tone(SemanticTone::Warning)
+                .title(rust_i18n::t!(title_key).into_owned())
+                .tone(tone)
                 .shape(CornerShape::Radii([20.0; 4]))
                 .colors(BannerColors {
                     border: Some(gpui::transparent_black()),
                     ..Default::default()
                 })
-                .icon(symbol_icon(Symbol::WARNING))
+                .icon(symbol_icon(icon_sym))
                 .actions_content(
                     div()
                         .flex()

@@ -1,5 +1,7 @@
 //! One-time "Verve closed unexpectedly last time" notice backed by [`crate::crash`] records.
 
+use std::path::PathBuf;
+
 use gpui::{AnyElement, App, Context, Global, IntoElement, ParentElement, Styled, div, px};
 use gpui_material::theme::CornerShape;
 use gpui_material::{Banner, BannerColors, Button, ControlSize, SemanticTone};
@@ -8,18 +10,44 @@ use gpui_material_symbols::Symbol;
 use crate::bridge::CommandDispatcher;
 use crate::crash::CrashNotice;
 use crate::features::settings::SettingsCategory;
-use crate::shell::AppShell;
 use crate::shell::nav::symbol_icon;
 use crate::shell::os_open;
+use crate::shell::{AppDataDir, AppShell};
 
 /// Global holding the crash notice found at startup until the user dismisses or acts on it.
 ///
-/// The underlying crash records are acknowledged on disk as soon as they are found, so the notice
-/// is offered once even if Verve stays in the tray and the window is opened later.
+/// The underlying crash records are acknowledged on disk (`runtime/crash-notice.ack`) once the
+/// banner is actually rendered in an opened window or explicitly dismissed, so `silent_start`
+/// launches without opening a window never lose an unseen crash report.
 #[derive(Debug, Default)]
 pub struct PendingCrashNotice(pub Option<CrashNotice>);
 
 impl Global for PendingCrashNotice {}
+
+/// Tracks the newest crash record path already acknowledged on disk during this session so we
+/// avoid redundant disk writes across frames.
+#[derive(Debug, Default)]
+struct AcknowledgedCrashRecord(Option<PathBuf>);
+
+impl Global for AcknowledgedCrashRecord {}
+
+fn acknowledge_pending_notice_once(notice: &CrashNotice, cx: &mut App) {
+    let already_acked = cx
+        .try_global::<AcknowledgedCrashRecord>()
+        .and_then(|g| g.0.as_ref())
+        .is_some_and(|acked| acked == &notice.latest);
+    if already_acked {
+        return;
+    }
+    let Some(data_dir) = cx.try_global::<AppDataDir>().map(|g| g.0.clone()) else {
+        return;
+    };
+    if let Err(err) = crate::crash::acknowledge_crash_notice(&data_dir, notice) {
+        tracing::warn!(error = %err, "failed to acknowledge crash record");
+    } else {
+        cx.set_global(AcknowledgedCrashRecord(Some(notice.latest.clone())));
+    }
+}
 
 /// Returns the pending crash notice, if any.
 #[must_use]
@@ -28,17 +56,22 @@ pub fn pending_crash_notice(cx: &App) -> Option<&CrashNotice> {
         .and_then(|notice| notice.0.as_ref())
 }
 
-/// Clears the pending crash notice.
+/// Acknowledges (if not yet persisted) and clears the pending crash notice.
 pub fn dismiss_crash_notice(cx: &mut App) {
+    if let Some(notice) = pending_crash_notice(cx).cloned() {
+        acknowledge_pending_notice_once(&notice, cx);
+    }
     cx.set_global(PendingCrashNotice(None));
 }
 
-/// Renders the crash notice banner for [`AppShell`] when a notice is pending.
+/// Renders the crash notice banner for [`AppShell`] when a notice is pending, deferring on-disk
+/// acknowledgement until the banner is actually rendered.
 pub(crate) fn render_crash_notice_banner(
     commands: &CommandDispatcher,
     cx: &mut Context<AppShell>,
 ) -> Option<AnyElement> {
     let notice = pending_crash_notice(cx)?.clone();
+    acknowledge_pending_notice_once(&notice, cx);
     let file = notice
         .latest
         .file_name()

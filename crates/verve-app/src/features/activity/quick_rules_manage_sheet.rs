@@ -24,11 +24,15 @@ use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
+use super::connections::rule_type_needs_no_resolve;
 use super::tonal_filter_chip;
 
 const QUICK_RULES_MANAGE_SHEET_WIDTH_PX: f32 = 460.0;
 
 /// Supported rule types in the manual quick-rule composer.
+///
+/// `MATCH` / `FINAL` are intentionally excluded because quick rules are prepended at index 0
+/// before all profile rules; a catch-all rule at the top would shadow every subsequent rule.
 pub const MANUAL_QUICK_RULE_TYPES: &[&str] = &[
     "DOMAIN-SUFFIX",
     "DOMAIN",
@@ -36,36 +40,60 @@ pub const MANUAL_QUICK_RULE_TYPES: &[&str] = &[
     "IP-CIDR",
     "IP-CIDR6",
     "PROCESS-NAME",
+    "PROCESS-PATH",
     "GEOIP",
     "GEOSITE",
-    "MATCH",
 ];
 
 /// Validates and formats `(rule_type, payload, policy)` into a canonical Mihomo rule line.
 ///
-/// For `MATCH`, `payload` is ignored and `MATCH,<policy>` is produced. For all other rule types,
-/// a non-empty single-line `payload` without commas is required.
+/// - Rejects catch-all types (`MATCH`, `FINAL`) that would shadow all subsequent rules.
+/// - Automatically appends `,no-resolve` for `IP-CIDR`, `IP-CIDR6`, and `GEOIP` rules (and
+///   accepts an optional trailing `,no-resolve` suffix in `payload` without rejecting it).
+/// - Allows commas inside `PROCESS-PATH` payloads for Windows directories containing commas.
 pub fn format_manual_quick_rule(
     rule_type: &str,
     payload: &str,
     policy: &str,
 ) -> Result<String, String> {
     let kind = rule_type.trim().to_ascii_uppercase();
-    if kind.is_empty() || kind.contains([',', '\r', '\n']) {
+    if kind.is_empty()
+        || kind.contains([',', '\r', '\n'])
+        || matches!(kind.as_str(), "MATCH" | "FINAL")
+    {
         return Err(rust_i18n::t!("activity.rules.quick_rules_error_type").into_owned());
     }
     let policy = policy.trim();
     if policy.is_empty() || policy.contains([',', '\r', '\n']) {
         return Err(rust_i18n::t!("activity.rules.quick_rules_error_policy").into_owned());
     }
-    if kind == "MATCH" {
-        return Ok(format!("MATCH,{policy}"));
-    }
-    let payload = payload.trim();
-    if payload.is_empty() || payload.contains([',', '\r', '\n']) {
+    let raw_payload = payload.trim();
+    if raw_payload.is_empty() || raw_payload.contains(['\r', '\n']) {
         return Err(rust_i18n::t!("activity.rules.quick_rules_error_payload").into_owned());
     }
-    Ok(format!("{kind},{payload},{policy}"))
+
+    // Strip an optional trailing `,no-resolve` option from payload cleanly so users typing
+    // `1.1.1.1/32,no-resolve` or `CN,no-resolve` are accepted instead of rejected.
+    let (clean_payload, explicit_no_resolve) = if let Some((head, tail)) =
+        raw_payload.rsplit_once(',')
+        && tail.trim().eq_ignore_ascii_case("no-resolve")
+    {
+        (head.trim(), true)
+    } else {
+        (raw_payload, false)
+    };
+
+    let allow_comma = kind == "PROCESS-PATH";
+    if clean_payload.is_empty() || (!allow_comma && clean_payload.contains(',')) {
+        return Err(rust_i18n::t!("activity.rules.quick_rules_error_payload").into_owned());
+    }
+
+    let append_no_resolve = rule_type_needs_no_resolve(&kind) || explicit_no_resolve;
+    if append_no_resolve {
+        Ok(format!("{kind},{clean_payload},{policy},no-resolve"))
+    } else {
+        Ok(format!("{kind},{clean_payload},{policy}"))
+    }
 }
 
 /// Opens the scoped [`QuickRulesManageSheet`] (`460px`) in `shell`.
@@ -454,7 +482,6 @@ impl Render for QuickRulesManageSheet {
         let saved_rules = self.saved_rules(cx);
         let policies = self.policy_options(cx);
         let preview = self.preview_rule();
-        let is_match_rule = self.selected_rule_type == "MATCH";
         let is_busy = self.is_busy();
 
         let mut type_chips = div().flex().flex_row().flex_wrap().gap(px(6.0));
@@ -523,18 +550,24 @@ impl Render for QuickRulesManageSheet {
 
         let preview_text = match &preview {
             Ok(rule) => rule.clone(),
-            Err(_) => format!(
-                "{},{},{}",
-                self.selected_rule_type,
-                if is_match_rule {
-                    ""
-                } else if self.payload.trim().is_empty() {
+            Err(_) => {
+                let placeholder = if self.payload.trim().is_empty() {
                     "..."
                 } else {
                     self.payload.trim()
-                },
-                self.selected_policy
-            ),
+                };
+                if rule_type_needs_no_resolve(&self.selected_rule_type) {
+                    format!(
+                        "{},{},{},no-resolve",
+                        self.selected_rule_type, placeholder, self.selected_policy
+                    )
+                } else {
+                    format!(
+                        "{},{},{}",
+                        self.selected_rule_type, placeholder, self.selected_policy
+                    )
+                }
+            }
         };
 
         let payload_colors = TextFieldColors {
@@ -570,43 +603,41 @@ impl Render for QuickRulesManageSheet {
                 ),
         );
 
-        if !is_match_rule {
-            composer_group = composer_group.row(
-                SegmentedRow::new()
-                    .padding_x(px(16.0))
-                    .padding_y(px(14.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                Text::label_medium(
-                                    rust_i18n::t!("activity.rules.quick_rules_payload_label")
-                                        .into_owned(),
-                                )
-                                .emphasized(true)
-                                .color(ColorRole::OnSurfaceVariant),
+        composer_group = composer_group.row(
+            SegmentedRow::new()
+                .padding_x(px(16.0))
+                .padding_y(px(14.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            Text::label_medium(
+                                rust_i18n::t!("activity.rules.quick_rules_payload_label")
+                                    .into_owned(),
                             )
-                            .child(
-                                TextField::filled(
-                                    "quick-rules-manage-payload",
-                                    rust_i18n::t!("activity.rules.quick_rules_payload_label")
-                                        .into_owned(),
-                                    &payload_state,
-                                )
-                                .show_label(false)
-                                .shape(CornerShape::Radii([14.0; 4]))
-                                .indicator_width(px(0.0), px(0.0))
-                                .colors(payload_colors)
-                                .content_padding(LogicalEdges::new(8.0, 12.0, 8.0, 12.0))
-                                .clearable(true)
-                                .min_height(px(38.0)),
-                            ),
-                    ),
-            );
-        }
+                            .emphasized(true)
+                            .color(ColorRole::OnSurfaceVariant),
+                        )
+                        .child(
+                            TextField::filled(
+                                "quick-rules-manage-payload",
+                                rust_i18n::t!("activity.rules.quick_rules_payload_label")
+                                    .into_owned(),
+                                &payload_state,
+                            )
+                            .show_label(false)
+                            .shape(CornerShape::Radii([14.0; 4]))
+                            .indicator_width(px(0.0), px(0.0))
+                            .colors(payload_colors)
+                            .content_padding(LogicalEdges::new(8.0, 12.0, 8.0, 12.0))
+                            .clearable(true)
+                            .min_height(px(38.0)),
+                        ),
+                ),
+        );
 
         composer_group = composer_group
             .row(
@@ -764,15 +795,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_manual_quick_rule_handles_standard_and_match_rules() {
+    fn format_manual_quick_rule_handles_standard_no_resolve_process_path_and_rejects_match() {
         assert_eq!(
             format_manual_quick_rule("domain-suffix", "github.com", "Proxy").unwrap(),
             "DOMAIN-SUFFIX,github.com,Proxy"
         );
         assert_eq!(
-            format_manual_quick_rule("MATCH", "ignored", "DIRECT").unwrap(),
-            "MATCH,DIRECT"
+            format_manual_quick_rule("IP-CIDR", "1.1.1.1/32", "DIRECT").unwrap(),
+            "IP-CIDR,1.1.1.1/32,DIRECT,no-resolve"
         );
+        assert_eq!(
+            format_manual_quick_rule("IP-CIDR6", "2606:4700:4700::1111/128,no-resolve", "DIRECT")
+                .unwrap(),
+            "IP-CIDR6,2606:4700:4700::1111/128,DIRECT,no-resolve"
+        );
+        assert_eq!(
+            format_manual_quick_rule("GEOIP", "CN", "DIRECT").unwrap(),
+            "GEOIP,CN,DIRECT,no-resolve"
+        );
+        assert_eq!(
+            format_manual_quick_rule("PROCESS-PATH", r"C:\Users\Doe, John\app.exe", "Proxy")
+                .unwrap(),
+            r"PROCESS-PATH,C:\Users\Doe, John\app.exe,Proxy"
+        );
+        assert!(!MANUAL_QUICK_RULE_TYPES.contains(&"MATCH"));
+        assert!(MANUAL_QUICK_RULE_TYPES.contains(&"PROCESS-PATH"));
+        assert!(format_manual_quick_rule("MATCH", "ignored", "DIRECT").is_err());
+        assert!(format_manual_quick_rule("FINAL", "ignored", "DIRECT").is_err());
         assert!(format_manual_quick_rule("DOMAIN", "   ", "DIRECT").is_err());
         assert!(format_manual_quick_rule("DOMAIN", "a,b", "DIRECT").is_err());
         assert!(format_manual_quick_rule("DOMAIN", "example.com", "  ").is_err());

@@ -1651,7 +1651,7 @@ impl SettingsView {
         };
 
         let current_level = match syncable.log_level.as_str() {
-            "debug" | "warning" | "error" => syncable.log_level.as_str(),
+            "debug" | "warning" | "error" | "silent" => syncable.log_level.as_str(),
             _ => "info",
         };
         let level_cmd = self.commands.clone();
@@ -1675,6 +1675,10 @@ impl SettingsView {
                 ChoiceOption::new(
                     "error",
                     rust_i18n::t!("settings.kernel.log_level.error").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "silent",
+                    rust_i18n::t!("settings.kernel.log_level.silent").into_owned(),
                 ),
             ],
             current_level,
@@ -1930,13 +1934,29 @@ impl SettingsView {
             mode_cmd.update_dns_settings(next);
         });
 
-        let mut revealed_list =
-            ListSection::segmented("settings-dns-form-list").item(setting_control_item(
+        let sniffer_cmd = self.commands.clone();
+        let sniffer_dns = dns.clone();
+        let sniffer_row = setting_switch_tile(
+            "settings-dns-sniffer-enabled",
+            rust_i18n::t!("settings.dns.sniffer_enabled").into_owned(),
+            dns.sniffer_enabled,
+            false,
+            &tokens,
+            move |enabled, _, _| {
+                let mut next = sniffer_dns.clone();
+                next.sniffer_enabled = enabled;
+                sniffer_cmd.update_dns_settings(next);
+            },
+        );
+
+        let mut revealed_list = ListSection::segmented("settings-dns-form-list")
+            .item(setting_control_item(
                 "settings-dns-mode-row",
                 rust_i18n::t!("settings.dns.mode_label").into_owned(),
                 mode_selector,
                 &tokens,
-            ));
+            ))
+            .item(sniffer_row);
 
         if current_mode == "form" {
             let current_enhanced = if dns.enhanced_mode.eq_ignore_ascii_case("redir-host") {

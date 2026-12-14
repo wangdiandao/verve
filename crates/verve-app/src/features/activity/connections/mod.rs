@@ -29,8 +29,7 @@ use crate::shell::nav::symbol_icon;
 use crate::shell::{ConfirmDialogSpec, ShellHandle};
 
 use super::{
-    ActivityView, dock_scroll_behavior, prepare_search_needle, render_collapsible_search_bar,
-    render_dock_icon_button,
+    ActivityView, dock_scroll_behavior, render_collapsible_search_bar, render_dock_icon_button,
 };
 
 pub use detail_sheet::ConnectionDetailSheet;
@@ -39,11 +38,15 @@ pub(crate) use model::current_unix_ms;
 pub use model::{
     ConnectionSortColumn, ConnectionsViewMode, ProtocolFilter, QuickRuleCandidate, SortDirection,
     build_quick_rule_candidates, extract_domain_suffix, filter_and_sort_connections,
+    rule_type_needs_no_resolve,
 };
 pub use quick_rule_sheet::QuickRuleSheet;
 pub(crate) use quick_rule_sheet::open_quick_rule_sheet;
 
-use model::{compare_active_connections, compare_closed_connections, connection_matches};
+use model::{
+    PreparedConnectionQuery, compare_active_connections, compare_closed_connections,
+    connection_matches_prepared,
+};
 use row::{ConnectionRowSource, render_connection_row, render_table_header};
 
 const SECONDARY_COLS_MIN_WIDTH_PX: f32 = 960.0;
@@ -213,12 +216,11 @@ impl ConnectionsTabState {
         &self,
         closed_connections: &VecDeque<ClosedConnectionInfo>,
     ) -> Vec<ClosedConnectionInfo> {
-        let (needle, needle_lower) = prepare_search_needle(&self.search_query);
-        let needle_lower = needle_lower.as_deref();
+        let prepared = PreparedConnectionQuery::new(&self.search_query);
         let mut filtered: Vec<ClosedConnectionInfo> = closed_connections
             .iter()
             .filter(|entry| {
-                connection_matches(&entry.info, self.protocol_filter, needle, needle_lower)
+                connection_matches_prepared(&entry.info, self.protocol_filter, &prepared)
             })
             .cloned()
             .collect();
@@ -254,12 +256,11 @@ impl ConnectionsTabState {
             return (Arc::clone(&cache.filtered_indices), cache.metrics);
         }
 
-        let (needle, needle_lower) = prepare_search_needle(trimmed);
-        let needle_lower = needle_lower.as_deref();
+        let prepared = PreparedConnectionQuery::new(trimmed);
         let mut indices = Vec::with_capacity(source.len());
         let mut metrics = ConnectionsMetricsSummary::default();
         for (idx, conn) in source.iter().enumerate() {
-            if connection_matches(conn, self.protocol_filter, needle, needle_lower) {
+            if connection_matches_prepared(conn, self.protocol_filter, &prepared) {
                 metrics.total_down_bps = metrics.total_down_bps.saturating_add(conn.download_bps);
                 metrics.total_up_bps = metrics.total_up_bps.saturating_add(conn.upload_bps);
                 metrics.total_down_bytes =
@@ -312,12 +313,11 @@ impl ConnectionsTabState {
             return (Arc::clone(&cache.filtered_indices), cache.metrics);
         }
 
-        let (needle, needle_lower) = prepare_search_needle(trimmed);
-        let needle_lower = needle_lower.as_deref();
+        let prepared = PreparedConnectionQuery::new(trimmed);
         let mut indices = Vec::with_capacity(source.len());
         let mut metrics = ConnectionsMetricsSummary::default();
         for (idx, entry) in source.iter().enumerate() {
-            if connection_matches(&entry.info, self.protocol_filter, needle, needle_lower) {
+            if connection_matches_prepared(&entry.info, self.protocol_filter, &prepared) {
                 metrics.total_down_bytes = metrics
                     .total_down_bytes
                     .saturating_add(entry.info.download_bytes);
