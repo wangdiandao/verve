@@ -8,8 +8,10 @@ use gpui::{
 use gpui_base::input::{Enter, Escape, MoveDown, Position};
 use verve_editor::{
     A11Y_VALUE_EXPOSE_MAX_BYTES, CodeEditor, EditorDiagnostic, EditorDiagnosticSeverity,
-    EditorLabels, EditorLanguage, EditorState, apply_diagnostics, clear_diagnostics,
-    create_editor_state, init, is_large_document, jump_to_line, set_editor_labels, set_soft_wrap,
+    EditorLabels, EditorLanguage, EditorState, EditorStateExt as _, LARGE_DOCUMENT_MAX_BYTES,
+    LARGE_DOCUMENT_MAX_LINES, apply_diagnostics, clear_diagnostics, create_editor_state,
+    editor_equals_str, editor_is_dirty, editor_is_large_document, init, is_large_document,
+    jump_to_line, set_editor_labels, set_soft_wrap,
 };
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, apply_theme, build_material_theme, init_ui_kit, theme_tokens,
@@ -394,5 +396,114 @@ fn large_20k_line_mihomo_yaml_opens_draws_and_edits_without_stalling(cx: &mut Te
 
     vcx.read(|cx| {
         assert!(state.read(cx).value().starts_with("# edited\n"));
+        assert!(state.read(cx).is_large_document());
+        assert!(editor_is_large_document(&state, cx));
+        assert!(state.read(cx).is_dirty_against(&yaml));
+        assert!(editor_is_dirty(&state, &yaml, cx));
+        assert!(!editor_equals_str(&state, &yaml, cx));
+    });
+}
+
+#[gpui::test]
+fn editor_state_ext_checks_equality_dirty_and_large_thresholds_without_cloning(
+    cx: &mut TestAppContext,
+) {
+    init_test_app(cx, AppearanceMode::Light);
+
+    let baseline = "mixed-port: 7890\n# 节点 🇭🇰\nmode: rule\n";
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        let state = create_editor_state(EditorLanguage::Yaml, baseline, false, window, cx);
+        EditorHarness {
+            state,
+            readonly: None,
+            show_gutter: true,
+        }
+    });
+    let state = view.read_with(vcx, |view, _| view.state.clone());
+
+    vcx.read(|cx| {
+        let editor = state.read(cx);
+        assert!(editor.equals_str(baseline));
+        assert!(!editor.is_dirty_against(baseline));
+        assert!(!editor.is_large_document());
+        assert_eq!(editor.byte_len(), baseline.len());
+        assert_eq!(editor.line_count(), 4);
+        assert!(editor_equals_str(&state, baseline, cx));
+        assert!(!editor_is_dirty(&state, baseline, cx));
+        assert!(!editor_is_large_document(&state, cx));
+        // Same byte length, different byte at the end.
+        let same_len_diff = "mixed-port: 7890\n# 节点 🇭🇰\nmode: rulX\n";
+        assert_eq!(same_len_diff.len(), baseline.len());
+        assert!(!editor.equals_str(same_len_diff));
+        assert!(editor.is_dirty_against(same_len_diff));
+    });
+
+    // Mutate buffer, verify dirty, then revert back to baseline and verify clean again.
+    vcx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.replace_text_in_range(Some(0..0), "# ", window, cx);
+        });
+    });
+    vcx.read(|cx| {
+        assert!(!state.read(cx).equals_str(baseline));
+        assert!(editor_is_dirty(&state, baseline, cx));
+    });
+
+    vcx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.replace_text_in_range(Some(0..2), "", window, cx);
+        });
+    });
+    vcx.read(|cx| {
+        assert!(state.read(cx).equals_str(baseline));
+        assert!(!editor_is_dirty(&state, baseline, cx));
+    });
+
+    // Crossing the line threshold flips `is_large_document()` to true and compares across chunks.
+    let mut many_lines = String::new();
+    for i in 0..=LARGE_DOCUMENT_MAX_LINES {
+        many_lines.push_str(&format!("k{i}: v\n"));
+    }
+    vcx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.set_value(many_lines.clone(), window, cx);
+        });
+    });
+    vcx.read(|cx| {
+        let editor = state.read(cx);
+        assert!(editor.is_large_document());
+        assert!(editor_is_large_document(&state, cx));
+        assert!(editor.equals_str(&many_lines));
+        assert!(!editor.is_dirty_against(&many_lines));
+        assert_eq!(editor.byte_len(), many_lines.len());
+        assert!(editor.line_count() > LARGE_DOCUMENT_MAX_LINES);
+    });
+
+    // Crossing only the byte threshold also flips `is_large_document()` to true.
+    let single_large_line = "x".repeat(LARGE_DOCUMENT_MAX_BYTES + 1);
+    vcx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.set_value(single_large_line.clone(), window, cx);
+        });
+    });
+    vcx.read(|cx| {
+        let editor = state.read(cx);
+        assert!(editor.is_large_document());
+        assert!(editor.equals_str(&single_large_line));
+        assert_eq!(editor.line_count(), 1);
+    });
+
+    // Clearing back to empty drops below both thresholds.
+    vcx.update(|window, cx| {
+        state.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+    });
+    vcx.read(|cx| {
+        let editor = state.read(cx);
+        assert!(!editor.is_large_document());
+        assert!(editor.equals_str(""));
+        assert!(!editor.equals_str("a"));
+        assert_eq!(editor.byte_len(), 0);
     });
 }
