@@ -13,8 +13,8 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
-use crate::http::send_get_with_direct_fallback;
-use crate::subscription::read_response_bytes_capped;
+use crate::http::send_get_with_proxy_fallback;
+use crate::subscription::{ProxyCredentials, read_response_bytes_capped};
 
 /// Canonical GitHub repository URL for Verve.
 pub const DEFAULT_GITHUB_REPO_URL: &str = "https://github.com/wangdiandao/verve";
@@ -164,6 +164,17 @@ pub trait UpdateChecker: Send + Sync + 'static {
         &'a self,
         current_version: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>>;
+
+    /// Checks whether a newer release is available, optionally preferring the running local kernel
+    /// proxy (`http://127.0.0.1:<port>` + optional Basic auth) before falling back to OS proxy and
+    /// direct connections.
+    fn check_latest_with_proxy<'a>(
+        &'a self,
+        current_version: &'a str,
+        _kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
+        self.check_latest(current_version)
+    }
 }
 
 /// Callback invoked periodically while downloading an installer asset.
@@ -179,6 +190,19 @@ pub trait UpdateDownloader: Send + Sync + 'static {
         cancel: CancellationToken,
         on_progress: UpdateDownloadProgressFn,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>>;
+
+    /// Downloads and verifies `asset` into `dest_dir`, optionally preferring the running local
+    /// kernel proxy before falling back to OS proxy and direct connections.
+    fn download_installer_with_proxy<'a>(
+        &'a self,
+        asset: &'a UpdateAsset,
+        dest_dir: &'a Path,
+        cancel: CancellationToken,
+        on_progress: UpdateDownloadProgressFn,
+        _kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+    ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
+        self.download_installer(asset, dest_dir, cancel, on_progress)
+    }
 }
 
 /// Pluggable native installer launcher (locked to Windows NSIS in production).
@@ -249,16 +273,28 @@ impl UpdateChecker for GitHubUpdateChecker {
         &'a self,
         current_version: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
+        self.check_latest_with_proxy(current_version, None)
+    }
+
+    fn check_latest_with_proxy<'a>(
+        &'a self,
+        current_version: &'a str,
+        kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+    ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             let current = strip_v_prefix(current_version).to_owned();
             let user_agent = format!("verve/{current}");
 
-            let resp = send_get_with_direct_fallback(
+            let proxy_ref = kernel_proxy
+                .as_ref()
+                .map(|(url, auth)| (url.as_str(), auth.as_ref()));
+            let resp = send_get_with_proxy_fallback(
                 &self.api_url,
                 &user_agent,
                 Some(self.timeout),
                 None,
                 &[("Accept", "application/vnd.github+json")],
+                proxy_ref,
             )
             .await
             .map_err(|err| CoreError::UpdateCheck(format!("update check request failed: {err}")))?;
@@ -307,12 +343,12 @@ impl UpdateChecker for GitHubUpdateChecker {
                     Some(trimmed.to_owned())
                 }
             });
-            // Portable copies are upgraded by downloading a new archive: never hand them the
-            // NSIS installer, so the update dialog falls back to opening the release page.
-            let installer_asset = if verve_config::is_portable_install() {
-                None
-            } else {
+            // Only non-portable Windows builds can run the NSIS `.exe` installer; portable copies
+            // and macOS/Linux builds fall back to opening the release page.
+            let installer_asset = if cfg!(windows) && !verve_config::is_portable_install() {
                 select_windows_nsis_asset(&payload.assets, std::env::consts::ARCH)
+            } else {
+                None
             };
 
             Ok(UpdateCheckResult {
@@ -331,8 +367,9 @@ impl UpdateChecker for GitHubUpdateChecker {
 /// Production [`UpdateDownloader`] streaming installer binaries via `reqwest` with incremental
 /// SHA-256 verification and atomic `.part` -> final rename.
 ///
-/// Builds a fresh `reqwest::Client` per download so current OS proxy state is respected instead
-/// of freezing whatever proxy existed at boot time, falling back to `.no_proxy()` on connect error.
+/// Builds a fresh `reqwest::Client` per download so current local kernel proxy and OS proxy state
+/// are respected instead of freezing whatever proxy existed at boot time, falling back to
+/// `.no_proxy()` on connect error.
 #[derive(Debug, Clone, Default)]
 pub struct ReqwestUpdateDownloader;
 
@@ -341,13 +378,15 @@ impl ReqwestUpdateDownloader {
         &self,
         url: &str,
         timeout: Option<Duration>,
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
     ) -> Result<reqwest::Response, reqwest::Error> {
-        send_get_with_direct_fallback(
+        send_get_with_proxy_fallback(
             url,
             DEFAULT_UPDATE_USER_AGENT,
             timeout,
             Some(UPDATE_DOWNLOAD_CONNECT_TIMEOUT),
             &[],
+            kernel_proxy,
         )
         .await
     }
@@ -357,7 +396,11 @@ impl ReqwestUpdateDownloader {
     /// Prefers the GitHub asset `digest` metadata and falls back to a sibling `.sha256` /
     /// `SHA256SUMS.txt` manifest. Returns an error when neither source is available so an
     /// unverifiable installer is never downloaded or launched.
-    async fn resolve_expected_sha256(&self, asset: &UpdateAsset) -> Result<String, CoreError> {
+    async fn resolve_expected_sha256(
+        &self,
+        asset: &UpdateAsset,
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+    ) -> Result<String, CoreError> {
         if let Some(ref digest) = asset.sha256
             && let Some(clean) = normalize_sha256_hex(digest)
         {
@@ -373,7 +416,7 @@ impl ReqwestUpdateDownloader {
         validate_download_url(checksum_url)?;
 
         let resp = self
-            .send_get_with_fallback(checksum_url, Some(UPDATE_CHECKSUM_TIMEOUT))
+            .send_get_with_fallback(checksum_url, Some(UPDATE_CHECKSUM_TIMEOUT), kernel_proxy)
             .await
             .map_err(|err| {
                 CoreError::UpdateCheck(format!("failed to download checksum manifest: {err}"))
@@ -407,6 +450,17 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
         cancel: CancellationToken,
         on_progress: UpdateDownloadProgressFn,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
+        self.download_installer_with_proxy(asset, dest_dir, cancel, on_progress, None)
+    }
+
+    fn download_installer_with_proxy<'a>(
+        &'a self,
+        asset: &'a UpdateAsset,
+        dest_dir: &'a Path,
+        cancel: CancellationToken,
+        on_progress: UpdateDownloadProgressFn,
+        kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+    ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             validate_download_url(&asset.download_url)?;
             let safe_name = sanitize_asset_file_name(&asset.name)?;
@@ -417,7 +471,10 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                 ))
             })?;
 
-            let expected_sha256 = self.resolve_expected_sha256(asset).await?;
+            let proxy_ref = kernel_proxy
+                .as_ref()
+                .map(|(url, auth)| (url.as_str(), auth.as_ref()));
+            let expected_sha256 = self.resolve_expected_sha256(asset, proxy_ref).await?;
             let final_path = dest_dir.join(&safe_name);
             let part_seq = PART_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let part_path = dest_dir.join(format!(
@@ -430,7 +487,7 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
             }
 
             let mut resp = self
-                .send_get_with_fallback(&asset.download_url, None)
+                .send_get_with_fallback(&asset.download_url, None, proxy_ref)
                 .await
                 .map_err(|err| {
                     CoreError::UpdateCheck(format!("installer download request failed: {err}"))

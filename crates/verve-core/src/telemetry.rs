@@ -28,6 +28,12 @@ const IDLE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const LOG_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(60);
 const LOG_BATCH_MAX_SIZE: usize = 128;
+/// Lower bound on inter-frame interval when computing per-connection BPS so back-to-back
+/// reconnect frames do not synthesize multi-GB/s spikes.
+const MIN_BPS_ELAPSED_SECS: f64 = 0.05;
+/// Upper bound on inter-frame interval when computing per-connection BPS so OS sleep/hibernate
+/// clock jumps do not distort instantaneous speed readings.
+const MAX_BPS_ELAPSED_SECS: f64 = 10.0;
 
 trait LeaseReleaser: Send + Sync {
     fn release(&self, kind: TelemetryKind);
@@ -82,6 +88,9 @@ struct TelemetryHubInner<K> {
     closed_connections_capacity: usize,
     root_token: CancellationToken,
     slots: Mutex<[StreamSlot; 4]>,
+    /// Preserved across [`TelemetryHub::reconnect`] so reconnecting the `/connections` WebSocket
+    /// does not lose byte baselines or falsely mark live connections as newly opened.
+    prev_conns: Mutex<HashMap<String, (ConnectionInfo, Instant)>>,
 }
 
 impl<K> Drop for TelemetryHubInner<K> {
@@ -106,10 +115,16 @@ impl<K: ProxyKernel> LeaseReleaser for TelemetryHubInner<K> {
             }
         };
 
-        if should_clear_connections && !self.snapshots.snapshot().activity.connections.is_empty() {
-            self.snapshots.publish_activity(|activity| {
-                activity.connections = Arc::new(Vec::new());
-            });
+        if should_clear_connections {
+            self.prev_conns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            if !self.snapshots.snapshot().activity.connections.is_empty() {
+                self.snapshots.publish_activity(|activity| {
+                    activity.connections = Arc::new(Vec::new());
+                });
+            }
         }
     }
 }
@@ -187,6 +202,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                 closed_connections_capacity,
                 root_token: CancellationToken::new(),
                 slots: Mutex::new(Default::default()),
+                prev_conns: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -296,6 +312,12 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                 .collect()
         };
 
+        self.inner
+            .prev_conns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+
         for mut task in tasks {
             if tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, &mut task)
                 .await
@@ -315,7 +337,6 @@ async fn run_stream_loop<K: ProxyKernel>(
     cancel: CancellationToken,
 ) {
     let mut backoff = INITIAL_RETRY_BACKOFF;
-    let mut prev_conns: HashMap<String, (ConnectionInfo, Instant)> = HashMap::new();
     let mut pending_logs: Vec<LogEntry> = Vec::new();
 
     loop {
@@ -394,7 +415,7 @@ async fn run_stream_loop<K: ProxyKernel>(
                             }
                         }
                         Some(Ok(event)) => {
-                            apply_telemetry_event(&inner, &cancel, event, &mut prev_conns)
+                            apply_telemetry_event(&inner, &cancel, event)
                         }
                         Some(Err(err)) => {
                             flush_pending_logs(&inner, &cancel, &mut pending_logs);
@@ -507,7 +528,6 @@ fn apply_telemetry_event<K: ProxyKernel>(
     inner: &TelemetryHubInner<K>,
     cancel: &CancellationToken,
     event: TelemetryEvent,
-    prev_conns: &mut HashMap<String, (ConnectionInfo, Instant)>,
 ) {
     if cancel.is_cancelled() {
         return;
@@ -540,43 +560,47 @@ fn apply_telemetry_event<K: ProxyKernel>(
             mut connections,
         } => {
             let now = Instant::now();
-            let mut next_conns = HashMap::with_capacity(connections.len());
-            for conn in &mut connections {
-                if let Some((prev_info, prev_at)) = prev_conns.remove(&conn.id) {
-                    let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
-                    if elapsed > 0.0 {
-                        let dup = conn.upload_bytes.saturating_sub(prev_info.upload_bytes);
-                        let ddown = conn.download_bytes.saturating_sub(prev_info.download_bytes);
-                        conn.upload_bps = (dup as f64 / elapsed).round() as u64;
-                        conn.download_bps = (ddown as f64 / elapsed).round() as u64;
-                    }
-                }
-                next_conns.insert(conn.id.clone(), (conn.clone(), now));
-            }
-
             let mut newly_closed: Vec<ClosedConnectionInfo> = Vec::new();
-            if !prev_conns.is_empty() && inner.closed_connections_capacity > 0 {
-                let closed_at = now_unix_ms();
-                newly_closed.reserve(prev_conns.len());
-                for (_, (mut closed_info, _)) in prev_conns.drain() {
-                    closed_info.upload_bps = 0;
-                    closed_info.download_bps = 0;
-                    newly_closed.push(ClosedConnectionInfo {
-                        info: closed_info,
-                        closed_unix_ms: closed_at,
-                    });
+            {
+                let mut prev_conns = inner.prev_conns.lock().unwrap_or_else(|p| p.into_inner());
+                let mut next_conns = HashMap::with_capacity(connections.len());
+                for conn in &mut connections {
+                    if let Some((prev_info, prev_at)) = prev_conns.remove(&conn.id) {
+                        let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+                        if (MIN_BPS_ELAPSED_SECS..=MAX_BPS_ELAPSED_SECS).contains(&elapsed) {
+                            let dup = conn.upload_bytes.saturating_sub(prev_info.upload_bytes);
+                            let ddown =
+                                conn.download_bytes.saturating_sub(prev_info.download_bytes);
+                            conn.upload_bps = (dup as f64 / elapsed).round() as u64;
+                            conn.download_bps = (ddown as f64 / elapsed).round() as u64;
+                        }
+                    }
+                    next_conns.insert(conn.id.clone(), (conn.clone(), now));
                 }
-                newly_closed.sort_by(|a, b| {
-                    a.info
-                        .start_unix_ms
-                        .cmp(&b.info.start_unix_ms)
-                        .then_with(|| a.info.id.cmp(&b.info.id))
-                });
-            } else {
-                prev_conns.clear();
-            }
 
-            *prev_conns = next_conns;
+                if !prev_conns.is_empty() && inner.closed_connections_capacity > 0 {
+                    let closed_at = now_unix_ms();
+                    newly_closed.reserve(prev_conns.len());
+                    for (_, (mut closed_info, _)) in prev_conns.drain() {
+                        closed_info.upload_bps = 0;
+                        closed_info.download_bps = 0;
+                        newly_closed.push(ClosedConnectionInfo {
+                            info: closed_info,
+                            closed_unix_ms: closed_at,
+                        });
+                    }
+                    newly_closed.sort_by(|a, b| {
+                        a.info
+                            .start_unix_ms
+                            .cmp(&b.info.start_unix_ms)
+                            .then_with(|| a.info.id.cmp(&b.info.id))
+                    });
+                } else {
+                    prev_conns.clear();
+                }
+
+                *prev_conns = next_conns;
+            }
 
             inner.snapshots.publish_activity(|activity| {
                 activity.connections = Arc::new(connections);
@@ -631,5 +655,157 @@ const fn kind_index(kind: TelemetryKind) -> usize {
         TelemetryKind::Memory => 1,
         TelemetryKind::Connections => 2,
         TelemetryKind::Logs => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tokio::sync::mpsc;
+    use verve_kernel::{
+        ConfigDiagnostic, ControlEndpoint, KernelCapabilities, KernelError, ProviderKind,
+        ProxyTopology, RuleSnapshot, TelemetryStream,
+    };
+
+    struct ScriptedTelemetryKernel {
+        streams: Mutex<VecDeque<mpsc::Receiver<Result<TelemetryEvent, KernelError>>>>,
+    }
+
+    impl ScriptedTelemetryKernel {
+        fn new(streams: Vec<mpsc::Receiver<Result<TelemetryEvent, KernelError>>>) -> Self {
+            Self {
+                streams: Mutex::new(streams.into()),
+            }
+        }
+    }
+
+    impl ProxyKernel for ScriptedTelemetryKernel {
+        fn capabilities(&self) -> KernelCapabilities {
+            KernelCapabilities::default()
+        }
+        fn set_secret(&self, _secret: Option<String>) {}
+        fn set_endpoint(&self, _endpoint: ControlEndpoint) {}
+        async fn fetch_version(&self) -> Result<Option<String>, KernelError> {
+            Ok(Some("1.19".into()))
+        }
+        async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+            Ok(())
+        }
+        async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+            Ok(ProxyTopology::default())
+        }
+        async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn test_delay(
+            &self,
+            _name: &str,
+            _url: &str,
+            _timeout: Duration,
+        ) -> Result<u16, KernelError> {
+            Ok(10)
+        }
+        async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+            Ok(RuleSnapshot::default())
+        }
+        async fn update_provider(
+            &self,
+            _kind: ProviderKind,
+            _name: &str,
+        ) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn open_telemetry(
+            &self,
+            _kind: TelemetryKind,
+        ) -> Result<TelemetryStream, KernelError> {
+            let rx = self
+                .streams
+                .lock()
+                .expect("streams lock")
+                .pop_front()
+                .ok_or(KernelError::Unsupported("no more streams"))?;
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            Ok(Box::pin(stream))
+        }
+    }
+
+    fn make_conn(id: &str, upload: u64, download: u64) -> ConnectionInfo {
+        ConnectionInfo {
+            id: id.into(),
+            network: "tcp".into(),
+            conn_type: "HTTP".into(),
+            source_ip: "127.0.0.1".into(),
+            source_port: "12345".into(),
+            destination_ip: Some("1.1.1.1".into()),
+            destination_port: Some(443),
+            host: "example.com".into(),
+            process: String::new(),
+            process_path: String::new(),
+            sniff_host: String::new(),
+            rule: "MATCH".into(),
+            rule_payload: String::new(),
+            chains: vec!["Proxy".into()],
+            upload_bytes: upload,
+            download_bytes: download,
+            upload_bps: 0,
+            download_bps: 0,
+            start_unix_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_preserves_prev_conns_and_avoids_duplicate_closed_or_bogus_bps() {
+        let snapshots = Arc::new(SnapshotStore::default());
+        snapshots.publish_runtime(|r| r.kernel_running = true);
+
+        let (tx1, rx1) = mpsc::channel(8);
+        let (tx2, rx2) = mpsc::channel(8);
+        let kernel = Arc::new(ScriptedTelemetryKernel::new(vec![rx1, rx2]));
+        let hub = TelemetryHub::new(kernel, Arc::clone(&snapshots));
+        let _lease = hub.acquire(TelemetryKind::Connections);
+
+        // First stream delivers conn-1 and conn-2.
+        tx1.send(Ok(TelemetryEvent::Connections {
+            connections: vec![make_conn("c1", 1000, 2000), make_conn("c2", 500, 500)],
+            upload_total: 1500,
+            download_total: 2500,
+        }))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(snapshots.snapshot().activity.connections.len(), 2);
+
+        // Reconnect while leased: prev_conns must stay preserved across reconnect_all().
+        hub.reconnect_all();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Second stream arrives with only c1 (updated bytes); c2 disappeared and must be recorded
+        // in closed_connections because prev_conns survived reconnect!
+        tx2.send(Ok(TelemetryEvent::Connections {
+            connections: vec![make_conn("c1", 2000, 4000)],
+            upload_total: 2500,
+            download_total: 4500,
+        }))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let snap = snapshots.snapshot();
+        assert_eq!(snap.activity.connections.len(), 1);
+        assert_eq!(snap.activity.closed_connections.len(), 1);
+        assert_eq!(snap.activity.closed_connections[0].info.id, "c2");
+        assert!(snap.activity.connections[0].upload_bps > 0);
+
+        hub.shutdown().await;
     }
 }

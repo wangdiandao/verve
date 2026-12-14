@@ -1,14 +1,15 @@
 //! Dynamic [`MihomoKernel`] wrapper supporting live `binary_path` updates without
 //! reconstructing [`crate::AppCoordinator`] or dropping [`crate::TelemetryHub`] handles.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use verve_kernel::{
-    ConfigDiagnostic, ControlEndpoint, DnsQueryResult, KernelCapabilities, KernelError, LogLevel,
-    ProviderKind, ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology, RuleSnapshot,
-    TelemetryKind, TelemetryStream,
+    ConfigDiagnostic, ControlEndpoint, DnsQueryResult, KernelCapabilities, KernelConfigReadback,
+    KernelError, LogLevel, ProviderKind, ProxyKernel, ProxyMode, ProxyProviderInfo, ProxyTopology,
+    RuleSnapshot, TelemetryKind, TelemetryStream,
 };
 use verve_kernel_mihomo::{MihomoKernel, MihomoKernelConfig};
 
@@ -109,6 +110,11 @@ impl ProxyKernel for DynamicMihomoKernel {
         kernel.patch_config(patch).await
     }
 
+    async fn fetch_config(&self) -> Result<Option<KernelConfigReadback>, KernelError> {
+        let kernel = self.current();
+        kernel.fetch_config().await
+    }
+
     async fn fetch_tun_active(&self) -> Result<Option<bool>, KernelError> {
         let kernel = self.current();
         kernel.fetch_tun_active().await
@@ -152,6 +158,16 @@ impl ProxyKernel for DynamicMihomoKernel {
     ) -> Result<u16, KernelError> {
         let kernel = self.current();
         kernel.test_delay(name, url, timeout).await
+    }
+
+    async fn test_group_delay(
+        &self,
+        group: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<BTreeMap<String, u16>, KernelError> {
+        let kernel = self.current();
+        kernel.test_group_delay(group, url, timeout).await
     }
 
     async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {

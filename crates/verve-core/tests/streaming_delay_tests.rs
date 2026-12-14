@@ -375,14 +375,14 @@ async fn groups_use_their_own_test_url_and_test_all_probes_each_node_once() {
         ]
     );
 
-    // Visible groups in order: Proxy (hk, jp: default URL), then Auto (sg: its own URL; hk was
-    // already probed). The hidden group's node is skipped.
+    // Groups in order: Proxy (hk, jp: default URL; nested Auto -> sg: AUTO_URL; hk was already
+    // probed), then Hidden (us: default URL).
     let all = handle
         .bus()
         .test_all_groups_delay(DEFAULT_URL, Duration::from_secs(5))
         .await
         .expect("test-all succeeds");
-    assert_eq!(all.len(), 3);
+    assert_eq!(all.len(), 4);
     let mut probes = kernel.take_probes();
     probes.sort();
     assert_eq!(
@@ -391,6 +391,7 @@ async fn groups_use_their_own_test_url_and_test_all_probes_each_node_once() {
             ("hk".to_owned(), DEFAULT_URL.to_owned()),
             ("jp".to_owned(), DEFAULT_URL.to_owned()),
             ("sg".to_owned(), AUTO_URL.to_owned()),
+            ("us".to_owned(), DEFAULT_URL.to_owned()),
         ]
     );
 

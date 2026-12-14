@@ -110,8 +110,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if let Some(client) = self.config.service_ipc_client.clone() {
             let tx = self.internal_tx.clone();
             let epoch = self.service_probe_epoch;
+            let resolved_bin = self.resolve_kernel_binary();
             tokio::spawn(async move {
-                let probe = probe_service_status_detailed(Some(client)).await;
+                let probe = probe_service_status_detailed(Some(client), resolved_bin).await;
                 let _ = tx.send(InternalEvent::ServiceProbe { epoch, probe });
             });
         }
@@ -348,16 +349,25 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .ok_or(CoreError::KernelBinaryNotFound)?;
         self.notify_binary_path_updated(&bin_path);
 
-        // Precheck mixed_port bindability before launching the kernel so port conflicts produce
-        // an actionable error immediately instead of failing obscurely inside Mihomo.
+        // Precheck mixed_port (and IPv6 / external controller when enabled) before launching the
+        // kernel so port conflicts produce an actionable error immediately instead of failing
+        // obscurely inside Mihomo.
         if self.config.precheck_mixed_port {
             let service_mode = matches!(self.supervisor, KernelSupervisor::Service(_));
             precheck_mixed_port_available(
                 self.syncable.mixed_port,
                 self.syncable.allow_lan,
+                self.syncable.ipv6,
                 service_mode,
             )
             .await?;
+            if self.syncable.external_controller.enabled {
+                precheck_external_controller_available(
+                    &self.syncable.external_controller.listen_addr,
+                    service_mode,
+                )
+                .await?;
+            }
         }
 
         // Always recompile `active.yaml` fresh whenever an active profile is selected so changes
@@ -597,7 +607,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
-    async fn handle_confirmed_kernel_loss(
+    pub(super) async fn handle_confirmed_kernel_loss(
         &mut self,
         loss_msg: String,
         service_failure: Option<(ServiceErrorKind, String)>,
@@ -751,6 +761,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .map(|map| map.keys().map(String::as_str).collect())
                         .unwrap_or_default();
                     tracing::info!(?keys, "applied runtime config change via PATCH /configs");
+                    // In Service Mode, keep the service-private `active.yaml` staged in sync with
+                    // the patched live kernel so subsequent restarts or rollbacks never regress.
+                    if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+                        let runtime_dir = self.config_manager.runtime_dir();
+                        if let Err(err) = self
+                            .supervisor
+                            .stage_runtime(&committed.active_path, &runtime_dir)
+                            .await
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to re-stage service active.yaml after PATCH /configs"
+                            );
+                        }
+                    }
                     self.clear_running_previous_revision();
                     Ok(patch_touches_tun(&body))
                 }
@@ -872,13 +897,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         };
         self.wait_for_control_plane().await?;
+        let kernel_version = self.kernel.fetch_version().await.ok().flatten();
+        let started_at = now_unix_secs();
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_running = true;
             runtime.kernel_pid = Some(pid);
+            runtime.kernel_version = kernel_version;
+            runtime.kernel_started_at_unix_secs = Some(started_at);
             runtime.service_status = ServiceStatus::Available {
                 running_pid: Some(pid),
             };
         });
+        self.telemetry.reconnect_all();
         // A clean restart re-creates the TUN device; wait for it via the startup grace window.
         self.begin_tun_start_verification().await;
         Ok(pid)
@@ -946,10 +976,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     {
                         Ok(pid) => match self.wait_for_control_plane().await {
                             Ok(_) => {
+                                let kernel_version =
+                                    self.kernel.fetch_version().await.ok().flatten();
+                                let started_at = now_unix_secs();
                                 self.snapshots.publish_runtime(|runtime| {
                                     runtime.kernel_running = true;
                                     runtime.kernel_pid = Some(pid);
+                                    runtime.kernel_version = kernel_version;
+                                    runtime.kernel_started_at_unix_secs = Some(started_at);
                                 });
+                                self.telemetry.reconnect_all();
                                 Ok(())
                             }
                             Err(err) => {
@@ -1011,6 +1047,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_shutdown(&mut self) -> Result<(), CoreError> {
+        if self.shutdown_completed {
+            if let Some(ref bus) = self.os_events {
+                bus.notify_session_end_complete();
+            }
+            return Ok(());
+        }
+        self.shutdown_completed = true;
+
         let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
         self.shutdown_token.cancel();
         self.clear_tun_start_verification();
@@ -1042,12 +1086,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if was_tun_active {
             flush_dns_cache_best_effort("shutdown").await;
         }
+        if let Some(ref bus) = self.os_events {
+            bus.notify_session_end_complete();
+        }
         stop_res
     }
 
     /// Urgent OS session-ending cleanup (Windows `WM_QUERYENDSESSION` / `WM_ENDSESSION`):
     /// disables OS System Proxy immediately and stops the kernel within a hard 2-second deadline.
     pub(super) async fn handle_session_ending(&mut self) -> Result<(), CoreError> {
+        if self.shutdown_completed {
+            if let Some(ref bus) = self.os_events {
+                bus.notify_session_end_complete();
+            }
+            return Ok(());
+        }
+        self.shutdown_completed = true;
+
         let deadline = tokio::time::Instant::now() + SESSION_ENDING_HARD_DEADLINE;
         self.shutdown_token.cancel();
         self.clear_tun_start_verification();
@@ -1093,6 +1148,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.tun_enabled = false;
             runtime.running_previous_revision = None;
         });
+        if let Some(ref bus) = self.os_events {
+            bus.notify_session_end_complete();
+        }
         stop_res
     }
 
@@ -1372,6 +1430,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     pub(super) async fn wait_for_control_plane(&mut self) -> Result<ProxyTopology, CoreError> {
         let deadline = tokio::time::Instant::now() + self.config.startup_timeout;
+        let empty_topology_grace = Duration::from_millis(1500).min(self.config.startup_timeout / 2);
+        let mut empty_topology_since: Option<tokio::time::Instant> = None;
         let mut backoff = Duration::from_millis(25);
 
         loop {
@@ -1416,7 +1476,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let remaining = deadline - now;
 
             match tokio::time::timeout(remaining, self.kernel.fetch_proxies()).await {
-                Ok(Ok(topology)) => return Ok(topology),
+                Ok(Ok(topology)) => {
+                    if !topology.groups.is_empty() || !topology.nodes.is_empty() {
+                        return Ok(topology);
+                    }
+                    let now_ok = tokio::time::Instant::now();
+                    let first_empty = *empty_topology_since.get_or_insert(now_ok);
+                    if now_ok.saturating_duration_since(first_empty) >= empty_topology_grace
+                        || now_ok >= deadline
+                    {
+                        return Ok(topology);
+                    }
+                    tracing::debug!(
+                        "kernel control plane returned empty /proxies during startup; waiting briefly for topology"
+                    );
+                }
                 Ok(Err(err)) => {
                     tracing::debug!(error = %err, "kernel control plane not ready yet");
                 }
@@ -1633,11 +1707,43 @@ const WSAEACCES_RAW_ERROR: i32 = 10013;
 pub(super) async fn precheck_mixed_port_available(
     port: u16,
     allow_lan: bool,
+    ipv6: bool,
     service_mode: bool,
 ) -> Result<(), CoreError> {
     tokio::task::spawn_blocking(move || {
-        precheck_mixed_port_sync_with(
+        precheck_mixed_port_sync_with_v6(
             port,
+            allow_lan,
+            ipv6,
+            service_mode,
+            |addr| TcpListener::bind(addr).map(drop),
+            verve_sys::inspect_tcp_port_usage,
+        )
+    })
+    .await
+    .map_err(|_| CoreError::ChannelClosed)?
+}
+
+/// Probes only the IPv6 bind target (`[::1]` or `[::]`) for `mixed_port` when `ipv6` flips
+/// `false -> true` on an unchanged running port so an active IPv4 listener does not trip the probe.
+pub(super) async fn precheck_mixed_port_ipv6_only(
+    port: u16,
+    allow_lan: bool,
+    service_mode: bool,
+) -> Result<(), CoreError> {
+    tokio::task::spawn_blocking(move || {
+        if port == 0 {
+            return Err(CoreError::InvalidInput(
+                "mixed_port must be greater than 0".into(),
+            ));
+        }
+        let v6_addr: std::net::SocketAddr = if allow_lan {
+            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))
+        } else {
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
+        };
+        precheck_ipv6_addr_sync(
+            v6_addr,
             allow_lan,
             service_mode,
             |addr| TcpListener::bind(addr).map(drop),
@@ -1648,16 +1754,86 @@ pub(super) async fn precheck_mixed_port_available(
     .map_err(|_| CoreError::ChannelClosed)?
 }
 
+/// Checks whether an `external-controller` TCP `listen_addr` (e.g. `127.0.0.1:9090` or
+/// `[::1]:9090`) is currently bindable before starting/restarting Mihomo.
+pub(super) async fn precheck_external_controller_available(
+    listen_addr: &str,
+    service_mode: bool,
+) -> Result<(), CoreError> {
+    let trimmed = listen_addr.trim();
+    let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() else {
+        // Non-IP hostname forms (e.g. `localhost:9090`): resolve or skip silently if unparsable
+        // (schema validation already enforces syntax).
+        if let Some((host, port_str)) = trimmed.rsplit_once(':')
+            && host.eq_ignore_ascii_case("localhost")
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            return tokio::task::spawn_blocking(move || {
+                precheck_single_addr_sync(
+                    loopback,
+                    false,
+                    service_mode,
+                    |a| TcpListener::bind(a).map(drop),
+                    verve_sys::inspect_tcp_port_usage,
+                )
+            })
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?;
+        }
+        return Ok(());
+    };
+    let allow_lan = !addr.ip().is_loopback();
+    tokio::task::spawn_blocking(move || {
+        if addr.is_ipv6() {
+            precheck_ipv6_addr_sync(
+                addr,
+                allow_lan,
+                service_mode,
+                |a| TcpListener::bind(a).map(drop),
+                verve_sys::inspect_tcp_port_usage,
+            )
+        } else {
+            precheck_single_addr_sync(
+                addr,
+                allow_lan,
+                service_mode,
+                |a| TcpListener::bind(a).map(drop),
+                verve_sys::inspect_tcp_port_usage,
+            )
+        }
+    })
+    .await
+    .map_err(|_| CoreError::ChannelClosed)?
+}
+
+#[cfg(test)]
 fn precheck_mixed_port_sync_with<FBind, FInspect>(
     port: u16,
     allow_lan: bool,
     service_mode: bool,
-    mut try_bind: FBind,
+    try_bind: FBind,
     inspect_tcp: FInspect,
 ) -> Result<(), CoreError>
 where
     FBind: FnMut(std::net::SocketAddr) -> std::io::Result<()>,
-    FInspect: FnOnce(u16, bool) -> Result<Option<verve_sys::TcpPortUsage>, verve_sys::SysError>,
+    FInspect: FnMut(u16, bool) -> Result<Option<verve_sys::TcpPortUsage>, verve_sys::SysError>,
+{
+    precheck_mixed_port_sync_with_v6(port, allow_lan, false, service_mode, try_bind, inspect_tcp)
+}
+
+fn precheck_mixed_port_sync_with_v6<FBind, FInspect>(
+    port: u16,
+    allow_lan: bool,
+    ipv6: bool,
+    service_mode: bool,
+    mut try_bind: FBind,
+    mut inspect_tcp: FInspect,
+) -> Result<(), CoreError>
+where
+    FBind: FnMut(std::net::SocketAddr) -> std::io::Result<()>,
+    FInspect: FnMut(u16, bool) -> Result<Option<verve_sys::TcpPortUsage>, verve_sys::SysError>,
 {
     if port == 0 {
         return Err(CoreError::InvalidInput(
@@ -1670,11 +1846,95 @@ where
         std::net::SocketAddr::from(([127, 0, 0, 1], port))
     };
 
+    precheck_single_addr_sync(
+        addr,
+        allow_lan,
+        service_mode,
+        &mut try_bind,
+        &mut inspect_tcp,
+    )?;
+
+    if ipv6 {
+        let v6_addr: std::net::SocketAddr = if allow_lan {
+            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))
+        } else {
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
+        };
+        precheck_ipv6_addr_sync(
+            v6_addr,
+            allow_lan,
+            service_mode,
+            &mut try_bind,
+            &mut inspect_tcp,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn is_ipv6_stack_unavailable(err: &std::io::Error) -> bool {
+    // Windows WSAEAFNOSUPPORT (10047), WSAEADDRNOTAVAIL (10049); Unix EAFNOSUPPORT / EADDRNOTAVAIL.
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+    ) || matches!(err.raw_os_error(), Some(10047 | 10049 | 97 | 47))
+}
+
+fn precheck_ipv6_addr_sync<FBind, FInspect>(
+    addr: std::net::SocketAddr,
+    allow_lan: bool,
+    service_mode: bool,
+    mut try_bind: FBind,
+    inspect_tcp: FInspect,
+) -> Result<(), CoreError>
+where
+    FBind: FnMut(std::net::SocketAddr) -> std::io::Result<()>,
+    FInspect: FnOnce(u16, bool) -> Result<Option<verve_sys::TcpPortUsage>, verve_sys::SysError>,
+{
+    let err = match try_bind(addr) {
+        Ok(()) => return Ok(()),
+        Err(err) if is_ipv6_stack_unavailable(&err) => {
+            tracing::debug!(%addr, error = %err, "IPv6 unavailable on host; skipping IPv6 port precheck");
+            return Ok(());
+        }
+        Err(err) => err,
+    };
+
+    handle_precheck_bind_error(addr, allow_lan, service_mode, err, try_bind, inspect_tcp)
+}
+
+fn precheck_single_addr_sync<FBind, FInspect>(
+    addr: std::net::SocketAddr,
+    allow_lan: bool,
+    service_mode: bool,
+    mut try_bind: FBind,
+    inspect_tcp: FInspect,
+) -> Result<(), CoreError>
+where
+    FBind: FnMut(std::net::SocketAddr) -> std::io::Result<()>,
+    FInspect: FnOnce(u16, bool) -> Result<Option<verve_sys::TcpPortUsage>, verve_sys::SysError>,
+{
     let err = match try_bind(addr) {
         Ok(()) => return Ok(()),
         Err(err) => err,
     };
 
+    handle_precheck_bind_error(addr, allow_lan, service_mode, err, try_bind, inspect_tcp)
+}
+
+fn handle_precheck_bind_error<FBind, FInspect>(
+    addr: std::net::SocketAddr,
+    allow_lan: bool,
+    service_mode: bool,
+    err: std::io::Error,
+    mut try_bind: FBind,
+    inspect_tcp: FInspect,
+) -> Result<(), CoreError>
+where
+    FBind: FnMut(std::net::SocketAddr) -> std::io::Result<()>,
+    FInspect: FnOnce(u16, bool) -> Result<Option<verve_sys::TcpPortUsage>, verve_sys::SysError>,
+{
+    let port = addr.port();
     if service_mode && err.raw_os_error() == Some(WSAEACCES_RAW_ERROR) {
         match inspect_tcp(port, allow_lan) {
             Ok(Some(usage)) if !usage.has_listener && usage.residual_closing_count > 0 => {
@@ -1682,7 +1942,7 @@ where
                     port,
                     %addr,
                     residual_closing_count = usage.residual_closing_count,
-                    "ignoring cross-context WSAEACCES during service-mode mixed_port precheck: no active TCP listener, only residual closing connections"
+                    "ignoring cross-context WSAEACCES during service-mode port precheck: no active TCP listener, only residual closing connections"
                 );
                 return Ok(());
             }

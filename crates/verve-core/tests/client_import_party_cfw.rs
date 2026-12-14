@@ -1060,7 +1060,12 @@ async fn cfw_plan_and_apply_handles_yaml_mixin_parsers_diff3_and_leveldb_tun_not
     let settings = handle.snapshot().settings.syncable.clone();
     assert_eq!(settings.profiles.len(), 3);
     assert_eq!(settings.mixed_port, port);
-    assert!(settings.global_merge_enabled && !settings.global_script_enabled);
+    assert!(!settings.global_merge_enabled && !settings.global_script_enabled);
+    let saved_global_merge = bus
+        .read_override_content(OverrideTarget::GlobalMerge)
+        .await
+        .unwrap();
+    assert!(saved_global_merge.contains("store-selected: true"));
     assert!(settings.dns.enabled);
     assert_eq!(settings.locale, "zh-CN");
     assert_eq!(settings.theme_mode, "dark");

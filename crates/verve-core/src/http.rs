@@ -45,6 +45,11 @@ impl<'a> OutboundHttpOptions<'a> {
         self
     }
 
+    pub(crate) fn proxy_auth(mut self, proxy_auth: Option<&'a ProxyCredentials>) -> Self {
+        self.proxy_auth = proxy_auth;
+        self
+    }
+
     pub(crate) fn no_proxy(mut self, no_proxy: bool) -> Self {
         self.no_proxy = no_proxy;
         self
@@ -52,6 +57,10 @@ impl<'a> OutboundHttpOptions<'a> {
 }
 
 /// Builds a `reqwest::Client` applying consistent user-agent, timeout, and proxy routing policy.
+///
+/// Because `reqwest` has `system-proxy` enabled workspace-wide, both explicit `proxy_url` routes
+/// and direct (`no_proxy = true`) routes explicitly call `.no_proxy()` first so OS proxy settings
+/// never leak into direct or kernel-proxy requests.
 pub(crate) fn build_outbound_client(
     opts: OutboundHttpOptions<'_>,
 ) -> Result<reqwest::Client, reqwest::Error> {
@@ -67,51 +76,84 @@ pub(crate) fn build_outbound_client(
         if let Some(auth) = opts.proxy_auth {
             proxy = proxy.basic_auth(&auth.username, &auth.password);
         }
-        builder = builder.proxy(proxy);
+        builder = builder.no_proxy().proxy(proxy);
     } else if opts.no_proxy {
         builder = builder.no_proxy();
     }
     builder.build()
 }
 
-/// Sends a GET request using the current OS proxy configuration first (skipping proxy for loopback
-/// URLs), and retries once direct (`.no_proxy()`) if the proxied attempt fails to connect.
-pub(crate) async fn send_get_with_direct_fallback(
+/// Sends a GET request trying, in order:
+/// 1. `kernel_proxy` (when `Some`, targeting the running Mihomo `mixed-port` with optional Basic auth),
+/// 2. the current OS system proxy (via `reqwest`'s `system-proxy`),
+/// 3. a direct `.no_proxy()` connection.
+///
+/// Loopback URLs always use a single direct `.no_proxy()` request.
+pub(crate) async fn send_get_with_proxy_fallback(
     url: &str,
     user_agent: &str,
     timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
     headers: &[(&str, &str)],
+    kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    let build_and_send = |direct: bool| {
-        let mut opts = OutboundHttpOptions::new(user_agent).no_proxy(direct);
+    let send_with_opts = |mut opts: OutboundHttpOptions<'_>| {
         if let Some(t) = timeout {
             opts = opts.timeout(t);
         }
         if let Some(ct) = connect_timeout {
             opts = opts.connect_timeout(ct);
         }
-        let client = build_outbound_client(opts).unwrap_or_else(|_| reqwest::Client::new());
-        let mut req = client.get(url);
-        for (name, value) in headers {
-            req = req.header(*name, *value);
+        let client_res = build_outbound_client(opts);
+        async move {
+            let client = client_res?;
+            let mut req = client.get(url);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            req.send().await
         }
-        req.send()
     };
 
     if is_loopback_url(url) {
-        return build_and_send(true).await;
+        return send_with_opts(OutboundHttpOptions::new(user_agent).no_proxy(true)).await;
     }
 
-    match build_and_send(false).await {
+    let mut first_err: Option<reqwest::Error> = None;
+
+    if let Some((proxy_url, proxy_auth)) = kernel_proxy {
+        match send_with_opts(
+            OutboundHttpOptions::new(user_agent)
+                .proxy_url(proxy_url)
+                .proxy_auth(proxy_auth),
+        )
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                tracing::debug!(
+                    url,
+                    proxy_url,
+                    error = %err,
+                    "outbound HTTP request via local kernel proxy failed; falling back to OS proxy"
+                );
+                first_err = Some(err);
+            }
+        }
+    }
+
+    match send_with_opts(OutboundHttpOptions::new(user_agent).no_proxy(false)).await {
         Ok(resp) => Ok(resp),
-        Err(primary_err) => {
+        Err(os_err) => {
             tracing::debug!(
                 url,
-                error = %primary_err,
+                error = %os_err,
                 "outbound HTTP request via OS proxy failed; retrying direct without proxy"
             );
-            build_and_send(true).await.or(Err(primary_err))
+            let primary_err = first_err.unwrap_or(os_err);
+            send_with_opts(OutboundHttpOptions::new(user_agent).no_proxy(true))
+                .await
+                .or(Err(primary_err))
         }
     }
 }

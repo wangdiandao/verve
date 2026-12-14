@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use tokio::sync::oneshot;
 use verve_compiler::CommittedConfig;
 use verve_config::{ConfigManager, ProfileEntry, ProfileSource, ProfileUsage};
@@ -19,12 +20,30 @@ use crate::error::CoreError;
 use crate::snapshot::ProfileRefreshFailure;
 use crate::subscription::{
     FetchOptions, FetchRoute, FetchedSubscriptionDetails, ProxyCredentials, SubscriptionFetcher,
-    generate_profile_id, infer_profile_name, is_supported_http_url, parse_deep_link_import_url,
-    validate_profile_yaml,
+    generate_profile_id, infer_profile_name, is_non_network_subscription_error,
+    is_supported_http_url, parse_deep_link_import_url, validate_profile_yaml,
 };
+
+/// Maximum number of concurrent remote profile fetches during `RefreshAllProfiles`.
+const MAX_CONCURRENT_BATCH_REFRESHES: usize = 4;
+
+/// Maximum deterministic stagger/jitter applied to scheduled auto-update due times so multiple
+/// profiles with identical intervals do not stampede at once.
+const AUTO_UPDATE_MAX_JITTER_SECS: i64 = 30;
 
 /// First retry delay after a failed scheduled subscription refresh.
 const REFRESH_RETRY_BASE_SECS: i64 = 5 * 60;
+
+fn auto_update_jitter_secs(profile_id: &str, interval_secs: i64) -> i64 {
+    let max_jitter = (interval_secs / 10).clamp(0, AUTO_UPDATE_MAX_JITTER_SECS);
+    if max_jitter == 0 {
+        return 0;
+    }
+    let hash = profile_id.bytes().fold(0u64, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u64::from(b))
+    });
+    i64::try_from(hash % (max_jitter as u64 + 1)).unwrap_or(0)
+}
 
 /// Retry delay after `consecutive_failures` failed scheduled refreshes: exponential from
 /// [`REFRESH_RETRY_BASE_SECS`] (5, 10, 20, 40 min, ...) capped at the profile's own interval so
@@ -154,8 +173,10 @@ pub(super) async fn fetch_with_route_fallback(
     routes: &FetchRoutes,
     memory: &RouteMemory,
 ) -> Result<FetchedSubscriptionDetails, CoreError> {
-    let retryable =
-        |err: &CoreError| !matches!(err, CoreError::InvalidInput(_) | CoreError::ChannelClosed);
+    let retryable = |err: &CoreError| {
+        !matches!(err, CoreError::InvalidInput(_) | CoreError::ChannelClosed)
+            && !is_non_network_subscription_error(err)
+    };
     let remembered = memory.lock().ok().and_then(|map| map.get(url).copied());
     let order = route_order(remembered, options.route(), routes);
 
@@ -340,6 +361,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         }
     }
+    /// Clears offline refresh failure backoffs after OS wake or network recovery and promptly
+    /// schedules any remote profiles whose auto-update interval is now due.
+    pub(super) fn on_network_recovered_profile_updates(&mut self) {
+        if !self
+            .snapshots
+            .snapshot()
+            .profiles
+            .refresh_failures
+            .is_empty()
+        {
+            self.snapshots.publish_profiles(|profiles| {
+                profiles.refresh_failures.clear();
+            });
+        }
+        self.schedule_due_profile_updates();
+    }
+
     /// Schedules non-blocking refreshes for all remote profiles whose auto-update interval is due.
     pub(super) fn schedule_due_profile_updates(&mut self) {
         let now = now_unix_secs();
@@ -363,11 +401,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     ..
                 } if mins > 0 => {
                     let interval_secs = i64::from(mins).saturating_mul(60);
+                    let jitter = auto_update_jitter_secs(&profile.id, interval_secs);
                     // A recorded failure means the last attempt is newer than the last success:
                     // wait out the exponential backoff instead of re-fetching every tick.
                     let is_due = if let Some(failure) = failures.get(&profile.id) {
                         now.saturating_sub(failure.failed_at_unix_secs)
                             >= refresh_retry_delay_secs(failure.consecutive_failures, interval_secs)
+                                .saturating_add(jitter)
                     } else {
                         let last_updated = self
                             .state_store
@@ -376,7 +416,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             .flatten()
                             .map(|u| u.updated_at_unix_secs);
                         match last_updated {
-                            Some(ts) => now.saturating_sub(ts) >= interval_secs,
+                            Some(ts) => {
+                                now.saturating_sub(ts) >= interval_secs.saturating_add(jitter)
+                            }
                             None => true,
                         }
                     };
@@ -467,6 +509,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             );
             return;
         }
+        if let Some(existing) = self.find_duplicate_remote_url(&trimmed_url) {
+            send_reply(
+                "import_remote_profile",
+                reply,
+                Err(CoreError::InvalidInput(format!(
+                    "subscription URL is already imported as profile `{}`",
+                    existing.name
+                ))),
+            );
+            return;
+        }
 
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
@@ -503,13 +556,31 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
+    fn find_duplicate_remote_url(&self, url: &str) -> Option<&ProfileEntry> {
+        let normalized = url.trim();
+        self.syncable.profiles.iter().find(|entry| {
+            matches!(&entry.source, ProfileSource::Remote { url: existing, .. } if existing.trim() == normalized)
+        })
+    }
+
     pub(super) fn commit_imported_remote_profile(
         &mut self,
         trimmed_url: String,
         name: Option<String>,
         fetched: Result<FetchedSubscriptionDetails, CoreError>,
     ) -> Result<ProfileEntry, CoreError> {
+        if let Some(existing) = self.find_duplicate_remote_url(&trimmed_url) {
+            return Err(CoreError::InvalidInput(format!(
+                "subscription URL is already imported as profile `{}`",
+                existing.name
+            )));
+        }
         let details = fetched?;
+        if details.not_modified {
+            return Err(CoreError::Subscription(
+                "subscription server returned HTTP 304 Not Modified without a profile body".into(),
+            ));
+        }
         let fetched = details.subscription;
         validate_profile_yaml(&fetched.raw_yaml)?;
 
@@ -646,6 +717,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let _ = tx.send(InternalEvent::RefreshProfile {
                 profile_id,
                 generation,
+                requested_url: url,
                 result,
                 reply,
             });
@@ -678,12 +750,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 use_proxy,
                 user_agent,
                 timeout_secs,
+                accept_invalid_certs,
                 ..
             } => {
                 let mut opts = FetchOptions {
                     use_proxy: *use_proxy,
                     proxy_port: self.syncable.mixed_port,
                     user_agent: user_agent.clone(),
+                    accept_invalid_certs: *accept_invalid_certs,
                     ..FetchOptions::default()
                 };
                 if let Some(secs) = timeout_secs {
@@ -699,10 +773,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Commits a refreshed remote profile transactionally: validates YAML and compiles/reloads
     /// (if active & running) while preserving the previous `profiles/<id>.yaml` on disk on error.
+    ///
+    /// Drops stale results if the profile was deleted or its remote URL changed while the refresh
+    /// was in flight.
     pub(super) async fn commit_refreshed_profile(
         &mut self,
         profile_id: &str,
         generation: u64,
+        requested_url: &str,
         fetched: Result<FetchedSubscriptionDetails, CoreError>,
     ) -> Result<ProfileEntry, CoreError> {
         let is_current = self
@@ -711,6 +789,30 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .is_some_and(|&current| current == generation);
         if is_current {
             self.in_flight_profile_refreshes.remove(profile_id);
+        }
+
+        let current_url_matches = self
+            .syncable
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .is_some_and(|p| {
+                matches!(&p.source, ProfileSource::Remote { url, .. } if url.trim() == requested_url.trim())
+            });
+        if !is_current || !current_url_matches {
+            tracing::info!(
+                profile_id,
+                generation,
+                "dropping stale in-flight profile refresh result because profile URL changed or refresh was superseded"
+            );
+            if is_current {
+                self.snapshots.publish_profiles(|profiles| {
+                    profiles.refreshing_profile_ids.remove(profile_id);
+                });
+            }
+            return Err(CoreError::InvalidInput(format!(
+                "profile `{profile_id}` changed while refresh was in flight"
+            )));
         }
 
         let result = self
@@ -764,8 +866,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         fetched: Result<FetchedSubscriptionDetails, CoreError>,
     ) -> Result<ProfileEntry, CoreError> {
         let details = fetched?;
+        let not_modified = details.not_modified;
         let fetched = details.subscription;
-        validate_profile_yaml(&fetched.raw_yaml)?;
+        if !not_modified {
+            validate_profile_yaml(&fetched.raw_yaml)?;
+        }
 
         let profile = self
             .syncable
@@ -775,34 +880,36 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .cloned()
             .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
 
-        // Snapshot existing YAML on disk before writing the candidate so any compile/reload
-        // error restores the last working profile atomically.
-        let previous_yaml = self
-            .config_manager
-            .read_profile_yaml(&profile.file_name)
-            .ok();
-        self.config_manager
-            .write_profile_yaml(&profile.file_name, &fetched.raw_yaml)?;
-
         let is_active = self.syncable.active_profile_id.as_deref() == Some(profile_id);
-        if is_active
-            && self.supervisor.is_running()
-            && let Err(err) = self
-                .compile_reload_and_refresh_active(profile_id, None)
-                .await
-        {
-            if let Some(prev) = previous_yaml
-                && let Err(restore_err) = self
-                    .config_manager
-                    .write_profile_yaml(&profile.file_name, &prev)
+        if !not_modified {
+            // Snapshot existing YAML on disk before writing the candidate so any compile/reload
+            // error restores the last working profile atomically.
+            let previous_yaml = self
+                .config_manager
+                .read_profile_yaml(&profile.file_name)
+                .ok();
+            self.config_manager
+                .write_profile_yaml(&profile.file_name, &fetched.raw_yaml)?;
+
+            if is_active
+                && self.supervisor.is_running()
+                && let Err(err) = self
+                    .compile_reload_and_refresh_active(profile_id, None)
+                    .await
             {
-                tracing::error!(
-                    profile_id,
-                    error = %restore_err,
-                    "failed to restore previous profile YAML after refresh failure"
-                );
+                if let Some(prev) = previous_yaml
+                    && let Err(restore_err) = self
+                        .config_manager
+                        .write_profile_yaml(&profile.file_name, &prev)
+                {
+                    tracing::error!(
+                        profile_id,
+                        error = %restore_err,
+                        "failed to restore previous profile YAML after refresh failure"
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
         }
 
         // Persist updated CVR header metadata if discovered.
@@ -890,6 +997,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 use_proxy,
                 user_agent,
                 timeout_secs,
+                accept_invalid_certs,
                 ..
             } = &entry.source
             {
@@ -897,6 +1005,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     use_proxy: *use_proxy,
                     proxy_port: self.syncable.mixed_port,
                     user_agent: user_agent.clone(),
+                    accept_invalid_certs: *accept_invalid_certs,
                     ..FetchOptions::default()
                 };
                 if let Some(secs) = timeout_secs {
@@ -933,34 +1042,48 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
-            let routes = resolve_fetch_routes_async(route_probe).await;
-            let mut results = Vec::with_capacity(targets.len());
-            for (id, generation, url, opts) in targets {
-                let res = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                    fetched = fetch_with_route_fallback(
-                        fetcher.as_ref(),
-                        &url,
-                        &opts,
-                        &routes,
-                        &memory,
-                    ) => fetched,
-                };
-                results.push((id, generation, res));
-            }
+            let routes = Arc::new(resolve_fetch_routes_async(route_probe).await);
+            let results: Vec<_> = stream::iter(targets)
+                .map(|(id, generation, url, opts)| {
+                    let fetcher = Arc::clone(&fetcher);
+                    let cancel = cancel.clone();
+                    let routes = Arc::clone(&routes);
+                    let memory = Arc::clone(&memory);
+                    async move {
+                        let res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                            fetched = fetch_with_route_fallback(
+                                fetcher.as_ref(),
+                                &url,
+                                &opts,
+                                &routes,
+                                &memory,
+                            ) => fetched,
+                        };
+                        (id, generation, url, res)
+                    }
+                })
+                .buffered(MAX_CONCURRENT_BATCH_REFRESHES)
+                .collect()
+                .await;
             let _ = tx.send(InternalEvent::BatchRefresh { results, reply });
         });
     }
 
     pub(super) async fn commit_batch_refreshed_profiles(
         &mut self,
-        results: Vec<(String, u64, Result<FetchedSubscriptionDetails, CoreError>)>,
+        results: Vec<(
+            String,
+            u64,
+            String,
+            Result<FetchedSubscriptionDetails, CoreError>,
+        )>,
     ) -> BatchRefreshResult {
         let mut summary = BatchRefreshResult::default();
-        for (id, generation, fetched) in results {
+        for (id, generation, requested_url, fetched) in results {
             match self
-                .commit_refreshed_profile(&id, generation, fetched)
+                .commit_refreshed_profile(&id, generation, &requested_url, fetched)
                 .await
             {
                 Ok(_) => summary.updated.push(id),
@@ -996,6 +1119,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
 
         entry.name = trimmed_name.clone();
+        let mut url_changed = false;
         if let ProfileSource::Remote {
             url: cur_url,
             update_interval_mins: cur_interval,
@@ -1012,6 +1136,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         "subscription URL must start with http:// or https://".into(),
                     ));
                 }
+                if cur_url.trim() != trimmed {
+                    url_changed = true;
+                }
                 *cur_url = trimmed.to_owned();
             }
             *cur_interval = update_interval_mins.filter(|&mins| mins > 0);
@@ -1026,11 +1153,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.syncable = candidate;
         self.config_manager.save_syncable(&self.syncable)?;
 
+        // If the remote URL changed while a refresh was in flight, invalidate the old generation
+        // so its stale response will be dropped when it arrives.
+        if url_changed {
+            self.in_flight_profile_refreshes.remove(profile_id);
+        }
+
         // Editing the fetch settings (URL, proxy, UA, timeout) invalidates the failure backoff so
         // the next scheduler tick retries with the new settings immediately.
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
             profiles.refresh_failures.remove(profile_id);
+            if url_changed {
+                profiles.refreshing_profile_ids.remove(profile_id);
+            }
         });
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
@@ -1121,6 +1257,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         &mut self,
         profile_id: &str,
     ) -> Result<CommittedConfig, CoreError> {
+        // Ensure any GeoIP / GeoSite / ASN databases newly required by the target profile are
+        // seeded or downloaded BEFORE `mihomo -t` preflight runs, even while the kernel is running.
+        self.ensure_geo_files_for_profile(profile_id).await;
+
         let (profile, committed) = match self.compile_and_commit_profile(profile_id).await {
             Ok(res) => res,
             Err(err) => {
@@ -1131,6 +1271,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         };
 
+        let profile_changed = self.syncable.active_profile_id.as_deref() != Some(&profile.id);
         if self.supervisor.is_running() {
             self.reload_or_rollback_active(&committed).await?;
         }
@@ -1161,6 +1302,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
 
         if running {
+            if profile_changed && self.syncable.auto_close_connections {
+                if let Err(err) = self.kernel.close_connection(None).await {
+                    tracing::warn!(
+                        profile_id = %profile.id,
+                        error = %err,
+                        "auto_close_connections after profile switch failed"
+                    );
+                } else {
+                    self.snapshots.publish_activity(|activity| {
+                        activity.connections = Arc::new(Vec::new());
+                    });
+                }
+            }
             self.apply_saved_selections(&profile.id).await;
             if let Err(err) = self.refresh_proxies_internal().await {
                 tracing::warn!(
