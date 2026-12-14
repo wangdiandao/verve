@@ -213,19 +213,31 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
         .expect("tokio runtime");
 
     let sub_url = "https://sub.example.com/v1/clash.yaml?token=secret-long-token-0123456789";
-    let fetcher = Arc::new(MockSubscriptionFetcher::new([(
-        sub_url.to_owned(),
-        FetchedSubscription {
-            raw_yaml: DEFAULT_LOCAL_YAML_TEMPLATE.to_owned(),
-            suggested_name: Some("Cloud Airport".into()),
-            usage: Some(SubscriptionUserInfo {
-                upload_bytes: 512 * 1024 * 1024,
-                download_bytes: 4 * 1024 * 1024 * 1024,
-                total_bytes: Some(20 * 1024 * 1024 * 1024),
-                expire_unix_secs: Some(2_000_000_000),
-            }),
-        },
-    )]));
+    let deep_link_sub_url =
+        "https://sub.example.com/v1/deeplink.yaml?token=secret-deeplink-9876543210";
+    let fetcher = Arc::new(MockSubscriptionFetcher::new([
+        (
+            sub_url.to_owned(),
+            FetchedSubscription {
+                raw_yaml: DEFAULT_LOCAL_YAML_TEMPLATE.to_owned(),
+                suggested_name: Some("Cloud Airport".into()),
+                usage: Some(SubscriptionUserInfo {
+                    upload_bytes: 512 * 1024 * 1024,
+                    download_bytes: 4 * 1024 * 1024 * 1024,
+                    total_bytes: Some(20 * 1024 * 1024 * 1024),
+                    expire_unix_secs: Some(2_000_000_000),
+                }),
+            },
+        ),
+        (
+            deep_link_sub_url.to_owned(),
+            FetchedSubscription {
+                raw_yaml: DEFAULT_LOCAL_YAML_TEMPLATE.to_owned(),
+                suggested_name: Some("DeepLink Airport".into()),
+                usage: None,
+            },
+        ),
+    ]));
 
     let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
     let mut handle = rt.block_on(async {
@@ -347,7 +359,7 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
     );
     let deep_link = format!(
         "clash://install-config?url={}&name=DeepLink%20Profile",
-        sub_url
+        deep_link_sub_url
             .replace(':', "%3A")
             .replace('/', "%2F")
             .replace('?', "%3F")

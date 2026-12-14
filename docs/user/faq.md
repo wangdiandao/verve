@@ -18,13 +18,13 @@ Only one proxy client should control the Windows system proxy at a time; turn th
 
 ## No internet after Verve crashed or was killed
 
-The Windows proxy settings may still point at Verve. Start Verve again: it restores the proxy settings it saved before taking over. Alternatively turn off **Use a proxy server** in **Windows Settings → Network & internet → Proxy**. Uninstalling Verve also clears a proxy left pointing at `127.0.0.1` / `localhost`.
+The Windows proxy settings may still point at Verve. Start Verve again: it restores the proxy settings it saved before taking over (the panic hook also attempts best-effort cleanup when Verve crashes). Alternatively turn off **Use a proxy server** in **Windows Settings → Network & internet → Proxy**. Uninstalling Verve also clears a proxy left pointing at `127.0.0.1` / `[::1]` / `localhost`.
 
 <a id="crash-notice"></a>
 
 ## "Verve closed unexpectedly last time"
 
-Verve writes a crash record (`crash-<time>.log`, with the version, the error and a backtrace) to the logs folder when it fails, and shows this notice once on the next start. Select **Export Diagnostics** to open **Settings → Data & Maintenance** and export a diagnostic bundle, then attach it and the crash record to a [bug report](https://github.com/wangdiandao/verve/issues). The bundle has secrets and subscription URLs removed and can be previewed before export; the crash record is plain text you can read before sharing.
+Verve writes a crash record (`crash-<time>.log`, with the version, the error and a backtrace) to the logs folder when it fails, and shows this notice once on the next start. Select **Export Diagnostics** to open **Settings → Data & Maintenance** and export a diagnostic bundle (which automatically includes the latest crash record when present), then attach it to a [bug report](https://github.com/wangdiandao/verve/issues). The bundle has secrets and subscription URLs removed and can be previewed before export; the crash record is plain text you can read before sharing.
 
 <a id="subscription"></a>
 

@@ -18,13 +18,13 @@ Get-Process -Id (Get-NetTCPConnection -LocalPort 7897 -State Listen).OwningProce
 
 ## Verve 崩溃或被强制结束后无法上网
 
-Windows 代理设置可能仍指向 Verve。重新启动 Verve，它会恢复接管前保存的代理设置；也可以在 **Windows 设置 → 网络和 Internet → 代理** 中关闭 **使用代理服务器**。卸载 Verve 时也会清除仍指向 `127.0.0.1` / `localhost` 的代理。
+Windows 代理设置可能仍指向 Verve。重新启动 Verve，它会恢复接管前保存的代理设置（崩溃时 panic 钩子也会尽力自动清理）；也可以在 **Windows 设置 → 网络和 Internet → 代理** 中关闭 **使用代理服务器**。卸载 Verve 时也会清除仍指向 `127.0.0.1` / `[::1]` / `localhost` 的代理。
 
 <a id="crash-notice"></a>
 
 ## 提示“Verve 上次意外退出”
 
-Verve 出错退出时会在日志目录写入崩溃记录（`crash-<时间>.log`，包含版本、错误信息与回溯），并在下次启动时显示一次该提示。选择 **导出诊断信息** 会打开 **设置 → 数据与维护**，在那里导出诊断包，然后将诊断包与崩溃记录一起附到[问题反馈](https://github.com/wangdiandao/verve/issues)中。诊断包已移除密钥与订阅链接，导出前可以预览；崩溃记录是纯文本，分享前可以自行查看。
+Verve 出错退出时会在日志目录写入崩溃记录（`crash-<时间>.log`，包含版本、错误信息与回溯），并在下次启动时显示一次该提示。选择 **导出诊断信息** 会打开 **设置 → 数据与维护**，在那里导出诊断包（存在崩溃记录时会自动包含最新一份），然后将诊断包附到[问题反馈](https://github.com/wangdiandao/verve/issues)中。诊断包已移除密钥与订阅链接，导出前可以预览；崩溃记录是纯文本，分享前可以自行查看。
 
 <a id="subscription"></a>
 
