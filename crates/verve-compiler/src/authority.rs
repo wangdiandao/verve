@@ -30,6 +30,15 @@ const ALWAYS_PROTECTED: [&str; 15] = [
     "secret",
 ];
 
+/// External controller / UI keys stripped when the external TCP controller is disabled.
+const DISABLED_CONTROLLER_PROTECTED: [&str; 5] = [
+    "external-controller-tls",
+    "external-doh-server",
+    "external-ui",
+    "external-ui-url",
+    "external-ui-name",
+];
+
 /// `tun.*` keys owned by runtime injection while TUN is enabled.
 const TUN_PROTECTED: [&str; 6] = [
     "stack",
@@ -73,6 +82,14 @@ impl ProtectedFields {
         fields.push(Field::Path(vec!["profile", "store-fake-ip"]));
         fields.push(Field::Path(vec!["tun", "enable"]));
 
+        if !runtime.external_controller.enabled {
+            fields.extend(
+                DISABLED_CONTROLLER_PROTECTED
+                    .iter()
+                    .map(|key| Field::Path(vec![key])),
+            );
+        }
+
         if runtime.tun_enabled {
             fields.extend(
                 TUN_PROTECTED
@@ -81,6 +98,12 @@ impl ProtectedFields {
             );
             if !runtime.tun.route_exclude_address.is_empty() {
                 fields.push(Field::Path(vec!["tun", "route-exclude-address"]));
+            }
+            if !runtime.tun.exclude_interface.is_empty() {
+                fields.push(Field::Path(vec!["tun", "exclude-interface"]));
+            }
+            if !runtime.tun.include_interface.is_empty() {
+                fields.push(Field::Path(vec!["tun", "include-interface"]));
             }
             if runtime
                 .tun
@@ -97,9 +120,19 @@ impl ProtectedFields {
                 key: "dns",
                 except: &DNS_OVERRIDE_PRESERVED,
             });
+            if !runtime.dns.hosts.is_empty() {
+                fields.push(Field::Children {
+                    key: "hosts",
+                    except: &[],
+                });
+            }
         } else if runtime.tun_enabled {
             fields.push(Field::Path(vec!["dns", "enable"]));
             fields.push(Field::Path(vec!["dns", "ipv6"]));
+        }
+
+        if runtime.dns.sniffer_enabled {
+            fields.push(Field::Path(vec!["sniffer", "enable"]));
         }
 
         Self { fields }

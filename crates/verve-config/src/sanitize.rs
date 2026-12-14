@@ -33,15 +33,19 @@ pub fn sanitize_url_credentials_and_query(raw: &str) -> String {
         None => (before_query, ""),
     };
 
-    let sanitized_authority = match authority.rfind('@') {
-        Some(at_idx) => format!("{REDACTED_PLACEHOLDER}@{}", &authority[at_idx + 1..]),
-        None => authority.to_owned(),
+    let (sanitized_authority, host_only) = match authority.rfind('@') {
+        Some(at_idx) => {
+            let host_port = &authority[at_idx + 1..];
+            (format!("{REDACTED_PLACEHOLDER}@{host_port}"), host_port)
+        }
+        None => (authority.to_owned(), authority),
     };
+    let sanitized_path = sanitize_url_path_tokens(host_only, path);
 
     let mut out = String::with_capacity(trimmed.len() + 16);
     out.push_str(scheme_and_sep);
     out.push_str(&sanitized_authority);
-    out.push_str(path);
+    out.push_str(&sanitized_path);
     if has_query {
         out.push('?');
         out.push_str(REDACTED_PLACEHOLDER);
@@ -160,8 +164,16 @@ fn is_sensitive_yaml_key(key_lower: &str) -> bool {
             | "uuid"
             | "psk"
             | "auth"
+            | "authentication"
             | "auth-str"
             | "auth_str"
+            | "pre-shared-key"
+            | "pre_shared_key"
+            | "preshared-key"
+            | "preshared_key"
+            | "protocol-param"
+            | "protocol_param"
+            | "key"
             | "username"
             | "user"
             | "private-key"
@@ -189,6 +201,123 @@ fn is_sensitive_yaml_key(key_lower: &str) -> bool {
         || key_lower.contains("token")
         || key_lower.contains("private-key")
         || key_lower.contains("private_key")
+}
+
+fn sanitize_url_path_tokens(host_port: &str, path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let is_nextdns = host == "nextdns.io" || host.ends_with(".nextdns.io");
+
+    let mut out = String::with_capacity(path.len() + 16);
+    let mut prev_non_empty: Option<&str> = None;
+    let mut non_empty_idx = 0usize;
+
+    for (idx, seg) in path.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if seg.is_empty() {
+            continue;
+        }
+        let redact = if is_nextdns {
+            non_empty_idx == 0 && !seg.eq_ignore_ascii_case("dns-query")
+        } else {
+            looks_like_path_token(prev_non_empty, seg)
+        };
+        if redact {
+            out.push_str(REDACTED_PLACEHOLDER);
+        } else {
+            out.push_str(seg);
+        }
+        prev_non_empty = Some(seg);
+        non_empty_idx += 1;
+    }
+    out
+}
+
+fn looks_like_path_token(prev_segment: Option<&str>, segment: &str) -> bool {
+    if is_uuid(segment) || is_long_hex(segment) {
+        return true;
+    }
+
+    if let Some(prev) = prev_segment {
+        let prev_lower = prev.to_ascii_lowercase();
+        let token_prefix = matches!(
+            prev_lower.as_str(),
+            "link" | "sub" | "subscribe" | "token" | "secret" | "key" | "auth" | "s"
+        );
+        if token_prefix
+            && segment.len() >= 6
+            && !is_common_route_word(segment)
+            && !segment.contains('.')
+        {
+            return true;
+        }
+    }
+
+    if segment.len() >= 16 && !segment.contains('.') {
+        let valid_token_chars = segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+' | b'%'));
+        if valid_token_chars {
+            let has_digit = segment.bytes().any(|b| b.is_ascii_digit());
+            let has_upper = segment.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = segment.bytes().any(|b| b.is_ascii_lowercase());
+            let class_count =
+                usize::from(has_digit) + usize::from(has_upper) + usize::from(has_lower);
+            if class_count >= 2 || segment.len() >= 24 {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn is_common_route_word(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "v1" | "v2"
+            | "v3"
+            | "api"
+            | "clash"
+            | "mihomo"
+            | "yaml"
+            | "client"
+            | "download"
+            | "get"
+            | "dns-query"
+            | "resolve"
+            | "files"
+    )
+}
+
+fn is_uuid(seg: &str) -> bool {
+    if seg.len() != 36 {
+        return false;
+    }
+    let bytes = seg.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_long_hex(seg: &str) -> bool {
+    seg.len() >= 16 && seg.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn sanitize_yaml_lines_fallback(raw: &str) -> String {

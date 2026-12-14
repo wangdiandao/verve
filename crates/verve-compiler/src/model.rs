@@ -125,6 +125,12 @@ pub struct TunInjectionConfig {
     pub route_exclude_address: Vec<String>,
     /// Optional custom TUN device name (`device`).
     pub interface_name: Option<String>,
+    /// Network interface names excluded from TUN auto-routing (`exclude-interface`).
+    pub exclude_interface: Vec<String>,
+    /// Network interface names explicitly included in TUN routing (`include-interface`).
+    pub include_interface: Vec<String>,
+    /// Optional override for Mihomo `auto-detect-interface` (`None` defaults to `true`).
+    pub auto_detect_interface: Option<bool>,
 }
 
 impl Default for TunInjectionConfig {
@@ -138,6 +144,19 @@ impl Default for TunInjectionConfig {
             mtu: defaults.mtu,
             route_exclude_address: defaults.route_exclude_address,
             interface_name: None,
+            exclude_interface: defaults.exclude_interface,
+            include_interface: defaults.include_interface,
+            auto_detect_interface: defaults.auto_detect_interface,
+        }
+    }
+}
+
+impl TunInjectionConfig {
+    /// Returns the effective `auto-detect-interface` boolean (`true` when `None`).
+    pub const fn effective_auto_detect_interface(&self) -> bool {
+        match self.auto_detect_interface {
+            Some(value) => value,
+            None => true,
         }
     }
 }

@@ -9,15 +9,27 @@ use std::fmt;
 use std::time::Duration;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-use quick_xml::Reader;
+use quick_xml::NsReader;
 use quick_xml::events::Event;
+use quick_xml::name::ResolveResult;
 use reqwest::{Client, Method, StatusCode};
 
 use crate::{BackupBackend, BackupMeta, SyncError, validate_snapshot_id};
 
 const ARCHIVE_EXT: &str = ".verve-backup";
 const META_EXT: &str = ".meta.json";
-const DEFAULT_WEBDAV_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default per-request HTTP timeout for WebDAV metadata requests (`PROPFIND`, `MKCOL`, `DELETE`).
+pub const DEFAULT_WEBDAV_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default per-request HTTP timeout for large WebDAV archive uploads and downloads (`PUT`, `GET`).
+pub const DEFAULT_WEBDAV_TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum number of retries on transient WebDAV status codes (`423`, `429`, `503`).
+const MAX_TRANSIENT_RETRIES: usize = 3;
+
+/// Maximum backoff wait for a single retry (even if `Retry-After` requests longer).
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Maximum response body size accepted for WebDAV `PROPFIND` XML listings (`8 MiB`).
 pub const MAX_PROPFIND_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
@@ -61,8 +73,12 @@ pub struct WebDavEndpoint {
     pub password: String,
     /// Relative collection directory inside `url` storing Verve backup snapshots.
     pub remote_dir: String,
-    /// Per-request HTTP timeout.
+    /// Per-request HTTP timeout for metadata operations (`PROPFIND`, `MKCOL`, `DELETE`, `.meta.json`).
     pub timeout: Duration,
+    /// Per-request HTTP timeout for archive transfers (`PUT`, `GET` of `.verve-backup`).
+    pub transfer_timeout: Duration,
+    /// Optional proxy URL (for example `http://127.0.0.1:7897`) used when WebDAV proxy routing is enabled.
+    pub proxy_url: Option<String>,
 }
 
 impl fmt::Debug for WebDavEndpoint {
@@ -78,18 +94,22 @@ impl fmt::Debug for WebDavEndpoint {
         } else {
             "[REDACTED]"
         };
+        let scrubbed_proxy = self.proxy_url.as_deref().map(scrub_webdav_url);
         f.debug_struct("WebDavEndpoint")
             .field("url", &scrubbed_url)
             .field("username", &redacted_username)
             .field("password", &redacted_password)
             .field("remote_dir", &self.remote_dir)
             .field("timeout", &self.timeout)
+            .field("transfer_timeout", &self.transfer_timeout)
+            .field("proxy_url", &scrubbed_proxy)
             .finish()
     }
 }
 
 impl WebDavEndpoint {
-    /// Creates a [`WebDavEndpoint`] with default 30-second request timeout.
+    /// Creates a [`WebDavEndpoint`] with default 30-second metadata timeout and 120-second
+    /// archive transfer timeout.
     pub fn new(
         url: impl Into<String>,
         username: impl Into<String>,
@@ -102,7 +122,24 @@ impl WebDavEndpoint {
             password: password.into(),
             remote_dir: remote_dir.into(),
             timeout: DEFAULT_WEBDAV_TIMEOUT,
+            transfer_timeout: DEFAULT_WEBDAV_TRANSFER_TIMEOUT,
+            proxy_url: None,
         }
+    }
+
+    /// Configures a custom timeout for large archive uploads and downloads.
+    pub fn with_transfer_timeout(mut self, transfer_timeout: Duration) -> Self {
+        self.transfer_timeout = transfer_timeout;
+        self
+    }
+
+    /// Configures an optional HTTP/SOCKS proxy URL for WebDAV requests.
+    pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url.and_then(|u| {
+            let trimmed = u.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        self
     }
 }
 
@@ -111,9 +148,12 @@ impl WebDavEndpoint {
 pub struct WebDavBackend {
     client: Client,
     base_url: String,
+    base_query: Option<String>,
     remote_segments: Vec<String>,
     username: String,
     password: String,
+    metadata_timeout: Duration,
+    transfer_timeout: Duration,
     max_propfind_bytes: u64,
     max_archive_bytes: u64,
 }
@@ -136,6 +176,8 @@ impl fmt::Debug for WebDavBackend {
             .field("remote_segments", &self.remote_segments)
             .field("username", &redacted_username)
             .field("password", &redacted_password)
+            .field("metadata_timeout", &self.metadata_timeout)
+            .field("transfer_timeout", &self.transfer_timeout)
             .field("max_propfind_bytes", &self.max_propfind_bytes)
             .field("max_archive_bytes", &self.max_archive_bytes)
             .finish()
@@ -145,33 +187,62 @@ impl fmt::Debug for WebDavBackend {
 impl WebDavBackend {
     /// Validates `endpoint` and constructs a ready-to-use [`WebDavBackend`].
     pub fn new(endpoint: WebDavEndpoint) -> Result<Self, SyncError> {
-        let base_url = endpoint.url.trim().trim_end_matches('/').to_owned();
-        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        let raw_trimmed = endpoint.url.trim();
+        if !(raw_trimmed.starts_with("http://") || raw_trimmed.starts_with("https://")) {
             return Err(SyncError::InvalidConfig(
                 "WebDAV URL must start with http:// or https://".into(),
             ));
         }
 
+        // Preserve any query string from `base_url` while trimming trailing slashes from the path.
+        let without_fragment = raw_trimmed.split('#').next().unwrap_or(raw_trimmed);
+        let (path_part, base_query) = match without_fragment.split_once('?') {
+            Some((before, q)) if !q.is_empty() => (before, Some(q.to_owned())),
+            Some((before, _)) => (before, None),
+            None => (without_fragment, None),
+        };
+        let base_url = path_part.trim_end_matches('/').to_owned();
+
         let remote_segments = normalize_remote_segments(&endpoint.remote_dir)?;
-        let timeout = if endpoint.timeout.is_zero() {
+        let metadata_timeout = if endpoint.timeout.is_zero() {
             DEFAULT_WEBDAV_TIMEOUT
         } else {
             endpoint.timeout
         };
-        let client = Client::builder()
-            .timeout(timeout)
-            .user_agent(format!("verve/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|err| {
-                SyncError::Backend(format!("failed to build WebDAV HTTP client: {err}"))
-            })?;
+        let transfer_timeout = if endpoint.transfer_timeout.is_zero() {
+            DEFAULT_WEBDAV_TRANSFER_TIMEOUT
+        } else {
+            endpoint.transfer_timeout
+        };
+
+        let mut builder =
+            Client::builder().user_agent(format!("verve/{}", env!("CARGO_PKG_VERSION")));
+        if let Some(ref proxy_url) = endpoint.proxy_url {
+            let trimmed = proxy_url.trim();
+            if !trimmed.is_empty() {
+                let proxy = reqwest::Proxy::all(trimmed).map_err(|err| {
+                    SyncError::InvalidConfig(format!("invalid WebDAV proxy URL: {err}"))
+                })?;
+                builder = builder.proxy(proxy);
+            } else {
+                builder = builder.no_proxy();
+            }
+        } else {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|err| {
+            SyncError::Backend(format!("failed to build WebDAV HTTP client: {err}"))
+        })?;
 
         Ok(Self {
             client,
             base_url,
+            base_query,
             remote_segments,
             username: endpoint.username.trim().to_owned(),
             password: endpoint.password,
+            metadata_timeout,
+            transfer_timeout,
             max_propfind_bytes: MAX_PROPFIND_RESPONSE_BYTES,
             max_archive_bytes: MAX_ARCHIVE_DOWNLOAD_BYTES,
         })
@@ -184,29 +255,112 @@ impl WebDavBackend {
         self
     }
 
-    /// Verifies server reachability and credentials using a `PROPFIND Depth: 0` probe.
-    pub async fn test_connection(&self) -> Result<(), SyncError> {
-        let propfind = Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid HTTP method");
-        let probe_url = format!("{}/", self.base_url);
-        let resp = self
-            .apply_auth(
-                self.client
-                    .request(propfind, &probe_url)
-                    .header("Depth", "0")
-                    .header("Content-Type", "application/xml; charset=utf-8")
-                    .body(PROPFIND_BODY),
-            )
-            .send()
-            .await
-            .map_err(|err| {
+    fn append_query(&self, mut url: String) -> String {
+        if let Some(ref q) = self.base_query {
+            url.push('?');
+            url.push_str(q);
+        }
+        url
+    }
+
+    fn root_probe_url(&self) -> String {
+        self.append_query(format!("{}/", self.base_url))
+    }
+
+    fn segment_url(&self, count: usize) -> String {
+        let mut url = self.base_url.clone();
+        for segment in self.remote_segments.iter().take(count) {
+            url.push('/');
+            url.push_str(&encode_segment(segment));
+        }
+        self.append_query(url)
+    }
+
+    fn collection_url(&self) -> String {
+        let mut url = self.base_url.clone();
+        for segment in &self.remote_segments {
+            url.push('/');
+            url.push_str(&encode_segment(segment));
+        }
+        url.push('/');
+        self.append_query(url)
+    }
+
+    fn collection_path_segments(&self) -> Vec<String> {
+        let raw_url = self.collection_url();
+        extract_decoded_path_segments(&raw_url)
+    }
+
+    fn file_url(&self, file_name: &str) -> String {
+        let mut url = self.base_url.clone();
+        for segment in &self.remote_segments {
+            url.push('/');
+            url.push_str(&encode_segment(segment));
+        }
+        url.push('/');
+        url.push_str(&encode_segment(file_name));
+        self.append_query(url)
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.username.is_empty() && self.password.is_empty() {
+            req
+        } else {
+            req.basic_auth(&self.username, Some(&self.password))
+        }
+    }
+
+    /// Executes a request with bounded retry backoff on transient WebDAV status codes
+    /// (`423 Locked`, `429 Too Many Requests`, `503 Service Unavailable`).
+    async fn send_with_retry<F>(
+        &self,
+        action: &str,
+        url: &str,
+        mut build_req: F,
+    ) -> Result<reqwest::Response, SyncError>
+    where
+        F: FnMut() -> reqwest::RequestBuilder,
+    {
+        for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            let resp = self.apply_auth(build_req()).send().await.map_err(|err| {
                 SyncError::Backend(format!(
-                    "WebDAV connection to `{}` failed: {}",
-                    scrub_webdav_url(&probe_url),
+                    "WebDAV {action} `{}` failed: {}",
+                    scrub_webdav_url(url),
                     format_reqwest_error(err)
                 ))
             })?;
 
-        let status = resp.status();
+            let status = resp.status();
+            let retryable = matches!(status.as_u16(), 423 | 429 | 503);
+            if retryable && attempt < MAX_TRANSIENT_RETRIES {
+                let delay = retry_delay_from_response(&resp, attempt);
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            return Ok(resp);
+        }
+        unreachable!("retry loop always returns on final attempt")
+    }
+
+    async fn propfind_depth_zero(&self, url: &str) -> Result<StatusCode, SyncError> {
+        let propfind = Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid HTTP method");
+        let resp = self
+            .send_with_retry("PROPFIND", url, || {
+                self.client
+                    .request(propfind.clone(), url)
+                    .timeout(self.metadata_timeout)
+                    .header("Depth", "0")
+                    .header("Content-Type", "application/xml; charset=utf-8")
+                    .body(PROPFIND_BODY)
+            })
+            .await?;
+        Ok(resp.status())
+    }
+
+    /// Verifies server reachability and credentials using a `PROPFIND Depth: 0` probe.
+    pub async fn test_connection(&self) -> Result<(), SyncError> {
+        let probe_url = self.root_probe_url();
+        let status = self.propfind_depth_zero(&probe_url).await?;
         if status.is_success() || status == StatusCode::MULTI_STATUS {
             return Ok(());
         }
@@ -219,16 +373,12 @@ impl WebDavBackend {
 
         // Fallback to OPTIONS for minimal servers that reject PROPFIND on root.
         let options_resp = self
-            .apply_auth(self.client.request(Method::OPTIONS, &probe_url))
-            .send()
-            .await
-            .map_err(|err| {
-                SyncError::Backend(format!(
-                    "WebDAV OPTIONS probe to `{}` failed: {}",
-                    scrub_webdav_url(&probe_url),
-                    format_reqwest_error(err)
-                ))
-            })?;
+            .send_with_retry("OPTIONS", &probe_url, || {
+                self.client
+                    .request(Method::OPTIONS, &probe_url)
+                    .timeout(self.metadata_timeout)
+            })
+            .await?;
         let opt_status = options_resp.status();
         if opt_status.is_success() {
             Ok(())
@@ -241,33 +391,61 @@ impl WebDavBackend {
         }
     }
 
-    /// Ensures the configured remote backup directory hierarchy exists via `MKCOL`.
+    /// Ensures the configured remote backup directory hierarchy exists.
+    ///
+    /// Probes with `PROPFIND Depth: 0` first to avoid spurious `403`/`409` `MKCOL` rejections
+    /// on providers like Jianguoyun when the collection already exists.
     pub async fn ensure_remote_dir(&self) -> Result<(), SyncError> {
         if self.remote_segments.is_empty() {
             return Ok(());
         }
+
+        // Fast path: check if the full target collection already exists.
+        let final_url = self.collection_url();
+        if let Ok(status) = self.propfind_depth_zero(&final_url).await
+            && (status.is_success() || status == StatusCode::MULTI_STATUS)
+        {
+            return Ok(());
+        }
+
         let mkcol = Method::from_bytes(b"MKCOL").expect("MKCOL is a valid HTTP method");
-        let mut current = self.base_url.clone();
-        for segment in &self.remote_segments {
-            current.push('/');
-            current.push_str(&encode_segment(segment));
+        for idx in 1..=self.remote_segments.len() {
+            let current = self.segment_url(idx);
+            let probe_url = self.append_query(format!(
+                "{}/",
+                current
+                    .split('?')
+                    .next()
+                    .unwrap_or(&current)
+                    .trim_end_matches('/')
+            ));
+            if let Ok(probe_status) = self.propfind_depth_zero(&probe_url).await
+                && (probe_status.is_success() || probe_status == StatusCode::MULTI_STATUS)
+            {
+                continue;
+            }
+
             let resp = self
-                .apply_auth(self.client.request(mkcol.clone(), &current))
-                .send()
-                .await
-                .map_err(|err| {
-                    SyncError::Backend(format!(
-                        "WebDAV MKCOL `{}` failed: {}",
-                        scrub_webdav_url(&current),
-                        format_reqwest_error(err)
-                    ))
-                })?;
+                .send_with_retry("MKCOL", &current, || {
+                    self.client
+                        .request(mkcol.clone(), &current)
+                        .timeout(self.metadata_timeout)
+                })
+                .await?;
 
             let status = resp.status();
             // 201 Created, 200 OK, 405 Method Not Allowed (already exists), 301/302 redirect.
             if status.is_success()
                 || status == StatusCode::METHOD_NOT_ALLOWED
                 || status.is_redirection()
+            {
+                continue;
+            }
+            // Jianguoyun returns 403 on existing directories and some servers return 409 on races;
+            // re-verify existence via PROPFIND Depth: 0 before failing.
+            if (status == StatusCode::FORBIDDEN || status == StatusCode::CONFLICT)
+                && let Ok(reprobe) = self.propfind_depth_zero(&probe_url).await
+                && (reprobe.is_success() || reprobe == StatusCode::MULTI_STATUS)
             {
                 continue;
             }
@@ -280,42 +458,32 @@ impl WebDavBackend {
         Ok(())
     }
 
-    fn collection_url(&self) -> String {
-        let mut url = self.base_url.clone();
-        for segment in &self.remote_segments {
-            url.push('/');
-            url.push_str(&encode_segment(segment));
-        }
-        url.push('/');
-        url
-    }
-
-    fn file_url(&self, file_name: &str) -> String {
-        format!("{}{}", self.collection_url(), encode_segment(file_name))
-    }
-
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if self.username.is_empty() && self.password.is_empty() {
-            req
-        } else {
-            req.basic_auth(&self.username, Some(&self.password))
-        }
-    }
-
-    async fn fetch_meta_file(&self, file_name: &str) -> Option<BackupMeta> {
+    async fn fetch_meta_file(&self, file_name: &str) -> Result<Option<BackupMeta>, bool> {
         let url = self.file_url(file_name);
-        let resp = self.apply_auth(self.client.get(&url)).send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
+        let Ok(resp) = self
+            .send_with_retry("GET", &url, || {
+                self.client.get(&url).timeout(self.metadata_timeout)
+            })
+            .await
+        else {
+            return Ok(None);
+        };
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Err(true);
         }
-        let bytes = read_response_bytes_bounded(
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let Ok(bytes) = read_response_bytes_bounded(
             resp,
             MAX_META_RESPONSE_BYTES,
             "WebDAV snapshot metadata response",
         )
         .await
-        .ok()?;
-        serde_json::from_slice::<BackupMeta>(&bytes).ok()
+        else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice::<BackupMeta>(&bytes).ok())
     }
 }
 
@@ -324,22 +492,15 @@ impl BackupBackend for WebDavBackend {
         let propfind = Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid HTTP method");
         let url = self.collection_url();
         let resp = self
-            .apply_auth(
+            .send_with_retry("PROPFIND", &url, || {
                 self.client
-                    .request(propfind, &url)
+                    .request(propfind.clone(), &url)
+                    .timeout(self.metadata_timeout)
                     .header("Depth", "1")
                     .header("Content-Type", "application/xml; charset=utf-8")
-                    .body(PROPFIND_BODY),
-            )
-            .send()
-            .await
-            .map_err(|err| {
-                SyncError::Backend(format!(
-                    "WebDAV PROPFIND `{}` failed: {}",
-                    scrub_webdav_url(&url),
-                    format_reqwest_error(err)
-                ))
-            })?;
+                    .body(PROPFIND_BODY)
+            })
+            .await?;
 
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
@@ -359,7 +520,8 @@ impl BackupBackend for WebDavBackend {
             "WebDAV PROPFIND response body",
         )
         .await?;
-        let entries = parse_propfind_entries(&body)?;
+        let collection_segments = self.collection_path_segments();
+        let entries = parse_propfind_entries(&body, Some(&collection_segments))?;
 
         let mut archives: BTreeMap<String, Option<u64>> = BTreeMap::new();
         let mut meta_files: BTreeMap<String, String> = BTreeMap::new();
@@ -377,9 +539,18 @@ impl BackupBackend for WebDavBackend {
         }
 
         let mut snapshots = Vec::with_capacity(archives.len());
+        let mut rate_limited = false;
         for (id, content_length) in archives {
-            let meta = if let Some(meta_file_name) = meta_files.get(&id) {
-                self.fetch_meta_file(meta_file_name).await
+            let meta = if !rate_limited && let Some(meta_file_name) = meta_files.get(&id) {
+                match self.fetch_meta_file(meta_file_name).await {
+                    Ok(parsed) => parsed,
+                    Err(true) => {
+                        // Server is rate-limiting: fall back to PROPFIND metadata for the rest.
+                        rate_limited = true;
+                        None
+                    }
+                    Err(false) => None,
+                }
             } else {
                 None
             };
@@ -407,21 +578,14 @@ impl BackupBackend for WebDavBackend {
 
         let archive_url = self.file_url(&format!("{}{ARCHIVE_EXT}", meta.id));
         let put_archive = self
-            .apply_auth(
+            .send_with_retry("PUT", &archive_url, || {
                 self.client
                     .put(&archive_url)
+                    .timeout(self.transfer_timeout)
                     .header("Content-Type", "application/octet-stream")
-                    .body(archive.to_vec()),
-            )
-            .send()
-            .await
-            .map_err(|err| {
-                SyncError::Backend(format!(
-                    "WebDAV PUT `{}` failed: {}",
-                    scrub_webdav_url(&archive_url),
-                    format_reqwest_error(err)
-                ))
-            })?;
+                    .body(archive.to_vec())
+            })
+            .await?;
 
         if !put_archive.status().is_success() {
             return Err(SyncError::Backend(format!(
@@ -435,48 +599,46 @@ impl BackupBackend for WebDavBackend {
             SyncError::Backend(format!("failed to serialize snapshot metadata: {err}"))
         })?;
         let meta_url = self.file_url(&format!("{}{META_EXT}", meta.id));
-        let put_meta = self
-            .apply_auth(
+        let put_meta_res = self
+            .send_with_retry("PUT", &meta_url, || {
                 self.client
                     .put(&meta_url)
+                    .timeout(self.metadata_timeout)
                     .header("Content-Type", "application/json")
-                    .body(meta_json),
-            )
-            .send()
-            .await
-            .map_err(|err| {
-                SyncError::Backend(format!(
-                    "WebDAV PUT `{}` failed: {}",
-                    scrub_webdav_url(&meta_url),
-                    format_reqwest_error(err)
-                ))
-            })?;
+                    .body(meta_json.clone())
+            })
+            .await;
 
-        if !put_meta.status().is_success() {
-            return Err(SyncError::Backend(format!(
+        let meta_err = match put_meta_res {
+            Ok(resp) if resp.status().is_success() => return Ok(()),
+            Ok(resp) => SyncError::Backend(format!(
                 "WebDAV PUT `{}` returned HTTP {}",
                 scrub_webdav_url(&meta_url),
-                put_meta.status().as_u16()
-            )));
-        }
+                resp.status().as_u16()
+            )),
+            Err(err) => err,
+        };
 
-        Ok(())
+        // Clean up the uploaded `.verve-backup` on partial failure so no orphan remains.
+        let _ = self
+            .apply_auth(
+                self.client
+                    .delete(&archive_url)
+                    .timeout(self.metadata_timeout),
+            )
+            .send()
+            .await;
+        Err(meta_err)
     }
 
     async fn pull_snapshot(&self, id: &str) -> Result<Vec<u8>, SyncError> {
         validate_snapshot_id(id)?;
         let archive_url = self.file_url(&format!("{id}{ARCHIVE_EXT}"));
         let resp = self
-            .apply_auth(self.client.get(&archive_url))
-            .send()
-            .await
-            .map_err(|err| {
-                SyncError::Backend(format!(
-                    "WebDAV GET `{}` failed: {}",
-                    scrub_webdav_url(&archive_url),
-                    format_reqwest_error(err)
-                ))
-            })?;
+            .send_with_retry("GET", &archive_url, || {
+                self.client.get(&archive_url).timeout(self.transfer_timeout)
+            })
+            .await?;
 
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
@@ -498,16 +660,12 @@ impl BackupBackend for WebDavBackend {
         validate_snapshot_id(id)?;
         let archive_url = self.file_url(&format!("{id}{ARCHIVE_EXT}"));
         let resp = self
-            .apply_auth(self.client.delete(&archive_url))
-            .send()
-            .await
-            .map_err(|err| {
-                SyncError::Backend(format!(
-                    "WebDAV DELETE `{}` failed: {}",
-                    scrub_webdav_url(&archive_url),
-                    format_reqwest_error(err)
-                ))
-            })?;
+            .send_with_retry("DELETE", &archive_url, || {
+                self.client
+                    .delete(&archive_url)
+                    .timeout(self.metadata_timeout)
+            })
+            .await?;
 
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
@@ -523,10 +681,26 @@ impl BackupBackend for WebDavBackend {
 
         // Best-effort removal of sidecar metadata file.
         let meta_url = self.file_url(&format!("{id}{META_EXT}"));
-        let _ = self.apply_auth(self.client.delete(&meta_url)).send().await;
+        let _ = self
+            .apply_auth(self.client.delete(&meta_url).timeout(self.metadata_timeout))
+            .send()
+            .await;
 
         Ok(())
     }
+}
+
+fn retry_delay_from_response(resp: &reqwest::Response, attempt: usize) -> Duration {
+    if let Some(secs) = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Duration::from_secs(secs).min(MAX_RETRY_DELAY);
+    }
+    let backoff_ms = 150u64.saturating_mul(1u64 << attempt.min(4));
+    Duration::from_millis(backoff_ms).min(MAX_RETRY_DELAY)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -535,77 +709,194 @@ struct PropfindEntry {
     content_length: Option<u64>,
 }
 
-fn parse_propfind_entries(xml: &str) -> Result<Vec<PropfindEntry>, SyncError> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTextTag {
+    Href,
+    ContentLength,
+    Status,
+}
+
+fn is_dav_namespace(ns: ResolveResult<'_>) -> bool {
+    match ns {
+        ResolveResult::Bound(namespace) => namespace.as_ref().eq_ignore_ascii_case("DAV:"),
+        ResolveResult::Unbound => true,
+        ResolveResult::Unknown(_) => false,
+    }
+}
+
+fn http_status_is_2xx(raw_status: &str) -> bool {
+    let mut parts = raw_status.split_whitespace();
+    let _http_ver = parts.next();
+    let Some(code_str) = parts.next() else {
+        return false;
+    };
+    matches!(code_str.parse::<u16>(), Ok(200..=299))
+}
+
+fn parse_propfind_entries(
+    xml: &str,
+    collection_segments: Option<&[String]>,
+) -> Result<Vec<PropfindEntry>, SyncError> {
+    let mut reader = NsReader::from_str(xml);
+    // Do NOT trim per-chunk text so spaces around entity references (`a &amp; b`) are preserved.
+    reader.config_mut().trim_text(false);
 
     let mut entries = Vec::new();
     let mut in_response = false;
-    let mut current_tag: Option<String> = None;
+    let mut in_propstat = false;
+    let mut response_depth: usize = 0;
+
+    let mut active_tag: Option<ActiveTextTag> = None;
+    let mut text_buf = String::new();
+
     let mut current_href: Option<String> = None;
-    let mut current_length: Option<u64> = None;
-    let mut is_collection = false;
+    let mut response_length: Option<u64> = None;
+    let mut response_is_collection = false;
+
+    let mut propstat_status: Option<String> = None;
+    let mut propstat_length: Option<u64> = None;
+    let mut propstat_is_collection = false;
 
     let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref ev)) => {
-                let local = local_name(ev.name().as_ref());
-                match local.as_str() {
-                    "response" => {
-                        in_response = true;
-                        current_href = None;
-                        current_length = None;
-                        is_collection = false;
-                    }
-                    "collection" if in_response => {
-                        is_collection = true;
-                    }
-                    "href" | "getcontentlength" if in_response => {
-                        current_tag = Some(local);
-                    }
-                    _ => {}
+        match reader.read_resolved_event_into(&mut buf) {
+            Ok((ns, Event::Start(ref ev))) => {
+                let is_dav = is_dav_namespace(ns);
+                let local = ev.local_name().as_ref().to_ascii_lowercase();
+                if in_response {
+                    response_depth += 1;
                 }
-            }
-            Ok(Event::Empty(ref ev)) => {
-                let local = local_name(ev.name().as_ref());
-                if in_response && local == "collection" {
-                    is_collection = true;
-                }
-            }
-            Ok(Event::Text(ev)) => {
-                if let Some(tag) = current_tag.as_deref() {
-                    let text = ev.xml10_content();
-                    match tag {
-                        "href" => {
-                            current_href = Some(text.into_owned());
+                if is_dav {
+                    match local.as_str() {
+                        "response" if !in_response => {
+                            in_response = true;
+                            response_depth = 1;
+                            current_href = None;
+                            response_length = None;
+                            response_is_collection = false;
+                            in_propstat = false;
+                            active_tag = None;
+                            text_buf.clear();
                         }
-                        "getcontentlength" => {
-                            current_length = text.trim().parse::<u64>().ok();
+                        "propstat" if in_response && !in_propstat => {
+                            in_propstat = true;
+                            propstat_status = None;
+                            propstat_length = None;
+                            propstat_is_collection = false;
+                        }
+                        "collection" if in_propstat => {
+                            propstat_is_collection = true;
+                        }
+                        "href" if in_response && response_depth == 2 && !in_propstat => {
+                            active_tag = Some(ActiveTextTag::Href);
+                            text_buf.clear();
+                        }
+                        "getcontentlength" if in_propstat => {
+                            active_tag = Some(ActiveTextTag::ContentLength);
+                            text_buf.clear();
+                        }
+                        "status" if in_propstat => {
+                            active_tag = Some(ActiveTextTag::Status);
+                            text_buf.clear();
                         }
                         _ => {}
                     }
                 }
             }
-            Ok(Event::End(ref ev)) => {
-                let local = local_name(ev.name().as_ref());
-                if local == "response" && in_response {
-                    if !is_collection
-                        && let Some(href) = current_href.take()
-                        && let Some(file_name) = extract_file_name_from_href(&href)
-                    {
-                        entries.push(PropfindEntry {
-                            file_name,
-                            content_length: current_length,
-                        });
+            Ok((ns, Event::Empty(ref ev))) => {
+                if in_propstat && is_dav_namespace(ns) {
+                    let local = ev.local_name().as_ref().to_ascii_lowercase();
+                    if local == "collection" {
+                        propstat_is_collection = true;
                     }
-                    in_response = false;
-                    current_tag = None;
-                } else if current_tag.as_deref() == Some(local.as_str()) {
-                    current_tag = None;
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok((_, Event::Text(ref ev))) => {
+                if active_tag.is_some() {
+                    text_buf.push_str(&ev.xml10_content());
+                }
+            }
+            Ok((_, Event::CData(ref ev))) => {
+                if active_tag.is_some() {
+                    text_buf.push_str(ev.as_ref());
+                }
+            }
+            Ok((_, Event::GeneralRef(ref ev))) => {
+                if active_tag.is_some() {
+                    let raw_entity: &str = ev.as_ref();
+                    match raw_entity {
+                        "amp" => text_buf.push('&'),
+                        "lt" => text_buf.push('<'),
+                        "gt" => text_buf.push('>'),
+                        "quot" => text_buf.push('"'),
+                        "apos" => text_buf.push('\''),
+                        _ => {
+                            if let Ok(Some(ch)) = ev.resolve_char_ref() {
+                                text_buf.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok((ns, Event::End(ref ev))) => {
+                let is_dav = is_dav_namespace(ns);
+                let local = ev.local_name().as_ref().to_ascii_lowercase();
+                if is_dav {
+                    match local.as_str() {
+                        "href" if active_tag == Some(ActiveTextTag::Href) => {
+                            current_href = Some(text_buf.trim().to_owned());
+                            active_tag = None;
+                            text_buf.clear();
+                        }
+                        "getcontentlength" if active_tag == Some(ActiveTextTag::ContentLength) => {
+                            propstat_length = text_buf.trim().parse::<u64>().ok();
+                            active_tag = None;
+                            text_buf.clear();
+                        }
+                        "status" if active_tag == Some(ActiveTextTag::Status) => {
+                            propstat_status = Some(text_buf.trim().to_owned());
+                            active_tag = None;
+                            text_buf.clear();
+                        }
+                        "propstat" if in_propstat => {
+                            let status_ok =
+                                propstat_status.as_deref().is_none_or(http_status_is_2xx);
+                            if status_ok {
+                                if propstat_is_collection {
+                                    response_is_collection = true;
+                                }
+                                if propstat_length.is_some() {
+                                    response_length = propstat_length;
+                                }
+                            }
+                            in_propstat = false;
+                            active_tag = None;
+                            text_buf.clear();
+                        }
+                        "response" if in_response && response_depth == 1 => {
+                            if !response_is_collection
+                                && let Some(href) = current_href.take()
+                                && let Some(file_name) =
+                                    extract_direct_child_file_name(&href, collection_segments)
+                            {
+                                entries.push(PropfindEntry {
+                                    file_name,
+                                    content_length: response_length,
+                                });
+                            }
+                            in_response = false;
+                            in_propstat = false;
+                            active_tag = None;
+                            text_buf.clear();
+                        }
+                        _ => {}
+                    }
+                }
+                if in_response {
+                    response_depth = response_depth.saturating_sub(1);
+                }
+            }
+            Ok((_, Event::Eof)) => break,
             Err(err) => {
                 return Err(SyncError::Backend(format!(
                     "failed to parse WebDAV PROPFIND XML: {err}"
@@ -619,22 +910,72 @@ fn parse_propfind_entries(xml: &str) -> Result<Vec<PropfindEntry>, SyncError> {
     Ok(entries)
 }
 
-fn local_name(raw: &str) -> String {
-    raw.rsplit(':').next().unwrap_or(raw).to_ascii_lowercase()
+fn extract_decoded_path_segments(raw_url_or_path: &str) -> Vec<String> {
+    let trimmed = raw_url_or_path.trim();
+    let path_only = if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        parsed.path().to_owned()
+    } else {
+        trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_owned()
+    };
+    path_only
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| percent_decode_str(seg).decode_utf8_lossy().into_owned())
+        .collect()
 }
 
-fn extract_file_name_from_href(href: &str) -> Option<String> {
+fn extract_direct_child_file_name(
+    href: &str,
+    collection_segments: Option<&[String]>,
+) -> Option<String> {
     let trimmed = href.trim();
-    if trimmed.is_empty() || trimmed.ends_with('/') {
+    if trimmed.is_empty() {
         return None;
     }
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let last = without_query.rsplit('/').next()?;
-    if last.is_empty() {
+    if without_query.ends_with('/') {
         return None;
     }
-    let decoded = percent_decode_str(last).decode_utf8_lossy().into_owned();
-    (!decoded.is_empty()).then_some(decoded)
+
+    let href_segments = extract_decoded_path_segments(trimmed);
+    let file_name = href_segments.last()?.clone();
+    if file_name.is_empty() {
+        return None;
+    }
+
+    if let Some(col) = collection_segments
+        && !col.is_empty()
+    {
+        // Exact prefix match: href must be a direct child (exactly one segment deeper).
+        if href_segments.starts_with(col) {
+            if href_segments.len() != col.len() + 1 {
+                return None;
+            }
+            return Some(file_name);
+        }
+        // Self entry (even under a rewritten reverse-proxy prefix).
+        if href_segments.ends_with(col) {
+            return None;
+        }
+        // Sub-path match (e.g. proxy added/stripped leading prefix before `col`):
+        // if `col` appears as a contiguous slice inside `href_segments`, ensure the file
+        // is immediately after `col` (not in a nested subdirectory).
+        if let Some(pos) = href_segments
+            .windows(col.len())
+            .rposition(|window| window == col)
+        {
+            if pos + col.len() + 1 != href_segments.len() {
+                return None;
+            }
+            return Some(file_name);
+        }
+    }
+
+    Some(file_name)
 }
 
 fn normalize_remote_segments(raw: &str) -> Result<Vec<String>, SyncError> {
@@ -806,6 +1147,72 @@ mod tests {
         assert_eq!(
             scrub_webdav_url("https://user:pw@not a valid url/path?secret=1#frag"),
             "https://not a valid url/path"
+        );
+    }
+
+    #[test]
+    fn propfind_parser_handles_entities_cdata_namespaces_propstat_status_and_direct_children() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <d:response>
+    <d:href>/dav/verve-backups/</d:href>
+    <d:propstat>
+      <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/verve-backups/a&amp;b<![CDATA[_c]]>.verve-backup</d:href>
+    <oc:href>/ignored/wrong-ns.verve-backup</oc:href>
+    <d:propstat>
+      <d:prop><d:getcontentlength>4096</d:getcontentlength></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop><d:getcontentlength>99999</d:getcontentlength><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/verve-backups/nested/child.verve-backup</d:href>
+    <d:propstat>
+      <d:prop><d:getcontentlength>123</d:getcontentlength></d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+
+        let col = vec!["dav".to_owned(), "verve-backups".to_owned()];
+        let entries = parse_propfind_entries(xml, Some(&col)).expect("parse xml");
+        assert_eq!(
+            entries,
+            vec![PropfindEntry {
+                file_name: "a&b_c.verve-backup".into(),
+                content_length: Some(4096),
+            }]
+        );
+    }
+
+    #[test]
+    fn base_url_query_string_is_preserved_across_collection_and_file_urls() {
+        let backend = WebDavBackend::new(WebDavEndpoint::new(
+            "https://dav.example.com/dav/?token=abc&mode=1",
+            "",
+            "",
+            "/verve-backups",
+        ))
+        .unwrap();
+        assert_eq!(
+            backend.root_probe_url(),
+            "https://dav.example.com/dav/?token=abc&mode=1"
+        );
+        assert_eq!(
+            backend.collection_url(),
+            "https://dav.example.com/dav/verve-backups/?token=abc&mode=1"
+        );
+        assert_eq!(
+            backend.file_url("snap.verve-backup"),
+            "https://dav.example.com/dav/verve-backups/snap.verve-backup?token=abc&mode=1"
         );
     }
 

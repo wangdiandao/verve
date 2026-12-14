@@ -1,8 +1,8 @@
 rules:
 - DOMAIN-SUFFIX,cn.example,DIRECT
 - DOMAIN-SUFFIX,ads.example,REJECT
-- MATCH,Proxy
 - DOMAIN-SUFFIX,tail.example,Fallback
+- MATCH,Proxy
 proxies:
 - name: b
   type: socks5
