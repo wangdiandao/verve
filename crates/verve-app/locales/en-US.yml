@@ -55,6 +55,8 @@ shell:
     kernel_error_title: "Kernel / Runtime Error"
     kernel_restarting_title: "Kernel exited unexpectedly, restarting automatically"
     service_repair_title: "Privileged Service Needs Repair"
+    service_unavailable_title: "Privileged Service Unavailable"
+    service_unavailable_message: "The privileged service is not installed or not running, so the kernel cannot start in Service Mode. Repair or reinstall the service to recover."
     service_repair_fallback: "The privileged service is out of date or rejected the current kernel binary. Repair or reinstall the service to restore Service/TUN mode."
     restart_kernel: "Restart Kernel"
     repair_service: "Repair Service"
@@ -203,6 +205,9 @@ overview:
     guard_paused: "Another app keeps changing the system proxy, so the guard is paused. Toggle System Proxy to take it back."
   tun:
     title: "TUN Mode"
+    requires_kernel: "Start the kernel to enable TUN Mode"
+  kernel_stopped:
+    title: "Proxy kernel is stopped"
   terminal_proxy:
     copy: "Copy"
     copied: "Copied %{shell} proxy command to clipboard"
@@ -705,6 +710,7 @@ settings:
     staging_supported: "Isolated Staging"
     unavailable_reason_title: "Service Unavailable Detail"
     last_exit_reason_title: "Last Kernel Exit Reason"
+    dismiss_last_exit: "Dismiss notice"
     repair_banner_title: "Privileged Service Repair Required"
     repair_reason_version: "Service protocol version mismatch detected. Reinstall the service to update it."
     repair_reason_version_mismatch: "Privileged service version mismatch detected (service v%{service_version}, app v%{app_version}). Reinstall the service to update it."

@@ -1229,9 +1229,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             ServiceControlAction::Install => {
                 // Installing or repairing stops the running service (and the kernel it
                 // supervises); that drop is expected and the kernel is restarted afterwards.
+                // Also auto-start after a successful install/repair when Service Mode is enabled
+                // with an active profile and the kernel was blocked by a prior startup/service
+                // failure.
                 let service_kernel_running = self.kernel_expected_running
                     && matches!(self.supervisor, KernelSupervisor::Service(_));
-                self.begin_service_maintenance(service_kernel_running);
+                let snap = self.snapshots.snapshot();
+                let runtime_snap = &snap.runtime;
+                let recover_failed_start = !self.kernel_expected_running
+                    && self.local.service_mode_enabled
+                    && self.syncable.active_profile_id.is_some()
+                    && (runtime_snap.last_error.is_some()
+                        || runtime_snap.service_needs_repair
+                        || matches!(
+                            runtime_snap.service_status,
+                            ServiceStatus::Unavailable { .. }
+                        ));
+                self.begin_service_maintenance(service_kernel_running, recover_failed_start);
                 let mut trusted_dirs = Vec::new();
                 let mut bin_to_hash: Option<PathBuf> = None;
 
@@ -1309,7 +1323,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 // Stop any service-supervised kernel first, disable service_mode_enabled, and
                 // switch back to Direct supervision before removing the OS service. A kernel
                 // that was running is started again (directly) once the uninstall completes.
-                self.begin_service_maintenance(self.kernel_expected_running);
+                self.begin_service_maintenance(self.kernel_expected_running, false);
                 if matches!(self.supervisor, KernelSupervisor::Service(_)) {
                     let _ = self.supervisor.refresh_running().await;
                     if self.supervisor.is_running()

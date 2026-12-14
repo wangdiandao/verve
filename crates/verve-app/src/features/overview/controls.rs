@@ -94,7 +94,8 @@ impl OverviewView {
                 None => sysproxy_switch.into_any_element(),
             });
 
-        let tun_disabled = self.tun_toggling;
+        let tun_requires_kernel = !runtime.kernel_running && !runtime.tun_enabled;
+        let tun_disabled = self.tun_toggling || tun_requires_kernel;
         let tun_label = rust_i18n::t!("overview.tun.title").into_owned();
         let tun_status = if self.tun_toggling {
             rust_i18n::t!("overview.toggle_switching").into_owned()
@@ -102,6 +103,8 @@ impl OverviewView {
             format_tun_stack_badge(&settings.syncable.tun.stack)
         } else if runtime.service_needs_repair {
             rust_i18n::t!("overview.status_bar.service_needs_repair").into_owned()
+        } else if tun_requires_kernel {
+            rust_i18n::t!("shell.health.stopped").into_owned()
         } else {
             rust_i18n::t!("settings.external_controller.status_disabled").into_owned()
         };
@@ -128,19 +131,18 @@ impl OverviewView {
                 });
             });
 
-        let tun_slot = div()
-            .flex_1()
-            .min_w(px(210.0))
-            .child(if runtime.service_needs_repair {
-                Tooltip::plain(
-                    "overview-tun-tooltip",
-                    tun_switch,
-                    rust_i18n::t!("shell.runtime_alert.service_repair_title").into_owned(),
-                )
-                .into_any_element()
-            } else {
-                tun_switch.into_any_element()
-            });
+        let tun_tooltip = if runtime.service_needs_repair {
+            Some(rust_i18n::t!("shell.runtime_alert.service_repair_title").into_owned())
+        } else if tun_requires_kernel {
+            Some(rust_i18n::t!("overview.tun.requires_kernel").into_owned())
+        } else {
+            None
+        };
+
+        let tun_slot = div().flex_1().min_w(px(210.0)).child(match tun_tooltip {
+            Some(tip) => Tooltip::plain("overview-tun-tooltip", tun_switch, tip).into_any_element(),
+            None => tun_switch.into_any_element(),
+        });
 
         div()
             .w_full()

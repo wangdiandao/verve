@@ -64,6 +64,9 @@ impl CrashTracker {
 pub(crate) struct ServiceMaintenance {
     /// Whether the kernel was running when maintenance began and must be brought back afterwards.
     pub(super) resume_kernel: bool,
+    /// Whether the kernel should also be started once maintenance succeeds (for example after
+    /// repairing/installing an unavailable service that blocked the initial boot start).
+    pub(super) start_on_success: bool,
 }
 
 /// A user-initiated kernel start that waits for the first-start geo database download.
@@ -195,26 +198,44 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Marks the start of a privileged service install/repair/uninstall so a service-side
     /// kernel drop is not treated as a crash.
-    pub(super) fn begin_service_maintenance(&mut self, resume_kernel: bool) {
-        tracing::info!(resume_kernel, "privileged service maintenance started");
-        let resume_kernel = resume_kernel
-            || self
-                .service_maintenance
-                .is_some_and(|maintenance| maintenance.resume_kernel);
-        self.service_maintenance = Some(ServiceMaintenance { resume_kernel });
+    pub(super) fn begin_service_maintenance(
+        &mut self,
+        resume_kernel: bool,
+        start_on_success: bool,
+    ) {
+        tracing::info!(
+            resume_kernel,
+            start_on_success,
+            "privileged service maintenance started"
+        );
+        let prev = self.service_maintenance;
+        let resume_kernel =
+            resume_kernel || prev.is_some_and(|maintenance| maintenance.resume_kernel);
+        let start_on_success =
+            start_on_success || prev.is_some_and(|maintenance| maintenance.start_on_success);
+        self.service_maintenance = Some(ServiceMaintenance {
+            resume_kernel,
+            start_on_success,
+        });
     }
 
-    /// Ends privileged service maintenance and brings the kernel back if it was running before.
-    pub(super) async fn finish_service_maintenance(&mut self) {
+    /// Ends privileged service maintenance and brings the kernel back if it was running before,
+    /// or starts it when `start_on_success` was armed and the service is now healthy.
+    pub(super) async fn finish_service_maintenance(&mut self, service_healthy: bool) {
         let Some(maintenance) = self.service_maintenance.take() else {
             return;
         };
         self.watchdog_consecutive_ipc_failures = 0;
+        let should_start =
+            maintenance.resume_kernel || (maintenance.start_on_success && service_healthy);
         tracing::info!(
             resume_kernel = maintenance.resume_kernel,
+            start_on_success = maintenance.start_on_success,
+            service_healthy,
+            should_start,
             "privileged service maintenance finished"
         );
-        if !maintenance.resume_kernel {
+        if !should_start {
             return;
         }
 
@@ -289,6 +310,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     fn publish_start_error<T>(&self, res: &Result<T, CoreError>) {
         if let Err(err) = res {
+            tracing::warn!(error = %err, "kernel start/restart failed");
             let msg = err.to_string();
             self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
         }

@@ -633,8 +633,26 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.finish_delay_batch(*finished);
             }
             InternalEvent::ServiceProbe { probe } => {
+                let live_service_pid = if self.kernel_expected_running
+                    && matches!(self.supervisor, KernelSupervisor::Service(_))
+                {
+                    self.supervisor.pid()
+                } else {
+                    None
+                };
                 self.snapshots.publish_runtime(|runtime| {
                     probe.apply_to_runtime(runtime);
+                    if let Some(pid) = live_service_pid
+                        && matches!(
+                            runtime.service_status,
+                            ServiceStatus::Available { running_pid: None }
+                        )
+                    {
+                        runtime.service_status = ServiceStatus::Available {
+                            running_pid: Some(pid),
+                        };
+                        runtime.service_last_exit_reason = None;
+                    }
                 });
             }
             InternalEvent::ServiceActionCompleted {
@@ -643,6 +661,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 ends_maintenance,
                 reply,
             } => {
+                let service_healthy = matches!(result, Ok(ServiceStatus::Available { .. }))
+                    && probe.as_ref().is_none_or(|p| !p.needs_repair);
                 if let Some(probe) = probe {
                     self.snapshots.publish_runtime(|runtime| {
                         probe.apply_to_runtime(runtime);
@@ -653,9 +673,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     self.snapshots.publish_runtime(|runtime| {
                         runtime.last_error = Some(msg);
                     });
+                } else if ends_maintenance && service_healthy {
+                    // Clear stale service/startup errors once install/repair brings the service
+                    // back online cleanly; any subsequent kernel start error will re-populate it.
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.last_error = None;
+                    });
                 }
                 if ends_maintenance {
-                    self.finish_service_maintenance().await;
+                    self.finish_service_maintenance(service_healthy).await;
                 }
                 send_reply("service_action", reply, result);
             }

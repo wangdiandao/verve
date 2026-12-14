@@ -17,16 +17,16 @@ use gpui::{
     Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_material::theme::CornerShape;
+use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
     Banner, BannerColors, Button, ButtonVariant, Chip, ChipColors, ChipStateColors, ControlShapes,
-    ControlSize, Scrollbar, SemanticTone,
+    ControlSize, Scrollbar, SemanticTone, Text,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
-    DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, Revision, RuntimeSlice, SettingsSlice,
-    TelemetrySlice,
+    DomainKind, ExitIpInfo, GeoDataState, KernelRecoveryState, ProfilesSlice, ProxiesSlice,
+    Revision, RuntimeSlice, SettingsSlice, TelemetrySlice,
 };
 use verve_ui_kit::{
     ChartWindow, NormalizedTrafficSeries, PageCanvas, ThemeTokens, TrafficDataPoint,
@@ -502,6 +502,11 @@ impl OverviewView {
         if self.tun_toggling {
             return false;
         }
+        if enabled && !self.store.read(cx).runtime().kernel_running {
+            self.commands
+                .notify_error(rust_i18n::t!("overview.tun.requires_kernel").into_owned());
+            return false;
+        }
         self.tun_toggling = true;
         cx.notify();
 
@@ -767,6 +772,71 @@ impl Render for OverviewView {
                 .icon(symbol_icon(Symbol::HISTORY))
             });
 
+        let show_kernel_stopped_banner = !runtime.kernel_running
+            && runtime.active_profile_id.is_some()
+            && runtime.last_error.is_none()
+            && !runtime.service_needs_repair
+            && !crate::shell::window::service_unavailable_in_service_mode(
+                &runtime,
+                settings.local.service_mode_enabled,
+            )
+            && matches!(runtime.kernel_recovery, KernelRecoveryState::Idle)
+            && !matches!(
+                runtime.geo_data,
+                GeoDataState::Downloading { .. } | GeoDataState::Failed { .. }
+            );
+        let kernel_stopped_banner = show_kernel_stopped_banner.then(|| {
+            let start_view = cx.weak_entity();
+            let start_btn = Button::filled(
+                "overview-stopped-start-kernel",
+                rust_i18n::t!("overview.start_kernel").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
+            .loading(self.kernel_power_busy)
+            .disabled(self.is_kernel_lifecycle_busy() && !self.kernel_power_busy)
+            .on_activate(move |window, cx| {
+                let _ = start_view.update(cx, |this, cx| {
+                    this.toggle_kernel_power(window, cx);
+                });
+            });
+            let title = rust_i18n::t!("overview.kernel_stopped.title").into_owned();
+            let row = div()
+                .id("overview-kernel-stopped-banner")
+                .w_full()
+                .rounded(px(20.0))
+                .bg(tokens.surface_container_low)
+                .px(px(18.0))
+                .py(px(12.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .text_color(tokens.primary)
+                        .child(symbol_icon(Symbol::POWER_SETTINGS_NEW).size(px(20.0)))
+                        .child(
+                            Text::title_small(title)
+                                .emphasized(true)
+                                .color(ColorRole::OnSurface),
+                        ),
+                )
+                .child(start_btn);
+            #[cfg(any(test, feature = "test-support"))]
+            let row = {
+                use gpui_base::TestSupportExt as _;
+                row.test_support()
+            };
+            row
+        });
+
         let hero_section = self.render_hero_moment(&snapshot, chart_series, window, cx);
         let takeover_controls = self.render_takeover_controls(&snapshot, cx);
         let controls_strip = self.render_controls_strip(&snapshot, window, cx);
@@ -776,6 +846,7 @@ impl Render for OverviewView {
             .padding_top(px(8.0))
             .bottom_clearance(px(40.0))
             .gap(px(12.0))
+            .when_some(kernel_stopped_banner, |page, banner| page.child(banner))
             .when_some(previous_revision_banner, |page, banner| page.child(banner))
             .when_some(global_direct_banner, |page, banner| page.child(banner))
             .child(hero_section)
