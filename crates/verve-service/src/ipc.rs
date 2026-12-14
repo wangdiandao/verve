@@ -997,7 +997,8 @@ mod tests {
             BUILTIN_ADMINS_SID, HARDENED_PIPE_CLIENT_ACCESS_HEX, LOCAL_SYSTEM_SID,
             PipeSecurityDescriptor, WindowsPeerCredentials, build_kernel_pipe_sddl,
             build_pipe_sddl, current_process_user_sid, is_windows_peer_authorized,
-            parse_owner_from_command_line, resolve_windows_install_owner,
+            parse_flag_values_from_command_line, parse_owner_from_command_line,
+            resolve_windows_install_allowlist, resolve_windows_install_owner,
         };
 
         let current_sid =
@@ -1177,6 +1178,68 @@ mod tests {
             ),
             None
         );
+
+        // Quoted paths with spaces parse cleanly from SCM command lines.
+        let quoted_cmd = r#"C:\ProgramData\Verve\service\verve-service.exe --windows-service --trusted-dir "D:\Program Files\Verve" --trusted-dir "E:\Custom Mihomo" --allow-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"#;
+        assert_eq!(
+            parse_flag_values_from_command_line(quoted_cmd, "--trusted-dir"),
+            vec![
+                r"D:\Program Files\Verve".to_owned(),
+                r"E:\Custom Mihomo".to_owned()
+            ]
+        );
+
+        // Installer-driven upgrade in a user-writable directory auto-pins sibling mihomo.exe,
+        // and preserves existing external custom trusted directories + their hashes.
+        let user_install = tempfile::TempDir::new().unwrap();
+        let custom_dir = tempfile::TempDir::new().unwrap();
+        let old_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let prev_cmd = format!(
+            r#"C:\ProgramData\Verve\service\verve-service.exe --windows-service --owner {owner} --trusted-dir "{}" --trusted-dir "{}" --allow-sha256 {old_hash}"#,
+            user_install.path().display(),
+            custom_dir.path().display(),
+        );
+        let (trusted, hashes) = resolve_windows_install_allowlist(
+            vec![user_install.path().to_path_buf()],
+            Vec::new(),
+            true,
+            Some(&prev_cmd),
+            Some(user_install.path()),
+            Some(new_hash),
+        );
+        assert_eq!(trusted.len(), 2);
+        assert_eq!(hashes, vec![new_hash.to_owned(), old_hash.to_owned()]);
+
+        // Standard non-user-writable Program Files upgrade with no prior pin keeps hashes empty.
+        let pf_dir = PathBuf::from(r"C:\Program Files\Verve");
+        let (pf_trusted, pf_hashes) = resolve_windows_install_allowlist(
+            vec![pf_dir.clone()],
+            Vec::new(),
+            true,
+            Some(legacy_without_owner),
+            Some(&pf_dir),
+            Some(new_hash),
+        );
+        assert_eq!(pf_trusted, vec![pf_dir]);
+        assert!(pf_hashes.is_empty());
+
+        // Non-ProgramFiles upgrade (e.g. D:\Program Files\Verve) that previously had a pin
+        // refreshes the pin to the newly installed sibling mihomo.exe digest.
+        let d_dir = PathBuf::from(r"D:\Program Files\Verve");
+        let prev_d_cmd = format!(
+            r#"C:\ProgramData\Verve\service\verve-service.exe --windows-service --owner {owner} --trusted-dir "D:\Program Files\Verve" --allow-sha256 {old_hash}"#,
+        );
+        let (d_trusted, d_hashes) = resolve_windows_install_allowlist(
+            vec![d_dir.clone()],
+            Vec::new(),
+            true,
+            Some(&prev_d_cmd),
+            Some(&d_dir),
+            Some(new_hash),
+        );
+        assert_eq!(d_trusted, vec![d_dir]);
+        assert_eq!(d_hashes, vec![new_hash.to_owned()]);
     }
 
     #[cfg(windows)]
