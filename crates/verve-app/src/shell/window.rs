@@ -1786,6 +1786,9 @@ pub fn resolve_runtime_alert_message(runtime: &RuntimeSlice) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if runtime.service_needs_repair {
+        if runtime.service_error_kind == Some(verve_core::ServiceErrorKind::Unauthorized) {
+            return Some(rust_i18n::t!("settings.service.repair_reason_auth").into_owned());
+        }
         if let Some(err) = err {
             return Some(crate::i18n::localize_runtime_error_message(err));
         }

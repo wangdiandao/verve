@@ -4,6 +4,14 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### System & Service
+
+- Hardened Windows NSIS installer upgrades (`packaging/windows/nsis/verve.nsi`):
+  - Read the existing 64-bit `HKLM\Software\Verve\InstallDir` inside `.onInit` after `SetRegView 64` (unless `/D=` is explicitly passed), fixing a 32-bit `InstallDirRegKey` (`WOW6432Node`) mismatch that caused custom-directory upgrades (such as `D:\Program Files\Verve`) to fall back to `C:\Program Files\Verve`.
+  - Replaced direct in-place overwrites of `verve-app.exe`, `verve-service.exe`, and `mihomo.exe` with atomic `.new`/`.old` extraction and rollback, removed `/T` from `taskkill /IM verve-app.exe`, restored a previously running `verve-service` on write failure, and surfaced an error dialog for failed in-app `/S /VERVE_LAUNCH=1` updates instead of leaving a truncated 0-byte executable.
+- Fixed Windows `verve-service --install` leaving legacy services without an `--owner <SID>` during installer-driven upgrades: when neither `--owner` nor the existing SCM command line specifies an owner, `install_windows_service` now falls back to the UAC-elevated installing user's SID (excluding `LocalSystem` / `BUILTIN\Administrators`) so non-elevated `verve-app.exe` is not locked out with `Access is denied (os error 5)`.
+- Classified `PermissionDenied` (`os error 5`) I/O errors on the `verve-service` IPC pipe as `ServiceErrorKind::Unauthorized` (`service_needs_repair = true`), surfacing localized repair guidance and a one-click **Repair Service** action in the top alert banner and **Settings → Network & Takeover**.
+
 ## 0.6.0 - 2026-12-13
 
 ### Core & Kernel

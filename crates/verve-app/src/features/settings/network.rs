@@ -343,6 +343,9 @@ fn mismatched_service_version<'a>(
 }
 
 fn service_repair_detail(runtime: &RuntimeSlice) -> String {
+    if runtime.service_error_kind == Some(ServiceErrorKind::Unauthorized) {
+        return rust_i18n::t!("settings.service.repair_reason_auth").into_owned();
+    }
     if let ServiceStatus::Unavailable { reason: Some(msg) } = &runtime.service_status {
         let trimmed = msg.trim();
         if !trimmed.is_empty() {
@@ -2032,6 +2035,20 @@ mod tests {
         assert!(
             !fallback.contains("%{") && !fallback.is_empty(),
             "expected clean fallback repair detail without unresolved placeholders, got: {fallback}"
+        );
+
+        let auth_denied = RuntimeSlice {
+            service_status: ServiceStatus::Unavailable {
+                reason: Some("kernel I/O error: Access is denied. (os error 5)".into()),
+            },
+            service_needs_repair: true,
+            service_error_kind: Some(ServiceErrorKind::Unauthorized),
+            ..Default::default()
+        };
+        let auth_detail = service_repair_detail(&auth_denied);
+        assert!(
+            !auth_detail.contains("os error 5") && !auth_detail.is_empty(),
+            "expected localized auth repair guidance instead of raw OS error, got: {auth_detail}"
         );
     }
 }

@@ -115,6 +115,9 @@ impl ServiceErrorKind {
             KernelError::Timeout => Self::Timeout,
             KernelError::NotRunning => Self::NotRunning,
             KernelError::AlreadyRunning { .. } => Self::AlreadyRunning,
+            KernelError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
+                Self::Unauthorized
+            }
             KernelError::ServiceUnavailable | KernelError::Io(_) => Self::Unreachable,
             KernelError::Protocol(msg) => Self::parse_protocol_message(msg),
             _ => Self::Internal,
@@ -758,5 +761,24 @@ mod tests {
                 ServiceErrorKind::from_protocol_code(code)
             );
         }
+    }
+
+    #[test]
+    fn permission_denied_ipc_io_error_maps_to_unauthorized_requiring_repair() {
+        let denied = KernelError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Access is denied. (os error 5)",
+        ));
+        let kind = ServiceErrorKind::from_kernel_error(&denied);
+        assert_eq!(kind, ServiceErrorKind::Unauthorized);
+        assert!(kind.needs_service_repair());
+
+        let missing = KernelError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "The system cannot find the file specified. (os error 2)",
+        ));
+        let missing_kind = ServiceErrorKind::from_kernel_error(&missing);
+        assert_eq!(missing_kind, ServiceErrorKind::Unreachable);
+        assert!(!missing_kind.needs_service_repair());
     }
 }
