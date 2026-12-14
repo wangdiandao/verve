@@ -143,6 +143,8 @@ pub enum ProxyGroupKind {
     LoadBalance,
     /// Chained proxy relay group.
     Relay,
+    /// Smart adaptive automated selector group.
+    Smart,
     /// Built-in direct outbound.
     Direct,
     /// Built-in reject/drop outbound.
@@ -322,6 +324,29 @@ pub enum LogLevel {
     Warning,
     /// Operational or connection error.
     Error,
+    /// Suppress all kernel log output.
+    Silent,
+}
+
+/// Live runtime configuration snapshot read back from the running proxy kernel
+/// (for example Mihomo's `GET /configs`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KernelConfigReadback {
+    /// Whether the kernel actually has its TUN device up (`tun.enable`).
+    #[serde(default)]
+    pub tun_enabled: bool,
+    /// Active global routing mode reported by the kernel, if present.
+    #[serde(default)]
+    pub mode: Option<ProxyMode>,
+    /// Active mixed HTTP/SOCKS listener port reported by the kernel, if enabled.
+    #[serde(default)]
+    pub mixed_port: Option<u16>,
+    /// Whether LAN connections to local listeners are permitted, if reported.
+    #[serde(default)]
+    pub allow_lan: Option<bool>,
+    /// Whether IPv6 support is enabled in the running kernel, if reported.
+    #[serde(default)]
+    pub ipv6: Option<bool>,
 }
 
 /// Structured log event emitted by the proxy kernel.

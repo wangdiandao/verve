@@ -1,7 +1,7 @@
 //! Configuration preflight validation using `<mihomo> -t -d <work_dir> -f <path>`.
 
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -106,6 +106,10 @@ impl PreflightCache {
     }
 }
 
+/// Maximum number of local `proxy-providers` / `rule-providers` file references hashed into a
+/// single preflight cache fingerprint.
+const MAX_FINGERPRINTED_PROVIDER_FILES: usize = 512;
+
 /// Computes the preflight cache key, or `None` when the configuration or binary metadata cannot
 /// be read (for example a bare `mihomo` resolved through `PATH`), in which case nothing is cached.
 fn preflight_fingerprint(
@@ -139,7 +143,292 @@ fn preflight_fingerprint(
         hasher.update([0]);
         hasher.update(format!("{name}={stamp}").as_bytes());
     }
+
+    if let Ok(yaml_text) = std::str::from_utf8(&yaml) {
+        let provider_paths: BTreeSet<PathBuf> = extract_local_provider_paths(yaml_text)
+            .into_iter()
+            .map(|p| if p.is_absolute() { p } else { work_dir.join(p) })
+            .take(MAX_FINGERPRINTED_PROVIDER_FILES)
+            .collect();
+        for provider_path in provider_paths {
+            let stamp = file_stamp(&provider_path).unwrap_or_else(|| "-".to_owned());
+            hasher.update([0]);
+            hasher.update(b"provider:");
+            hasher.update(provider_path.as_os_str().as_encoded_bytes());
+            hasher.update(b"=");
+            hasher.update(stamp.as_bytes());
+        }
+    }
+
     Some(hasher.finalize().into())
+}
+
+/// Extracts local `path:` entries referenced inside top-level `proxy-providers` and
+/// `rule-providers` YAML sections (supporting both block-style and inline flow-style mappings).
+fn extract_local_provider_paths(yaml: &str) -> Vec<PathBuf> {
+    let text = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
+    let mut paths = Vec::new();
+    let mut in_providers_section = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let indent = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if indent == 0 {
+            if let Some((key, rest)) = split_yaml_mapping_entry(trimmed) {
+                in_providers_section = matches!(key, "proxy-providers" | "rule-providers");
+                if in_providers_section && rest.contains('{') {
+                    extract_flow_mapping_paths(rest, &mut paths);
+                }
+            } else {
+                in_providers_section = false;
+            }
+            continue;
+        }
+
+        if !in_providers_section {
+            continue;
+        }
+
+        if let Some((key, rest)) = split_yaml_mapping_entry(trimmed) {
+            if key == "path" {
+                if let Some(parsed) = parse_yaml_scalar(rest) {
+                    paths.push(PathBuf::from(parsed));
+                }
+            } else if rest.contains('{') {
+                extract_flow_mapping_paths(rest, &mut paths);
+            }
+        } else if trimmed.contains('{') {
+            extract_flow_mapping_paths(trimmed, &mut paths);
+        }
+    }
+
+    paths
+}
+
+fn split_yaml_mapping_entry(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim_start();
+    let (key, after_key) = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        (&rest[..end], &rest[end + 1..])
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        (&rest[..end], &rest[end + 1..])
+    } else {
+        let colon = trimmed.find(':')?;
+        let raw_key = trimmed[..colon].trim();
+        if raw_key.is_empty() || raw_key.contains(['{', '}', '[', ']']) {
+            return None;
+        }
+        return Some((raw_key, trimmed[colon + 1..].trim_start()));
+    };
+
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    Some((key, after_colon.trim_start()))
+}
+
+fn extract_flow_mapping_paths(mut slice: &str, out: &mut Vec<PathBuf>) {
+    while let Some(brace_idx) = slice.find('{') {
+        slice = &slice[brace_idx + 1..];
+        scan_flow_entries(slice, out);
+    }
+}
+
+fn scan_flow_entries(mut s: &str, out: &mut Vec<PathBuf>) {
+    let mut depth: usize = 0;
+    loop {
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if s.is_empty() {
+            break;
+        }
+        if let Some(rest) = s.strip_prefix('}') {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('{') {
+            depth += 1;
+            s = rest;
+            continue;
+        }
+
+        // Read key up to ':' or delimiter.
+        let (key, rest) = if let Some(after_q) = s.strip_prefix('"') {
+            let Some(end) = after_q.find('"') else { break };
+            let key = &after_q[..end];
+            let Some(after_colon) = after_q[end + 1..].trim_start().strip_prefix(':') else {
+                s = &after_q[end + 1..];
+                continue;
+            };
+            (key, after_colon.trim_start())
+        } else if let Some(after_q) = s.strip_prefix('\'') {
+            let Some(end) = after_q.find('\'') else { break };
+            let key = &after_q[..end];
+            let Some(after_colon) = after_q[end + 1..].trim_start().strip_prefix(':') else {
+                s = &after_q[end + 1..];
+                continue;
+            };
+            (key, after_colon.trim_start())
+        } else {
+            let Some(colon) = s.find([':', ',', '}']) else {
+                break;
+            };
+            if s.as_bytes()[colon] != b':' {
+                s = &s[colon + 1..];
+                continue;
+            }
+            (s[..colon].trim(), s[colon + 1..].trim_start())
+        };
+
+        if let Some(after_brace) = rest.strip_prefix('{') {
+            depth += 1;
+            s = after_brace;
+            continue;
+        }
+
+        let (raw_val, after_val) = split_flow_scalar(rest);
+        if key == "path"
+            && let Some(parsed) = parse_yaml_scalar(raw_val)
+        {
+            out.push(PathBuf::from(parsed));
+        }
+        s = after_val;
+    }
+}
+
+fn split_flow_scalar(s: &str) -> (&str, &str) {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'"') {
+        let mut idx = 1;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                idx += 2;
+                continue;
+            }
+            if bytes[idx] == b'"' {
+                return (&s[..=idx], &s[idx + 1..]);
+            }
+            idx += 1;
+        }
+        return (s, "");
+    }
+    if bytes.first() == Some(&b'\'') {
+        let mut idx = 1;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\'' {
+                if bytes.get(idx + 1) == Some(&b'\'') {
+                    idx += 2;
+                    continue;
+                }
+                return (&s[..=idx], &s[idx + 1..]);
+            }
+            idx += 1;
+        }
+        return (s, "");
+    }
+
+    let mut bracket_depth: usize = 0;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' | '}' if bracket_depth == 0 => return (&s[..idx], &s[idx..]),
+            _ => {}
+        }
+    }
+    (s, "")
+}
+
+fn parse_yaml_scalar(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let value = if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                _ => out.push(ch),
+            }
+        }
+        if !closed {
+            return None;
+        }
+        out
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    closed = true;
+                    break;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        out
+    } else {
+        // Strip inline `# comment` only when `#` is preceded by whitespace.
+        let mut end = trimmed.len();
+        let mut prev_ws = false;
+        for (idx, ch) in trimmed.char_indices() {
+            if ch == '#' && prev_ws {
+                end = idx;
+                break;
+            }
+            prev_ws = ch.is_whitespace();
+        }
+        let plain = trimmed[..end].trim();
+        if plain.is_empty()
+            || plain == "~"
+            || plain.eq_ignore_ascii_case("null")
+            || plain.starts_with('#')
+        {
+            return None;
+        }
+        plain.to_owned()
+    };
+
+    let clean = value.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
 }
 
 struct PreflightOutcome {
@@ -633,6 +922,121 @@ configuration file C:\temp\broken.yaml test failed"#;
             .await
             .expect_err("missing binary fails");
         assert_eq!(cache.len(), 3, "non-definitive failures are never cached");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_local_provider_paths_handles_block_flow_quotes_and_ignores_other_sections() {
+        let yaml = concat!(
+            "\u{feff}mode: rule\n",
+            "proxies:\n",
+            "  - name: ws-node\n",
+            "    ws-opts:\n",
+            "      path: /not-a-provider\n",
+            "proxy-providers:\n",
+            "  sub-a:\n",
+            "    type: file\n",
+            "    path: ./providers/sub-a.yaml # trailing comment\n",
+            "  sub-b:\n",
+            "    type: http\n",
+            "    path: \"./providers/my #1 sub.yaml\"\n",
+            "  sub-c: { type: file, path: './providers/flow.yaml', interval: 3600 }\n",
+            "  sub-null:\n",
+            "    type: http\n",
+            "    path: null\n",
+            "rule-providers:\n",
+            "  ads:\n",
+            "    type: file\n",
+            "    behavior: domain\n",
+            "    path: ./ruleset/ads.yaml\n",
+            "  direct-inline: { type: file, behavior: classical, path: \"./ruleset/direct.yaml\" }\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        );
+
+        let paths = extract_local_provider_paths(yaml);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("./providers/sub-a.yaml"),
+                PathBuf::from("./providers/my #1 sub.yaml"),
+                PathBuf::from("./providers/flow.yaml"),
+                PathBuf::from("./ruleset/ads.yaml"),
+                PathBuf::from("./ruleset/direct.yaml"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_cache_invalidates_when_local_provider_file_changes() {
+        let dir = tempfile_dir("verve-preflight-providers");
+        let ruleset_dir = dir.join("ruleset");
+        std::fs::create_dir_all(&ruleset_dir).expect("create ruleset dir");
+        let ads_file = ruleset_dir.join("ads.yaml");
+        std::fs::write(&ads_file, "payload:\n  - '+.ads.example.com'\n").expect("write ads");
+
+        #[cfg(windows)]
+        let fake_bin = {
+            let script = dir.join("fake-mihomo.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\necho run>> \"%~dp0runs.txt\"\r\nexit /b 0\r\n",
+            )
+            .expect("write fake cmd");
+            script
+        };
+
+        #[cfg(unix)]
+        let fake_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("fake-mihomo.sh");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs.txt\"\nexit 0\n",
+            )
+            .expect("write fake sh");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake sh");
+            script
+        };
+
+        let runs = || {
+            std::fs::read_to_string(dir.join("runs.txt"))
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+
+        let cfg = dir.join("active.yaml");
+        std::fs::write(
+            &cfg,
+            "mode: rule\nrule-providers:\n  ads:\n    type: file\n    behavior: domain\n    path: ./ruleset/ads.yaml\n",
+        )
+        .expect("write config");
+
+        let cache = PreflightCache::default();
+        let timeout = Duration::from_secs(10);
+
+        cache.run(&fake_bin, &dir, &cfg, timeout).await.unwrap();
+        cache.run(&fake_bin, &dir, &cfg, timeout).await.unwrap();
+        assert_eq!(
+            runs(),
+            1,
+            "unchanged provider file must hit preflight cache"
+        );
+
+        // Mutate the referenced local rule-provider file (different size -> guaranteed stamp change).
+        std::fs::write(
+            &ads_file,
+            "payload:\n  - '+.ads.example.com'\n  - '+.tracker.example.com'\n",
+        )
+        .expect("update ads file");
+        cache.run(&fake_bin, &dir, &cfg, timeout).await.unwrap();
+        assert_eq!(
+            runs(),
+            2,
+            "modifying a referenced local rule-provider file must invalidate preflight cache"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

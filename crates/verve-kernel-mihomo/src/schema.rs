@@ -5,17 +5,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use verve_kernel::{
-    ConnectionInfo, DnsAnswer, DnsQueryResult, KernelError, LogEntry, LogLevel, MemorySample,
-    ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode, ProxyProviderInfo, ProxyTopology, RuleEntry,
-    RuleProviderInfo, RuleSnapshot, TelemetryEvent, TelemetryKind, TrafficSample,
+    ConnectionInfo, DnsAnswer, DnsQueryResult, KernelConfigReadback, KernelError, LogEntry,
+    LogLevel, MemorySample, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode, ProxyProviderInfo,
+    ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, TelemetryEvent, TelemetryKind,
+    TrafficSample,
 };
 
 fn default_true() -> bool {
     true
 }
 
+/// Deserializes a JSON field while treating explicit `null` identically to an absent key.
+///
+/// Mihomo is implemented in Go, where `nil` slices and maps encode as JSON `null` rather than
+/// `[]` / `{}`. Serde's `#[serde(default)]` alone only handles missing fields.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserializes a boolean field defaulting to `true` when missing or explicitly `null`.
+fn deserialize_null_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct VersionResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) version: String,
 }
 
@@ -29,14 +51,48 @@ pub(crate) struct ErrorMessageResponse {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ConfigsResponse {
     #[serde(default)]
+    pub(crate) mode: Option<String>,
+    #[serde(
+        rename = "mixed-port",
+        default,
+        deserialize_with = "deserialize_opt_port"
+    )]
+    pub(crate) mixed_port: Option<u16>,
+    #[serde(rename = "allow-lan", default)]
+    pub(crate) allow_lan: Option<bool>,
+    #[serde(default)]
+    pub(crate) ipv6: Option<bool>,
+    #[serde(default)]
     pub(crate) tun: Option<TunConfigsResponse>,
+}
+
+impl ConfigsResponse {
+    pub(crate) fn into_readback(self) -> KernelConfigReadback {
+        let mode = self.mode.as_deref().and_then(parse_proxy_mode);
+        KernelConfigReadback {
+            tun_enabled: self.tun.is_some_and(|tun| tun.enable),
+            mode,
+            mixed_port: self.mixed_port,
+            allow_lan: self.allow_lan,
+            ipv6: self.ipv6,
+        }
+    }
+}
+
+fn parse_proxy_mode(raw: &str) -> Option<ProxyMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rule" => Some(ProxyMode::Rule),
+        "global" => Some(ProxyMode::Global),
+        "direct" => Some(ProxyMode::Direct),
+        _ => None,
+    }
 }
 
 /// Live TUN listener state from `GET /configs` (`tun.enable` is reset to `false` by Mihomo when
 /// creating the TUN device fails).
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct TunConfigsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) enable: bool,
 }
 
@@ -57,12 +113,30 @@ pub(crate) struct SelectProxyRequest<'a> {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DelayResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(crate) delay: u64,
+}
+
+/// Deserializes Mihomo `GET /group/{group}/delay` responses (JSON object mapping proxy names to
+/// measured delays in milliseconds, or `null` when empty).
+pub(crate) fn decode_group_delay_response(
+    bytes: &[u8],
+) -> Result<BTreeMap<String, u16>, serde_json::Error> {
+    let raw = serde_json::from_slice::<Option<BTreeMap<String, u64>>>(bytes)?.unwrap_or_default();
+    Ok(raw
+        .into_iter()
+        .map(|(name, ms)| (name, u16::try_from(ms).unwrap_or(u16::MAX)))
+        .collect())
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct DnsQueryResponse {
-    #[serde(rename = "Status", alias = "status", default)]
+    #[serde(
+        rename = "Status",
+        alias = "status",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     status: u32,
     #[serde(rename = "Answer", alias = "answer", default)]
     answer: Option<Vec<RawDnsAnswer>>,
@@ -72,13 +146,22 @@ pub(crate) struct DnsQueryResponse {
 
 #[derive(Debug, Deserialize)]
 struct RawDnsAnswer {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     record_type: u16,
-    #[serde(rename = "TTL", alias = "ttl", default)]
+    #[serde(
+        rename = "TTL",
+        alias = "ttl",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     ttl: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     data: String,
 }
 
@@ -109,7 +192,7 @@ impl DnsQueryResponse {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ProxiesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     proxies: BTreeMap<String, RawProxyEntry>,
 }
 
@@ -117,11 +200,18 @@ pub(crate) struct ProxiesResponse {
 struct RawProxyEntry {
     #[serde(default)]
     name: Option<String>,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     udp: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_default_true"
+    )]
     alive: bool,
     #[serde(default)]
     now: Option<String>,
@@ -129,17 +219,17 @@ struct RawProxyEntry {
     fixed: Option<String>,
     #[serde(default)]
     all: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     hidden: bool,
     #[serde(rename = "testUrl", default)]
     test_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     history: Vec<RawDelayHistory>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawDelayHistory {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     delay: u64,
 }
 
@@ -154,22 +244,24 @@ impl ProxiesResponse {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| key.clone());
 
-            if let Some(all) = raw.all {
+            let mapped_kind = map_group_kind(&raw.kind);
+            if raw.all.is_some() || is_known_group_kind(&mapped_kind) {
                 groups.push(ProxyGroup {
                     name,
-                    kind: map_group_kind(&raw.kind),
+                    kind: mapped_kind,
                     now: raw.now.filter(|s| !s.is_empty()),
                     fixed: raw.fixed.filter(|s| !s.is_empty()),
-                    all,
+                    all: raw.all.unwrap_or_default(),
                     hidden: raw.hidden,
                     test_url: normalize_group_test_url(raw.test_url),
                 });
             } else {
+                // Only inspect the most recent probe in `history`: if the latest check timed out
+                // (`delay == 0`), report `None` rather than resurrecting a stale historical value.
                 let latest_delay_ms = raw
                     .history
-                    .iter()
-                    .rev()
-                    .find(|entry| entry.delay > 0)
+                    .last()
+                    .filter(|entry| entry.delay > 0)
                     .map(|entry| u16::try_from(entry.delay).unwrap_or(u16::MAX));
 
                 nodes.insert(
@@ -231,6 +323,18 @@ fn group_sort_key<'a>(
     }
 }
 
+fn is_known_group_kind(kind: &ProxyGroupKind) -> bool {
+    matches!(
+        kind,
+        ProxyGroupKind::Select
+            | ProxyGroupKind::UrlTest
+            | ProxyGroupKind::Fallback
+            | ProxyGroupKind::LoadBalance
+            | ProxyGroupKind::Relay
+            | ProxyGroupKind::Smart
+    )
+}
+
 fn map_group_kind(raw: &str) -> ProxyGroupKind {
     match raw.to_ascii_lowercase().as_str() {
         "selector" | "select" => ProxyGroupKind::Select,
@@ -238,6 +342,7 @@ fn map_group_kind(raw: &str) -> ProxyGroupKind {
         "fallback" => ProxyGroupKind::Fallback,
         "loadbalance" | "load-balance" => ProxyGroupKind::LoadBalance,
         "relay" => ProxyGroupKind::Relay,
+        "smart" => ProxyGroupKind::Smart,
         "direct" => ProxyGroupKind::Direct,
         "reject" => ProxyGroupKind::Reject,
         _ => ProxyGroupKind::Unknown(raw.to_string()),
@@ -246,7 +351,7 @@ fn map_group_kind(raw: &str) -> ProxyGroupKind {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ProxyProvidersResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     providers: BTreeMap<String, RawProxyProvider>,
 }
 
@@ -254,9 +359,13 @@ pub(crate) struct ProxyProvidersResponse {
 struct RawProxyProvider {
     #[serde(default)]
     name: Option<String>,
-    #[serde(rename = "vehicleType", default)]
+    #[serde(
+        rename = "vehicleType",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     vehicle_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     proxies: Vec<RawProviderProxy>,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
@@ -266,7 +375,7 @@ struct RawProxyProvider {
 
 #[derive(Debug, Deserialize)]
 struct RawProviderProxy {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
 }
 
@@ -331,23 +440,27 @@ impl ProxyProvidersResponse {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RulesResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     rules: Vec<RawRuleEntry>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawRuleEntry {
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     payload: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     proxy: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RuleProvidersResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     providers: BTreeMap<String, RawRuleProvider>,
 }
 
@@ -355,11 +468,19 @@ pub(crate) struct RuleProvidersResponse {
 struct RawRuleProvider {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     behavior: String,
-    #[serde(rename = "vehicleType", default)]
+    #[serde(
+        rename = "vehicleType",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     vehicle_type: String,
-    #[serde(rename = "ruleCount", default)]
+    #[serde(
+        rename = "ruleCount",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     rule_count: usize,
     #[serde(rename = "updatedAt", default)]
     updated_at: Option<String>,
@@ -399,23 +520,31 @@ pub(crate) fn into_rule_snapshot(
 
 #[derive(Debug, Deserialize)]
 struct TrafficFrame {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     up: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     down: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct MemoryFrame {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     inuse: u64,
 }
 
 #[derive(Debug, Deserialize)]
 struct ConnectionsFrame {
-    #[serde(rename = "uploadTotal", default)]
+    #[serde(
+        rename = "uploadTotal",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     upload_total: u64,
-    #[serde(rename = "downloadTotal", default)]
+    #[serde(
+        rename = "downloadTotal",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     download_total: u64,
     #[serde(default)]
     connections: Option<Vec<RawConnection>>,
@@ -423,27 +552,31 @@ struct ConnectionsFrame {
 
 #[derive(Debug, Deserialize)]
 struct RawConnection {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     metadata: RawConnectionMetadata,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     upload: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     download: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     start: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     chains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     rule: String,
-    #[serde(rename = "rulePayload", default)]
+    #[serde(
+        rename = "rulePayload",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     rule_payload: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RawConnectionMetadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     host: String,
     #[serde(rename = "destinationIP", default)]
     destination_ip: Option<String>,
@@ -453,7 +586,11 @@ struct RawConnectionMetadata {
         deserialize_with = "deserialize_opt_port"
     )]
     destination_port: Option<u16>,
-    #[serde(rename = "sourceIP", default)]
+    #[serde(
+        rename = "sourceIP",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     source_ip: String,
     #[serde(
         rename = "sourcePort",
@@ -461,25 +598,41 @@ struct RawConnectionMetadata {
         deserialize_with = "deserialize_port_string"
     )]
     source_port: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     process: String,
-    #[serde(rename = "processPath", default)]
+    #[serde(
+        rename = "processPath",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     process_path: String,
-    #[serde(rename = "sniffHost", default)]
+    #[serde(
+        rename = "sniffHost",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     sniff_host: String,
     #[serde(rename = "remoteDestination", default)]
     remote_destination: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     network: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     conn_type: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct LogFrame {
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     level: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     payload: String,
     #[serde(default)]
     time: Option<String>,
@@ -579,6 +732,7 @@ fn map_log_level(raw: &str) -> LogLevel {
         "info" => LogLevel::Info,
         "warn" | "warning" => LogLevel::Warning,
         "error" | "err" | "fatal" | "panic" => LogLevel::Error,
+        "silent" => LogLevel::Silent,
         _ => LogLevel::Info,
     }
 }
@@ -807,7 +961,8 @@ mod tests {
         assert_eq!(hk.protocol, "VLESS");
         assert!(hk.udp);
         assert!(hk.alive);
-        assert_eq!(hk.latest_delay_ms, Some(88));
+        // Latest history entry is `{"delay": 0}` (failed/timed out), so stale 88ms is not resurfaced.
+        assert_eq!(hk.latest_delay_ms, None);
 
         let tokyo = &topology.nodes["tokyo-01"];
         assert!(!tokyo.alive);
@@ -963,6 +1118,8 @@ mod tests {
         assert_eq!(map_group_kind("Fallback"), ProxyGroupKind::Fallback);
         assert_eq!(map_group_kind("LoadBalance"), ProxyGroupKind::LoadBalance);
         assert_eq!(map_group_kind("Relay"), ProxyGroupKind::Relay);
+        assert_eq!(map_group_kind("Smart"), ProxyGroupKind::Smart);
+        assert_eq!(map_group_kind("smart"), ProxyGroupKind::Smart);
         assert_eq!(map_group_kind("Direct"), ProxyGroupKind::Direct);
         assert_eq!(map_group_kind("Reject"), ProxyGroupKind::Reject);
         assert_eq!(
@@ -1126,5 +1283,160 @@ mod tests {
     fn parse_rfc3339_rejects_non_ascii_timestamps_without_panicking() {
         assert_eq!(parse_rfc3339_to_unix_ms("2026-01-02T12:34:中Z"), None);
         assert_eq!(parse_rfc3339_to_unix_ms("2026-01-02T12:34:56+🚀:00"), None);
+    }
+
+    #[test]
+    fn deserializes_go_null_slices_and_maps_across_all_schemas() {
+        let null_proxies: ProxiesResponse =
+            serde_json::from_str(r#"{"proxies": null}"#).expect("proxies: null must deserialize");
+        assert!(null_proxies.into_topology().groups.is_empty());
+
+        let null_fields_proxy: ProxiesResponse = serde_json::from_str(
+            r#"{
+                "proxies": {
+                    "EmptySmart": {
+                        "name": "EmptySmart",
+                        "type": "Smart",
+                        "all": null,
+                        "history": null,
+                        "udp": null,
+                        "alive": null,
+                        "hidden": null
+                    },
+                    "EmptySelector": {
+                        "name": "EmptySelector",
+                        "type": "Selector"
+                    },
+                    "NodeNullHistory": {
+                        "name": "NodeNullHistory",
+                        "type": "VLESS",
+                        "history": null,
+                        "alive": null
+                    },
+                    "DIRECT": {
+                        "name": "DIRECT",
+                        "type": "Direct"
+                    }
+                }
+            }"#,
+        )
+        .expect("null fields in proxy entries must deserialize");
+        let topo = null_fields_proxy.into_topology();
+        let group_names: Vec<&str> = topo.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(group_names, vec!["EmptySelector", "EmptySmart"]);
+        assert_eq!(topo.groups[0].kind, ProxyGroupKind::Select);
+        assert!(topo.groups[0].all.is_empty());
+        assert_eq!(topo.groups[1].kind, ProxyGroupKind::Smart);
+        assert!(topo.groups[1].all.is_empty());
+        assert!(topo.nodes.contains_key("NodeNullHistory"));
+        assert!(topo.nodes["NodeNullHistory"].alive);
+        assert_eq!(topo.nodes["NodeNullHistory"].latest_delay_ms, None);
+        assert!(topo.nodes.contains_key("DIRECT"));
+
+        let null_providers: ProxyProvidersResponse =
+            serde_json::from_str(r#"{"providers": null}"#).expect("providers: null");
+        assert!(null_providers.into_providers().is_empty());
+
+        let null_provider_proxies: ProxyProvidersResponse = serde_json::from_str(
+            r#"{"providers":{"p1":{"name":"p1","vehicleType":"HTTP","proxies":null}}}"#,
+        )
+        .expect("provider.proxies: null");
+        let providers = null_provider_proxies.into_providers();
+        assert_eq!(providers.len(), 1);
+        assert!(providers[0].proxies.is_empty());
+
+        let null_rules: RulesResponse =
+            serde_json::from_str(r#"{"rules": null}"#).expect("rules: null");
+        let null_rule_providers: RuleProvidersResponse =
+            serde_json::from_str(r#"{"providers": null}"#).expect("rule providers: null");
+        let snap = into_rule_snapshot(null_rules, Some(null_rule_providers));
+        assert!(snap.rules.is_empty());
+        assert!(snap.providers.is_empty());
+
+        let null_chains = r#"{
+            "uploadTotal": null,
+            "downloadTotal": null,
+            "connections": [{
+                "id": "c-null",
+                "metadata": null,
+                "chains": null,
+                "rule": null,
+                "rulePayload": null
+            }]
+        }"#;
+        let ev = parse_telemetry_frame(TelemetryKind::Connections, null_chains)
+            .expect("connections with null chains/metadata must parse");
+        match ev {
+            TelemetryEvent::Connections { connections, .. } => {
+                assert_eq!(connections.len(), 1);
+                assert!(connections[0].chains.is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn latest_delay_ms_uses_most_recent_entry_and_does_not_resurrect_stale_delay() {
+        let json = r#"{
+            "proxies": {
+                "timed-out": {
+                    "type": "VLESS",
+                    "history": [{"delay": 45}, {"delay": 0}]
+                },
+                "recovered": {
+                    "type": "VLESS",
+                    "history": [{"delay": 0}, {"delay": 63}]
+                },
+                "never-tested": {
+                    "type": "VLESS",
+                    "history": []
+                }
+            }
+        }"#;
+        let topo = serde_json::from_str::<ProxiesResponse>(json)
+            .unwrap()
+            .into_topology();
+        assert_eq!(topo.nodes["timed-out"].latest_delay_ms, None);
+        assert_eq!(topo.nodes["recovered"].latest_delay_ms, Some(63));
+        assert_eq!(topo.nodes["never-tested"].latest_delay_ms, None);
+    }
+
+    #[test]
+    fn configs_response_into_readback_parses_all_runtime_fields() {
+        let parsed: ConfigsResponse = serde_json::from_str(
+            r#"{"mode":"Rule","mixed-port":7897,"allow-lan":true,"ipv6":false,"tun":{"enable":true}}"#,
+        )
+        .unwrap();
+        let rb = parsed.into_readback();
+        assert_eq!(
+            rb,
+            KernelConfigReadback {
+                tun_enabled: true,
+                mode: Some(ProxyMode::Rule),
+                mixed_port: Some(7897),
+                allow_lan: Some(true),
+                ipv6: Some(false),
+            }
+        );
+
+        let disabled_port: ConfigsResponse =
+            serde_json::from_str(r#"{"mode":"global","mixed-port":0,"tun":{"enable":null}}"#)
+                .unwrap();
+        let rb2 = disabled_port.into_readback();
+        assert!(!rb2.tun_enabled);
+        assert_eq!(rb2.mode, Some(ProxyMode::Global));
+        assert_eq!(rb2.mixed_port, None);
+        assert_eq!(rb2.allow_lan, None);
+        assert_eq!(rb2.ipv6, None);
+    }
+
+    #[test]
+    fn decode_group_delay_response_handles_map_empty_and_null() {
+        let map = decode_group_delay_response(br#"{"hk-01": 42, "jp-01": 120}"#).unwrap();
+        assert_eq!(map.get("hk-01"), Some(&42));
+        assert_eq!(map.get("jp-01"), Some(&120));
+        assert!(decode_group_delay_response(b"{}").unwrap().is_empty());
+        assert!(decode_group_delay_response(b"null").unwrap().is_empty());
+        assert_eq!(map_log_level("silent"), LogLevel::Silent);
     }
 }

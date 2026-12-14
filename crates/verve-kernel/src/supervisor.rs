@@ -10,6 +10,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -26,12 +27,22 @@ pub const DIRECT_PID_FILE_NAME: &str = "verve-mihomo-direct.pid";
 #[cfg(unix)]
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Maximum duration to wait for graceful termination on Windows after sending `CTRL_BREAK_EVENT`
+/// before escalating to `TerminateProcess`.
+#[cfg(windows)]
+const WINDOWS_GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
+
 /// Bounded drain timeout for stdout/stderr reader tasks after child termination or unexpected exit.
 const TASK_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Windows process creation flag suppressing console window flashes on child spawn.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Windows process creation flag placing the child in its own console process group so
+/// `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)` can signal it gracefully.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// Bounded ring buffer of trailing stderr lines.
 #[derive(Debug)]
@@ -132,6 +143,88 @@ mod windows_job {
                 unsafe { CloseHandle(self.0) };
             }
         }
+    }
+}
+
+#[cfg(windows)]
+mod windows_console {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, GetLastError};
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+        SetConsoleCtrlHandler,
+    };
+
+    static CONSOLE_CTRL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    unsafe extern "system" fn ignore_ctrl_break_handler(_ctrl_type: u32) -> i32 {
+        1
+    }
+
+    /// Attempts to deliver a graceful `CTRL_BREAK_EVENT` to a child process group on Windows.
+    ///
+    /// When the caller has no attached console (for example a `windows_subsystem = "windows"` GUI
+    /// process), temporarily attaches to the child's hidden `CREATE_NO_WINDOW` console via
+    /// `AttachConsole(pid)` under a process-wide mutex, suppresses self-delivery, sends
+    /// `CTRL_BREAK_EVENT` to process group `pid`, and detaches via `FreeConsole()`.
+    ///
+    /// Returns `true` only if Win32 reported that the control event was delivered.
+    pub(super) fn request_graceful_stop(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+
+        let lock = CONSOLE_CTRL_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        let mut attached = false;
+        for attempt in 0..3 {
+            // SAFETY: Protected by `CONSOLE_CTRL_LOCK`. `AttachConsole` only succeeds when the
+            // current process has no console; if it fails with `ERROR_ACCESS_DENIED`, the caller
+            // already owns an interactive console which we MUST NOT detach via `FreeConsole()`.
+            if unsafe { AttachConsole(pid) != 0 } {
+                attached = true;
+                break;
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                break;
+            }
+            if err == ERROR_GEN_FAILURE && attempt < 2 {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            break;
+        }
+
+        if attached {
+            // SAFETY: Suppress CTRL_C / CTRL_BREAK handling in our own process while attached to
+            // the child console, then detach before returning.
+            unsafe {
+                let _ = SetConsoleCtrlHandler(None, 1);
+                let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 1);
+            }
+            let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 };
+            unsafe {
+                let _ = FreeConsole();
+                let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 0);
+                let _ = SetConsoleCtrlHandler(None, 0);
+            }
+            return sent;
+        }
+
+        // Fallback when running interactively with an existing console (succeeds only when the
+        // child shares the caller's console).
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 1);
+        }
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 };
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break_handler), 0);
+        }
+        sent
     }
 }
 
@@ -395,7 +488,7 @@ impl DirectProcessSupervisor {
 
         #[cfg(windows)]
         {
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
 
         #[cfg(target_os = "linux")]
@@ -433,7 +526,7 @@ impl DirectProcessSupervisor {
         })?;
 
         #[cfg(windows)]
-        let (job, recorded_bin) = {
+        let (job, recorded_bin, start_time) = {
             let handle = child.raw_handle();
             let job = handle.and_then(|h| match windows_job::KillOnCloseJob::attach(h) {
                 Ok(job) => Some(job),
@@ -449,17 +542,21 @@ impl DirectProcessSupervisor {
             let resolved = handle
                 .and_then(|h| query_process_image_path(h as windows_sys::Win32::Foundation::HANDLE))
                 .unwrap_or_else(|| bin_path.to_path_buf());
-            (job, resolved)
+            let start_time = handle.and_then(|h| {
+                query_process_creation_time(h as windows_sys::Win32::Foundation::HANDLE)
+            });
+            (job, resolved, start_time)
         };
 
         #[cfg(unix)]
-        let (pgid, recorded_bin) = {
+        let (pgid, recorded_bin, start_time) = {
             let resolved =
                 std::fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
-            (i32::try_from(pid).ok(), resolved)
+            let start_time = query_unix_process_start_time(pid);
+            (i32::try_from(pid).ok(), resolved, start_time)
         };
 
-        let pid_file = write_pid_file(work_dir, pid, &recorded_bin);
+        let pid_file = write_pid_file(work_dir, pid, &recorded_bin, start_time);
 
         let stdout_task = child.stdout.take().map(|stdout| {
             let ring = Arc::clone(&self.inner.stderr_ring);
@@ -585,15 +682,47 @@ impl DirectProcessSupervisor {
 
                     #[cfg(windows)]
                     {
-                        if let Err(err) = child.kill().await
-                            && err.kind() != std::io::ErrorKind::InvalidInput
-                        {
-                            stop_err = Some(KernelError::Io(err));
+                        let graceful_sent = match child.id() {
+                            Some(pid) => tokio::task::spawn_blocking(move || {
+                                windows_console::request_graceful_stop(pid)
+                            })
+                            .await
+                            .unwrap_or(false),
+                            None => false,
+                        };
+
+                        let mut exited_gracefully = false;
+                        if graceful_sent {
+                            match tokio::time::timeout(WINDOWS_GRACEFUL_STOP_TIMEOUT, child.wait())
+                                .await
+                            {
+                                Ok(Ok(_)) => {
+                                    exited_gracefully = true;
+                                }
+                                Ok(Err(err)) => {
+                                    stop_err = Some(KernelError::Io(err));
+                                    exited_gracefully = true;
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        timeout_ms = WINDOWS_GRACEFUL_STOP_TIMEOUT.as_millis(),
+                                        "child process did not exit after CTRL_BREAK_EVENT; escalating to TerminateProcess"
+                                    );
+                                }
+                            }
                         }
-                        if stop_err.is_none()
-                            && let Err(err) = child.wait().await
-                        {
-                            stop_err = Some(KernelError::Io(err));
+
+                        if !exited_gracefully {
+                            if let Err(err) = child.kill().await
+                                && err.kind() != std::io::ErrorKind::InvalidInput
+                            {
+                                stop_err = Some(KernelError::Io(err));
+                            }
+                            if stop_err.is_none()
+                                && let Err(err) = child.wait().await
+                            {
+                                stop_err = Some(KernelError::Io(err));
+                            }
                         }
                     }
                 }
@@ -708,9 +837,37 @@ async fn drain_task_list(tasks: &mut Vec<JoinHandle<()>>) {
     }
 }
 
-fn write_pid_file(work_dir: &Path, pid: u32, bin_path: &Path) -> Option<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirectPidRecord {
+    pid: u32,
+    bin: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_time: Option<String>,
+}
+
+fn write_pid_file(
+    work_dir: &Path,
+    pid: u32,
+    bin_path: &Path,
+    start_time: Option<String>,
+) -> Option<PathBuf> {
     let pid_path = work_dir.join(DIRECT_PID_FILE_NAME);
-    let content = format!("pid={pid}\nbin={}\n", bin_path.display());
+    let record = DirectPidRecord {
+        pid,
+        bin: bin_path.to_path_buf(),
+        start_time,
+    };
+    let content = match serde_json::to_string(&record) {
+        Ok(json) => json,
+        Err(err) => {
+            tracing::warn!(
+                path = %pid_path.display(),
+                error = %err,
+                "failed to serialize direct supervisor PID file"
+            );
+            return None;
+        }
+    };
     match std::fs::write(&pid_path, content) {
         Ok(()) => Some(pid_path),
         Err(err) => {
@@ -724,9 +881,20 @@ fn write_pid_file(work_dir: &Path, pid: u32, bin_path: &Path) -> Option<PathBuf>
     }
 }
 
-fn parse_pid_file(contents: &str) -> Option<(u32, PathBuf)> {
+fn parse_pid_file(contents: &str) -> Option<DirectPidRecord> {
+    let trimmed_all = contents.trim();
+    if trimmed_all.starts_with('{')
+        && let Ok(record) = serde_json::from_str::<DirectPidRecord>(trimmed_all)
+    {
+        if record.bin.as_os_str().is_empty() {
+            return None;
+        }
+        return Some(record);
+    }
+
     let mut pid = None;
     let mut bin = None;
+    let mut start_time = None;
     for line in contents.lines() {
         let trimmed = line.trim();
         if let Some(raw_pid) = trimmed.strip_prefix("pid=") {
@@ -736,9 +904,18 @@ fn parse_pid_file(contents: &str) -> Option<(u32, PathBuf)> {
             if !path.is_empty() {
                 bin = Some(PathBuf::from(path));
             }
+        } else if let Some(raw_start) = trimmed.strip_prefix("start_time=") {
+            let value = raw_start.trim();
+            if !value.is_empty() {
+                start_time = Some(value.to_owned());
+            }
         }
     }
-    Some((pid?, bin?))
+    Some(DirectPidRecord {
+        pid: pid?,
+        bin: bin?,
+        start_time,
+    })
 }
 
 /// Strips Linux's `" (deleted)"` suffix appended to `/proc/<pid>/exe` when an executable
@@ -800,11 +977,74 @@ fn executable_matches(running_exe: &Path, recorded_bin: &Path) -> bool {
         if running_exe == recorded_bin {
             return true;
         }
-        if recorded_bin.components().count() == 1 {
-            return running_exe.file_name() == recorded_bin.file_name();
+        if recorded_bin.components().count() == 1 || running_exe.components().count() == 1 {
+            return running_exe.file_name().is_some()
+                && running_exe.file_name() == recorded_bin.file_name();
         }
         false
     }
+}
+
+#[cfg(windows)]
+fn query_process_creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+    let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+    let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+    let mut user: FILETIME = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is a valid process handle and all FILETIME output pointers are valid.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let ticks = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    (ticks > 0).then(|| ticks.to_string())
+}
+
+/// Extracts field 22 (`starttime` in clock ticks since boot) from a Linux `/proc/<pid>/stat` line.
+///
+/// Anchors on the final `')'` so process names containing spaces or nested parentheses parse
+/// reliably.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_starttime(stat: &str) -> Option<String> {
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 1..)?;
+    // Field 3 (`state`) is index 0 after `')'`, so field 22 (`starttime`) is index 19.
+    let token = rest.split_whitespace().nth(19)?;
+    (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit())).then(|| token.to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn query_unix_process_start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_proc_stat_starttime(&stat)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn query_unix_process_start_time(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let normalized = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 #[cfg(windows)]
@@ -837,23 +1077,28 @@ fn cleanup_stale_orphan_blocking(work_dir: &Path) -> Result<Option<u32>, KernelE
         Err(err) => return Err(KernelError::Io(err)),
     };
 
-    let Some((pid, recorded_bin)) = parse_pid_file(&contents) else {
+    let Some(record) = parse_pid_file(&contents) else {
         let _ = std::fs::remove_file(&pid_path);
         return Ok(None);
     };
 
-    if pid == 0 || pid == std::process::id() {
+    if record.pid == 0 || record.pid == std::process::id() {
         let _ = std::fs::remove_file(&pid_path);
         return Ok(None);
     }
 
-    let terminated = terminate_verified_orphan(pid, &recorded_bin);
+    let terminated =
+        terminate_verified_orphan(record.pid, &record.bin, record.start_time.as_deref());
     let _ = std::fs::remove_file(&pid_path);
-    Ok(terminated.then_some(pid))
+    Ok(terminated.then_some(record.pid))
 }
 
 #[cfg(windows)]
-fn terminate_verified_orphan(pid: u32, recorded_bin: &Path) -> bool {
+fn terminate_verified_orphan(
+    pid: u32,
+    recorded_bin: &Path,
+    recorded_start_time: Option<&str>,
+) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::Threading::{
@@ -872,6 +1117,20 @@ fn terminate_verified_orphan(pid: u32, recorded_bin: &Path) -> bool {
     };
     if handle.is_null() {
         return false;
+    }
+
+    if let Some(expected_start) = recorded_start_time {
+        let actual_start = query_process_creation_time(handle);
+        if actual_start.as_deref() != Some(expected_start) {
+            tracing::warn!(
+                pid,
+                actual = ?actual_start,
+                expected = expected_start,
+                "skipping stale PID cleanup because process creation time does not match"
+            );
+            unsafe { CloseHandle(handle) };
+            return false;
+        }
     }
 
     let Some(running_exe) = query_process_image_path(handle) else {
@@ -901,6 +1160,50 @@ fn terminate_verified_orphan(pid: u32, recorded_bin: &Path) -> bool {
     ok != 0
 }
 
+#[cfg(target_os = "macos")]
+fn query_macos_proc_pidpath(pid: u32) -> Option<PathBuf> {
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+    let raw_pid = libc::c_int::try_from(pid).ok()?;
+    let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+    // SAFETY: `buf` is a valid writable buffer of `PROC_PIDPATHINFO_MAXSIZE` bytes.
+    let len = unsafe {
+        proc_pidpath(
+            raw_pid,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            u32::try_from(buf.len()).ok()?,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let len = usize::try_from(len).ok()?.min(buf.len());
+    let path_str = std::str::from_utf8(&buf[..len])
+        .ok()?
+        .trim_end_matches('\0');
+    (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn query_ps_process_comm(pid: u32) -> Option<PathBuf> {
+    let output = std::process::Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let comm = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!comm.is_empty()).then(|| PathBuf::from(comm))
+}
+
 #[cfg(unix)]
 fn query_unix_process_exe(pid: u32) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
@@ -910,28 +1213,42 @@ fn query_unix_process_exe(pid: u32) -> Option<PathBuf> {
             .map(|p| strip_deleted_exe_suffix(&p))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "comm="])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let comm = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        (!comm.is_empty()).then(|| PathBuf::from(comm))
+        query_macos_proc_pidpath(pid).or_else(|| query_ps_process_comm(pid))
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        query_ps_process_comm(pid)
     }
 }
 
 #[cfg(unix)]
-fn terminate_verified_orphan(pid: u32, recorded_bin: &Path) -> bool {
+fn terminate_verified_orphan(
+    pid: u32,
+    recorded_bin: &Path,
+    recorded_start_time: Option<&str>,
+) -> bool {
     let Ok(raw_pid) = i32::try_from(pid) else {
         return false;
     };
     // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
     if unsafe { libc::kill(raw_pid, 0) } != 0 {
         return false;
+    }
+
+    if let Some(expected_start) = recorded_start_time {
+        let actual_start = query_unix_process_start_time(pid);
+        if actual_start.as_deref() != Some(expected_start) {
+            tracing::warn!(
+                pid,
+                actual = ?actual_start,
+                expected = expected_start,
+                "skipping stale PID cleanup because process creation time does not match"
+            );
+            return false;
+        }
     }
 
     let Some(running_exe) = query_unix_process_exe(pid) else {
@@ -1016,6 +1333,27 @@ pub struct StagedRuntimePaths {
     pub work_dir: PathBuf,
 }
 
+/// Summary of the binary allowlist and runtime isolation policy advertised by `verve-service`.
+///
+/// Defined in `verve-kernel` as a plain domain type so `verve-kernel` remains independent of
+/// `verve-protocol`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RemoteServicePolicy {
+    /// Configured trusted binary directories enforced by the remote daemon.
+    #[serde(default)]
+    pub trusted_dirs: Vec<PathBuf>,
+    /// Number of explicitly pinned SHA-256 digests (`0` means non-user-writable trusted dirs are
+    /// allowed without pinning).
+    #[serde(default)]
+    pub pinned_sha256_count: u32,
+    /// Optional explicit SHA-256 allowlist hex digests if reported by the daemon.
+    #[serde(default)]
+    pub allow_sha256: Vec<String>,
+    /// Isolated service-private runtime directory used when spawning the kernel, if reported.
+    #[serde(default)]
+    pub runtime_dir: Option<PathBuf>,
+}
+
 /// Enriched v2 remote service handshake and kernel supervision metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteServiceInfo {
@@ -1037,6 +1375,8 @@ pub struct RemoteServiceInfo {
     pub restart_count: u32,
     /// Path to the currently staged configuration file inside the service-private runtime dir.
     pub staged_config_path: Option<String>,
+    /// Active binary allowlist and runtime isolation policy advertised during handshake, if known.
+    pub policy: Option<RemoteServicePolicy>,
 }
 
 /// Dyn-compatible IPC client contract for delegating kernel lifecycle to `verve-service`.
@@ -1508,7 +1848,7 @@ mod tests {
             .expect("spawn stray child");
         let stray_pid = stray.id().expect("stray pid");
 
-        write_pid_file(&work_dir, stray_pid, Path::new(bin)).expect("write pid file");
+        write_pid_file(&work_dir, stray_pid, Path::new(bin), None).expect("write pid file");
         let killed = DirectProcessSupervisor::cleanup_stale_orphan(&work_dir)
             .await
             .expect("orphan cleanup must succeed");
@@ -1521,6 +1861,7 @@ mod tests {
             &work_dir,
             std::process::id(),
             Path::new("definitely-not-me"),
+            None,
         )
         .expect("write self pid file");
         let skipped = DirectProcessSupervisor::cleanup_stale_orphan(&work_dir)
@@ -1554,6 +1895,103 @@ mod tests {
             Path::new("/usr/bin/python3 (deleted)"),
             Path::new("/usr/local/bin/mihomo")
         ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_executable_matches_handles_ps_basename_fallback() {
+        assert!(executable_matches(
+            Path::new("mihomo"),
+            Path::new("/Applications/Verve.app/Contents/MacOS/mihomo")
+        ));
+        assert!(!executable_matches(
+            Path::new("python3"),
+            Path::new("/Applications/Verve.app/Contents/MacOS/mihomo")
+        ));
+        assert!(!executable_matches(
+            Path::new("/other/bin/mihomo"),
+            Path::new("/Applications/Verve.app/Contents/MacOS/mihomo")
+        ));
+    }
+
+    #[test]
+    fn pid_file_parses_json_with_start_time_and_legacy_kv_format() {
+        let json = r#"{"pid":4321,"bin":"/usr/local/bin/mihomo","start_time":"987654321"}"#;
+        let parsed = parse_pid_file(json).expect("JSON PID record parses");
+        assert_eq!(parsed.pid, 4321);
+        assert_eq!(parsed.bin, PathBuf::from("/usr/local/bin/mihomo"));
+        assert_eq!(parsed.start_time.as_deref(), Some("987654321"));
+
+        let json_no_start = r#"{"pid":4321,"bin":"/usr/local/bin/mihomo"}"#;
+        let parsed_no_start =
+            parse_pid_file(json_no_start).expect("JSON PID record without start_time parses");
+        assert_eq!(parsed_no_start.start_time, None);
+
+        let legacy = "pid=1234\nbin=/opt/mihomo\n";
+        let parsed_legacy = parse_pid_file(legacy).expect("legacy key=value PID record parses");
+        assert_eq!(parsed_legacy.pid, 1234);
+        assert_eq!(parsed_legacy.bin, PathBuf::from("/opt/mihomo"));
+        assert_eq!(parsed_legacy.start_time, None);
+
+        assert!(parse_pid_file(r#"{"pid":1,"bin":""}"#).is_none());
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_starttime_handles_spaces_and_parens_in_comm() {
+        let sample = "4242 (mihomo (v1.19) core) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 8 0 98765432 123456 789";
+        assert_eq!(
+            parse_linux_proc_stat_starttime(sample).as_deref(),
+            Some("98765432")
+        );
+        assert_eq!(parse_linux_proc_stat_starttime("malformed"), None);
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_orphan_skips_when_start_time_mismatches_pid_reuse() {
+        let work_dir = unique_test_work_dir("pid-reuse");
+
+        #[cfg(windows)]
+        let (bin, args): (&str, Vec<&str>) = ("cmd", vec!["/C", "ping -n 15 127.0.0.1 >NUL"]);
+        #[cfg(not(windows))]
+        let (bin, args): (&str, Vec<&str>) = ("sh", vec!["-c", "sleep 15"]);
+
+        let mut stray = Command::new(bin)
+            .args(&args)
+            .current_dir(&work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stray child");
+        let stray_pid = stray.id().expect("stray pid");
+
+        // Record a bogus start_time to simulate PID reuse after an OS reboot/wraparound.
+        write_pid_file(
+            &work_dir,
+            stray_pid,
+            Path::new(bin),
+            Some("111111111111111".to_owned()),
+        )
+        .expect("write pid file with mismatched start_time");
+
+        let skipped = DirectProcessSupervisor::cleanup_stale_orphan(&work_dir)
+            .await
+            .expect("orphan cleanup must succeed without killing mismatched start_time");
+        assert_eq!(skipped, None);
+        assert!(
+            stray.try_wait().expect("try_wait").is_none(),
+            "live process with different start_time must NOT be terminated"
+        );
+
+        let _ = stray.kill().await;
+        let _ = stray.wait().await;
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_graceful_stop_rejects_zero_pid() {
+        assert!(!windows_console::request_graceful_stop(0));
     }
 
     #[tokio::test]
