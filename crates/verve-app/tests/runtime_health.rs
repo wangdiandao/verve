@@ -110,4 +110,22 @@ fn health_indicator_reflects_recovery_and_geo_download() {
         resolve_runtime_alert_message(&raw_fault).as_deref(),
         Some("Mihomo exited unexpectedly with code 1")
     );
+
+    // Pipe access denial (`os error 5`) classified as `Unauthorized` surfaces localized repair guidance.
+    let service_auth_fault = RuntimeSlice {
+        service_needs_repair: true,
+        service_error_kind: Some(verve_core::ServiceErrorKind::Unauthorized),
+        last_error: Some("kernel error: kernel I/O error: Access is denied. (os error 5)".into()),
+        ..RuntimeSlice::default()
+    };
+    apply_locale("zh-CN");
+    assert_eq!(
+        resolve_health_indicator(&service_auth_fault).0,
+        KernelHealthState::Fault
+    );
+    let zh_auth_msg = resolve_runtime_alert_message(&service_auth_fault).unwrap();
+    assert!(zh_auth_msg.contains("特权服务") && !zh_auth_msg.contains("os error 5"));
+    apply_locale("en-US");
+    let en_auth_msg = resolve_runtime_alert_message(&service_auth_fault).unwrap();
+    assert!(en_auth_msg.contains("Privileged service") && !en_auth_msg.contains("os error 5"));
 }

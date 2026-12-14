@@ -50,7 +50,10 @@ SetCompressor /SOLID lzma
 Name "${APP_NAME} ${VERSION}"
 OutFile "${OUTFILE}"
 InstallDir "$PROGRAMFILES64\${APP_NAME}"
-InstallDirRegKey HKLM "${INSTALL_REG_KEY}" "InstallDir"
+; Note: Do NOT use `InstallDirRegKey` here. NSIS stubs are 32-bit and evaluate `InstallDirRegKey`
+; before `.onInit` runs `SetRegView 64`, which would only inspect `WOW6432Node` and miss custom
+; 64-bit install paths (e.g. `D:\Program Files\Verve`). `.onInit` reads the 64-bit `InstallDir`
+; value explicitly after `SetRegView 64`.
 RequestExecutionLevel admin
 ShowInstDetails show
 ShowUnInstDetails show
@@ -111,11 +114,15 @@ LangString LAUNCH_VERVE ${LANG_ENGLISH} "Launch Verve after installation"
 LangString ERR_64BIT_ONLY ${LANG_SIMPCHINESE} "Verve 仅支持 64 位 Windows 系统。"
 LangString ERR_64BIT_ONLY ${LANG_ENGLISH} "Verve requires a 64-bit version of Windows."
 
+Var ServiceWasRunning
+Var ShouldRelaunchSilent
+Var InstallFailedFile
+
 LangString MSG_STOPPING_APP ${LANG_SIMPCHINESE} "正在停止正在运行的 Verve 进程…"
 LangString MSG_STOPPING_APP ${LANG_ENGLISH} "Stopping running Verve processes..."
 
-Var ServiceWasRunning
-Var ShouldRelaunchSilent
+LangString ERR_INSTALL_FILE_FAILED ${LANG_SIMPCHINESE} "无法写入文件 $InstallFailedFile，升级已中止并保留原有程序文件。请检查磁盘可用空间或关闭占用进程后重试。"
+LangString ERR_INSTALL_FILE_FAILED ${LANG_ENGLISH} "Failed to write $InstallFailedFile. The upgrade was aborted and existing application files were preserved. Check available disk space or close locking processes and try again."
 
 Function .onInit
   ${If} ${RunningX64}
@@ -127,6 +134,18 @@ Function .onInit
 
   StrCpy $ServiceWasRunning "0"
   StrCpy $ShouldRelaunchSilent "0"
+  StrCpy $InstallFailedFile ""
+
+  ; Restore the previous 64-bit installation directory unless `/D=` was explicitly passed.
+  ClearErrors
+  ${GetOptions} $CMDLINE "/D=" $R2
+  ${If} ${Errors}
+    ReadRegStr $R3 HKLM "${INSTALL_REG_KEY}" "InstallDir"
+    ${If} $R3 != ""
+      StrCpy $INSTDIR $R3
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
 
   ; Check /VERVE_LAUNCH=1 flag passed by in-app updater for post-upgrade launch.
   ${GetParameters} $R0
@@ -184,11 +203,14 @@ Function StopRunningInstances
   DetailPrint "$(MSG_STOPPING_APP)"
 
   ; Stop verve-app.exe gracefully first, then force if still running.
-  nsExec::ExecToStack 'taskkill /IM "${APP_EXE}" /T'
+  ; Avoid `/T` on `verve-app.exe` so an in-app updater process elevated from `verve-app.exe`
+  ; cannot be terminated via process-tree inheritance; `verve-service.exe` and `mihomo.exe` are
+  ; stopped explicitly below.
+  nsExec::ExecToStack 'taskkill /IM "${APP_EXE}"'
   Pop $0
   Pop $1
   Sleep 800
-  nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}" /T'
+  nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}"'
   Pop $0
   Pop $1
 
@@ -286,15 +308,50 @@ Function un.StopRunningInstances
   Pop $1
 FunctionEnd
 
+; Atomically extract a core binary to `<dest>.new` and only replace `<dest>` after extraction
+; succeeds without error, preserving the existing working binary on disk-full or I/O failures.
+!macro InstallFileAtomic SRC_FILE DEST_NAME
+  ClearErrors
+  Delete "$INSTDIR\${DEST_NAME}.new"
+  ClearErrors
+  File "/oname=${DEST_NAME}.new" "${SRC_FILE}"
+  ${If} ${Errors}
+    Delete "$INSTDIR\${DEST_NAME}.new"
+    StrCpy $InstallFailedFile "${DEST_NAME}"
+    Goto install_file_failed
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${DEST_NAME}"
+    Delete "$INSTDIR\${DEST_NAME}.old"
+    ClearErrors
+    Rename "$INSTDIR\${DEST_NAME}" "$INSTDIR\${DEST_NAME}.old"
+    ${If} ${Errors}
+      Delete "$INSTDIR\${DEST_NAME}.new"
+      StrCpy $InstallFailedFile "${DEST_NAME}"
+      Goto install_file_failed
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  Rename "$INSTDIR\${DEST_NAME}.new" "$INSTDIR\${DEST_NAME}"
+  ${If} ${Errors}
+    ${If} ${FileExists} "$INSTDIR\${DEST_NAME}.old"
+      Rename "$INSTDIR\${DEST_NAME}.old" "$INSTDIR\${DEST_NAME}"
+    ${EndIf}
+    Delete "$INSTDIR\${DEST_NAME}.new"
+    StrCpy $InstallFailedFile "${DEST_NAME}"
+    Goto install_file_failed
+  ${EndIf}
+  Delete "$INSTDIR\${DEST_NAME}.old"
+!macroend
+
 Section "$(SEC_CORE_NAME)" SecCore
   SectionIn RO
 
   Call StopRunningInstances
 
   SetOutPath "$INSTDIR"
-  File "${STAGING_DIR}\${APP_EXE}"
-  File "${STAGING_DIR}\${SERVICE_EXE}"
-  File "${STAGING_DIR}\${KERNEL_EXE}"
+  !insertmacro InstallFileAtomic "${STAGING_DIR}\${APP_EXE}" "${APP_EXE}"
+  !insertmacro InstallFileAtomic "${STAGING_DIR}\${SERVICE_EXE}" "${SERVICE_EXE}"
+  !insertmacro InstallFileAtomic "${STAGING_DIR}\${KERNEL_EXE}" "${KERNEL_EXE}"
   File "${STAGING_DIR}\verve.ico"
   File "${STAGING_DIR}\LICENSE"
   File "${STAGING_DIR}\THIRD-PARTY-LICENSES.txt"
@@ -360,6 +417,25 @@ Section "$(SEC_CORE_NAME)" SecCore
       Call LaunchVerveAsUser
     ${EndIf}
   ${EndIf}
+  Goto sec_core_done
+
+install_file_failed:
+  ; Restore the previous privileged service if it was running before the aborted upgrade.
+  ${If} $ServiceWasRunning == "1"
+    nsExec::ExecToStack 'sc start "${SERVICE_NAME}"'
+    Pop $0
+    Pop $1
+  ${EndIf}
+  ; Always notify interactive installs and in-app silent updates (`/VERVE_LAUNCH=1`) instead of
+  ; silently exiting on disk-full or file-write errors.
+  ${IfNot} ${Silent}
+    MessageBox MB_OK|MB_ICONSTOP "$(ERR_INSTALL_FILE_FAILED)"
+  ${ElseIf} $ShouldRelaunchSilent == "1"
+    MessageBox MB_OK|MB_ICONSTOP "$(ERR_INSTALL_FILE_FAILED)"
+  ${EndIf}
+  Abort
+
+sec_core_done:
 SectionEnd
 
 Section "$(SEC_DESKTOP_NAME)" SecDesktop

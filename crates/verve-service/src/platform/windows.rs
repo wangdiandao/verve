@@ -1405,6 +1405,34 @@ pub(crate) fn parse_owner_from_command_line(command_line: &str) -> Option<String
     None
 }
 
+/// Resolves the Windows owner SID to persist in the SCM service command line:
+///
+/// 1. Explicit `--owner <SID>` CLI argument (if valid),
+/// 2. Existing `--owner <SID>` already registered in SCM (so installer upgrades preserve the
+///    original desktop owner),
+/// 3. The installing process's own user SID when not running as `LocalSystem` (`S-1-5-18`) or
+///    `BUILTIN\Administrators` (`S-1-5-32-544`), so UAC-elevated NSIS upgrades of legacy services
+///    (registered before `--owner` existed) automatically backfill the desktop user's SID instead
+///    of locking out non-elevated `verve-app.exe` with `ERROR_ACCESS_DENIED` (`os error 5`).
+pub(crate) fn resolve_windows_install_owner(
+    explicit_owner: Option<String>,
+    existing_command_line: Option<&str>,
+    installer_user_sid: Option<&str>,
+) -> Option<String> {
+    explicit_owner
+        .filter(|sid| is_valid_sid_string(sid))
+        .or_else(|| existing_command_line.and_then(parse_owner_from_command_line))
+        .or_else(|| {
+            installer_user_sid
+                .filter(|sid| {
+                    is_valid_sid_string(sid)
+                        && *sid != LOCAL_SYSTEM_SID
+                        && *sid != BUILTIN_ADMINS_SID
+                })
+                .map(str::to_owned)
+        })
+}
+
 fn configure_service_recovery(service: &Service) {
     let actions = ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
@@ -1558,13 +1586,19 @@ pub(crate) fn install_windows_service(
         Err(err) => return Err(CliError::WindowsService(err)),
     };
 
-    // 2. Resolve the owner: explicit `--owner`, otherwise keep the owner of the existing install.
-    let owner = owner.or_else(|| {
-        existing
-            .as_ref()
-            .and_then(|svc| svc.query_config().ok())
-            .and_then(|cfg| parse_owner_from_command_line(&cfg.executable_path.to_string_lossy()))
-    });
+    // 2. Resolve the owner: explicit `--owner`, otherwise preserve the owner from the existing
+    //    SCM command line, otherwise fall back to the UAC-elevated installing user's SID (when
+    //    not running as `LocalSystem`).
+    let existing_command_line = existing
+        .as_ref()
+        .and_then(|svc| svc.query_config().ok())
+        .map(|cfg| cfg.executable_path.to_string_lossy().into_owned());
+    let installer_user_sid = current_process_user_sid().ok();
+    let owner = resolve_windows_install_owner(
+        owner,
+        existing_command_line.as_deref(),
+        installer_user_sid.as_deref(),
+    );
     if owner.is_none() {
         tracing::warn!(
             "installing verve-service without an owner SID; only SYSTEM and elevated administrators will be able to use it"

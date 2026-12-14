@@ -994,9 +994,10 @@ mod tests {
     #[test]
     fn windows_pipe_sddl_and_peer_authorization_policy() {
         use crate::platform::{
-            HARDENED_PIPE_CLIENT_ACCESS_HEX, LOCAL_SYSTEM_SID, PipeSecurityDescriptor,
-            WindowsPeerCredentials, build_kernel_pipe_sddl, build_pipe_sddl,
-            current_process_user_sid, is_windows_peer_authorized, parse_owner_from_command_line,
+            BUILTIN_ADMINS_SID, HARDENED_PIPE_CLIENT_ACCESS_HEX, LOCAL_SYSTEM_SID,
+            PipeSecurityDescriptor, WindowsPeerCredentials, build_kernel_pipe_sddl,
+            build_pipe_sddl, current_process_user_sid, is_windows_peer_authorized,
+            parse_owner_from_command_line, resolve_windows_install_owner,
         };
 
         let current_sid =
@@ -1134,6 +1135,46 @@ mod tests {
         );
         assert_eq!(
             parse_owner_from_command_line(r"C:\verve-service.exe --windows-service"),
+            None
+        );
+
+        // Explicit `--owner` takes precedence; otherwise existing SCM `--owner` is preserved;
+        // otherwise a legacy/fresh UAC-elevated install backfills the installing user's SID
+        // (while refusing to record `LocalSystem` or `BUILTIN\Administrators` as owner).
+        let installer_sid = "S-1-5-21-1000-2000-3000-1002";
+        let existing_with_owner = format!(
+            r#"C:\ProgramData\Verve\service\verve-service.exe --windows-service --owner {owner}"#
+        );
+        let legacy_without_owner = r#"C:\ProgramData\Verve\service\verve-service.exe --windows-service --trusted-dir "C:\Program Files\Verve""#;
+        assert_eq!(
+            resolve_windows_install_owner(
+                Some(installer_sid.to_owned()),
+                Some(&existing_with_owner),
+                Some(owner),
+            )
+            .as_deref(),
+            Some(installer_sid)
+        );
+        assert_eq!(
+            resolve_windows_install_owner(None, Some(&existing_with_owner), Some(installer_sid))
+                .as_deref(),
+            Some(owner)
+        );
+        assert_eq!(
+            resolve_windows_install_owner(None, Some(legacy_without_owner), Some(installer_sid))
+                .as_deref(),
+            Some(installer_sid)
+        );
+        assert_eq!(
+            resolve_windows_install_owner(None, Some(legacy_without_owner), Some(LOCAL_SYSTEM_SID)),
+            None
+        );
+        assert_eq!(
+            resolve_windows_install_owner(
+                None,
+                Some(legacy_without_owner),
+                Some(BUILTIN_ADMINS_SID)
+            ),
             None
         );
     }
