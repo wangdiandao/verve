@@ -10,13 +10,14 @@ use gpui::{
 };
 use gpui_base::input::{
     DiagnosticColors, Editor as BaseEditor, EditorState, InputAccessibility, InputEditorStyle,
+    RopeExt as _,
 };
 use gpui_base::{InputBase, RoleOverride};
 use verve_ui_kit::theme_tokens;
 
 use crate::completion::MihomoCompletionProvider;
 use crate::gutter::{GutterStyle, fold_icon_renderer};
-use crate::highlighter::input_highlighter_factory;
+use crate::highlighter::{input_highlighter_factory, is_large_rope};
 use crate::language::EditorLanguage;
 use crate::overlay::render_overlays;
 use crate::theme::{MaterialHighlightTheme, mono_font_family};
@@ -72,6 +73,85 @@ pub fn set_soft_wrap(state: &Entity<EditorState>, wrap: bool, window: &mut Windo
     state.update(cx, |editor, cx| {
         editor.set_soft_wrap(wrap, window, cx);
     });
+}
+
+/// Zero-allocation inspection and dirty-checking helpers for [`EditorState`].
+///
+/// Use these methods instead of `state.value().to_string()` when checking whether a large
+/// document has unsaved edits or exceeds Verve's large-document thresholds, avoiding
+/// multi-megabyte per-frame heap clones.
+pub trait EditorStateExt {
+    /// Returns `true` when the editor's rope buffer matches `baseline` byte-for-byte
+    /// without allocating a temporary `String`.
+    ///
+    /// Short-circuits in O(1) when byte lengths differ, then compares rope chunks directly.
+    fn equals_str(&self, baseline: &str) -> bool;
+
+    /// Returns `true` when the editor's rope buffer differs from `baseline`, using
+    /// zero-allocation chunk comparison.
+    fn is_dirty_against(&self, baseline: &str) -> bool {
+        !self.equals_str(baseline)
+    }
+
+    /// Returns `true` when the editor's current buffer exceeds Verve's large-document
+    /// thresholds ([`crate::LARGE_DOCUMENT_MAX_BYTES`] or [`crate::LARGE_DOCUMENT_MAX_LINES`]).
+    ///
+    /// Matches the `fast_yaml` / large-file mode threshold so toolbars can warn or guard
+    /// against enabling `soft_wrap` on multi-megabyte documents.
+    fn is_large_document(&self) -> bool;
+
+    /// Returns the current buffer length in UTF-8 bytes in O(1) without allocating.
+    fn byte_len(&self) -> usize;
+
+    /// Returns the current buffer line count in O(1) without allocating.
+    fn line_count(&self) -> usize;
+}
+
+impl EditorStateExt for EditorState {
+    fn equals_str(&self, baseline: &str) -> bool {
+        let rope = self.text();
+        if rope.len() != baseline.len() {
+            return false;
+        }
+        let baseline = baseline.as_bytes();
+        let mut offset = 0usize;
+        for chunk in rope.chunks() {
+            let bytes = chunk.as_bytes();
+            if &baseline[offset..offset + bytes.len()] != bytes {
+                return false;
+            }
+            offset += bytes.len();
+        }
+        offset == baseline.len()
+    }
+
+    fn is_large_document(&self) -> bool {
+        is_large_rope(self.text())
+    }
+
+    fn byte_len(&self) -> usize {
+        self.text().len()
+    }
+
+    fn line_count(&self) -> usize {
+        self.text().lines_len()
+    }
+}
+
+/// Returns `true` when `state`'s rope buffer matches `baseline` byte-for-byte without allocating.
+pub fn editor_equals_str(state: &Entity<EditorState>, baseline: &str, cx: &App) -> bool {
+    state.read(cx).equals_str(baseline)
+}
+
+/// Returns `true` when `state`'s rope buffer differs from `baseline` without allocating.
+pub fn editor_is_dirty(state: &Entity<EditorState>, baseline: &str, cx: &App) -> bool {
+    state.read(cx).is_dirty_against(baseline)
+}
+
+/// Returns `true` when `state`'s current buffer exceeds Verve's large-document thresholds
+/// ([`crate::LARGE_DOCUMENT_MAX_BYTES`] or [`crate::LARGE_DOCUMENT_MAX_LINES`]).
+pub fn editor_is_large_document(state: &Entity<EditorState>, cx: &App) -> bool {
+    state.read(cx).is_large_document()
 }
 
 /// Material Design 3 native YAML/JavaScript code editor built directly on `gpui-base`.
