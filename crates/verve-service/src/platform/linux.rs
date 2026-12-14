@@ -1,7 +1,7 @@
 //! Linux/Unix process supervision, socket ACLs, `SO_PEERCRED` checks, and path safety.
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
@@ -18,6 +18,16 @@ pub(crate) fn default_service_runtime_dir() -> PathBuf {
         std::env::temp_dir().join(format!("verve-service-runtime-{}", unsafe {
             libc::geteuid()
         }))
+    }
+}
+
+/// Default root-owned directory where `--install` copies `verve-service` and its install metadata.
+pub(crate) fn default_service_install_dir() -> PathBuf {
+    // SAFETY: `geteuid()` is always safe to call.
+    if unsafe { libc::geteuid() } == 0 {
+        PathBuf::from("/usr/local/libexec/verve")
+    } else {
+        std::env::temp_dir().join(format!("verve-service-bin-{}", unsafe { libc::geteuid() }))
     }
 }
 
@@ -38,15 +48,48 @@ pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Ensures `dir` exists as a non-symlink directory with restricted permissions (`0o750`).
-pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
-    if is_reparse_or_symlink(dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to use symlink directory '{}'", dir.display()),
-        ));
+/// Rejects any symbolic link along `dir` or its checked ancestor segments below system mount
+/// prefixes (`/`, `/var`, `/var/lib`, `/var/run`, `/run`, `/tmp`, `/usr`, `/usr/local`).
+fn reject_symlink_ancestry(dir: &Path) -> io::Result<()> {
+    const SYSTEM_ANCHORS: &[&str] = &[
+        "/",
+        "/var",
+        "/var/lib",
+        "/var/run",
+        "/run",
+        "/tmp",
+        "/var/tmp",
+        "/usr",
+        "/usr/local",
+        "/usr/local/libexec",
+    ];
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        let s = p.to_string_lossy();
+        if SYSTEM_ANCHORS.iter().any(|anchor| *anchor == s) {
+            break;
+        }
+        if is_reparse_or_symlink(p) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use directory '{}' because '{}' is a symbolic link",
+                    dir.display(),
+                    p.display()
+                ),
+            ));
+        }
+        cur = p.parent();
     }
+    Ok(())
+}
+
+/// Ensures `dir` exists as a non-symlink directory (verifying parent ancestry) with restricted
+/// permissions (`0o750`).
+pub(crate) fn ensure_protected_dir(dir: &Path) -> io::Result<()> {
+    reject_symlink_ancestry(dir)?;
     std::fs::create_dir_all(dir)?;
+    reject_symlink_ancestry(dir)?;
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
     Ok(())
 }
@@ -81,6 +124,37 @@ pub(crate) fn configure_kernel_command(cmd: &mut Command, _owner: Option<&str>) 
     }
 }
 
+/// Grants the recorded `--owner` user `connect(2)` access to Mihomo's `-ext-ctl-unix` socket
+/// created by the root kernel under `umask(0o077)`.
+///
+/// Verifies `socket_path` is a real Unix socket (never following symlinks), `chown`s it to
+/// `owner_uid` when running as root, and enforces `0o600` permissions so strictly root and the
+/// owner can connect. Returns `Ok(true)` once applied, or `Ok(false)` if the socket does not
+/// exist yet.
+pub(crate) fn grant_unix_kernel_socket_access(
+    socket_path: &Path,
+    owner: Option<&str>,
+) -> io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(socket_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to adjust permissions on non-socket path '{}'",
+                socket_path.display()
+            ),
+        ));
+    }
+
+    let owner_uid = owner.and_then(|raw| raw.trim().parse::<u32>().ok());
+    apply_unix_socket_permissions(socket_path, owner_uid)?;
+    Ok(true)
+}
+
 /// Terminates the isolated kernel process group on Linux/Unix.
 pub(crate) fn terminate_process_group(pgid: i32, signal: i32) {
     // SAFETY: Sending a signal to the child's own process group `-pgid` is safe.
@@ -89,16 +163,29 @@ pub(crate) fn terminate_process_group(pgid: i32, signal: i32) {
     }
 }
 
-/// Captures an optional OS-specific process creation token for orphan verification.
-pub(crate) fn current_process_creation_time(_pid: u32) -> Option<u64> {
-    None
+/// Captures the Linux `/proc/<pid>/stat` process start time (field 22, clock ticks since boot)
+/// to protect orphan cleanup against PID reuse.
+pub(crate) fn current_process_creation_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = stat.rsplit_once(')')?.1;
+        // Field 3 (`state`) is index 0 after `) `; field 22 (`starttime`) is index 19.
+        after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
-/// Verifies `/proc/<pid>/exe` matches `expected_exe` before terminating an orphaned kernel process.
+/// Verifies `/proc/<pid>/exe` (and optional creation time) matches `expected_exe` before
+/// terminating an orphaned kernel process.
 pub(crate) fn terminate_verified_orphan(
     pid: u32,
     expected_exe: &str,
-    _expected_creation_time: Option<u64>,
+    expected_creation_time: Option<u64>,
 ) -> bool {
     let Ok(raw_pid) = i32::try_from(pid) else {
         return false;
@@ -108,6 +195,11 @@ pub(crate) fn terminate_verified_orphan(
     }
     #[cfg(target_os = "linux")]
     {
+        if let Some(expected_ts) = expected_creation_time
+            && current_process_creation_time(pid) != Some(expected_ts)
+        {
+            return false;
+        }
         let proc_exe = format!("/proc/{pid}/exe");
         let Ok(actual) = std::fs::read_link(&proc_exe) else {
             return false;
@@ -124,7 +216,9 @@ pub(crate) fn terminate_verified_orphan(
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = expected_exe;
+    {
+        let _ = (expected_exe, expected_creation_time);
+    }
 
     // SAFETY: Send SIGTERM then SIGKILL after bounded wait.
     unsafe {

@@ -1,5 +1,7 @@
-//! Windows sleep/wake (`WM_POWERBROADCAST`), session-end (`WM_QUERYENDSESSION` / `WM_ENDSESSION`),
-//! and network interface change (`NotifyIpInterfaceChange`) listener.
+//! Windows sleep/wake (`WM_POWERBROADCAST` + `RegisterSuspendResumeNotification` for S0ix Modern
+//! Standby), session-end (`WM_QUERYENDSESSION` / `WM_ENDSESSION` with bounded
+//! `ShutdownBlockReasonCreate` wait), and trailing-edge debounced network interface change
+//! (`NotifyIpInterfaceChange`) listener.
 //!
 //! Uses a hidden top-level overlapped window (NOT `HWND_MESSAGE`) because Windows does not deliver
 //! system broadcast messages such as `WM_POWERBROADCAST` or `WM_QUERYENDSESSION` to message-only
@@ -8,21 +10,26 @@
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, NO_ERROR, WPARAM};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
+    CancelMibChangeNotify2, ConvertInterfaceLuidToAlias, GetIfEntry2, MIB_IF_ROW2,
+    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Power::{
+    HPOWERNOTIFY, RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+};
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-    WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, MSG, PBT_APMSUSPEND, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::{OsEvent, OsEventBus, SysError};
@@ -30,20 +37,38 @@ use crate::{OsEvent, OsEventBus, SysError};
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const WAKE_DEBOUNCE: Duration = Duration::from_millis(1_000);
-const NET_CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Trailing-edge debounce delay after the last `NotifyIpInterfaceChange` callback so DHCP/DNS
+/// assignment settles before Verve checks proxy/kernel health.
+const NET_CHANGE_TRAILING_DEBOUNCE: Duration = Duration::from_millis(800);
 const SESSION_END_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Hard upper bound to wait inside `WM_ENDSESSION` for WinINET system proxy restoration.
+const SESSION_END_ACK_WAIT: Duration = Duration::from_secs(2);
+const SHUTDOWN_BLOCK_REASON: &str = "Restoring Windows system proxy settings";
 
 const POWER_NET_WINDOW_CLASS: &str = "VervePowerNetMonitorWindow";
 static REGISTER_CLASS: Once = Once::new();
 
+#[derive(Default)]
+struct NetDebounceState {
+    deadline: Option<Instant>,
+    stopped: bool,
+}
+
 struct ListenerContext {
     bus: OsEventBus,
     last_wake: Mutex<Option<Instant>>,
-    last_net_change: Mutex<Option<Instant>>,
     last_session_end: Mutex<Option<Instant>>,
+    net_debounce: Arc<(Mutex<NetDebounceState>, Condvar)>,
 }
 
 impl ListenerContext {
+    fn emit_suspend(&self) {
+        // Clear wake debounce so an immediate wake after suspend always emits `OsEvent::WakeUp`.
+        *self.last_wake.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        tracing::debug!("Windows power suspend (PBT_APMSUSPEND) received");
+        self.bus.emit_suspend();
+    }
+
     fn emit_wake(&self) {
         let now = Instant::now();
         let mut guard = self.last_wake.lock().unwrap_or_else(|p| p.into_inner());
@@ -55,32 +80,55 @@ impl ListenerContext {
         self.bus.emit(OsEvent::WakeUp);
     }
 
-    fn emit_network_changed(&self) {
-        let now = Instant::now();
-        let mut guard = self
-            .last_net_change
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.is_some_and(|prev| now.duration_since(prev) < NET_CHANGE_DEBOUNCE) {
+    /// Schedules a trailing-edge debounced `OsEvent::NetworkChanged` emission.
+    fn schedule_network_changed(&self) {
+        let (lock, cv) = &*self.net_debounce;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if state.stopped {
             return;
         }
-        *guard = Some(now);
-        drop(guard);
-        self.bus.emit(OsEvent::NetworkChanged);
+        state.deadline = Some(Instant::now() + NET_CHANGE_TRAILING_DEBOUNCE);
+        cv.notify_one();
     }
 
-    fn emit_session_ending(&self) {
+    /// Handles confirmed session end (`WM_ENDSESSION` with `wparam != 0`), emitting
+    /// `OsEvent::SessionEnding` and waiting briefly (with `ShutdownBlockReasonCreate`) so WinINET
+    /// proxy restoration completes before Windows terminates the process.
+    fn handle_confirmed_session_ending(&self, hwnd: HWND) {
         let now = Instant::now();
-        let mut guard = self
-            .last_session_end
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.is_some_and(|prev| now.duration_since(prev) < SESSION_END_DEBOUNCE) {
+        {
+            let mut guard = self
+                .last_session_end
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.is_some_and(|prev| now.duration_since(prev) < SESSION_END_DEBOUNCE) {
+                return;
+            }
+            *guard = Some(now);
+        }
+
+        self.bus.reset_session_end_ack();
+        let receivers = self.bus.emit(OsEvent::SessionEnding);
+        if receivers == 0 {
             return;
         }
-        *guard = Some(now);
-        drop(guard);
-        self.bus.emit(OsEvent::SessionEnding);
+
+        let reason = wide_null(SHUTDOWN_BLOCK_REASON);
+        // SAFETY: `hwnd` is our valid top-level monitor window and `reason` is NUL-terminated UTF-16.
+        let blocked = unsafe { ShutdownBlockReasonCreate(hwnd, reason.as_ptr()) } != 0;
+        let acked = self.bus.wait_for_session_end_ack(SESSION_END_ACK_WAIT);
+        if !acked {
+            tracing::debug!(
+                timeout_ms = SESSION_END_ACK_WAIT.as_millis(),
+                "WM_ENDSESSION wait elapsed before session-end ack; releasing Windows shutdown"
+            );
+        }
+        if blocked {
+            // SAFETY: Matches a successful `ShutdownBlockReasonCreate(hwnd, ...)` above.
+            unsafe {
+                ShutdownBlockReasonDestroy(hwnd);
+            }
+        }
     }
 }
 
@@ -89,6 +137,63 @@ fn wide_null(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Returns `true` when `alias` or `description` identifies Verve's own Wintun / Mihomo TUN adapter
+/// so toggling TUN does not trigger false `NetworkChanged` storms.
+fn is_self_tun_interface(alias: &str, description: &str) -> bool {
+    let alias_lc = alias.trim().to_ascii_lowercase();
+    let desc_lc = description.trim().to_ascii_lowercase();
+    if desc_lc.contains("wintun") {
+        return true;
+    }
+    matches!(
+        alias_lc.as_str(),
+        "meta" | "verve" | "verve-tun" | "mihomo" | "clash" | "clash-verge" | "utun" | "wintun"
+    ) || alias_lc.starts_with("verve-")
+        || alias_lc.starts_with("mihomo")
+        || alias_lc.starts_with("wintun")
+}
+
+/// Inspects an IP interface notification row to determine whether the event originates from a
+/// Wintun / Mihomo virtual TUN adapter.
+///
+/// SAFETY: `row` must be null or point to a valid `MIB_IPINTERFACE_ROW` supplied by Win32.
+unsafe fn is_self_tun_notification(row: *const MIB_IPINTERFACE_ROW) -> bool {
+    if row.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees `row` is valid.
+    let luid = unsafe { (*row).InterfaceLuid };
+
+    // SAFETY: `MIB_IF_ROW2` is a plain Win32 POD struct; zero-initializing before setting
+    // `InterfaceLuid` is required by `GetIfEntry2`.
+    let mut if_row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+    if_row.InterfaceLuid = luid;
+    // SAFETY: `if_row` is initialized with `InterfaceLuid`.
+    if unsafe { GetIfEntry2(&raw mut if_row) } == NO_ERROR {
+        let alias = utf16_slice_to_string(&if_row.Alias);
+        let desc = utf16_slice_to_string(&if_row.Description);
+        return is_self_tun_interface(&alias, &desc);
+    }
+
+    // Fallback when interface was just removed and `GetIfEntry2` no longer resolves it.
+    let mut alias_buf = [0u16; 257];
+    // SAFETY: `luid` is valid and `alias_buf` holds its declared length in UTF-16 code units.
+    if unsafe {
+        ConvertInterfaceLuidToAlias(&raw const luid, alias_buf.as_mut_ptr(), alias_buf.len())
+    } == NO_ERROR
+    {
+        let alias = utf16_slice_to_string(&alias_buf);
+        return is_self_tun_interface(&alias, "");
+    }
+
+    false
 }
 
 /// Helper reading the `ListenerContext` pointer stored in `GWLP_USERDATA`.
@@ -110,23 +215,29 @@ unsafe extern "system" fn power_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_POWERBROADCAST => {
-            if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+            if wparam == PBT_APMSUSPEND as usize {
+                // SAFETY: `GWLP_USERDATA` holds a valid `*const ListenerContext` while the window lives.
+                unsafe { with_listener_context(hwnd, ListenerContext::emit_suspend) };
+            } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
                 // SAFETY: `GWLP_USERDATA` holds a valid `*const ListenerContext` while the window lives.
                 unsafe { with_listener_context(hwnd, ListenerContext::emit_wake) };
             }
             1
         }
         WM_QUERYENDSESSION => {
-            // Signal session ending so Verve can restore OS proxy settings promptly,
-            // and return TRUE (`1`) so Windows shutdown/logoff is never blocked.
-            // SAFETY: `GWLP_USERDATA` holds a valid `*const ListenerContext` while the window lives.
-            unsafe { with_listener_context(hwnd, ListenerContext::emit_session_ending) };
+            // Only acknowledge readiness (`TRUE = 1`). Do NOT emit `OsEvent::SessionEnding` or
+            // stop the kernel here: if the user or another application cancels shutdown, Verve
+            // must remain running undisturbed.
             1
         }
         WM_ENDSESSION => {
             if wparam != 0 {
+                // Session end is confirmed. Emit `OsEvent::SessionEnding` and block briefly (<=2s)
+                // with `ShutdownBlockReasonCreate` so WinINET proxy restoration finishes cleanly.
                 // SAFETY: `GWLP_USERDATA` holds a valid `*const ListenerContext` while the window lives.
-                unsafe { with_listener_context(hwnd, ListenerContext::emit_session_ending) };
+                unsafe {
+                    with_listener_context(hwnd, |ctx| ctx.handle_confirmed_session_ending(hwnd));
+                };
             }
             0
         }
@@ -146,16 +257,58 @@ unsafe extern "system" fn power_wnd_proc(
 
 unsafe extern "system" fn ip_interface_change_callback(
     caller_context: *const c_void,
-    _row: *const MIB_IPINTERFACE_ROW,
+    row: *const MIB_IPINTERFACE_ROW,
     _notification_type: MIB_NOTIFICATION_TYPE,
 ) {
     if caller_context.is_null() {
         return;
     }
+    // SAFETY: `row` is provided by Win32 for the duration of the callback.
+    if unsafe { is_self_tun_notification(row) } {
+        tracing::trace!("ignoring NotifyIpInterfaceChange for Wintun/Mihomo virtual adapter");
+        return;
+    }
     // SAFETY: `caller_context` is an `Arc<ListenerContext>` pointer kept alive until after
     // `CancelMibChangeNotify2` completes on shutdown.
     let ctx = unsafe { &*(caller_context.cast::<ListenerContext>()) };
-    ctx.emit_network_changed();
+    ctx.schedule_network_changed();
+}
+
+fn spawn_net_debounce_thread(
+    bus: OsEventBus,
+    debounce: Arc<(Mutex<NetDebounceState>, Condvar)>,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("verve-net-debounce-win32".into())
+        .spawn(move || {
+            let (lock, cv) = &*debounce;
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if state.stopped {
+                    break;
+                }
+                match state.deadline {
+                    None => {
+                        state = cv.wait(state).unwrap_or_else(|p| p.into_inner());
+                    }
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            state.deadline = None;
+                            drop(state);
+                            bus.emit(OsEvent::NetworkChanged);
+                            state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        } else {
+                            let wait_dur = deadline.saturating_duration_since(now);
+                            let (next, _) = cv
+                                .wait_timeout(state, wait_dur)
+                                .unwrap_or_else(|p| p.into_inner());
+                            state = next;
+                        }
+                    }
+                }
+            }
+        })
 }
 
 pub(crate) struct PlatformPowerNetMonitor {
@@ -210,11 +363,26 @@ impl PlatformPowerNetMonitor {
                     return;
                 }
 
+                let net_debounce = Arc::new((Mutex::new(NetDebounceState::default()), Condvar::new()));
+                let debounce_worker = match spawn_net_debounce_thread(
+                    bus.clone(),
+                    Arc::clone(&net_debounce),
+                ) {
+                    Ok(handle) => Some(handle),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to spawn network debounce thread; network-change events disabled"
+                        );
+                        None
+                    }
+                };
+
                 let ctx = Arc::new(ListenerContext {
                     bus,
                     last_wake: Mutex::new(None),
-                    last_net_change: Mutex::new(None),
                     last_session_end: Mutex::new(None),
+                    net_debounce: Arc::clone(&net_debounce),
                 });
                 let ctx_ptr = Arc::as_ptr(&ctx);
 
@@ -224,24 +392,39 @@ impl PlatformPowerNetMonitor {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
                 }
 
-                let mut notify_handle: HANDLE = std::ptr::null_mut();
-                // SAFETY: Registers an OS IP interface change callback; we cancel it before
-                // dropping `ctx` so the callback can never observe a dangling pointer.
-                let notify_status = unsafe {
-                    NotifyIpInterfaceChange(
-                        AF_UNSPEC,
-                        Some(ip_interface_change_callback),
-                        ctx_ptr.cast(),
-                        false,
-                        &raw mut notify_handle,
-                    )
+                // Register for Modern Standby (S0ix) suspend/resume notifications in addition to
+                // legacy S3 `WM_POWERBROADCAST` broadcasts.
+                // SAFETY: `hwnd` is a valid top-level window handle owned by this thread.
+                let power_notify: HPOWERNOTIFY = unsafe {
+                    RegisterSuspendResumeNotification(hwnd as HANDLE, DEVICE_NOTIFY_WINDOW_HANDLE)
                 };
-                if notify_status != NO_ERROR {
+                if power_notify == 0 {
                     tracing::warn!(
-                        error_code = notify_status,
-                        "NotifyIpInterfaceChange failed; network-change events disabled"
+                        error = %std::io::Error::last_os_error(),
+                        "RegisterSuspendResumeNotification failed; falling back to legacy WM_POWERBROADCAST"
                     );
-                    notify_handle = std::ptr::null_mut();
+                }
+
+                let mut notify_handle: HANDLE = std::ptr::null_mut();
+                if debounce_worker.is_some() {
+                    // SAFETY: Registers an OS IP interface change callback; we cancel it before
+                    // dropping `ctx` so the callback can never observe a dangling pointer.
+                    let notify_status = unsafe {
+                        NotifyIpInterfaceChange(
+                            AF_UNSPEC,
+                            Some(ip_interface_change_callback),
+                            ctx_ptr.cast(),
+                            false,
+                            &raw mut notify_handle,
+                        )
+                    };
+                    if notify_status != NO_ERROR {
+                        tracing::warn!(
+                            error_code = notify_status,
+                            "NotifyIpInterfaceChange failed; network-change events disabled"
+                        );
+                        notify_handle = std::ptr::null_mut();
+                    }
                 }
 
                 active_worker.store(true, Ordering::SeqCst);
@@ -261,6 +444,22 @@ impl PlatformPowerNetMonitor {
                     unsafe {
                         CancelMibChangeNotify2(notify_handle);
                     }
+                }
+                if power_notify != 0 {
+                    // SAFETY: Matches `RegisterSuspendResumeNotification` above.
+                    unsafe {
+                        UnregisterSuspendResumeNotification(power_notify);
+                    }
+                }
+                {
+                    let (lock, cv) = &*net_debounce;
+                    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    state.stopped = true;
+                    state.deadline = None;
+                    cv.notify_all();
+                }
+                if let Some(handle) = debounce_worker {
+                    let _ = handle.join();
                 }
                 // SAFETY: Clear `GWLP_USERDATA` and destroy `hwnd` before dropping `ctx` in case
                 // `GetMessageW` exited via `-1` or an external `WM_QUIT` rather than `WM_CLOSE`.
@@ -314,20 +513,44 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn self_tun_interface_filter_matches_wintun_and_mihomo_but_keeps_physical_adapters() {
+        assert!(is_self_tun_interface("Meta", "Wintun Userspace Tunnel"));
+        assert!(is_self_tun_interface("Verve", ""));
+        assert!(is_self_tun_interface("verve-tun", "Virtual Adapter"));
+        assert!(is_self_tun_interface(
+            "Ethernet 4",
+            "Wintun Userspace Tunnel"
+        ));
+        assert!(!is_self_tun_interface("Wi-Fi", "Intel(R) Wi-Fi 6E AX211"));
+        assert!(!is_self_tun_interface(
+            "Ethernet",
+            "Realtek PCIe GbE Family Controller"
+        ));
+        assert!(!is_self_tun_interface("Tailscale", "Tailscale Tunnel"));
+    }
+
     #[tokio::test]
-    async fn synthetic_power_broadcast_emits_wakeup_event_with_debounce() {
+    async fn synthetic_power_broadcast_emits_suspend_and_wakeup_with_debounce() {
         let bus = OsEventBus::default();
         let mut rx = bus.subscribe();
+        let mut suspend_rx = bus.subscribe_suspend();
         let mut monitor = PlatformPowerNetMonitor::start(bus).expect("start monitor");
         assert!(monitor.is_active());
 
         let hwnd = monitor.hwnd_raw as HWND;
         // SAFETY: Posting synthetic WM_POWERBROADCAST to our own test hidden top-level window.
         unsafe {
+            PostMessageW(hwnd, WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0);
             PostMessageW(hwnd, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
             // Second immediate broadcast should be debounced.
             PostMessageW(hwnd, WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, 0);
         }
+
+        tokio::time::timeout(Duration::from_secs(2), suspend_rx.recv())
+            .await
+            .expect("suspend notification should arrive")
+            .expect("suspend channel stays open");
 
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -347,32 +570,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn synthetic_query_end_session_returns_true_and_emits_session_ending() {
+    async fn query_end_session_does_not_emit_and_end_session_waits_for_ack() {
         let bus = OsEventBus::default();
         let mut rx = bus.subscribe();
-        let mut monitor = PlatformPowerNetMonitor::start(bus).expect("start monitor");
-        let hwnd = monitor.hwnd_raw as HWND;
+        let mut monitor = PlatformPowerNetMonitor::start(bus.clone()).expect("start monitor");
+        let hwnd_raw = monitor.hwnd_raw;
 
-        // SAFETY: Sending synthetic WM_QUERYENDSESSION to our own test hidden window.
-        let reply = unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) };
+        // 1. WM_QUERYENDSESSION returns TRUE (1) WITHOUT emitting SessionEnding, so a cancelled
+        //    Windows shutdown never kills Verve.
+        let reply = unsafe { SendMessageW(hwnd_raw as HWND, WM_QUERYENDSESSION, 0, 0) };
         assert_eq!(reply, 1, "WM_QUERYENDSESSION must return TRUE (1)");
-
-        // Subsequent WM_ENDSESSION(TRUE) within debounce window should not duplicate.
-        let end_reply = unsafe { SendMessageW(hwnd, WM_ENDSESSION, 1, 0) };
-        assert_eq!(end_reply, 0);
-
-        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
-            .await
-            .expect("SessionEnding event should arrive")
-            .expect("channel stays open");
-        assert_eq!(ev, OsEvent::SessionEnding);
-
         assert!(
-            tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
                 .await
                 .is_err(),
-            "back-to-back WM_QUERYENDSESSION + WM_ENDSESSION should be debounced"
+            "WM_QUERYENDSESSION must not emit SessionEnding"
         );
+
+        // 2. WM_ENDSESSION(FALSE) (cancelled shutdown) must also not emit SessionEnding.
+        let cancelled = unsafe { SendMessageW(hwnd_raw as HWND, WM_ENDSESSION, 0, 0) };
+        assert_eq!(cancelled, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err(),
+            "WM_ENDSESSION(FALSE) must not emit SessionEnding"
+        );
+
+        // 3. WM_ENDSESSION(TRUE) emits SessionEnding and unblocks promptly once acknowledged.
+        let ack_bus = bus.clone();
+        let recv_task = tokio::spawn(async move {
+            let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("SessionEnding should arrive")
+                .expect("channel stays open");
+            assert_eq!(ev, OsEvent::SessionEnding);
+            ack_bus.notify_session_end_complete();
+        });
+
+        let started = Instant::now();
+        let end_reply = tokio::task::spawn_blocking(move || unsafe {
+            SendMessageW(hwnd_raw as HWND, WM_ENDSESSION, 1, 0)
+        })
+        .await
+        .expect("SendMessageW task");
+        assert_eq!(end_reply, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "WM_ENDSESSION should unblock promptly once acked, took {:?}",
+            started.elapsed()
+        );
+        recv_task.await.unwrap();
 
         monitor.shutdown();
     }

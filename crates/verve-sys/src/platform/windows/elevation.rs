@@ -6,10 +6,13 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
@@ -32,6 +35,38 @@ impl Drop for HandleGuard {
         if !self.0.is_null() {
             // SAFETY: `self.0` is an owned Win32 handle.
             unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// RAII COM apartment initializer required by `ShellExecuteExW` when invoked from worker threads
+/// (for example Tokio `spawn_blocking` threads).
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    fn init_sta() -> Self {
+        // SAFETY: Initializing COM on the current thread with apartment-threaded + no-OLE1DDE flags.
+        // Only uninitialize when `CoInitializeEx` returns `S_OK` or `S_FALSE` (never on
+        // `RPC_E_CHANGED_MODE` or failure).
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Balances a successful `CoInitializeEx` (`S_OK` / `S_FALSE`) on this thread.
+            unsafe { CoUninitialize() };
         }
     }
 }
@@ -102,6 +137,7 @@ pub(crate) fn run_elevated(
     };
     sei.nShow = SW_HIDE;
 
+    let _com = ComInitGuard::init_sta();
     // SAFETY: `sei` and all referenced wide buffers remain valid for the duration of the call.
     let ok = unsafe { ShellExecuteExW(&raw mut sei) };
     if ok == 0 {

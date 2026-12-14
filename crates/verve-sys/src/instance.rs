@@ -68,7 +68,17 @@ pub fn default_activation_endpoint(app_id: &str) -> String {
     crate::platform::instance::default_activation_endpoint(app_id)
 }
 
-/// Extracts the first `clash://` or `clash-verge://` deep-link URL from CLI arguments, if present.
+/// Supported deep-link URI schemes forwarded from secondary launches.
+const DEEP_LINK_SCHEMES: &[&str] = &[
+    "clash://",
+    "clash-verge://",
+    "mihomo://",
+    "clashmeta://",
+    "verve://",
+];
+
+/// Extracts the first supported deep-link URL (`clash://`, `clash-verge://`, `mihomo://`,
+/// `clashmeta://`, or `verve://`) from CLI arguments, if present.
 pub fn extract_deep_link_from_args<I, S>(args: I) -> Option<String>
 where
     I: IntoIterator<Item = S>,
@@ -77,7 +87,9 @@ where
     args.into_iter().skip(1).find_map(|arg| {
         let trimmed = arg.as_ref().trim();
         let lower = trimmed.to_ascii_lowercase();
-        if (lower.starts_with("clash://") || lower.starts_with("clash-verge://"))
+        if DEEP_LINK_SCHEMES
+            .iter()
+            .any(|scheme| lower.starts_with(scheme))
             && !trimmed.chars().any(char::is_control)
         {
             Some(trimmed.to_owned())
@@ -223,6 +235,18 @@ mod tests {
         assert_eq!(
             extract_deep_link_from_args(["verve", "CLASH-VERGE://install-config?url=foo"]),
             Some("CLASH-VERGE://install-config?url=foo".into())
+        );
+        assert_eq!(
+            extract_deep_link_from_args(["verve", "mihomo://install-config?url=foo"]),
+            Some("mihomo://install-config?url=foo".into())
+        );
+        assert_eq!(
+            extract_deep_link_from_args(["verve", "clashmeta://install-config?url=foo"]),
+            Some("clashmeta://install-config?url=foo".into())
+        );
+        assert_eq!(
+            extract_deep_link_from_args(["verve", "verve://install-config?url=foo"]),
+            Some("verve://install-config?url=foo".into())
         );
         assert_eq!(
             extract_deep_link_from_args(["verve", "https://example.com"]),

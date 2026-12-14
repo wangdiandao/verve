@@ -37,8 +37,9 @@ pub use elevation::{
 };
 pub use events::{DEFAULT_EVENT_BUS_CAPACITY, OsEvent, OsEventBus};
 pub use hotkey::{
-    GlobalHotkeyManager, HotkeyAction, HotkeyKey, HotkeyModifiers, HotkeyParseError,
-    HotkeyRegistrationError, HotkeyRegistrationFailureKind, HotkeySpec, HotkeySyncReport,
+    GlobalHotkeyManager, HotkeyAction, HotkeyConflictWarning, HotkeyKey, HotkeyModifiers,
+    HotkeyParseError, HotkeyRegistrationError, HotkeyRegistrationFailureKind, HotkeySpec,
+    HotkeySyncReport,
 };
 pub use identity::current_user_id;
 #[cfg(windows)]
@@ -57,9 +58,10 @@ pub use shell_open::{
 };
 pub use sysproxy::{
     InMemorySystemProxyBackend, OsSystemProxyBackend, ParsedProxyServer, ResolvedBypass,
-    SystemProxyBackend, SystemProxyManager, SystemProxySnapshot, SystemProxyState, TakeoverMarker,
-    default_sysproxy_bypass, effective_sysproxy_bypass, format_proxy_server, join_bypass_list,
-    normalize_bypass_entries, parse_proxy_server, resolve_sysproxy_bypass,
+    SystemProxyBackend, SystemProxyConnectionState, SystemProxyManager, SystemProxySnapshot,
+    SystemProxyState, TakeoverMarker, WINDOWS_MAX_BYPASS_CHARS, default_sysproxy_bypass,
+    effective_sysproxy_bypass, format_proxy_server, join_bypass_list, normalize_bypass_entries,
+    parse_proxy_server, resolve_sysproxy_bypass,
 };
 #[cfg(target_os = "linux")]
 pub use tray::LinuxKsniTray;
@@ -69,7 +71,7 @@ pub use tray::{
     HeadlessTrayBackend, TrayAction, TrayBackend, TrayDynamicMenu, TrayIconState, TrayMenuLabels,
     TrayMenuState, TrayMoreItem, TrayOutboundGroup, TrayOutboundNodeItem, TrayProfileItem,
     TrayRichAction, create_platform_tray, create_platform_tray_with_rich_actions,
-    render_tray_icon_rgba,
+    render_tray_icon_rgba, render_tray_template_icon_rgba,
 };
 
 /// Errors returned by OS integration adapters.

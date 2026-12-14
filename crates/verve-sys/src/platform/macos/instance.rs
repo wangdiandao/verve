@@ -1,4 +1,5 @@
-//! macOS Unix Domain Socket single-instance activation listener and notifier.
+//! macOS Unix Domain Socket single-instance activation listener and notifier (restrictive
+//! pre-bind `umask(0o077)` and startup-race retries).
 
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -10,6 +11,25 @@ use tokio::task::JoinHandle;
 
 use crate::instance::{format_activation_payload, read_and_dispatch_activation, sanitize_slug};
 use crate::{OsEventBus, SysError};
+
+struct UmaskGuard(libc::mode_t);
+
+impl UmaskGuard {
+    fn restrict() -> Self {
+        // SAFETY: `umask` is always safe to call and returns the previous process umask.
+        let prev = unsafe { libc::umask(0o077) };
+        Self(prev)
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restoring the previous process umask saved in `restrict()`.
+        unsafe {
+            libc::umask(self.0);
+        }
+    }
+}
 
 pub(crate) fn platform_lock_id(app_id: &str) -> String {
     let path = std::path::Path::new(app_id);
@@ -37,8 +57,11 @@ pub(crate) fn start_listener(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, SysError> {
     let path = std::path::Path::new(&endpoint);
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.exists()
+    {
         std::fs::create_dir_all(parent)?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -46,7 +69,10 @@ pub(crate) fn start_listener(
         Err(err) => return Err(SysError::Io(err)),
     }
 
-    let listener = UnixListener::bind(path)?;
+    let listener = {
+        let _umask = UmaskGuard::restrict();
+        UnixListener::bind(path)?
+    };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
 
     Ok(tokio::spawn(async move {
@@ -81,7 +107,22 @@ pub(crate) async fn notify_primary_instance(
     deep_link_url: Option<&str>,
 ) -> Result<(), SysError> {
     let payload = format_activation_payload(deep_link_url);
-    let mut stream = UnixStream::connect(endpoint).await?;
+    let mut attempts = 0u8;
+    let mut stream = loop {
+        match UnixStream::connect(endpoint).await {
+            Ok(stream) => break stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) && attempts < 20 =>
+            {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(err) => return Err(SysError::Io(err)),
+        }
+    };
     let _ = stream.write_all(payload.as_bytes()).await;
     let _ = stream.flush().await;
     Ok(())

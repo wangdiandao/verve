@@ -304,6 +304,54 @@ pub fn render_tray_icon_rgba(state: TrayIconState, size: u32) -> Vec<u8> {
     rgba
 }
 
+/// Renders a monochrome alpha-mask template icon (transparent background with opaque `V` glyph
+/// and apex dot) suitable for macOS `NSImage.isTemplate = true` so the menu bar automatically
+/// adapts the icon to Light and Dark appearances.
+pub fn render_tray_template_icon_rgba(size: u32) -> Vec<u8> {
+    if size == 0 {
+        return Vec::new();
+    }
+
+    let s = size as f32;
+    let dim = size as usize;
+    let mut rgba = vec![0u8; dim * dim * 4];
+
+    // Slightly bolder stroke so the silhouette stays crisp in macOS menu bar at 1x/2x Retina.
+    let stroke_radius = s * (16.0 / 256.0);
+    let (left, right, bottom) = (
+        (s * (46.0 / 256.0), s * (62.0 / 256.0)),
+        (s * (210.0 / 256.0), s * (62.0 / 256.0)),
+        (s * 0.5, s * (206.0 / 256.0)),
+    );
+    let dot_center = (s * 0.5, s * (76.0 / 256.0));
+    let dot_radius = s * (25.0 / 256.0);
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let stroke_sd = segment_distance((px, py), left, bottom).min(segment_distance(
+                (px, py),
+                right,
+                bottom,
+            )) - stroke_radius;
+            let dot_sd = point_distance((px, py), dot_center) - dot_radius;
+            let alpha = (0.5 - stroke_sd.min(dot_sd)).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let idx = ((y as usize) * dim + (x as usize)) * 4;
+            // Pure black RGB + anti-aliased alpha: macOS template rendering uses alpha only.
+            rgba[idx] = 0;
+            rgba[idx + 1] = 0;
+            rgba[idx + 2] = 0;
+            rgba[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+
+    rgba
+}
+
 fn point_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (a.0 - b.0, a.1 - b.1);
     (dx * dx + dy * dy).sqrt()
