@@ -24,18 +24,20 @@ use verve_compiler::CompilerPipeline;
 use verve_config::{
     ConfigManager, LocalMachineConfig, ProfileEntry, SchemaDomain, StateStore, SyncableConfig,
 };
-use verve_kernel::{KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, TelemetryKind};
+use verve_kernel::{
+    KernelSupervisor, LogLevel, ProviderKind, ProxyKernel, ProxyMode, TelemetryKind,
+};
 use verve_sync::{BackupMeta, DynBackupBackend};
 use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, SystemProxyManager};
 
-use crate::commands::{AppCommand, BatchRefreshResult, CommandBus};
+use crate::commands::{AppCommand, BatchRefreshResult, CommandBus, ServiceControlAction};
 use crate::error::CoreError;
 use crate::exit_ip::{ExitIpLookup, ReqwestExitIpLookup};
 use crate::geo::{GeoDataDownloader, GeoDataState};
 use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend, ServiceErrorKind};
 use crate::snapshot::{
-    AppSnapshot, KernelRecoveryState, ProfilesSlice, RuntimeSlice, ServiceStatus, SettingsSlice,
-    SnapshotStore,
+    AppSnapshot, KernelRecoveryState, KernelTransitionState, ProfilesSlice, RuntimeSlice,
+    ServiceBusyAction, ServiceStatus, SettingsSlice, SnapshotStore,
 };
 use crate::subscription::{
     FetchedSubscriptionDetails, ReqwestSubscriptionFetcher, SubscriptionFetcher,
@@ -48,7 +50,8 @@ use crate::updater::{
 };
 
 pub use builder::{
-    CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
+    CoordinatorConfig, CoordinatorHandle, DEFAULT_SHUTDOWN_TIMEOUT, MihomoCoordinatorBuilder,
+    resolve_default_mihomo_kernel,
 };
 
 use builder::{
@@ -92,11 +95,12 @@ pub(super) enum InternalEvent {
     },
     RefreshProfile {
         profile_id: String,
+        generation: u64,
         result: Result<FetchedSubscriptionDetails, CoreError>,
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
     },
     BatchRefresh {
-        results: Vec<(String, Result<FetchedSubscriptionDetails, CoreError>)>,
+        results: Vec<(String, u64, Result<FetchedSubscriptionDetails, CoreError>)>,
         reply: Option<oneshot::Sender<Result<BatchRefreshResult, CoreError>>>,
     },
     /// A latency test batch resolved its targets; they are now in flight.
@@ -110,12 +114,19 @@ pub(super) enum InternalEvent {
         measured: Vec<(String, Option<u16>)>,
     },
     DelayFinished(Box<proxies::DelayFinished>),
+    ProviderOperationCompleted {
+        kind: ProviderKind,
+        action: &'static str,
+        result: Result<(), CoreError>,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     ServiceProbe {
         epoch: u64,
         probe: ServiceProbeResult,
     },
     ServiceActionCompleted {
         epoch: u64,
+        action: ServiceControlAction,
         result: Result<ServiceStatus, CoreError>,
         probe: Option<ServiceProbeResult>,
         /// `true` for install/repair/uninstall completions that end service maintenance.
@@ -128,6 +139,10 @@ pub(super) enum InternalEvent {
     WebDavBackup {
         result: Result<BackupMeta, CoreError>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
+    },
+    WebDavRestored {
+        result: Result<Box<SyncableConfig>, CoreError>,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
     UpdateChecked {
         automatic: bool,
@@ -202,6 +217,13 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) log_stream_level: LogLevel,
     /// Latency test batches still in flight.
     pub(super) delay_tests: proxies::DelayTests,
+    /// Remote profile IDs currently being refreshed mapped to their monotonic generation.
+    pub(super) in_flight_profile_refreshes: BTreeMap<String, u64>,
+    pub(super) next_profile_refresh_gen: u64,
+    /// Single-flight guard for WebDAV backup uploads.
+    pub(super) webdav_backup_in_flight: bool,
+    /// Single-flight guard for GitHub update checks.
+    pub(super) update_check_in_flight: bool,
     pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
     pub(super) shutdown_token: CancellationToken,
     pub(super) config: CoordinatorConfig,
@@ -328,6 +350,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 revision: 0,
                 proxy_mode: parse_proxy_mode(&syncable.proxy_mode),
                 kernel_running: initial_running,
+                kernel_transition: KernelTransitionState::Idle,
                 kernel_pid: supervisor.pid(),
                 kernel_version: None,
                 kernel_started_at_unix_secs: None,
@@ -336,9 +359,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 mixed_port: syncable.mixed_port,
                 system_proxy_enabled: false,
                 tun_enabled: initial_running && syncable.tun_enabled,
+                tun_verifying: false,
                 sysproxy_bypass_dropped: network::dropped_custom_bypass(&syncable),
                 control_endpoint: Some(config.control_endpoint.clone()),
                 service_status: ServiceStatus::Unknown,
+                service_busy: None,
                 service_version: None,
                 service_needs_repair: false,
                 service_error_kind: None,
@@ -351,6 +376,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 kernel_recovery: KernelRecoveryState::Idle,
                 sysproxy_guard_paused: false,
                 geo_data: GeoDataState::Idle,
+                webdav_backing_up: false,
                 running_previous_revision: None,
                 kernel_fault: None,
                 tun_fault: None,
@@ -395,6 +421,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let bus = CommandBus::new(tx);
 
+        let shutdown_token = CancellationToken::new();
+        let delay_tests = proxies::DelayTests::new(shutdown_token.clone());
         let mut coordinator = Self {
             config_manager,
             state_store,
@@ -439,9 +467,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             geo_download_in_flight: false,
             deferred_starts: Vec::new(),
             log_stream_level,
-            delay_tests: proxies::DelayTests::default(),
+            delay_tests,
+            in_flight_profile_refreshes: BTreeMap::new(),
+            next_profile_refresh_gen: 1,
+            webdav_backup_in_flight: false,
+            update_check_in_flight: false,
             internal_tx,
-            shutdown_token: CancellationToken::new(),
+            shutdown_token,
             config,
         };
 
@@ -624,10 +656,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             InternalEvent::RefreshProfile {
                 profile_id,
+                generation,
                 result,
                 reply,
             } => {
-                let res = self.commit_refreshed_profile(&profile_id, result).await;
+                let res = self
+                    .commit_refreshed_profile(&profile_id, generation, result)
+                    .await;
                 send_reply("refresh_profile", reply, res);
             }
             InternalEvent::BatchRefresh { results, reply } => {
@@ -642,6 +677,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             InternalEvent::DelayFinished(finished) => {
                 self.finish_delay_batch(*finished);
+            }
+            InternalEvent::ProviderOperationCompleted {
+                kind,
+                action,
+                result,
+                reply,
+            } => {
+                let final_res = self.finish_provider_operation(kind, action, result).await;
+                send_reply(action, reply, final_res);
             }
             InternalEvent::ServiceProbe { epoch, probe } => {
                 if epoch != self.service_probe_epoch {
@@ -676,6 +720,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             InternalEvent::ServiceActionCompleted {
                 epoch,
+                action,
                 result,
                 probe,
                 ends_maintenance,
@@ -684,31 +729,51 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let service_healthy = matches!(result, Ok(ServiceStatus::Available { .. }))
                     && probe.as_ref().is_none_or(|p| !p.needs_repair);
                 let probe_is_fresh = epoch == self.service_probe_epoch;
-                if let Some(probe) = probe {
-                    if probe_is_fresh {
-                        self.snapshots.publish_runtime(|runtime| {
-                            probe.apply_to_runtime(runtime);
-                        });
-                    } else {
-                        tracing::debug!(
-                            epoch,
-                            current_epoch = self.service_probe_epoch,
-                            ends_maintenance,
-                            "skipping stale service action probe snapshot update"
-                        );
+                self.snapshots.publish_runtime(|runtime| {
+                    if ends_maintenance || runtime.service_busy == Some(ServiceBusyAction::Checking)
+                    {
+                        runtime.service_busy = None;
                     }
-                }
-                if let Err(ref err) = result {
-                    self.snapshots.publish_runtime(|runtime| {
+                    if let Some(ref probe) = probe {
+                        if probe_is_fresh {
+                            probe.apply_to_runtime(runtime);
+                        } else {
+                            tracing::debug!(
+                                epoch,
+                                current_epoch = self.service_probe_epoch,
+                                ends_maintenance,
+                                "skipping stale service action probe snapshot update"
+                            );
+                        }
+                    }
+                    if let Err(ref err) = result {
                         runtime.set_core_error(err);
-                    });
-                } else if ends_maintenance && service_healthy {
-                    // Clear stale service/startup errors once install/repair brings the service
-                    // back online cleanly; any subsequent kernel start error will re-populate it.
-                    self.snapshots.publish_runtime(|runtime| {
+                    } else if ends_maintenance && service_healthy {
+                        // Clear stale service/startup errors once install/repair brings the service
+                        // back online cleanly; any subsequent kernel start error will re-populate it.
                         runtime.clear_kernel_fault();
-                    });
+                    }
+                });
+
+                // Defer disabling `service_mode_enabled` and switching back to Direct supervision
+                // until OS service uninstallation actually succeeds, so cancelling UAC or a failed
+                // uninstall preserves the user's existing Service Mode configuration.
+                if matches!(action, ServiceControlAction::Uninstall) && result.is_ok() {
+                    if self.local.service_mode_enabled {
+                        self.local.service_mode_enabled = false;
+                        if let Err(err) = self.config_manager.save_local(&self.local) {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to persist service_mode_enabled = false after uninstall"
+                            );
+                        }
+                        self.snapshots.publish_settings(|settings| {
+                            settings.local = self.local.clone();
+                        });
+                    }
+                    self.sync_supervisor_kind(false);
                 }
+
                 if ends_maintenance {
                     self.finish_service_maintenance(service_healthy).await;
                 }
@@ -718,16 +783,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.finish_geo_download(result).await;
             }
             InternalEvent::WebDavBackup { result, reply } => {
+                self.webdav_backup_in_flight = false;
+                self.snapshots.publish_runtime(|runtime| {
+                    runtime.webdav_backing_up = false;
+                });
                 if result.is_ok() {
                     self.last_webdav_sync_unix_secs = Some(now_unix_secs());
                 }
                 send_reply("webdav_backup_now", reply, result);
+            }
+            InternalEvent::WebDavRestored { result, reply } => {
+                let res = match result {
+                    Ok(restored) => self.apply_restored_syncable(*restored).await,
+                    Err(err) => Err(err),
+                };
+                send_reply("webdav_restore_snapshot", reply, res);
             }
             InternalEvent::UpdateChecked {
                 automatic,
                 result,
                 reply,
             } => {
+                self.update_check_in_flight = false;
                 let checked_at = now_unix_secs();
                 match &result {
                     Ok(checked) => {
@@ -740,7 +817,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         self.snapshots.publish_runtime(|runtime| {
                             // A background re-check must never interrupt a download or a
                             // verified installer waiting for the user.
-                            if !runtime.update.stage.is_busy() {
+                            let preserve_stage = runtime.update.stage.is_busy()
+                                || matches!(
+                                    runtime.update.stage,
+                                    UpdateStage::ReadyToInstall { .. }
+                                );
+                            if !preserve_stage {
                                 runtime.update.stage = next_stage;
                             }
                             runtime.update.latest = Some(checked_clone);

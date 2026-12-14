@@ -8,6 +8,7 @@ mod dynamic_kernel;
 mod error;
 mod exit_ip;
 mod geo;
+mod http;
 mod service_ipc;
 mod snapshot;
 mod subscription;
@@ -25,8 +26,8 @@ pub use commands::{
     ProxyCommand, ServiceControlAction, SettingsCommand,
 };
 pub use coordinator::{
-    AppCoordinator, CoordinatorConfig, CoordinatorHandle, MihomoCoordinatorBuilder,
-    resolve_default_mihomo_kernel,
+    AppCoordinator, CoordinatorConfig, CoordinatorHandle, DEFAULT_SHUTDOWN_TIMEOUT,
+    MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
 };
 pub use diagnostics::{DiagnosticPreview, format_logs_text, sanitize_log_text};
 pub use dynamic_kernel::DynamicMihomoKernel;
@@ -49,8 +50,9 @@ pub use service_ipc::{
 };
 pub use snapshot::{
     ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, KernelExitKind, KernelRecoveryState,
-    ProfileRefreshFailure, ProfilesSlice, ProxiesSlice, RecoveryAction, Revision, RuntimeFault,
-    RuntimeFaultCode, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
+    KernelTransitionState, ProfileRefreshFailure, ProfilesSlice, ProxiesSlice, RecoveryAction,
+    Revision, RuntimeFault, RuntimeFaultCode, RuntimeSlice, ServiceBusyAction, ServiceStatus,
+    SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, FetchOptions, FetchRoute,

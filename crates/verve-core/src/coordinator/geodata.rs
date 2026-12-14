@@ -8,7 +8,7 @@ use std::sync::Arc;
 use verve_kernel::ProxyKernel;
 
 use crate::coordinator::recovery::DeferredStart;
-use crate::coordinator::{AppCoordinator, InternalEvent};
+use crate::coordinator::{AppCoordinator, InternalEvent, send_reply};
 use crate::error::CoreError;
 use crate::geo::{
     GeoDataState, GeoFile, all_geo_files_present, missing_geo_files, required_geo_files,
@@ -130,14 +130,84 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         };
 
-        for action in std::mem::take(&mut self.deferred_starts) {
-            self.run_start_action(action).await;
-        }
+        let queued = std::mem::take(&mut self.deferred_starts);
+        self.run_coalesced_deferred_starts(queued).await;
 
         if failed && self.kernel_expected_running {
             // The kernel came up regardless (it fetched the data itself); drop the stale failure.
             self.snapshots
                 .publish_runtime(|runtime| runtime.geo_data = GeoDataState::Idle);
+        }
+    }
+
+    /// Coalesces multiple `DeferredStart` requests queued while geo databases were downloading
+    /// into a single underlying start/restart/bootstrap execution so duplicate callers do not
+    /// trigger redundant restarts or `AlreadyRunning` errors.
+    async fn run_coalesced_deferred_starts(&mut self, queued: Vec<DeferredStart>) {
+        if queued.is_empty() {
+            return;
+        }
+        if queued.len() == 1 {
+            if let Some(action) = queued.into_iter().next() {
+                self.run_start_action(action).await;
+            }
+            return;
+        }
+
+        let mut has_restart = false;
+        let mut has_bootstrap = false;
+        let mut pid_replies = Vec::new();
+        let mut bootstrap_replies = Vec::new();
+        for action in queued {
+            match action {
+                DeferredStart::Start(reply) => pid_replies.push(("start_kernel", reply)),
+                DeferredStart::Restart(reply) => {
+                    has_restart = true;
+                    pid_replies.push(("restart_kernel", reply));
+                }
+                DeferredStart::Bootstrap(reply) => {
+                    has_bootstrap = true;
+                    bootstrap_replies.push(reply);
+                }
+            }
+        }
+
+        let outcome: Result<u32, CoreError> = if has_restart {
+            self.handle_restart_kernel().await
+        } else if has_bootstrap {
+            match self.handle_bootstrap_runtime().await {
+                Ok(()) => Ok(self.supervisor.pid().unwrap_or(0)),
+                Err(err) => Err(err),
+            }
+        } else {
+            self.handle_start_kernel().await
+        };
+
+        if let Err(ref err) = outcome {
+            tracing::warn!(error = %err, "coalesced deferred kernel start/restart failed");
+            self.snapshots.publish_runtime(|r| r.set_core_error(err));
+        }
+
+        let err_msg = outcome.as_ref().err().map(ToString::to_string);
+        for (action_name, reply) in pid_replies {
+            let res = match (&outcome, &err_msg) {
+                (Ok(pid), _) => Ok(*pid),
+                (Err(_), Some(msg)) => Err(CoreError::Kernel(verve_kernel::KernelError::Protocol(
+                    msg.clone(),
+                ))),
+                (Err(_), None) => unreachable!(),
+            };
+            send_reply(action_name, reply, res);
+        }
+        for reply in bootstrap_replies {
+            let res = match (&outcome, &err_msg) {
+                (Ok(_), _) => Ok(()),
+                (Err(_), Some(msg)) => Err(CoreError::Kernel(verve_kernel::KernelError::Protocol(
+                    msg.clone(),
+                ))),
+                (Err(_), None) => unreachable!(),
+            };
+            send_reply("bootstrap_runtime", reply, res);
         }
     }
 }

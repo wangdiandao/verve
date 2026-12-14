@@ -260,6 +260,10 @@ impl Default for CoordinatorConfig {
     }
 }
 
+/// Default upper bound awaited by [`CoordinatorHandle::shutdown`] before aborting a wedged
+/// coordinator loop task so application exit never hangs indefinitely.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Handle to a running [`AppCoordinator`] task exposing its command bus, snapshots, and telemetry hub.
 pub struct CoordinatorHandle<K: ProxyKernel> {
     bus: CommandBus,
@@ -311,11 +315,47 @@ impl<K: ProxyKernel> CoordinatorHandle<K> {
         &self.kernel
     }
 
-    /// Shuts down the coordinator cleanly and awaits background task exit.
+    /// Shuts down the coordinator cleanly and awaits background task exit within
+    /// [`DEFAULT_SHUTDOWN_TIMEOUT`].
     pub async fn shutdown(&mut self) -> Result<(), CoreError> {
-        let send_res = self.bus.shutdown().await;
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+        self.shutdown_with_timeout(DEFAULT_SHUTDOWN_TIMEOUT).await
+    }
+
+    /// Shuts down the coordinator cleanly and awaits background task exit up to `timeout`.
+    ///
+    /// If the coordinator loop does not terminate before `timeout` expires (for example because an
+    /// OS call or IPC pipe is wedged), the background task handle is aborted so application exit
+    /// never hangs indefinitely.
+    pub async fn shutdown_with_timeout(&mut self, timeout: Duration) -> Result<(), CoreError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let send_res = match tokio::time::timeout_at(deadline, self.bus.shutdown()).await {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis(),
+                    "coordinator shutdown command timed out; aborting background task"
+                );
+                if let Some(task) = self.task.take() {
+                    task.abort();
+                }
+                return Ok(());
+            }
+        };
+        if let Some(mut task) = self.task.take() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis(),
+                    "coordinator shutdown deadline reached before loop exited; aborting task"
+                );
+                task.abort();
+            } else if tokio::time::timeout(remaining, &mut task).await.is_err() {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis(),
+                    "coordinator loop did not exit within shutdown timeout; aborting task"
+                );
+                task.abort();
+            }
         }
         send_res
     }

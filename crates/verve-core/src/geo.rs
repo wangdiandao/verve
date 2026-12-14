@@ -13,7 +13,6 @@
 //! mirror fallback, verifies it against the published `.sha256sum`, and writes it atomically.
 //! Later refreshes are left to the kernel's own geo update.
 
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,6 +22,7 @@ use sha2::{Digest, Sha256};
 use verve_config::atomic_write_bytes;
 
 use crate::error::CoreError;
+use crate::http::{OutboundHttpOptions, build_outbound_client, is_loopback_url};
 
 /// Subdirectory next to the application executable holding bundled default geo databases.
 pub const BUNDLED_GEO_DATA_DIR_NAME: &str = "geodata";
@@ -357,15 +357,12 @@ impl GeoDataDownloader {
     /// Loopback-only source lists (local mirrors and tests) bypass any configured HTTP proxy.
     pub fn new(sources: Vec<String>) -> Result<Self, CoreError> {
         let loopback_only = !sources.is_empty() && sources.iter().all(|s| is_loopback_url(s));
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .user_agent(concat!("verve/", env!("CARGO_PKG_VERSION")));
-        if loopback_only {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|err| CoreError::GeoData(format!("failed to build HTTP client: {err}")))?;
+        let client = build_outbound_client(
+            OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(CONNECT_TIMEOUT)
+                .no_proxy(loopback_only),
+        )
+        .map_err(|err| CoreError::GeoData(format!("failed to build HTTP client: {err}")))?;
         Ok(Self { client, sources })
     }
 
@@ -570,18 +567,6 @@ fn check_format(file: &GeoFile, data: &[u8]) -> Result<(), String> {
     } else {
         Err(format!("{} is not a valid geo database", file.upstream))
     }
-}
-
-fn is_loopback_url(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
