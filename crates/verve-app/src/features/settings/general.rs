@@ -15,12 +15,12 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::HotkeysConfig;
-use verve_core::sys::{HotkeyAction, HotkeySyncReport};
+use verve_core::sys::{HotkeyAction, HotkeyConflictWarning, HotkeySpec, HotkeySyncReport};
 use verve_core::{Revision, SettingsSlice};
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, EditorialHeader, ModeButtonGroup, ModeOption,
-    SEED_COLOR_PRESETS, ThemeSeedPreset, UiDensity, apply_theme, build_material_theme_with_options,
-    editorial_collapsible, mono_font_family, theme_tokens,
+    SEED_COLOR_PRESETS, ThemeSeedPreset, TonalPill, TonalPillTone, UiDensity, apply_theme,
+    build_material_theme_with_options, editorial_collapsible, mono_font_family, theme_tokens,
 };
 
 use super::validators::normalize_optional_text;
@@ -116,6 +116,7 @@ fn format_primary_hotkey_token(raw_key: &str, lower: &str) -> Option<String> {
             b' ' => Some("Space".to_owned()),
             b'-' => Some("Minus".to_owned()),
             b'=' => Some("Equal".to_owned()),
+            b'+' => Some("Plus".to_owned()),
             b'[' => Some("BracketLeft".to_owned()),
             b']' => Some("BracketRight".to_owned()),
             b'\\' => Some("Backslash".to_owned()),
@@ -136,7 +137,7 @@ fn format_primary_hotkey_token(raw_key: &str, lower: &str) -> Option<String> {
         return rest
             .parse::<u8>()
             .ok()
-            .filter(|n| (1..=12).contains(n))
+            .filter(|n| (1..=24).contains(n))
             .map(|n| format!("F{n}"));
     }
 
@@ -1195,6 +1196,30 @@ impl SettingsView {
                 );
             if let Some(err) = action_error {
                 label_col = label_col.child(validation_error_pill(err));
+            } else if !draft.is_empty()
+                && let Ok(spec) = HotkeySpec::parse(&draft)
+                && let Some(warning) = spec.conflict_warning()
+            {
+                let warning_label = match warning {
+                    HotkeyConflictWarning::WindowsReserved(_) => {
+                        rust_i18n::t!("settings.hotkeys.conflict_windows_reserved").into_owned()
+                    }
+                    HotkeyConflictWarning::ImeShortcut(_) => {
+                        rust_i18n::t!("settings.hotkeys.conflict_ime").into_owned()
+                    }
+                };
+                label_col = label_col.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-hotkey-conflict-{slug}"
+                        )))
+                        .flex_none()
+                        .child(
+                            TonalPill::new(warning_label)
+                                .tone(TonalPillTone::Warning)
+                                .leading_icon(symbol_icon(Symbol::WARNING).size(px(13.0))),
+                        ),
+                );
             }
 
             let row_item = setting_content_item(

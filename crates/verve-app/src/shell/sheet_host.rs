@@ -84,6 +84,8 @@ pub struct ConfirmDialogSpec {
     pub destructive: bool,
     /// Callback invoked when the user confirms.
     pub on_confirm: ConfirmCallback,
+    /// Optional callback invoked when the dialog is dismissed without confirming.
+    pub on_cancel: Option<ConfirmCallback>,
 }
 
 impl ConfirmDialogSpec {
@@ -101,6 +103,7 @@ impl ConfirmDialogSpec {
             cancel_label: rust_i18n::t!("common.cancel").into_owned().into(),
             destructive: false,
             on_confirm: Rc::new(on_confirm),
+            on_cancel: None,
         }
     }
 
@@ -115,7 +118,16 @@ impl ConfirmDialogSpec {
         self.cancel_label = label.into();
         self
     }
+
+    /// Installs a callback invoked when the confirmation dialog is cancelled or dismissed
+    /// without accepting.
+    pub fn on_cancel(mut self, on_cancel: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_cancel = Some(Rc::new(on_cancel));
+        self
+    }
 }
+
+type AfterCloseAction = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 /// Generic right-hand side sheet host retaining no feature-specific enums or state.
 ///
@@ -128,6 +140,7 @@ pub struct SideSheetHost {
     top_inset: Pixels,
     active: Option<SideSheetSpec>,
     closing_spec: Option<SideSheetSpec>,
+    pending_after_close: Option<AfterCloseAction>,
     animating: bool,
 }
 
@@ -146,13 +159,13 @@ impl SideSheetHost {
             top_inset,
             active: None,
             closing_spec: None,
+            pending_after_close: None,
             animating: false,
         }
     }
 
-    /// Opens the side sheet displaying `spec`, running Material 3 modal sheet enter presence
-    /// (or snapping immediately when `cx.reduce_motion()` is active).
-    pub fn open(&mut self, spec: SideSheetSpec, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_unchecked(&mut self, spec: SideSheetSpec, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_after_close = None;
         self.active = Some(spec);
         self.closing_spec = None;
         self.dialog_state.update(cx, |state, cx| {
@@ -162,11 +175,35 @@ impl SideSheetHost {
         cx.notify();
     }
 
+    /// Opens the side sheet displaying `spec`, running Material 3 modal sheet enter presence
+    /// (or snapping immediately when `cx.reduce_motion()` is active).
+    ///
+    /// If another side sheet is already open, its [`SideSheetSpec::before_close`] guard is
+    /// consulted first. When the guard intercepts the replacement (e.g. unsaved changes), the
+    /// existing sheet remains open and `spec` is opened automatically if the user confirms discard.
+    pub fn open(&mut self, spec: SideSheetSpec, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_open(cx) && !self.check_before_close(window, cx) {
+            let weak = cx.weak_entity();
+            self.pending_after_close = Some(Box::new(move |window, cx| {
+                let _ = weak.update(cx, |host, cx| {
+                    host.open_unchecked(spec, window, cx);
+                });
+            }));
+            cx.notify();
+            return;
+        }
+        self.open_unchecked(spec, window, cx);
+    }
+
     /// Programmatically closes the active side sheet, bypassing any [`SideSheetSpec::before_close`]
     /// guard. Retains the exiting sheet briefly while native [`SheetMode::Modal`] exit presence
     /// completes (or drops immediately when `cx.reduce_motion()` is active).
+    ///
+    /// If a deferred continuation was registered by [`Self::request_close_or_defer`] or
+    /// [`Self::open`], it is scheduled via `window.defer` after the sheet closes.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closing = self.active.take();
+        let after_close = self.pending_after_close.take();
         self.dialog_state.update(cx, |state, cx| {
             state.close(window, cx);
         });
@@ -179,7 +216,18 @@ impl SideSheetHost {
         } else if self.closing_spec.is_none() {
             self.animating = false;
         }
+        if let Some(then) = after_close {
+            window.defer(cx, move |window, cx| {
+                then(window, cx);
+            });
+        }
         cx.notify();
+    }
+
+    /// Clears any deferred post-close continuation (for example when the user cancels an
+    /// unsaved-changes confirmation dialog).
+    pub fn clear_pending_after_close(&mut self) {
+        self.pending_after_close = None;
     }
 
     fn check_before_close(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -198,10 +246,39 @@ impl SideSheetHost {
     ///
     /// Returns `true` if the sheet closed, or `false` if the guard intercepted the dismissal.
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.pending_after_close = None;
         if !self.check_before_close(window, cx) {
             cx.notify();
             return false;
         }
+        self.close(window, cx);
+        true
+    }
+
+    /// Requests closing any currently open sheet, consulting its [`SideSheetSpec::before_close`]
+    /// guard first.
+    ///
+    /// - Returns `true` immediately when no sheet is open or when the guard allows closing (in
+    ///   which case the sheet is closed synchronously and `on_confirmed_close` is NOT invoked, so
+    ///   the caller can continue synchronously).
+    /// - Returns `false` when the guard intercepts the close (e.g. unsaved changes confirmation is
+    ///   now open), storing `on_confirmed_close` to run if the user confirms discarding changes.
+    pub fn request_close_or_defer(
+        &mut self,
+        on_confirmed_close: impl FnOnce(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_open(cx) {
+            self.pending_after_close = None;
+            return true;
+        }
+        if !self.check_before_close(window, cx) {
+            self.pending_after_close = Some(Box::new(on_confirmed_close));
+            cx.notify();
+            return false;
+        }
+        self.pending_after_close = None;
         self.close(window, cx);
         true
     }
@@ -327,6 +404,7 @@ pub struct ConfirmDialogHost {
     top_inset: Pixels,
     active: Option<ConfirmDialogSpec>,
     closing_spec: Option<ConfirmDialogSpec>,
+    confirmed_current: bool,
     animating: bool,
 }
 
@@ -344,6 +422,7 @@ impl ConfirmDialogHost {
             top_inset,
             active: None,
             closing_spec: None,
+            confirmed_current: false,
             animating: false,
         }
     }
@@ -352,6 +431,7 @@ impl ConfirmDialogHost {
     pub fn open(&mut self, spec: ConfirmDialogSpec, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(spec);
         self.closing_spec = None;
+        self.confirmed_current = false;
         self.dialog_state.update(cx, |state, cx| {
             state.open(window, cx);
         });
@@ -363,6 +443,12 @@ impl ConfirmDialogHost {
     /// animation when `cx.reduce_motion()` is `false`.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closing = self.active.take();
+        let was_confirmed = std::mem::replace(&mut self.confirmed_current, false);
+        let cancel_cb = if !was_confirmed {
+            closing.as_ref().and_then(|spec| spec.on_cancel.clone())
+        } else {
+            None
+        };
         self.dialog_state.update(cx, |state, cx| {
             state.close(window, cx);
         });
@@ -375,7 +461,16 @@ impl ConfirmDialogHost {
         } else if self.closing_spec.is_none() {
             self.animating = false;
         }
+        if let Some(on_cancel) = cancel_cb {
+            window.defer(cx, move |window, cx| {
+                on_cancel(window, cx);
+            });
+        }
         cx.notify();
+    }
+
+    fn mark_confirmed(&mut self) {
+        self.confirmed_current = true;
     }
 
     /// Returns `true` when a confirmation dialog is currently open.
@@ -436,6 +531,7 @@ impl Render for ConfirmDialogHost {
             return div().into_any_element();
         };
 
+        let weak_confirm = cx.weak_entity();
         let weak = cx.weak_entity();
         let on_confirm = Rc::clone(&spec.on_confirm);
         let tone = if spec.destructive {
@@ -454,6 +550,7 @@ impl Render for ConfirmDialogHost {
         .cancel_label(spec.cancel_label.clone())
         .confirm_tone(tone)
         .on_confirm(spec.confirm_label.clone(), move |window, cx| {
+            let _ = weak_confirm.update(cx, |host, _| host.mark_confirmed());
             on_confirm(window, cx);
         })
         .on_closed(move |_, window, cx| {
@@ -692,6 +789,7 @@ impl ShellHandle {
         cx: &mut App,
     ) {
         let shell_close = self.clone();
+        let sheet_host_for_cancel = self.sheet_host.clone();
         self.open_confirm(
             ConfirmDialogSpec::new(
                 rust_i18n::t!("common.unsaved_changes.title").into_owned(),
@@ -702,7 +800,12 @@ impl ShellHandle {
                     shell_close.close_sheet(window, cx);
                 },
             )
-            .destructive(true),
+            .destructive(true)
+            .on_cancel(move |_, cx| {
+                let _ = sheet_host_for_cancel.update(cx, |host, _| {
+                    host.clear_pending_after_close();
+                });
+            }),
             window,
             cx,
         );

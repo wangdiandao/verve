@@ -9,26 +9,29 @@
 mod output_panel;
 mod toolbar;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    ScrollHandle, Styled, Subscription, Window, div, px,
+    App, ClipboardItem, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, ScrollHandle, Styled, Subscription, Window, div, px,
 };
 use gpui_base::TestSupportExt as _;
-use gpui_material::Text;
+use gpui_material::theme::CornerShape;
+use gpui_material::{Banner, BannerColors, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::{CompileDiagnostic, StageLog, StageTrial};
+use verve_core::config::ProfileSource;
 use verve_core::{DomainKind, OverrideTarget};
 use verve_editor::{
     CodeEditor, EditorDiagnostic, EditorDiagnosticSeverity, EditorLanguage, EditorState,
-    apply_diagnostics, clear_diagnostics, create_editor_state, is_large_document, jump_to_line,
-    set_soft_wrap,
+    apply_diagnostics, clear_diagnostics, create_editor_state, editor_is_dirty,
+    editor_is_large_document, is_large_document, jump_to_line, set_soft_wrap,
 };
 use verve_ui_kit::theme_tokens;
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
-use crate::shell::nav::symbol_icon_filled;
+use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::{ConfirmDialogSpec, ShellHandle};
 
 /// Starter YAML Merge template inserted by the workbench Template action.
@@ -214,7 +217,10 @@ pub struct OverrideWorkbenchSheet {
     pub(super) commands: CommandDispatcher,
     shell: Option<ShellHandle>,
     editor_state: Entity<EditorState>,
+    _editor_sub: Subscription,
     saved_content: String,
+    loaded_file_path: Option<PathBuf>,
+    loaded_file_mtime: Option<SystemTime>,
     load_generation: u64,
     pub(super) loading: bool,
     pub(super) busy: bool,
@@ -299,6 +305,7 @@ impl OverrideWorkbenchSheet {
             window,
             cx,
         );
+        let editor_sub = cx.observe(&editor_state, |_, _, cx| cx.notify());
 
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(ev.0, DomainKind::Profiles | DomainKind::Settings) {
@@ -313,7 +320,10 @@ impl OverrideWorkbenchSheet {
             commands,
             shell: None,
             editor_state,
+            _editor_sub: editor_sub,
             saved_content: String::new(),
+            loaded_file_path: None,
+            loaded_file_mtime: None,
             load_generation: 0,
             loading: false,
             busy: false,
@@ -402,12 +412,79 @@ impl OverrideWorkbenchSheet {
     }
 
     /// Returns `true` when the active editable tab has unsaved edits relative to the last loaded
-    /// or saved content.
+    /// or saved content, using zero-clone rope comparison.
     pub fn is_dirty(&self, cx: &App) -> bool {
         if self.loading || self.active_tab.is_readonly() {
             return false;
         }
-        self.editor_text(cx) != self.saved_content
+        editor_is_dirty(&self.editor_state, &self.saved_content, cx)
+    }
+
+    /// Returns `true` when editing the `RawYaml` tab of a remote subscription profile whose raw
+    /// YAML will be overwritten on the next remote refresh.
+    pub fn is_remote_raw_yaml(&self, cx: &App) -> bool {
+        if self.active_tab != OverrideWorkbenchTab::RawYaml {
+            return false;
+        }
+        let OverrideWorkbenchScope::Profile { profile_id, .. } = &self.scope else {
+            return false;
+        };
+        self.store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .find(|p| p.id == *profile_id)
+            .is_some_and(|p| matches!(p.source, ProfileSource::Remote { .. }))
+    }
+
+    /// Returns the file modification timestamp captured when the current tab was loaded or saved.
+    pub const fn loaded_file_mtime(&self) -> Option<SystemTime> {
+        self.loaded_file_mtime
+    }
+
+    /// Returns `true` when the backing file on disk has been modified (or created) externally
+    /// since this tab was last loaded or saved.
+    pub fn has_external_disk_modification(&self) -> bool {
+        let Some(path) = self.loaded_file_path.as_deref() else {
+            return false;
+        };
+        let current_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        match (self.loaded_file_mtime, current_mtime) {
+            (Some(loaded), Some(current)) => current != loaded,
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Reloads the active tab's contents from disk, prompting before discarding unsaved edits
+    /// when a [`ShellHandle`] is attached and the buffer is dirty.
+    pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loading {
+            return;
+        }
+        if self.is_dirty(cx)
+            && let Some(shell) = self.shell.clone()
+        {
+            let weak = cx.weak_entity();
+            shell.open_confirm(
+                ConfirmDialogSpec::new(
+                    rust_i18n::t!("common.unsaved_changes.title").into_owned(),
+                    rust_i18n::t!("profiles.workbench.reload_unsaved_desc").into_owned(),
+                    rust_i18n::t!("profiles.workbench.reload_btn").into_owned(),
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.load_active_tab(window, cx);
+                        });
+                    },
+                )
+                .destructive(true),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.load_active_tab(window, cx);
     }
 
     /// Replaces the current editor buffer programmatically (for editable tabs).
@@ -480,6 +557,8 @@ impl OverrideWorkbenchSheet {
         }
         self.active_tab = normalized;
         self.saved_content.clear();
+        self.loaded_file_path = None;
+        self.loaded_file_mtime = None;
         self.load_error = None;
         self.large_file_mode = false;
         self.trial = None;
@@ -493,12 +572,42 @@ impl OverrideWorkbenchSheet {
             window,
             cx,
         );
+        self._editor_sub = cx.observe(&self.editor_state, |_, _, cx| cx.notify());
         self.load_active_tab(window, cx);
         cx.notify();
     }
 
-    /// Inserts the starter Merge YAML or JS Script template into the editor buffer.
+    /// Inserts the starter Merge YAML or JS Script template into the editor buffer, prompting
+    /// for confirmation first when unsaved edits are present and a [`ShellHandle`] is attached.
     pub fn apply_starter_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab.starter_template().is_none() {
+            return;
+        }
+        if self.is_dirty(cx)
+            && let Some(shell) = self.shell.clone()
+        {
+            let weak = cx.weak_entity();
+            shell.open_confirm(
+                ConfirmDialogSpec::new(
+                    rust_i18n::t!("common.unsaved_changes.title").into_owned(),
+                    rust_i18n::t!("profiles.workbench.template_unsaved_desc").into_owned(),
+                    rust_i18n::t!("profiles.workbench.template_replace_btn").into_owned(),
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_starter_template_unchecked(window, cx);
+                        });
+                    },
+                )
+                .destructive(true),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.apply_starter_template_unchecked(window, cx);
+    }
+
+    fn apply_starter_template_unchecked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(template) = self.active_tab.starter_template() else {
             return;
         };
@@ -553,7 +662,39 @@ impl OverrideWorkbenchSheet {
 
     /// Saves the current buffer atomically, compiles & validates it, updates diagnostics & console
     /// logs, and hot-reloads the kernel when applicable.
+    ///
+    /// If the backing file on disk was modified externally since it was loaded and a
+    /// [`ShellHandle`] is attached, prompts for confirmation before overwriting.
     pub fn save_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.loading || self.active_tab.is_readonly() {
+            return;
+        }
+        if self.has_external_disk_modification()
+            && let Some(shell) = self.shell.clone()
+        {
+            let weak = cx.weak_entity();
+            shell.open_confirm(
+                ConfirmDialogSpec::new(
+                    rust_i18n::t!("profiles.workbench.external_conflict_title").into_owned(),
+                    rust_i18n::t!("profiles.workbench.external_conflict_desc").into_owned(),
+                    rust_i18n::t!("profiles.workbench.external_conflict_overwrite_btn")
+                        .into_owned(),
+                    move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.save_and_apply_unchecked(window, cx);
+                        });
+                    },
+                )
+                .destructive(true),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.save_and_apply_unchecked(window, cx);
+    }
+
+    fn save_and_apply_unchecked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.loading || self.active_tab.is_readonly() {
             return;
         }
@@ -571,7 +712,19 @@ impl OverrideWorkbenchSheet {
 
         window
             .spawn(cx, async move |cx| {
-                let result = commands.save_override_content(target, text).await;
+                let result = commands.save_override_content(target.clone(), text).await;
+                let refreshed_path_mtime = if result.is_ok() {
+                    commands
+                        .resolve_override_file_path(target)
+                        .await
+                        .ok()
+                        .map(|p| {
+                            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                            (p, mtime)
+                        })
+                } else {
+                    None
+                };
                 let _ = cx.update(|_, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.busy = false;
@@ -583,6 +736,10 @@ impl OverrideWorkbenchSheet {
                                 this.console_logs = report.logs.clone();
                                 if this.load_generation == generation {
                                     this.saved_content = saved_text;
+                                    if let Some((path, mtime)) = refreshed_path_mtime {
+                                        this.loaded_file_path = Some(path);
+                                        this.loaded_file_mtime = mtime;
+                                    }
                                     if report.diagnostics.is_empty() {
                                         clear_diagnostics(&this.editor_state, cx);
                                     } else {
@@ -835,8 +992,21 @@ impl OverrideWorkbenchSheet {
         self.large_file_mode
     }
 
-    /// Toggles soft word-wrapping in the embedded `verve-editor`.
+    /// Returns `true` when the active document exceeds large-file thresholds and uses
+    /// zero-AST viewport highlighting (soft-wrap is disabled for large documents).
+    pub fn is_large_document(&self, cx: &App) -> bool {
+        self.large_file_mode || editor_is_large_document(&self.editor_state, cx)
+    }
+
+    /// Toggles soft word-wrapping in the embedded `verve-editor` (ignored on large documents
+    /// to avoid DirectWrite O(N) layout stalls).
     pub fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_large_document(cx) {
+            self.soft_wrap = false;
+            set_soft_wrap(&self.editor_state, false, window, cx);
+            cx.notify();
+            return;
+        }
         self.soft_wrap = !self.soft_wrap;
         set_soft_wrap(&self.editor_state, self.soft_wrap, window, cx);
         cx.notify();
@@ -862,7 +1032,16 @@ impl OverrideWorkbenchSheet {
 
         window
             .spawn(cx, async move |cx| {
-                let result = commands.read_override_content(target).await;
+                let result = commands.read_override_content(target.clone()).await;
+                let path_and_mtime =
+                    commands
+                        .resolve_override_file_path(target)
+                        .await
+                        .ok()
+                        .map(|p| {
+                            let mtime = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+                            (p, mtime)
+                        });
                 let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         if this.load_generation != generation {
@@ -872,6 +1051,13 @@ impl OverrideWorkbenchSheet {
                         match result {
                             Ok(content) => {
                                 this.saved_content = content.clone();
+                                if let Some((path, mtime)) = path_and_mtime {
+                                    this.loaded_file_path = Some(path);
+                                    this.loaded_file_mtime = mtime;
+                                } else {
+                                    this.loaded_file_path = None;
+                                    this.loaded_file_mtime = None;
+                                }
                                 this.large_file_mode = is_large_document(&content);
                                 if this.large_file_mode {
                                     this.soft_wrap = false;
@@ -883,6 +1069,8 @@ impl OverrideWorkbenchSheet {
                                     window,
                                     cx,
                                 );
+                                this._editor_sub =
+                                    cx.observe(&this.editor_state, |_, _, cx| cx.notify());
                                 if this.soft_wrap {
                                     set_soft_wrap(&this.editor_state, true, window, cx);
                                 }
@@ -906,6 +1094,7 @@ impl Render for OverrideWorkbenchSheet {
         let readonly = self.active_tab.is_readonly();
         let editor_label = rust_i18n::t!("profiles.workbench.editor_aria_label").into_owned();
 
+        let save_weak = cx.weak_entity();
         let mut root = div()
             .id("override-workbench-sheet")
             .test_support()
@@ -914,8 +1103,41 @@ impl Render for OverrideWorkbenchSheet {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                let primary_mod = if cfg!(target_os = "macos") {
+                    ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control
+                } else {
+                    ev.keystroke.modifiers.control && !ev.keystroke.modifiers.platform
+                };
+                if primary_mod
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.shift
+                    && ev.keystroke.key.eq_ignore_ascii_case("s")
+                {
+                    let _ = save_weak.update(cx, |this, cx| {
+                        this.save_and_apply(window, cx);
+                    });
+                    cx.stop_propagation();
+                }
+            })
             .child(self.render_tab_bar(cx))
             .child(self.render_toolbar(cx));
+
+        if self.is_remote_raw_yaml(cx) {
+            root = root.child(
+                Banner::new(
+                    "workbench-remote-raw-warning",
+                    rust_i18n::t!("profiles.workbench.remote_raw_warning").into_owned(),
+                )
+                .tone(SemanticTone::Warning)
+                .shape(CornerShape::Radii([16.0; 4]))
+                .colors(BannerColors {
+                    border: Some(gpui::transparent_black()),
+                    ..Default::default()
+                })
+                .icon(symbol_icon(Symbol::SYNC_PROBLEM)),
+            );
+        }
 
         if let Some(err) = self.load_error.as_ref() {
             root = root.child(

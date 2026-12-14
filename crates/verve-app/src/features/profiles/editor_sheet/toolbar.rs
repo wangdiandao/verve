@@ -172,6 +172,8 @@ impl OverrideWorkbenchSheet {
         let tokens = theme_tokens(cx);
         let readonly = self.active_tab.is_readonly();
         let controls_disabled = self.busy || self.loading;
+        let is_dirty = self.is_dirty(cx);
+        let is_large = self.is_large_document(cx);
 
         let mut left = div()
             .flex_1()
@@ -218,6 +220,22 @@ impl OverrideWorkbenchSheet {
                         });
                     }),
             );
+
+            if is_dirty {
+                left = left.child(
+                    div()
+                        .id("workbench-dirty-badge")
+                        .test_support()
+                        .flex_none()
+                        .child(
+                            TonalPill::new(
+                                rust_i18n::t!("profiles.workbench.unsaved_badge").into_owned(),
+                            )
+                            .tone(TonalPillTone::Warning)
+                            .leading_dot(true),
+                        ),
+                );
+            }
 
             let weak_validate = cx.weak_entity();
             let validate_label = rust_i18n::t!("profiles.workbench.validate_btn").into_owned();
@@ -288,11 +306,18 @@ impl OverrideWorkbenchSheet {
         let weak_search = cx.weak_entity();
         let weak_copy = cx.weak_entity();
         let weak_open = cx.weak_entity();
+        let weak_reload = cx.weak_entity();
         let weak_wrap = cx.weak_entity();
 
         let wrap_label = rust_i18n::t!("profiles.workbench.word_wrap_btn").into_owned();
+        let wrap_tooltip = if is_large {
+            rust_i18n::t!("profiles.workbench.word_wrap_large_disabled_tooltip").into_owned()
+        } else {
+            wrap_label.clone()
+        };
         let search_label = rust_i18n::t!("profiles.workbench.search_btn").into_owned();
         let copy_label = rust_i18n::t!("profiles.workbench.copy_btn").into_owned();
+        let reload_label = rust_i18n::t!("profiles.workbench.reload_btn").into_owned();
         let external_label = rust_i18n::t!("profiles.workbench.open_external_btn").into_owned();
 
         let right = div()
@@ -305,17 +330,18 @@ impl OverrideWorkbenchSheet {
                 "workbench-word-wrap-tip",
                 IconToggleButton::standard(
                     "workbench-word-wrap-btn",
-                    wrap_label.clone(),
+                    wrap_label,
                     symbol_icon(Symbol::WRAP_TEXT),
-                    self.soft_wrap,
+                    self.soft_wrap && !is_large,
                 )
                 .size(ControlSize::Small)
+                .disabled(is_large)
                 .on_change(move |_, window, cx| {
                     let _ = weak_wrap.update(cx, |this, cx| {
                         this.toggle_soft_wrap(window, cx);
                     });
                 }),
-                wrap_label,
+                wrap_tooltip,
             ))
             .child(Tooltip::plain(
                 "workbench-search-tip",
@@ -346,6 +372,22 @@ impl OverrideWorkbenchSheet {
                     });
                 }),
                 copy_label,
+            ))
+            .child(Tooltip::plain(
+                "workbench-reload-tip",
+                IconButton::new(
+                    "workbench-reload-btn",
+                    reload_label.clone(),
+                    symbol_icon(Symbol::REFRESH),
+                )
+                .size(ControlSize::Small)
+                .disabled(controls_disabled)
+                .on_activate(move |window, cx| {
+                    let _ = weak_reload.update(cx, |this, cx| {
+                        this.reload_from_disk(window, cx);
+                    });
+                }),
+                reload_label,
             ))
             .child(Tooltip::plain(
                 "workbench-open-external-tip",
