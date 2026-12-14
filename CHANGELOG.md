@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-14
+
 ### System & Service
 
 - Hardened Windows NSIS installer upgrades (`packaging/windows/nsis/verve.nsi`):
@@ -11,6 +13,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
   - Replaced direct in-place overwrites of `verve-app.exe`, `verve-service.exe`, and `mihomo.exe` with atomic `.new`/`.old` extraction and rollback, removed `/T` from `taskkill /IM verve-app.exe`, restored a previously running `verve-service` on write failure, and surfaced an error dialog for failed in-app `/S /VERVE_LAUNCH=1` updates instead of leaving a truncated 0-byte executable.
 - Fixed Windows `verve-service --install` leaving legacy services without an `--owner <SID>` during installer-driven upgrades: when neither `--owner` nor the existing SCM command line specifies an owner, `install_windows_service` now falls back to the UAC-elevated installing user's SID (excluding `LocalSystem` / `BUILTIN\Administrators`) so non-elevated `verve-app.exe` is not locked out with `Access is denied (os error 5)`.
 - Classified `PermissionDenied` (`os error 5`) I/O errors on the `verve-service` IPC pipe as `ServiceErrorKind::Unauthorized` (`service_needs_repair = true`), surfacing localized repair guidance and a one-click **Repair Service** action in the top alert banner and **Settings → Network & Takeover**.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.6.0...v0.6.1
 
 ## 0.6.0 - 2026-12-13
 
