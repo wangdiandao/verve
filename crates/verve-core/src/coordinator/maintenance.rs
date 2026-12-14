@@ -163,27 +163,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("update_webdav_settings", reply, res);
             }
             MaintenanceCommand::TestWebDavConnection { webdav, reply } => {
-                let res = self.handle_test_webdav_connection(webdav).await;
-                send_reply("test_webdav_connection", reply, res);
+                self.spawn_test_webdav_connection(webdav, reply);
             }
             MaintenanceCommand::WebDavBackupNow { passphrase, reply } => {
                 self.spawn_webdav_backup_now(passphrase, reply);
             }
             MaintenanceCommand::WebDavListSnapshots { reply } => {
-                let res = self.handle_webdav_list_snapshots().await;
-                send_reply("webdav_list_snapshots", reply, res);
+                self.spawn_webdav_list_snapshots(reply);
             }
             MaintenanceCommand::WebDavRestoreSnapshot {
                 id,
                 passphrase,
                 reply,
             } => {
-                let res = self.handle_webdav_restore_snapshot(id, passphrase).await;
-                send_reply("webdav_restore_snapshot", reply, res);
+                self.spawn_webdav_restore_snapshot(id, passphrase, reply);
             }
             MaintenanceCommand::WebDavDeleteSnapshot { id, reply } => {
-                let res = self.handle_webdav_delete_snapshot(id).await;
-                send_reply("webdav_delete_snapshot", reply, res);
+                self.spawn_webdav_delete_snapshot(id, reply);
             }
             MaintenanceCommand::PlanClientImport { client, dir, reply } => {
                 let res = self.handle_plan_client_import(client, dir).await;
@@ -813,26 +809,52 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) async fn handle_test_webdav_connection(
-        &mut self,
+    pub(super) fn spawn_test_webdav_connection(
+        &self,
         mut webdav: WebDavConfig,
-    ) -> Result<(), CoreError> {
-        webdav.normalize_and_validate()?;
-        if let Some(ref custom) = self.backup_backend {
-            let _ = custom.list_snapshots_boxed().await?;
-            return Ok(());
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        if let Err(err) = webdav.normalize_and_validate() {
+            send_reply("test_webdav_connection", reply, Err(err.into()));
+            return;
         }
-        let backend = build_webdav_backend(&webdav)?;
-        backend.test_connection().await?;
-        Ok(())
+        let custom_backend = self.backup_backend.clone();
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let work = async move {
+                if let Some(custom) = custom_backend {
+                    let _ = custom.list_snapshots_boxed().await?;
+                    return Ok(());
+                }
+                let backend = build_webdav_backend(&webdav)?;
+                backend.test_connection().await?;
+                Ok(())
+            };
+            let res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = work => res,
+            };
+            send_reply("test_webdav_connection", reply, res);
+        });
     }
 
-    /// Spawns encrypted archive creation & WebDAV upload off `run_loop`.
+    /// Spawns encrypted archive creation & WebDAV upload off `run_loop` with single-flight guard.
     pub(super) fn spawn_webdav_backup_now(
-        &self,
+        &mut self,
         passphrase: Option<String>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     ) {
+        if self.webdav_backup_in_flight {
+            send_reply(
+                "webdav_backup_now",
+                reply,
+                Err(CoreError::InvalidInput(
+                    "a WebDAV backup is already in progress".into(),
+                )),
+            );
+            return;
+        }
         let resolved_pass = match resolve_backup_passphrase(
             passphrase.as_deref(),
             &self.local.webdav.backup_passphrase,
@@ -850,6 +872,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 return;
             }
         };
+
+        self.webdav_backup_in_flight = true;
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.webdav_backing_up = true;
+        });
 
         let manager = self.config_manager.clone();
         let tx = self.internal_tx.clone();
@@ -877,39 +904,94 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    pub(super) async fn handle_webdav_list_snapshots(
-        &mut self,
-    ) -> Result<Vec<BackupMeta>, CoreError> {
-        let backend = self.resolve_backup_backend()?;
-        let snapshots = backend.list_snapshots_boxed().await?;
-        Ok(snapshots)
+    pub(super) fn spawn_webdav_list_snapshots(
+        &self,
+        reply: Option<oneshot::Sender<Result<Vec<BackupMeta>, CoreError>>>,
+    ) {
+        let backend = match self.resolve_backup_backend() {
+            Ok(backend) => backend,
+            Err(err) => {
+                send_reply("webdav_list_snapshots", reply, Err(err));
+                return;
+            }
+        };
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = backend.list_snapshots_boxed() => res.map_err(CoreError::from),
+            };
+            send_reply("webdav_list_snapshots", reply, res);
+        });
     }
 
-    pub(super) async fn handle_webdav_restore_snapshot(
-        &mut self,
+    pub(super) fn spawn_webdav_restore_snapshot(
+        &self,
         id: String,
         passphrase: Option<String>,
-    ) -> Result<(), CoreError> {
-        let resolved_pass =
-            resolve_backup_passphrase(passphrase.as_deref(), &self.local.webdav.backup_passphrase)?;
-        let backend = self.resolve_backup_backend()?;
-        let archive = backend.pull_snapshot_boxed(&id).await?;
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let resolved_pass = match resolve_backup_passphrase(
+            passphrase.as_deref(),
+            &self.local.webdav.backup_passphrase,
+        ) {
+            Ok(pass) => pass,
+            Err(err) => {
+                send_reply("webdav_restore_snapshot", reply, Err(err));
+                return;
+            }
+        };
+        let backend = match self.resolve_backup_backend() {
+            Ok(backend) => backend,
+            Err(err) => {
+                send_reply("webdav_restore_snapshot", reply, Err(err));
+                return;
+            }
+        };
         let manager = self.config_manager.clone();
-        let restored = tokio::task::spawn_blocking(move || {
-            restore_encrypted_archive(&manager, &archive, &resolved_pass)
-        })
-        .await
-        .map_err(|_| CoreError::ChannelClosed)??;
-        self.apply_restored_syncable(restored).await
+        let tx = self.internal_tx.clone();
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let work = async move {
+                let archive = backend.pull_snapshot_boxed(&id).await?;
+                let restored = tokio::task::spawn_blocking(move || {
+                    restore_encrypted_archive(&manager, &archive, &resolved_pass)
+                })
+                .await
+                .map_err(|_| CoreError::ChannelClosed)??;
+                Ok(Box::new(restored))
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = work => res,
+            };
+            let _ = tx.send(InternalEvent::WebDavRestored { result, reply });
+        });
     }
 
-    pub(super) async fn handle_webdav_delete_snapshot(
-        &mut self,
+    pub(super) fn spawn_webdav_delete_snapshot(
+        &self,
         id: String,
-    ) -> Result<(), CoreError> {
-        let backend = self.resolve_backup_backend()?;
-        backend.delete_snapshot_boxed(&id).await?;
-        Ok(())
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let backend = match self.resolve_backup_backend() {
+            Ok(backend) => backend,
+            Err(err) => {
+                send_reply("webdav_delete_snapshot", reply, Err(err));
+                return;
+            }
+        };
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = backend.delete_snapshot_boxed(&id) => res.map_err(CoreError::from),
+            };
+            send_reply("webdav_delete_snapshot", reply, res);
+        });
     }
 
     pub(super) fn handle_get_app_directories(&self) -> AppDirectories {
@@ -925,12 +1007,30 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Spawns GitHub release check off `run_loop` and merges the result back into `RuntimeSlice::update`.
     pub(super) fn spawn_check_for_updates(
-        &self,
+        &mut self,
         automatic: bool,
         reply: Option<oneshot::Sender<Result<UpdateCheckResult, CoreError>>>,
     ) {
+        if self.update_check_in_flight {
+            if !automatic {
+                send_reply(
+                    "check_for_updates",
+                    reply,
+                    Err(CoreError::UpdateCheck(
+                        "an update check is already in progress".into(),
+                    )),
+                );
+            }
+            return;
+        }
+        self.update_check_in_flight = true;
         self.snapshots.publish_runtime(|runtime| {
-            runtime.update.stage = UpdateStage::Checking;
+            // Never clobber an active download, verification, or ready-to-install prompt with `Checking`.
+            let preserve_stage = runtime.update.stage.is_busy()
+                || matches!(runtime.update.stage, UpdateStage::ReadyToInstall { .. });
+            if !preserve_stage {
+                runtime.update.stage = UpdateStage::Checking;
+            }
             runtime.update.triggered_automatically = automatic;
         });
 

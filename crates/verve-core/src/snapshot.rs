@@ -391,6 +391,41 @@ impl KernelExitKind {
     }
 }
 
+/// In-flight kernel lifecycle transition published by [`crate::AppCoordinator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelTransitionState {
+    /// No kernel start, stop, or restart transition is currently running.
+    #[default]
+    Idle,
+    /// Kernel startup is in flight.
+    Starting,
+    /// Kernel stop is in flight.
+    Stopping,
+    /// Kernel restart is in flight.
+    Restarting,
+}
+
+impl KernelTransitionState {
+    /// Returns `true` when any kernel lifecycle transition is currently in flight.
+    #[must_use]
+    pub const fn is_busy(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+/// In-flight privileged `verve-service` lifecycle operation published by [`crate::AppCoordinator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceBusyAction {
+    /// Probing `verve-service` IPC availability and metadata.
+    Checking,
+    /// Installing or repairing `verve-service` (may show an OS elevation prompt).
+    Installing,
+    /// Uninstalling `verve-service` (may show an OS elevation prompt).
+    Uninstalling,
+}
+
 /// Runtime kernel status, routing mode, and active endpoint summary slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSlice {
@@ -400,6 +435,9 @@ pub struct RuntimeSlice {
     pub proxy_mode: ProxyMode,
     /// Whether the supervised proxy kernel process is currently running.
     pub kernel_running: bool,
+    /// In-flight kernel lifecycle transition (`Idle`, `Starting`, `Stopping`, `Restarting`).
+    #[serde(default)]
+    pub kernel_transition: KernelTransitionState,
     /// OS process ID of the running kernel, if active.
     pub kernel_pid: Option<u32>,
     /// Version string reported by the running kernel, if queried.
@@ -418,6 +456,9 @@ pub struct RuntimeSlice {
     /// Whether the running kernel actually has its TUN device up (confirmed via the kernel
     /// control plane, not the persisted intent in `SyncableConfig::tun_enabled`).
     pub tun_enabled: bool,
+    /// `true` while the coordinator is verifying that Mihomo brought up the TUN adapter.
+    #[serde(default)]
+    pub tun_verifying: bool,
     /// User-supplied system proxy bypass entries that the host OS proxy cannot express and are
     /// therefore ignored when applying the takeover (for example IPv6 CIDR on Windows).
     #[serde(default)]
@@ -426,6 +467,9 @@ pub struct RuntimeSlice {
     pub control_endpoint: Option<ControlEndpoint>,
     /// Last probed availability status of the privileged `verve-service` daemon.
     pub service_status: ServiceStatus,
+    /// In-flight `verve-service` check, install/repair, or uninstall operation, if any.
+    #[serde(default)]
+    pub service_busy: Option<ServiceBusyAction>,
     /// Semantic version string reported by `verve-service` during the most recent v2 handshake.
     #[serde(default)]
     pub service_version: Option<String>,
@@ -465,6 +509,9 @@ pub struct RuntimeSlice {
     /// First-start geo database download progress or failure.
     #[serde(default)]
     pub geo_data: GeoDataState,
+    /// `true` while an encrypted WebDAV snapshot upload is in flight.
+    #[serde(default)]
+    pub webdav_backing_up: bool,
     /// Non-`None` when live reload or compilation failed while the kernel was running, so the
     /// kernel fell back to (or kept) the previous valid configuration (`last_known_good.yaml`).
     /// Cleared on the next successful config apply, kernel start/restart, or stop.
@@ -722,6 +769,7 @@ impl Default for RuntimeSlice {
             revision: 0,
             proxy_mode: ProxyMode::Rule,
             kernel_running: false,
+            kernel_transition: KernelTransitionState::Idle,
             kernel_pid: None,
             kernel_version: None,
             kernel_started_at_unix_secs: None,
@@ -730,9 +778,11 @@ impl Default for RuntimeSlice {
             mixed_port: defaults.mixed_port,
             system_proxy_enabled: false,
             tun_enabled: false,
+            tun_verifying: false,
             sysproxy_bypass_dropped: Vec::new(),
             control_endpoint: None,
             service_status: ServiceStatus::Unknown,
+            service_busy: None,
             service_version: None,
             service_needs_repair: false,
             service_error_kind: None,
@@ -745,6 +795,7 @@ impl Default for RuntimeSlice {
             kernel_recovery: KernelRecoveryState::Idle,
             sysproxy_guard_paused: false,
             geo_data: GeoDataState::Idle,
+            webdav_backing_up: false,
             running_previous_revision: None,
             kernel_fault: None,
             tun_fault: None,

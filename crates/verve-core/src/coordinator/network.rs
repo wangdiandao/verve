@@ -25,7 +25,7 @@ use crate::coordinator::{
 };
 use crate::error::CoreError;
 use crate::service_ipc::ServiceErrorKind;
-use crate::snapshot::ServiceStatus;
+use crate::snapshot::{ServiceBusyAction, ServiceStatus};
 
 /// Timeout for probing Mihomo health after OS wake or network change.
 const WAKE_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -162,8 +162,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("update_dns_settings", reply, res);
             }
             KernelCommand::UpdateGeoData { reply } => {
-                let res = self.handle_update_geodata().await;
-                send_reply("update_geodata", reply, res);
+                self.spawn_update_geodata(reply);
             }
             KernelCommand::QueryDns {
                 name,
@@ -1065,9 +1064,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) async fn handle_update_geodata(&mut self) -> Result<(), CoreError> {
-        self.kernel.update_geodata().await?;
-        Ok(())
+    pub(super) fn spawn_update_geodata(
+        &self,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let kernel = Arc::clone(&self.kernel);
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = kernel.update_geodata() => res.map_err(CoreError::from),
+            };
+            send_reply("update_geodata", reply, res);
+        });
     }
 
     pub(super) fn handle_query_dns(
@@ -1219,11 +1229,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         match action {
             ServiceControlAction::CheckStatus => {
                 let epoch = self.service_probe_epoch;
+                self.snapshots.publish_runtime(|runtime| {
+                    if runtime.service_busy.is_none() {
+                        runtime.service_busy = Some(ServiceBusyAction::Checking);
+                    }
+                });
                 tokio::spawn(async move {
                     let probe = probe_service_status_detailed(ipc_client).await;
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
+                        action: ServiceControlAction::CheckStatus,
                         result: Ok(status),
                         probe: Some(probe),
                         ends_maintenance: false,
@@ -1232,7 +1248,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 });
             }
             ServiceControlAction::Install => {
+                if self.service_maintenance.is_some() {
+                    send_reply(
+                        "service_action",
+                        reply,
+                        Err(CoreError::InvalidInput(
+                            "a privileged service install or uninstall is already in progress"
+                                .into(),
+                        )),
+                    );
+                    return;
+                }
                 let epoch = self.bump_service_probe_epoch();
+                self.snapshots.publish_runtime(|runtime| {
+                    runtime.service_busy = Some(ServiceBusyAction::Installing);
+                });
                 // Installing or repairing stops the running service (and the kernel it
                 // supervises); that drop is expected and the kernel is restarted afterwards.
                 // Also auto-start after a successful install/repair when Service Mode is enabled
@@ -1305,6 +1335,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         let probe = probe_service_status_detailed(ipc_client).await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             epoch,
+                            action: ServiceControlAction::Install,
                             result: Err(err),
                             probe: Some(probe),
                             ends_maintenance: true,
@@ -1339,6 +1370,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     };
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
+                        action: ServiceControlAction::Install,
                         result,
                         probe: Some(probe),
                         ends_maintenance: true,
@@ -1347,10 +1379,25 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 });
             }
             ServiceControlAction::Uninstall => {
+                if self.service_maintenance.is_some() {
+                    send_reply(
+                        "service_action",
+                        reply,
+                        Err(CoreError::InvalidInput(
+                            "a privileged service install or uninstall is already in progress"
+                                .into(),
+                        )),
+                    );
+                    return;
+                }
                 let epoch = self.bump_service_probe_epoch();
-                // Stop any service-supervised kernel first, disable service_mode_enabled, and
-                // switch back to Direct supervision before removing the OS service. A kernel
-                // that was running is started again (directly) once the uninstall completes.
+                self.snapshots.publish_runtime(|runtime| {
+                    runtime.service_busy = Some(ServiceBusyAction::Uninstalling);
+                });
+                // Stop any service-supervised kernel before removing the OS service. Persisting
+                // `service_mode_enabled = false` and switching back to Direct supervision are
+                // deferred until uninstall actually succeeds so a cancelled UAC prompt preserves
+                // the user's Service Mode configuration.
                 self.begin_service_maintenance(self.kernel_expected_running, false);
                 if matches!(self.supervisor, KernelSupervisor::Service(_)) {
                     let _ = self.supervisor.refresh_running().await;
@@ -1363,25 +1410,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         );
                     }
                 }
-                if self.local.service_mode_enabled {
-                    self.local.service_mode_enabled = false;
-                    if let Err(err) = self.config_manager.save_local(&self.local) {
-                        tracing::warn!(
-                            error = %err,
-                            "failed to persist service_mode_enabled = false before uninstall"
-                        );
-                    }
-                    self.snapshots.publish_settings(|settings| {
-                        settings.local = self.local.clone();
-                    });
-                }
-                self.sync_supervisor_kind(false);
 
                 tokio::spawn(async move {
                     if let Err(err) = backend.uninstall_service().await {
                         let probe = probe_service_status_detailed(ipc_client).await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             epoch,
+                            action: ServiceControlAction::Uninstall,
                             result: Err(err),
                             probe: Some(probe),
                             ends_maintenance: true,
@@ -1394,6 +1429,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
+                        action: ServiceControlAction::Uninstall,
                         result: Ok(status),
                         probe: Some(probe),
                         ends_maintenance: true,

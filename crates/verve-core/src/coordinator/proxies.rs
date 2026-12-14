@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use verve_kernel::{
     KernelError, ProviderKind, ProxyGroup, ProxyKernel, ProxyProviderInfo, ProxyTopology,
 };
@@ -95,12 +96,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 );
             }
             ProxyCommand::UpdateProvider { kind, name, reply } => {
-                let res = self.handle_update_provider(kind, &name).await;
-                send_reply("update_provider", reply, res);
+                self.spawn_update_provider(kind, name, reply);
             }
             ProxyCommand::UpdateAllProviders { kind, reply } => {
-                let res = self.handle_update_all_providers(kind).await;
-                send_reply("update_all_providers", reply, res);
+                self.spawn_update_all_providers(kind, reply);
             }
             ProxyCommand::RefreshProxyProviders { reply } => {
                 let res = self.handle_refresh_proxy_providers().await;
@@ -112,10 +111,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 timeout,
                 reply,
             } => {
-                let res = self
-                    .handle_health_check_proxy_provider(&name, &url, timeout)
-                    .await;
-                send_reply("health_check_proxy_provider", reply, res);
+                self.spawn_health_check_proxy_provider(name, url, timeout, reply);
             }
         }
     }
@@ -301,7 +297,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let batch = self.delay_tests.next_batch();
         let kernel = Arc::clone(&self.kernel);
         let tx = self.internal_tx.clone();
-        let cancel = self.shutdown_token.child_token();
+        let cancel = self.delay_tests.child_token();
         tokio::spawn(run_delay_test(
             kernel, tx, cancel, batch, scope, timeout, reply,
         ));
@@ -402,75 +398,134 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(providers)
     }
 
-    pub(super) async fn handle_update_provider(
-        &mut self,
+    fn spawn_update_provider(
+        &self,
         kind: ProviderKind,
-        name: &str,
-    ) -> Result<(), CoreError> {
-        self.kernel.update_provider(kind, name).await?;
-        match kind {
-            ProviderKind::Rule => {
-                let _ = self.handle_refresh_rules().await?;
-            }
-            ProviderKind::Proxy => self.refresh_proxies_after_mutation("update_provider").await,
-        }
-        Ok(())
+        name: String,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let kernel = Arc::clone(&self.kernel);
+        let tx = self.internal_tx.clone();
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = kernel.update_provider(kind, &name) => res.map_err(CoreError::from),
+            };
+            let _ = tx.send(InternalEvent::ProviderOperationCompleted {
+                kind,
+                action: "update_provider",
+                result,
+                reply,
+            });
+        });
     }
 
-    pub(super) async fn handle_update_all_providers(
-        &mut self,
+    fn spawn_update_all_providers(
+        &self,
         kind: ProviderKind,
-    ) -> Result<(), CoreError> {
-        let mut first_error: Option<CoreError> = None;
-        match kind {
-            ProviderKind::Rule => {
-                let snapshot = self.kernel.fetch_rules().await?;
-                for provider in &snapshot.providers {
-                    if let Err(err) = self
-                        .kernel
-                        .update_provider(ProviderKind::Rule, &provider.name)
-                        .await
-                        && first_error.is_none()
-                    {
-                        first_error = Some(CoreError::Kernel(err));
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let kernel = Arc::clone(&self.kernel);
+        let tx = self.internal_tx.clone();
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let work = async move {
+                let mut first_error: Option<CoreError> = None;
+                match kind {
+                    ProviderKind::Rule => {
+                        let snapshot = kernel.fetch_rules().await?;
+                        for provider in &snapshot.providers {
+                            if let Err(err) = kernel
+                                .update_provider(ProviderKind::Rule, &provider.name)
+                                .await
+                                && first_error.is_none()
+                            {
+                                first_error = Some(CoreError::Kernel(err));
+                            }
+                        }
+                    }
+                    ProviderKind::Proxy => {
+                        let providers = kernel.fetch_proxy_providers().await?;
+                        for provider in &providers {
+                            if let Err(err) = kernel
+                                .update_provider(ProviderKind::Proxy, &provider.name)
+                                .await
+                                && first_error.is_none()
+                            {
+                                first_error = Some(CoreError::Kernel(err));
+                            }
+                        }
                     }
                 }
-                let _ = self.handle_refresh_rules().await?;
-            }
-            ProviderKind::Proxy => {
-                let providers = self.kernel.fetch_proxy_providers().await?;
-                for provider in &providers {
-                    if let Err(err) = self
-                        .kernel
-                        .update_provider(ProviderKind::Proxy, &provider.name)
-                        .await
-                        && first_error.is_none()
-                    {
-                        first_error = Some(CoreError::Kernel(err));
-                    }
+                if let Some(err) = first_error {
+                    return Err(err);
                 }
-                self.refresh_proxies_after_mutation("update_all_providers")
-                    .await;
-            }
-        }
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-        Ok(())
+                Ok(())
+            };
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = work => res,
+            };
+            let _ = tx.send(InternalEvent::ProviderOperationCompleted {
+                kind,
+                action: "update_all_providers",
+                result,
+                reply,
+            });
+        });
     }
 
-    pub(super) async fn handle_health_check_proxy_provider(
-        &mut self,
-        name: &str,
-        url: &str,
+    fn spawn_health_check_proxy_provider(
+        &self,
+        name: String,
+        url: String,
         timeout: Duration,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    ) {
+        let kernel = Arc::clone(&self.kernel);
+        let tx = self.internal_tx.clone();
+        let cancel = self.shutdown_token.child_token();
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                res = kernel.health_check_proxy_provider(&name, &url, timeout) => {
+                    res.map_err(CoreError::from)
+                }
+            };
+            let _ = tx.send(InternalEvent::ProviderOperationCompleted {
+                kind: ProviderKind::Proxy,
+                action: "health_check_proxy_provider",
+                result,
+                reply,
+            });
+        });
+    }
+
+    pub(super) async fn finish_provider_operation(
+        &mut self,
+        kind: ProviderKind,
+        action: &'static str,
+        result: Result<(), CoreError>,
     ) -> Result<(), CoreError> {
-        self.kernel
-            .health_check_proxy_provider(name, url, timeout)
-            .await?;
-        self.refresh_proxies_after_mutation("health_check_proxy_provider")
-            .await;
-        Ok(())
+        let should_refresh = result.is_ok() || action == "update_all_providers";
+        if should_refresh {
+            match kind {
+                ProviderKind::Rule => {
+                    if let Err(err) = self.handle_refresh_rules().await {
+                        tracing::warn!(action, error = %err, "rule snapshot refresh after provider update failed");
+                        if result.is_ok() {
+                            return Err(err);
+                        }
+                    }
+                }
+                ProviderKind::Proxy => self.refresh_proxies_after_mutation(action).await,
+            }
+        }
+        result
     }
 
     /// Refreshes the proxy topology after a kernel mutation that already succeeded; a refresh
@@ -495,15 +550,35 @@ pub(crate) struct DelayBatchId {
 }
 
 /// Latency test batches in flight.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct DelayTests {
     generation: u64,
     next_id: u64,
+    /// Root shutdown token used to derive per-generation cancellation tokens.
+    shutdown_token: CancellationToken,
+    /// Per-generation token cancelled immediately whenever [`Self::discard_all`] is called so
+    /// obsolete latency probes stop burning sockets right away.
+    generation_token: CancellationToken,
     /// Nodes of each live batch whose results have not arrived yet.
     pending: BTreeMap<u64, BTreeSet<String>>,
 }
 
 impl DelayTests {
+    pub(super) fn new(shutdown_token: CancellationToken) -> Self {
+        let generation_token = shutdown_token.child_token();
+        Self {
+            generation: 0,
+            next_id: 0,
+            shutdown_token,
+            generation_token,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    fn child_token(&self) -> CancellationToken {
+        self.generation_token.child_token()
+    }
+
     fn next_batch(&mut self) -> DelayBatchId {
         self.next_id += 1;
         DelayBatchId {
@@ -512,9 +587,12 @@ impl DelayTests {
         }
     }
 
-    /// Forgets every batch; their later events are ignored.
+    /// Cancels every in-flight batch immediately and rotates the generation token so later events
+    /// from obsolete probes are ignored.
     fn discard_all(&mut self) {
         self.generation += 1;
+        self.generation_token.cancel();
+        self.generation_token = self.shutdown_token.child_token();
         self.pending.clear();
     }
 
@@ -834,4 +912,39 @@ fn is_builtin_proxy_name(name: &str) -> bool {
         name.trim().to_ascii_uppercase().as_str(),
         "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delay_tests_discard_all_cancels_previous_generation_token_immediately() {
+        let root = CancellationToken::new();
+        let mut tests = DelayTests::new(root.clone());
+
+        let batch1 = tests.next_batch();
+        let tok1 = tests.child_token();
+        assert!(!tok1.is_cancelled());
+        assert!(tests.start(batch1, vec!["HK-1".into()]));
+
+        tests.discard_all();
+        assert!(
+            tok1.is_cancelled(),
+            "discard_all must immediately cancel in-flight probes from previous generation"
+        );
+        assert!(!tests.is_live(batch1));
+        assert!(tests.in_flight().is_empty());
+
+        let batch2 = tests.next_batch();
+        let tok2 = tests.child_token();
+        assert!(!tok2.is_cancelled());
+        assert!(tests.start(batch2, vec!["SG-1".into()]));
+
+        root.cancel();
+        assert!(
+            tok2.is_cancelled(),
+            "shutdown token cancellation must cascade to active generation token"
+        );
+    }
 }

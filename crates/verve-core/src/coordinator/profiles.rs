@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use verve_compiler::CommittedConfig;
-use verve_config::{ProfileEntry, ProfileSource, ProfileUsage};
+use verve_config::{ConfigManager, ProfileEntry, ProfileSource, ProfileUsage};
 use verve_kernel::ProxyKernel;
-use verve_sys::SystemProxyBackend;
+use verve_sys::{SystemProxyBackend, SystemProxyManager};
 
 use crate::commands::{BatchRefreshResult, ProfileCommand};
+use crate::coordinator::builder::SharedSystemProxyBackend;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
@@ -44,6 +45,40 @@ fn log_host(url: &str) -> &str {
     authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host)
+}
+
+/// Inputs captured on `run_loop` to probe available download routes asynchronously off the loop.
+pub(super) struct RouteProbeInputs {
+    pub(super) mixed_port: u16,
+    pub(super) kernel_running: bool,
+    pub(super) config_manager: ConfigManager,
+    pub(super) sysproxy_manager: SystemProxyManager<SharedSystemProxyBackend>,
+}
+
+/// Resolves active subscription download routes (`active.yaml` auth + OS proxy query) inside
+/// `spawn_blocking` so `run_loop` never blocks on WinINET or disk reads.
+pub(super) async fn resolve_fetch_routes_async(inputs: RouteProbeInputs) -> FetchRoutes {
+    tokio::task::spawn_blocking(move || {
+        let kernel = inputs.kernel_running.then(|| {
+            let auth = inputs
+                .config_manager
+                .read_active_yaml()
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(ProxyCredentials::from_config_yaml);
+            (inputs.mixed_port, auth)
+        });
+        let system = inputs
+            .sysproxy_manager
+            .backend()
+            .get_current()
+            .ok()
+            .and_then(|os| system_proxy_url(os.enable, &os.host, os.port, inputs.mixed_port));
+        FetchRoutes { kernel, system }
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Routes that can carry a subscription download right now.
@@ -436,7 +471,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
-        let routes = self.fetch_routes();
+        let route_probe = self.capture_route_probe_inputs();
         let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
@@ -446,13 +481,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = fetch_with_route_fallback(
-                    fetcher.as_ref(),
-                    &trimmed_url,
-                    &direct_options,
-                    &routes,
-                    &memory,
-                ) => res,
+                res = async {
+                    let routes = resolve_fetch_routes_async(route_probe).await;
+                    fetch_with_route_fallback(
+                        fetcher.as_ref(),
+                        &trimmed_url,
+                        &direct_options,
+                        &routes,
+                        &memory,
+                    )
+                    .await
+                } => res,
             };
 
             let _ = tx.send(InternalEvent::ImportRemote {
@@ -548,12 +587,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(entry)
     }
 
-    /// Spawns a single remote profile refresh off `run_loop`.
+    /// Spawns a single remote profile refresh off `run_loop` with single-flight protection.
     pub(super) fn spawn_refresh_profile(
         &mut self,
         profile_id: String,
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
     ) {
+        if self.in_flight_profile_refreshes.contains_key(&profile_id) {
+            send_reply(
+                "refresh_profile",
+                reply,
+                Err(CoreError::InvalidInput(format!(
+                    "profile `{profile_id}` is already refreshing"
+                ))),
+            );
+            return;
+        }
         let (url, fetch_options) = match self.prepare_remote_fetch_options(&profile_id) {
             Ok(pair) => pair,
             Err(err) => {
@@ -562,6 +611,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         };
 
+        let generation = self.next_profile_refresh_gen;
+        self.next_profile_refresh_gen = self.next_profile_refresh_gen.wrapping_add(1).max(1);
+        self.in_flight_profile_refreshes
+            .insert(profile_id.clone(), generation);
+
         self.snapshots.publish_profiles(|profiles| {
             profiles.refreshing_profile_ids.insert(profile_id.clone());
         });
@@ -569,51 +623,41 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
-        let routes = self.fetch_routes();
+        let route_probe = self.capture_route_probe_inputs();
         let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = fetch_with_route_fallback(
-                    fetcher.as_ref(),
-                    &url,
-                    &fetch_options,
-                    &routes,
-                    &memory,
-                ) => res,
+                res = async {
+                    let routes = resolve_fetch_routes_async(route_probe).await;
+                    fetch_with_route_fallback(
+                        fetcher.as_ref(),
+                        &url,
+                        &fetch_options,
+                        &routes,
+                        &memory,
+                    )
+                    .await
+                } => res,
             };
             let _ = tx.send(InternalEvent::RefreshProfile {
                 profile_id,
+                generation,
                 result,
                 reply,
             });
         });
     }
 
-    /// Routes available for subscription downloads right now: the running kernel's mixed port
-    /// (with the first `authentication` credential of the active runtime config) and the OS
-    /// proxy when it is enabled and does not point back at Verve's own port.
-    pub(super) fn fetch_routes(&self) -> FetchRoutes {
-        let mixed_port = self.syncable.mixed_port;
-        let kernel = self.supervisor.is_running().then(|| {
-            let auth = self
-                .config_manager
-                .read_active_yaml()
-                .ok()
-                .flatten()
-                .as_deref()
-                .and_then(ProxyCredentials::from_config_yaml);
-            (mixed_port, auth)
-        });
-        let system = self
-            .sysproxy_manager
-            .backend()
-            .get_current()
-            .ok()
-            .and_then(|os| system_proxy_url(os.enable, &os.host, os.port, mixed_port));
-        FetchRoutes { kernel, system }
+    fn capture_route_probe_inputs(&self) -> RouteProbeInputs {
+        RouteProbeInputs {
+            mixed_port: self.syncable.mixed_port,
+            kernel_running: self.supervisor.is_running(),
+            config_manager: self.config_manager.clone(),
+            sysproxy_manager: self.sysproxy_manager.clone(),
+        }
     }
 
     fn prepare_remote_fetch_options(
@@ -657,8 +701,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn commit_refreshed_profile(
         &mut self,
         profile_id: &str,
+        generation: u64,
         fetched: Result<FetchedSubscriptionDetails, CoreError>,
     ) -> Result<ProfileEntry, CoreError> {
+        let is_current = self
+            .in_flight_profile_refreshes
+            .get(profile_id)
+            .is_some_and(|&current| current == generation);
+        if is_current {
+            self.in_flight_profile_refreshes.remove(profile_id);
+        }
+
         let result = self
             .commit_refreshed_profile_inner(profile_id, fetched)
             .await;
@@ -666,7 +719,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let now = now_unix_secs();
         let profile_exists = self.syncable.profiles.iter().any(|p| p.id == profile_id);
         self.snapshots.publish_profiles(|profiles| {
-            profiles.refreshing_profile_ids.remove(profile_id);
+            if is_current {
+                profiles.refreshing_profile_ids.remove(profile_id);
+            }
             match &result {
                 Ok(_) => {
                     profiles.refresh_failures.remove(profile_id);
@@ -819,37 +874,41 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(updated_entry)
     }
 
-    /// Spawns a non-blocking batch refresh of all remote profiles.
+    /// Spawns a non-blocking batch refresh of all remote profiles not already refreshing.
     pub(super) fn spawn_refresh_all_profiles(
         &mut self,
         reply: Option<oneshot::Sender<Result<BatchRefreshResult, CoreError>>>,
     ) {
-        let targets: Vec<(String, String, FetchOptions)> = self
-            .syncable
-            .profiles
-            .iter()
-            .filter_map(|entry| match &entry.source {
-                ProfileSource::Remote {
-                    url,
-                    use_proxy,
-                    user_agent,
-                    timeout_secs,
-                    ..
-                } => {
-                    let mut opts = FetchOptions {
-                        use_proxy: *use_proxy,
-                        proxy_port: self.syncable.mixed_port,
-                        user_agent: user_agent.clone(),
-                        ..FetchOptions::default()
-                    };
-                    if let Some(secs) = timeout_secs {
-                        opts.timeout = Duration::from_secs(*secs);
-                    }
-                    Some((entry.id.clone(), url.clone(), opts))
+        let mut targets: Vec<(String, u64, String, FetchOptions)> = Vec::new();
+        for entry in &self.syncable.profiles {
+            if self.in_flight_profile_refreshes.contains_key(&entry.id) {
+                continue;
+            }
+            if let ProfileSource::Remote {
+                url,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+                ..
+            } = &entry.source
+            {
+                let mut opts = FetchOptions {
+                    use_proxy: *use_proxy,
+                    proxy_port: self.syncable.mixed_port,
+                    user_agent: user_agent.clone(),
+                    ..FetchOptions::default()
+                };
+                if let Some(secs) = timeout_secs {
+                    opts.timeout = Duration::from_secs(*secs);
                 }
-                ProfileSource::Local => None,
-            })
-            .collect();
+                let generation = self.next_profile_refresh_gen;
+                self.next_profile_refresh_gen =
+                    self.next_profile_refresh_gen.wrapping_add(1).max(1);
+                self.in_flight_profile_refreshes
+                    .insert(entry.id.clone(), generation);
+                targets.push((entry.id.clone(), generation, url.clone(), opts));
+            }
+        }
 
         if targets.is_empty() {
             send_reply(
@@ -861,7 +920,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.snapshots.publish_profiles(|profiles| {
-            for (id, _, _) in &targets {
+            for (id, _, _, _) in &targets {
                 profiles.refreshing_profile_ids.insert(id.clone());
             }
         });
@@ -869,12 +928,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let fetcher = Arc::clone(&self.subscription_fetcher);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
-        let routes = self.fetch_routes();
+        let route_probe = self.capture_route_probe_inputs();
         let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
+            let routes = resolve_fetch_routes_async(route_probe).await;
             let mut results = Vec::with_capacity(targets.len());
-            for (id, url, opts) in targets {
+            for (id, generation, url, opts) in targets {
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
@@ -886,7 +946,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         &memory,
                     ) => fetched,
                 };
-                results.push((id, res));
+                results.push((id, generation, res));
             }
             let _ = tx.send(InternalEvent::BatchRefresh { results, reply });
         });
@@ -894,11 +954,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     pub(super) async fn commit_batch_refreshed_profiles(
         &mut self,
-        results: Vec<(String, Result<FetchedSubscriptionDetails, CoreError>)>,
+        results: Vec<(String, u64, Result<FetchedSubscriptionDetails, CoreError>)>,
     ) -> BatchRefreshResult {
         let mut summary = BatchRefreshResult::default();
-        for (id, fetched) in results {
-            match self.commit_refreshed_profile(&id, fetched).await {
+        for (id, generation, fetched) in results {
+            match self
+                .commit_refreshed_profile(&id, generation, fetched)
+                .await
+            {
                 Ok(_) => summary.updated.push(id),
                 Err(err) => summary.failed.push((id, err.to_string())),
             }
@@ -1024,9 +1087,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.config_manager.remove_profile_files(&entry)?;
         self.state_store.remove_profile_metadata(profile_id)?;
 
+        self.in_flight_profile_refreshes.remove(profile_id);
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
             profiles.usages.remove(profile_id);
+            profiles.refreshing_profile_ids.remove(profile_id);
             profiles.refresh_failures.remove(profile_id);
             profiles.active_profile_id = self.syncable.active_profile_id.clone();
             if was_active {

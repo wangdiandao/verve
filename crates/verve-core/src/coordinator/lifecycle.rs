@@ -19,7 +19,7 @@ use crate::coordinator::network::probe_service_status_detailed;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
 use crate::error::{CoreError, TunUnavailableReason};
 use crate::service_ipc::ServiceErrorKind;
-use crate::snapshot::{KernelRecoveryState, ServiceStatus};
+use crate::snapshot::{KernelRecoveryState, KernelTransitionState, ServiceStatus};
 
 /// Number of consecutive watchdog supervisor IPC failures (with unresponsive Mihomo control plane)
 /// before confirming kernel/service loss and disabling OS System Proxy.
@@ -292,7 +292,38 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
+    /// Publishes an updated [`KernelTransitionState`] only when it differs from the snapshot.
+    pub(super) fn set_kernel_transition(&self, next: KernelTransitionState) {
+        if self.snapshots.snapshot().runtime.kernel_transition != next {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.kernel_transition = next;
+            });
+        }
+    }
+
+    /// Publishes an updated `tun_verifying` flag only when it differs from the snapshot.
+    fn set_tun_verifying(&self, verifying: bool) {
+        if self.snapshots.snapshot().runtime.tun_verifying != verifying {
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.tun_verifying = verifying;
+            });
+        }
+    }
+
     pub(super) async fn handle_start_kernel(&mut self) -> Result<u32, CoreError> {
+        let owns_transition =
+            self.snapshots.snapshot().runtime.kernel_transition == KernelTransitionState::Idle;
+        if owns_transition {
+            self.set_kernel_transition(KernelTransitionState::Starting);
+        }
+        let res = self.handle_start_kernel_inner().await;
+        if owns_transition {
+            self.set_kernel_transition(KernelTransitionState::Idle);
+        }
+        res
+    }
+
+    async fn handle_start_kernel_inner(&mut self) -> Result<u32, CoreError> {
         self.bump_service_probe_epoch();
         let _ = self.supervisor.refresh_running().await;
         if let Some(adopted_pid) = self.reconcile_existing_running_kernel().await? {
@@ -412,6 +443,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_stop_kernel(&mut self) -> Result<(), CoreError> {
+        let owns_transition =
+            self.snapshots.snapshot().runtime.kernel_transition == KernelTransitionState::Idle;
+        if owns_transition {
+            self.set_kernel_transition(KernelTransitionState::Stopping);
+        }
+        let res = self.handle_stop_kernel_inner().await;
+        if owns_transition {
+            self.set_kernel_transition(KernelTransitionState::Idle);
+        }
+        res
+    }
+
+    async fn handle_stop_kernel_inner(&mut self) -> Result<(), CoreError> {
         self.bump_service_probe_epoch();
         let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
         let is_service = matches!(self.supervisor, KernelSupervisor::Service(_));
@@ -457,11 +501,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_restart_kernel(&mut self) -> Result<u32, CoreError> {
-        let _ = self.supervisor.refresh_running().await;
-        if self.supervisor.is_running() {
-            self.handle_stop_kernel().await?;
+        self.set_kernel_transition(KernelTransitionState::Restarting);
+        let res = async {
+            let _ = self.supervisor.refresh_running().await;
+            if self.supervisor.is_running() {
+                self.handle_stop_kernel().await?;
+            }
+            self.handle_start_kernel().await
         }
-        self.handle_start_kernel().await
+        .await;
+        self.set_kernel_transition(KernelTransitionState::Idle);
+        res
     }
 
     /// Periodic watchdog detecting unexpected kernel crashes/exits or lost service connections.
@@ -1065,6 +1115,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// Cancels any active non-blocking TUN startup/reload verification grace window.
     pub(super) fn clear_tun_start_verification(&mut self) {
         self.tun_start_verify = None;
+        self.set_tun_verifying(false);
     }
 
     /// Returns the next scheduled poll instant when a TUN startup grace window is active.
@@ -1145,6 +1196,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     next_poll,
                     confirmed_down,
                 });
+                self.set_tun_verifying(true);
                 tracing::debug!(
                     timeout_ms = timeout.as_millis(),
                     confirmed_down,
@@ -1233,11 +1285,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn confirm_tun_enabled_blocking(&mut self) -> Option<TunUnavailableReason> {
         let pending = self.tun_start_verify.take();
         if !self.tun_requested_while_running() {
+            self.set_tun_verifying(false);
             self.publish_tun_truth(false, None);
             return None;
         }
 
         let wait_for_device = pending.is_some();
+        if wait_for_device {
+            self.set_tun_verifying(true);
+        }
         let timeout = if wait_for_device {
             self.tun_toggle_verify_timeout()
         } else {
@@ -1250,6 +1306,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         loop {
             match self.probe_tun_active_once().await {
                 TunProbeOutcome::Up => {
+                    self.set_tun_verifying(false);
                     self.publish_tun_truth(true, None);
                     return None;
                 }
@@ -1263,6 +1320,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             tokio::time::sleep(poll.min(deadline - now)).await;
         }
 
+        self.set_tun_verifying(false);
         if !confirmed_down {
             if wait_for_device {
                 tracing::warn!(

@@ -1039,3 +1039,120 @@ async fn stop_kernel_clears_stale_faults_and_window_geometry_persists_via_coordi
 
     h.handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn failed_service_uninstall_preserves_service_mode_and_clears_busy_state() {
+    struct FailingUninstaller;
+    impl ServiceControlBackend for FailingUninstaller {
+        fn install_service<'a>(
+            &'a self,
+            _trusted_dirs: &'a [PathBuf],
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn uninstall_service<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            Box::pin(async { Err(CoreError::InvalidInput("UAC cancelled by user".into())) })
+        }
+    }
+
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |config, _service, _sysproxy| {
+        config.service_control_backend = Some(Arc::new(FailingUninstaller));
+    });
+    h.activate(&yaml).await;
+    h.handle.bus().start_kernel().await.expect("start_kernel");
+    assert!(h.handle.snapshot().settings.local.service_mode_enabled);
+
+    let err = h
+        .handle
+        .bus()
+        .service_action(ServiceControlAction::Uninstall)
+        .await
+        .expect_err("failed uninstall must propagate error");
+    assert!(err.to_string().contains("UAC cancelled"));
+
+    let snap = h.handle.snapshot();
+    assert!(
+        snap.settings.local.service_mode_enabled,
+        "failed uninstall must preserve service_mode_enabled = true"
+    );
+    assert!(
+        snap.runtime.service_busy.is_none(),
+        "service_busy must clear after uninstall completes"
+    );
+    assert!(
+        snap.runtime.kernel_running,
+        "kernel must resume in Service Mode after failed uninstall"
+    );
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn overlapping_service_install_is_rejected_while_busy() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_clone = Arc::clone(&gate);
+
+    struct GatedInstaller {
+        gate: Arc<tokio::sync::Notify>,
+    }
+    impl ServiceControlBackend for GatedInstaller {
+        fn install_service<'a>(
+            &'a self,
+            _trusted_dirs: &'a [PathBuf],
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.gate.notified().await;
+                Ok(())
+            })
+        }
+
+        fn uninstall_service<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let (mut h, _yaml) = spawn_service_mode(SIMPLE_PROFILE, move |config, _service, _sysproxy| {
+        config.service_control_backend = Some(Arc::new(GatedInstaller { gate: gate_clone }));
+    });
+
+    let bus1 = h.handle.bus().clone();
+    let first =
+        tokio::spawn(async move { bus1.service_action(ServiceControlAction::Install).await });
+
+    // Wait until the first install marks service_busy = Some(Installing).
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if h.handle.snapshot().runtime.service_busy
+            == Some(verve_core::ServiceBusyAction::Installing)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "service_busy did not enter Installing"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let second_err = h
+        .handle
+        .bus()
+        .service_action(ServiceControlAction::Install)
+        .await
+        .expect_err("overlapping service install must be rejected");
+    assert!(matches!(second_err, CoreError::InvalidInput(_)));
+
+    gate.notify_one();
+    first
+        .await
+        .expect("join first install")
+        .expect("first install succeeds");
+    assert!(h.handle.snapshot().runtime.service_busy.is_none());
+
+    h.handle.shutdown().await.expect("shutdown");
+}

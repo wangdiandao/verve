@@ -457,9 +457,17 @@ async fn stopping_the_kernel_discards_results_of_running_tests() {
     assert!(snap.proxies.nodes.is_empty());
     assert!(snap.proxies.delay_testing.is_empty());
 
-    kernel.release(1);
-    let results = group_test.await.expect("join").expect("reply still sent");
-    assert_eq!(results.get("jp"), Some(&None));
+    // `discard_all()` cancels the generation token immediately on stop, so the in-flight probe
+    // aborts right away without waiting for `kernel.release(1)` or republishing stale topology.
+    let err = tokio::time::timeout(Duration::from_secs(2), group_test)
+        .await
+        .expect("cancelled delay test finishes promptly")
+        .expect("join")
+        .expect_err("cancelled delay test reports ChannelClosed");
+    assert!(
+        matches!(err, verve_core::CoreError::ChannelClosed),
+        "expected ChannelClosed after kernel stop, got: {err:?}"
+    );
     let snap = handle.snapshot();
     assert!(
         snap.proxies.nodes.is_empty(),

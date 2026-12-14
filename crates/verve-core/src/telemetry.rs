@@ -373,11 +373,11 @@ async fn run_stream_loop<K: ProxyKernel>(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    flush_pending_logs(&inner, &mut pending_logs);
+                    flush_pending_logs(&inner, &cancel, &mut pending_logs);
                     break;
                 }
                 _ = wait_optional_deadline(log_flush_deadline), if log_flush_deadline.is_some() => {
-                    flush_pending_logs(&inner, &mut pending_logs);
+                    flush_pending_logs(&inner, &cancel, &mut pending_logs);
                     log_flush_deadline = None;
                 }
                 item = stream.next() => {
@@ -385,7 +385,7 @@ async fn run_stream_loop<K: ProxyKernel>(
                         Some(Ok(TelemetryEvent::Log(entry))) => {
                             pending_logs.push(entry);
                             if pending_logs.len() >= LOG_BATCH_MAX_SIZE {
-                                flush_pending_logs(&inner, &mut pending_logs);
+                                flush_pending_logs(&inner, &cancel, &mut pending_logs);
                                 log_flush_deadline = None;
                             } else if log_flush_deadline.is_none() {
                                 log_flush_deadline = Some(
@@ -393,9 +393,11 @@ async fn run_stream_loop<K: ProxyKernel>(
                                 );
                             }
                         }
-                        Some(Ok(event)) => apply_telemetry_event(&inner, event, &mut prev_conns),
+                        Some(Ok(event)) => {
+                            apply_telemetry_event(&inner, &cancel, event, &mut prev_conns)
+                        }
                         Some(Err(err)) => {
-                            flush_pending_logs(&inner, &mut pending_logs);
+                            flush_pending_logs(&inner, &cancel, &mut pending_logs);
                             tracing::debug!(
                                 ?kind,
                                 generation,
@@ -406,7 +408,7 @@ async fn run_stream_loop<K: ProxyKernel>(
                             break;
                         }
                         None => {
-                            flush_pending_logs(&inner, &mut pending_logs);
+                            flush_pending_logs(&inner, &cancel, &mut pending_logs);
                             tracing::debug!(
                                 ?kind,
                                 generation,
@@ -432,7 +434,7 @@ async fn run_stream_loop<K: ProxyKernel>(
         backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
     }
 
-    flush_pending_logs(&inner, &mut pending_logs);
+    flush_pending_logs(&inner, &cancel, &mut pending_logs);
 }
 
 async fn wait_optional_deadline(deadline: Option<tokio::time::Instant>) {
@@ -484,9 +486,10 @@ async fn wait_for_kernel_running_or_idle(
 
 fn flush_pending_logs<K: ProxyKernel>(
     inner: &TelemetryHubInner<K>,
+    cancel: &CancellationToken,
     pending_logs: &mut Vec<LogEntry>,
 ) {
-    if pending_logs.is_empty() || inner.log_capacity == 0 {
+    if cancel.is_cancelled() || pending_logs.is_empty() || inner.log_capacity == 0 {
         pending_logs.clear();
         return;
     }
@@ -502,9 +505,13 @@ fn flush_pending_logs<K: ProxyKernel>(
 
 fn apply_telemetry_event<K: ProxyKernel>(
     inner: &TelemetryHubInner<K>,
+    cancel: &CancellationToken,
     event: TelemetryEvent,
     prev_conns: &mut HashMap<String, (ConnectionInfo, Instant)>,
 ) {
+    if cancel.is_cancelled() {
+        return;
+    }
     match event {
         TelemetryEvent::Traffic(sample) => {
             inner.snapshots.publish_telemetry(|telemetry| {

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
+use crate::http::{OutboundHttpOptions, build_outbound_client};
 use crate::subscription::read_response_bytes_capped;
 
 const EXIT_IP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -96,26 +97,25 @@ impl ReqwestExitIpLookup {
     fn build_client(&self, proxy_port: Option<u16>) -> Result<reqwest::Client, CoreError> {
         if let Some(port) = proxy_port {
             let proxy_url = format!("http://127.0.0.1:{port}");
-            let proxy = reqwest::Proxy::all(&proxy_url).map_err(|err| {
-                CoreError::ExitIp(format!("invalid local proxy `{proxy_url}`: {err}"))
-            })?;
-            return reqwest::Client::builder()
-                .timeout(self.timeout)
-                .user_agent(EXIT_IP_USER_AGENT)
-                .proxy(proxy)
-                .build()
-                .map_err(|err| {
-                    CoreError::ExitIp(format!("failed to build proxied HTTP client: {err}"))
-                });
+            return build_outbound_client(
+                OutboundHttpOptions::new(EXIT_IP_USER_AGENT)
+                    .timeout(self.timeout)
+                    .proxy_url(&proxy_url),
+            )
+            .map_err(|err| {
+                CoreError::ExitIp(format!(
+                    "failed to build proxied HTTP client (`{proxy_url}`): {err}"
+                ))
+            });
         }
 
         let client = self.direct_client.get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(self.timeout)
-                .user_agent(EXIT_IP_USER_AGENT)
-                .no_proxy()
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+            build_outbound_client(
+                OutboundHttpOptions::new(EXIT_IP_USER_AGENT)
+                    .timeout(self.timeout)
+                    .no_proxy(true),
+            )
+            .unwrap_or_else(|_| reqwest::Client::new())
         });
         Ok(client.clone())
     }
