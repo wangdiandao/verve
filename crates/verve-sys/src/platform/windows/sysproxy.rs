@@ -1,7 +1,9 @@
-//! Native Windows WinINET system proxy implementation with LAN + RAS/VPN enumeration,
-//! `ProxySettingsPerUser` policy awareness, PAC (`AutoConfigURL`) / `AutoDetect` preservation,
-//! and loss-free proxy server parsing.
+//! Native Windows WinINET system proxy implementation with per-connection LAN + RAS/VPN
+//! snapshot/restoration, `ProxySettingsPerUser` policy enforcement, `DefaultConnectionSettings`
+//! binary fallback parsing, PAC (`AutoConfigURL`) / `AutoDetect` preservation, and loss-free
+//! proxy server parsing.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
@@ -17,17 +19,20 @@ use windows_sys::Win32::Networking::WinInet::{
     PROXY_TYPE_PROXY,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey,
-    RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+    REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 
 use crate::SysError;
 use crate::sysproxy::{
-    SystemProxyState, format_proxy_server, parse_proxy_server, sanitize_windows_bypass_list,
+    SystemProxyConnectionState, SystemProxyState, WINDOWS_MAX_BYPASS_CHARS, format_proxy_server,
+    parse_proxy_server, sanitize_windows_bypass_list,
 };
 
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings";
+const INTERNET_CONNECTIONS_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
 const PROXY_POLICY_SUBKEY: &str =
     r"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings";
 const ERROR_RAS_BUFFER_TOO_SMALL: u32 = 603;
@@ -152,7 +157,8 @@ fn read_registry_string(hkey: HKEY, name: &str) -> Option<String> {
             &mut cb_data,
         )
     };
-    if status != ERROR_SUCCESS || reg_type != REG_SZ || cb_data == 0 {
+    let is_string_type = reg_type == REG_SZ || reg_type == REG_EXPAND_SZ;
+    if status != ERROR_SUCCESS || !is_string_type || cb_data == 0 {
         return None;
     }
 
@@ -170,7 +176,7 @@ fn read_registry_string(hkey: HKEY, name: &str) -> Option<String> {
             &mut actual_bytes,
         )
     };
-    if read_status != ERROR_SUCCESS || reg_type != REG_SZ {
+    if read_status != ERROR_SUCCESS || !(reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) {
         return None;
     }
 
@@ -180,6 +186,77 @@ fn read_registry_string(hkey: HKEY, name: &str) -> Option<String> {
         .position(|&c| c == 0)
         .unwrap_or(char_count.min(buf.len()));
     Some(String::from_utf16_lossy(&buf[..trimmed_end]))
+}
+
+fn read_registry_binary(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
+    let wide = wide_null(name);
+    let mut reg_type: u32 = 0;
+    let mut cb_data: u32 = 0;
+    // SAFETY: Size query with null output buffer.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wide.as_ptr(),
+            ptr::null_mut(),
+            &mut reg_type,
+            ptr::null_mut(),
+            &mut cb_data,
+        )
+    };
+    if status != ERROR_SUCCESS || reg_type != REG_BINARY || cb_data == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; cb_data as usize];
+    let mut actual_bytes = cb_data;
+    // SAFETY: `buf` has `actual_bytes` capacity.
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wide.as_ptr(),
+            ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut actual_bytes,
+        )
+    };
+    if read_status != ERROR_SUCCESS || reg_type != REG_BINARY {
+        return None;
+    }
+    buf.truncate(actual_bytes as usize);
+    Some(buf)
+}
+
+/// Parses the WinINET `PROXY_TYPE_*` flags word from a `DefaultConnectionSettings` binary blob.
+///
+/// Layout:
+/// - `[0..4]`: little-endian format version (`0x3C` or `0x46`)
+/// - `[4..8]`: little-endian revision counter
+/// - `[8..12]`: little-endian `PROXY_TYPE_*` bitmask (`0x01` Direct, `0x02` Proxy,
+///   `0x04` AutoProxyUrl, `0x08` AutoDetect)
+fn parse_default_connection_settings_flags(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let version = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if !(0x3C..=0x46).contains(&version) {
+        return None;
+    }
+    let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    Some(flags)
+}
+
+fn read_default_connection_settings_flags(root: HKEY) -> Option<u32> {
+    let subkey = wide_null(INTERNET_CONNECTIONS_SUBKEY);
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: Opening read-only Internet Settings\Connections registry key.
+    let status = unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+    let _guard = RegKeyGuard(hkey);
+    let raw = read_registry_binary(hkey, "DefaultConnectionSettings")?;
+    parse_default_connection_settings_flags(&raw)
 }
 
 fn query_registry_fallback() -> Result<SystemProxyState, SysError> {
@@ -199,14 +276,31 @@ fn query_registry_fallback() -> Result<SystemProxyState, SysError> {
     }
     let _guard = RegKeyGuard(hkey);
 
-    let enable = read_registry_dword(hkey, "ProxyEnable").unwrap_or(0) == 1;
+    let dcs_flags = read_default_connection_settings_flags(root);
+    let enable = match dcs_flags {
+        Some(flags) => (flags & PROXY_TYPE_PROXY) != 0,
+        None => read_registry_dword(hkey, "ProxyEnable").unwrap_or(0) == 1,
+    };
     let raw_server_str = read_registry_string(hkey, "ProxyServer").unwrap_or_default();
     let parsed = parse_proxy_server(&raw_server_str);
     let bypass = read_registry_string(hkey, "ProxyOverride").unwrap_or_default();
-    let auto_config_url = read_registry_string(hkey, "AutoConfigURL")
+    let raw_pac = read_registry_string(hkey, "AutoConfigURL")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let auto_detect = read_registry_dword(hkey, "AutoDetect").unwrap_or(0) != 0;
+    let auto_config_url = match dcs_flags {
+        Some(flags) => {
+            if (flags & PROXY_TYPE_AUTO_PROXY_URL) != 0 {
+                raw_pac
+            } else {
+                None
+            }
+        }
+        None => raw_pac,
+    };
+    let auto_detect = match dcs_flags {
+        Some(flags) => (flags & PROXY_TYPE_AUTO_DETECT) != 0,
+        None => read_registry_dword(hkey, "AutoDetect").unwrap_or(0) != 0,
+    };
 
     Ok(SystemProxyState {
         enable,
@@ -216,24 +310,49 @@ fn query_registry_fallback() -> Result<SystemProxyState, SysError> {
         raw_server: parsed.raw_server,
         auto_config_url,
         auto_detect,
+        connections: BTreeMap::new(),
     })
 }
 
-/// Queries the current Windows WinINET LAN system proxy state (manual proxy, bypass, PAC, AutoDetect).
+/// Queries the current Windows WinINET LAN system proxy state plus every enumerated RAS/VPN
+/// dial-up connection's independent proxy/PAC state.
 ///
 /// Never fails on fresh Windows installations, missing registry values, empty `ProxyServer`,
 /// hostnames, scheme prefixes, or per-protocol `http=...;https=...` proxy strings.
 pub(crate) fn get_current_detailed() -> Result<SystemProxyState, SysError> {
-    match query_wininet_connection(None) {
-        Ok(state) => Ok(state),
+    let mut state = match query_wininet_connection(None) {
+        Ok(state) => state,
         Err(err) => {
             tracing::debug!(
                 error = %err,
                 "InternetQueryOptionW failed; falling back to Windows Internet Settings registry"
             );
-            query_registry_fallback()
+            query_registry_fallback()?
+        }
+    };
+
+    for conn in enumerate_ras_connections() {
+        let name = String::from_utf16_lossy(&conn[..conn.len().saturating_sub(1)]);
+        if name.is_empty() {
+            continue;
+        }
+        match query_wininet_connection(Some(&conn)) {
+            Ok(conn_state) => {
+                state
+                    .connections
+                    .insert(name, SystemProxyConnectionState::from_state(&conn_state));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    ras_connection = %name,
+                    error = %err,
+                    "failed to query WinINET proxy state for RAS/VPN connection"
+                );
+            }
         }
     }
+
+    Ok(state)
 }
 
 fn query_wininet_connection(connection_wide: Option<&[u16]>) -> Result<SystemProxyState, SysError> {
@@ -320,6 +439,7 @@ fn query_wininet_connection(connection_wide: Option<&[u16]>) -> Result<SystemPro
         raw_server: parsed.raw_server,
         auto_config_url,
         auto_detect,
+        connections: BTreeMap::new(),
     })
 }
 
@@ -395,13 +515,19 @@ fn enumerate_ras_connections() -> Vec<Vec<u16>> {
     names
 }
 
+struct WinInetSetError {
+    io: std::io::Error,
+    /// `dwOptionError` returned by WinINET (1-based option index when set; 0 if unspecified).
+    option_error: u32,
+}
+
 fn set_wininet_options(
     connection_wide: Option<&[u16]>,
     flags: u32,
     server: &str,
     bypass: &str,
     pac_url: &str,
-) -> std::io::Result<()> {
+) -> Result<(), WinInetSetError> {
     let mut server_w = wide_null(server);
     let mut bypass_w = wide_null(bypass);
     let mut pac_w = wide_null(pac_url);
@@ -431,7 +557,7 @@ fn set_wininet_options(
         },
     ];
 
-    let list = INTERNET_PER_CONN_OPTION_LISTW {
+    let mut list = INTERNET_PER_CONN_OPTION_LISTW {
         dwSize: u32::try_from(std::mem::size_of::<INTERNET_PER_CONN_OPTION_LISTW>())
             .expect("INTERNET_PER_CONN_OPTION_LISTW size fits in u32"),
         pszConnection: connection_wide.map_or(ptr::null_mut(), |buf| buf.as_ptr().cast_mut()),
@@ -445,12 +571,15 @@ fn set_wininet_options(
         InternetSetOptionW(
             ptr::null(),
             INTERNET_OPTION_PER_CONNECTION_OPTION,
-            (&raw const list).cast(),
+            (&raw mut list).cast(),
             list.dwSize,
         )
     };
     if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+        return Err(WinInetSetError {
+            io: std::io::Error::last_os_error(),
+            option_error: list.dwOptionError,
+        });
     }
     Ok(())
 }
@@ -459,8 +588,20 @@ fn is_invalid_parameter(err: &std::io::Error) -> bool {
     err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
 }
 
+/// Maps WinINET `dwOptionError` (1-based index into our 4-element `[flags, server, bypass, pac]`
+/// option array) to a human-readable field name when identifiable.
+fn option_error_field(option_error: u32) -> Option<&'static str> {
+    match option_error {
+        1 => Some("flags"),
+        2 => Some("server"),
+        3 => Some("bypass"),
+        4 => Some("pac_url"),
+        _ => None,
+    }
+}
+
 /// Writes one connection's options, trying each bypass candidate in order while WinINET rejects
-/// the request with `ERROR_INVALID_PARAMETER` (os error 87).
+/// the request with `ERROR_INVALID_PARAMETER` (os error 87) attributable to the bypass list.
 ///
 /// A rejected `InternetSetOptionW` call leaves the connection untouched, so retries never stack
 /// partial state on top of each other.
@@ -472,6 +613,8 @@ fn set_connection_options(
     pac_url: &str,
 ) -> Result<(), SysError> {
     let mut rejected: Option<&str> = None;
+    let mut last_option_error: u32 = 0;
+
     for bypass in bypass_candidates {
         if let Some(rejected) = rejected {
             if bypass.is_empty() {
@@ -489,35 +632,58 @@ fn set_connection_options(
         }
         match set_wininet_options(connection_wide, flags, server, bypass, pac_url) {
             Ok(()) => return Ok(()),
-            Err(err) if is_invalid_parameter(&err) => rejected = Some(bypass),
+            Err(err) if is_invalid_parameter(&err.io) => {
+                last_option_error = err.option_error;
+                if matches!(
+                    option_error_field(err.option_error),
+                    Some("server" | "pac_url")
+                ) {
+                    let field = option_error_field(err.option_error).unwrap_or("unknown");
+                    return Err(SysError::Proxy(format!(
+                        "WinINET rejected the proxy {field} setting (os error 87, option_error={}): server `{server}`, pac_url `{pac_url}`",
+                        err.option_error
+                    )));
+                }
+                rejected = Some(bypass);
+            }
             Err(err) => {
                 return Err(SysError::Proxy(format!(
-                    "InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION) failed: {err}"
+                    "InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION) failed: {}",
+                    err.io
                 )));
             }
         }
     }
-    Err(SysError::Proxy(format!(
-        "WinINET rejected the proxy settings (os error 87): server `{server}`, bypass `{}`; \
-         remove unsupported entries (CIDR prefixes, bare IPv6, non-numeric ports) from the \
-         system proxy bypass list",
-        rejected.unwrap_or_default()
-    )))
+
+    let detail = match option_error_field(last_option_error) {
+        Some("server") => format!("WinINET rejected proxy server `{server}` (os error 87)"),
+        Some("pac_url") => format!("WinINET rejected PAC URL `{pac_url}` (os error 87)"),
+        _ => format!(
+            "WinINET rejected the proxy settings (os error 87, option_error={last_option_error}): \
+             server `{server}`, pac_url `{pac_url}`, bypass `{}`; remove unsupported entries \
+             (CIDR prefixes, bare IPv6, non-numeric ports) or shorten the bypass list to <= {WINDOWS_MAX_BYPASS_CHARS} characters",
+            rejected.unwrap_or_default()
+        ),
+    };
+    Err(SysError::Proxy(detail))
 }
 
 /// Bypass lists to try, in order, when writing `state`.
 ///
-/// The raw list goes first because a restored pre-takeover list may hold entries WinINET accepts
-/// but the sanitizer does not recognise; Verve's own takeover list is already sanitized, so both
-/// collapse into one candidate. The empty list is a last resort only while the manual proxy is
-/// disabled, where the bypass list is inert.
+/// The raw list goes first (when <= [`WINDOWS_MAX_BYPASS_CHARS`]) because a restored pre-takeover
+/// list may hold entries WinINET accepts that the sanitizer does not recognise; Verve's own
+/// takeover list is already sanitized and bounded, so both collapse into one candidate. The empty
+/// list is a last resort only while the manual proxy is disabled, where the bypass list is inert.
 fn bypass_candidates(state: &SystemProxyState) -> Vec<String> {
-    let mut candidates = vec![
-        state.bypass.trim().to_owned(),
-        sanitize_windows_bypass_list(&state.bypass)
-            .entries
-            .join(";"),
-    ];
+    let raw_trimmed = state.bypass.trim().to_owned();
+    let sanitized = sanitize_windows_bypass_list(&state.bypass)
+        .entries
+        .join(";");
+    let mut candidates = Vec::with_capacity(3);
+    if raw_trimmed.encode_utf16().count() <= WINDOWS_MAX_BYPASS_CHARS {
+        candidates.push(raw_trimmed);
+    }
+    candidates.push(sanitized);
     if !state.enable {
         candidates.push(String::new());
     }
@@ -549,15 +715,10 @@ fn broadcast_wininet_refresh() {
     }
 }
 
-/// Applies `state` to Windows WinINET across LAN (`NULL`) and all RAS/VPN dial-up connections,
-/// never writing `":0"`, falling back to a WinINET-compatible bypass list when the requested one
-/// is rejected, and broadcasting `INTERNET_OPTION_PROXY_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`.
-///
-/// Each connection receives one complete write (flags, server, bypass, PAC URL), as in
-/// clash-verge-rev's `sysproxy-rs`: the flags replace any PAC/AutoDetect bits on their own and a
-/// rejected write leaves the connection untouched, so a failed apply never wipes the user's
-/// existing proxy settings. The LAN write is authoritative; RAS/VPN writes are best effort.
-pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
+fn apply_single_connection(
+    connection_wide: Option<&[u16]>,
+    state: &SystemProxyState,
+) -> Result<(), SysError> {
     let server = format_proxy_server(state);
     let pac_url = state
         .auto_config_url
@@ -578,13 +739,38 @@ pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
         flags |= PROXY_TYPE_AUTO_DETECT;
     }
 
-    set_connection_options(None, flags, &server, &bypass_candidates, pac_url)?;
+    set_connection_options(connection_wide, flags, &server, &bypass_candidates, pac_url)
+}
+
+/// Applies `state` to Windows WinINET across LAN (`NULL`) and all RAS/VPN dial-up connections,
+/// verifying `ProxySettingsPerUser` policy before writing, restoring each RAS connection's own
+/// saved state when present in `state.connections`, never writing `":0"`, falling back to a
+/// WinINET-compatible bypass list when the requested one is rejected, and broadcasting
+/// `INTERNET_OPTION_PROXY_SETTINGS_CHANGED` + `INTERNET_OPTION_REFRESH`.
+pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
+    if !is_proxy_settings_per_user() {
+        if !crate::elevation::is_process_elevated() {
+            return Err(SysError::Proxy(
+                "Windows Group Policy enforces machine-wide proxy settings (ProxySettingsPerUser = 0); \
+                 administrator privileges or changing the policy are required to modify the system proxy"
+                    .into(),
+            ));
+        }
+        tracing::warn!(
+            "ProxySettingsPerUser = 0 (machine-wide HKLM proxy policy); applying system proxy settings with administrator privileges"
+        );
+    }
+
+    apply_single_connection(None, state)?;
 
     for conn in enumerate_ras_connections() {
-        if let Err(err) =
-            set_connection_options(Some(&conn), flags, &server, &bypass_candidates, pac_url)
-        {
-            let name = String::from_utf16_lossy(&conn[..conn.len().saturating_sub(1)]);
+        let name = String::from_utf16_lossy(&conn[..conn.len().saturating_sub(1)]);
+        let target_state = state
+            .connections
+            .get(&name)
+            .map(SystemProxyConnectionState::to_state);
+        let conn_state = target_state.as_ref().unwrap_or(state);
+        if let Err(err) = apply_single_connection(Some(&conn), conn_state) {
             tracing::warn!(
                 ras_connection = %name,
                 error = %err,
@@ -637,7 +823,40 @@ mod tests {
             ]
         );
 
+        // Oversized raw bypass (>2000 chars) skips directly to sanitized truncated list.
+        let oversized = SystemProxyState {
+            enable: true,
+            host: "127.0.0.1".into(),
+            port: 7897,
+            bypass: (0..200)
+                .map(|i| format!("host-{i:03}.corp.internal.example.com"))
+                .collect::<Vec<_>>()
+                .join(";"),
+            ..Default::default()
+        };
+        let cands = bypass_candidates(&oversized);
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].encode_utf16().count() <= WINDOWS_MAX_BYPASS_CHARS);
+
         assert_eq!(bypass_candidates(&SystemProxyState::default()), [""]);
+    }
+
+    #[test]
+    fn default_connection_settings_binary_flags_parse_accurately() {
+        let mut blob = vec![0u8; 16];
+        // Version 0x46 (70), counter 1, flags = DIRECT (1) | PROXY (2) | AUTO_DETECT (8) = 0x0B.
+        blob[0..4].copy_from_slice(&0x46u32.to_le_bytes());
+        blob[4..8].copy_from_slice(&1u32.to_le_bytes());
+        blob[8..12].copy_from_slice(&0x0Bu32.to_le_bytes());
+        let flags = parse_default_connection_settings_flags(&blob).unwrap();
+        assert_ne!(flags & PROXY_TYPE_PROXY, 0);
+        assert_eq!(flags & PROXY_TYPE_AUTO_PROXY_URL, 0);
+        assert_ne!(flags & PROXY_TYPE_AUTO_DETECT, 0);
+
+        // Truncated or unrecognized version returns None.
+        assert_eq!(parse_default_connection_settings_flags(&[0x46, 0, 0]), None);
+        blob[0..4].copy_from_slice(&0x99u32.to_le_bytes());
+        assert_eq!(parse_default_connection_settings_flags(&blob), None);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::RawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +57,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
+use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
     OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -113,6 +115,24 @@ const SERVICE_STOP_WAIT_HINT: Duration = Duration::from_secs(15);
 /// (an uninstall immediately followed by install while other handles are still open).
 const SERVICE_CREATE_RETRY_ATTEMPTS: u32 = 20;
 const SERVICE_CREATE_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Maximum backoff attempts when Windows Defender / antivirus transiently locks a freshly
+/// written file during `replace_file_with_displace`.
+const REPLACE_FILE_AV_RETRY_DELAYS_MS: &[u64] = &[100, 125, 150, 175, 200];
+
+/// Retry attempts and delay when `AttachConsole(pid)` transiently fails in Session 0.
+const ATTACH_CONSOLE_RETRY_ATTEMPTS: u32 = 3;
+const ATTACH_CONSOLE_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Returns `%SystemRoot%\System32\netsh.exe` (falling back to `C:\Windows\System32\netsh.exe`).
+fn system_netsh_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("netsh.exe")
+}
 
 /// Maximum wait time polling `\\.\pipe\verve-service` readiness after starting the service.
 const SERVICE_READY_POLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -473,9 +493,10 @@ unsafe extern "system" fn ignore_ctrl_break_handler(_ctrl_type: u32) -> i32 {
 /// Attempts to deliver a graceful `CTRL_BREAK_EVENT` to a child process group on Windows.
 ///
 /// When running in Session 0 (no attached console, such as under Windows SCM), temporarily
-/// attaches to the child's `CREATE_NO_WINDOW` console via `AttachConsole(pid)` under a process-wide
-/// mutex, suppresses self-delivery, sends `CTRL_BREAK_EVENT` to process group `pid`, and detaches
-/// via `FreeConsole()`.
+/// attaches to the child's `CREATE_NO_WINDOW` console via `AttachConsole(pid)` (with brief
+/// retries for transient console initialization races) under a process-wide mutex, suppresses
+/// self-delivery, sends `CTRL_BREAK_EVENT` to process group `pid`, and detaches via
+/// `FreeConsole()`.
 ///
 /// Returns `true` only if Win32 reported that the control event was delivered.
 pub(crate) fn request_graceful_stop(pid: u32) -> bool {
@@ -489,7 +510,21 @@ pub(crate) fn request_graceful_stop(pid: u32) -> bool {
     // SAFETY: Protected by `CONSOLE_CTRL_LOCK`; `AttachConsole` only succeeds when the current
     // process has no console (Session 0 service). If it fails with `ERROR_ACCESS_DENIED`, the
     // caller already owns an interactive console which we MUST NOT detach via `FreeConsole()`.
-    let attached = unsafe { AttachConsole(pid) != 0 };
+    let mut attached = false;
+    for attempt in 0..ATTACH_CONSOLE_RETRY_ATTEMPTS {
+        if unsafe { AttachConsole(pid) } != 0 {
+            attached = true;
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            break;
+        }
+        if attempt + 1 < ATTACH_CONSOLE_RETRY_ATTEMPTS {
+            std::thread::sleep(ATTACH_CONSOLE_RETRY_DELAY);
+        }
+    }
+
     if attached {
         // SAFETY: Suppress CTRL_C / CTRL_BREAK handling in our own service process while attached
         // to the child console, then detach before returning.
@@ -931,6 +966,34 @@ pub(crate) fn current_process_user_sid() -> io::Result<String> {
     Ok(info.user_sid)
 }
 
+/// Attempts to query the user SID of the active interactive console session via
+/// `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken`.
+///
+/// Succeeds when running under `LocalSystem` (which holds `SE_TCB_NAME`) so service installs or
+/// upgrades running from Session 0 can discover the logged-in desktop user; returns `None` when
+/// invoked from a standard elevated Administrator UAC process without `SE_TCB_NAME`.
+pub(crate) fn active_console_user_sid() -> Option<String> {
+    // SAFETY: `WTSGetActiveConsoleSessionId` takes no parameters and returns `0xFFFF_FFFF` when
+    // no interactive console session is attached.
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == u32::MAX {
+        return None;
+    }
+    let mut token_raw: HANDLE = std::ptr::null_mut();
+    // SAFETY: `token_raw` receives a primary user token handle on success.
+    let ok = unsafe { WTSQueryUserToken(session_id, &raw mut token_raw) };
+    if ok == 0 || token_raw.is_null() {
+        return None;
+    }
+    let token = OwnedHandle(token_raw);
+    query_token_info(token.0)
+        .ok()
+        .map(|info| info.user_sid)
+        .filter(|sid| {
+            is_valid_sid_string(sid) && sid != LOCAL_SYSTEM_SID && sid != BUILTIN_ADMINS_SID
+        })
+}
+
 /// Inspects the connected client PID and token credentials for a Windows Named Pipe server handle.
 ///
 /// Prefers `ImpersonateNamedPipeClient` + `OpenThreadToken` to inspect the exact pipe connection
@@ -1134,27 +1197,56 @@ pub(crate) fn create_secured_pipe_server(
     unsafe { opts.create_with_security_attributes_raw(endpoint, (&raw mut sa).cast()) }
 }
 
-/// Atomically replaces `dest` with `staged`, displacing a locked target to `*.displaced` if needed.
+fn is_transient_lock_error(err: &io::Error) -> bool {
+    let code = err.raw_os_error();
+    code == Some(ERROR_ACCESS_DENIED as i32) || code == Some(ERROR_SHARING_VIOLATION as i32)
+}
+
+/// Builds a sibling displaced filename that preserves the original file's name and extension
+/// (for example `geoip.metadb.<ts>.displaced` or `verve-service.exe.<ts>.displaced`).
+fn displaced_sibling_path(dest: &Path, ts_ms: u128) -> PathBuf {
+    let mut name = dest
+        .file_name()
+        .map(OsStr::to_os_string)
+        .unwrap_or_else(|| OsString::from("file"));
+    name.push(format!(".{ts_ms}.displaced"));
+    dest.with_file_name(name)
+}
+
+/// Atomically replaces `dest` with `staged`, retrying briefly on transient antivirus/Defender
+/// sharing locks BEFORE displacing a genuinely locked target to `<name>.<ts>.displaced`.
 pub(crate) fn replace_file_with_displace(staged: &Path, dest: &Path) -> io::Result<()> {
     let staged_w = wide_null(staged.as_os_str());
     let dest_w = wide_null(dest.as_os_str());
-    // SAFETY: Both wide paths are NUL-terminated UTF-16 buffers alive for the call.
-    let ok = unsafe {
-        MoveFileExW(
-            staged_w.as_ptr(),
-            dest_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        return Ok(());
+
+    let mut last_err: Option<io::Error> = None;
+    for (idx, &delay_ms) in std::iter::once(&0u64)
+        .chain(REPLACE_FILE_AV_RETRY_DELAYS_MS.iter())
+        .enumerate()
+    {
+        if idx > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        // SAFETY: Both wide paths are NUL-terminated UTF-16 buffers alive for the call.
+        let ok = unsafe {
+            MoveFileExW(
+                staged_w.as_ptr(),
+                dest_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !is_transient_lock_error(&err) {
+            return Err(err);
+        }
+        last_err = Some(err);
     }
 
-    let first_err = io::Error::last_os_error();
-    let os_code = first_err.raw_os_error();
-    let is_locked = os_code == Some(ERROR_ACCESS_DENIED as i32)
-        || os_code == Some(ERROR_SHARING_VIOLATION as i32);
-    if !is_locked || !dest.exists() {
+    let first_err = last_err.unwrap_or_else(io::Error::last_os_error);
+    if !dest.exists() {
         return Err(first_err);
     }
 
@@ -1162,7 +1254,7 @@ pub(crate) fn replace_file_with_displace(staged: &Path, dest: &Path) -> io::Resu
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let displaced = dest.with_extension(format!("exe.{ts}.displaced"));
+    let displaced = displaced_sibling_path(dest, ts);
     let displaced_w = wide_null(displaced.as_os_str());
     // SAFETY: Moving a running/locked executable to a sibling `*.displaced` name is permitted on Windows.
     let displace_ok = unsafe {
@@ -1199,7 +1291,7 @@ pub(crate) fn replace_file_with_displace(staged: &Path, dest: &Path) -> io::Resu
     Ok(())
 }
 
-/// Removes leftover `*.displaced` files from previous locked-EXE upgrades.
+/// Removes leftover `*.displaced` files from previous locked-EXE or runtime asset upgrades.
 pub(crate) fn sweep_displaced_binaries(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1242,23 +1334,56 @@ fn stage_service_binary(current_exe: &Path) -> io::Result<PathBuf> {
     Ok(to_spawn_path(&dest))
 }
 
-/// Adds or refreshes the Windows Defender Firewall inbound allow rule for a Mihomo binary path.
+/// Returns `true` when the managed Windows Defender Firewall rule currently exists and points to
+/// `program_path`.
+fn is_firewall_rule_matching(netsh: &Path, program_path: &Path) -> bool {
+    let name_arg = format!("name={WINDOWS_FIREWALL_RULE_NAME}");
+    let Ok(out) = std::process::Command::new(netsh)
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            &name_arg,
+            "verbose",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    let expected = normalize_windows_path(program_path);
+    !expected.is_empty() && stdout.contains(&expected)
+}
+
+/// Verifies and (re)applies the Windows Defender Firewall inbound allow rule for a Mihomo binary
+/// path using `%SystemRoot%\System32\netsh.exe`.
 pub(crate) fn ensure_mihomo_firewall_rule(mihomo_bin: &Path) {
     let clean = to_spawn_path(mihomo_bin);
     if !clean.is_file() {
         return;
     }
+    let netsh = system_netsh_path();
+    if is_firewall_rule_matching(&netsh, &clean) {
+        return;
+    }
+
     let program_arg = format!("program={}", clean.display());
     let name_arg = format!("name={WINDOWS_FIREWALL_RULE_NAME}");
 
-    let _ = std::process::Command::new("netsh")
+    let _ = std::process::Command::new(&netsh)
         .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 
-    match std::process::Command::new("netsh")
+    match std::process::Command::new(&netsh)
         .args([
             "advfirewall",
             "firewall",
@@ -1302,8 +1427,9 @@ pub(crate) fn ensure_mihomo_firewall_rule(mihomo_bin: &Path) {
 
 /// Removes the managed Windows Defender Firewall rule during uninstall.
 pub(crate) fn remove_mihomo_firewall_rule() {
+    let netsh = system_netsh_path();
     let name_arg = format!("name={WINDOWS_FIREWALL_RULE_NAME}");
-    let _ = std::process::Command::new("netsh")
+    let _ = std::process::Command::new(netsh)
         .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1359,12 +1485,14 @@ fn is_service_already_running(err: &windows_service::Error) -> bool {
     )
 }
 
-fn stop_service_and_wait(service: &Service, name: &str, timeout: Duration) {
+/// Stops `service` and polls until it reaches `ServiceState::Stopped` (returning `true`) or
+/// `timeout` elapses (returning `false`).
+fn stop_service_and_wait(service: &Service, name: &str, timeout: Duration) -> bool {
     let Ok(status) = service.query_status() else {
-        return;
+        return true;
     };
     if status.current_state == ServiceState::Stopped {
-        return;
+        return true;
     }
     if status.current_state != ServiceState::StopPending
         && let Err(err) = service.stop()
@@ -1375,15 +1503,16 @@ fn stop_service_and_wait(service: &Service, name: &str, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         match service.query_status() {
-            Ok(st) if st.current_state == ServiceState::Stopped => return,
+            Ok(st) if st.current_state == ServiceState::Stopped => return true,
             Ok(_) => std::thread::sleep(Duration::from_millis(200)),
-            Err(_) => return,
+            Err(_) => return true,
         }
     }
     tracing::warn!(
         service = name,
         "timed out waiting for Windows service to reach Stopped state"
     );
+    false
 }
 
 /// Splits a Windows SCM command line into argument tokens, preserving spaces inside `"..."`.
@@ -1725,13 +1854,23 @@ pub(crate) fn install_windows_service(
     )?;
 
     // 1. If `verve-service` already exists, stop it before staging the new binary.
+    //    Fail explicitly if the old service refuses to stop within the timeout so an upgrade never
+    //    reports success while the old binary is still running.
     let existing = match manager.open_service(WINDOWS_SERVICE_NAME, ServiceAccess::ALL_ACCESS) {
         Ok(service) => {
             tracing::info!(
                 service = WINDOWS_SERVICE_NAME,
                 "existing service detected; stopping before upgrade/reconfigure"
             );
-            stop_service_and_wait(&service, WINDOWS_SERVICE_NAME, SERVICE_STOP_POLL_TIMEOUT);
+            if !stop_service_and_wait(&service, WINDOWS_SERVICE_NAME, SERVICE_STOP_POLL_TIMEOUT) {
+                return Err(CliError::ServiceManager(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "existing Windows service '{WINDOWS_SERVICE_NAME}' did not stop within {}s; aborting upgrade so the old binary is not left running",
+                        SERVICE_STOP_POLL_TIMEOUT.as_secs()
+                    ),
+                )));
+            }
             Some(service)
         }
         Err(err) if is_service_not_found(&err) => None,
@@ -1739,14 +1878,15 @@ pub(crate) fn install_windows_service(
     };
 
     // 2. Resolve the owner: explicit `--owner`, otherwise preserve the owner from the existing
-    //    SCM command line, otherwise fall back to the UAC-elevated installing user's SID (when
-    //    not running as `LocalSystem`).
+    //    SCM command line, otherwise active console session user SID (when queryable, avoiding
+    //    standard-user OTS UAC lockout), otherwise fall back to the installing process's user SID.
     let preserve_existing_allowlist = owner.is_none();
     let existing_command_line = existing
         .as_ref()
         .and_then(|svc| svc.query_config().ok())
         .map(|cfg| cfg.executable_path.to_string_lossy().into_owned());
-    let installer_user_sid = current_process_user_sid().ok();
+    let console_user_sid = active_console_user_sid();
+    let installer_user_sid = console_user_sid.or_else(|| current_process_user_sid().ok());
     let owner = resolve_windows_install_owner(
         owner,
         existing_command_line.as_deref(),
@@ -1820,6 +1960,17 @@ pub(crate) fn install_windows_service(
             SERVICE_CREATE_RETRY_DELAY,
             || manager.create_service(&service_info, ServiceAccess::ALL_ACCESS),
         )
+        .map_err(|err| {
+            if is_service_marked_for_delete(&err) {
+                CliError::ServiceManager(io::Error::other(format!(
+                    "Windows service '{WINDOWS_SERVICE_NAME}' is still marked for deletion \
+                     (ERROR_SERVICE_MARKED_FOR_DELETE / 1072). Close Services MMC (services.msc) \
+                     or any process holding a handle to the service, or reboot Windows, and retry."
+                )))
+            } else {
+                CliError::WindowsService(err)
+            }
+        })
     };
     let service = match existing {
         Some(svc) => match svc.change_config(&service_info) {
@@ -1840,12 +1991,29 @@ pub(crate) fn install_windows_service(
         tracing::warn!(error = %err, "failed to set Windows service preshutdown timeout");
     }
 
-    // The Windows Firewall rule targets the protected kernel snapshot and is (re)applied by the
-    // supervisor on first spawn, so nothing needs to be done here.
-
-    if let Err(err) = service.start(&[] as &[&OsStr])
-        && !is_service_already_running(&err)
-    {
+    // Start the service, retrying if SCM transiently reports `ERROR_SERVICE_MARKED_FOR_DELETE`.
+    // Do NOT ignore `ERROR_SERVICE_ALREADY_RUNNING`: we stopped the service above so an already
+    // running error means an old binary is still alive.
+    let start_result = retry_while_marked_for_delete(
+        SERVICE_CREATE_RETRY_ATTEMPTS,
+        SERVICE_CREATE_RETRY_DELAY,
+        || service.start(&[] as &[&OsStr]),
+    );
+    if let Err(err) = start_result {
+        if is_service_marked_for_delete(&err) {
+            return Err(CliError::ServiceManager(io::Error::other(format!(
+                "failed to start '{WINDOWS_SERVICE_NAME}' because it is marked for deletion \
+                 (ERROR_SERVICE_MARKED_FOR_DELETE / 1072). Close Services MMC (services.msc) or \
+                 reboot Windows and retry."
+            ))));
+        }
+        if is_service_already_running(&err) {
+            return Err(CliError::ServiceManager(io::Error::other(format!(
+                "Windows service '{WINDOWS_SERVICE_NAME}' is still running an older instance \
+                 (ERROR_SERVICE_ALREADY_RUNNING / 1056) after upgrade stop; stop the service \
+                 manually and retry."
+            ))));
+        }
         return Err(CliError::WindowsService(err));
     }
 
@@ -1926,6 +2094,7 @@ fn set_status_best_effort(
     state: ServiceState,
     controls: ServiceControlAccept,
     exit_code: ServiceExitCode,
+    checkpoint: u32,
     wait_hint: Duration,
 ) -> Result<(), windows_service::Error> {
     handle.set_service_status(ServiceStatus {
@@ -1933,7 +2102,7 @@ fn set_status_best_effort(
         current_state: state,
         controls_accepted: controls,
         exit_code,
-        checkpoint: 0,
+        checkpoint,
         wait_hint,
         process_id: None,
     })
@@ -1953,6 +2122,8 @@ fn run_service_inner() -> Result<(), CliError> {
     let handler_shutdown = shutdown.clone();
     let handle_slot: Arc<StdMutex<Option<ServiceStatusHandle>>> = Arc::new(StdMutex::new(None));
     let handler_slot = Arc::clone(&handle_slot);
+    let stop_checkpoint = Arc::new(AtomicU32::new(1));
+    let handler_checkpoint = Arc::clone(&stop_checkpoint);
 
     let status_handle =
         service_control_handler::register(WINDOWS_SERVICE_NAME, move |control_event| {
@@ -1962,15 +2133,21 @@ fn run_service_inner() -> Result<(), CliError> {
                 // Wintun routes and restore DNS. `Shutdown` is kept for older registrations.
                 ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
                     if let Some(handle) = *handler_slot.lock().unwrap_or_else(|p| p.into_inner()) {
+                        let cp = handler_checkpoint.fetch_add(1, Ordering::Relaxed);
                         let _ = set_status_best_effort(
                             handle,
                             ServiceState::StopPending,
                             ServiceControlAccept::empty(),
                             ServiceExitCode::Win32(0),
+                            cp,
                             SERVICE_STOP_WAIT_HINT,
                         );
                     }
                     handler_shutdown.trigger();
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::PowerEvent(param) => {
+                    tracing::debug!(?param, "Windows SCM power event received by verve-service");
                     ServiceControlHandlerResult::NoError
                 }
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -1986,6 +2163,7 @@ fn run_service_inner() -> Result<(), CliError> {
         ServiceState::StartPending,
         ServiceControlAccept::empty(),
         ServiceExitCode::Win32(0),
+        1,
         Duration::from_secs(10),
     )?;
 
@@ -2009,8 +2187,11 @@ fn run_service_inner() -> Result<(), CliError> {
                 && let Err(err) = set_status_best_effort(
                     ready_handle,
                     ServiceState::Running,
-                    ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
+                    ServiceControlAccept::STOP
+                        | ServiceControlAccept::PRESHUTDOWN
+                        | ServiceControlAccept::POWER_EVENT,
                     ServiceExitCode::Win32(0),
+                    0,
                     Duration::default(),
                 )
             {
@@ -2027,14 +2208,37 @@ fn run_service_inner() -> Result<(), CliError> {
         .await;
 
         let _ = ready_watcher.await;
-        let _ = set_status_best_effort(
-            status_handle,
-            ServiceState::StopPending,
-            ServiceControlAccept::empty(),
-            ServiceExitCode::Win32(0),
-            SERVICE_STOP_WAIT_HINT,
-        );
+
+        // Keep incrementing `StopPending` checkpoint every 2 seconds while awaiting
+        // `supervisor.lock()` and graceful kernel shutdown so SCM never treats the service as
+        // hung if an in-flight `StageRuntime` briefly holds the supervisor mutex.
+        let stop_done = Arc::new(AtomicBool::new(false));
+        let hb_done = Arc::clone(&stop_done);
+        let hb_checkpoint = Arc::clone(&stop_checkpoint);
+        let hb_handle = status_handle;
+        let stop_heartbeat = std::thread::spawn(move || {
+            while !hb_done.load(Ordering::SeqCst) {
+                let cp = hb_checkpoint.fetch_add(1, Ordering::Relaxed);
+                let _ = set_status_best_effort(
+                    hb_handle,
+                    ServiceState::StopPending,
+                    ServiceControlAccept::empty(),
+                    ServiceExitCode::Win32(0),
+                    cp,
+                    SERVICE_STOP_WAIT_HINT,
+                );
+                for _ in 0..20 {
+                    if hb_done.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+
         supervisor.lock().await.shutdown().await;
+        stop_done.store(true, Ordering::SeqCst);
+        let _ = stop_heartbeat.join();
         res
     });
 
@@ -2049,6 +2253,7 @@ fn run_service_inner() -> Result<(), CliError> {
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         exit_code,
+        0,
         Duration::default(),
     )?;
 
@@ -2110,5 +2315,26 @@ mod tests {
             assert!(normalize_windows_path(segment).starts_with(&temp_trimmed));
             assert_ne!(normalize_windows_path(segment), temp_trimmed);
         }
+    }
+
+    #[test]
+    fn displaced_sibling_path_preserves_original_extension_for_non_exe_files() {
+        let metadb = Path::new(r"C:\ProgramData\Verve\service-runtime\geoip.metadb");
+        assert_eq!(
+            displaced_sibling_path(metadb, 12345),
+            PathBuf::from(r"C:\ProgramData\Verve\service-runtime\geoip.metadb.12345.displaced")
+        );
+        let exe = Path::new(r"C:\ProgramData\Verve\service\verve-service.exe");
+        assert_eq!(
+            displaced_sibling_path(exe, 999),
+            PathBuf::from(r"C:\ProgramData\Verve\service\verve-service.exe.999.displaced")
+        );
+    }
+
+    #[test]
+    fn system_netsh_path_points_under_system32() {
+        let netsh = system_netsh_path();
+        let lower = normalize_windows_path(&netsh);
+        assert!(lower.ends_with(r"\system32\netsh.exe"), "{lower}");
     }
 }

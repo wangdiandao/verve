@@ -1,9 +1,7 @@
 //! Anti-zombie kernel process supervisor, isolated runtime staging, orphan cleanup,
 //! and IPC request dispatcher.
 
-#[cfg(windows)]
-use std::collections::HashSet;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,15 +66,22 @@ const KERNEL_SNAPSHOT_SUBDIR: &str = "kernel";
 /// Monotonic counter keeping fallback temporary runtime directories unique per supervisor instance.
 static RUNTIME_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Non-executable asset file extensions permitted during runtime staging.
+/// Non-executable asset file extensions permitted in general runtime and provider directories.
 const ALLOWED_ASSET_EXTENSIONS: &[&str] = &[
-    "mmdb", "metadb", "dat", "yaml", "yml", "txt", "mrs", "list", "json", "crt", "pem",
+    "mmdb", "metadb", "dat", "yaml", "yml", "txt", "mrs", "list", "json", "crt", "pem", "key",
+    "cer", "der",
 ];
 
-/// Executable or library extensions explicitly denied (defense-in-depth).
-const DENIED_ASSET_EXTENSIONS: &[&str] = &[
-    "dll", "exe", "sys", "bat", "cmd", "ps1", "vbs", "js", "scr", "com", "msi", "so", "dylib",
-    "sh", "py", "rb", "pl",
+/// Additional static web asset extensions permitted ONLY inside `ui` / `dashboard` directories.
+const ALLOWED_UI_ASSET_EXTENSIONS: &[&str] = &[
+    "html", "htm", "css", "svg", "png", "jpg", "jpeg", "webp", "ico", "woff", "woff2", "ttf",
+    "map", "js", "mjs",
+];
+
+/// Executable or library extensions explicitly denied everywhere (defense-in-depth).
+const DENIED_EXECUTABLE_EXTENSIONS: &[&str] = &[
+    "dll", "exe", "sys", "bat", "cmd", "ps1", "vbs", "scr", "com", "msi", "so", "dylib", "sh",
+    "py", "rb", "pl",
 ];
 
 /// Allowlisted subdirectories staged recursively from caller `work_dir`.
@@ -86,14 +91,41 @@ const ALLOWED_ASSET_SUBDIRS: &[&str] = &[
     "rulesets",
     "proxy_providers",
     "rule_providers",
+    "rules",
     "geo",
+    "certs",
+    "ui",
+    "dashboard",
 ];
 
-/// Filenames skipped during top-level asset copy so service-managed state is preserved.
+/// Subdirectories where extensionless files (for example `./providers/airport1`) are permitted.
+const EXTENSIONLESS_ALLOWED_SUBDIRS: &[&str] = &[
+    "providers",
+    "ruleset",
+    "rulesets",
+    "proxy_providers",
+    "rule_providers",
+    "rules",
+];
+
+/// Subdirectories representing static web dashboards where `.html`/`.css`/`.js` assets are allowed.
+const UI_ASSET_SUBDIRS: &[&str] = &["ui", "dashboard"];
+
+/// Subdirectories whose contents are strictly user-staged (not written at runtime by Mihomo),
+/// so stale files removed from `source_work_dir` can be safely pruned from `service-runtime`.
+const PRUNABLE_ASSET_SUBDIRS: &[&str] = &["certs", "ui", "dashboard"];
+
+/// GeoData extensions that Mihomo itself can update in-place inside `service-runtime` (via
+/// `POST /configs/geo`); newer service-side copies must not be overwritten by older user copies,
+/// and service-downloaded copies must not be pruned.
+const GEODATA_EXTENSIONS: &[&str] = &["mmdb", "metadb", "dat"];
+
+/// Filenames skipped during top-level asset copy and pruning so service-managed state is preserved.
 const SKIPPED_TOP_LEVEL_FILES: &[&str] = &[
     "cache.db",
     "cache.db-wal",
     "cache.db-shm",
+    "ctl.sock",
     ORPHAN_PID_RECORD_FILE,
     "sysproxy_takeover.json",
     "last_known_good.yaml",
@@ -195,6 +227,8 @@ struct SupervisedChild {
     job: Option<crate::platform::KillOnCloseJob>,
     #[cfg(unix)]
     pgid: Option<i32>,
+    #[cfg(unix)]
+    socket_acl_task: Option<JoinHandle<()>>,
 }
 
 /// Privileged single-kernel process supervisor serving [`IpcRequest`] primitives.
@@ -208,8 +242,6 @@ pub struct ServiceSupervisor {
     last_exit_reason: Option<String>,
     restart_count: u32,
     staged_config_path: Option<PathBuf>,
-    #[cfg(windows)]
-    firewall_configured_bins: HashSet<PathBuf>,
 }
 
 impl ServiceSupervisor {
@@ -236,8 +268,6 @@ impl ServiceSupervisor {
             last_exit_reason: None,
             restart_count: 0,
             staged_config_path: None,
-            #[cfg(windows)]
-            firewall_configured_bins: HashSet::new(),
         }
     }
 
@@ -384,6 +414,10 @@ impl ServiceSupervisor {
             #[cfg(windows)]
             {
                 entry.job = None;
+            }
+            #[cfg(unix)]
+            if let Some(task) = entry.socket_acl_task.take() {
+                task.abort();
             }
             drain_output_tasks(
                 entry.stdout_task.take(),
@@ -668,9 +702,8 @@ impl ServiceSupervisor {
 
         #[cfg(windows)]
         {
-            if self.firewall_configured_bins.insert(exec_path.clone())
-                && crate::platform::current_process_user_sid()
-                    .is_ok_and(|sid| sid == crate::platform::LOCAL_SYSTEM_SID)
+            if crate::platform::current_process_user_sid()
+                .is_ok_and(|sid| sid == crate::platform::LOCAL_SYSTEM_SID)
             {
                 crate::platform::ensure_mihomo_firewall_rule(&exec_path);
             }
@@ -736,8 +769,29 @@ impl ServiceSupervisor {
 
         // Observe briefly to catch immediate crashes (e.g. bad config, port bind failure, missing
         // runtime dependency) and drain stdout/stderr so diagnostics are returned directly.
+        // On Unix, also grant the recorded `--owner` user `connect(2)` access to Mihomo's
+        // `-ext-ctl-unix` socket as soon as the root kernel binds it under `umask(0o077)`.
+        #[cfg(unix)]
+        let mut unix_socket_acl_applied = false;
         let deadline = Instant::now() + EARLY_EXIT_CHECK_WINDOW;
         loop {
+            #[cfg(unix)]
+            if !unix_socket_acl_applied {
+                match crate::platform::grant_unix_kernel_socket_access(
+                    Path::new(&args.ctrl_endpoint),
+                    self.policy.owner.as_deref(),
+                ) {
+                    Ok(true) => unix_socket_acl_applied = true,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            socket = %args.ctrl_endpoint,
+                            error = %err,
+                            "failed to set owner permissions on Unix kernel controller socket"
+                        );
+                    }
+                }
+            }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     #[cfg(windows)]
@@ -779,6 +833,37 @@ impl ServiceSupervisor {
             }
         }
 
+        // If Mihomo is still initializing (e.g. loading large GeoIP databases) and has not bound
+        // `-ext-ctl-unix` within the 150ms early-exit window, keep polling briefly in the
+        // background so `--owner` receives socket ownership as soon as it appears.
+        #[cfg(unix)]
+        let socket_acl_task = if !unix_socket_acl_applied {
+            let sock_path = PathBuf::from(&args.ctrl_endpoint);
+            let owner = self.policy.owner.clone();
+            Some(tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    match crate::platform::grant_unix_kernel_socket_access(
+                        &sock_path,
+                        owner.as_deref(),
+                    ) {
+                        Ok(true) => return,
+                        Ok(false) => tokio::time::sleep(WAIT_POLL_INTERVAL).await,
+                        Err(err) => {
+                            tracing::warn!(
+                                socket = %sock_path.display(),
+                                error = %err,
+                                "failed to set owner permissions on Unix kernel controller socket"
+                            );
+                            return;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         self.write_orphan_pid_record(pid, &exec_path);
 
         let endpoint = args.ctrl_endpoint.clone();
@@ -797,6 +882,8 @@ impl ServiceSupervisor {
             job,
             #[cfg(unix)]
             pgid,
+            #[cfg(unix)]
+            socket_acl_task,
         });
 
         Ok((pid, endpoint))
@@ -807,8 +894,13 @@ impl Drop for ServiceSupervisor {
     fn drop(&mut self) {
         if let Some(mut entry) = self.active.take() {
             #[cfg(unix)]
-            if let Some(pgid) = entry.pgid.take() {
-                crate::platform::terminate_process_group(pgid, libc::SIGKILL);
+            {
+                if let Some(task) = entry.socket_acl_task.take() {
+                    task.abort();
+                }
+                if let Some(pgid) = entry.pgid.take() {
+                    crate::platform::terminate_process_group(pgid, libc::SIGKILL);
+                }
             }
             let _ = entry.child.start_kill();
             if let Some(task) = entry.stdout_task.take() {
@@ -941,20 +1033,66 @@ pub(crate) fn stage_runtime_assets(
     Ok((to_spawn_path(&staged_config), to_spawn_path(runtime_dir)))
 }
 
-fn is_allowed_asset_file(path: &Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetScope {
+    TopLevel,
+    ProviderOrRuleset,
+    GeneralSubdir,
+    UiSubdir,
+}
+
+impl AssetScope {
+    fn for_top_level_subdir(lower_name: &str) -> Self {
+        if UI_ASSET_SUBDIRS.contains(&lower_name) {
+            Self::UiSubdir
+        } else if EXTENSIONLESS_ALLOWED_SUBDIRS.contains(&lower_name) {
+            Self::ProviderOrRuleset
+        } else {
+            Self::GeneralSubdir
+        }
+    }
+
+    fn preserve_newer_service_copy(self, path: &Path) -> bool {
+        if matches!(self, Self::ProviderOrRuleset) {
+            return true;
+        }
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| GEODATA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+    }
+}
+
+fn is_allowed_asset_file(path: &Path, scope: AssetScope) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        // Allow extensionless provider/ruleset files (e.g. `./providers/airport1`) inside
+        // whitelisted provider/ruleset directories, excluding hidden dotfiles.
+        if scope == AssetScope::ProviderOrRuleset {
+            return path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| !name.is_empty() && !name.starts_with('.'));
+        }
         return false;
     };
     let lower = ext.to_ascii_lowercase();
-    if DENIED_ASSET_EXTENSIONS.contains(&lower.as_str()) {
+    if DENIED_EXECUTABLE_EXTENSIONS.contains(&lower.as_str()) {
         return false;
     }
-    ALLOWED_ASSET_EXTENSIONS.contains(&lower.as_str())
+    if ALLOWED_ASSET_EXTENSIONS.contains(&lower.as_str()) {
+        return true;
+    }
+    scope == AssetScope::UiSubdir && ALLOWED_UI_ASSET_EXTENSIONS.contains(&lower.as_str())
 }
 
 fn is_skipped_top_level_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     SKIPPED_TOP_LEVEL_FILES.contains(&lower.as_str())
+}
+
+fn is_geodata_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| GEODATA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 fn stage_top_level_assets(
@@ -969,6 +1107,14 @@ fn stage_top_level_assets(
             source_work_dir.display()
         )
     })?;
+
+    let mut present_top_files: HashSet<String> = HashSet::new();
+    let mut present_prunable_subdirs: HashSet<String> = HashSet::new();
+    if let Some(cfg_name) = source_config.file_name().and_then(|n| n.to_str()) {
+        present_top_files
+            .insert(sanitize_staged_config_filename(source_config).to_ascii_lowercase());
+        present_top_files.insert(cfg_name.to_ascii_lowercase());
+    }
 
     for entry in entries.flatten() {
         let src_path = entry.path();
@@ -998,7 +1144,12 @@ fn stage_top_level_assets(
         if file_type.is_dir() {
             let lower = name.to_ascii_lowercase();
             if ALLOWED_ASSET_SUBDIRS.contains(&lower.as_str()) {
-                stage_subdir_recursive(&src_path, &dst_path, 1, copied_files)?;
+                let scope = AssetScope::for_top_level_subdir(&lower);
+                let prune_stale = PRUNABLE_ASSET_SUBDIRS.contains(&lower.as_str());
+                if prune_stale {
+                    present_prunable_subdirs.insert(lower);
+                }
+                stage_subdir_recursive(&src_path, &dst_path, 1, scope, prune_stale, copied_files)?;
             }
             continue;
         }
@@ -1011,7 +1162,7 @@ fn stage_top_level_assets(
             continue;
         }
 
-        if !is_allowed_asset_file(&src_path) {
+        if !is_allowed_asset_file(&src_path, AssetScope::TopLevel) {
             tracing::debug!(
                 path = %src_path.display(),
                 "skipping non-allowlisted file during runtime asset staging"
@@ -1019,19 +1170,76 @@ fn stage_top_level_assets(
             continue;
         }
 
-        stage_single_asset_file(&src_path, &dst_path, copied_files)?;
+        present_top_files.insert(name.to_ascii_lowercase());
+        stage_single_asset_file(&src_path, &dst_path, AssetScope::TopLevel, copied_files)?;
     }
 
+    prune_stale_top_level_entries(runtime_dir, &present_top_files, &present_prunable_subdirs);
+
     Ok(())
+}
+
+/// Removes stale top-level staged files and prunable subdirectories (`certs`, `ui`, `dashboard`)
+/// that no longer exist in `source_work_dir`, while preserving service-managed state (`cache.db`,
+/// `kernel/`, `tmp/`, `runtime_pid.json`), active GeoData databases, and Mihomo-managed provider
+/// directories.
+fn prune_stale_top_level_entries(
+    runtime_dir: &Path,
+    present_top_files: &HashSet<String>,
+    present_prunable_subdirs: &HashSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".displaced") {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if PRUNABLE_ASSET_SUBDIRS.contains(&lower.as_str())
+                && !present_prunable_subdirs.contains(&lower)
+            {
+                tracing::debug!(path = %path.display(), "pruning removed runtime asset directory");
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        if is_skipped_top_level_file(name) || is_geodata_file(&path) {
+            continue;
+        }
+        if !present_top_files.contains(&lower) {
+            tracing::debug!(path = %path.display(), "pruning stale top-level runtime asset");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn stage_subdir_recursive(
     src_dir: &Path,
     dst_dir: &Path,
     depth: usize,
+    scope: AssetScope,
+    prune_stale: bool,
     copied_files: &mut usize,
 ) -> Result<(), String> {
     if depth > MAX_STAGED_SUBDIR_DEPTH {
+        tracing::warn!(
+            path = %src_dir.display(),
+            depth,
+            max_depth = MAX_STAGED_SUBDIR_DEPTH,
+            "skipping runtime asset subdirectory exceeding maximum nesting depth"
+        );
         return Ok(());
     }
     if crate::platform::is_reparse_or_symlink(src_dir) {
@@ -1048,6 +1256,9 @@ fn stage_subdir_recursive(
         )
     })?;
 
+    #[cfg(windows)]
+    crate::platform::sweep_displaced_binaries(dst_dir);
+
     let entries = std::fs::read_dir(src_dir).map_err(|err| {
         format!(
             "failed to read source subdirectory '{}': {err}",
@@ -1055,12 +1266,14 @@ fn stage_subdir_recursive(
         )
     })?;
 
+    let mut present_names: HashSet<String> = HashSet::new();
+
     for entry in entries.flatten() {
         let src_path = entry.path();
         if crate::platform::is_reparse_or_symlink(&src_path) {
             tracing::warn!(
                 path = %src_path.display(),
-                "skipping symlink/reparse entry inside provider/ruleset directory"
+                "skipping symlink/reparse entry inside runtime asset directory"
             );
             continue;
         }
@@ -1073,15 +1286,50 @@ fn stage_subdir_recursive(
         let Some(dst_path) = staged_child_path(dst_dir, name) else {
             tracing::warn!(
                 path = %src_path.display(),
-                "skipping unsafe file name inside provider/ruleset directory"
+                "skipping unsafe file name inside runtime asset directory"
             );
             continue;
         };
 
         if file_type.is_dir() {
-            stage_subdir_recursive(&src_path, &dst_path, depth + 1, copied_files)?;
-        } else if file_type.is_file() && is_allowed_asset_file(&src_path) {
-            stage_single_asset_file(&src_path, &dst_path, copied_files)?;
+            present_names.insert(name.to_ascii_lowercase());
+            stage_subdir_recursive(
+                &src_path,
+                &dst_path,
+                depth + 1,
+                scope,
+                prune_stale,
+                copied_files,
+            )?;
+        } else if file_type.is_file() {
+            if is_allowed_asset_file(&src_path, scope) {
+                present_names.insert(name.to_ascii_lowercase());
+                stage_single_asset_file(&src_path, &dst_path, scope, copied_files)?;
+            } else {
+                tracing::debug!(
+                    path = %src_path.display(),
+                    "skipping non-allowlisted file inside runtime asset subdirectory"
+                );
+            }
+        }
+    }
+
+    if prune_stale && let Ok(dst_entries) = std::fs::read_dir(dst_dir) {
+        for entry in dst_entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || name.ends_with(".displaced") {
+                continue;
+            }
+            if !present_names.contains(&name.to_ascii_lowercase()) {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
     }
 
@@ -1134,13 +1382,31 @@ fn is_identical_large_asset(
     )
 }
 
+/// Returns `true` when `dst_path` already exists with non-empty content and a strictly newer
+/// modification timestamp than `src_path`, indicating that Mihomo updated the service-side
+/// GeoData or Provider file in-place (e.g. `POST /configs/geo` or remote HTTP provider refresh).
+fn is_newer_service_side_asset(src_meta: &std::fs::Metadata, dst_path: &Path) -> bool {
+    let Ok(dst_meta) = std::fs::metadata(dst_path) else {
+        return false;
+    };
+    if !dst_meta.is_file() || dst_meta.len() == 0 {
+        return false;
+    }
+    match (dst_meta.modified(), src_meta.modified()) {
+        (Ok(dst_mtime), Ok(src_mtime)) => dst_mtime > src_mtime,
+        _ => false,
+    }
+}
+
 fn stage_single_asset_file(
     src_path: &Path,
     dst_path: &Path,
+    scope: AssetScope,
     copied_files: &mut usize,
 ) -> Result<(), String> {
     if *copied_files >= MAX_STAGED_ASSET_FILES {
         tracing::warn!(
+            path = %src_path.display(),
             limit = MAX_STAGED_ASSET_FILES,
             "reached maximum staged asset file limit; skipping remaining files"
         );
@@ -1153,8 +1419,23 @@ fn stage_single_asset_file(
         tracing::warn!(
             path = %src_path.display(),
             len = src_meta.len(),
+            max_bytes = MAX_STAGED_ASSET_BYTES,
             "skipping oversized or non-regular runtime asset"
         );
+        return Ok(());
+    }
+
+    // Preserve newer service-side GeoData / Provider files updated in-place by Mihomo so
+    // `POST /configs/geo` and HTTP provider refreshes survive subsequent `StageRuntime` calls.
+    if scope.preserve_newer_service_copy(src_path)
+        && is_newer_service_side_asset(&src_meta, dst_path)
+    {
+        tracing::info!(
+            src = %src_path.display(),
+            dst = %dst_path.display(),
+            "preserving newer service-side runtime asset over older user-side copy"
+        );
+        *copied_files += 1;
         return Ok(());
     }
 
@@ -1164,7 +1445,8 @@ fn stage_single_asset_file(
         return Ok(());
     }
 
-    match atomic_copy_asset_file(src_path, dst_path) {
+    let src_mtime = src_meta.modified().ok();
+    match atomic_copy_asset_file(src_path, dst_path, src_mtime) {
         Ok(()) => {
             *copied_files += 1;
             Ok(())
@@ -1190,7 +1472,11 @@ fn stage_single_asset_file(
     }
 }
 
-fn atomic_copy_asset_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn atomic_copy_asset_file(
+    src: &Path,
+    dst: &Path,
+    preserve_mtime: Option<SystemTime>,
+) -> std::io::Result<()> {
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
     let seq = RUNTIME_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
@@ -1202,6 +1488,13 @@ fn atomic_copy_asset_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     if let Err(err) = std::fs::copy(src, &tmp_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
+    }
+    // Preserve `src` modification time so `is_newer_service_side_asset` compares real source
+    // mtime against later Mihomo in-place updates rather than copy wall-clock time.
+    if let Some(mtime) = preserve_mtime
+        && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&tmp_path)
+    {
+        let _ = file.set_modified(mtime);
     }
 
     match std::fs::rename(&tmp_path, dst) {
@@ -1403,6 +1696,10 @@ async fn wait_for_graceful_exit(child: &mut Child, timeout: Duration) -> bool {
 }
 
 async fn stop_child(mut entry: SupervisedChild) {
+    #[cfg(unix)]
+    if let Some(task) = entry.socket_acl_task.take() {
+        task.abort();
+    }
     if matches!(entry.child.try_wait(), Ok(None)) {
         #[cfg(unix)]
         {
@@ -1605,6 +1902,88 @@ mod tests {
         assert_eq!(
             std::fs::read(staged_dir.join("cache.db")).unwrap(),
             b"service-owned-cache"
+        );
+    }
+
+    #[test]
+    fn stage_runtime_assets_allows_extensionless_providers_certs_ui_and_preserves_newer_service_files()
+     {
+        let src_dir = TempDir::new().unwrap();
+        let runtime_dir = TempDir::new().unwrap();
+
+        let cfg = src_dir.path().join("active.yaml");
+        std::fs::write(&cfg, b"mixed-port: 7897\n").unwrap();
+
+        // Extensionless provider file, rules, certs (.key/.cer), and ui (.html/.js).
+        let providers = src_dir.path().join("providers");
+        let rules = src_dir.path().join("rules");
+        let certs = src_dir.path().join("certs");
+        let ui = src_dir.path().join("ui");
+        for dir in [&providers, &rules, &certs, &ui] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(providers.join("airport1"), b"proxies: []\n").unwrap();
+        std::fs::write(providers.join("bad.js"), b"alert(1)").unwrap();
+        std::fs::write(rules.join("custom"), b"DOMAIN,example.com\n").unwrap();
+        std::fs::write(certs.join("server.key"), b"PRIVATE-KEY").unwrap();
+        std::fs::write(certs.join("ca.cer"), b"CERT").unwrap();
+        std::fs::write(ui.join("index.html"), b"<html></html>").unwrap();
+        std::fs::write(ui.join("app.js"), b"console.log(1)").unwrap();
+        std::fs::write(ui.join("dropper.exe"), b"MZ").unwrap();
+
+        // Initial stage.
+        let (_, staged_dir) = stage_runtime_assets(runtime_dir.path(), &cfg, src_dir.path())
+            .expect("staging extended assets must succeed");
+        assert_eq!(
+            std::fs::read(staged_dir.join("providers").join("airport1")).unwrap(),
+            b"proxies: []\n"
+        );
+        assert!(
+            !staged_dir.join("providers").join("bad.js").exists(),
+            ".js must stay blocked outside ui/dashboard"
+        );
+        assert_eq!(
+            std::fs::read(staged_dir.join("rules").join("custom")).unwrap(),
+            b"DOMAIN,example.com\n"
+        );
+        assert_eq!(
+            std::fs::read(staged_dir.join("certs").join("server.key")).unwrap(),
+            b"PRIVATE-KEY"
+        );
+        assert_eq!(
+            std::fs::read(staged_dir.join("ui").join("app.js")).unwrap(),
+            b"console.log(1)"
+        );
+        assert!(!staged_dir.join("ui").join("dropper.exe").exists());
+
+        // Simulate Mihomo updating `providers/airport1` in-place inside `service-runtime` with a
+        // strictly newer timestamp, AND removing `certs/ca.cer` from `source_work_dir`.
+        let staged_provider = staged_dir.join("providers").join("airport1");
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&staged_provider, b"proxies: [newer-from-mihomo]\n").unwrap();
+        std::fs::remove_file(certs.join("ca.cer")).unwrap();
+
+        // Also simulate a Mihomo-downloaded provider that doesn't exist in `source_work_dir`.
+        let mihomo_only = staged_dir
+            .join("providers")
+            .join("downloaded_by_mihomo.yaml");
+        std::fs::write(&mihomo_only, b"proxies: [remote]\n").unwrap();
+
+        let (_, _) = stage_runtime_assets(runtime_dir.path(), &cfg, src_dir.path())
+            .expect("re-stage must succeed");
+
+        assert_eq!(
+            std::fs::read(&staged_provider).unwrap(),
+            b"proxies: [newer-from-mihomo]\n",
+            "newer service-side provider must not be clobbered by older user copy"
+        );
+        assert!(
+            mihomo_only.exists(),
+            "Mihomo-downloaded provider in service-runtime must not be pruned"
+        );
+        assert!(
+            !staged_dir.join("certs").join("ca.cer").exists(),
+            "removed user cert file must be pruned from service-runtime"
         );
     }
 

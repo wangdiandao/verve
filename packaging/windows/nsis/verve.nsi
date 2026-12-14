@@ -124,6 +124,9 @@ LangString MSG_STOPPING_APP ${LANG_ENGLISH} "Stopping running Verve processes...
 LangString ERR_INSTALL_FILE_FAILED ${LANG_SIMPCHINESE} "无法写入文件 $InstallFailedFile，升级已中止并保留原有程序文件。请检查磁盘可用空间或关闭占用进程后重试。"
 LangString ERR_INSTALL_FILE_FAILED ${LANG_ENGLISH} "Failed to write $InstallFailedFile. The upgrade was aborted and existing application files were preserved. Check available disk space or close locking processes and try again."
 
+LangString WARN_SERVICE_UPGRADE_FAILED ${LANG_SIMPCHINESE} "特权服务升级或重启失败（退出码 $0）。安装已完成，您可以在打开 Verve 后前往设置页重新安装或修复服务。"
+LangString WARN_SERVICE_UPGRADE_FAILED ${LANG_ENGLISH} "Failed to upgrade or restart the privileged service (exit code $0). Installation completed; you can repair the service from Verve Settings after launching."
+
 Function .onInit
   ${If} ${RunningX64}
     SetRegView 64
@@ -205,33 +208,68 @@ FunctionEnd
   Push $2
   Push $3
   Push $4
+  Push $5
+  Push $6
 
-  ; Restore WinINET system proxy if it still points at a Verve loopback proxy (`127.0.0.1:` / `localhost:`).
+  ; Restore WinINET system proxy if it still points at a Verve loopback proxy
+  ; (`127.0.0.1:`, `localhost:`, `[::1]:`, or `http=...` equivalents).
   ReadRegDWORD $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable"
   ${If} $0 == 1
     ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer"
     StrCpy $2 $1 10
     StrCpy $3 $1 15
+    StrCpy $5 $1 6
+    StrCpy $6 $1 11
     StrCpy $4 "0"
     ${If} $2 == "127.0.0.1:"
     ${OrIf} $2 == "localhost:"
     ${OrIf} $3 == "http=127.0.0.1:"
     ${OrIf} $3 == "http=localhost:"
+    ${OrIf} $5 == "[::1]:"
+    ${OrIf} $6 == "http=[::1]:"
       StrCpy $4 "1"
     ${EndIf}
     ${If} $4 == "1"
       WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyEnable" 0
       WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Internet Settings" "ProxyServer" ""
-      ; Notify WinINET of proxy change (INTERNET_OPTION_SETTINGS_CHANGED = 39, INTERNET_OPTION_REFRESH = 37).
+      ; Notify WinINET of proxy change:
+      ;   INTERNET_OPTION_PROXY_SETTINGS_CHANGED = 95
+      ;   INTERNET_OPTION_SETTINGS_CHANGED       = 39
+      ;   INTERNET_OPTION_REFRESH                = 37
+      System::Call 'wininet::InternetSetOptionW(p 0, i 95, p 0, i 0)'
       System::Call 'wininet::InternetSetOptionW(p 0, i 39, p 0, i 0)'
       System::Call 'wininet::InternetSetOptionW(p 0, i 37, p 0, i 0)'
     ${EndIf}
   ${EndIf}
 
+  Pop $6
+  Pop $5
   Pop $4
   Pop $3
   Pop $2
   Pop $1
+  Pop $0
+!macroend
+
+; Terminate ONLY Mihomo processes launched from Verve's `$INSTDIR` or `%ProgramData%\Verve`
+; so co-installed Mihomo clients (CVR / FlClash / Clash Party) are never killed.
+!macro KillVerveMihomoBody
+  Push $0
+  Push $1
+  System::Call 'kernel32::SetEnvironmentVariableW(w "VERVE_NSIS_INSTDIR", w "$INSTDIR")'
+  nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$inst = [System.IO.Path]::GetFullPath($$env:VERVE_NSIS_INSTDIR).TrimEnd([char]92) + [char]92; $$pd = [System.IO.Path]::GetFullPath((Join-Path $$env:ProgramData 'Verve')).TrimEnd([char]92) + [char]92; Get-CimInstance Win32_Process -Filter 'Name = \"${KERNEL_EXE}\"' | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.StartsWith($$inst, [System.StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.StartsWith($$pd, [System.StringComparison]::OrdinalIgnoreCase)) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  Pop $0
+  Pop $1
+  Pop $1
+  Pop $0
+!macroend
+
+!macro DeleteProtocolIfOwned SCHEME
+  Push $0
+  ReadRegStr $0 HKCR "${SCHEME}\shell\open\command" ""
+  ${If} $0 == '"$INSTDIR\${APP_EXE}" "%1"'
+    DeleteRegKey HKCR "${SCHEME}"
+  ${EndIf}
   Pop $0
 !macroend
 
@@ -270,24 +308,31 @@ Function StopRunningInstances
     Call RestoreLoopbackSysProxy
   ${EndIf}
 
-  ; Check whether the privileged verve-service exists so we can stop it cleanly
-  ; before overwriting binaries and upgrade/re-register it after install.
-  nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
+  ; Only mark `$ServiceWasRunning = "1"` when `verve-service` is actually `RUNNING`
+  ; (not when `STOPPED` or `DISABLED`), so upgrading never force-starts a disabled service.
+  nsExec::ExecToStack 'cmd /C sc query "${SERVICE_NAME}" | findstr /C:"RUNNING"'
   Pop $0
   Pop $1
   ${If} $0 == 0
     StrCpy $ServiceWasRunning "1"
     Push "${SERVICE_NAME}"
     Call StopServiceWithWait
+  ${Else}
+    ; If the service exists in another transient state (e.g. START_PENDING / PAUSED), stop it
+    ; cleanly before overwriting binaries without marking it to auto-restart.
+    nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      Push "${SERVICE_NAME}"
+      Call StopServiceWithWait
+    ${EndIf}
   ${EndIf}
-
 
   nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
   Pop $0
   Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM "${KERNEL_EXE}" /T'
-  Pop $0
-  Pop $1
+  !insertmacro KillVerveMihomoBody
   Sleep 400
   Pop $R1
 FunctionEnd
@@ -328,9 +373,7 @@ Function un.StopRunningInstances
   nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
   Pop $0
   Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM "${KERNEL_EXE}" /T'
-  Pop $0
-  Pop $1
+  !insertmacro KillVerveMihomoBody
 FunctionEnd
 
 ; Atomically extract a core binary to `<dest>.new` and only replace `<dest>` after extraction
@@ -434,6 +477,12 @@ Section "$(SEC_CORE_NAME)" SecCore
     nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --install --trusted-dir "$INSTDIR"'
     Pop $0
     Pop $1
+    ${If} $0 != 0
+      DetailPrint "Warning: ${SERVICE_EXE} --install failed (exit code $0): $1"
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$(WARN_SERVICE_UPGRADE_FAILED)"
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 
   ; Auto-relaunch when triggered silently with /VERVE_LAUNCH=1 by the in-app updater
@@ -494,8 +543,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  DeleteRegKey HKCR "clash"
-  DeleteRegKey HKCR "clash-verge"
+  !insertmacro DeleteProtocolIfOwned "clash"
+  !insertmacro DeleteProtocolIfOwned "clash-verge"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
   DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
   DeleteRegKey HKLM "${INSTALL_REG_KEY}"

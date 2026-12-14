@@ -6,6 +6,8 @@ pub(crate) mod instance;
 pub(crate) mod netinfo;
 pub(crate) mod power_net;
 pub(crate) mod shell_open;
+#[cfg(target_os = "linux")]
+pub(crate) mod sysproxy;
 pub(crate) mod tray;
 
 use crate::capabilities::{DefaultShellKind, PlatformCapabilities, PlatformKind};

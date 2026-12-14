@@ -81,12 +81,16 @@ pub(crate) fn check_tun_capability(kernel_bin: Option<&Path>) -> TunCapabilitySt
         };
     };
 
-    let output = Command::new("getcap").arg(bin).output();
+    let output = ["getcap", "/usr/sbin/getcap", "/sbin/getcap"]
+        .into_iter()
+        .find_map(|tool| Command::new(tool).arg(bin).output().ok());
     match output {
-        Ok(out) if out.status.success() => {
+        Some(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
             let has_net_admin = stdout.contains("cap_net_admin");
-            let detail = if has_net_admin {
+            let has_net_bind = stdout.contains("cap_net_bind_service");
+            let has_all = has_net_admin && has_net_bind;
+            let detail = if has_all {
                 format!(
                     "kernel binary `{}` has Linux capabilities: {}",
                     bin.display(),
@@ -94,14 +98,16 @@ pub(crate) fn check_tun_capability(kernel_bin: Option<&Path>) -> TunCapabilitySt
                 )
             } else {
                 format!(
-                    "kernel binary `{}` lacks cap_net_admin; install systemd verve-service or run `sudo setcap cap_net_admin,cap_net_bind_service=+ep {}`",
+                    "kernel binary `{}` lacks required capabilities (cap_net_admin={}, cap_net_bind_service={}); install systemd verve-service or run `sudo setcap cap_net_admin,cap_net_bind_service=+ep {}`",
                     bin.display(),
+                    has_net_admin,
+                    has_net_bind,
                     bin.display()
                 )
             };
             TunCapabilityStatus {
                 privileged_service_supported: true,
-                has_setcap_net_admin: has_net_admin,
+                has_setcap_net_admin: has_all,
                 is_elevated: elevated,
                 detail,
             }
@@ -111,7 +117,7 @@ pub(crate) fn check_tun_capability(kernel_bin: Option<&Path>) -> TunCapabilitySt
             has_setcap_net_admin: false,
             is_elevated: elevated,
             detail: format!(
-                "unable to query file capabilities for `{}` via getcap; use systemd verve-service or setcap",
+                "unable to query file capabilities for `{}` via getcap (/usr/sbin/getcap, /sbin/getcap); use systemd verve-service or setcap",
                 bin.display()
             ),
         },

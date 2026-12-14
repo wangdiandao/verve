@@ -49,15 +49,25 @@ pub(crate) fn open_url(url: &str) -> Result<(), SysError> {
 }
 
 pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), SysError> {
+    use std::os::windows::process::CommandExt;
+
     if path.is_dir() {
         return shell_execute_open(path.as_os_str());
     }
 
-    // `explorer.exe /select,<path>` directly invokes Explorer without cmd.exe shell parsing.
-    let mut select_arg = std::ffi::OsString::from("/select,");
-    select_arg.push(path.as_os_str());
+    if path.to_string_lossy().contains('"') {
+        return Err(SysError::ShellOpen(
+            "cannot reveal path containing double quotes".into(),
+        ));
+    }
+
+    // Quote `<path>` using `raw_arg` so paths containing commas (e.g. `Doe, John\file.yaml`)
+    // are not split by Explorer's `/select,` parser and quotes are not double-escaped.
+    let mut raw_select = std::ffi::OsString::from("/select,\"");
+    raw_select.push(path.as_os_str());
+    raw_select.push("\"");
     Command::new("explorer.exe")
-        .arg(select_arg)
+        .raw_arg(raw_select)
         .spawn()
         .map_err(|err| SysError::ShellOpen(format!("failed to spawn explorer.exe: {err}")))?;
     Ok(())

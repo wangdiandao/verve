@@ -152,8 +152,42 @@ pub enum HotkeyKey {
     Letter(char),
     /// Decimal digit `0`..=`9`.
     Digit(u8),
-    /// Function key `F1`..=`F12` (stored as `1..=12`).
+    /// Function key `F1`..=`F24` (stored as `1..=24`).
     Function(u8),
+    /// Numpad digit `Numpad0`..=`Numpad9` (stored as `0..=9`).
+    Numpad(u8),
+    /// Numpad multiply key (`NumpadMultiply`).
+    NumpadMultiply,
+    /// Numpad add key (`NumpadAdd`).
+    NumpadAdd,
+    /// Numpad subtract key (`NumpadSubtract`).
+    NumpadSubtract,
+    /// Numpad decimal key (`NumpadDecimal`).
+    NumpadDecimal,
+    /// Numpad divide key (`NumpadDivide`).
+    NumpadDivide,
+    /// Escape key (`Escape`).
+    Escape,
+    /// Print Screen key (`PrintScreen`).
+    PrintScreen,
+    /// Pause / Break key (`Pause`).
+    Pause,
+    /// Scroll Lock key (`ScrollLock`).
+    ScrollLock,
+    /// Media Play/Pause key (`MediaPlayPause`).
+    MediaPlayPause,
+    /// Media Stop key (`MediaStop`).
+    MediaStop,
+    /// Media Next Track key (`MediaNextTrack`).
+    MediaNextTrack,
+    /// Media Previous Track key (`MediaPrevTrack`).
+    MediaPrevTrack,
+    /// Volume Mute key (`VolumeMute`).
+    VolumeMute,
+    /// Volume Down key (`VolumeDown`).
+    VolumeDown,
+    /// Volume Up key (`VolumeUp`).
+    VolumeUp,
     /// Spacebar (`Space`).
     Space,
     /// Tab key (`Tab`).
@@ -186,6 +220,8 @@ pub enum HotkeyKey {
     Minus,
     /// Equals key (`Equal`).
     Equal,
+    /// Plus key (`Plus`, `+`).
+    Plus,
     /// Left bracket key (`BracketLeft`).
     BracketLeft,
     /// Right bracket key (`BracketRight`).
@@ -216,8 +252,10 @@ impl HotkeyKey {
             Self::Letter(ch) => Err(HotkeyParseError::UnsupportedToken(ch.to_string())),
             Self::Digit(d) if d <= 9 => Ok(Self::Digit(d)),
             Self::Digit(d) => Err(HotkeyParseError::UnsupportedToken(d.to_string())),
-            Self::Function(n) if (1..=12).contains(&n) => Ok(Self::Function(n)),
+            Self::Function(n) if (1..=24).contains(&n) => Ok(Self::Function(n)),
             Self::Function(n) => Err(HotkeyParseError::UnsupportedToken(format!("F{n}"))),
+            Self::Numpad(d) if d <= 9 => Ok(Self::Numpad(d)),
+            Self::Numpad(d) => Err(HotkeyParseError::UnsupportedToken(format!("Numpad{d}"))),
             other => Ok(other),
         }
     }
@@ -234,6 +272,7 @@ impl HotkeyKey {
             return match byte {
                 b'-' => Some(Self::Minus),
                 b'=' => Some(Self::Equal),
+                b'+' => Some(Self::Plus),
                 b'[' => Some(Self::BracketLeft),
                 b']' => Some(Self::BracketRight),
                 b'\\' => Some(Self::Backslash),
@@ -255,11 +294,36 @@ impl HotkeyKey {
             return rest
                 .parse::<u8>()
                 .ok()
-                .filter(|n| (1..=12).contains(n))
+                .filter(|n| (1..=24).contains(n))
                 .map(Self::Function);
         }
 
+        if let Some(rest) = lower
+            .strip_prefix("numpad")
+            .or_else(|| lower.strip_prefix("num"))
+            && rest.len() == 1
+            && rest.as_bytes()[0].is_ascii_digit()
+        {
+            return Some(Self::Numpad(rest.as_bytes()[0] - b'0'));
+        }
+
         match lower.as_str() {
+            "numpadmultiply" | "nummultiply" | "num*" => Some(Self::NumpadMultiply),
+            "numpadadd" | "numadd" | "num+" => Some(Self::NumpadAdd),
+            "numpadsubtract" | "numsubtract" | "num-" => Some(Self::NumpadSubtract),
+            "numpaddecimal" | "numdecimal" | "num." => Some(Self::NumpadDecimal),
+            "numpaddivide" | "numdivide" | "num/" => Some(Self::NumpadDivide),
+            "escape" | "esc" => Some(Self::Escape),
+            "printscreen" | "prtsc" | "prtscn" | "snapshot" => Some(Self::PrintScreen),
+            "pause" | "break" => Some(Self::Pause),
+            "scrolllock" | "scroll" => Some(Self::ScrollLock),
+            "mediaplaypause" | "playpause" => Some(Self::MediaPlayPause),
+            "mediastop" => Some(Self::MediaStop),
+            "medianexttrack" | "medianext" => Some(Self::MediaNextTrack),
+            "mediaprevtrack" | "mediaprevioustrack" | "mediaprev" => Some(Self::MediaPrevTrack),
+            "volumemute" | "audiovolumemute" => Some(Self::VolumeMute),
+            "volumedown" | "audiovolumedown" => Some(Self::VolumeDown),
+            "volumeup" | "audiovolumeup" => Some(Self::VolumeUp),
             "space" | "spacebar" => Some(Self::Space),
             "tab" => Some(Self::Tab),
             "enter" | "return" => Some(Self::Enter),
@@ -276,6 +340,7 @@ impl HotkeyKey {
             "right" | "arrowright" => Some(Self::Right),
             "minus" | "hyphen" => Some(Self::Minus),
             "equal" | "equals" => Some(Self::Equal),
+            "plus" => Some(Self::Plus),
             "bracketleft" | "lbracket" => Some(Self::BracketLeft),
             "bracketright" | "rbracket" => Some(Self::BracketRight),
             "backslash" => Some(Self::Backslash),
@@ -290,18 +355,74 @@ impl HotkeyKey {
     }
 
     #[cfg(windows)]
+    fn oem_char_for_layout(self) -> Option<(char, u16)> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+            VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
+        };
+        match self {
+            Self::Minus => Some(('-', VK_OEM_MINUS)),
+            Self::Equal => Some(('=', VK_OEM_PLUS)),
+            Self::Plus => Some(('+', VK_OEM_PLUS)),
+            Self::BracketLeft => Some(('[', VK_OEM_4)),
+            Self::BracketRight => Some((']', VK_OEM_6)),
+            Self::Backslash => Some(('\\', VK_OEM_5)),
+            Self::Semicolon => Some((';', VK_OEM_1)),
+            Self::Quote => Some(('\'', VK_OEM_7)),
+            Self::Comma => Some((',', VK_OEM_COMMA)),
+            Self::Period => Some(('.', VK_OEM_PERIOD)),
+            Self::Slash => Some(('/', VK_OEM_2)),
+            Self::Backquote => Some(('`', VK_OEM_3)),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) fn to_win32_vk(self) -> u32 {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
-            VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
-            VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE,
-            VK_TAB, VK_UP,
+            GetKeyboardLayout, VK_ADD, VK_BACK, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END,
+            VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_MEDIA_NEXT_TRACK,
+            VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MULTIPLY, VK_NEXT,
+            VK_NUMPAD0, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SCROLL, VK_SNAPSHOT, VK_SPACE,
+            VK_SUBTRACT, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP, VkKeyScanExW,
         };
+
+        // Resolve OEM punctuation keys against the active thread's keyboard layout so non-US
+        // keyboards (DE/FR/UK/JP/etc.) map punctuation symbols to the right virtual-key code.
+        if let Some((ch, fallback_vk)) = self.oem_char_for_layout() {
+            // SAFETY: `GetKeyboardLayout(0)` queries the current thread's active HKL, and
+            // `VkKeyScanExW` translates a UTF-16 code unit into `(shift_state << 8) | vk`.
+            let scan = unsafe { VkKeyScanExW(ch as u16, GetKeyboardLayout(0)) };
+            if scan != -1 {
+                let vk = (scan as u16) & 0x00FF;
+                if vk != 0 {
+                    return u32::from(vk);
+                }
+            }
+            return u32::from(fallback_vk);
+        }
 
         match self {
             Self::Letter(ch) => u32::from(ch as u8),
             Self::Digit(d) => u32::from(b'0' + d),
             Self::Function(n) => u32::from(VK_F1) + u32::from(n - 1),
+            Self::Numpad(d) => u32::from(VK_NUMPAD0) + u32::from(d),
+            Self::NumpadMultiply => u32::from(VK_MULTIPLY),
+            Self::NumpadAdd => u32::from(VK_ADD),
+            Self::NumpadSubtract => u32::from(VK_SUBTRACT),
+            Self::NumpadDecimal => u32::from(VK_DECIMAL),
+            Self::NumpadDivide => u32::from(VK_DIVIDE),
+            Self::Escape => u32::from(VK_ESCAPE),
+            Self::PrintScreen => u32::from(VK_SNAPSHOT),
+            Self::Pause => u32::from(VK_PAUSE),
+            Self::ScrollLock => u32::from(VK_SCROLL),
+            Self::MediaPlayPause => u32::from(VK_MEDIA_PLAY_PAUSE),
+            Self::MediaStop => u32::from(VK_MEDIA_STOP),
+            Self::MediaNextTrack => u32::from(VK_MEDIA_NEXT_TRACK),
+            Self::MediaPrevTrack => u32::from(VK_MEDIA_PREV_TRACK),
+            Self::VolumeMute => u32::from(VK_VOLUME_MUTE),
+            Self::VolumeDown => u32::from(VK_VOLUME_DOWN),
+            Self::VolumeUp => u32::from(VK_VOLUME_UP),
             Self::Space => u32::from(VK_SPACE),
             Self::Tab => u32::from(VK_TAB),
             Self::Enter => u32::from(VK_RETURN),
@@ -316,17 +437,18 @@ impl HotkeyKey {
             Self::Down => u32::from(VK_DOWN),
             Self::Left => u32::from(VK_LEFT),
             Self::Right => u32::from(VK_RIGHT),
-            Self::Minus => u32::from(VK_OEM_MINUS),
-            Self::Equal => u32::from(VK_OEM_PLUS),
-            Self::BracketLeft => u32::from(VK_OEM_4),
-            Self::BracketRight => u32::from(VK_OEM_6),
-            Self::Backslash => u32::from(VK_OEM_5),
-            Self::Semicolon => u32::from(VK_OEM_1),
-            Self::Quote => u32::from(VK_OEM_7),
-            Self::Comma => u32::from(VK_OEM_COMMA),
-            Self::Period => u32::from(VK_OEM_PERIOD),
-            Self::Slash => u32::from(VK_OEM_2),
-            Self::Backquote => u32::from(VK_OEM_3),
+            Self::Minus
+            | Self::Equal
+            | Self::Plus
+            | Self::BracketLeft
+            | Self::BracketRight
+            | Self::Backslash
+            | Self::Semicolon
+            | Self::Quote
+            | Self::Comma
+            | Self::Period
+            | Self::Slash
+            | Self::Backquote => unreachable!("OEM punctuation keys handled above"),
         }
     }
 }
@@ -337,6 +459,23 @@ impl fmt::Display for HotkeyKey {
             Self::Letter(ch) => write!(f, "{ch}"),
             Self::Digit(d) => write!(f, "{d}"),
             Self::Function(n) => write!(f, "F{n}"),
+            Self::Numpad(d) => write!(f, "Numpad{d}"),
+            Self::NumpadMultiply => f.write_str("NumpadMultiply"),
+            Self::NumpadAdd => f.write_str("NumpadAdd"),
+            Self::NumpadSubtract => f.write_str("NumpadSubtract"),
+            Self::NumpadDecimal => f.write_str("NumpadDecimal"),
+            Self::NumpadDivide => f.write_str("NumpadDivide"),
+            Self::Escape => f.write_str("Escape"),
+            Self::PrintScreen => f.write_str("PrintScreen"),
+            Self::Pause => f.write_str("Pause"),
+            Self::ScrollLock => f.write_str("ScrollLock"),
+            Self::MediaPlayPause => f.write_str("MediaPlayPause"),
+            Self::MediaStop => f.write_str("MediaStop"),
+            Self::MediaNextTrack => f.write_str("MediaNextTrack"),
+            Self::MediaPrevTrack => f.write_str("MediaPrevTrack"),
+            Self::VolumeMute => f.write_str("VolumeMute"),
+            Self::VolumeDown => f.write_str("VolumeDown"),
+            Self::VolumeUp => f.write_str("VolumeUp"),
             Self::Space => f.write_str("Space"),
             Self::Tab => f.write_str("Tab"),
             Self::Enter => f.write_str("Enter"),
@@ -353,6 +492,7 @@ impl fmt::Display for HotkeyKey {
             Self::Right => f.write_str("Right"),
             Self::Minus => f.write_str("Minus"),
             Self::Equal => f.write_str("Equal"),
+            Self::Plus => f.write_str("Plus"),
             Self::BracketLeft => f.write_str("BracketLeft"),
             Self::BracketRight => f.write_str("BracketRight"),
             Self::Backslash => f.write_str("Backslash"),
@@ -362,6 +502,25 @@ impl fmt::Display for HotkeyKey {
             Self::Period => f.write_str("Period"),
             Self::Slash => f.write_str("Slash"),
             Self::Backquote => f.write_str("Backquote"),
+        }
+    }
+}
+
+/// Advisory warning for shortcuts that collide with OS-reserved or IME bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyConflictWarning {
+    /// Reserved by the Windows shell/OS (for example `Win+L`, `Win+D`, `Win+E`, `Win+R`, `Win+V`).
+    WindowsReserved(&'static str),
+    /// Commonly bound by CJK/system Input Method Editors (for example `Ctrl+Space`, `Shift+Space`).
+    ImeShortcut(&'static str),
+}
+
+impl fmt::Display for HotkeyConflictWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WindowsReserved(reason) => write!(f, "Windows-reserved shortcut: {reason}"),
+            Self::ImeShortcut(reason) => write!(f, "IME shortcut conflict: {reason}"),
         }
     }
 }
@@ -413,17 +572,33 @@ impl HotkeySpec {
     }
 
     /// Parses and validates a shortcut string such as `"Ctrl+Alt+V"`, `"Ctrl+Shift+P"`,
-    /// or `"Win+Alt+T"`.
+    /// `"Ctrl+Plus"`, `"Ctrl++"`, or `"Win+Alt+T"`.
     pub fn parse(input: &str) -> Result<Self, HotkeyParseError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err(HotkeyParseError::Empty);
         }
 
-        let mut modifiers = HotkeyModifiers::default();
-        let mut primary_key: Option<HotkeyKey> = None;
+        // Support literal trailing `+` key syntax (e.g. `"Ctrl++"` or `"Ctrl+Alt++"`) without
+        // breaking `split('+')` error detection on `"Ctrl++V"`, `"+Ctrl+V"`, or `"Ctrl+V+"`.
+        let (split_part, trailing_plus) = if let Some(prefix) = trimmed.strip_suffix("++") {
+            let prefix_trimmed = prefix.trim();
+            if prefix_trimmed.is_empty() || prefix_trimmed.ends_with('+') {
+                return Err(HotkeyParseError::EmptyToken);
+            }
+            (prefix_trimmed, true)
+        } else {
+            (trimmed, false)
+        };
 
-        for raw_token in trimmed.split('+') {
+        let mut modifiers = HotkeyModifiers::default();
+        let mut primary_key: Option<HotkeyKey> = if trailing_plus {
+            Some(HotkeyKey::Plus)
+        } else {
+            None
+        };
+
+        for raw_token in split_part.split('+') {
             let token = raw_token.trim();
             if token.is_empty() {
                 return Err(HotkeyParseError::EmptyToken);
@@ -467,6 +642,76 @@ impl HotkeySpec {
 
         let key = primary_key.ok_or(HotkeyParseError::MissingKey)?;
         Self::new(modifiers, key)
+    }
+
+    /// Returns an advisory warning when this shortcut collides with a well-known Windows-reserved
+    /// shortcut (`Win+L/D/E/R/V`, `Win+Tab`, `Ctrl+Alt+Delete`, etc.) or common IME toggle
+    /// (`Ctrl+Space`, `Shift+Space`, `Win+Space`).
+    pub const fn conflict_warning(&self) -> Option<HotkeyConflictWarning> {
+        let m = self.modifiers;
+        // Windows shell reserved shortcuts (Win + single key).
+        if m.meta && !m.ctrl && !m.alt && !m.shift {
+            match self.key {
+                HotkeyKey::Letter('L') => {
+                    return Some(HotkeyConflictWarning::WindowsReserved(
+                        "Win+L locks Windows",
+                    ));
+                }
+                HotkeyKey::Letter('D') => {
+                    return Some(HotkeyConflictWarning::WindowsReserved(
+                        "Win+D toggles the desktop",
+                    ));
+                }
+                HotkeyKey::Letter('E') => {
+                    return Some(HotkeyConflictWarning::WindowsReserved(
+                        "Win+E opens File Explorer",
+                    ));
+                }
+                HotkeyKey::Letter('R') => {
+                    return Some(HotkeyConflictWarning::WindowsReserved(
+                        "Win+R opens the Run dialog",
+                    ));
+                }
+                HotkeyKey::Letter('V') => {
+                    return Some(HotkeyConflictWarning::WindowsReserved(
+                        "Win+V opens Clipboard History",
+                    ));
+                }
+                HotkeyKey::Space => {
+                    return Some(HotkeyConflictWarning::ImeShortcut(
+                        "Win+Space switches Windows input language",
+                    ));
+                }
+                HotkeyKey::Tab => {
+                    return Some(HotkeyConflictWarning::WindowsReserved(
+                        "Win+Tab opens Task View",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if m.ctrl && m.alt && !m.meta && !m.shift && matches!(self.key, HotkeyKey::Delete) {
+            return Some(HotkeyConflictWarning::WindowsReserved(
+                "Ctrl+Alt+Delete is reserved by Windows security",
+            ));
+        }
+        // Common CJK IME toggles.
+        if m.ctrl && !m.alt && !m.meta && !m.shift && matches!(self.key, HotkeyKey::Space) {
+            return Some(HotkeyConflictWarning::ImeShortcut(
+                "Ctrl+Space is commonly reserved by IME language switching",
+            ));
+        }
+        if m.shift && !m.ctrl && !m.alt && !m.meta && matches!(self.key, HotkeyKey::Space) {
+            return Some(HotkeyConflictWarning::ImeShortcut(
+                "Shift+Space is commonly reserved by IME full/half-width toggling",
+            ));
+        }
+        if m.alt && m.shift && !m.ctrl && !m.meta && matches!(self.key, HotkeyKey::Space) {
+            return Some(HotkeyConflictWarning::ImeShortcut(
+                "Alt+Shift+Space may conflict with IME or window menu shortcuts",
+            ));
+        }
+        None
     }
 
     /// Returns the modifier flags of this shortcut.
@@ -629,6 +874,19 @@ mod tests {
             ("ctrl+shift+-", "Ctrl+Shift+Minus"),
             ("ctrl+/", "Ctrl+Slash"),
             ("v+alt+ctrl", "Ctrl+Alt+V"),
+            ("ctrl+f13", "Ctrl+F13"),
+            ("ctrl+alt+f24", "Ctrl+Alt+F24"),
+            ("ctrl+numpad5", "Ctrl+Numpad5"),
+            ("ctrl+alt+numadd", "Ctrl+Alt+NumpadAdd"),
+            ("ctrl+mediaplaypause", "Ctrl+MediaPlayPause"),
+            ("ctrl+volumemute", "Ctrl+VolumeMute"),
+            ("ctrl+printscreen", "Ctrl+PrintScreen"),
+            ("ctrl+pause", "Ctrl+Pause"),
+            ("ctrl+scrolllock", "Ctrl+ScrollLock"),
+            ("ctrl+esc", "Ctrl+Escape"),
+            ("ctrl+plus", "Ctrl+Plus"),
+            ("ctrl++", "Ctrl+Plus"),
+            ("ctrl+alt++", "Ctrl+Alt+Plus"),
         ];
 
         for (raw, expected) in cases {
@@ -692,13 +950,18 @@ mod tests {
             Err(HotkeyParseError::UnsupportedToken("F0".into()))
         );
         assert_eq!(
-            HotkeySpec::parse("Ctrl+F13"),
-            Err(HotkeyParseError::UnsupportedToken("F13".into()))
+            HotkeySpec::parse("Ctrl+F25"),
+            Err(HotkeyParseError::UnsupportedToken("F25".into()))
         );
         assert_eq!(
             HotkeySpec::parse("Ctrl+UnknownKey"),
             Err(HotkeyParseError::UnsupportedToken("UnknownKey".into()))
         );
+        assert_eq!(
+            HotkeySpec::parse("Ctrl+++"),
+            Err(HotkeyParseError::EmptyToken)
+        );
+        assert_eq!(HotkeySpec::parse("++"), Err(HotkeyParseError::EmptyToken));
 
         assert_eq!(
             HotkeySpec::new(HotkeyModifiers::default(), HotkeyKey::Letter('V')),
@@ -710,9 +973,44 @@ mod tests {
                     ctrl: true,
                     ..Default::default()
                 },
-                HotkeyKey::Function(13)
+                HotkeyKey::Function(25)
             ),
-            Err(HotkeyParseError::UnsupportedToken("F13".into()))
+            Err(HotkeyParseError::UnsupportedToken("F25".into()))
+        );
+    }
+
+    #[test]
+    fn conflict_warning_flags_windows_reserved_and_ime_shortcuts() {
+        for reserved in [
+            "Win+L",
+            "Win+D",
+            "Win+E",
+            "Win+R",
+            "Win+V",
+            "Ctrl+Alt+Delete",
+        ] {
+            let spec = HotkeySpec::parse(reserved).unwrap();
+            assert!(
+                matches!(
+                    spec.conflict_warning(),
+                    Some(HotkeyConflictWarning::WindowsReserved(_))
+                ),
+                "expected WindowsReserved warning for {reserved}"
+            );
+        }
+        for ime in ["Ctrl+Space", "Shift+Space", "Win+Space"] {
+            let spec = HotkeySpec::parse(ime).unwrap();
+            assert!(
+                matches!(
+                    spec.conflict_warning(),
+                    Some(HotkeyConflictWarning::ImeShortcut(_))
+                ),
+                "expected ImeShortcut warning for {ime}"
+            );
+        }
+        assert_eq!(
+            HotkeySpec::parse("Ctrl+Alt+V").unwrap().conflict_warning(),
+            None
         );
     }
 

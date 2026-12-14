@@ -1,7 +1,7 @@
 //! System proxy takeover, OS-aware default bypass presets, atomic snapshot persistence,
 //! drift detection, and resilient crash self-healing.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,13 +32,22 @@ pub fn default_sysproxy_bypass() -> Vec<String> {
 /// as `/9` are dropped instead of flooding the bypass list.
 const MAX_CIDR_WILDCARDS: u32 = 64;
 
+/// Maximum UTF-16 code unit length enforced for Windows WinINET `ProxyOverride`.
+///
+/// WinINET rejects or silently truncates `ProxyOverride` values above ~2064 characters; keeping
+/// the joined list at or below 2000 UTF-16 code units avoids `ERROR_INVALID_PARAMETER` (87) and
+/// false proxy-guard drift loops.
+pub const WINDOWS_MAX_BYPASS_CHARS: usize = 2000;
+
 /// Effective system proxy bypass list together with the tokens that the host OS proxy settings
-/// cannot express and were therefore dropped.
+/// cannot express (or that exceeded platform length limits) and were therefore dropped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedBypass {
-    /// Normalized, case-insensitively deduplicated entries in their original order.
+    /// Normalized, case-insensitively deduplicated entries in their original order
+    /// (with `<local>` placed last on Windows).
     pub entries: Vec<String>,
-    /// Raw tokens rejected by the platform syntax rules (for example IPv6 CIDR on Windows).
+    /// Raw tokens rejected by the platform syntax rules (for example IPv6 CIDR on Windows)
+    /// or truncated due to the platform length ceiling.
     pub dropped: Vec<String>,
 }
 
@@ -68,6 +77,57 @@ impl ResolvedBypass {
             }
         }
         resolved
+    }
+
+    /// Finalizes a Windows WinINET bypass list:
+    /// 1. Moves `<local>` to the very end (after all custom entries), matching WinINET convention.
+    /// 2. Enforces [`WINDOWS_MAX_BYPASS_CHARS`] (`<= 2000` UTF-16 code units) deterministically in
+    ///    priority order, reserving space for `;<local>` when `<local>` is present and recording
+    ///    any overflow entries in [`Self::dropped`].
+    fn finalize_windows(mut self) -> Self {
+        let mut has_local = false;
+        let mut non_local = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            if entry.eq_ignore_ascii_case("<local>") {
+                has_local = true;
+            } else {
+                non_local.push(entry);
+            }
+        }
+
+        const LOCAL_TOKEN: &str = "<local>";
+        let local_len = LOCAL_TOKEN.encode_utf16().count();
+        let mut kept = Vec::with_capacity(non_local.len() + usize::from(has_local));
+        let mut used_units = 0usize;
+
+        for entry in non_local {
+            let entry_units = entry.encode_utf16().count();
+            let sep_units = usize::from(!kept.is_empty());
+            let reserved_local = if has_local {
+                // Reserve `;<local>` if we keep at least one non-local entry.
+                1 + local_len
+            } else {
+                0
+            };
+            if used_units + sep_units + entry_units + reserved_local <= WINDOWS_MAX_BYPASS_CHARS {
+                used_units += sep_units + entry_units;
+                kept.push(entry);
+            } else {
+                self.dropped.push(entry);
+            }
+        }
+
+        if has_local {
+            let sep_units = usize::from(!kept.is_empty());
+            if used_units + sep_units + local_len <= WINDOWS_MAX_BYPASS_CHARS {
+                kept.push(LOCAL_TOKEN.to_owned());
+            } else {
+                self.dropped.push(LOCAL_TOKEN.to_owned());
+            }
+        }
+
+        self.entries = kept;
+        self
     }
 
     /// Lowercased, sorted entry set used for order- and case-insensitive drift comparison.
@@ -178,10 +238,11 @@ fn ipv4_cidr_to_wildcards(addr: &str, prefix: &str) -> Option<Vec<String>> {
     Some(wildcards)
 }
 
-/// Resolves a raw Windows bypass string into WinINET-compatible entries plus dropped tokens.
+/// Resolves a raw Windows bypass string into WinINET-compatible entries (with `<local>` last and
+/// total length <= [`WINDOWS_MAX_BYPASS_CHARS`]) plus dropped tokens.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn sanitize_windows_bypass_list(raw: &str) -> ResolvedBypass {
-    ResolvedBypass::collect([raw], normalize_windows_bypass_entry)
+    ResolvedBypass::collect([raw], normalize_windows_bypass_entry).finalize_windows()
 }
 
 /// Platform bypass syntax: WinINET rules on Windows; macOS `networksetup` and Linux GNOME/KDE
@@ -195,7 +256,12 @@ fn normalize_platform_bypass_entry(token: &str) -> Option<Vec<String>> {
 }
 
 fn resolve_platform_bypass<'a>(items: impl IntoIterator<Item = &'a str>) -> ResolvedBypass {
-    ResolvedBypass::collect(items, normalize_platform_bypass_entry)
+    let resolved = ResolvedBypass::collect(items, normalize_platform_bypass_entry);
+    if cfg!(windows) {
+        resolved.finalize_windows()
+    } else {
+        resolved
+    }
 }
 
 /// Resolves the effective system proxy bypass list by optionally merging
@@ -414,8 +480,80 @@ impl SystemProxySnapshot {
     }
 }
 
+/// Per-connection proxy state (for example a Windows RAS/VPN dial-up connection) stored inside
+/// [`SystemProxyState::connections`] so each corporate VPN entry's own PAC/proxy configuration
+/// can be restored independently of the default LAN connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemProxyConnectionState {
+    /// Whether the manual OS system proxy (`PROXY_TYPE_PROXY`) is enabled on this connection.
+    pub enable: bool,
+    /// Parsed proxy hostname or IP address.
+    pub host: String,
+    /// Parsed proxy listening port (`0` when unset).
+    pub port: u16,
+    /// Platform-formatted proxy bypass list.
+    pub bypass: String,
+    /// Optional raw `ProxyServer` string preserved losslessly for restoration.
+    #[serde(default)]
+    pub raw_server: Option<String>,
+    /// Active PAC script URL (`AutoConfigURL`) if `PROXY_TYPE_AUTO_PROXY_URL` is set.
+    #[serde(default)]
+    pub auto_config_url: Option<String>,
+    /// Whether automatic proxy discovery (`PROXY_TYPE_AUTO_DETECT` / WPAD) is enabled.
+    #[serde(default)]
+    pub auto_detect: bool,
+}
+
+impl SystemProxyConnectionState {
+    /// Returns `true` when a PAC auto-config URL is currently active on this connection.
+    pub fn has_active_pac(&self) -> bool {
+        self.auto_config_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty())
+    }
+
+    /// Returns `true` when this connection's proxy state matches Verve's manual proxy takeover.
+    pub fn matches_takeover(&self, host: &str, port: u16, bypass: &[String]) -> bool {
+        self.enable
+            && !self.has_active_pac()
+            && !self.auto_detect
+            && self.raw_server.is_none()
+            && normalize_host_for_compare(&self.host) == normalize_host_for_compare(host)
+            && self.port == port
+            && normalize_bypass_entries(&self.bypass) == normalize_bypass_slice(bypass)
+    }
+
+    /// Converts this connection state into a [`SystemProxyState`] (with empty `connections`).
+    pub fn to_state(&self) -> SystemProxyState {
+        SystemProxyState {
+            enable: self.enable,
+            host: self.host.clone(),
+            port: self.port,
+            bypass: self.bypass.clone(),
+            raw_server: self.raw_server.clone(),
+            auto_config_url: self.auto_config_url.clone(),
+            auto_detect: self.auto_detect,
+            connections: BTreeMap::new(),
+        }
+    }
+
+    /// Extracts the connection-level fields from a [`SystemProxyState`].
+    pub fn from_state(state: &SystemProxyState) -> Self {
+        Self {
+            enable: state.enable,
+            host: state.host.clone(),
+            port: state.port,
+            bypass: state.bypass.clone(),
+            raw_server: state.raw_server.clone(),
+            auto_config_url: state.auto_config_url.clone(),
+            auto_detect: state.auto_detect,
+        }
+    }
+}
+
 /// Extended OS system proxy state preserving Windows PAC (`AutoConfigURL`), `AutoDetect`,
-/// and non-canonical `ProxyServer` formats (such as per-protocol `http=...;https=...`).
+/// non-canonical `ProxyServer` formats (such as per-protocol `http=...;https=...`), and
+/// per-connection RAS/VPN dial-up proxy configurations.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemProxyState {
     /// Whether the manual OS system proxy (`PROXY_TYPE_PROXY`) is enabled.
@@ -435,6 +573,10 @@ pub struct SystemProxyState {
     /// Whether automatic proxy discovery (`PROXY_TYPE_AUTO_DETECT` / WPAD) is enabled.
     #[serde(default)]
     pub auto_detect: bool,
+    /// Per-connection (e.g. Windows RAS/VPN dial-up) proxy states captured alongside the default
+    /// LAN state so each VPN connection's pre-takeover PAC/proxy is restored without clobbering.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub connections: BTreeMap<String, SystemProxyConnectionState>,
 }
 
 impl SystemProxyState {
@@ -448,6 +590,7 @@ impl SystemProxyState {
             raw_server: None,
             auto_config_url: None,
             auto_detect: false,
+            connections: BTreeMap::new(),
         }
     }
 
@@ -468,17 +611,23 @@ impl SystemProxyState {
             .is_some_and(|url| !url.trim().is_empty())
     }
 
-    /// Returns `true` when this OS proxy state matches Verve's manual proxy takeover
-    /// (manual proxy enabled on `host:port`, matching normalized bypass list, no conflicting PAC
-    /// or AutoDetect, and no per-protocol raw override).
+    /// Returns `true` when this OS proxy state (default LAN plus every enumerated RAS/VPN
+    /// connection) matches Verve's manual proxy takeover (manual proxy enabled on `host:port`,
+    /// matching normalized bypass list, no conflicting PAC or AutoDetect, and no per-protocol raw
+    /// override).
     pub fn matches_takeover(&self, host: &str, port: u16, bypass: &[String]) -> bool {
-        self.enable
+        let lan_matches = self.enable
             && !self.has_active_pac()
             && !self.auto_detect
             && self.raw_server.is_none()
             && normalize_host_for_compare(&self.host) == normalize_host_for_compare(host)
             && self.port == port
-            && normalize_bypass_entries(&self.bypass) == normalize_bypass_slice(bypass)
+            && normalize_bypass_entries(&self.bypass) == normalize_bypass_slice(bypass);
+        lan_matches
+            && self
+                .connections
+                .values()
+                .all(|conn| conn.matches_takeover(host, port, bypass))
     }
 }
 
@@ -547,7 +696,11 @@ impl SystemProxyBackend for OsSystemProxyBackend {
         {
             crate::platform::sysproxy::get_current_detailed().map(|state| state.to_snapshot())
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::sysproxy::get_current_detailed().map(|state| state.to_snapshot())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let current = sysproxy::Sysproxy::get_system_proxy()
                 .map_err(|err| SysError::Proxy(err.to_string()))?;
@@ -566,7 +719,12 @@ impl SystemProxyBackend for OsSystemProxyBackend {
             let state = SystemProxyState::from_snapshot(snapshot.clone());
             crate::platform::sysproxy::apply_detailed(&state)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let state = SystemProxyState::from_snapshot(snapshot.clone());
+            crate::platform::sysproxy::apply_detailed(&state)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let target = sysproxy::Sysproxy {
                 enable: snapshot.enable,
@@ -585,7 +743,11 @@ impl SystemProxyBackend for OsSystemProxyBackend {
         {
             crate::platform::sysproxy::get_current_detailed()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::sysproxy::get_current_detailed()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             Ok(SystemProxyState::from_snapshot(self.get_current()?))
         }
@@ -596,7 +758,11 @@ impl SystemProxyBackend for OsSystemProxyBackend {
         {
             crate::platform::sysproxy::apply_detailed(state)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::sysproxy::apply_detailed(state)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             self.apply(&state.to_snapshot())
         }
@@ -736,6 +902,7 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
             raw_server: None,
             auto_config_url: None,
             auto_detect: false,
+            connections: BTreeMap::new(),
         };
         if let Err(err) = self.backend.apply_detailed(&desired) {
             self.roll_back_failed_enable(&before, previous_marker.as_ref());
@@ -989,6 +1156,7 @@ mod tests {
             raw_server: None,
             auto_config_url: Some("http://corp.local/proxy.pac".into()),
             auto_detect: true,
+            connections: BTreeMap::new(),
         }
     }
 
@@ -1171,6 +1339,7 @@ mod tests {
                 raw_server: Some(":0".into()),
                 auto_config_url: None,
                 auto_detect: false,
+                connections: BTreeMap::new(),
             }),
             ""
         );
@@ -1340,15 +1509,97 @@ mod tests {
     }
 
     #[test]
-    fn windows_bypass_list_sanitization_reports_dropped_entries() {
+    fn windows_bypass_list_sanitization_reports_dropped_entries_and_places_local_last() {
         let resolved = sanitize_windows_bypass_list(
             "localhost; ::1; [::1]; fe80::1, <local>\n192.168.0.0/16 fe80::/10;*:*;;",
         );
         assert_eq!(
             resolved.entries,
-            ["localhost", "[::1]", "[fe80::1]", "<local>", "192.168.*"]
+            ["localhost", "[::1]", "[fe80::1]", "192.168.*", "<local>"]
         );
         assert_eq!(resolved.dropped, ["fe80::/10", "*:*"]);
+    }
+
+    #[test]
+    fn windows_bypass_enforces_2000_char_ceiling_deterministically_and_preserves_local_at_end() {
+        let mut items = vec!["localhost".to_owned(), "<local>".to_owned()];
+        for idx in 0..200 {
+            items.push(format!("service-{idx:03}.corp.internal.example.com"));
+        }
+        let raw = items.join(";");
+        let resolved = sanitize_windows_bypass_list(&raw);
+        let joined = resolved.entries.join(";");
+        assert!(
+            joined.encode_utf16().count() <= WINDOWS_MAX_BYPASS_CHARS,
+            "joined bypass exceeded WinINET ceiling: {} chars",
+            joined.encode_utf16().count()
+        );
+        assert_eq!(
+            resolved.entries.first().map(String::as_str),
+            Some("localhost")
+        );
+        assert_eq!(resolved.entries.last().map(String::as_str), Some("<local>"));
+        assert!(
+            !resolved.dropped.is_empty(),
+            "overflow entries must be recorded in dropped for warning display"
+        );
+        // Re-running sanitization on the already-truncated string is idempotent (no drift).
+        let reparsed = sanitize_windows_bypass_list(&joined);
+        assert_eq!(reparsed.entries, resolved.entries);
+        assert!(reparsed.dropped.is_empty());
+    }
+
+    #[test]
+    fn per_connection_ras_state_detects_new_vpn_drift_and_restores_independently() {
+        let tmp = TempDir::new().unwrap();
+        let mut connections = BTreeMap::new();
+        connections.insert(
+            "CorpVPN".into(),
+            SystemProxyConnectionState {
+                enable: false,
+                host: String::new(),
+                port: 0,
+                bypass: "*.corp".into(),
+                raw_server: None,
+                auto_config_url: Some("http://vpn.corp/auto.pac".into()),
+                auto_detect: false,
+            },
+        );
+        let original = SystemProxyState {
+            enable: false,
+            host: String::new(),
+            port: 0,
+            bypass: String::new(),
+            raw_server: None,
+            auto_config_url: None,
+            auto_detect: true,
+            connections,
+        };
+        let backend = InMemorySystemProxyBackend::new_detailed(original.clone());
+        let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
+        let bypass = vec!["localhost".into(), "<local>".into()];
+
+        manager.enable("127.0.0.1", 7897, &bypass).unwrap();
+        assert!(!manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
+
+        // Simulate a newly connected VPN RAS entry without Verve's proxy.
+        let mut with_new_vpn = backend.detailed_snapshot();
+        with_new_vpn.connections.insert(
+            "NewVPN".into(),
+            SystemProxyConnectionState {
+                enable: false,
+                ..Default::default()
+            },
+        );
+        backend.apply_detailed(&with_new_vpn).unwrap();
+        assert!(
+            manager.check_drift("127.0.0.1", 7897, &bypass).unwrap(),
+            "newly connected RAS/VPN entry missing takeover must trigger drift"
+        );
+
+        // Disable restores LAN + CorpVPN's original PAC!
+        manager.disable().unwrap();
+        assert_eq!(backend.detailed_snapshot(), original);
     }
 
     #[test]
@@ -1420,6 +1671,7 @@ mod tests {
             raw_server: None,
             auto_config_url: Some("http://corp.local/proxy.pac".into()),
             auto_detect: true,
+            connections: BTreeMap::new(),
         });
         let manager = SystemProxyManager::with_backend(tmp.path(), backend.clone());
         let bypass = vec!["localhost".into(), "127.*".into(), "<local>".into()];
@@ -1442,6 +1694,7 @@ mod tests {
                 raw_server: None,
                 auto_config_url: None,
                 auto_detect: false,
+                connections: BTreeMap::new(),
             })
             .unwrap();
         assert!(manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());
@@ -1458,6 +1711,7 @@ mod tests {
                 raw_server: None,
                 auto_config_url: Some("http://evil.local/pac".into()),
                 auto_detect: false,
+                connections: BTreeMap::new(),
             })
             .unwrap();
         assert!(manager.check_drift("127.0.0.1", 7897, &bypass).unwrap());

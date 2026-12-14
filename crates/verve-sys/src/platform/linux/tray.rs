@@ -17,11 +17,16 @@ use crate::tray::{
 
 #[cfg(target_os = "linux")]
 const ICON_SIZE: u32 = 32;
+#[cfg(target_os = "linux")]
+const MAX_TRAY_PROFILES: usize = 30;
+#[cfg(target_os = "linux")]
+const MAX_TRAY_OUTBOUND_NODES: usize = 50;
 
 #[cfg(target_os = "linux")]
 enum WorkerCmd {
     Update(Box<TrayMenuState>),
     UpdateDynamic(Box<TrayDynamicMenu>),
+    UpdateTooltipDetail(String),
     Shutdown,
 }
 
@@ -29,6 +34,7 @@ enum WorkerCmd {
 struct KsniState {
     state: TrayMenuState,
     dynamic: TrayDynamicMenu,
+    tooltip_detail: String,
     action_tx: mpsc::UnboundedSender<TrayAction>,
     rich_tx: Option<mpsc::UnboundedSender<TrayRichAction>>,
 }
@@ -82,9 +88,18 @@ impl ksni::Tray for KsniState {
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
+        let description = if self.tooltip_detail.is_empty() {
+            self.state.active_mode_label().to_owned()
+        } else {
+            format!(
+                "{}\n{}",
+                self.state.active_mode_label(),
+                self.tooltip_detail
+            )
+        };
         ksni::ToolTip {
             title: "Verve".into(),
-            description: self.state.active_mode_label().to_owned(),
+            description,
             ..Default::default()
         }
     }
@@ -166,10 +181,11 @@ impl ksni::Tray for KsniState {
         }
 
         if !self.dynamic.profiles.is_empty() {
-            let submenu = self
+            let mut submenu: Vec<ksni::MenuItem<Self>> = self
                 .dynamic
                 .profiles
                 .iter()
+                .take(MAX_TRAY_PROFILES)
                 .map(|profile| {
                     let id = profile.id.clone();
                     CheckmarkItem {
@@ -183,6 +199,21 @@ impl ksni::Tray for KsniState {
                     .into()
                 })
                 .collect();
+            let omitted = self
+                .dynamic
+                .profiles
+                .len()
+                .saturating_sub(MAX_TRAY_PROFILES);
+            if omitted > 0 {
+                submenu.push(
+                    StandardItem {
+                        label: format!("… (+{omitted} more)"),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             items.push(
                 SubMenu {
                     label: self.dynamic.profiles_label.clone(),
@@ -197,9 +228,10 @@ impl ksni::Tray for KsniState {
             && !group.nodes.is_empty()
         {
             let group_name = group.name.clone();
-            let submenu = group
+            let mut submenu: Vec<ksni::MenuItem<Self>> = group
                 .nodes
                 .iter()
+                .take(MAX_TRAY_OUTBOUND_NODES)
                 .map(|node| {
                     let g = group_name.clone();
                     let n = node.name.clone();
@@ -221,6 +253,17 @@ impl ksni::Tray for KsniState {
                     .into()
                 })
                 .collect();
+            let omitted = group.nodes.len().saturating_sub(MAX_TRAY_OUTBOUND_NODES);
+            if omitted > 0 {
+                submenu.push(
+                    StandardItem {
+                        label: format!("… (+{omitted} more)"),
+                        enabled: false,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
             let label = match group.selected.as_deref() {
                 Some(sel) if !sel.is_empty() => format!("{}: {sel}", self.dynamic.outbound_label),
                 _ => self.dynamic.outbound_label.clone(),
@@ -349,6 +392,7 @@ impl LinuxKsniTray {
                             ..Default::default()
                         },
                         dynamic: TrayDynamicMenu::default(),
+                        tooltip_detail: String::new(),
                         action_tx,
                         rich_tx,
                     };
@@ -376,6 +420,13 @@ impl LinuxKsniTray {
                                 let _ = handle
                                     .update(move |tray: &mut KsniState| {
                                         tray.dynamic = *next_dynamic;
+                                    })
+                                    .await;
+                            }
+                            WorkerCmd::UpdateTooltipDetail(detail) => {
+                                let _ = handle
+                                    .update(move |tray: &mut KsniState| {
+                                        tray.tooltip_detail = detail;
                                     })
                                     .await;
                             }
@@ -409,6 +460,12 @@ impl TrayBackend for LinuxKsniTray {
     fn update_dynamic_menu(&mut self, menu: &TrayDynamicMenu) -> Result<(), SysError> {
         self.cmd_tx
             .send(WorkerCmd::UpdateDynamic(Box::new(menu.clone())))
+            .map_err(|_| SysError::Tray("ksni tray worker is no longer running".into()))
+    }
+
+    fn update_tooltip_detail(&mut self, detail: &str) -> Result<(), SysError> {
+        self.cmd_tx
+            .send(WorkerCmd::UpdateTooltipDetail(detail.to_owned()))
             .map_err(|_| SysError::Tray("ksni tray worker is no longer running".into()))
     }
 }
