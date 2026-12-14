@@ -26,7 +26,7 @@ use verve_ui_kit::{
 };
 
 use crate::shell::nav::symbol_icon;
-use crate::shell::resolve_health_indicator;
+use crate::shell::window::resolve_health_indicator_for_mode;
 
 use super::{
     OverviewSnapshot, OverviewView, format_exit_ip_compact, format_exit_ip_details,
@@ -101,8 +101,10 @@ impl OverviewView {
         let ram_label = rust_i18n::t!("shell.telemetry.ram", value = ram_value).into_owned();
         let metadata_line = format!("{kernel_version} · {mixed_port} · {uptime} · {ram_label}");
 
-        let (resolved_health, _) = resolve_health_indicator(runtime);
-        let health_state = if self.is_kernel_lifecycle_busy() {
+        let (resolved_health, _) =
+            resolve_health_indicator_for_mode(runtime, settings.local.service_mode_enabled);
+        let health_state = if self.is_kernel_lifecycle_busy() || runtime.kernel_transition.is_busy()
+        {
             KernelHealthState::Starting
         } else {
             resolved_health

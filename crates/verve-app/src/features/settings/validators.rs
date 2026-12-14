@@ -6,15 +6,12 @@ use gpui::{App, Entity, Focusable, Window};
 use gpui_material::{NumberInputState, TextAreaState, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::SettingsSlice;
-pub use verve_core::config::generate_controller_secret;
 use verve_core::config::{
     MAX_DELAY_TEST_TIMEOUT_MS, MAX_SYSPROXY_GUARD_INTERVAL_SECS, MIN_DELAY_TEST_TIMEOUT_MS,
     MIN_SYSPROXY_GUARD_INTERVAL_SECS,
 };
+pub use verve_core::config::{MIN_TUN_MTU, generate_controller_secret};
 use verve_ui_kit::{DEFAULT_SEED_ARGB, format_hex_seed_color};
-
-/// Minimum valid TUN virtual interface MTU (IPv6 floor).
-pub const MIN_TUN_MTU: u16 = 1280;
 
 /// Legacy viewport breakpoint retained for API compatibility.
 pub const NARROW_VIEWPORT_BREAKPOINT_PX: f32 = 820.0;

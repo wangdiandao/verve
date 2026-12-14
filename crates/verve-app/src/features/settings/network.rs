@@ -13,9 +13,12 @@ use gpui_material::{
     Text, TextAreaState, TextFieldEvent, TextFieldState,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::config::TunConfig;
+use verve_core::config::{
+    MAX_SYSPROXY_GUARD_INTERVAL_SECS, MIN_SYSPROXY_GUARD_INTERVAL_SECS, MIN_TUN_MTU, TunConfig,
+};
 use verve_core::{
-    Revision, RuntimeSlice, ServiceControlAction, ServiceErrorKind, ServiceStatus, SettingsSlice,
+    Revision, RuntimeSlice, ServiceBusyAction, ServiceControlAction, ServiceErrorKind,
+    ServiceStatus, SettingsSlice,
 };
 use verve_ui_kit::{
     KernelHealthState, ModeButtonGroup, ModeOption, TonalPill, TonalPillTone,
@@ -124,7 +127,10 @@ impl NetworkSectionState {
             });
             let sysproxy_guard_interval = cx.new(|cx| {
                 NumberInputState::new(window, cx)
-                    .bounds(1.0, 3600.0)
+                    .bounds(
+                        MIN_SYSPROXY_GUARD_INTERVAL_SECS as f64,
+                        MAX_SYSPROXY_GUARD_INTERVAL_SECS as f64,
+                    )
                     .step(1.0)
                     .precision(0)
                     .default_value(syncable.sysproxy_guard_interval_secs as f64, window, cx)
@@ -137,7 +143,7 @@ impl NetworkSectionState {
             });
             let tun_mtu = cx.new(|cx| {
                 NumberInputState::new(window, cx)
-                    .bounds(1280.0, 65535.0)
+                    .bounds(f64::from(MIN_TUN_MTU), 65535.0)
                     .step(1.0)
                     .precision(0)
                     .default_value(f64::from(syncable.tun.mtu), window, cx)
@@ -279,6 +285,27 @@ impl NetworkSectionState {
             self.synced_revision = settings.revision;
         }
         if current_locale != self.synced_locale {
+            inputs.bypass.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.network.bypass_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.tun_dns_hijack.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.tun.dns_hijack_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.tun_exclude_routes.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.tun.exclude_routes_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
             inputs.tun_interface.update(cx, |state, cx| {
                 state.set_placeholder(
                     rust_i18n::t!("settings.machine.tun_auto").into_owned(),
@@ -1711,7 +1738,7 @@ impl SettingsView {
         let runtime = self.store.read(cx).runtime().clone();
         let service_status = &runtime.service_status;
         let needs_repair = runtime.service_needs_repair;
-        let service_busy = self.network.is_service_busy();
+        let service_busy = self.network.is_service_busy() || runtime.service_busy.is_some();
 
         let (health_state, health_label) =
             service_status_badge(service_status, local.service_mode_enabled, needs_repair);
@@ -1748,7 +1775,8 @@ impl SettingsView {
         );
 
         let check_view = cx.weak_entity();
-        let check_busy = self.network.service_checking;
+        let check_busy = self.network.service_checking
+            || matches!(runtime.service_busy, Some(ServiceBusyAction::Checking));
         let check_btn = Button::tonal(
             "settings-service-check",
             rust_i18n::t!("settings.service.check_status").into_owned(),
@@ -1769,7 +1797,8 @@ impl SettingsView {
         } else {
             rust_i18n::t!("settings.service.install").into_owned()
         };
-        let install_busy = self.network.service_installing;
+        let install_busy = self.network.service_installing
+            || matches!(runtime.service_busy, Some(ServiceBusyAction::Installing));
         let install_icon = if needs_repair {
             symbol_icon(Symbol::BUILD)
         } else {
@@ -1791,7 +1820,8 @@ impl SettingsView {
         });
 
         let uninstall_view = cx.weak_entity();
-        let uninstall_busy = self.network.service_uninstalling;
+        let uninstall_busy = self.network.service_uninstalling
+            || matches!(runtime.service_busy, Some(ServiceBusyAction::Uninstalling));
         let uninstall_btn = Button::tonal(
             "settings-service-uninstall",
             rust_i18n::t!("settings.service.uninstall").into_owned(),

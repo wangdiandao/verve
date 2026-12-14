@@ -23,7 +23,7 @@ pub use external_controller::{
     MIN_EXTERNAL_CONTROLLER_SECRET_LEN, generate_controller_secret,
 };
 pub use hotkeys::{HotkeysConfig, normalize_hotkey_shortcut};
-pub use tun::{DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU, TunConfig};
+pub use tun::{DEFAULT_TUN_DNS_HIJACK, DEFAULT_TUN_MTU, MIN_TUN_MTU, TunConfig};
 
 /// Origin metadata for an imported or local proxy profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

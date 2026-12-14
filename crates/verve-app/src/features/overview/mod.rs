@@ -7,15 +7,15 @@
 mod containment;
 mod controls;
 mod hero;
-pub mod terminal_proxy;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
@@ -25,20 +25,20 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
-    DomainKind, ExitIpInfo, GeoDataState, KernelRecoveryState, ProfilesSlice, ProxiesSlice,
-    Revision, RuntimeSlice, SettingsSlice, TelemetrySlice,
+    DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, Revision, RuntimeSlice, SettingsSlice,
+    TelemetrySlice,
 };
 use verve_ui_kit::{
     ChartWindow, NormalizedTrafficSeries, PageCanvas, ThemeTokens, TrafficDataPoint,
     format_duration_hms, format_throughput_bps, normalize_series_from_iter, theme_tokens,
 };
 
-pub use crate::features::profile_metrics::{
-    ProfileExpiryStatus, QuotaSummary, compute_quota_summary, resolve_profile_expiry,
-};
-pub use terminal_proxy::{
+pub use crate::bridge::terminal_proxy::{
     LOOPBACK_PROXY_HOST, TerminalShell, detect_primary_lan_ipv4, format_terminal_proxy_command,
     resolve_terminal_proxy_host, select_primary_lan_ipv4,
+};
+pub use crate::features::profile_metrics::{
+    ProfileExpiryStatus, QuotaSummary, compute_quota_summary, resolve_profile_expiry,
 };
 
 use crate::bridge::proxy_groups::is_global_mode_on_direct;
@@ -772,29 +772,24 @@ impl Render for OverviewView {
                 .icon(symbol_icon(Symbol::HISTORY))
             });
 
-        let show_kernel_stopped_banner = !runtime.kernel_running
-            && runtime.active_profile_id.is_some()
-            && runtime.last_error.is_none()
-            && !runtime.service_needs_repair
-            && !crate::shell::window::service_unavailable_in_service_mode(
-                &runtime,
-                settings.local.service_mode_enabled,
-            )
-            && matches!(runtime.kernel_recovery, KernelRecoveryState::Idle)
-            && !matches!(
-                runtime.geo_data,
-                GeoDataState::Downloading { .. } | GeoDataState::Failed { .. }
-            );
+        let show_kernel_stopped_banner =
+            runtime.is_cleanly_stopped(settings.local.service_mode_enabled);
         let kernel_stopped_banner = show_kernel_stopped_banner.then(|| {
             let start_view = cx.weak_entity();
+            let backend_busy = runtime.kernel_transition.is_busy();
+            let start_busy = self.kernel_power_busy
+                || matches!(
+                    runtime.kernel_transition,
+                    verve_core::KernelTransitionState::Starting
+                );
             let start_btn = Button::filled(
                 "overview-stopped-start-kernel",
                 rust_i18n::t!("overview.start_kernel").into_owned(),
             )
             .size(ControlSize::Small)
             .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
-            .loading(self.kernel_power_busy)
-            .disabled(self.is_kernel_lifecycle_busy() && !self.kernel_power_busy)
+            .loading(start_busy)
+            .disabled((self.is_kernel_lifecycle_busy() || backend_busy) && !start_busy)
             .on_activate(move |window, cx| {
                 let _ = start_view.update(cx, |this, cx| {
                     this.toggle_kernel_power(window, cx);
@@ -803,6 +798,8 @@ impl Render for OverviewView {
             let title = rust_i18n::t!("overview.kernel_stopped.title").into_owned();
             let row = div()
                 .id("overview-kernel-stopped-banner")
+                .role(Role::Status)
+                .aria_label(title.clone())
                 .w_full()
                 .rounded(px(20.0))
                 .bg(tokens.surface_container_low)

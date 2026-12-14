@@ -3,12 +3,12 @@
 
 use verve_app::i18n::apply_locale;
 use verve_app::shell::window::{
-    resolve_health_indicator, resolve_runtime_alert_message,
+    resolve_health_indicator, resolve_health_indicator_for_mode, resolve_runtime_alert_message,
     resolve_runtime_alert_message_for_mode, service_unavailable_in_service_mode,
 };
 use verve_core::{
-    GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceErrorKind, ServiceStatus,
-    TunUnavailableReason,
+    CoreError, GeoDataState, KernelRecoveryState, KernelTransitionState, RuntimeFault,
+    RuntimeSlice, ServiceErrorKind, ServiceStatus, TunUnavailableReason,
 };
 use verve_ui_kit::KernelHealthState;
 
@@ -159,4 +159,39 @@ fn health_indicator_reflects_recovery_and_geo_download() {
     apply_locale("en-US");
     let en_unreach = resolve_runtime_alert_message_for_mode(&service_unreachable, true).unwrap();
     assert!(en_unreach.contains("privileged service") && !en_unreach.contains("os error 2"));
+
+    // Backend kernel_transition state surfaces Starting in the health indicator.
+    let transitioning = RuntimeSlice {
+        kernel_transition: KernelTransitionState::Restarting,
+        ..RuntimeSlice::default()
+    };
+    assert_eq!(
+        resolve_health_indicator_for_mode(&transitioning, false).0,
+        KernelHealthState::Starting
+    );
+
+    // Structured kernel_fault aligns shell health indicator and runtime alert message.
+    let port_conflict = RuntimeSlice {
+        kernel_fault: Some(RuntimeFault::from_core_error(&CoreError::PortInUse {
+            port: 7897,
+            detail: "address already in use".into(),
+        })),
+        ..RuntimeSlice::default()
+    };
+    assert_eq!(
+        resolve_health_indicator_for_mode(&port_conflict, false).0,
+        KernelHealthState::Fault
+    );
+    apply_locale("zh-CN");
+    assert!(
+        resolve_runtime_alert_message_for_mode(&port_conflict, false)
+            .unwrap()
+            .contains("7897")
+    );
+    apply_locale("en-US");
+    assert!(
+        resolve_runtime_alert_message_for_mode(&port_conflict, false)
+            .unwrap()
+            .contains("7897")
+    );
 }
