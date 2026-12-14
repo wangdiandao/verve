@@ -953,3 +953,89 @@ async fn bootstrap_service_probe_preserves_running_pid_and_clears_stale_exit_rea
 
     h.handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn service_install_returns_error_when_service_never_becomes_ready() {
+    struct NoopInstaller;
+    impl ServiceControlBackend for NoopInstaller {
+        fn install_service<'a>(
+            &'a self,
+            _trusted_dirs: &'a [PathBuf],
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn uninstall_service<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), CoreError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let (mut h, _yaml) = spawn_service_mode(SIMPLE_PROFILE, |config, service, _sysproxy| {
+        service.available.store(false, Ordering::SeqCst);
+        config.service_control_backend = Some(Arc::new(NoopInstaller));
+    });
+
+    // Install backend succeeds while IPC remains unavailable; Install must NOT
+    // report a false-positive Ok when readiness polling ends Unavailable.
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.handle
+            .bus()
+            .service_action(verve_core::ServiceControlAction::Install),
+    )
+    .await
+    .expect("install action finishes")
+    .expect_err("install must fail when service stays unavailable after readiness poll");
+    assert!(
+        matches!(err, CoreError::ServiceUnavailable { .. }),
+        "expected ServiceUnavailable error, got: {err:?}"
+    );
+
+    let snap = h.handle.snapshot();
+    assert!(matches!(
+        snap.runtime.service_status,
+        verve_core::ServiceStatus::Unavailable { .. }
+    ));
+    assert!(snap.runtime.kernel_fault.is_some());
+
+    h.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stop_kernel_clears_stale_faults_and_window_geometry_persists_via_coordinator() {
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, |_config, _service, _sysproxy| {});
+    h.activate(&yaml).await;
+
+    // Persist window geometry via the single-writer CQRS command and verify both snapshot & disk.
+    h.handle
+        .bus()
+        .set_window_geometry(1440, 900)
+        .await
+        .expect("set_window_geometry succeeds");
+    let snap = h.handle.snapshot();
+    assert_eq!(snap.settings.local.window_width, Some(1440));
+    assert_eq!(snap.settings.local.window_height, Some(900));
+
+    let mgr = ConfigManager::open(h._dir.path()).expect("open config manager");
+    let reloaded = mgr.load_local().expect("load local.toml");
+    assert_eq!(reloaded.window_width, Some(1440));
+    assert_eq!(reloaded.window_height, Some(900));
+
+    // Trigger a kernel fault while stopped (e.g., unavailable service during start), then stop
+    // cleanly and verify stale faults are cleared.
+    h.service.available.store(false, Ordering::SeqCst);
+    let _ = h.handle.bus().start_kernel().await;
+    assert!(h.handle.snapshot().runtime.last_error.is_some());
+
+    h.service.available.store(true, Ordering::SeqCst);
+    h.handle.bus().stop_kernel().await.expect("stop_kernel");
+    let after_stop = h.handle.snapshot();
+    assert!(after_stop.runtime.kernel_fault.is_none());
+    assert!(after_stop.runtime.tun_fault.is_none());
+    assert!(after_stop.runtime.sysproxy_fault.is_none());
+    assert!(after_stop.runtime.last_error.is_none());
+
+    h.handle.shutdown().await.expect("shutdown");
+}

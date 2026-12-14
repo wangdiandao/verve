@@ -98,6 +98,13 @@ pub const SERVICE_CAP_KERNEL_SNAPSHOT: &str = "kernel-snapshot";
 /// `SYSTEM` / root, elevated administrators, and the owner account recorded at install time.
 pub const SERVICE_CAP_OWNER_ONLY_IPC: &str = "owner-only-ipc";
 
+/// Canonical `last_exit_reason` string recorded by `verve-service` when the supervised kernel is
+/// stopped cleanly at the client's explicit request (`IpcRequest::StopKernel`).
+///
+/// Shared across `verve-service` and `verve-core` so intentional stops are classified distinctly
+/// from unexpected crashes without altering the Protocol v1 wire format.
+pub const CLIENT_STOP_EXIT_REASON: &str = "stopped by client request";
+
 /// Returns the feature flags advertised by `verve-service`.
 pub fn default_feature_flags() -> Vec<String> {
     vec![

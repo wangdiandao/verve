@@ -77,7 +77,7 @@ impl ServiceProbeResult {
         runtime.service_needs_repair = self.needs_repair;
         runtime.service_error_kind = self.error_kind;
         runtime.service_supports_staging = self.supports_staging;
-        runtime.service_last_exit_reason = self.last_exit_reason.clone();
+        runtime.set_service_last_exit_reason(self.last_exit_reason.clone());
         runtime.service_restart_count = self.restart_count;
     }
 }
@@ -111,9 +111,11 @@ pub(super) enum InternalEvent {
     },
     DelayFinished(Box<proxies::DelayFinished>),
     ServiceProbe {
+        epoch: u64,
         probe: ServiceProbeResult,
     },
     ServiceActionCompleted {
+        epoch: u64,
         result: Result<ServiceStatus, CoreError>,
         probe: Option<ServiceProbeResult>,
         /// `true` for install/repair/uninstall completions that end service maintenance.
@@ -188,6 +190,9 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) crash_restart_due: Option<tokio::time::Instant>,
     /// In-flight privileged service install/repair/uninstall.
     pub(super) service_maintenance: Option<recovery::ServiceMaintenance>,
+    /// Monotonic epoch incremented on kernel/service lifecycle transitions so stale async
+    /// `ServiceProbe` / `CheckStatus` completions never overwrite newer runtime state.
+    pub(super) service_probe_epoch: u64,
     /// First-start geo database downloader (`None` disables the gate).
     pub(super) geo_downloader: Option<Arc<GeoDataDownloader>>,
     pub(super) geo_download_in_flight: bool,
@@ -339,6 +344,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 service_error_kind: None,
                 service_supports_staging: false,
                 service_last_exit_reason: None,
+                service_last_exit: None,
                 service_restart_count: 0,
                 kernel_binary: initial_kernel_binary,
                 update: UpdateRuntimeState::default(),
@@ -346,6 +352,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 sysproxy_guard_paused: false,
                 geo_data: GeoDataState::Idle,
                 running_previous_revision: None,
+                kernel_fault: None,
+                tun_fault: None,
+                sysproxy_fault: None,
                 last_error: None,
                 last_fault: None,
             }),
@@ -425,6 +434,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             crash_tracker: recovery::CrashTracker::default(),
             crash_restart_due: None,
             service_maintenance: None,
+            service_probe_epoch: 0,
             geo_downloader,
             geo_download_in_flight: false,
             deferred_starts: Vec::new(),
@@ -633,7 +643,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             InternalEvent::DelayFinished(finished) => {
                 self.finish_delay_batch(*finished);
             }
-            InternalEvent::ServiceProbe { probe } => {
+            InternalEvent::ServiceProbe { epoch, probe } => {
+                if epoch != self.service_probe_epoch {
+                    tracing::debug!(
+                        epoch,
+                        current_epoch = self.service_probe_epoch,
+                        "dropping stale ServiceProbe result"
+                    );
+                    return;
+                }
                 let live_service_pid = if self.kernel_expected_running
                     && matches!(self.supervisor, KernelSupervisor::Service(_))
                 {
@@ -652,11 +670,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         runtime.service_status = ServiceStatus::Available {
                             running_pid: Some(pid),
                         };
-                        runtime.service_last_exit_reason = None;
+                        runtime.set_service_last_exit_reason(None);
                     }
                 });
             }
             InternalEvent::ServiceActionCompleted {
+                epoch,
                 result,
                 probe,
                 ends_maintenance,
@@ -664,10 +683,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             } => {
                 let service_healthy = matches!(result, Ok(ServiceStatus::Available { .. }))
                     && probe.as_ref().is_none_or(|p| !p.needs_repair);
+                let probe_is_fresh = epoch == self.service_probe_epoch;
                 if let Some(probe) = probe {
-                    self.snapshots.publish_runtime(|runtime| {
-                        probe.apply_to_runtime(runtime);
-                    });
+                    if probe_is_fresh {
+                        self.snapshots.publish_runtime(|runtime| {
+                            probe.apply_to_runtime(runtime);
+                        });
+                    } else {
+                        tracing::debug!(
+                            epoch,
+                            current_epoch = self.service_probe_epoch,
+                            ends_maintenance,
+                            "skipping stale service action probe snapshot update"
+                        );
+                    }
                 }
                 if let Err(ref err) = result {
                     self.snapshots.publish_runtime(|runtime| {
@@ -677,7 +706,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     // Clear stale service/startup errors once install/repair brings the service
                     // back online cleanly; any subsequent kernel start error will re-populate it.
                     self.snapshots.publish_runtime(|runtime| {
-                        runtime.clear_error();
+                        runtime.clear_kernel_fault();
                     });
                 }
                 if ends_maintenance {

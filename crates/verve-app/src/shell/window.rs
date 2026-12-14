@@ -28,7 +28,7 @@ use gpui_material::{
     SnackbarId, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::config::{ConfigManager, LocalMachineConfig};
+use verve_core::config::LocalMachineConfig;
 use verve_core::kernel::ProxyMode;
 use verve_core::{
     DomainKind, GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceControlAction,
@@ -304,7 +304,8 @@ impl AppShell {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        window.on_window_should_close(cx, |window, cx| {
+        let commands_for_close = commands.clone();
+        window.on_window_should_close(cx, move |window, cx| {
             // Persist the restore (windowed) size, not the maximized/fullscreen viewport, so the
             // next launch never opens as a giant "windowed" window.
             let restore = window.window_bounds().get_bounds().size;
@@ -312,26 +313,7 @@ impl AppShell {
             let height = f32::from(restore.height).round().max(MIN_WINDOW_HEIGHT_PX) as u32;
             if width >= MIN_WINDOW_WIDTH_PX as u32 && height >= MIN_WINDOW_HEIGHT_PX as u32 {
                 cx.set_global(LastWindowSize(Some((width, height))));
-                if let Some(dir) = cx.try_global::<AppDataDir>().map(|g| g.0.clone()) {
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Ok(mgr) = ConfigManager::open(&dir)
-                                && let Ok(mut local) = mgr.load_local()
-                                && (local.window_width != Some(width)
-                                    || local.window_height != Some(height))
-                            {
-                                local.window_width = Some(width);
-                                local.window_height = Some(height);
-                                if let Err(err) = mgr.save_local(&local) {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "failed to persist window geometry"
-                                    );
-                                }
-                            }
-                        })
-                        .detach();
-                }
+                commands_for_close.set_window_geometry(width, height);
             }
             true
         });

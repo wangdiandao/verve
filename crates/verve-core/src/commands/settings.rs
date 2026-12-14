@@ -103,6 +103,16 @@ pub enum SettingsCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Persists the restored main window dimensions (`local.window_width` / `local.window_height`)
+    /// in `local.toml` through the single-writer coordinator.
+    SetWindowGeometry {
+        /// Restored window width in logical pixels (`> 0`).
+        width: u32,
+        /// Restored window height in logical pixels (`> 0`).
+        height: u32,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Resets syncable settings to safe defaults (optionally preserving registered profiles).
     ResetDefaultSettings {
         /// When `true`, keeps registered `profiles` and `active_profile_id` while resetting settings.
@@ -259,6 +269,19 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Settings(SettingsCommand::SetSkippedUpdateVersion {
                 version,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Persists the restored main window dimensions (`local.window_width` / `local.window_height`)
+    /// in `local.toml`.
+    pub async fn set_window_geometry(&self, width: u32, height: u32) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Settings(SettingsCommand::SetWindowGeometry {
+                width,
+                height,
                 reply: Some(reply),
             })
         })

@@ -100,7 +100,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             KernelCommand::SetTunEnabled { enabled, reply } => {
                 let res = self.handle_set_tun_enabled(enabled).await;
-                if let Err(ref err) = res {
+                if let Err(ref err) = res
+                    && !matches!(err, CoreError::TunUnavailable(_))
+                {
                     self.snapshots.publish_runtime(|r| r.set_core_error(err));
                 }
                 send_reply("set_tun_enabled", reply, res);
@@ -596,9 +598,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let prev_local = self.local.clone();
         let mut candidate_local = self.local.clone();
 
-        // Privilege gating on Windows when enabling TUN: require either an available & compatible
-        // privileged service or an elevated Administrator process.
-        if enabled && cfg!(windows) {
+        // Privilege gating on platforms where Direct Mode TUN requires OS elevation (e.g. Windows
+        // Wintun): require either an available & compatible privileged service or elevated privileges.
+        if enabled && verve_sys::PlatformCapabilities::current().requires_elevated_direct_tun() {
             let probe = probe_service_status_detailed(self.config.service_ipc_client.clone()).await;
             let service_ready =
                 matches!(probe.status, ServiceStatus::Available { .. }) && !probe.needs_repair;
@@ -754,7 +756,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             self.snapshots.publish_runtime(|runtime| {
                 runtime.tun_enabled = false;
-                runtime.set_fault(
+                runtime.set_tun_fault(
                     crate::snapshot::RuntimeFault::from_tun_unavailable(reason),
                     reason.to_string(),
                 );
@@ -787,7 +789,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.snapshots.publish_runtime(|runtime| {
-            runtime.clear_error();
+            runtime.clear_tun_fault();
         });
         self.publish_sysproxy_readback().await;
         if !enabled {
@@ -1216,10 +1218,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         match action {
             ServiceControlAction::CheckStatus => {
+                let epoch = self.service_probe_epoch;
                 tokio::spawn(async move {
                     let probe = probe_service_status_detailed(ipc_client).await;
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                        epoch,
                         result: Ok(status),
                         probe: Some(probe),
                         ends_maintenance: false,
@@ -1228,6 +1232,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 });
             }
             ServiceControlAction::Install => {
+                let epoch = self.bump_service_probe_epoch();
                 // Installing or repairing stops the running service (and the kernel it
                 // supervises); that drop is expected and the kernel is restarted afterwards.
                 // Also auto-start after a successful install/repair when Service Mode is enabled
@@ -1299,6 +1304,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     {
                         let probe = probe_service_status_detailed(ipc_client).await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                            epoch,
                             result: Err(err),
                             probe: Some(probe),
                             ends_maintenance: true,
@@ -1311,9 +1317,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     // before updating RuntimeSlice and replying to callers.
                     let probe =
                         poll_service_ready(ipc_client, SERVICE_INSTALL_READY_POLL_TIMEOUT).await;
-                    let status = probe.status.clone();
+                    let result = match &probe.status {
+                        ServiceStatus::Available { .. } if !probe.needs_repair => {
+                            Ok(probe.status.clone())
+                        }
+                        _ => {
+                            let kind = probe.error_kind.unwrap_or(ServiceErrorKind::Unreachable);
+                            let detail = match &probe.status {
+                                ServiceStatus::Unavailable { reason: Some(r) } => r.clone(),
+                                _ if probe.needs_repair => {
+                                    "verve-service is still incompatible after install/repair"
+                                        .to_owned()
+                                }
+                                _ => format!(
+                                    "verve-service did not become ready within {}s after install",
+                                    SERVICE_INSTALL_READY_POLL_TIMEOUT.as_secs()
+                                ),
+                            };
+                            Err(CoreError::ServiceUnavailable { kind, detail })
+                        }
+                    };
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
-                        result: Ok(status),
+                        epoch,
+                        result,
                         probe: Some(probe),
                         ends_maintenance: true,
                         reply,
@@ -1321,6 +1347,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 });
             }
             ServiceControlAction::Uninstall => {
+                let epoch = self.bump_service_probe_epoch();
                 // Stop any service-supervised kernel first, disable service_mode_enabled, and
                 // switch back to Direct supervision before removing the OS service. A kernel
                 // that was running is started again (directly) once the uninstall completes.
@@ -1354,6 +1381,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     if let Err(err) = backend.uninstall_service().await {
                         let probe = probe_service_status_detailed(ipc_client).await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                            epoch,
                             result: Err(err),
                             probe: Some(probe),
                             ends_maintenance: true,
@@ -1365,6 +1393,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let probe = probe_service_status_detailed(ipc_client).await;
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
+                        epoch,
                         result: Ok(status),
                         probe: Some(probe),
                         ends_maintenance: true,

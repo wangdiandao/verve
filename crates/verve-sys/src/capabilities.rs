@@ -58,6 +58,12 @@ impl PlatformCapabilities {
     pub const fn current() -> Self {
         crate::platform::capabilities()
     }
+
+    /// Returns `true` on platforms where Direct Mode TUN requires OS process elevation (such as
+    /// Windows Wintun) rather than daemonless capability bits (`setcap`) or non-elevated setups.
+    pub const fn requires_elevated_direct_tun(&self) -> bool {
+        matches!(self.platform, PlatformKind::Windows)
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +85,7 @@ mod tests {
             assert!(caps.supports_power_net_events);
             assert!(caps.supports_working_set_trim);
             assert!(!caps.supports_setcap_tun);
+            assert!(caps.requires_elevated_direct_tun());
         }
 
         #[cfg(target_os = "macos")]
@@ -86,6 +93,7 @@ mod tests {
             assert_eq!(caps.platform, PlatformKind::MacOs);
             assert_eq!(caps.default_shell, DefaultShellKind::Zsh);
             assert!(!caps.supports_setcap_tun);
+            assert!(!caps.requires_elevated_direct_tun());
         }
 
         #[cfg(target_os = "linux")]
@@ -93,6 +101,7 @@ mod tests {
             assert_eq!(caps.platform, PlatformKind::Linux);
             assert_eq!(caps.default_shell, DefaultShellKind::Bash);
             assert!(caps.supports_setcap_tun);
+            assert!(!caps.requires_elevated_direct_tun());
         }
     }
 }

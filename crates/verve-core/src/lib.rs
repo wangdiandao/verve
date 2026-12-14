@@ -48,7 +48,7 @@ pub use service_ipc::{
     service_error_kind_from_protocol_code,
 };
 pub use snapshot::{
-    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, KernelRecoveryState,
+    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, KernelExitKind, KernelRecoveryState,
     ProfileRefreshFailure, ProfilesSlice, ProxiesSlice, RecoveryAction, Revision, RuntimeFault,
     RuntimeFaultCode, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
 };

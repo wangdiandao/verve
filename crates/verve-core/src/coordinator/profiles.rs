@@ -1080,18 +1080,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
-        let live_tun_enabled = self.supervisor.is_running() && self.syncable.tun_enabled;
+        let running = self.supervisor.is_running();
         self.snapshots.publish_runtime(|runtime| {
             runtime.active_profile_id = Some(profile.id.clone());
             runtime.active_profile_name = Some(profile.name.clone());
             runtime.mixed_port = self.syncable.mixed_port;
             runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
             runtime.system_proxy_enabled = self.sysproxy_applied;
-            runtime.tun_enabled = live_tun_enabled;
-            runtime.clear_error();
+            if !running {
+                runtime.tun_enabled = false;
+            }
+            runtime.clear_kernel_fault();
         });
 
-        if self.supervisor.is_running() {
+        if running {
             self.apply_saved_selections(&profile.id).await;
             if let Err(err) = self.refresh_proxies_internal().await {
                 tracing::warn!(
@@ -1100,6 +1102,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     "post-activation proxy topology refresh failed transiently; keeping activated profile"
                 );
             }
+            self.verify_live_tun_state_readback().await;
         }
 
         Ok(committed)
