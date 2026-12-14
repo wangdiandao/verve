@@ -187,7 +187,7 @@ fn open_log_file_handle(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn open_rotating_log_file(path: &Path) -> io::Result<File> {
     open_rotating_log_file_with_limit(path, MAX_LOG_FILE_BYTES)
 }
