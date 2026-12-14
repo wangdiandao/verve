@@ -77,8 +77,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             KernelCommand::SetSystemProxy { enabled, reply } => {
                 let res = self.handle_set_system_proxy(enabled).await;
                 if let Err(ref err) = res {
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    self.snapshots.publish_runtime(|r| r.set_core_error(err));
                 }
                 send_reply("set_system_proxy", reply, res);
             }
@@ -102,8 +101,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             KernelCommand::SetTunEnabled { enabled, reply } => {
                 let res = self.handle_set_tun_enabled(enabled).await;
                 if let Err(ref err) = res {
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    self.snapshots.publish_runtime(|r| r.set_core_error(err));
                 }
                 send_reply("set_tun_enabled", reply, res);
             }
@@ -756,7 +754,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             self.snapshots.publish_runtime(|runtime| {
                 runtime.tun_enabled = false;
-                runtime.last_error = Some(reason.to_string());
+                runtime.set_fault(
+                    crate::snapshot::RuntimeFault::from_tun_unavailable(reason),
+                    reason.to_string(),
+                );
             });
             self.snapshots.publish_settings(|settings| {
                 settings.syncable = self.syncable.clone();
@@ -786,7 +787,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         self.snapshots.publish_runtime(|runtime| {
-            runtime.last_error = None;
+            runtime.clear_error();
         });
         self.publish_sysproxy_readback().await;
         if !enabled {

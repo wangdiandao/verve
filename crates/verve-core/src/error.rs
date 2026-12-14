@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use verve_compiler::CompileDiagnostic;
 use verve_config::ConfigError;
-use verve_kernel::KernelError;
+use verve_kernel::{KernelError, ServiceErrorKind};
 use verve_sync::SyncError;
 use verve_sys::SysError;
 
@@ -115,6 +115,24 @@ pub enum CoreError {
     /// Caller-supplied command parameter failed validation.
     #[error("invalid input: {0}")]
     InvalidInput(String),
+
+    /// Configured local inbound port (`mixed-port`) is already bound or reserved by the OS.
+    #[error("mixed_port {port} is unavailable or already in use {detail}")]
+    PortInUse {
+        /// Conflicting TCP port number.
+        port: u16,
+        /// Bind address and OS error detail.
+        detail: String,
+    },
+
+    /// Privileged `verve-service` is unreachable, incompatible, or rejected authorization.
+    #[error("privileged service unavailable ({kind:?}): {detail}")]
+    ServiceUnavailable {
+        /// Structured service error classification.
+        kind: ServiceErrorKind,
+        /// Human-readable diagnostic detail.
+        detail: String,
+    },
 
     /// TUN mode was requested but the running kernel reports that its TUN device is not up
     /// (for example missing privileges or a conflicting TUN adapter).

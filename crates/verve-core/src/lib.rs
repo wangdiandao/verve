@@ -45,11 +45,12 @@ pub use service_ipc::{
     DEFAULT_IPC_CONNECT_TIMEOUT, DEFAULT_IPC_FAST_READ_TIMEOUT, DEFAULT_IPC_MUTATION_READ_TIMEOUT,
     DEFAULT_IPC_WRITE_TIMEOUT, OsServiceControlBackend, ProtocolServiceIpcClient,
     ServiceControlBackend, ServiceErrorKind, default_service_ipc_endpoint,
+    service_error_kind_from_protocol_code,
 };
 pub use snapshot::{
     ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, KernelRecoveryState,
-    ProfileRefreshFailure, ProfilesSlice, ProxiesSlice, Revision, RuntimeSlice, ServiceStatus,
-    SettingsSlice, SnapshotStore, TelemetrySlice,
+    ProfileRefreshFailure, ProfilesSlice, ProxiesSlice, RecoveryAction, Revision, RuntimeFault,
+    RuntimeFaultCode, RuntimeSlice, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, FetchOptions, FetchRoute,

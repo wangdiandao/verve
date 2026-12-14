@@ -6,10 +6,10 @@
 //! details where troubleshooting requires them.
 
 use verve_core::config::ConfigError;
-use verve_core::kernel::KernelError;
+use verve_core::kernel::{KernelError, ServiceErrorKind};
 use verve_core::sync::SyncError;
 use verve_core::sys::SysError;
-use verve_core::{CoreError, TunUnavailableReason};
+use verve_core::{CoreError, RecoveryAction, RuntimeFault, RuntimeFaultCode, TunUnavailableReason};
 
 /// Formats a [`CoreError`] into a localized user-facing message for toasts, banners, and sheets.
 ///
@@ -51,6 +51,15 @@ pub fn localize_core_error(err: &CoreError) -> String {
         CoreError::InvalidInput(detail) => {
             rust_i18n::t!("errors.core.invalid_input", detail = detail.as_str()).into_owned()
         }
+        CoreError::PortInUse { port, detail } => rust_i18n::t!(
+            "errors.core.port_in_use",
+            port = port,
+            detail = detail.as_str()
+        )
+        .into_owned(),
+        CoreError::ServiceUnavailable { kind, detail } => {
+            localize_service_error(*kind, Some(detail.as_str()))
+        }
         CoreError::TunUnavailable(reason) => localize_tun_unavailable(*reason),
         CoreError::ChannelClosed => rust_i18n::t!("errors.core.channel_closed").into_owned(),
     }
@@ -79,6 +88,9 @@ pub fn localize_kernel_error(err: &KernelError) -> String {
         }
         KernelError::ServiceUnavailable => {
             rust_i18n::t!("errors.kernel.service_unavailable").into_owned()
+        }
+        KernelError::ServiceIpc { kind, message } => {
+            localize_service_error(*kind, Some(message.as_str()))
         }
         KernelError::Timeout => rust_i18n::t!("errors.kernel.timeout").into_owned(),
         KernelError::ProcessSpawn(io) => {
@@ -209,6 +221,136 @@ pub fn localize_sys_error(err: &SysError) -> String {
             rust_i18n::t!("errors.sys.json", detail = inner.to_string()).into_owned()
         }
         SysError::Io(io) => rust_i18n::t!("errors.sys.io", detail = io.to_string()).into_owned(),
+    }
+}
+
+/// Formats a [`ServiceErrorKind`] and optional technical detail into actionable guidance.
+#[must_use]
+pub fn localize_service_error(kind: ServiceErrorKind, detail: Option<&str>) -> String {
+    let detail = detail.map(str::trim).filter(|s| !s.is_empty());
+    match kind {
+        ServiceErrorKind::Unauthorized => {
+            rust_i18n::t!("settings.service.repair_reason_auth").into_owned()
+        }
+        ServiceErrorKind::UntrustedBinary => {
+            rust_i18n::t!("settings.service.repair_reason_binary").into_owned()
+        }
+        ServiceErrorKind::UnsupportedVersion => {
+            rust_i18n::t!("settings.service.repair_reason_version").into_owned()
+        }
+        ServiceErrorKind::Unreachable | ServiceErrorKind::Timeout => {
+            rust_i18n::t!("shell.runtime_alert.service_unavailable_message").into_owned()
+        }
+        _ => match detail {
+            Some(d) => rust_i18n::t!("errors.kernel.service_ipc", detail = d).into_owned(),
+            None => rust_i18n::t!("errors.kernel.service_unavailable").into_owned(),
+        },
+    }
+}
+
+/// Formats a structured [`RuntimeFault`] into a localized user-facing alert message.
+#[must_use]
+pub fn localize_runtime_fault(fault: &RuntimeFault) -> String {
+    let detail = fault
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match &fault.code {
+        RuntimeFaultCode::ServiceNeedsRepair { kind } => {
+            if *kind == ServiceErrorKind::Unauthorized {
+                return rust_i18n::t!("settings.service.repair_reason_auth").into_owned();
+            }
+            if let Some(d) = detail {
+                return localize_runtime_error_message(d);
+            }
+            match kind {
+                ServiceErrorKind::UntrustedBinary => {
+                    rust_i18n::t!("settings.service.repair_reason_binary").into_owned()
+                }
+                ServiceErrorKind::UnsupportedVersion => {
+                    rust_i18n::t!("settings.service.repair_reason_version").into_owned()
+                }
+                _ => rust_i18n::t!("shell.runtime_alert.service_repair_fallback").into_owned(),
+            }
+        }
+        RuntimeFaultCode::ServiceUnavailable { .. } => {
+            rust_i18n::t!("shell.runtime_alert.service_unavailable_message").into_owned()
+        }
+        RuntimeFaultCode::NoActiveProfile => {
+            rust_i18n::t!("errors.core.no_active_profile").into_owned()
+        }
+        RuntimeFaultCode::KernelBinaryNotFound => {
+            rust_i18n::t!("errors.core.kernel_binary_not_found").into_owned()
+        }
+        RuntimeFaultCode::PortInUse { port } => rust_i18n::t!(
+            "errors.core.port_in_use",
+            port = port,
+            detail = detail.unwrap_or("")
+        )
+        .into_owned(),
+        RuntimeFaultCode::CompileFailed => {
+            rust_i18n::t!("errors.core.compile", detail = detail.unwrap_or("")).into_owned()
+        }
+        RuntimeFaultCode::TunUnavailable { reason } => localize_tun_unavailable(*reason),
+        RuntimeFaultCode::SystemProxyFailed => {
+            rust_i18n::t!("errors.sys.proxy", detail = detail.unwrap_or("")).into_owned()
+        }
+        RuntimeFaultCode::GeoDataFailed => {
+            rust_i18n::t!("errors.core.geo_data", detail = detail.unwrap_or("")).into_owned()
+        }
+        RuntimeFaultCode::KernelRecoveryRestarting { .. }
+        | RuntimeFaultCode::KernelRecoveryGaveUp { .. }
+        | RuntimeFaultCode::KernelFailed => detail
+            .map(localize_runtime_error_message)
+            .unwrap_or_else(|| {
+                rust_i18n::t!("shell.runtime_alert.kernel_error_title").into_owned()
+            }),
+    }
+}
+
+/// Formats the localized banner title for a structured [`RuntimeFault`].
+#[must_use]
+pub fn localize_runtime_fault_title(fault: &RuntimeFault) -> String {
+    match fault.code {
+        RuntimeFaultCode::ServiceNeedsRepair { .. } => {
+            rust_i18n::t!("shell.runtime_alert.service_repair_title").into_owned()
+        }
+        RuntimeFaultCode::ServiceUnavailable { .. } => {
+            rust_i18n::t!("shell.runtime_alert.service_unavailable_title").into_owned()
+        }
+        RuntimeFaultCode::KernelRecoveryRestarting { .. } => {
+            rust_i18n::t!("shell.runtime_alert.kernel_restarting_title").into_owned()
+        }
+        _ => rust_i18n::t!("shell.runtime_alert.kernel_error_title").into_owned(),
+    }
+}
+
+/// Formats the localized button label for a [`RecoveryAction`].
+#[must_use]
+pub fn localize_recovery_action(action: RecoveryAction) -> String {
+    match action {
+        RecoveryAction::RepairService => {
+            rust_i18n::t!("shell.runtime_alert.repair_service").into_owned()
+        }
+        RecoveryAction::RestartKernel => {
+            rust_i18n::t!("shell.runtime_alert.restart_kernel").into_owned()
+        }
+        RecoveryAction::StartKernel => {
+            rust_i18n::t!("shell.runtime_alert.start_kernel").into_owned()
+        }
+        RecoveryAction::OpenServiceSettings => {
+            rust_i18n::t!("shell.runtime_alert.open_service_settings").into_owned()
+        }
+        RecoveryAction::OpenKernelSettings => {
+            rust_i18n::t!("shell.runtime_alert.open_kernel_settings").into_owned()
+        }
+        RecoveryAction::OpenNetworkSettings => {
+            rust_i18n::t!("shell.runtime_alert.open_network_settings").into_owned()
+        }
+        RecoveryAction::OpenProfiles => {
+            rust_i18n::t!("shell.runtime_alert.open_profiles").into_owned()
+        }
     }
 }
 
@@ -375,6 +517,43 @@ mod tests {
         assert!(
             localize_runtime_error_message(TunUnavailableReason::DeviceCreationFailed.as_message())
                 .contains("conflicting TUN adapter")
+        );
+
+        // Structured RuntimeFault and typed PortInUse / ServiceIpc localization.
+        apply_locale("zh-CN");
+        let port_err = CoreError::PortInUse {
+            port: 7897,
+            detail: "(127.0.0.1:7897): address in use".into(),
+        };
+        let port_zh = localize_core_error(&port_err);
+        assert!(port_zh.contains("7897") && port_zh.contains("占用"));
+        let port_fault = RuntimeFault::from_core_error(&port_err);
+        assert_eq!(
+            port_fault.primary_action,
+            Some(RecoveryAction::OpenNetworkSettings)
+        );
+        assert!(localize_runtime_fault(&port_fault).contains("7897"));
+        assert_eq!(
+            localize_recovery_action(RecoveryAction::OpenNetworkSettings),
+            "网络设置"
+        );
+
+        let ipc_err = CoreError::Kernel(KernelError::ServiceIpc {
+            kind: ServiceErrorKind::UntrustedBinary,
+            message: "binary outside trusted dir".into(),
+        });
+        assert!(localize_core_error(&ipc_err).contains("白名单"));
+        let ipc_fault = RuntimeFault::from_core_error(&ipc_err);
+        assert_eq!(
+            ipc_fault.primary_action,
+            Some(RecoveryAction::RepairService)
+        );
+
+        apply_locale("en-US");
+        assert!(localize_core_error(&port_err).contains("7897"));
+        assert_eq!(
+            localize_recovery_action(RecoveryAction::OpenProfiles),
+            "Open Profiles"
         );
 
         apply_locale("zh-CN");

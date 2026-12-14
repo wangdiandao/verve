@@ -14,6 +14,7 @@ use verve_kernel::{
 };
 use verve_kernel_mihomo::MihomoBinaryResolution;
 
+use crate::error::{CoreError, TunUnavailableReason};
 use crate::geo::GeoDataState;
 use crate::service_ipc::ServiceErrorKind;
 use crate::updater::UpdateRuntimeState;
@@ -119,6 +120,246 @@ pub enum KernelRecoveryState {
     },
 }
 
+/// Structured machine-readable classification of an active runtime fault in [`RuntimeSlice`].
+///
+/// Decouples headless `verve-core` diagnostics from UI presentation and locale strings so desktop
+/// surfaces (alert banners, title-bar health indicators, tooltips, tray state, and Overview)
+/// never parse raw English error messages.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum RuntimeFaultCode {
+    /// Privileged service requires repair or reinstallation (version/policy/auth mismatch).
+    ServiceNeedsRepair {
+        /// Underlying service error classification.
+        kind: ServiceErrorKind,
+    },
+    /// Service Mode is enabled, but `verve-service` is unreachable or timed out.
+    ServiceUnavailable {
+        /// Underlying service error classification.
+        kind: ServiceErrorKind,
+    },
+    /// Kernel exited unexpectedly and automatic crash recovery is in progress.
+    KernelRecoveryRestarting {
+        /// One-based restart attempt within the crash window.
+        attempt: u32,
+        /// Maximum automatic restart attempts before giving up.
+        max_attempts: u32,
+    },
+    /// Kernel crashed too often within the crash window; automatic restarts stopped.
+    KernelRecoveryGaveUp {
+        /// Total crashes counted in the crash window (`0` for permanent start errors).
+        crashes: u32,
+    },
+    /// No active profile is selected to compile or launch the kernel.
+    NoActiveProfile,
+    /// No usable Mihomo executable could be found.
+    KernelBinaryNotFound,
+    /// Configured `mixed-port` is unavailable or already bound by another process/reservation.
+    PortInUse {
+        /// Conflicting TCP port number.
+        port: u16,
+    },
+    /// Profile or override compilation failed.
+    CompileFailed,
+    /// TUN mode was requested, but Mihomo could not bring up the TUN device.
+    TunUnavailable {
+        /// Actionable TUN failure reason.
+        reason: TunUnavailableReason,
+    },
+    /// OS system proxy takeover or restore failed.
+    SystemProxyFailed,
+    /// First-start geo database download failed and the kernel is not running.
+    GeoDataFailed,
+    /// Generic kernel lifecycle or runtime failure.
+    KernelFailed,
+}
+
+/// Actionable recovery command recommended for a [`RuntimeFault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryAction {
+    /// Install, repair, or restart the privileged `verve-service` daemon.
+    RepairService,
+    /// Restart the supervised proxy kernel.
+    RestartKernel,
+    /// Start the supervised proxy kernel.
+    StartKernel,
+    /// Open Settings → Network & Takeover (Service Mode section).
+    OpenServiceSettings,
+    /// Open Settings → Kernel & Overrides.
+    OpenKernelSettings,
+    /// Open Settings → Network & Takeover (ports & proxy settings).
+    OpenNetworkSettings,
+    /// Navigate to the Profiles page.
+    OpenProfiles,
+}
+
+/// Structured runtime fault with recommended recovery actions and optional raw diagnostic detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeFault {
+    /// Machine-readable fault category.
+    pub code: RuntimeFaultCode,
+    /// Optional raw technical diagnostic detail for troubleshooting and fallback display.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Recommended primary recovery button action, if any.
+    #[serde(default)]
+    pub primary_action: Option<RecoveryAction>,
+    /// Recommended secondary navigation/recovery button action, if any.
+    #[serde(default)]
+    pub secondary_action: Option<RecoveryAction>,
+}
+
+impl RuntimeFault {
+    /// Derives a structured [`RuntimeFault`] directly from a typed [`CoreError`].
+    pub fn from_core_error(err: &CoreError) -> Self {
+        match err {
+            CoreError::NoActiveProfile => Self {
+                code: RuntimeFaultCode::NoActiveProfile,
+                detail: None,
+                primary_action: Some(RecoveryAction::OpenProfiles),
+                secondary_action: None,
+            },
+            CoreError::KernelBinaryNotFound => Self {
+                code: RuntimeFaultCode::KernelBinaryNotFound,
+                detail: None,
+                primary_action: Some(RecoveryAction::OpenKernelSettings),
+                secondary_action: None,
+            },
+            CoreError::PortInUse { port, detail } => Self {
+                code: RuntimeFaultCode::PortInUse { port: *port },
+                detail: Some(detail.clone()),
+                primary_action: Some(RecoveryAction::OpenNetworkSettings),
+                secondary_action: Some(RecoveryAction::RestartKernel),
+            },
+            CoreError::Compile(diag) => Self {
+                code: RuntimeFaultCode::CompileFailed,
+                detail: Some(diag.to_string()),
+                primary_action: Some(RecoveryAction::OpenProfiles),
+                secondary_action: Some(RecoveryAction::OpenKernelSettings),
+            },
+            CoreError::TunUnavailable(reason) => Self::from_tun_unavailable(*reason),
+            CoreError::ServiceUnavailable { kind, detail } => {
+                if kind.needs_service_repair() {
+                    Self::service_needs_repair(*kind, Some(detail.clone()))
+                } else {
+                    Self::service_unavailable(*kind, Some(detail.clone()))
+                }
+            }
+            CoreError::Sys(verve_sys::SysError::Proxy(detail)) => Self {
+                code: RuntimeFaultCode::SystemProxyFailed,
+                detail: Some(detail.clone()),
+                primary_action: Some(RecoveryAction::OpenNetworkSettings),
+                secondary_action: Some(RecoveryAction::RestartKernel),
+            },
+            CoreError::GeoData(detail) => Self {
+                code: RuntimeFaultCode::GeoDataFailed,
+                detail: Some(detail.clone()),
+                primary_action: Some(RecoveryAction::StartKernel),
+                secondary_action: Some(RecoveryAction::OpenKernelSettings),
+            },
+            CoreError::Kernel(verve_kernel::KernelError::ServiceIpc { kind, message }) => {
+                if kind.needs_service_repair() {
+                    Self::service_needs_repair(*kind, Some(message.clone()))
+                } else if matches!(
+                    kind,
+                    ServiceErrorKind::Unreachable | ServiceErrorKind::Timeout
+                ) {
+                    Self::service_unavailable(*kind, Some(message.clone()))
+                } else {
+                    Self::kernel_failed(Some(err.to_string()))
+                }
+            }
+            CoreError::Kernel(verve_kernel::KernelError::ServiceUnavailable) => {
+                Self::service_unavailable(ServiceErrorKind::Unreachable, Some(err.to_string()))
+            }
+            other => Self::kernel_failed(Some(other.to_string())),
+        }
+    }
+
+    /// Constructs a [`RuntimeFault`] for a [`TunUnavailableReason`].
+    pub const fn from_tun_unavailable(reason: TunUnavailableReason) -> Self {
+        let (primary, secondary) = match reason {
+            TunUnavailableReason::InsufficientPrivileges => (
+                Some(RecoveryAction::RepairService),
+                Some(RecoveryAction::OpenServiceSettings),
+            ),
+            TunUnavailableReason::DeviceCreationFailed => (
+                Some(RecoveryAction::RestartKernel),
+                Some(RecoveryAction::OpenKernelSettings),
+            ),
+        };
+        Self {
+            code: RuntimeFaultCode::TunUnavailable { reason },
+            detail: None,
+            primary_action: primary,
+            secondary_action: secondary,
+        }
+    }
+
+    /// Constructs a [`RuntimeFault`] indicating that `verve-service` requires repair/reinstall.
+    pub fn service_needs_repair(kind: ServiceErrorKind, detail: Option<String>) -> Self {
+        Self {
+            code: RuntimeFaultCode::ServiceNeedsRepair { kind },
+            detail: clean_optional_detail(detail),
+            primary_action: Some(RecoveryAction::RepairService),
+            secondary_action: Some(RecoveryAction::OpenServiceSettings),
+        }
+    }
+
+    /// Constructs a [`RuntimeFault`] indicating that `verve-service` is unavailable in Service Mode.
+    pub fn service_unavailable(kind: ServiceErrorKind, detail: Option<String>) -> Self {
+        Self {
+            code: RuntimeFaultCode::ServiceUnavailable { kind },
+            detail: clean_optional_detail(detail),
+            primary_action: Some(RecoveryAction::RepairService),
+            secondary_action: Some(RecoveryAction::OpenServiceSettings),
+        }
+    }
+
+    /// Constructs a generic kernel lifecycle [`RuntimeFault`].
+    pub fn kernel_failed(detail: Option<String>) -> Self {
+        Self {
+            code: RuntimeFaultCode::KernelFailed,
+            detail: clean_optional_detail(detail),
+            primary_action: Some(RecoveryAction::RestartKernel),
+            secondary_action: Some(RecoveryAction::OpenKernelSettings),
+        }
+    }
+
+    /// Fallback derivation when only a raw `last_error` string was published (for example by
+    /// legacy callers or UI tests seeding `RuntimeSlice::last_error` directly).
+    pub fn from_raw_message(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(reason) = TunUnavailableReason::parse_message(trimmed) {
+            return Some(Self::from_tun_unavailable(reason));
+        }
+        if trimmed == CoreError::NoActiveProfile.to_string() {
+            return Some(Self::from_core_error(&CoreError::NoActiveProfile));
+        }
+        if trimmed == CoreError::KernelBinaryNotFound.to_string() {
+            return Some(Self::from_core_error(&CoreError::KernelBinaryNotFound));
+        }
+        if trimmed == CoreError::Kernel(verve_kernel::KernelError::ServiceUnavailable).to_string() {
+            return Some(Self::service_unavailable(
+                ServiceErrorKind::Unreachable,
+                Some(trimmed.to_owned()),
+            ));
+        }
+        Some(Self::kernel_failed(Some(trimmed.to_owned())))
+    }
+}
+
+fn clean_optional_detail(detail: Option<String>) -> Option<String> {
+    detail.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 /// Runtime kernel status, routing mode, and active endpoint summary slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSlice {
@@ -196,6 +437,140 @@ pub struct RuntimeSlice {
     pub running_previous_revision: Option<String>,
     /// Most recent runtime/lifecycle error message, if any.
     pub last_error: Option<String>,
+    /// Structured representation of the most recent runtime/lifecycle fault, if any.
+    #[serde(default)]
+    pub last_fault: Option<RuntimeFault>,
+}
+
+impl RuntimeSlice {
+    /// Records a typed [`CoreError`] into both `last_error` and structured `last_fault`.
+    pub fn set_core_error(&mut self, err: &CoreError) {
+        self.last_error = Some(err.to_string());
+        self.last_fault = Some(RuntimeFault::from_core_error(err));
+    }
+
+    /// Records a structured [`RuntimeFault`] together with its canonical diagnostic message.
+    pub fn set_fault(&mut self, fault: RuntimeFault, message: String) {
+        self.last_error = Some(message);
+        self.last_fault = Some(fault);
+    }
+
+    /// Clears both `last_error` and `last_fault`.
+    pub fn clear_error(&mut self) {
+        self.last_error = None;
+        self.last_fault = None;
+    }
+
+    /// Returns `true` when Service Mode is enabled, the kernel is stopped, and `verve-service` is
+    /// currently unreachable or timed out (requiring service install/repair rather than a plain
+    /// kernel restart).
+    #[must_use]
+    pub fn is_service_unavailable_in_service_mode(&self, service_mode_enabled: bool) -> bool {
+        service_mode_enabled
+            && !self.kernel_running
+            && matches!(self.service_status, ServiceStatus::Unavailable { .. })
+            && matches!(
+                self.service_error_kind,
+                Some(ServiceErrorKind::Unreachable | ServiceErrorKind::Timeout)
+            )
+    }
+
+    /// Projects the single highest-priority active [`RuntimeFault`] for UI banners, title-bar
+    /// indicators, tooltips, and tray state.
+    ///
+    /// Precedence:
+    /// 1. `service_needs_repair`
+    /// 2. Service Mode enabled while `verve-service` is unreachable/timed out
+    /// 3. Active crash recovery (`Restarting` / `GaveUp`)
+    /// 4. Typed `last_fault` (or fallback derived from `last_error`)
+    /// 5. `GeoDataState::Failed` while kernel is not running
+    #[must_use]
+    pub fn active_fault(&self, service_mode_enabled: bool) -> Option<RuntimeFault> {
+        let raw_err = clean_optional_detail(self.last_error.clone());
+        if self.service_needs_repair {
+            let kind = self
+                .service_error_kind
+                .unwrap_or(ServiceErrorKind::Internal);
+            let detail = raw_err.or_else(|| match &self.service_status {
+                ServiceStatus::Unavailable { reason } => clean_optional_detail(reason.clone()),
+                _ => None,
+            });
+            return Some(RuntimeFault::service_needs_repair(kind, detail));
+        }
+
+        if self.is_service_unavailable_in_service_mode(service_mode_enabled) {
+            let kind = self
+                .service_error_kind
+                .unwrap_or(ServiceErrorKind::Unreachable);
+            let detail = match &self.service_status {
+                ServiceStatus::Unavailable { reason } => clean_optional_detail(reason.clone()),
+                _ => None,
+            }
+            .or(raw_err);
+            return Some(RuntimeFault::service_unavailable(kind, detail));
+        }
+
+        match &self.kernel_recovery {
+            KernelRecoveryState::Restarting {
+                attempt,
+                max_attempts,
+                reason,
+                ..
+            } => {
+                return Some(RuntimeFault {
+                    code: RuntimeFaultCode::KernelRecoveryRestarting {
+                        attempt: *attempt,
+                        max_attempts: *max_attempts,
+                    },
+                    detail: raw_err.or_else(|| clean_optional_detail(Some(reason.clone()))),
+                    primary_action: Some(RecoveryAction::RestartKernel),
+                    secondary_action: Some(RecoveryAction::OpenKernelSettings),
+                });
+            }
+            KernelRecoveryState::GaveUp { crashes, reason } => {
+                return Some(RuntimeFault {
+                    code: RuntimeFaultCode::KernelRecoveryGaveUp { crashes: *crashes },
+                    detail: raw_err.or_else(|| clean_optional_detail(Some(reason.clone()))),
+                    primary_action: Some(RecoveryAction::RestartKernel),
+                    secondary_action: Some(RecoveryAction::OpenKernelSettings),
+                });
+            }
+            KernelRecoveryState::Idle => {}
+        }
+
+        if let Some(fault) = self.last_fault.clone() {
+            return Some(fault);
+        }
+
+        if let Some(err) = raw_err.as_deref()
+            && let Some(fault) = RuntimeFault::from_raw_message(err)
+        {
+            return Some(fault);
+        }
+
+        if !self.kernel_running
+            && let GeoDataState::Failed { message } = &self.geo_data
+        {
+            return Some(RuntimeFault {
+                code: RuntimeFaultCode::GeoDataFailed,
+                detail: clean_optional_detail(Some(message.clone())),
+                primary_action: Some(RecoveryAction::StartKernel),
+                secondary_action: Some(RecoveryAction::OpenKernelSettings),
+            });
+        }
+
+        None
+    }
+
+    /// Returns `true` when an active profile is configured and the kernel is cleanly stopped with
+    /// no active fault, crash recovery, or in-flight geo database download.
+    #[must_use]
+    pub fn is_cleanly_stopped(&self, service_mode_enabled: bool) -> bool {
+        !self.kernel_running
+            && self.active_profile_id.is_some()
+            && self.active_fault(service_mode_enabled).is_none()
+            && !matches!(self.geo_data, GeoDataState::Downloading { .. })
+    }
 }
 
 impl Default for RuntimeSlice {
@@ -229,6 +604,7 @@ impl Default for RuntimeSlice {
             geo_data: GeoDataState::Idle,
             running_previous_revision: None,
             last_error: None,
+            last_fault: None,
         }
     }
 }
@@ -540,5 +916,125 @@ impl SnapshotStore {
         self.inner.store(Arc::new(next));
         let _ = self.dirty_tx.send(DomainDirtyEvent { domain, revision });
         revision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_fault_prioritizes_service_recovery_and_maps_recovery_actions() {
+        let mut rt = RuntimeSlice::default();
+        assert!(rt.active_fault(false).is_none());
+        assert!(!rt.is_cleanly_stopped(false));
+
+        // Cleanly stopped requires an active profile and no fault.
+        rt.active_profile_id = Some("main".into());
+        assert!(rt.is_cleanly_stopped(false));
+
+        // Typed PortInUse fault recommends Network Settings first.
+        rt.set_core_error(&CoreError::PortInUse {
+            port: 7897,
+            detail: "(127.0.0.1:7897): address in use".into(),
+        });
+        assert!(!rt.is_cleanly_stopped(false));
+        let port_fault = rt.active_fault(false).expect("port fault active");
+        assert_eq!(port_fault.code, RuntimeFaultCode::PortInUse { port: 7897 });
+        assert_eq!(
+            port_fault.primary_action,
+            Some(RecoveryAction::OpenNetworkSettings)
+        );
+
+        // Unreachable service overrides lower-priority faults only when Service Mode is enabled.
+        rt.service_status = ServiceStatus::Unavailable {
+            reason: Some("os error 2".into()),
+        };
+        rt.service_error_kind = Some(ServiceErrorKind::Unreachable);
+        assert_eq!(
+            rt.active_fault(false).map(|f| f.code),
+            Some(RuntimeFaultCode::PortInUse { port: 7897 })
+        );
+        let svc_fault = rt
+            .active_fault(true)
+            .expect("service unavailable fault active in Service Mode");
+        assert_eq!(
+            svc_fault.code,
+            RuntimeFaultCode::ServiceUnavailable {
+                kind: ServiceErrorKind::Unreachable,
+            }
+        );
+        assert_eq!(
+            svc_fault.primary_action,
+            Some(RecoveryAction::RepairService)
+        );
+
+        // service_needs_repair outranks everything else regardless of service_mode_enabled.
+        rt.service_needs_repair = true;
+        rt.service_error_kind = Some(ServiceErrorKind::Unauthorized);
+        let repair_fault = rt.active_fault(false).expect("repair fault active");
+        assert_eq!(
+            repair_fault.code,
+            RuntimeFaultCode::ServiceNeedsRepair {
+                kind: ServiceErrorKind::Unauthorized,
+            }
+        );
+        assert_eq!(
+            repair_fault.primary_action,
+            Some(RecoveryAction::RepairService)
+        );
+
+        // Clearing errors and service flags restores cleanly-stopped state.
+        rt.service_needs_repair = false;
+        rt.service_status = ServiceStatus::Available { running_pid: None };
+        rt.service_error_kind = None;
+        rt.clear_error();
+        assert!(rt.active_fault(true).is_none());
+        assert!(rt.is_cleanly_stopped(true));
+    }
+
+    #[test]
+    fn from_core_error_maps_service_ipc_and_tun_and_profile_errors() {
+        let no_profile = RuntimeFault::from_core_error(&CoreError::NoActiveProfile);
+        assert_eq!(no_profile.code, RuntimeFaultCode::NoActiveProfile);
+        assert_eq!(
+            no_profile.primary_action,
+            Some(RecoveryAction::OpenProfiles)
+        );
+
+        let no_bin = RuntimeFault::from_core_error(&CoreError::KernelBinaryNotFound);
+        assert_eq!(no_bin.code, RuntimeFaultCode::KernelBinaryNotFound);
+        assert_eq!(
+            no_bin.primary_action,
+            Some(RecoveryAction::OpenKernelSettings)
+        );
+
+        let tun_priv = RuntimeFault::from_core_error(&CoreError::TunUnavailable(
+            TunUnavailableReason::InsufficientPrivileges,
+        ));
+        assert_eq!(
+            tun_priv.code,
+            RuntimeFaultCode::TunUnavailable {
+                reason: TunUnavailableReason::InsufficientPrivileges,
+            }
+        );
+        assert_eq!(tun_priv.primary_action, Some(RecoveryAction::RepairService));
+
+        let ipc_untrusted = RuntimeFault::from_core_error(&CoreError::Kernel(
+            verve_kernel::KernelError::ServiceIpc {
+                kind: ServiceErrorKind::UntrustedBinary,
+                message: "not in allowlist".into(),
+            },
+        ));
+        assert_eq!(
+            ipc_untrusted.code,
+            RuntimeFaultCode::ServiceNeedsRepair {
+                kind: ServiceErrorKind::UntrustedBinary,
+            }
+        );
+        assert_eq!(
+            ipc_untrusted.primary_action,
+            Some(RecoveryAction::RepairService)
+        );
     }
 }

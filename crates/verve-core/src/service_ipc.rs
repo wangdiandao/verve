@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+pub use verve_kernel::ServiceErrorKind;
 use verve_kernel::{
     KernelError, RemoteKernelStatus, RemoteServiceInfo, ServiceIpcClient, StagedRuntimePaths,
 };
@@ -56,104 +56,17 @@ pub fn default_service_ipc_endpoint() -> &'static str {
     }
 }
 
-/// Structured machine-readable classification of `verve-service` IPC / protocol errors.
-///
-/// Exposed in [`crate::RuntimeSlice::service_error_kind`] so desktop UI layers can distinguish
-/// transient unavailability from actionable repair/reinstall conditions (such as protocol version
-/// mismatch or untrusted Mihomo binary policy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ServiceErrorKind {
-    /// Client and service protocol versions are incompatible (requires service reinstall/upgrade).
-    UnsupportedVersion,
-    /// OS-level peer authentication failed (requires service repair/reinstall).
-    Unauthorized,
-    /// Request arguments or staged runtime assets failed service validation.
-    InvalidArgument,
-    /// Mihomo binary path/hash failed service allowlist policy (requires service reinstall).
-    UntrustedBinary,
-    /// A supervised kernel process is already active.
-    AlreadyRunning,
-    /// No supervised kernel process is currently running.
-    NotRunning,
-    /// Service failed to spawn or stabilize the Mihomo kernel process.
-    SpawnFailed,
-    /// Unexpected internal error inside `verve-service`.
-    Internal,
-    /// IPC connect, write, or response read timed out.
-    Timeout,
-    /// Service daemon is not installed, stopped, or unreachable on its IPC endpoint.
-    Unreachable,
-}
-
-impl ServiceErrorKind {
-    /// Maps a wire [`ProtocolErrorCode`] to a [`ServiceErrorKind`].
-    pub const fn from_protocol_code(code: ProtocolErrorCode) -> Self {
-        match code {
-            ProtocolErrorCode::UnsupportedVersion => Self::UnsupportedVersion,
-            ProtocolErrorCode::Unauthorized => Self::Unauthorized,
-            ProtocolErrorCode::InvalidArgument => Self::InvalidArgument,
-            ProtocolErrorCode::UntrustedBinary => Self::UntrustedBinary,
-            ProtocolErrorCode::AlreadyRunning => Self::AlreadyRunning,
-            ProtocolErrorCode::NotRunning => Self::NotRunning,
-            ProtocolErrorCode::SpawnFailed => Self::SpawnFailed,
-            ProtocolErrorCode::Internal => Self::Internal,
-        }
-    }
-
-    /// Returns `true` when this error strongly indicates the user should run Service Repair / Reinstall.
-    pub const fn needs_service_repair(self) -> bool {
-        matches!(
-            self,
-            Self::UnsupportedVersion | Self::UntrustedBinary | Self::Unauthorized
-        )
-    }
-
-    /// Recovers the structured [`ServiceErrorKind`] from a [`KernelError`] returned by [`ServiceIpcClient`].
-    pub fn from_kernel_error(err: &KernelError) -> Self {
-        match err {
-            KernelError::Timeout => Self::Timeout,
-            KernelError::NotRunning => Self::NotRunning,
-            KernelError::AlreadyRunning { .. } => Self::AlreadyRunning,
-            KernelError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied => {
-                Self::Unauthorized
-            }
-            KernelError::ServiceUnavailable | KernelError::Io(_) => Self::Unreachable,
-            KernelError::Protocol(msg) => Self::parse_protocol_message(msg),
-            _ => Self::Internal,
-        }
-    }
-
-    fn parse_protocol_message(msg: &str) -> Self {
-        let trimmed = msg.trim();
-        for code in ProtocolErrorCode::ALL {
-            let debug_prefix = format!("{code:?}:");
-            let tag_prefix = format!("[code={}]", code.as_str());
-            if trimmed.starts_with(&debug_prefix)
-                || trimmed.starts_with(&tag_prefix)
-                || trimmed.contains(&tag_prefix)
-            {
-                return Self::from_protocol_code(code);
-            }
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("protocol version mismatch") || lower.contains("unsupported protocol") {
-            Self::UnsupportedVersion
-        } else if lower.contains("untrusted") || lower.contains("allowlist") {
-            Self::UntrustedBinary
-        } else if lower.contains("unauthorized") || lower.contains("permission denied") {
-            Self::Unauthorized
-        } else if lower.contains("already running") {
-            Self::AlreadyRunning
-        } else if lower.contains("not running") {
-            Self::NotRunning
-        } else if lower.contains("spawn") {
-            Self::SpawnFailed
-        } else if lower.contains("timed out") || lower.contains("timeout") {
-            Self::Timeout
-        } else {
-            Self::Internal
-        }
+/// Maps a wire [`ProtocolErrorCode`] from `verve-protocol` to a [`ServiceErrorKind`].
+pub const fn service_error_kind_from_protocol_code(code: ProtocolErrorCode) -> ServiceErrorKind {
+    match code {
+        ProtocolErrorCode::UnsupportedVersion => ServiceErrorKind::UnsupportedVersion,
+        ProtocolErrorCode::Unauthorized => ServiceErrorKind::Unauthorized,
+        ProtocolErrorCode::InvalidArgument => ServiceErrorKind::InvalidArgument,
+        ProtocolErrorCode::UntrustedBinary => ServiceErrorKind::UntrustedBinary,
+        ProtocolErrorCode::AlreadyRunning => ServiceErrorKind::AlreadyRunning,
+        ProtocolErrorCode::NotRunning => ServiceErrorKind::NotRunning,
+        ProtocolErrorCode::SpawnFailed => ServiceErrorKind::SpawnFailed,
+        ProtocolErrorCode::Internal => ServiceErrorKind::Internal,
     }
 }
 
@@ -708,7 +621,10 @@ fn map_codec_error(err: ProtocolError) -> KernelError {
 fn map_protocol_error(code: ProtocolErrorCode, message: String) -> KernelError {
     match code {
         ProtocolErrorCode::NotRunning => KernelError::NotRunning,
-        other => KernelError::Protocol(format!("{other:?}: {message}")),
+        other => KernelError::ServiceIpc {
+            kind: service_error_kind_from_protocol_code(other),
+            message,
+        },
     }
 }
 
@@ -758,7 +674,12 @@ mod tests {
         for code in ProtocolErrorCode::ALL {
             assert_eq!(
                 ServiceErrorKind::parse_protocol_message(&format!("{code:?}: x")),
-                ServiceErrorKind::from_protocol_code(code)
+                service_error_kind_from_protocol_code(code)
+            );
+            let mapped = map_protocol_error(code, "detail".into());
+            assert_eq!(
+                ServiceErrorKind::from_kernel_error(&mapped),
+                service_error_kind_from_protocol_code(code)
             );
         }
     }

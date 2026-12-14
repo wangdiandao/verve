@@ -11,8 +11,8 @@ pub use model::{
     ClosedConnectionInfo, ConfigDiagnostic, ConnectionInfo, ControlEndpoint, DnsAnswer,
     DnsQueryResult, KernelCapabilities, KernelError, LogEntry, LogLevel, MemorySample,
     ProviderKind, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode, ProxyProviderInfo,
-    ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, TelemetryEvent, TelemetryKind,
-    TelemetryStream, TrafficSample,
+    ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, ServiceErrorKind, TelemetryEvent,
+    TelemetryKind, TelemetryStream, TrafficSample,
 };
 pub use supervisor::{
     DIRECT_PID_FILE_NAME, DaemonIpcSupervisor, DirectProcessSupervisor, KernelSupervisor,

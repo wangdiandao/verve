@@ -252,7 +252,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 runtime.service_needs_repair = false;
                 runtime.service_last_exit_reason = None;
             }
-            runtime.last_error = None;
+            runtime.clear_error();
         });
 
         if let Some(active_id) = self.syncable.active_profile_id.clone() {
@@ -280,8 +280,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 error = %err,
                 "failed to apply desired system proxy after kernel start"
             );
-            let msg = err.to_string();
-            self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+            self.snapshots.publish_runtime(|r| r.set_core_error(&err));
         }
     }
 
@@ -392,7 +391,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 runtime.kernel_started_at_unix_secs = None;
                 runtime.tun_enabled = false;
                 runtime.running_previous_revision = None;
-                runtime.last_error = Some(err.to_string());
+                runtime.set_core_error(&err);
             });
             return Err(err);
         }
@@ -566,7 +565,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             } else if matches!(runtime.service_status, ServiceStatus::Available { .. }) {
                 runtime.service_status = ServiceStatus::Available { running_pid: None };
             }
-            runtime.last_error = Some(loss_msg.clone());
+            runtime.set_fault(
+                crate::snapshot::RuntimeFault::kernel_failed(Some(loss_msg.clone())),
+                loss_msg.clone(),
+            );
         });
         self.publish_sysproxy_readback().await;
 
@@ -1058,7 +1060,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let reason = self.tun_unavailable_reason();
         let message = reason.to_string();
         tracing::warn!(reason = ?reason, detail = %message, "kernel reports the TUN device is not up");
-        self.publish_tun_truth(false, Some(message));
+        self.publish_tun_truth(false, Some(reason));
         reason
     }
 
@@ -1231,26 +1233,27 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     /// Publishes `tun_enabled = live` only when something changed, attaching `error` as
-    /// `last_error` (or clearing a stale TUN-unavailable error once the device is confirmed up).
-    fn publish_tun_truth(&self, live: bool, error: Option<String>) {
+    /// `last_error` / `last_fault` (or clearing a stale TUN-unavailable error once the device is
+    /// confirmed up).
+    fn publish_tun_truth(&self, live: bool, error: Option<TunUnavailableReason>) {
         let snapshot = self.snapshots.snapshot();
         let runtime = &snapshot.runtime;
-        let clear_stale_tun_error = live
-            && runtime
-                .last_error
-                .as_deref()
-                .is_some_and(|err| err.starts_with(TUN_UNAVAILABLE_PREFIX));
-        let error_changed = error.is_some() && runtime.last_error != error;
+        let clear_stale_tun_error = live && is_tun_fault(runtime);
+        let error_msg = error.map(|r| r.to_string());
+        let error_changed = error_msg.is_some() && runtime.last_error != error_msg;
         if runtime.tun_enabled == live && !clear_stale_tun_error && !error_changed {
             return;
         }
         self.snapshots.publish_runtime(|runtime| {
             runtime.tun_enabled = live;
             if clear_stale_tun_error {
-                runtime.last_error = None;
+                runtime.clear_error();
             }
-            if let Some(error) = error {
-                runtime.last_error = Some(error);
+            if let Some(reason) = error {
+                runtime.set_fault(
+                    crate::snapshot::RuntimeFault::from_tun_unavailable(reason),
+                    reason.to_string(),
+                );
             }
         });
     }
@@ -1468,15 +1471,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 }
 
-/// Clears `runtime.last_error` unless it carries an active TUN-unavailable diagnostic, so an
-/// unrelated System Proxy takeover or toggle does not wipe out a TUN failure notice.
-fn clear_non_tun_last_error(runtime: &mut crate::snapshot::RuntimeSlice) {
-    if !runtime
+fn is_tun_fault(runtime: &crate::snapshot::RuntimeSlice) -> bool {
+    matches!(
+        runtime.last_fault.as_ref().map(|f| &f.code),
+        Some(crate::snapshot::RuntimeFaultCode::TunUnavailable { .. })
+    ) || runtime
         .last_error
         .as_deref()
         .is_some_and(|err| err.starts_with(TUN_UNAVAILABLE_PREFIX))
-    {
-        runtime.last_error = None;
+}
+
+/// Clears `runtime.last_error` / `last_fault` unless it carries an active TUN-unavailable
+/// diagnostic, so an unrelated System Proxy takeover or toggle does not wipe out a TUN failure.
+fn clear_non_tun_last_error(runtime: &mut crate::snapshot::RuntimeSlice) {
+    if !is_tun_fault(runtime) {
+        runtime.clear_error();
     }
 }
 
@@ -1617,9 +1626,10 @@ where
         }
     }
 
-    Err(CoreError::InvalidInput(format!(
-        "mixed_port {port} is unavailable or already in use ({addr}): {err}"
-    )))
+    Err(CoreError::PortInUse {
+        port,
+        detail: format!("({addr}): {err}"),
+    })
 }
 
 #[cfg(test)]
@@ -1689,7 +1699,7 @@ mod tests {
             },
         )
         .expect_err("active listener must still fail precheck");
-        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert!(matches!(err, CoreError::PortInUse { port: 7897, .. }));
     }
 
     #[test]
@@ -1711,7 +1721,7 @@ mod tests {
             },
         )
         .expect_err("persistent WSAEACCES with no TCP entries must fail as excluded/blocked port");
-        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert!(matches!(err, CoreError::PortInUse { port: 7897, .. }));
         assert_eq!(
             bind_attempts.get(),
             2,
@@ -1763,7 +1773,7 @@ mod tests {
             },
         )
         .expect_err("user mode must reject WSAEACCES because mihomo runs in the same user context");
-        assert!(matches!(err, CoreError::InvalidInput(_)));
+        assert!(matches!(err, CoreError::PortInUse { port: 7897, .. }));
         assert!(!inspected.get());
     }
 
@@ -1784,7 +1794,10 @@ mod tests {
             },
         )
         .expect_err("WSAEADDRINUSE must fail immediately");
-        assert!(matches!(addr_in_use_err, CoreError::InvalidInput(_)));
+        assert!(matches!(
+            addr_in_use_err,
+            CoreError::PortInUse { port: 7897, .. }
+        ));
         assert!(!inspected.get());
 
         let inspect_err = precheck_mixed_port_sync_with(
@@ -1795,7 +1808,10 @@ mod tests {
             |_, _| Err(SysError::Io(io::Error::other("table unavailable"))),
         )
         .expect_err("TCP table inspection failure must fail closed");
-        assert!(matches!(inspect_err, CoreError::InvalidInput(_)));
+        assert!(matches!(
+            inspect_err,
+            CoreError::PortInUse { port: 7897, .. }
+        ));
     }
 
     #[test]

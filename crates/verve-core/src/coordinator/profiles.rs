@@ -1088,7 +1088,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
             runtime.system_proxy_enabled = self.sysproxy_applied;
             runtime.tun_enabled = live_tun_enabled;
-            runtime.last_error = None;
+            runtime.clear_error();
         });
 
         if self.supervisor.is_running() {

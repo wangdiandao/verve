@@ -58,16 +58,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let target = !self.sysproxy_applied;
                 if let Err(err) = self.handle_set_system_proxy(target).await {
                     tracing::warn!(error = %err, target, "hotkey ToggleSystemProxy failed");
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
                 }
             }
             HotkeyAction::ToggleTun => {
                 let target = !self.syncable.tun_enabled;
                 if let Err(err) = self.handle_set_tun_enabled(target).await {
                     tracing::warn!(error = %err, target, "hotkey ToggleTun failed");
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
                 }
             }
             HotkeyAction::CycleProxyMode => {
@@ -78,15 +76,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 };
                 if let Err(err) = self.handle_set_proxy_mode(next_mode).await {
                     tracing::warn!(error = %err, ?next_mode, "hotkey CycleProxyMode failed");
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
                 }
             }
             HotkeyAction::RestartKernel => {
                 if let Err(err) = self.handle_restart_kernel().await {
                     tracing::warn!(error = %err, "hotkey RestartKernel failed");
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
                 }
             }
         }

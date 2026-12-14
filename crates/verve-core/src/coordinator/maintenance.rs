@@ -87,8 +87,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             SettingsCommand::SetServiceMode { enabled, reply } => {
                 let res = self.handle_set_service_mode(enabled).await;
                 if let Err(ref err) = res {
-                    let msg = err.to_string();
-                    self.snapshots.publish_runtime(|r| r.last_error = Some(msg));
+                    self.snapshots.publish_runtime(|r| r.set_core_error(err));
                 }
                 send_reply("set_service_mode", reply, res);
             }
@@ -381,25 +380,34 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             match &probe.status {
                 ServiceStatus::Available { .. } if !probe.needs_repair => {}
                 ServiceStatus::Available { .. } => {
-                    return Err(CoreError::InvalidInput(
-                        "verve-service version or policy mismatch detected; please repair or reinstall the service before enabling Service Mode"
+                    return Err(CoreError::ServiceUnavailable {
+                        kind: probe
+                            .error_kind
+                            .unwrap_or(crate::service_ipc::ServiceErrorKind::UnsupportedVersion),
+                        detail: "verve-service version or policy mismatch detected; please repair or reinstall the service before enabling Service Mode"
                             .into(),
-                    ));
+                    });
                 }
                 ServiceStatus::Unavailable { reason } => {
                     let detail = reason
                         .as_deref()
                         .map(|r| format!(": {r}"))
                         .unwrap_or_default();
-                    return Err(CoreError::InvalidInput(format!(
-                        "verve-service is unavailable; please install or start the service first{detail}"
-                    )));
+                    return Err(CoreError::ServiceUnavailable {
+                        kind: probe
+                            .error_kind
+                            .unwrap_or(crate::service_ipc::ServiceErrorKind::Unreachable),
+                        detail: format!(
+                            "verve-service is unavailable; please install or start the service first{detail}"
+                        ),
+                    });
                 }
                 ServiceStatus::Unknown => {
-                    return Err(CoreError::InvalidInput(
-                        "verve-service status is unknown; please verify service installation first"
+                    return Err(CoreError::ServiceUnavailable {
+                        kind: crate::service_ipc::ServiceErrorKind::Unreachable,
+                        detail: "verve-service status is unknown; please verify service installation first"
                             .into(),
-                    ));
+                    });
                 }
             }
         }

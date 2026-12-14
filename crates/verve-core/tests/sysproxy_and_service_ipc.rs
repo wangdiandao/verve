@@ -561,7 +561,7 @@ async fn protocol_service_ipc_client_round_trip_and_error_mapping() {
         .expect("read_remote_stderr_tail must succeed");
     assert_eq!(tail, vec!["stderr-0", "stderr-1"]);
 
-    // 4. Error mapping: UntrustedBinary -> KernelError::Protocol
+    // 4. Error mapping: UntrustedBinary -> KernelError::ServiceIpc
     let err = client
         .start_remote(
             "mihomo",
@@ -572,9 +572,13 @@ async fn protocol_service_ipc_client_round_trip_and_error_mapping() {
         )
         .await
         .expect_err("untrusted binary error must propagate");
-    assert!(
-        matches!(err, KernelError::Protocol(msg) if msg.contains("binary outside trusted dir"))
-    );
+    assert!(matches!(
+        err,
+        KernelError::ServiceIpc {
+            kind: verve_core::ServiceErrorKind::UntrustedBinary,
+            ref message,
+        } if message.contains("binary outside trusted dir")
+    ));
 
     // 5. Error mapping: NotRunning -> KernelError::NotRunning
     let stop_err = supervisor
