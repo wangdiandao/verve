@@ -1,9 +1,10 @@
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
-use crate::sanitize::REDACTED_PLACEHOLDER;
+use crate::sanitize::{REDACTED_PLACEHOLDER, sanitize_url_credentials_and_query};
 use crate::schema::{
     CURRENT_LOCAL_SCHEMA_VERSION, MigrationReport, SchemaDomain, parse_and_migrate_toml,
 };
@@ -32,7 +33,7 @@ pub fn normalize_ui_density(raw: &str) -> Result<String, ConfigError> {
 ///
 /// Kept strictly in the machine-local domain so server credentials and backup
 /// encryption passphrases are never leaked into exported syncable archives.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebDavConfig {
     /// Whether scheduled WebDAV automatic backup sync is enabled.
@@ -49,6 +50,31 @@ pub struct WebDavConfig {
     pub backup_passphrase: String,
     /// Optional automatic backup interval in minutes (`None` or `Some(0)` disables).
     pub auto_sync_interval_mins: Option<u32>,
+}
+
+impl fmt::Debug for WebDavConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_url = sanitize_url_credentials_and_query(&self.url);
+        let redacted_password = if self.password.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        let redacted_passphrase = if self.backup_passphrase.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("WebDavConfig")
+            .field("enabled", &self.enabled)
+            .field("url", &redacted_url)
+            .field("username", &self.username)
+            .field("password", &redacted_password)
+            .field("remote_dir", &self.remote_dir)
+            .field("backup_passphrase", &redacted_passphrase)
+            .field("auto_sync_interval_mins", &self.auto_sync_interval_mins)
+            .finish()
+    }
 }
 
 impl Default for WebDavConfig {
@@ -261,5 +287,45 @@ fn migrate_local_step(from_version: u32, _table: &mut toml::Table) -> Result<(),
             found: other,
             max_supported: CURRENT_LOCAL_SCHEMA_VERSION,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webdav_config_debug_redacts_secrets_and_url_credentials() {
+        let cfg = WebDavConfig {
+            enabled: true,
+            url: "https://davuser:urlpass@dav.example.com/remote.php/dav?token=qsecret".into(),
+            username: "alice".into(),
+            password: "super-secret-password".into(),
+            remote_dir: "/verve-backups".into(),
+            backup_passphrase: "vault-master-passphrase".into(),
+            auto_sync_interval_mins: Some(30),
+        };
+        let rendered = format!("{cfg:?}");
+        for forbidden in [
+            "urlpass",
+            "qsecret",
+            "super-secret-password",
+            "vault-master-passphrase",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "WebDavConfig Debug leaked `{forbidden}`: {rendered}"
+            );
+        }
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("dav.example.com/remote.php/dav"));
+
+        let local = LocalMachineConfig {
+            webdav: cfg,
+            ..Default::default()
+        };
+        let local_rendered = format!("{local:?}");
+        assert!(!local_rendered.contains("super-secret-password"));
+        assert!(!local_rendered.contains("vault-master-passphrase"));
     }
 }

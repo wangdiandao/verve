@@ -9,6 +9,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Introduced a structured `RuntimeFault` / `RuntimeFaultCode` / `RecoveryAction` projection (`RuntimeSlice::active_fault`, `RuntimeSlice::is_cleanly_stopped`), moved `ServiceErrorKind` into `verve-kernel` via `KernelError::ServiceIpc` (eliminating string-parsing round-trips for real service IPC errors), split `CoreError::{PortInUse, ServiceUnavailable}` out of `InvalidInput`, prevented automatic crash-recovery retries on permanent port/service errors, and added localized error/fault formatting for the new structured variants.
 - Automatically start the proxy kernel and clear stale startup errors after a successful privileged service install/repair when Service Mode is enabled with an active profile and startup had been blocked by an unavailable or broken service.
 - Fixed a startup race where the background `verve-service` metadata probe could overwrite a freshly started kernel's `service_status` PID and re-inject a stale `service_last_exit_reason` (such as `stopped by client request`), cleared `service_last_exit_reason` whenever the kernel enters a healthy running state, logged failed manual start/restart attempts, and reset live throughput/memory readouts to zero when the kernel stops.
+- Hardened secret handling and backup sync safety: redacted credentials and secrets in `Debug` output for `WebDavConfig`, `ExternalControllerConfig`, `WebDavEndpoint`, `WebDavBackend`, `MihomoKernelConfig`, and `MihomoKernel`; scrubbed embedded URL credentials and query parameters from WebDAV errors; capped WebDAV `PROPFIND` (8 MiB) and archive download (64 MiB) responses; and guarded `restore_encrypted_archive` against overwriting read-only syncable configs while rolling back `profiles/` and `overrides/` on mid-restore failures.
+- Expanded diagnostic log sanitization to redact `Basic` authorization headers alongside `Bearer` tokens and URL credentials, and included a sanitized tail of `verve-service.log` in diagnostic previews and exported diagnostic `.zip` bundles when available.
+
+### System & Service
+
+- Added runtime size-based log rotation (`verve-service.log` → `verve-service.log.1`) and an early panic hook to `verve-service` so long-running daemon logs stay bounded and unexpected service panics leave diagnostics on disk.
 
 ### UI & UX
 

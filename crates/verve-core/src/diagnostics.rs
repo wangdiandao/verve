@@ -1,7 +1,7 @@
 //! Sanitized diagnostic preview, ZIP bundle export, and formatted log export.
 
 use std::collections::VecDeque;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,7 +39,7 @@ pub struct DiagnosticPreview {
     pub redacted_local_toml: String,
     /// Redacted `runtime/active.yaml` contents (empty if no compiled runtime YAML exists).
     pub redacted_active_yaml: String,
-    /// Redacted tail of in-memory and rotated application logs.
+    /// Redacted tail of in-memory, application, and `verve-service` logs.
     pub recent_logs_tail: String,
 }
 
@@ -287,8 +287,9 @@ fn sanitize_log_line(line: &str, literal_secrets: &[String]) -> String {
         }
     }
 
-    // Scrub `Bearer <token>` tokens (case-insensitive).
-    scrubbed = redact_bearer_tokens(&scrubbed);
+    // Scrub `Bearer <token>` and `Basic <token>` authorization values (case-insensitive).
+    scrubbed = redact_auth_scheme_tokens(&scrubbed, "bearer ");
+    scrubbed = redact_auth_scheme_tokens(&scrubbed, "basic ");
 
     // Scrub whitespace-delimited tokens containing URLs or sensitive `key=value` / `key: value` pairs.
     let mut tokens: Vec<String> = Vec::new();
@@ -305,26 +306,38 @@ fn sanitize_log_line(line: &str, literal_secrets: &[String]) -> String {
     tokens.join(" ")
 }
 
-fn redact_bearer_tokens(input: &str) -> String {
+fn redact_auth_scheme_tokens(input: &str, scheme_prefix: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    if !lower.contains("bearer ") {
+    if !lower.contains(scheme_prefix) {
         return input.to_owned();
     }
     let mut result = String::with_capacity(input.len());
     let mut cursor = 0usize;
     let bytes = input.as_bytes();
-    while let Some(rel) = lower[cursor..].find("bearer ") {
+    while let Some(rel) = lower[cursor..].find(scheme_prefix) {
         let start = cursor + rel;
-        let prefix_end = start + "bearer ".len();
-        result.push_str(&input[cursor..prefix_end]);
-        let mut tok_end = prefix_end;
+        let prefix_end = start + scheme_prefix.len();
+        // Require a non-alphanumeric boundary before the auth scheme name.
+        if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+            result.push_str(&input[cursor..prefix_end]);
+            cursor = prefix_end;
+            continue;
+        }
+        let mut tok_start = prefix_end;
+        while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+            tok_start += 1;
+        }
+        result.push_str(&input[cursor..tok_start]);
+        let mut tok_end = tok_start;
         while tok_end < bytes.len()
             && !bytes[tok_end].is_ascii_whitespace()
             && !matches!(bytes[tok_end], b',' | b';' | b'"' | b'\'' | b')' | b']')
         {
             tok_end += 1;
         }
-        result.push_str(REDACTED_PLACEHOLDER);
+        if tok_end > tok_start {
+            result.push_str(REDACTED_PLACEHOLDER);
+        }
         cursor = tok_end;
     }
     result.push_str(&input[cursor..]);
@@ -332,9 +345,9 @@ fn redact_bearer_tokens(input: &str) -> String {
 }
 
 fn sanitize_url_token(token: &str) -> String {
-    let leading_trim = token.trim_start_matches(['"', '\'', '(', '[', '<']);
+    let leading_trim = token.trim_start_matches(['"', '\'', '(', '[', '<', '`']);
     let prefix_len = token.len() - leading_trim.len();
-    let trimmed = leading_trim.trim_end_matches(['"', '\'', ')', ']', '>', ',', ';']);
+    let trimmed = leading_trim.trim_end_matches(['"', '\'', ')', ']', '>', ',', ';', '`']);
     let suffix_len = leading_trim.len() - trimmed.len();
     let prefix = &token[..prefix_len];
     let suffix = &token[token.len() - suffix_len..];
@@ -418,6 +431,21 @@ fn build_sanitized_logs_tail(
     logs_dir: &Path,
     literal_secrets: &[String],
 ) -> String {
+    let candidates = default_service_log_candidates(logs_dir);
+    build_sanitized_logs_tail_with_service_candidates(
+        in_memory_logs,
+        logs_dir,
+        &candidates,
+        literal_secrets,
+    )
+}
+
+fn build_sanitized_logs_tail_with_service_candidates(
+    in_memory_logs: &VecDeque<LogEntry>,
+    logs_dir: &Path,
+    service_log_candidates: &[PathBuf],
+    literal_secrets: &[String],
+) -> String {
     let mut sections = Vec::new();
 
     if !in_memory_logs.is_empty() {
@@ -435,11 +463,58 @@ fn build_sanitized_logs_tail(
         ));
     }
 
+    if let Some((file_name, service_tail)) = read_service_log_tail(service_log_candidates)
+        && !service_tail.trim().is_empty()
+    {
+        let sanitized = sanitize_log_text(&service_tail, literal_secrets);
+        sections.push(format!(
+            "=== Service Log Tail ({file_name}) ===\n{sanitized}"
+        ));
+    }
+
     if sections.is_empty() {
         "No recent logs captured.\n".to_owned()
     } else {
         sections.join("\n")
     }
+}
+
+fn default_service_log_candidates(logs_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![logs_dir.join("verve-service.log")];
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        candidates.push(
+            program_data
+                .join("Verve")
+                .join("logs")
+                .join("verve-service.log"),
+        );
+    }
+    #[cfg(unix)]
+    {
+        candidates.push(PathBuf::from("/var/log/verve-service.log"));
+    }
+    candidates.push(std::env::temp_dir().join("verve-service.log"));
+    candidates
+}
+
+fn read_service_log_tail(candidates: &[PathBuf]) -> Option<(String, String)> {
+    for path in candidates {
+        if let Some(tail) = read_log_file_tail(path)
+            && !tail.trim().is_empty()
+        {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "verve-service.log".to_owned());
+            return Some((name, tail));
+        }
+    }
+    None
 }
 
 fn read_latest_rotated_log_tail(logs_dir: &Path) -> Option<(String, String)> {
@@ -451,11 +526,14 @@ fn read_latest_rotated_log_tail(logs_dir: &Path) -> Option<(String, String)> {
         if !path.is_file() {
             continue;
         }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name == "verve-service.log" || file_name == "verve-service.log.1" {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-        let file_name = entry.file_name().to_string_lossy().into_owned();
         if newest
             .as_ref()
             .is_none_or(|(best_t, _, _)| modified > *best_t)
@@ -465,16 +543,31 @@ fn read_latest_rotated_log_tail(logs_dir: &Path) -> Option<(String, String)> {
     }
 
     let (_, path, file_name) = newest?;
-    let bytes = std::fs::read(&path).ok()?;
-    let slice = if bytes.len() > MAX_DISK_LOG_TAIL_BYTES {
-        &bytes[bytes.len() - MAX_DISK_LOG_TAIL_BYTES..]
-    } else {
-        &bytes[..]
-    };
-    let text = String::from_utf8_lossy(slice);
-    let lines: Vec<&str> = text.lines().collect();
+    let tail = read_log_file_tail(&path)?;
+    Some((file_name, tail))
+}
+
+fn read_log_file_tail(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let max_bytes = MAX_DISK_LOG_TAIL_BYTES as u64;
+    let truncated_head = len > max_bytes;
+    if truncated_head {
+        let _ = file.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if truncated_head && lines.len() > 1 {
+        lines.remove(0);
+    }
     let start = lines.len().saturating_sub(MAX_DISK_LOG_TAIL_LINES);
-    Some((file_name, lines[start..].join("\n")))
+    Some(lines[start..].join("\n"))
 }
 
 fn format_utc_hms_millis(timestamp_unix_ms: u64) -> String {
@@ -514,10 +607,13 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_log_text_scrubs_bearer_urls_kv_and_known_secrets() {
+    fn sanitize_log_text_scrubs_bearer_basic_urls_kv_and_known_secrets() {
         let raw = concat!(
             "2026-12-01 INFO GET https://user:pw123@sub.example.com/get?token=topsecret#frag\n",
             "2026-12-01 DEBUG Authorization: Bearer MySuperBearerToken999\n",
+            "2026-12-01 DEBUG Authorization: Basic YWxpY2U6c2VjcmV0cGFzcw==\n",
+            "2026-12-01 DEBUG Proxy-Authorization: basic dXNlcjpwYXNzMTIz\n",
+            "2026-12-01 WARN WebDAV GET `https://davuser:davpw@dav.example.com/file?sig=1` failed\n",
             "2026-12-01 WARN failed with password=hidden_pass secret=ctrl_secret_888\n",
             "2026-12-01 ERROR echoed literal MyExactVaultPassphrase\n",
         );
@@ -527,6 +623,11 @@ mod tests {
             "topsecret",
             "frag",
             "MySuperBearerToken999",
+            "YWxpY2U6c2VjcmV0cGFzcw==",
+            "dXNlcjpwYXNzMTIz",
+            "davuser",
+            "davpw",
+            "sig=1",
             "hidden_pass",
             "ctrl_secret_888",
             "MyExactVaultPassphrase",
@@ -538,5 +639,53 @@ mod tests {
         }
         assert!(scrubbed.contains(REDACTED_PLACEHOLDER));
         assert!(scrubbed.contains("sub.example.com/get"));
+        assert!(scrubbed.contains("dav.example.com/file"));
+    }
+
+    #[test]
+    fn diagnostics_includes_sanitized_service_log_tail_and_skips_when_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(logs_dir.join("verve.log"), "2026-12-01 INFO app started\n").unwrap();
+
+        let service_log = dir.path().join("verve-service.log");
+        let in_mem = VecDeque::new();
+
+        // 1. Absent service log is skipped cleanly.
+        let without_service = build_sanitized_logs_tail_with_service_candidates(
+            &in_mem,
+            &logs_dir,
+            std::slice::from_ref(&service_log),
+            &[],
+        );
+        assert!(without_service.contains("Application Log Tail (verve.log)"));
+        assert!(!without_service.contains("Service Log Tail"));
+
+        // 2. Present service log is included and sanitized.
+        std::fs::write(
+            &service_log,
+            concat!(
+                "2026-12-01 INFO verve-service starting\n",
+                "2026-12-01 ERROR auth header Basic YWxpY2U6c2VjcmV0\n",
+                "2026-12-01 WARN endpoint https://svcuser:svcpw@example.com/dav?key=xyz\n",
+            ),
+        )
+        .unwrap();
+        let with_service = build_sanitized_logs_tail_with_service_candidates(
+            &in_mem,
+            &logs_dir,
+            std::slice::from_ref(&service_log),
+            &[],
+        );
+        assert!(with_service.contains("=== Service Log Tail (verve-service.log) ==="));
+        assert!(with_service.contains("verve-service starting"));
+        for forbidden in ["YWxpY2U6c2VjcmV0", "svcuser", "svcpw", "key=xyz"] {
+            assert!(
+                !with_service.contains(forbidden),
+                "service log tail leaked `{forbidden}`:\n{with_service}"
+            );
+        }
+        assert!(with_service.contains(REDACTED_PLACEHOLDER));
     }
 }

@@ -1,5 +1,6 @@
 //! `MihomoKernel` control-plane client implementing [`verve_kernel::ProxyKernel`].
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -50,7 +51,7 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Configuration for connecting to and validating a Mihomo proxy kernel instance.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MihomoKernelConfig {
     /// Filesystem path to the Mihomo executable used for `-t` preflight checks.
     pub binary_path: PathBuf,
@@ -68,6 +69,24 @@ pub struct MihomoKernelConfig {
     pub preflight_timeout: Duration,
 }
 
+impl fmt::Debug for MihomoKernelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_secret = self
+            .secret
+            .as_deref()
+            .map(|s| if s.is_empty() { "" } else { "[REDACTED]" });
+        f.debug_struct("MihomoKernelConfig")
+            .field("binary_path", &self.binary_path)
+            .field("work_dir", &self.work_dir)
+            .field("endpoint", &self.endpoint)
+            .field("secret", &redacted_secret)
+            .field("request_timeout", &self.request_timeout)
+            .field("reload_timeout", &self.reload_timeout)
+            .field("preflight_timeout", &self.preflight_timeout)
+            .finish()
+    }
+}
+
 impl Default for MihomoKernelConfig {
     fn default() -> Self {
         Self {
@@ -83,12 +102,34 @@ impl Default for MihomoKernelConfig {
 }
 
 /// Mihomo control-plane adapter implementing [`ProxyKernel`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MihomoKernel {
     config: MihomoKernelConfig,
     secret: Arc<RwLock<Option<String>>>,
     log_level: Arc<RwLock<LogLevel>>,
     preflight_cache: Arc<PreflightCache>,
+}
+
+impl fmt::Debug for MihomoKernel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_secret = self
+            .secret
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|_| "[REDACTED]");
+        let log_level = *self
+            .log_level
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f.debug_struct("MihomoKernel")
+            .field("config", &self.config)
+            .field("secret", &redacted_secret)
+            .field("log_level", &log_level)
+            .field("preflight_cache", &self.preflight_cache)
+            .finish()
+    }
 }
 
 fn normalize_secret(secret: Option<String>) -> Option<String> {
@@ -857,6 +898,36 @@ mod tests {
 
         kernel.set_secret(Some(String::new()));
         assert_eq!(cloned.current_secret(), None);
+    }
+
+    #[test]
+    fn debug_impls_redact_controller_secret() {
+        let cfg = MihomoKernelConfig {
+            secret: Some("SuperSecretKernelToken#42".into()),
+            ..Default::default()
+        };
+        let cfg_debug = format!("{cfg:?}");
+        assert!(
+            !cfg_debug.contains("SuperSecretKernelToken#42"),
+            "MihomoKernelConfig Debug leaked secret: {cfg_debug}"
+        );
+        assert!(cfg_debug.contains("[REDACTED]"));
+
+        let kernel = MihomoKernel::new(cfg);
+        let initial_debug = format!("{kernel:?}");
+        assert!(
+            !initial_debug.contains("SuperSecretKernelToken#42"),
+            "MihomoKernel Debug leaked initial secret: {initial_debug}"
+        );
+        assert!(initial_debug.contains("[REDACTED]"));
+
+        kernel.set_secret(Some("RotatedRuntimeSecret#99".into()));
+        let rotated_debug = format!("{kernel:?}");
+        assert!(
+            !rotated_debug.contains("RotatedRuntimeSecret#99"),
+            "MihomoKernel Debug leaked rotated secret: {rotated_debug}"
+        );
+        assert!(rotated_debug.contains("[REDACTED]"));
     }
 
     #[test]

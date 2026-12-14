@@ -5,6 +5,7 @@
 //! and `DELETE`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -17,6 +18,15 @@ use crate::{BackupBackend, BackupMeta, SyncError, validate_snapshot_id};
 const ARCHIVE_EXT: &str = ".verve-backup";
 const META_EXT: &str = ".meta.json";
 const DEFAULT_WEBDAV_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum response body size accepted for WebDAV `PROPFIND` XML listings (`8 MiB`).
+pub const MAX_PROPFIND_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum response body size accepted when downloading a WebDAV backup archive (`64 MiB`).
+pub const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum response body size accepted when fetching a sidecar `.meta.json` file (`1 MiB`).
+const MAX_META_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -41,7 +51,7 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 </d:propfind>"#;
 
 /// Connection parameters for [`WebDavBackend`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WebDavEndpoint {
     /// Base WebDAV URL (for example `https://dav.example.com/remote.php/dav/files/alice`).
     pub url: String,
@@ -53,6 +63,29 @@ pub struct WebDavEndpoint {
     pub remote_dir: String,
     /// Per-request HTTP timeout.
     pub timeout: Duration,
+}
+
+impl fmt::Debug for WebDavEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scrubbed_url = scrub_webdav_url(&self.url);
+        let redacted_username = if self.username.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        let redacted_password = if self.password.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("WebDavEndpoint")
+            .field("url", &scrubbed_url)
+            .field("username", &redacted_username)
+            .field("password", &redacted_password)
+            .field("remote_dir", &self.remote_dir)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl WebDavEndpoint {
@@ -74,13 +107,39 @@ impl WebDavEndpoint {
 }
 
 /// WebDAV backup backend implementing [`BackupBackend`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebDavBackend {
     client: Client,
     base_url: String,
     remote_segments: Vec<String>,
     username: String,
     password: String,
+    max_propfind_bytes: u64,
+    max_archive_bytes: u64,
+}
+
+impl fmt::Debug for WebDavBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scrubbed_base_url = scrub_webdav_url(&self.base_url);
+        let redacted_username = if self.username.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        let redacted_password = if self.password.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("WebDavBackend")
+            .field("base_url", &scrubbed_base_url)
+            .field("remote_segments", &self.remote_segments)
+            .field("username", &redacted_username)
+            .field("password", &redacted_password)
+            .field("max_propfind_bytes", &self.max_propfind_bytes)
+            .field("max_archive_bytes", &self.max_archive_bytes)
+            .finish()
+    }
 }
 
 impl WebDavBackend {
@@ -113,7 +172,16 @@ impl WebDavBackend {
             remote_segments,
             username: endpoint.username.trim().to_owned(),
             password: endpoint.password,
+            max_propfind_bytes: MAX_PROPFIND_RESPONSE_BYTES,
+            max_archive_bytes: MAX_ARCHIVE_DOWNLOAD_BYTES,
         })
+    }
+
+    #[cfg(test)]
+    fn with_response_limits(mut self, max_propfind_bytes: u64, max_archive_bytes: u64) -> Self {
+        self.max_propfind_bytes = max_propfind_bytes;
+        self.max_archive_bytes = max_archive_bytes;
+        self
     }
 
     /// Verifies server reachability and credentials using a `PROPFIND Depth: 0` probe.
@@ -130,7 +198,13 @@ impl WebDavBackend {
             )
             .send()
             .await
-            .map_err(|err| SyncError::Backend(format!("WebDAV connection failed: {err}")))?;
+            .map_err(|err| {
+                SyncError::Backend(format!(
+                    "WebDAV connection to `{}` failed: {}",
+                    scrub_webdav_url(&probe_url),
+                    format_reqwest_error(err)
+                ))
+            })?;
 
         let status = resp.status();
         if status.is_success() || status == StatusCode::MULTI_STATUS {
@@ -148,7 +222,13 @@ impl WebDavBackend {
             .apply_auth(self.client.request(Method::OPTIONS, &probe_url))
             .send()
             .await
-            .map_err(|err| SyncError::Backend(format!("WebDAV OPTIONS probe failed: {err}")))?;
+            .map_err(|err| {
+                SyncError::Backend(format!(
+                    "WebDAV OPTIONS probe to `{}` failed: {}",
+                    scrub_webdav_url(&probe_url),
+                    format_reqwest_error(err)
+                ))
+            })?;
         let opt_status = options_resp.status();
         if opt_status.is_success() {
             Ok(())
@@ -176,7 +256,11 @@ impl WebDavBackend {
                 .send()
                 .await
                 .map_err(|err| {
-                    SyncError::Backend(format!("WebDAV MKCOL `{current}` failed: {err}"))
+                    SyncError::Backend(format!(
+                        "WebDAV MKCOL `{}` failed: {}",
+                        scrub_webdav_url(&current),
+                        format_reqwest_error(err)
+                    ))
                 })?;
 
             let status = resp.status();
@@ -188,7 +272,8 @@ impl WebDavBackend {
                 continue;
             }
             return Err(SyncError::Backend(format!(
-                "WebDAV MKCOL `{current}` returned HTTP {}",
+                "WebDAV MKCOL `{}` returned HTTP {}",
+                scrub_webdav_url(&current),
                 status.as_u16()
             )));
         }
@@ -223,7 +308,13 @@ impl WebDavBackend {
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
+        let bytes = read_response_bytes_bounded(
+            resp,
+            MAX_META_RESPONSE_BYTES,
+            "WebDAV snapshot metadata response",
+        )
+        .await
+        .ok()?;
         serde_json::from_slice::<BackupMeta>(&bytes).ok()
     }
 }
@@ -242,7 +333,13 @@ impl BackupBackend for WebDavBackend {
             )
             .send()
             .await
-            .map_err(|err| SyncError::Backend(format!("WebDAV PROPFIND failed: {err}")))?;
+            .map_err(|err| {
+                SyncError::Backend(format!(
+                    "WebDAV PROPFIND `{}` failed: {}",
+                    scrub_webdav_url(&url),
+                    format_reqwest_error(err)
+                ))
+            })?;
 
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
@@ -250,14 +347,18 @@ impl BackupBackend for WebDavBackend {
         }
         if !(status.is_success() || status == StatusCode::MULTI_STATUS) {
             return Err(SyncError::Backend(format!(
-                "WebDAV PROPFIND `{url}` failed with HTTP {}",
+                "WebDAV PROPFIND `{}` failed with HTTP {}",
+                scrub_webdav_url(&url),
                 status.as_u16()
             )));
         }
 
-        let body = resp.text().await.map_err(|err| {
-            SyncError::Backend(format!("failed to read WebDAV PROPFIND body: {err}"))
-        })?;
+        let body = read_response_text_bounded(
+            resp,
+            self.max_propfind_bytes,
+            "WebDAV PROPFIND response body",
+        )
+        .await?;
         let entries = parse_propfind_entries(&body)?;
 
         let mut archives: BTreeMap<String, Option<u64>> = BTreeMap::new();
@@ -314,11 +415,18 @@ impl BackupBackend for WebDavBackend {
             )
             .send()
             .await
-            .map_err(|err| SyncError::Backend(format!("WebDAV PUT archive failed: {err}")))?;
+            .map_err(|err| {
+                SyncError::Backend(format!(
+                    "WebDAV PUT `{}` failed: {}",
+                    scrub_webdav_url(&archive_url),
+                    format_reqwest_error(err)
+                ))
+            })?;
 
         if !put_archive.status().is_success() {
             return Err(SyncError::Backend(format!(
-                "WebDAV PUT `{archive_url}` returned HTTP {}",
+                "WebDAV PUT `{}` returned HTTP {}",
+                scrub_webdav_url(&archive_url),
                 put_archive.status().as_u16()
             )));
         }
@@ -336,11 +444,18 @@ impl BackupBackend for WebDavBackend {
             )
             .send()
             .await
-            .map_err(|err| SyncError::Backend(format!("WebDAV PUT metadata failed: {err}")))?;
+            .map_err(|err| {
+                SyncError::Backend(format!(
+                    "WebDAV PUT `{}` failed: {}",
+                    scrub_webdav_url(&meta_url),
+                    format_reqwest_error(err)
+                ))
+            })?;
 
         if !put_meta.status().is_success() {
             return Err(SyncError::Backend(format!(
-                "WebDAV PUT `{meta_url}` returned HTTP {}",
+                "WebDAV PUT `{}` returned HTTP {}",
+                scrub_webdav_url(&meta_url),
                 put_meta.status().as_u16()
             )));
         }
@@ -356,7 +471,11 @@ impl BackupBackend for WebDavBackend {
             .send()
             .await
             .map_err(|err| {
-                SyncError::Backend(format!("WebDAV GET `{archive_url}` failed: {err}"))
+                SyncError::Backend(format!(
+                    "WebDAV GET `{}` failed: {}",
+                    scrub_webdav_url(&archive_url),
+                    format_reqwest_error(err)
+                ))
             })?;
 
         let status = resp.status();
@@ -365,15 +484,14 @@ impl BackupBackend for WebDavBackend {
         }
         if !status.is_success() {
             return Err(SyncError::Backend(format!(
-                "WebDAV GET `{archive_url}` returned HTTP {}",
+                "WebDAV GET `{}` returned HTTP {}",
+                scrub_webdav_url(&archive_url),
                 status.as_u16()
             )));
         }
 
-        let bytes = resp.bytes().await.map_err(|err| {
-            SyncError::Backend(format!("failed to download WebDAV snapshot body: {err}"))
-        })?;
-        Ok(bytes.to_vec())
+        read_response_bytes_bounded(resp, self.max_archive_bytes, "WebDAV snapshot archive body")
+            .await
     }
 
     async fn delete_snapshot(&self, id: &str) -> Result<(), SyncError> {
@@ -384,7 +502,11 @@ impl BackupBackend for WebDavBackend {
             .send()
             .await
             .map_err(|err| {
-                SyncError::Backend(format!("WebDAV DELETE `{archive_url}` failed: {err}"))
+                SyncError::Backend(format!(
+                    "WebDAV DELETE `{}` failed: {}",
+                    scrub_webdav_url(&archive_url),
+                    format_reqwest_error(err)
+                ))
             })?;
 
         let status = resp.status();
@@ -393,7 +515,8 @@ impl BackupBackend for WebDavBackend {
         }
         if !status.is_success() {
             return Err(SyncError::Backend(format!(
-                "WebDAV DELETE `{archive_url}` returned HTTP {}",
+                "WebDAV DELETE `{}` returned HTTP {}",
+                scrub_webdav_url(&archive_url),
                 status.as_u16()
             )));
         }
@@ -535,8 +658,285 @@ fn encode_segment(segment: &str) -> String {
     utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
 }
 
+fn scrub_webdav_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.into();
+    }
+
+    // Fallback for malformed URL strings: strip fragment, query, and authority userinfo.
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let Some(scheme_idx) = without_query.find("://") else {
+        return without_query.to_owned();
+    };
+    let scheme_and_sep = &without_query[..scheme_idx + 3];
+    let rest = &without_query[scheme_idx + 3..];
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = match authority.rfind('@') {
+        Some(at_idx) => &authority[at_idx + 1..],
+        None => authority,
+    };
+    format!("{scheme_and_sep}{host_port}{path}")
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    context: &str,
+) -> Result<Vec<u8>, SyncError> {
+    if let Some(content_length) = resp.content_length()
+        && content_length > max_bytes
+    {
+        return Err(SyncError::Backend(format!(
+            "{context} exceeds maximum allowed size ({content_length} > {max_bytes} bytes)"
+        )));
+    }
+    let capacity = usize::try_from(resp.content_length().unwrap_or(0).min(max_bytes))
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    let mut buf = Vec::with_capacity(capacity);
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        SyncError::Backend(format!(
+            "failed to read {context}: {}",
+            format_reqwest_error(err)
+        ))
+    })? {
+        let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+        if next_len > max_bytes {
+            return Err(SyncError::Backend(format!(
+                "{context} exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_response_text_bounded(
+    resp: reqwest::Response,
+    max_bytes: u64,
+    context: &str,
+) -> Result<String, SyncError> {
+    let bytes = read_response_bytes_bounded(resp, max_bytes, context).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+}
+
 fn parse_timestamp_from_snapshot_id(id: &str) -> Option<u64> {
     let rest = id.strip_prefix("verve-backup-")?;
     let ts_str = rest.split('-').next()?;
     ts_str.parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn webdav_debug_redacts_credentials_and_url_userinfo() {
+        let endpoint = WebDavEndpoint::new(
+            "https://urluser:urlpass@dav.example.com:8443/remote.php/dav?token=querysecret#frag",
+            "alice",
+            "super-secret-dav-pass",
+            "/verve-backups",
+        );
+        let endpoint_debug = format!("{endpoint:?}");
+        for forbidden in [
+            "urluser",
+            "urlpass",
+            "querysecret",
+            "frag",
+            "alice",
+            "super-secret-dav-pass",
+        ] {
+            assert!(
+                !endpoint_debug.contains(forbidden),
+                "WebDavEndpoint Debug leaked `{forbidden}`: {endpoint_debug}"
+            );
+        }
+        assert!(endpoint_debug.contains("[REDACTED]"));
+        assert!(endpoint_debug.contains("https://dav.example.com:8443/remote.php/dav"));
+
+        let backend = WebDavBackend::new(endpoint).expect("build backend");
+        let backend_debug = format!("{backend:?}");
+        for forbidden in [
+            "urluser",
+            "urlpass",
+            "querysecret",
+            "frag",
+            "alice",
+            "super-secret-dav-pass",
+        ] {
+            assert!(
+                !backend_debug.contains(forbidden),
+                "WebDavBackend Debug leaked `{forbidden}`: {backend_debug}"
+            );
+        }
+        assert!(backend_debug.contains("[REDACTED]"));
+        assert!(backend_debug.contains("https://dav.example.com:8443/remote.php/dav"));
+    }
+
+    #[test]
+    fn scrub_webdav_url_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            scrub_webdav_url(
+                "https://alice:topsecret@dav.example.com:8443/dav/files?token=abc&sig=123#part"
+            ),
+            "https://dav.example.com:8443/dav/files"
+        );
+        assert_eq!(
+            scrub_webdav_url("http://user:pw@[::1]:8080/dav/verve-backups/"),
+            "http://[::1]:8080/dav/verve-backups/"
+        );
+        assert_eq!(
+            scrub_webdav_url("https://user:pw@not a valid url/path?secret=1#frag"),
+            "https://not a valid url/path"
+        );
+    }
+
+    async fn spawn_raw_http_server(raw_response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let resp = raw_response.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn webdav_errors_scrub_url_credentials_and_query() {
+        let raw_resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_vec();
+        let (base, server) = spawn_raw_http_server(raw_resp).await;
+        let host_port = base.strip_prefix("http://").unwrap();
+        let endpoint = WebDavEndpoint::new(
+            format!("http://bob:leakypass@{host_port}/dav?apikey=secretquery"),
+            "alice",
+            "basicpass",
+            "/verve-backups",
+        );
+        let backend = WebDavBackend::new(endpoint).unwrap();
+
+        let err = backend
+            .pull_snapshot("verve-backup-1-deadbeef")
+            .await
+            .expect_err("HTTP 500 must fail");
+        let msg = err.to_string();
+        for forbidden in ["bob", "leakypass", "secretquery", "basicpass"] {
+            assert!(
+                !msg.contains(forbidden),
+                "WebDAV error leaked `{forbidden}`: {msg}"
+            );
+        }
+        assert!(msg.contains(host_port), "error should retain host: {msg}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn webdav_enforces_propfind_and_archive_response_size_limits() {
+        // 1. Oversized Content-Length header rejected upfront for PROPFIND.
+        let oversized_cl_resp = format!(
+            "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_PROPFIND_RESPONSE_BYTES + 1
+        )
+        .into_bytes();
+        let (base_cl, server_cl) = spawn_raw_http_server(oversized_cl_resp).await;
+        let backend_cl = WebDavBackend::new(WebDavEndpoint::new(
+            format!("{base_cl}/dav"),
+            "",
+            "",
+            "/verve-backups",
+        ))
+        .unwrap();
+        let err = backend_cl
+            .list_snapshots()
+            .await
+            .expect_err("oversized PROPFIND Content-Length must be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        server_cl.abort();
+
+        // 2. Chunked PROPFIND body (no Content-Length) exceeding limit rejected during streaming.
+        let chunk_payload = "x".repeat(256);
+        let chunked_propfind = format!(
+            "HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            chunk_payload.len(),
+            chunk_payload
+        )
+        .into_bytes();
+        let (base_chunked, server_chunked) = spawn_raw_http_server(chunked_propfind).await;
+        let backend_chunked = WebDavBackend::new(WebDavEndpoint::new(
+            format!("{base_chunked}/dav"),
+            "",
+            "",
+            "/verve-backups",
+        ))
+        .unwrap()
+        .with_response_limits(128, 128);
+        let err = backend_chunked
+            .list_snapshots()
+            .await
+            .expect_err("oversized chunked PROPFIND body must be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        server_chunked.abort();
+
+        // 3. Chunked archive download exceeding limit rejected during streaming.
+        let archive_payload = vec![b'A'; 256];
+        let mut chunked_archive = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+            archive_payload.len()
+        )
+        .into_bytes();
+        chunked_archive.extend_from_slice(&archive_payload);
+        chunked_archive.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (base_archive, server_archive) = spawn_raw_http_server(chunked_archive).await;
+        let backend_archive = WebDavBackend::new(WebDavEndpoint::new(
+            format!("{base_archive}/dav"),
+            "",
+            "",
+            "/verve-backups",
+        ))
+        .unwrap()
+        .with_response_limits(128, 128);
+        let err = backend_archive
+            .pull_snapshot("verve-backup-1-deadbeef")
+            .await
+            .expect_err("oversized archive download must be rejected");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        server_archive.abort();
+    }
 }

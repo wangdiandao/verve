@@ -47,7 +47,9 @@ pub mod fuzzing {
 
 pub use local::LocalDirectoryBackend;
 pub use memory::InMemoryBackupBackend;
-pub use webdav::{WebDavBackend, WebDavEndpoint};
+pub use webdav::{
+    MAX_ARCHIVE_DOWNLOAD_BYTES, MAX_PROPFIND_RESPONSE_BYTES, WebDavBackend, WebDavEndpoint,
+};
 
 /// Metadata describing an immutable encrypted backup snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
