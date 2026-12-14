@@ -71,6 +71,7 @@ pub fn sync_editor_labels(cx: &mut App) {
             severity_warning: rust_i18n::t!("editor.severity_warning").into_owned().into(),
             severity_info: rust_i18n::t!("editor.severity_info").into_owned().into(),
             severity_hint: rust_i18n::t!("editor.severity_hint").into_owned().into(),
+            prefer_zh_completions: matches!(current_locale(), AppLocale::ZhCn),
         },
         cx,
     );

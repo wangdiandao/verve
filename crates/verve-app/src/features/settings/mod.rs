@@ -515,7 +515,7 @@ impl SettingsView {
                     || self.kernel.ext_ctrl_saving
             }
             SettingsCategory::General => self.general.hotkeys_saving,
-            SettingsCategory::Maintenance => self.maintenance.webdav_backing_up,
+            SettingsCategory::Maintenance => self.maintenance.webdav_saving,
         }
     }
 

@@ -34,6 +34,8 @@ pub struct EditorLabels {
     pub severity_info: SharedString,
     /// Diagnostic severity badge for hints (`"Hint"`).
     pub severity_hint: SharedString,
+    /// When `true`, static Mihomo YAML/JS completion descriptions are rendered in Simplified Chinese.
+    pub prefer_zh_completions: bool,
 }
 
 impl Default for EditorLabels {
@@ -52,6 +54,7 @@ impl Default for EditorLabels {
             severity_warning: SharedString::new_static("Warning"),
             severity_info: SharedString::new_static("Info"),
             severity_hint: SharedString::new_static("Hint"),
+            prefer_zh_completions: false,
         }
     }
 }

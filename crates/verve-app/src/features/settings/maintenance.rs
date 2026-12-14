@@ -95,6 +95,7 @@ pub(super) struct MaintenanceSectionState {
     pub(super) local_backup_busy: bool,
     pub(super) webdav_url_error: Option<String>,
     pub(super) webdav_interval_error: Option<String>,
+    pub(super) webdav_saving: bool,
     pub(super) webdav_testing: bool,
     pub(super) webdav_backing_up: bool,
     pub(super) webdav_test_state: WebDavTestState,
@@ -102,6 +103,7 @@ pub(super) struct MaintenanceSectionState {
     pub(super) checking_updates: bool,
     pub(super) update_check_result: Option<UpdateCheckResult>,
     synced_revision: Revision,
+    synced_locale: String,
 }
 
 impl MaintenanceSectionState {
@@ -116,6 +118,7 @@ impl MaintenanceSectionState {
         cx: &mut Context<SettingsView>,
     ) -> &MaintenanceInputs {
         let webdav = &settings.local.webdav;
+        let current_locale = rust_i18n::locale().to_string();
         let interval_val = webdav.auto_sync_interval_mins.unwrap_or(0);
         let interval_str = interval_val.to_string();
 
@@ -242,6 +245,7 @@ impl MaintenanceSectionState {
             ];
 
             self.synced_revision = settings.revision;
+            self.synced_locale = current_locale;
             return self.inputs.insert(MaintenanceInputs {
                 local_backup_passphrase,
                 local_backup_path,
@@ -300,6 +304,62 @@ impl MaintenanceSectionState {
                 cx,
             );
             self.synced_revision = settings.revision;
+        }
+        if current_locale != self.synced_locale {
+            inputs.local_backup_passphrase.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.maintenance.local_backup.passphrase_placeholder")
+                        .into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.local_backup_path.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.maintenance.local_backup.path_placeholder")
+                        .into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.webdav_url.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.maintenance.webdav.url_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.webdav_username.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.maintenance.webdav.username_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.webdav_password.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.maintenance.webdav.password_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.webdav_remote_dir.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.maintenance.webdav.remote_dir_placeholder")
+                        .into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.webdav_passphrase.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.maintenance.webdav.passphrase_placeholder")
+                        .into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            self.synced_locale = current_locale;
         }
         inputs
     }
@@ -732,20 +792,12 @@ impl SettingsView {
                 return true;
             }
             let view_discard = view_weak.clone();
-            let shell_close = shell_guard.clone();
-            shell_guard.open_confirm(
-                ConfirmDialogSpec::new(
-                    rust_i18n::t!("common.unsaved_changes.title").into_owned(),
-                    rust_i18n::t!("common.unsaved_changes.description").into_owned(),
-                    rust_i18n::t!("common.unsaved_changes.discard").into_owned(),
-                    move |window, cx| {
-                        let _ = view_discard.update(cx, |settings, cx| {
-                            settings.discard_webdav_drafts(window, cx);
-                        });
-                        shell_close.close_sheet(window, cx);
-                    },
-                )
-                .destructive(true),
+            shell_guard.confirm_discard_unsaved_sheet_with(
+                move |window, cx| {
+                    let _ = view_discard.update(cx, |settings, cx| {
+                        settings.discard_webdav_drafts(window, cx);
+                    });
+                },
                 window,
                 cx,
             );
@@ -1109,20 +1161,32 @@ impl SettingsView {
 
     /// Validates and persists the WebDAV configuration form into `local.toml`.
     pub fn save_webdav_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.maintenance.webdav_saving {
+            return false;
+        }
         let Some(cfg) = self.collect_webdav_config_from_form(None, window, cx) else {
             return false;
         };
         self.maintenance.clear_dirty();
+        self.maintenance.webdav_saving = true;
         // Confirm only after the configuration was actually persisted.
         let commands = self.commands.clone();
+        let weak = cx.weak_entity();
         window
-            .spawn(cx, async move |_| {
-                match commands.request_update_webdav_settings(cfg).await {
-                    Ok(()) => {
-                        commands.notify_info(rust_i18n::t!("settings.saved_toast").into_owned())
-                    }
-                    Err(err) => commands.notify_core_error(&err),
-                }
+            .spawn(cx, async move |cx| {
+                let res = commands.request_update_webdav_settings(cfg).await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.webdav_saving = false;
+                        match res {
+                            Ok(()) => this
+                                .commands
+                                .notify_info(rust_i18n::t!("settings.saved_toast").into_owned()),
+                            Err(err) => this.commands.notify_core_error(&err),
+                        }
+                        cx.notify();
+                    });
+                });
             })
             .detach();
         cx.notify();
@@ -1656,7 +1720,8 @@ impl SettingsView {
         });
 
         let backup_view = cx.weak_entity();
-        let backup_busy = self.maintenance.webdav_backing_up;
+        let backup_busy =
+            self.maintenance.webdav_backing_up || self.store.read(cx).runtime().webdav_backing_up;
         let backup_btn = Button::tonal(
             "settings-webdav-backup-now",
             rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned(),

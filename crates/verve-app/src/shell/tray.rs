@@ -15,9 +15,9 @@ use verve_core::sys::{
 use verve_core::{DomainKind, ProfilesSlice, ProxiesSlice, RuntimeSlice, TelemetrySlice};
 use verve_ui_kit::format_throughput_bps;
 
-use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
-use crate::features::overview::{
-    LOOPBACK_PROXY_HOST, TerminalShell, format_terminal_proxy_command,
+use crate::bridge::{
+    CommandDispatcher, DomainChanged, LOOPBACK_PROXY_HOST, TerminalShell, UiStore,
+    UiTelemetryLease, format_terminal_proxy_command,
 };
 use crate::shell::os_open::open_path;
 use crate::shell::sheet_host::ConfirmDialogSpec;
@@ -93,13 +93,21 @@ impl TrayController {
         on_quit: Option<QuitCallback>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (initial_runtime, initial_profiles, initial_proxies, initial_locale) = {
+        let (
+            initial_runtime,
+            initial_profiles,
+            initial_proxies,
+            initial_locale,
+            initial_service_mode,
+        ) = {
             let store_ref = store.read(cx);
+            let settings = store_ref.settings();
             (
                 store_ref.runtime().clone(),
                 store_ref.profiles().clone(),
                 store_ref.proxies().clone(),
-                store_ref.settings().syncable.locale.clone(),
+                settings.syncable.locale.clone(),
+                settings.local.service_mode_enabled,
             )
         };
         crate::i18n::apply_locale(&initial_locale);
@@ -109,7 +117,7 @@ impl TrayController {
             proxy_mode: proxy_mode_str(initial_runtime.proxy_mode).to_owned(),
             system_proxy_enabled: initial_runtime.system_proxy_enabled,
             tun_enabled: initial_runtime.tun_enabled,
-            kernel_error: kernel_error(&initial_runtime),
+            kernel_error: kernel_error(&initial_runtime, initial_service_mode),
             labels: tray_labels_for_locale(&initial_locale),
         };
         let initial_dynamic = build_dynamic_menu(
@@ -560,13 +568,15 @@ impl TrayController {
     }
 
     fn sync_from_store(&mut self, cx: &mut Context<Self>) {
-        let (runtime, profiles, proxies, locale) = {
+        let (runtime, profiles, proxies, locale, service_mode_enabled) = {
             let store_ref = self.store.read(cx);
+            let settings = store_ref.settings();
             (
                 store_ref.runtime().clone(),
                 store_ref.profiles().clone(),
                 store_ref.proxies().clone(),
-                store_ref.settings().syncable.locale.clone(),
+                settings.syncable.locale.clone(),
+                settings.local.service_mode_enabled,
             )
         };
 
@@ -577,7 +587,7 @@ impl TrayController {
             proxy_mode: proxy_mode_str(runtime.proxy_mode).to_owned(),
             system_proxy_enabled: runtime.system_proxy_enabled,
             tun_enabled: runtime.tun_enabled,
-            kernel_error: kernel_error(&runtime),
+            kernel_error: kernel_error(&runtime, service_mode_enabled),
             labels: tray_labels_for_locale(&locale),
         };
         self.sync_traffic_lease(&runtime, cx);
@@ -715,9 +725,9 @@ fn build_dynamic_menu(
     }
 }
 
-/// The kernel is down and the runtime reports an error (shown with the error tray icon).
-fn kernel_error(runtime: &RuntimeSlice) -> bool {
-    !runtime.kernel_running && runtime.last_error.is_some()
+/// The kernel is down and the runtime reports an active fault (shown with the error tray icon).
+fn kernel_error(runtime: &RuntimeSlice, service_mode_enabled: bool) -> bool {
+    !runtime.kernel_running && runtime.active_fault(service_mode_enabled).is_some()
 }
 
 /// Active profile ID when it is a remote subscription (the only kind that can be updated).

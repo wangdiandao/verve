@@ -1212,19 +1212,36 @@ impl CommandDispatcher {
         self.bus.shutdown().await
     }
 
-    async fn call_on_tokio<T, F>(&self, fut: F) -> Result<T, CoreError>
+    #[track_caller]
+    fn call_on_tokio<T, F>(
+        &self,
+        fut: F,
+    ) -> impl Future<Output = Result<T, CoreError>> + Send + 'static
     where
         T: Send + 'static,
         F: Future<Output = Result<T, CoreError>> + Send + 'static,
     {
-        self.tokio.spawn(fut).await.map_err(|err| {
-            tracing::error!(
-                is_panic = err.is_panic(),
-                error = %err,
-                "coordinator command task failed"
-            );
-            CoreError::ChannelClosed
-        })?
+        let caller = std::panic::Location::caller();
+        let handle = self.tokio.spawn(fut);
+        async move {
+            let result = handle.await.map_err(|err| {
+                tracing::error!(
+                    caller = %caller,
+                    is_panic = err.is_panic(),
+                    error = %err,
+                    "coordinator command task failed"
+                );
+                CoreError::ChannelClosed
+            })?;
+            if let Err(ref err) = result {
+                tracing::warn!(
+                    caller = %caller,
+                    error = %err,
+                    "coordinator request failed"
+                );
+            }
+            result
+        }
     }
 
     fn spawn_unit<F>(&self, label: &'static str, fut: F)

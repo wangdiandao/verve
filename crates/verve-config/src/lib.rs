@@ -38,6 +38,6 @@ pub use syncable::{
     ExternalControllerConfig, GENERATED_CONTROLLER_SECRET_LEN, HotkeysConfig,
     MAX_DELAY_TEST_TIMEOUT_MS, MAX_LOG_RETENTION_DAYS, MAX_SYSPROXY_GUARD_INTERVAL_SECS,
     MIN_DELAY_TEST_TIMEOUT_MS, MIN_EXTERNAL_CONTROLLER_SECRET_LEN,
-    MIN_SYSPROXY_GUARD_INTERVAL_SECS, ProfileEntry, ProfileSource, SyncableConfig, TunConfig,
-    generate_controller_secret, normalize_hotkey_shortcut, normalize_locale,
+    MIN_SYSPROXY_GUARD_INTERVAL_SECS, MIN_TUN_MTU, ProfileEntry, ProfileSource, SyncableConfig,
+    TunConfig, generate_controller_secret, normalize_hotkey_shortcut, normalize_locale,
 };

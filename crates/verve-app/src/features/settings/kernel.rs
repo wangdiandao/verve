@@ -14,8 +14,10 @@ use gpui_material::{
     SemanticTone, Switch, Text, TextAreaState, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::config::{DnsConfig, ExternalControllerConfig};
-use verve_core::{MihomoBinaryResolution, Revision, SettingsSlice};
+use verve_core::config::{
+    DnsConfig, ExternalControllerConfig, MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS,
+};
+use verve_core::{KernelTransitionState, MihomoBinaryResolution, Revision, SettingsSlice};
 use verve_ui_kit::{
     EditorialHeader, ModeButtonGroup, ModeOption, TonalPill, TonalPillTone, editorial_collapsible,
     theme_tokens,
@@ -124,6 +126,7 @@ pub(super) struct KernelSectionState {
     pub(super) ext_ctrl_error: Option<String>,
     pub(super) ext_ctrl_saving: bool,
     synced_revision: Revision,
+    synced_locale: String,
 }
 
 impl KernelSectionState {
@@ -150,6 +153,7 @@ impl KernelSectionState {
         cx: &mut Context<SettingsView>,
     ) -> &KernelInputs {
         let syncable = &settings.syncable;
+        let current_locale = rust_i18n::locale().to_string();
         let local_bin_str = settings
             .local
             .mihomo_binary_path
@@ -174,7 +178,10 @@ impl KernelSectionState {
             });
             let delay_test_timeout_ms = cx.new(|cx| {
                 NumberInputState::new(window, cx)
-                    .bounds(500.0, 30000.0)
+                    .bounds(
+                        MIN_DELAY_TEST_TIMEOUT_MS as f64,
+                        MAX_DELAY_TEST_TIMEOUT_MS as f64,
+                    )
                     .step(100.0)
                     .precision(0)
                     .default_value(syncable.default_delay_test_timeout_ms as f64, window, cx)
@@ -350,6 +357,7 @@ impl KernelSectionState {
             self.ext_ctrl_cors_private_draft =
                 syncable.external_controller.cors_allow_private_network;
             self.synced_revision = settings.revision;
+            self.synced_locale = current_locale;
             return self.inputs.insert(KernelInputs {
                 mihomo_binary_path,
                 delay_test_url,
@@ -469,6 +477,95 @@ impl KernelSectionState {
                 cx,
             );
             self.synced_revision = settings.revision;
+        }
+        if current_locale != self.synced_locale {
+            inputs.mihomo_binary_path.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.kernel.binary_path_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.delay_test_url.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.kernel.delay_url_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.dns_fake_ip_range.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.dns.fake_ip_range_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.dns_fake_ip_filter.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.dns.fake_ip_filter_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.dns_default_nameserver.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.dns.default_ns_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.dns_nameserver.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.dns.nameserver_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.dns_direct_nameserver.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.dns.direct_ns_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.dns_fallback.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.dns.fallback_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.dns_hosts.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.dns.hosts_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.ext_ctrl_listen_addr.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.external_controller.listen_addr_placeholder")
+                        .into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.ext_ctrl_secret.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.external_controller.secret_placeholder").into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            inputs.ext_ctrl_cors_origins.update(cx, |state, cx| {
+                state.set_placeholder(
+                    rust_i18n::t!("settings.external_controller.cors_origins_placeholder")
+                        .into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            self.synced_locale = current_locale;
         }
         inputs
     }
@@ -2073,7 +2170,8 @@ impl SettingsView {
         let tokens = theme_tokens(cx);
         let runtime = self.store.read(cx).runtime().clone();
         let kernel_running = runtime.kernel_running;
-        let lifecycle_busy = self.kernel.is_kernel_lifecycle_busy();
+        let lifecycle_busy =
+            self.kernel.is_kernel_lifecycle_busy() || runtime.kernel_transition.is_busy();
 
         let geo_view = cx.weak_entity();
         let geo_busy = self.kernel.geodata_updating;
@@ -2084,7 +2182,7 @@ impl SettingsView {
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CLOUD_DOWNLOAD))
         .loading(geo_busy)
-        .disabled(!kernel_running)
+        .disabled(!kernel_running || lifecycle_busy)
         .on_activate(move |window, cx| {
             let _ = geo_view.update(cx, |this, cx| {
                 this.trigger_update_geodata(window, cx);
@@ -2105,7 +2203,11 @@ impl SettingsView {
         });
 
         let power_view = cx.weak_entity();
-        let power_busy = self.kernel.kernel_power_busy;
+        let power_busy = self.kernel.kernel_power_busy
+            || matches!(
+                runtime.kernel_transition,
+                KernelTransitionState::Starting | KernelTransitionState::Stopping
+            );
         let power_label = if kernel_running {
             rust_i18n::t!("settings.kernel.stop_kernel").into_owned()
         } else {
@@ -2132,7 +2234,8 @@ impl SettingsView {
         });
 
         let restart_view = cx.weak_entity();
-        let restart_busy = self.kernel.kernel_restarting;
+        let restart_busy = self.kernel.kernel_restarting
+            || matches!(runtime.kernel_transition, KernelTransitionState::Restarting);
         let restart_btn = Button::tonal(
             "settings-kernel-restart",
             rust_i18n::t!("settings.kernel.restart_kernel").into_owned(),

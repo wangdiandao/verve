@@ -576,13 +576,32 @@ impl MihomoCompletionProvider {
         Self { language }
     }
 
-    /// Computes context-aware, prefix-filtered completion items for `text` at byte `offset`.
+    /// Computes context-aware, prefix-filtered completion items for `text` at byte `offset`
+    /// using default English descriptions.
     pub fn complete_at(&self, text: &Rope, offset: usize) -> Vec<CompletionItem> {
+        self.complete_at_localized(text, offset, false)
+    }
+
+    /// Computes context-aware, prefix-filtered completion items with localized descriptions.
+    pub fn complete_at_localized(
+        &self,
+        text: &Rope,
+        offset: usize,
+        prefer_zh: bool,
+    ) -> Vec<CompletionItem> {
         let offset = text.clip_offset(offset.min(text.len()), Bias::Left);
-        match self.language {
+        let mut items = match self.language {
             EditorLanguage::Yaml => complete_yaml(text, offset),
             EditorLanguage::JavaScript => complete_javascript(text, offset),
+        };
+        if prefer_zh {
+            for item in &mut items {
+                if let Some(zh) = zh_completion_detail(&item.label) {
+                    item.detail = Some(zh.to_owned());
+                }
+            }
         }
+        items
     }
 }
 
@@ -593,9 +612,10 @@ impl CompletionProvider for MihomoCompletionProvider {
         offset: usize,
         _trigger: CompletionContext,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let items = self.complete_at(text, offset);
+        let prefer_zh = crate::labels::editor_labels(cx).prefer_zh_completions;
+        let items = self.complete_at_localized(text, offset, prefer_zh);
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
 
@@ -816,6 +836,88 @@ fn make_completion_item(
     }
 }
 
+fn zh_completion_detail(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "mixed-port" => "HTTP/SOCKS5 混合入站端口",
+        "allow-lan" => "允许局域网设备连接入站端口",
+        "mode" => "全局代理模式（rule | global | direct）",
+        "log-level" => "内核日志级别（silent | error | warning | info | debug）",
+        "ipv6" => "启用 IPv6 入站与出站支持",
+        "unified-delay" => "测速时消除握手开销差异",
+        "tcp-concurrent" => "对解析出的多个 IP 并发建立 TCP 连接",
+        "find-process-mode" => "进程匹配模式（always | strict | off）",
+        "dns" => "Mihomo 内置 DNS 服务配置",
+        "tun" => "TUN 虚拟网卡配置",
+        "proxies" => "出站代理节点定义列表",
+        "proxy-groups" => "代理策略组定义列表",
+        "proxy-providers" => "外部代理节点集合",
+        "rules" => "流量分流规则列表",
+        "rule-providers" => "外部规则集合",
+        "hosts" => "静态域名解析映射表",
+        "profile" => "持久化选节点与 Fake-IP 缓存设置",
+        "sniffer" => "TLS/HTTP/QUIC 域名嗅探设置",
+        "geodata-mode" => "使用 GeoSite/GeoIP .dat 数据库格式",
+        "prepend-rules" => "前置追加到配置开头的规则",
+        "append-rules" => "后置追加到配置末尾的规则",
+        "prepend-proxies" => "前置追加的代理节点",
+        "append-proxies" => "后置追加的代理节点",
+        "prepend-proxy-groups" => "前置追加的策略组",
+        "append-proxy-groups" => "后置追加的策略组",
+        "enable" => "是否启用此功能块",
+        "listen" => "DNS 服务监听地址与端口",
+        "enhanced-mode" => "DNS 增强模式（fake-ip | redir-host）",
+        "fake-ip-range" => "Fake-IP 分配网段",
+        "fake-ip-filter" => "跳过 Fake-IP 返回真实 IP 的域名列表",
+        "default-nameserver" => "用于解析加密上游 DNS 域名的引导 DNS",
+        "nameserver" => "默认上游 DNS 服务器列表",
+        "fallback" => "用于防污染回退的备用 DNS 服务器列表",
+        "direct-nameserver" => "直连出站域名专用 DNS 列表",
+        "use-hosts" => "DNS 解析时读取 hosts 静态映射",
+        "use-system-hosts" => "DNS 解析时读取系统 hosts 文件",
+        "respect-rules" => "上游 DNS 查询遵循分流规则",
+        "stack" => "TUN 网络协议栈（system | gvisor | mixed）",
+        "auto-route" => "自动配置系统路由表接管流量",
+        "strict-route" => "强制严格路由策略防止流量泄漏",
+        "auto-detect-interface" => "自动绑定默认出站物理网卡",
+        "dns-hijack" => "劫持经由 TUN 的 DNS 请求",
+        "mtu" => "TUN 虚拟网卡最大传输单元",
+        "route-exclude-address" => "排除出 TUN 接管的 CIDR 网段",
+        "name" => "策略组名称",
+        "type" => "策略组类型（select | url-test | fallback | load-balance）",
+        "use" => "引用的外部 proxy-providers 名称",
+        "url" => "健康检查测速 URL",
+        "interval" => "健康检查间隔（秒）",
+        "tolerance" => "自动测速切换延迟容差（毫秒）",
+        "lazy" => "仅在策略组被使用时才触发测速",
+        "DOMAIN," => "精确域名匹配规则",
+        "DOMAIN-SUFFIX," => "域名后缀匹配规则",
+        "DOMAIN-KEYWORD," => "域名关键词匹配规则",
+        "IP-CIDR," => "IPv4 CIDR 网段匹配规则",
+        "IP-CIDR6," => "IPv6 CIDR 网段匹配规则",
+        "GEOIP," => "按 GeoIP 国家/地区代码匹配",
+        "GEOSITE," => "按 GeoSite 域名分类集合匹配",
+        "RULE-SET," => "引用外部 rule-providers 规则集",
+        "PROCESS-NAME," => "按客户端进程名匹配",
+        "MATCH," => "兜底默认规则（位于列表末尾）",
+        "function main(config, profileName)" => "Verve JavaScript 覆写入口函数",
+        "config.rules" => "Mihomo 分流规则数组",
+        "config.proxies" => "Mihomo 出站节点数组",
+        "config['proxy-groups']" => "Mihomo 策略组数组",
+        "config.dns" => "Mihomo DNS 配置对象",
+        "config.tun" => "Mihomo TUN 配置对象",
+        "config['mixed-port']" => "HTTP/SOCKS5 混合入站端口",
+        "console.log" => "输出普通信息到 Verve 脚本日志",
+        "console.info" => "输出信息日志到脚本日志",
+        "console.warn" => "输出警告信息到脚本日志",
+        "console.error" => "输出错误信息到脚本日志",
+        "Array.isArray" => "判断值是否为数组",
+        "unshift" => "向数组头部插入元素",
+        "push" => "向数组尾部追加元素",
+        "filter" => "按条件过滤数组元素",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,5 +1017,36 @@ mod tests {
         assert!(items.iter().any(|item| item.label == "config.rules"));
         // Mid-character byte offset inside '🚀' must clip safely.
         let _ = js_provider.complete_at(&js_rope, 10);
+    }
+
+    #[test]
+    fn localized_completions_translate_yaml_and_js_details_for_chinese_locale() {
+        let yaml_provider = MihomoCompletionProvider::new(EditorLanguage::Yaml);
+        let yaml_rope = Rope::from_str("mix");
+        let en_items = yaml_provider.complete_at_localized(&yaml_rope, yaml_rope.len(), false);
+        let zh_items = yaml_provider.complete_at_localized(&yaml_rope, yaml_rope.len(), true);
+        let en_detail = en_items
+            .iter()
+            .find(|item| item.label == "mixed-port")
+            .and_then(|item| item.detail.as_deref())
+            .unwrap_or_default();
+        let zh_detail = zh_items
+            .iter()
+            .find(|item| item.label == "mixed-port")
+            .and_then(|item| item.detail.as_deref())
+            .unwrap_or_default();
+        assert!(en_detail.contains("HTTP"));
+        assert!(zh_detail.contains("端口"));
+        assert_ne!(en_detail, zh_detail);
+
+        let js_provider = MihomoCompletionProvider::new(EditorLanguage::JavaScript);
+        let js_rope = Rope::from_str("console.");
+        let zh_js = js_provider.complete_at_localized(&js_rope, js_rope.len(), true);
+        let zh_log = zh_js
+            .iter()
+            .find(|item| item.label == "console.log")
+            .and_then(|item| item.detail.as_deref())
+            .unwrap_or_default();
+        assert!(zh_log.contains("日志"));
     }
 }

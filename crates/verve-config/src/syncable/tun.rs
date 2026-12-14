@@ -5,7 +5,7 @@ use crate::ConfigError;
 use super::clean_string_list;
 
 /// Minimum permitted IPv6/TUN interface MTU.
-const MIN_TUN_MTU: u16 = 1280;
+pub const MIN_TUN_MTU: u16 = 1280;
 
 /// Default virtual TUN interface MTU (`1500` avoids fragmentation on PPPoE/VPN/Wintun links).
 pub const DEFAULT_TUN_MTU: u16 = 1500;

@@ -31,8 +31,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::config::LocalMachineConfig;
 use verve_core::kernel::ProxyMode;
 use verve_core::{
-    DomainKind, GeoDataState, KernelRecoveryState, RuntimeSlice, ServiceControlAction,
-    ServiceStatus, SettingsSlice,
+    DomainKind, GeoDataState, KernelRecoveryState, RecoveryAction, RuntimeFault, RuntimeFaultCode,
+    RuntimeSlice, ServiceControlAction, SettingsSlice,
 };
 use verve_ui_kit::{
     AppearanceMode, ContrastLevel, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState,
@@ -41,12 +41,11 @@ use verve_ui_kit::{
 };
 
 use crate::bridge::{
-    CommandDispatcher, DomainChanged, ToastNotification, UiStore, coalesce_toast_backlog,
+    CommandDispatcher, DomainChanged, LOOPBACK_PROXY_HOST, TerminalShell, ToastNotification,
+    UiStore, coalesce_toast_backlog, format_terminal_proxy_command,
 };
 use crate::features::activity::ActivityView;
-use crate::features::overview::{
-    LOOPBACK_PROXY_HOST, OverviewView, TerminalShell, format_terminal_proxy_command,
-};
+use crate::features::overview::OverviewView;
 use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
 use crate::features::settings::{SettingsCategory, SettingsView};
@@ -276,7 +275,7 @@ pub struct AppShell {
     nav_tab_focus: [FocusHandle; 5],
     nav_transition_direction: i8,
     nav_transition_seq: u64,
-    dismissed_alert_key: Option<String>,
+    dismissed_alert_fault: Option<RuntimeFault>,
     alert_action_busy: bool,
     kernel_action_busy: bool,
     sheet_host: Entity<SideSheetHost>,
@@ -359,9 +358,9 @@ impl AppShell {
                         let s = store.read(cx);
                         (s.runtime().clone(), s.settings().local.service_mode_enabled)
                     };
-                    let current_key = runtime_alert_key_for_mode(&runtime, service_mode);
-                    if this.dismissed_alert_key != current_key {
-                        this.dismissed_alert_key = None;
+                    let current_fault = runtime.active_fault(service_mode);
+                    if this.dismissed_alert_fault != current_fault {
+                        this.dismissed_alert_fault = None;
                     }
                     this.maybe_auto_prompt_update(window, cx);
                     cx.notify();
@@ -371,10 +370,9 @@ impl AppShell {
                         let s = store.read(cx);
                         (s.runtime().clone(), s.settings().clone())
                     };
-                    let current_key =
-                        runtime_alert_key_for_mode(&runtime, settings.local.service_mode_enabled);
-                    if this.dismissed_alert_key != current_key {
-                        this.dismissed_alert_key = None;
+                    let current_fault = runtime.active_fault(settings.local.service_mode_enabled);
+                    if this.dismissed_alert_fault != current_fault {
+                        this.dismissed_alert_fault = None;
                     }
                     let contrast = gpui_material::current_contrast(cx);
                     apply_theme(
@@ -442,7 +440,7 @@ impl AppShell {
             nav_tab_focus,
             nav_transition_direction: 0,
             nav_transition_seq: 0,
-            dismissed_alert_key: None,
+            dismissed_alert_fault: None,
             alert_action_busy: false,
             kernel_action_busy: false,
             sheet_host,
@@ -643,28 +641,26 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Returns the currently visible runtime alert message (when `last_error`,
-    /// `service_needs_repair`, or an unreachable service in Service Mode is active and has not
-    /// been dismissed for this state).
+    /// Returns the currently visible runtime alert message (when an active [`RuntimeFault`] is
+    /// present and has not been dismissed for this fault state).
     #[must_use]
     pub fn active_runtime_alert_message(&self, cx: &App) -> Option<String> {
         let store = self.store.read(cx);
-        let runtime = store.runtime();
-        let service_mode = store.settings().local.service_mode_enabled;
-        let key = runtime_alert_key_for_mode(runtime, service_mode)?;
-        if self.dismissed_alert_key.as_deref() == Some(key.as_str()) {
+        let fault = store
+            .runtime()
+            .active_fault(store.settings().local.service_mode_enabled)?;
+        if self.dismissed_alert_fault.as_ref() == Some(&fault) {
             return None;
         }
-        resolve_runtime_alert_message_for_mode(runtime, service_mode)
+        Some(crate::i18n::localize_runtime_fault(&fault))
     }
 
-    /// Dismisses the currently displayed runtime alert banner until a new error or repair state arrives.
+    /// Dismisses the currently displayed runtime alert banner until a new fault state arrives.
     pub fn dismiss_runtime_alert(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        self.dismissed_alert_key = runtime_alert_key_for_mode(
-            store.runtime(),
-            store.settings().local.service_mode_enabled,
-        );
+        self.dismissed_alert_fault = store
+            .runtime()
+            .active_fault(store.settings().local.service_mode_enabled);
         cx.notify();
     }
 
@@ -1117,8 +1113,13 @@ impl AppShell {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (resolved_health_state, resolved_health_label) = resolve_health_indicator(runtime);
-        let is_busy = self.kernel_action_busy || self.alert_action_busy;
+        let service_mode_enabled = self.store.read(cx).settings().local.service_mode_enabled;
+        let (resolved_health_state, resolved_health_label) =
+            resolve_health_indicator_for_mode(runtime, service_mode_enabled);
+        let is_busy = self.kernel_action_busy
+            || self.alert_action_busy
+            || runtime.kernel_transition.is_busy()
+            || runtime.service_busy.is_some();
         let health_state = if is_busy {
             KernelHealthState::Starting
         } else {
@@ -1247,7 +1248,10 @@ impl AppShell {
         } else {
             Some(rust_i18n::t!("shell.health.click_to_start").into_owned())
         };
-        let split_tooltip = match (resolve_health_tooltip(runtime), action_hint) {
+        let split_tooltip = match (
+            resolve_health_tooltip_for_mode(runtime, service_mode_enabled),
+            action_hint,
+        ) {
             (Some(detail), Some(hint)) => Some(format!("{detail}\n{hint}")),
             (Some(detail), None) => Some(detail),
             (None, Some(hint)) => Some(hint),
@@ -1354,86 +1358,35 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let service_mode_enabled = self.store.read(cx).settings().local.service_mode_enabled;
-        let key = runtime_alert_key_for_mode(runtime, service_mode_enabled)?;
-        if self.dismissed_alert_key.as_deref() == Some(key.as_str()) {
+        let fault = runtime.active_fault(service_mode_enabled)?;
+        if self.dismissed_alert_fault.as_ref() == Some(&fault) {
             return None;
         }
-        let message = resolve_runtime_alert_message_for_mode(runtime, service_mode_enabled)?;
-
-        let service_unavailable =
-            service_unavailable_in_service_mode(runtime, service_mode_enabled);
-        let needs_service_recovery = runtime.service_needs_repair || service_unavailable;
-        let title = if runtime.service_needs_repair {
-            rust_i18n::t!("shell.runtime_alert.service_repair_title").into_owned()
-        } else if service_unavailable {
-            rust_i18n::t!("shell.runtime_alert.service_unavailable_title").into_owned()
-        } else if matches!(
-            runtime.kernel_recovery,
-            KernelRecoveryState::Restarting { .. }
-        ) {
-            rust_i18n::t!("shell.runtime_alert.kernel_restarting_title").into_owned()
-        } else {
-            rust_i18n::t!("shell.runtime_alert.kernel_error_title").into_owned()
-        };
-        let icon = if needs_service_recovery {
+        let message = crate::i18n::localize_runtime_fault(&fault);
+        let title = crate::i18n::localize_runtime_fault_title(&fault);
+        let is_service_fault = matches!(
+            fault.code,
+            RuntimeFaultCode::ServiceNeedsRepair { .. }
+                | RuntimeFaultCode::ServiceUnavailable { .. }
+        );
+        let icon = if is_service_fault {
             symbol_icon(Symbol::BUILD)
         } else {
             symbol_icon(Symbol::ERROR)
         };
+        let action_busy = self.alert_action_busy
+            || runtime.kernel_transition.is_busy()
+            || runtime.service_busy.is_some();
 
-        let primary_weak = cx.weak_entity();
-        let primary_btn = if needs_service_recovery {
-            Button::filled(
-                "shell-alert-repair-service",
-                rust_i18n::t!("shell.runtime_alert.repair_service").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .tone(SemanticTone::Danger)
-            .leading_icon(symbol_icon(Symbol::BUILD))
-            .loading(self.alert_action_busy)
-            .on_activate(move |window, cx| {
-                let _ = primary_weak.update(cx, |shell, cx| {
-                    shell.trigger_alert_repair_service(window, cx);
-                });
-            })
+        let primary_action = fault.primary_action.unwrap_or(if is_service_fault {
+            RecoveryAction::RepairService
         } else {
-            Button::filled(
-                "shell-alert-restart-kernel",
-                rust_i18n::t!("shell.runtime_alert.restart_kernel").into_owned(),
-            )
-            .size(ControlSize::Small)
-            .tone(SemanticTone::Danger)
-            .leading_icon(symbol_icon(Symbol::RESTART_ALT))
-            .loading(self.alert_action_busy)
-            .on_activate(move |window, cx| {
-                let _ = primary_weak.update(cx, |shell, cx| {
-                    shell.trigger_alert_restart_kernel(window, cx);
-                });
-            })
-        };
-
-        let settings_weak = cx.weak_entity();
-        let target_category = if needs_service_recovery {
-            SettingsCategory::Network
-        } else {
-            SettingsCategory::Kernel
-        };
-        let settings_btn = Button::text(
-            "shell-alert-open-settings",
-            if needs_service_recovery {
-                rust_i18n::t!("shell.runtime_alert.open_service_settings").into_owned()
-            } else {
-                rust_i18n::t!("shell.runtime_alert.open_kernel_settings").into_owned()
-            },
-        )
-        .size(ControlSize::Small)
-        .tone(SemanticTone::Danger)
-        .disabled(self.alert_action_busy)
-        .on_activate(move |window, cx| {
-            let _ = settings_weak.update(cx, |shell, cx| {
-                shell.navigate_to_settings_category(target_category, window, cx);
-            });
+            RecoveryAction::RestartKernel
         });
+        let primary_btn = self.build_recovery_action_button(primary_action, true, action_busy, cx);
+        let secondary_btn = fault
+            .secondary_action
+            .map(|action| self.build_recovery_action_button(action, false, action_busy, cx));
 
         let dismiss_weak = cx.weak_entity();
         let banner = Banner::new("shell-runtime-alert-banner", message)
@@ -1457,7 +1410,7 @@ impl AppShell {
                     .items_center()
                     .gap(px(8.0))
                     .child(primary_btn)
-                    .child(settings_btn),
+                    .children(secondary_btn),
             )
             .dismiss_label(rust_i18n::t!("shell.runtime_alert.dismiss").into_owned())
             .on_dismiss(move |_, cx| {
@@ -1477,6 +1430,78 @@ impl AppShell {
                 .child(banner)
                 .into_any_element(),
         )
+    }
+
+    fn build_recovery_action_button(
+        &self,
+        action: RecoveryAction,
+        primary: bool,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let label = crate::i18n::localize_recovery_action(action);
+        let id = match action {
+            RecoveryAction::RepairService => "shell-alert-repair-service",
+            RecoveryAction::RestartKernel => "shell-alert-restart-kernel",
+            RecoveryAction::StartKernel => "shell-alert-start-kernel",
+            RecoveryAction::OpenServiceSettings
+            | RecoveryAction::OpenKernelSettings
+            | RecoveryAction::OpenNetworkSettings => "shell-alert-open-settings",
+            RecoveryAction::OpenProfiles => "shell-alert-open-profiles",
+        };
+        let mut btn = if primary {
+            Button::filled(id, label)
+        } else {
+            Button::text(id, label)
+        }
+        .size(ControlSize::Small)
+        .tone(SemanticTone::Danger);
+
+        match action {
+            RecoveryAction::RepairService => {
+                btn = btn.leading_icon(symbol_icon(Symbol::BUILD)).loading(busy);
+            }
+            RecoveryAction::RestartKernel => {
+                btn = btn
+                    .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+                    .loading(busy);
+            }
+            RecoveryAction::StartKernel => {
+                btn = btn
+                    .leading_icon(symbol_icon(Symbol::PLAY_ARROW))
+                    .loading(busy);
+            }
+            RecoveryAction::OpenServiceSettings
+            | RecoveryAction::OpenKernelSettings
+            | RecoveryAction::OpenNetworkSettings
+            | RecoveryAction::OpenProfiles => {
+                btn = btn.disabled(busy);
+            }
+        }
+
+        let weak = cx.weak_entity();
+        btn.on_activate(move |window, cx| {
+            let _ = weak.update(cx, |shell, cx| match action {
+                RecoveryAction::RepairService => {
+                    shell.trigger_alert_repair_service(window, cx);
+                }
+                RecoveryAction::RestartKernel => {
+                    shell.trigger_alert_restart_kernel(window, cx);
+                }
+                RecoveryAction::StartKernel => {
+                    shell.trigger_topbar_kernel_action(TopbarKernelAction::Start, window, cx);
+                }
+                RecoveryAction::OpenServiceSettings | RecoveryAction::OpenNetworkSettings => {
+                    shell.navigate_to_settings_category(SettingsCategory::Network, window, cx);
+                }
+                RecoveryAction::OpenKernelSettings => {
+                    shell.navigate_to_settings_category(SettingsCategory::Kernel, window, cx);
+                }
+                RecoveryAction::OpenProfiles => {
+                    shell.navigate(RouteId::Profiles, window, cx);
+                }
+            });
+        })
     }
 
     fn render_command_palette(
@@ -1802,44 +1827,32 @@ pub fn service_unavailable_in_service_mode(
     runtime: &RuntimeSlice,
     service_mode_enabled: bool,
 ) -> bool {
-    service_mode_enabled
-        && !runtime.kernel_running
-        && matches!(runtime.service_status, ServiceStatus::Unavailable { .. })
-        && matches!(
-            runtime.service_error_kind,
-            Some(verve_core::ServiceErrorKind::Unreachable | verve_core::ServiceErrorKind::Timeout)
-        )
-}
-
-fn runtime_alert_key_for_mode(
-    runtime: &RuntimeSlice,
-    service_mode_enabled: bool,
-) -> Option<String> {
-    let err = runtime
-        .last_error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let service_unavailable = service_unavailable_in_service_mode(runtime, service_mode_enabled);
-    if err.is_none() && !runtime.service_needs_repair && !service_unavailable {
-        return None;
-    }
-    Some(format!(
-        "{}|{}|{}",
-        runtime.service_needs_repair,
-        service_unavailable,
-        err.unwrap_or("")
-    ))
+    runtime.is_service_unavailable_in_service_mode(service_mode_enabled)
 }
 
 /// Resolves the top-bar kernel health indicator state and label, including automatic crash
-/// recovery and the first-start geo database download.
+/// recovery, backend lifecycle transitions, and the first-start geo database download.
 #[must_use]
 pub fn resolve_health_indicator(runtime: &RuntimeSlice) -> (KernelHealthState, String) {
+    resolve_health_indicator_for_mode(runtime, false)
+}
+
+/// Resolves the top-bar kernel health indicator state and label with full Service Mode awareness.
+#[must_use]
+pub fn resolve_health_indicator_for_mode(
+    runtime: &RuntimeSlice,
+    service_mode_enabled: bool,
+) -> (KernelHealthState, String) {
     if runtime.kernel_running {
         return (
             KernelHealthState::Running,
             rust_i18n::t!("shell.health.running").into_owned(),
+        );
+    }
+    if runtime.kernel_transition.is_busy() {
+        return (
+            KernelHealthState::Starting,
+            rust_i18n::t!("shell.health.starting").into_owned(),
         );
     }
     if let KernelRecoveryState::Restarting {
@@ -1864,23 +1877,22 @@ pub fn resolve_health_indicator(runtime: &RuntimeSlice) -> (KernelHealthState, S
             rust_i18n::t!("shell.health.geo_downloading", percent = percent).into_owned(),
         );
     }
-    if runtime.service_needs_repair {
-        return (
-            KernelHealthState::Fault,
-            rust_i18n::t!("shell.health.repair_needed").into_owned(),
-        );
-    }
-    if runtime.last_error.is_some() {
-        return (
-            KernelHealthState::Fault,
-            rust_i18n::t!("shell.health.fault").into_owned(),
-        );
-    }
-    if matches!(runtime.geo_data, GeoDataState::Failed { .. }) {
-        return (
-            KernelHealthState::Fault,
-            rust_i18n::t!("shell.health.geo_failed").into_owned(),
-        );
+    if let Some(fault) = runtime.active_fault(service_mode_enabled) {
+        return match fault.code {
+            RuntimeFaultCode::ServiceNeedsRepair { .. }
+            | RuntimeFaultCode::ServiceUnavailable { .. } => (
+                KernelHealthState::Fault,
+                rust_i18n::t!("shell.health.repair_needed").into_owned(),
+            ),
+            RuntimeFaultCode::GeoDataFailed => (
+                KernelHealthState::Fault,
+                rust_i18n::t!("shell.health.geo_failed").into_owned(),
+            ),
+            _ => (
+                KernelHealthState::Fault,
+                rust_i18n::t!("shell.health.fault").into_owned(),
+            ),
+        };
     }
     (
         KernelHealthState::Stopped,
@@ -1888,52 +1900,37 @@ pub fn resolve_health_indicator(runtime: &RuntimeSlice) -> (KernelHealthState, S
     )
 }
 
-/// Resolves the human-readable alert message for [`RuntimeSlice::last_error`],
-/// [`RuntimeSlice::service_needs_repair`], or an unreachable service in Service Mode.
+/// Resolves the human-readable alert message for the highest-priority active [`RuntimeFault`].
 #[must_use]
 pub fn resolve_runtime_alert_message_for_mode(
     runtime: &RuntimeSlice,
     service_mode_enabled: bool,
 ) -> Option<String> {
-    if !runtime.service_needs_repair
-        && service_unavailable_in_service_mode(runtime, service_mode_enabled)
-    {
-        return Some(rust_i18n::t!("shell.runtime_alert.service_unavailable_message").into_owned());
-    }
-    resolve_runtime_alert_message(runtime)
+    runtime
+        .active_fault(service_mode_enabled)
+        .map(|fault| crate::i18n::localize_runtime_fault(&fault))
 }
 
-/// Resolves the human-readable alert message for [`RuntimeSlice::last_error`] or
-/// [`RuntimeSlice::service_needs_repair`].
+/// Resolves the human-readable alert message for [`RuntimeSlice::active_fault`] in Direct Mode.
 #[must_use]
 pub fn resolve_runtime_alert_message(runtime: &RuntimeSlice) -> Option<String> {
-    let err = runtime
-        .last_error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if runtime.service_needs_repair {
-        if runtime.service_error_kind == Some(verve_core::ServiceErrorKind::Unauthorized) {
-            return Some(rust_i18n::t!("settings.service.repair_reason_auth").into_owned());
-        }
-        if let Some(err) = err {
-            return Some(crate::i18n::localize_runtime_error_message(err));
-        }
-        if let ServiceStatus::Unavailable { reason: Some(msg) } = &runtime.service_status {
-            let trimmed = msg.trim();
-            if !trimmed.is_empty() {
-                return Some(crate::i18n::localize_runtime_error_message(trimmed));
-            }
-        }
-        return Some(rust_i18n::t!("shell.runtime_alert.service_repair_fallback").into_owned());
-    }
-    err.map(crate::i18n::localize_runtime_error_message)
+    resolve_runtime_alert_message_for_mode(runtime, false)
 }
 
 /// Resolves the tooltip text attached to the top-bar kernel status split button, including any
-/// active runtime error, geo-data failure, previous-revision fallback notice, or kernel version.
+/// active runtime fault, previous-revision fallback notice, or kernel version.
 #[must_use]
 pub fn resolve_health_tooltip(runtime: &RuntimeSlice) -> Option<String> {
+    resolve_health_tooltip_for_mode(runtime, false)
+}
+
+/// Resolves the tooltip text attached to the top-bar kernel status split button with Service Mode
+/// awareness.
+#[must_use]
+pub fn resolve_health_tooltip_for_mode(
+    runtime: &RuntimeSlice,
+    service_mode_enabled: bool,
+) -> Option<String> {
     let geo_failure = match &runtime.geo_data {
         GeoDataState::Failed { message } if !runtime.kernel_running => Some(message.clone()),
         _ => None,
@@ -1946,7 +1943,8 @@ pub fn resolve_health_tooltip(runtime: &RuntimeSlice) -> Option<String> {
         .map(|reason| {
             rust_i18n::t!("shell.health.previous_revision_tooltip", reason = reason).into_owned()
         });
-    let primary = resolve_runtime_alert_message(runtime).or(geo_failure);
+    let primary =
+        resolve_runtime_alert_message_for_mode(runtime, service_mode_enabled).or(geo_failure);
     match (primary, previous_revision) {
         (Some(msg), Some(prev)) => Some(format!("{msg}\n{prev}")),
         (Some(msg), None) => Some(msg),

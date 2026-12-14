@@ -12,10 +12,10 @@ use verve_ui_kit::{
 
 use crate::shell::nav::{symbol_icon, symbol_icon_state};
 
-use super::terminal_proxy::{
+use super::{OverviewSnapshot, OverviewView};
+use crate::bridge::terminal_proxy::{
     LOOPBACK_PROXY_HOST, TerminalShell, format_terminal_proxy_command, resolve_terminal_proxy_host,
 };
-use super::{OverviewSnapshot, OverviewView};
 
 const COMPACT_TERMINAL_LABEL_BREAKPOINT_PX: f32 = 820.0;
 
@@ -95,9 +95,10 @@ impl OverviewView {
             });
 
         let tun_requires_kernel = !runtime.kernel_running && !runtime.tun_enabled;
-        let tun_disabled = self.tun_toggling || tun_requires_kernel;
+        let tun_busy = self.tun_toggling || runtime.tun_verifying;
+        let tun_disabled = tun_busy || tun_requires_kernel;
         let tun_label = rust_i18n::t!("overview.tun.title").into_owned();
-        let tun_status = if self.tun_toggling {
+        let tun_status = if tun_busy {
             rust_i18n::t!("overview.toggle_switching").into_owned()
         } else if runtime.tun_enabled {
             format_tun_stack_badge(&settings.syncable.tun.stack)
@@ -109,7 +110,7 @@ impl OverviewView {
             rust_i18n::t!("settings.external_controller.status_disabled").into_owned()
         };
 
-        let tun_icon = if self.tun_toggling {
+        let tun_icon = if tun_busy {
             MorphLoader::new("overview-tun-loader", tun_label.clone())
                 .size(px(20.0))
                 .into_any_element()

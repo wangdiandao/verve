@@ -680,6 +680,17 @@ impl ShellHandle {
     /// Opens the standard destructive "Discard unsaved changes?" confirmation dialog that closes
     /// the active side sheet when confirmed.
     pub fn confirm_discard_unsaved_sheet(&self, window: &mut Window, cx: &mut App) {
+        self.confirm_discard_unsaved_sheet_with(|_, _| {}, window, cx);
+    }
+
+    /// Opens the standard destructive "Discard unsaved changes?" confirmation dialog, runs
+    /// `on_discard` before closing the active side sheet when confirmed.
+    pub fn confirm_discard_unsaved_sheet_with(
+        &self,
+        on_discard: impl Fn(&mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let shell_close = self.clone();
         self.open_confirm(
             ConfirmDialogSpec::new(
@@ -687,6 +698,7 @@ impl ShellHandle {
                 rust_i18n::t!("common.unsaved_changes.description").into_owned(),
                 rust_i18n::t!("common.unsaved_changes.discard").into_owned(),
                 move |window, cx| {
+                    on_discard(window, cx);
                     shell_close.close_sheet(window, cx);
                 },
             )
