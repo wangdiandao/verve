@@ -1386,23 +1386,175 @@ fn stop_service_and_wait(service: &Service, name: &str, timeout: Duration) {
     );
 }
 
+/// Splits a Windows SCM command line into argument tokens, preserving spaces inside `"..."`.
+pub(crate) fn split_windows_command_line(command_line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+
+    for ch in command_line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Extracts all values following `flag` (e.g. `--trusted-dir` or `--allow-sha256`) from a
+/// registered Windows SCM command line.
+pub(crate) fn parse_flag_values_from_command_line(command_line: &str, flag: &str) -> Vec<String> {
+    let tokens = split_windows_command_line(command_line);
+    let mut values = Vec::new();
+    let mut iter = tokens.into_iter();
+    while let Some(token) = iter.next() {
+        if token == flag
+            && let Some(val) = iter.next()
+            && !val.trim().is_empty()
+        {
+            values.push(val);
+        }
+    }
+    values
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Extracts the `--owner <SID>` value from a registered SCM command line, if present.
 ///
 /// Used so an installer-driven reinstall (`verve-service --install` from NSIS, which cannot know
 /// the desktop user's SID) keeps the owner recorded by the original in-app install.
 pub(crate) fn parse_owner_from_command_line(command_line: &str) -> Option<String> {
-    let mut tokens = command_line
-        .split_whitespace()
-        .map(|token| token.trim_matches('"'));
-    while let Some(token) = tokens.next() {
-        if token == "--owner" {
-            return tokens
-                .next()
-                .filter(|sid| is_valid_sid_string(sid))
-                .map(str::to_owned);
+    parse_flag_values_from_command_line(command_line, "--owner")
+        .into_iter()
+        .find(|sid| is_valid_sid_string(sid))
+}
+
+/// Resolves the effective `--trusted-dir` list and `--allow-sha256` pins for a Windows service
+/// install or installer-driven upgrade.
+///
+/// - Explicit `--trusted-dir` / `--allow-sha256` values supplied by in-app install/repair are used
+///   directly.
+/// - During installer-driven upgrades (`preserve_existing_allowlist == true`, i.e. NSIS calling
+///   `verve-service --install --trusted-dir "$INSTDIR"` without `--owner` / `--allow-sha256`):
+///   - Any additional existing `--trusted-dir` directories that still exist on disk are preserved
+///     so custom external kernel directories are not wiped by an app upgrade.
+///   - Whenever the install directory is user-writable or the existing SCM config used
+///     `--allow-sha256` pinning, the newly installed sibling `mihomo.exe` digest
+///     (`sibling_kernel_sha256`) is automatically pinned so upgraded binaries pass allowlist checks
+///     without requiring an extra manual UAC repair. Existing digests are also retained when an
+///     external trusted directory is preserved.
+pub(crate) fn resolve_windows_install_allowlist(
+    explicit_trusted: Vec<PathBuf>,
+    explicit_sha256: Vec<String>,
+    preserve_existing_allowlist: bool,
+    existing_command_line: Option<&str>,
+    exe_dir: Option<&Path>,
+    sibling_kernel_sha256: Option<&str>,
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut effective_trusted: Vec<PathBuf> = Vec::new();
+    let push_unique_dir = |list: &mut Vec<PathBuf>, dir: PathBuf| {
+        let clean = to_spawn_path(&dir);
+        let norm = normalize_windows_path(&clean);
+        if !norm.is_empty() && !list.iter().any(|d| normalize_windows_path(d) == norm) {
+            list.push(clean);
+        }
+    };
+
+    for dir in explicit_trusted {
+        push_unique_dir(&mut effective_trusted, dir);
+    }
+
+    let clean_exe_dir = exe_dir.map(to_spawn_path);
+    if let Some(ref dir) = clean_exe_dir
+        && !is_unprivileged_user_writable_path(dir)
+    {
+        push_unique_dir(&mut effective_trusted, dir.clone());
+    }
+
+    let mut has_external_preserved_dir = false;
+    if preserve_existing_allowlist && let Some(cmd) = existing_command_line {
+        let exe_norm = clean_exe_dir.as_deref().map(normalize_windows_path);
+        for raw_dir in parse_flag_values_from_command_line(cmd, "--trusted-dir") {
+            let candidate = PathBuf::from(&raw_dir);
+            if candidate.is_dir() {
+                let norm = normalize_windows_path(&to_spawn_path(&candidate));
+                if exe_norm.as_deref() != Some(norm.as_str()) {
+                    has_external_preserved_dir = true;
+                }
+                push_unique_dir(&mut effective_trusted, candidate);
+            }
         }
     }
-    None
+
+    let mut effective_sha256: Vec<String> = Vec::new();
+    let push_unique_hash = |list: &mut Vec<String>, raw: &str| {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if is_valid_sha256_hex(&normalized) && !list.iter().any(|h| h == &normalized) {
+            list.push(normalized);
+        }
+    };
+
+    if !explicit_sha256.is_empty() {
+        for hex in &explicit_sha256 {
+            push_unique_hash(&mut effective_sha256, hex);
+        }
+        return (effective_trusted, effective_sha256);
+    }
+
+    let existing_hashes: Vec<String> = if preserve_existing_allowlist {
+        existing_command_line
+            .map(|cmd| {
+                parse_flag_values_from_command_line(cmd, "--allow-sha256")
+                    .into_iter()
+                    .filter(|h| is_valid_sha256_hex(h))
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let any_user_writable = clean_exe_dir
+        .as_deref()
+        .is_some_and(is_unprivileged_user_writable_path)
+        || effective_trusted
+            .iter()
+            .any(|dir| is_unprivileged_user_writable_path(dir));
+    let needs_pin = any_user_writable || !existing_hashes.is_empty();
+
+    if needs_pin {
+        if let Some(sibling_hash) = sibling_kernel_sha256 {
+            push_unique_hash(&mut effective_sha256, sibling_hash);
+        }
+        if has_external_preserved_dir || effective_sha256.is_empty() {
+            for old_hash in &existing_hashes {
+                push_unique_hash(&mut effective_sha256, old_hash);
+            }
+        }
+    }
+
+    (effective_trusted, effective_sha256)
 }
 
 /// Resolves the Windows owner SID to persist in the SCM service command line:
@@ -1589,6 +1741,7 @@ pub(crate) fn install_windows_service(
     // 2. Resolve the owner: explicit `--owner`, otherwise preserve the owner from the existing
     //    SCM command line, otherwise fall back to the UAC-elevated installing user's SID (when
     //    not running as `LocalSystem`).
+    let preserve_existing_allowlist = owner.is_none();
     let existing_command_line = existing
         .as_ref()
         .and_then(|svc| svc.query_config().ok())
@@ -1615,23 +1768,27 @@ pub(crate) fn install_windows_service(
             .unwrap_or(&windows_program_data_verve_dir().join("service-runtime")),
     )?;
 
-    // Ensure the install directory hosting `verve-service.exe` (e.g. `C:\Program Files\Verve`) is
-    // included in `trusted_dirs` if non-user-writable and not already present.
-    let mut effective_trusted = Vec::new();
-    for dir in trusted_dirs {
-        let clean = to_spawn_path(&dir);
-        if !effective_trusted.contains(&clean) {
-            effective_trusted.push(clean);
-        }
-    }
-    if let Some(exe_dir) = current_exe.parent() {
-        let clean_exe_dir = to_spawn_path(exe_dir);
-        if !is_unprivileged_user_writable_path(&clean_exe_dir)
-            && !effective_trusted.contains(&clean_exe_dir)
-        {
-            effective_trusted.push(clean_exe_dir);
-        }
-    }
+    // Resolve effective `--trusted-dir` and `--allow-sha256` entries. During installer-driven
+    // upgrades (when `--allow-sha256` is omitted), hash the newly extracted sibling `mihomo.exe`
+    // if the install path is user-writable or previously used digest pinning, and preserve any
+    // existing external custom trusted directories.
+    let sibling_kernel_sha256 = if allowed_sha256_hex.is_empty() {
+        current_exe
+            .parent()
+            .map(|dir| dir.join("mihomo.exe"))
+            .filter(|path| path.is_file())
+            .and_then(|path| crate::allowlist::compute_sha256_hex(&path).ok())
+    } else {
+        None
+    };
+    let (effective_trusted, effective_sha256) = resolve_windows_install_allowlist(
+        trusted_dirs,
+        allowed_sha256_hex,
+        preserve_existing_allowlist,
+        existing_command_line.as_deref(),
+        current_exe.parent(),
+        sibling_kernel_sha256.as_deref(),
+    );
 
     let effective_endpoint = ipc_endpoint
         .clone()
@@ -1639,7 +1796,7 @@ pub(crate) fn install_windows_service(
     let launch_arguments = build_windows_service_launch_arguments(
         ipc_endpoint.as_deref(),
         &effective_trusted,
-        &allowed_sha256_hex,
+        &effective_sha256,
         runtime_dir.as_deref(),
         owner.as_deref(),
     );

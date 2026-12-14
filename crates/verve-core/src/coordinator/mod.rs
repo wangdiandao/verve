@@ -472,6 +472,31 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             });
         }
 
+        // Re-sync the OS login auto-launch target path on boot so moving/reinstalling Verve to
+        // a different directory (e.g. `C:\Program Files\Verve` -> `D:\Program Files\Verve`) never
+        // leaves a stale startup registry entry while `local.auto_launch` remains `true`.
+        if self.local.auto_launch && !self.has_custom_auto_launch_backend {
+            let silent_start = self.local.silent_start;
+            tokio::task::spawn_blocking(move || {
+                match builder::default_auto_launch_backend(silent_start) {
+                    Ok(backend) => {
+                        if let Err(err) = backend.set_enabled(true) {
+                            tracing::warn!(
+                                error = %err,
+                                "background startup auto-launch path sync failed"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to initialize auto-launch backend for startup path sync"
+                        );
+                    }
+                }
+            });
+        }
+
         self.seed_bundled_geo_files(&crate::geo::ALL_GEO_FILES)
             .await;
 

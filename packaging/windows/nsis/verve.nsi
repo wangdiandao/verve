@@ -199,43 +199,7 @@ Function StopServiceWithWait
   Pop $R0
 FunctionEnd
 
-Function StopRunningInstances
-  DetailPrint "$(MSG_STOPPING_APP)"
-
-  ; Stop verve-app.exe gracefully first, then force if still running.
-  ; Avoid `/T` on `verve-app.exe` so an in-app updater process elevated from `verve-app.exe`
-  ; cannot be terminated via process-tree inheritance; `verve-service.exe` and `mihomo.exe` are
-  ; stopped explicitly below.
-  nsExec::ExecToStack 'taskkill /IM "${APP_EXE}"'
-  Pop $0
-  Pop $1
-  Sleep 800
-  nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}"'
-  Pop $0
-  Pop $1
-
-  ; Check whether the privileged verve-service exists so we can stop it cleanly
-  ; before overwriting binaries and upgrade/re-register it after install.
-  nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
-  Pop $0
-  Pop $1
-  ${If} $0 == 0
-    StrCpy $ServiceWasRunning "1"
-    Push "${SERVICE_NAME}"
-    Call StopServiceWithWait
-  ${EndIf}
-
-
-  nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
-  Pop $0
-  Pop $1
-  nsExec::ExecToStack 'taskkill /F /IM "${KERNEL_EXE}" /T'
-  Pop $0
-  Pop $1
-  Sleep 400
-FunctionEnd
-
-Function un.RestoreLoopbackSysProxy
+!macro RestoreLoopbackSysProxyBody
   Push $0
   Push $1
   Push $2
@@ -269,6 +233,67 @@ Function un.RestoreLoopbackSysProxy
   Pop $2
   Pop $1
   Pop $0
+!macroend
+
+Function RestoreLoopbackSysProxy
+  !insertmacro RestoreLoopbackSysProxyBody
+FunctionEnd
+
+Function StopRunningInstances
+  Push $R1
+  DetailPrint "$(MSG_STOPPING_APP)"
+
+  ; Stop verve-app.exe gracefully first and wait up to 4s (8 x 500ms) so an in-app update's
+  ; graceful shutdown (restoring OS system proxy, stopping Mihomo, flushing state.db, and
+  ; removing the tray icon) finishes cleanly instead of being force-killed mid-shutdown.
+  ; Avoid `/T` on `verve-app.exe` so an in-app updater process elevated from `verve-app.exe`
+  ; cannot be terminated via process-tree inheritance; `verve-service.exe` and `mihomo.exe` are
+  ; stopped explicitly below.
+  nsExec::ExecToStack 'taskkill /IM "${APP_EXE}"'
+  Pop $0
+  Pop $1
+  StrCpy $R1 0
+  ${DoWhile} $R1 < 8
+    nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${APP_EXE}" /NH | findstr /I /C:"${APP_EXE}"'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    Sleep 500
+    IntOp $R1 $R1 + 1
+  ${Loop}
+  ${If} $R1 >= 8
+    nsExec::ExecToStack 'taskkill /F /IM "${APP_EXE}"'
+    Pop $0
+    Pop $1
+    Call RestoreLoopbackSysProxy
+  ${EndIf}
+
+  ; Check whether the privileged verve-service exists so we can stop it cleanly
+  ; before overwriting binaries and upgrade/re-register it after install.
+  nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    StrCpy $ServiceWasRunning "1"
+    Push "${SERVICE_NAME}"
+    Call StopServiceWithWait
+  ${EndIf}
+
+
+  nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM "${KERNEL_EXE}" /T'
+  Pop $0
+  Pop $1
+  Sleep 400
+  Pop $R1
+FunctionEnd
+
+Function un.RestoreLoopbackSysProxy
+  !insertmacro RestoreLoopbackSysProxyBody
 FunctionEnd
 
 Function un.StopRunningInstances
@@ -471,6 +496,7 @@ Section "Uninstall"
 
   DeleteRegKey HKCR "clash"
   DeleteRegKey HKCR "clash-verge"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
   DeleteRegKey HKLM "${UNINSTALL_REG_KEY}"
   DeleteRegKey HKLM "${INSTALL_REG_KEY}"
 SectionEnd
