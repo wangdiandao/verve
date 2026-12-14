@@ -504,7 +504,8 @@ async fn concurrent_group_and_all_delay_tests_skip_builtins_and_groups() {
     )
     .expect("spawn coordinator");
 
-    // 1. TestGroupDelay on "Proxy" must test only leaf nodes ("hk-01", "jp-01"), skipping "Auto" & built-ins.
+    // 1. TestGroupDelay on "Proxy" recursively expands nested sub-group "Auto" and tests all
+    //    unique leaf nodes ("hk-01", "jp-01", "sg-01", "us-fail"), skipping built-ins and group names.
     let group_results = handle
         .bus()
         .test_group_delay(
@@ -514,9 +515,11 @@ async fn concurrent_group_and_all_delay_tests_skip_builtins_and_groups() {
         )
         .await
         .expect("group delay test must succeed");
-    assert_eq!(group_results.len(), 2);
+    assert_eq!(group_results.len(), 4);
     assert_eq!(group_results.get("hk-01"), Some(&Some(35)));
     assert_eq!(group_results.get("jp-01"), Some(&Some(72)));
+    assert_eq!(group_results.get("sg-01"), Some(&Some(48)));
+    assert_eq!(group_results.get("us-fail"), Some(&None));
     assert_eq!(
         handle.snapshot().proxies.nodes["hk-01"].latest_delay_ms,
         Some(35)

@@ -22,12 +22,14 @@ use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
 use crate::diagnostics::{
-    DiagnosticBuildInput, DiagnosticPreview, build_diagnostic_preview, write_diagnostic_bundle_zip,
+    DiagnosticBuildInput, DiagnosticPreview, build_diagnostic_preview,
+    collect_known_secrets_for_export, read_sanitized_latest_crash_log, write_diagnostic_bundle_zip,
     write_logs_text_file,
 };
 use crate::error::CoreError;
 use crate::exit_ip::ExitIpInfo;
 use crate::snapshot::ServiceStatus;
+use crate::subscription::ProxyCredentials;
 use crate::updater::{UpdateCheckResult, UpdateProgress, UpdateStage};
 
 /// Interval between automatic release checks while Verve stays resident (12 hours).
@@ -204,7 +206,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("cancel_update_download", reply, Ok(()));
             }
             MaintenanceCommand::InstallUpdate { reply } => {
-                let res = self.handle_install_update();
+                let res = self.handle_install_update().await;
                 send_reply("install_update", reply, res);
             }
             MaintenanceCommand::BuildDiagnosticPreview { reply } => {
@@ -280,25 +282,35 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         output_path: PathBuf,
     ) -> Result<usize, CoreError> {
         let logs = Arc::clone(&self.snapshots.snapshot().activity.logs);
-        tokio::task::spawn_blocking(move || write_logs_text_file(&logs, &output_path))
-            .await
-            .map_err(|_| CoreError::ChannelClosed)?
+        let syncable = self.syncable.clone();
+        let local = self.local.clone();
+        let runtime_dir = self.config_manager.runtime_dir();
+        tokio::task::spawn_blocking(move || {
+            let secrets = collect_known_secrets_for_export(&syncable, &local, &runtime_dir);
+            write_logs_text_file(&logs, &output_path, &secrets)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)?
     }
 
     pub(super) fn handle_lookup_exit_ip(
         &self,
         reply: Option<oneshot::Sender<Result<ExitIpInfo, CoreError>>>,
     ) {
-        let proxy_port = if self.supervisor.is_running()
+        let (proxy_port, proxy_auth) = if self.supervisor.is_running()
             && parse_proxy_mode(&self.syncable.proxy_mode) != ProxyMode::Direct
         {
-            Some(self.syncable.mixed_port)
+            let auth = self.running_kernel_proxy().and_then(|(_, auth)| auth);
+            (Some(self.syncable.mixed_port), auth)
         } else {
-            None
+            (None, None)
         };
         let lookup = Arc::clone(&self.exit_ip_lookup);
+        let cancel = self.shutdown_token.child_token();
         tokio::spawn(async move {
-            let res = lookup.lookup(proxy_port).await;
+            let res = lookup
+                .lookup_with_options(proxy_port, proxy_auth, cancel)
+                .await;
             send_reply("lookup_exit_ip", reply, res);
         });
     }
@@ -375,7 +387,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn handle_set_service_mode(&mut self, enabled: bool) -> Result<(), CoreError> {
         self.bump_service_probe_epoch();
         if enabled {
-            let probe = probe_service_status_detailed(self.config.service_ipc_client.clone()).await;
+            let probe = probe_service_status_detailed(
+                self.config.service_ipc_client.clone(),
+                self.resolve_kernel_binary(),
+            )
+            .await;
             self.snapshots.publish_runtime(|runtime| {
                 probe.apply_to_runtime(runtime);
             });
@@ -819,6 +835,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         }
         let custom_backend = self.backup_backend.clone();
+        let kernel_proxy = self.running_kernel_proxy();
         let cancel = self.shutdown_token.child_token();
         tokio::spawn(async move {
             let work = async move {
@@ -826,7 +843,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let _ = custom.list_snapshots_boxed().await?;
                     return Ok(());
                 }
-                let backend = build_webdav_backend(&webdav)?;
+                let backend = build_webdav_backend(&webdav, kernel_proxy.as_ref())?;
                 backend.test_connection().await?;
                 Ok(())
             };
@@ -845,12 +862,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         passphrase: Option<String>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     ) {
-        if self.webdav_backup_in_flight {
+        if self.webdav_backup_in_flight || self.webdav_restore_in_flight {
             send_reply(
                 "webdav_backup_now",
                 reply,
                 Err(CoreError::InvalidInput(
-                    "a WebDAV backup is already in progress".into(),
+                    "a WebDAV backup or restore is already in progress".into(),
                 )),
             );
             return;
@@ -927,11 +944,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) fn spawn_webdav_restore_snapshot(
-        &self,
+        &mut self,
         id: String,
         passphrase: Option<String>,
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     ) {
+        if self.webdav_restore_in_flight || self.webdav_backup_in_flight {
+            send_reply(
+                "webdav_restore_snapshot",
+                reply,
+                Err(CoreError::InvalidInput(
+                    "a WebDAV restore or backup is already in progress".into(),
+                )),
+            );
+            return;
+        }
         let resolved_pass = match resolve_backup_passphrase(
             passphrase.as_deref(),
             &self.local.webdav.backup_passphrase,
@@ -949,26 +976,38 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 return;
             }
         };
-        let manager = self.config_manager.clone();
+        self.webdav_restore_in_flight = true;
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
         tokio::spawn(async move {
-            let work = async move {
-                let archive = backend.pull_snapshot_boxed(&id).await?;
-                let restored = tokio::task::spawn_blocking(move || {
-                    restore_encrypted_archive(&manager, &archive, &resolved_pass)
-                })
-                .await
-                .map_err(|_| CoreError::ChannelClosed)??;
-                Ok(Box::new(restored))
-            };
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = work => res,
+                res = backend.pull_snapshot_boxed(&id) => res.map_err(CoreError::from),
             };
-            let _ = tx.send(InternalEvent::WebDavRestored { result, reply });
+            let _ = tx.send(InternalEvent::WebDavArchivePulled {
+                passphrase: resolved_pass,
+                result,
+                reply,
+            });
         });
+    }
+
+    /// Serializes decrypting/writing a pulled WebDAV backup archive and applying it on the
+    /// single-writer coordinator loop so concurrent commands cannot race disk writes.
+    pub(super) async fn finish_webdav_restore(
+        &mut self,
+        passphrase: String,
+        pulled: Result<Vec<u8>, CoreError>,
+    ) -> Result<(), CoreError> {
+        let archive = pulled?;
+        let manager = self.config_manager.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            restore_encrypted_archive(&manager, &archive, &passphrase)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        self.apply_restored_syncable(restored).await
     }
 
     pub(super) fn spawn_webdav_delete_snapshot(
@@ -1035,13 +1074,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
 
         let checker = Arc::clone(&self.update_checker);
+        let kernel_proxy = self.running_kernel_proxy();
         let cancel = self.shutdown_token.child_token();
         let internal_tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                checked = checker.check_latest(env!("CARGO_PKG_VERSION")) => checked,
+                checked = checker.check_latest_with_proxy(env!("CARGO_PKG_VERSION"), kernel_proxy) => checked,
             };
             let _ = internal_tx.send(InternalEvent::UpdateChecked {
                 automatic,
@@ -1105,6 +1145,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
 
         let downloader = Arc::clone(&self.update_downloader);
+        let kernel_proxy = self.running_kernel_proxy();
         let dest_dir = self.config_manager.runtime_dir().join("updates");
         let snapshots = Arc::clone(&self.snapshots);
         let internal_tx = self.internal_tx.clone();
@@ -1129,7 +1170,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             });
 
             let result = downloader
-                .download_installer(&asset, &dest_dir, download_cancel.clone(), on_progress)
+                .download_installer_with_proxy(
+                    &asset,
+                    &dest_dir,
+                    download_cancel.clone(),
+                    on_progress,
+                    kernel_proxy,
+                )
                 .await;
             let cancelled = download_cancel.is_cancelled();
             let _ = internal_tx.send(InternalEvent::UpdateDownloaded {
@@ -1161,8 +1208,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Launches the downloaded and SHA-256 verified Windows NSIS installer.
-    pub(super) fn handle_install_update(&mut self) -> Result<(), CoreError> {
+    /// Gracefully restores OS System Proxy and stops the running kernel BEFORE launching the
+    /// downloaded and SHA-256 verified Windows NSIS installer, so NSIS never has to force-kill
+    /// Mihomo or overwrite the user's pre-Verve WinINET proxy snapshot.
+    pub(super) async fn handle_install_update(&mut self) -> Result<(), CoreError> {
         let snap = self.snapshots.snapshot();
         let Some(installer_path) = snap.runtime.update.ready_installer_path() else {
             return Err(CoreError::UpdateCheck(
@@ -1170,6 +1219,31 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             ));
         };
         let installer_path = installer_path.to_path_buf();
+        if !installer_path.is_file() {
+            let err = CoreError::UpdateCheck(format!(
+                "downloaded installer not found at `{}`",
+                installer_path.display()
+            ));
+            let msg = err.to_string();
+            self.snapshots.publish_runtime(|runtime| {
+                runtime.update.stage = UpdateStage::Failed { message: msg };
+            });
+            return Err(err);
+        }
+
+        // Gracefully restore OS system proxy and stop Mihomo before handing off to NSIS.
+        self.reset_crash_recovery();
+        if self.supervisor.is_running() {
+            if let Err(err) = self.handle_stop_kernel().await {
+                tracing::warn!(
+                    error = %err,
+                    "failed to stop kernel cleanly before launching update installer"
+                );
+            }
+        } else {
+            self.disable_os_sysproxy_best_effort("install_update").await;
+        }
+
         if let Err(err) = self.update_installer.launch_installer(&installer_path) {
             let msg = err.to_string();
             self.snapshots.publish_runtime(|runtime| {
@@ -1215,7 +1289,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if let Some(ref custom) = self.backup_backend {
             return Ok(Arc::clone(custom));
         }
-        let backend = build_webdav_backend(&self.local.webdav)?;
+        let kernel_proxy = self.running_kernel_proxy();
+        let backend = build_webdav_backend(&self.local.webdav, kernel_proxy.as_ref())?;
         Ok(Arc::new(backend))
     }
 
@@ -1225,14 +1300,6 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) -> Result<(), CoreError> {
         let prev_ext_ctrl = self.syncable.external_controller.clone();
         self.syncable = restored;
-
-        if self.syncable.system_proxy_enabled && self.supervisor.is_running() {
-            if let Err(err) = self.apply_os_sysproxy_enabled().await {
-                tracing::warn!(error = %err, "failed to re-apply system proxy after config restore");
-            }
-        } else if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
-            let _ = self.disable_os_sysproxy().await;
-        }
 
         let active_profile_name =
             self.syncable
@@ -1247,6 +1314,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 });
 
         let running = self.supervisor.is_running();
+        let valid_active_id = self
+            .syncable
+            .active_profile_id
+            .clone()
+            .filter(|active_id| self.syncable.profiles.iter().any(|p| p.id == *active_id));
+
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
@@ -1276,29 +1349,48 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             tracing::warn!(error = %err, "failed to re-sync global hotkeys after config restore");
         }
 
-        let controller_changed = prev_ext_ctrl.enabled != self.syncable.external_controller.enabled
-            || prev_ext_ctrl.listen_addr != self.syncable.external_controller.listen_addr
-            || prev_ext_ctrl.secret != self.syncable.external_controller.secret;
-
-        if running
-            && let Some(active_id) = self.syncable.active_profile_id.clone()
-            && self.syncable.profiles.iter().any(|p| p.id == active_id)
+        // Disable OS system proxy upfront if the restored config disables it so traffic is never
+        // briefly routed through an unwanted proxy during kernel reload/restart.
+        if !self.syncable.system_proxy_enabled
+            && (self.sysproxy_applied || self.sysproxy_manager.marker_path().exists())
         {
-            if controller_changed {
-                tracing::info!(
-                    "external_controller changed during config restore; restarting kernel so restored controller settings take effect"
-                );
-                let _ = self.handle_restart_kernel().await?;
+            let _ = self.disable_os_sysproxy().await;
+        }
+
+        // Compare full `ExternalControllerConfig` (enabled, listen_addr, secret,
+        // cors_allow_origins, cors_allow_private_network) because Mihomo binds controller & CORS
+        // settings at process startup.
+        let controller_changed = prev_ext_ctrl != self.syncable.external_controller;
+
+        // Apply kernel reload/restart (or stop if restored backup has no active profile) BEFORE
+        // re-pointing OS system proxy to the restored `mixed_port`!
+        if running {
+            if let Some(active_id) = valid_active_id {
+                if controller_changed {
+                    tracing::info!(
+                        "external_controller changed during config restore; restarting kernel so restored controller settings take effect"
+                    );
+                    let _ = self.handle_restart_kernel().await?;
+                } else {
+                    let _ = self
+                        .compile_reload_and_refresh_active(&active_id, Some(new_secret))
+                        .await?;
+                }
             } else {
-                let _ = self
-                    .compile_reload_and_refresh_active(&active_id, Some(new_secret))
-                    .await?;
+                tracing::info!("restored backup has no active profile; stopping running kernel");
+                self.kernel.set_secret(new_secret);
+                let _ = self.handle_stop_kernel().await;
             }
         } else {
             self.kernel.set_secret(new_secret);
-            if running {
-                self.verify_live_tun_state_readback().await;
+        }
+
+        if self.syncable.system_proxy_enabled && self.supervisor.is_running() {
+            if let Err(err) = self.apply_os_sysproxy_enabled().await {
+                tracing::warn!(error = %err, "failed to re-apply system proxy after config restore");
             }
+        } else if self.sysproxy_applied || self.sysproxy_manager.marker_path().exists() {
+            let _ = self.disable_os_sysproxy().await;
         }
 
         Ok(())
@@ -1343,8 +1435,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) -> Result<(), CoreError> {
         let input = self.capture_diagnostic_input();
         tokio::task::spawn_blocking(move || {
+            let crash_log = read_sanitized_latest_crash_log(&input);
             let preview = build_diagnostic_preview(input)?;
-            write_diagnostic_bundle_zip(&preview, &output_path)
+            let crash_ref = crash_log
+                .as_ref()
+                .map(|(name, body)| (name.as_str(), body.as_str()));
+            write_diagnostic_bundle_zip(&preview, crash_ref, &output_path)
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)?
@@ -1366,19 +1462,42 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 }
 
-fn build_webdav_backend(cfg: &WebDavConfig) -> Result<WebDavBackend, CoreError> {
+fn build_webdav_backend(
+    cfg: &WebDavConfig,
+    kernel_proxy: Option<&(String, Option<ProxyCredentials>)>,
+) -> Result<WebDavBackend, CoreError> {
     if cfg.url.trim().is_empty() {
         return Err(CoreError::InvalidInput(
             "WebDAV server URL must be configured first".into(),
         ));
     }
+    let proxy_url = if cfg.use_proxy {
+        kernel_proxy.map(|(url, auth)| format_proxy_url_with_auth(url, auth.as_ref()))
+    } else {
+        None
+    };
     let endpoint = WebDavEndpoint::new(
         cfg.url.clone(),
         cfg.username.clone(),
         cfg.password.clone(),
         cfg.remote_dir.clone(),
-    );
+    )
+    .with_proxy_url(proxy_url);
     Ok(WebDavBackend::new(endpoint)?)
+}
+
+fn format_proxy_url_with_auth(proxy_url: &str, auth: Option<&ProxyCredentials>) -> String {
+    let Some(creds) = auth else {
+        return proxy_url.to_owned();
+    };
+    let Some((scheme, rest)) = proxy_url.split_once("://") else {
+        return proxy_url.to_owned();
+    };
+    let user =
+        percent_encoding::utf8_percent_encode(&creds.username, percent_encoding::NON_ALPHANUMERIC);
+    let pass =
+        percent_encoding::utf8_percent_encode(&creds.password, percent_encoding::NON_ALPHANUMERIC);
+    format!("{scheme}://{user}:{pass}@{rest}")
 }
 
 fn resolve_backup_passphrase(

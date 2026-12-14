@@ -1,14 +1,15 @@
 //! Proxy topology, selection persistence, non-blocking delay testing, and external providers.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use verve_kernel::{
-    KernelError, ProviderKind, ProxyGroup, ProxyKernel, ProxyProviderInfo, ProxyTopology,
+    ConnectionInfo, KernelError, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel,
+    ProxyProviderInfo, ProxyTopology, TelemetryEvent, TelemetryKind,
 };
 
 use crate::commands::{BatchDelayResults, ProxyCommand};
@@ -183,11 +184,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         for (group, node) in selections {
             let Some(live_group) = topology.groups.iter().find(|g| g.name == group) else {
-                tracing::debug!(
-                    profile_id,
-                    group = %group,
-                    "skipping saved selection for group not present in current topology"
-                );
+                if !topology.groups.is_empty() {
+                    tracing::debug!(
+                        profile_id,
+                        group = %group,
+                        "pruning stale saved selection for group absent from current topology"
+                    );
+                    let _ = self.state_store.remove_proxy_selection(profile_id, &group);
+                }
                 continue;
             };
             if live_group.all.is_empty() {
@@ -203,8 +207,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     profile_id,
                     group = %group,
                     node = %node,
-                    "skipping saved selection whose node is absent from current group members"
+                    "pruning stale saved selection whose node is absent from current group members"
                 );
+                let _ = self.state_store.remove_proxy_selection(profile_id, &group);
                 continue;
             }
             if live_group.now.as_deref() == Some(node.as_str()) {
@@ -222,6 +227,84 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
+    /// Closes active connections whose routing `chains` include `group` (leaving `DIRECT`, SSH,
+    /// and unrelated proxy groups untouched). Falls back to closing all connections only when
+    /// fetching the live connections snapshot is unsupported by the kernel backend.
+    async fn close_connections_for_group(&mut self, group: &str) {
+        let connections = self.fetch_active_connections_for_close().await;
+        match connections {
+            Some(conns) => {
+                let matching_ids: Vec<String> = conns
+                    .into_iter()
+                    .filter(|conn| conn.chains.iter().any(|c| c == group))
+                    .map(|conn| conn.id)
+                    .collect();
+                if matching_ids.is_empty() {
+                    return;
+                }
+                let mut closed = HashSet::with_capacity(matching_ids.len());
+                for id in &matching_ids {
+                    match self.kernel.close_connection(Some(id)).await {
+                        Ok(()) => {
+                            closed.insert(id.clone());
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                group = %group,
+                                connection_id = %id,
+                                error = %err,
+                                "failed to close group-scoped connection"
+                            );
+                        }
+                    }
+                }
+                if !closed.is_empty() {
+                    self.snapshots.publish_activity(|activity| {
+                        let remaining: Vec<_> = activity
+                            .connections
+                            .iter()
+                            .filter(|conn| !closed.contains(&conn.id))
+                            .cloned()
+                            .collect();
+                        activity.connections = Arc::new(remaining);
+                    });
+                }
+            }
+            None => {
+                if let Err(err) = self.kernel.close_connection(None).await {
+                    tracing::warn!(
+                        group = %group,
+                        error = %err,
+                        "auto-close connections fallback failed"
+                    );
+                } else {
+                    self.snapshots.publish_activity(|activity| {
+                        activity.connections = Arc::new(Vec::new());
+                    });
+                }
+            }
+        }
+    }
+
+    async fn fetch_active_connections_for_close(&mut self) -> Option<Vec<ConnectionInfo>> {
+        if self.telemetry.ref_count(TelemetryKind::Connections) > 0 {
+            return Some((*self.snapshots.snapshot().activity.connections).clone());
+        }
+        let open_res = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.kernel.open_telemetry(TelemetryKind::Connections),
+        )
+        .await;
+        let Ok(Ok(mut stream)) = open_res else {
+            return None;
+        };
+        let frame = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+        match frame {
+            Ok(Some(Ok(TelemetryEvent::Connections { connections, .. }))) => Some(connections),
+            _ => None,
+        }
+    }
+
     pub(super) async fn handle_select_proxy(
         &mut self,
         group: &str,
@@ -229,25 +312,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) -> Result<(), CoreError> {
         self.kernel.select_proxy(group, node).await?;
         if self.syncable.auto_close_connections {
-            if let Err(err) = self.kernel.close_connection(None).await {
-                tracing::warn!(
-                    group = %group,
-                    node = %node,
-                    error = %err,
-                    "auto-close connections after proxy switch failed"
-                );
-            } else {
-                self.snapshots.publish_activity(|activity| {
-                    activity.connections = Arc::new(Vec::new());
-                });
-            }
+            self.close_connections_for_group(group).await;
         }
         if let Some(active_id) = self.syncable.active_profile_id.as_deref() {
             self.state_store
                 .set_proxy_selection(active_id, group, node)?;
         }
         // The kernel already switched; a failed topology refresh must not report the switch as
-        // failed. Patch the slice locally so the UI still reflects the new selection.
+        // failed. Patch the slice locally so the UI still reflects the new selection (and `fixed`
+        // pin for URLTest / Fallback / Smart groups).
         if let Err(err) = self.refresh_proxies_internal().await {
             tracing::warn!(
                 group = %group,
@@ -258,6 +331,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.snapshots.publish_proxies(|proxies| {
                 if let Some(entry) = proxies.groups.iter_mut().find(|g| g.name == group) {
                     entry.now = Some(node.to_owned());
+                    if matches!(
+                        entry.kind,
+                        ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::Smart
+                    ) {
+                        entry.fixed = Some(node.to_owned());
+                    }
                 }
             });
         }
@@ -266,6 +345,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     pub(super) async fn handle_unfix_proxy(&mut self, group: &str) -> Result<(), CoreError> {
         self.kernel.unfix_proxy(group).await?;
+        if self.syncable.auto_close_connections {
+            self.close_connections_for_group(group).await;
+        }
         if let Some(active_id) = self.syncable.active_profile_id.as_deref() {
             self.state_store.remove_proxy_selection(active_id, group)?;
         }
@@ -298,8 +380,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let kernel = Arc::clone(&self.kernel);
         let tx = self.internal_tx.clone();
         let cancel = self.delay_tests.child_token();
+        let semaphore = self.delay_tests.semaphore();
         tokio::spawn(run_delay_test(
-            kernel, tx, cancel, batch, scope, timeout, reply,
+            kernel, tx, cancel, semaphore, batch, scope, timeout, reply,
         ));
     }
 
@@ -314,8 +397,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Caches and publishes latency results of a live batch; results of a discarded batch are
-    /// dropped.
+    /// Caches and publishes latency results of a live batch; results of a discarded batch or
+    /// older overlapping batch for a node are dropped.
     pub(super) fn apply_delay_results(
         &mut self,
         batch: DelayBatchId,
@@ -324,19 +407,24 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if measured.is_empty() || !self.delay_tests.complete(batch, &measured) {
             return;
         }
+        let accepted: Vec<(String, Option<u16>)> = measured
+            .into_iter()
+            .filter(|(node, _)| self.delay_tests.accepts_result(batch, node))
+            .collect();
         let now = now_unix_secs();
-        for (node, delay) in &measured {
-            // A failed probe stores the sentinel so a stale latency is never resurrected.
-            let stored = delay.unwrap_or(CLEARED_DELAY_SENTINEL);
+        for (node, delay) in &accepted {
+            // A failed probe stores the sentinel so a stale latency is never resurrected;
+            // alive 0ms readings are clamped to 1ms so they remain distinguishable from timeouts.
+            let stored = delay.map_or(CLEARED_DELAY_SENTINEL, |ms| ms.max(1));
             if let Err(err) = self.state_store.set_delay_ms(node, stored, now) {
                 tracing::warn!(node = %node, error = %err, "failed to cache latency result");
             }
         }
         let testing = self.delay_tests.in_flight();
         self.snapshots.publish_proxies(|proxies| {
-            for (node, delay) in &measured {
+            for (node, delay) in &accepted {
                 if let Some(entry) = proxies.nodes.get_mut(node) {
-                    entry.latest_delay_ms = *delay;
+                    entry.latest_delay_ms = delay.map(|ms| ms.max(1));
                 }
             }
             proxies.delay_testing = testing;
@@ -355,6 +443,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         } = finished;
         if self.delay_tests.is_live(batch) {
             self.apply_delay_results(batch, unsent);
+            let accepted_outcomes: Vec<(String, Option<u16>)> = outcomes
+                .iter()
+                .filter(|(node, _)| self.delay_tests.accepts_result(batch, node))
+                .map(|(node, outcome)| (node.clone(), probe_delay(outcome)))
+                .collect();
             self.delay_tests.finish(batch);
             let testing = self.delay_tests.in_flight();
             match topology {
@@ -365,9 +458,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             tracing::warn!(error = %err, "failed to read cached latencies");
                         }
                     }
-                    for (node, outcome) in &outcomes {
+                    for (node, delay) in &accepted_outcomes {
                         if let Some(entry) = topology.nodes.get_mut(node) {
-                            entry.latest_delay_ms = probe_delay(outcome);
+                            entry.latest_delay_ms = *delay;
                         }
                     }
                     self.snapshots.publish_proxies(|proxies| {
@@ -522,7 +615,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         }
                     }
                 }
-                ProviderKind::Proxy => self.refresh_proxies_after_mutation(action).await,
+                ProviderKind::Proxy => {
+                    if matches!(action, "update_provider" | "update_all_providers")
+                        && let Some(active_id) = self.syncable.active_profile_id.clone()
+                    {
+                        self.apply_saved_selections(&active_id).await;
+                    }
+                    self.refresh_proxies_after_mutation(action).await;
+                }
             }
         }
         result
@@ -559,8 +659,13 @@ pub(crate) struct DelayTests {
     /// Per-generation token cancelled immediately whenever [`Self::discard_all`] is called so
     /// obsolete latency probes stop burning sockets right away.
     generation_token: CancellationToken,
+    /// Global concurrency cap shared across overlapping delay batches.
+    semaphore: Arc<Semaphore>,
     /// Nodes of each live batch whose results have not arrived yet.
     pending: BTreeMap<u64, BTreeSet<String>>,
+    /// Highest batch sequence id started for each node in the current generation, ensuring older
+    /// slower batches never overwrite newer latency measurements.
+    latest_node_batch: HashMap<String, u64>,
 }
 
 impl DelayTests {
@@ -571,12 +676,18 @@ impl DelayTests {
             next_id: 0,
             shutdown_token,
             generation_token,
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DELAY_TESTS)),
             pending: BTreeMap::new(),
+            latest_node_batch: HashMap::new(),
         }
     }
 
     fn child_token(&self) -> CancellationToken {
         self.generation_token.child_token()
+    }
+
+    fn semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.semaphore)
     }
 
     fn next_batch(&mut self) -> DelayBatchId {
@@ -594,16 +705,27 @@ impl DelayTests {
         self.generation_token.cancel();
         self.generation_token = self.shutdown_token.child_token();
         self.pending.clear();
+        self.latest_node_batch.clear();
     }
 
     fn is_live(&self, batch: DelayBatchId) -> bool {
         batch.generation == self.generation
     }
 
+    fn accepts_result(&self, batch: DelayBatchId, node: &str) -> bool {
+        self.is_live(batch) && self.latest_node_batch.get(node).copied().unwrap_or(0) <= batch.id
+    }
+
     /// Registers the targets of `batch`; returns `false` for a stale batch.
     fn start(&mut self, batch: DelayBatchId, nodes: Vec<String>) -> bool {
         if !self.is_live(batch) {
             return false;
+        }
+        for node in &nodes {
+            self.latest_node_batch
+                .entry(node.clone())
+                .and_modify(|latest| *latest = (*latest).max(batch.id))
+                .or_insert(batch.id);
         }
         self.pending.insert(batch.id, nodes.into_iter().collect());
         true
@@ -644,11 +766,28 @@ pub(crate) enum DelayScope {
     AllGroups { url: String },
 }
 
+struct ResolvedDelayPlan {
+    /// Optional automatic group (`URLTest` / `Fallback` / `Smart`) to probe via
+    /// `GET /group/{group}/delay` so Mihomo immediately re-evaluates its automatic selection.
+    group_delay_target: Option<(String, String)>,
+    targets: Vec<(String, String)>,
+}
+
 impl DelayScope {
     /// Resolves `(node, url)` probe targets, fetching the topology when needed.
-    async fn targets<K: ProxyKernel>(self, kernel: &K) -> Result<Vec<(String, String)>, CoreError> {
+    async fn resolve<K: ProxyKernel>(self, kernel: &K) -> Result<ResolvedDelayPlan, CoreError> {
         match self {
-            Self::Node { node, url } => Ok(vec![(node, url)]),
+            Self::Node { node, url } => {
+                if is_builtin_proxy_name(&node) {
+                    return Err(CoreError::InvalidInput(format!(
+                        "built-in proxy `{node}` cannot be delay-tested"
+                    )));
+                }
+                Ok(ResolvedDelayPlan {
+                    group_delay_target: None,
+                    targets: vec![(node, url)],
+                })
+            }
             Self::Group { group, url } => {
                 let topology = kernel.fetch_proxies().await?;
                 let target = topology
@@ -658,38 +797,93 @@ impl DelayScope {
                     .ok_or_else(|| {
                         CoreError::InvalidInput(format!("proxy group `{group}` not found"))
                     })?;
-                Ok(delay_targets(&topology, std::iter::once(target), &url))
+                let group_delay_target = matches!(
+                    target.kind,
+                    ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::Smart
+                )
+                .then(|| {
+                    (
+                        target.name.clone(),
+                        target.effective_test_url(&url).to_owned(),
+                    )
+                });
+                let targets = delay_targets(&topology, std::iter::once(target), &url);
+                Ok(ResolvedDelayPlan {
+                    group_delay_target,
+                    targets,
+                })
             }
             Self::AllGroups { url } => {
                 let topology = kernel.fetch_proxies().await?;
-                let visible = topology.groups.iter().filter(|g| !g.hidden);
-                Ok(delay_targets(&topology, visible, &url))
+                // Include hidden groups as well so leaf nodes reachable only through hidden
+                // groups are still tested.
+                let targets = delay_targets(&topology, topology.groups.iter(), &url);
+                Ok(ResolvedDelayPlan {
+                    group_delay_target: None,
+                    targets,
+                })
             }
         }
     }
 }
 
-/// Leaf members of `groups`, each listed once with the test URL of the first group naming it.
+/// Leaf members of `groups` (recursively expanding nested sub-groups with cycle protection),
+/// each listed once with the test URL of the first group naming it.
 fn delay_targets<'a>(
     topology: &ProxyTopology,
     groups: impl Iterator<Item = &'a ProxyGroup>,
     default_url: &str,
 ) -> Vec<(String, String)> {
-    let group_names: HashSet<&str> = topology.groups.iter().map(|g| g.name.as_str()).collect();
-    let mut seen = HashSet::new();
+    let groups_by_name: HashMap<&str, &ProxyGroup> = topology
+        .groups
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
+    let mut visited_groups = HashSet::new();
+    let mut seen_nodes = HashSet::new();
     let mut targets = Vec::new();
     for group in groups {
-        let url = group.effective_test_url(default_url);
-        for member in &group.all {
-            if is_builtin_proxy_name(member) || group_names.contains(member.as_str()) {
-                continue;
-            }
-            if seen.insert(member.as_str()) {
-                targets.push((member.clone(), url.to_owned()));
-            }
-        }
+        collect_group_delay_targets(
+            group,
+            default_url,
+            &groups_by_name,
+            &mut visited_groups,
+            &mut seen_nodes,
+            &mut targets,
+        );
     }
     targets
+}
+
+fn collect_group_delay_targets<'a>(
+    group: &'a ProxyGroup,
+    inherited_default_url: &str,
+    groups_by_name: &HashMap<&'a str, &'a ProxyGroup>,
+    visited_groups: &mut HashSet<&'a str>,
+    seen_nodes: &mut HashSet<&'a str>,
+    targets: &mut Vec<(String, String)>,
+) {
+    if !visited_groups.insert(group.name.as_str()) {
+        return;
+    }
+    let url = group.effective_test_url(inherited_default_url);
+    for member in &group.all {
+        if is_builtin_proxy_name(member) {
+            continue;
+        }
+        if let Some(sub_group) = groups_by_name.get(member.as_str()) {
+            collect_group_delay_targets(
+                sub_group,
+                url,
+                groups_by_name,
+                visited_groups,
+                seen_nodes,
+                targets,
+            );
+        } else if seen_nodes.insert(member.as_str()) {
+            targets.push((member.clone(), url.to_owned()));
+        }
+    }
 }
 
 /// Final report of a latency test task.
@@ -746,11 +940,12 @@ impl DelayReply {
     }
 }
 
-/// Delay of a successful probe; `None` for failures and zero readings.
+/// Delay of a successful probe (`0ms` alive readings are clamped to `1ms` so they never collide
+/// with the `0` timeout sentinel in SQLite); `None` for failures.
 fn probe_delay(outcome: &Result<u16, KernelError>) -> Option<u16> {
     match outcome {
-        Ok(delay) if *delay > 0 => Some(*delay),
-        _ => None,
+        Ok(delay) => Some((*delay).max(1)),
+        Err(_) => None,
     }
 }
 
@@ -767,10 +962,12 @@ fn is_timeout_delay_error(err: &KernelError) -> bool {
     }
 }
 
-/// Runs a single node probe with optional opening-wave stagger and one retry on timeout.
+/// Runs a single node probe with optional opening-wave stagger, global semaphore permit, and one
+/// retry on timeout.
 async fn probe_node_with_retry<K: ProxyKernel>(
     kernel: &K,
     cancel: &tokio_util::sync::CancellationToken,
+    semaphore: &Arc<Semaphore>,
     node: &str,
     url: &str,
     timeout: Duration,
@@ -786,9 +983,24 @@ async fn probe_node_with_retry<K: ProxyKernel>(
 
     let mut attempt = 0usize;
     loop {
-        let outcome = kernel.test_delay(node, url, timeout).await;
+        let _permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(KernelError::Timeout),
+            permit = Arc::clone(semaphore).acquire_owned() => {
+                match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return Err(KernelError::Timeout),
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(KernelError::Timeout),
+            res = kernel.test_delay(node, url, timeout) => res,
+        };
+        drop(_permit);
         match outcome {
-            Ok(delay) => return Ok(delay),
+            Ok(delay) => return Ok(delay.max(1)),
             Err(err)
                 if attempt < MAX_DELAY_TIMEOUT_RETRIES
                     && is_timeout_delay_error(&err)
@@ -806,73 +1018,135 @@ async fn probe_node_with_retry<K: ProxyKernel>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_delay_test<K: ProxyKernel>(
     kernel: Arc<K>,
     tx: tokio::sync::mpsc::UnboundedSender<InternalEvent>,
     cancel: tokio_util::sync::CancellationToken,
+    semaphore: Arc<Semaphore>,
     batch: DelayBatchId,
     scope: DelayScope,
     timeout: Duration,
     reply: DelayReply,
 ) {
-    let targets = tokio::select! {
+    let plan = tokio::select! {
         biased;
         () = cancel.cancelled() => {
             reply.fail(CoreError::ChannelClosed);
             return;
         }
-        res = scope.targets(&*kernel) => match res {
-            Ok(targets) => targets,
+        res = scope.resolve(&*kernel) => match res {
+            Ok(plan) => plan,
             Err(err) => {
                 reply.fail(err);
                 return;
             }
         },
     };
+    let targets = plan.targets;
     let nodes = targets.iter().map(|(node, _)| node.clone()).collect();
     let _ = tx.send(InternalEvent::DelayStarted { batch, nodes });
 
-    let is_batch = targets.len() > 1;
-    let mut probes = stream::iter(targets.into_iter().enumerate())
-        .map(|(idx, (node, url))| {
-            let kernel = Arc::clone(&kernel);
-            let cancel = cancel.clone();
-            let stagger = if is_batch && idx < MAX_CONCURRENT_DELAY_TESTS {
-                BATCH_PROBE_STAGGER_STEP.saturating_mul(u32::try_from(idx).unwrap_or(u32::MAX))
-            } else {
-                Duration::ZERO
-            };
-            async move {
-                let outcome =
-                    probe_node_with_retry(&*kernel, &cancel, &node, &url, timeout, stagger).await;
-                (node, outcome)
-            }
-        })
-        .buffer_unordered(MAX_CONCURRENT_DELAY_TESTS);
-
-    let mut flush = tokio::time::interval(DELAY_PROGRESS_INTERVAL);
-    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    flush.reset();
     let mut unsent = Vec::new();
     let mut outcomes = Vec::new();
-    loop {
-        tokio::select! {
+
+    // For automatic groups (`URLTest` / `Fallback` / `Smart`), prefer Mihomo's native
+    // `GET /group/{group}/delay` endpoint so Mihomo immediately re-evaluates its automatic
+    // selection, falling back to per-node probes when the backend returns `Unsupported`.
+    let mut used_group_delay = false;
+    if let Some((group_name, group_url)) = plan.group_delay_target {
+        let group_res = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 reply.fail(CoreError::ChannelClosed);
                 return;
             }
-            _ = flush.tick(), if !unsent.is_empty() => {
-                let measured = std::mem::take(&mut unsent);
-                let _ = tx.send(InternalEvent::DelayProgress { batch, measured });
-            }
-            next = probes.next() => match next {
-                Some((node, outcome)) => {
+            res = kernel.test_group_delay(&group_name, &group_url, timeout) => res,
+        };
+        match group_res {
+            Ok(delay_map) => {
+                used_group_delay = true;
+                let mut seen = HashSet::new();
+                for (node, _) in &targets {
+                    seen.insert(node.clone());
+                    let outcome = match delay_map.get(node) {
+                        Some(&ms) => Ok(ms.max(1)),
+                        None => Err(KernelError::Timeout),
+                    };
                     unsent.push((node.clone(), probe_delay(&outcome)));
-                    outcomes.push((node, outcome));
+                    outcomes.push((node.clone(), outcome));
                 }
-                None => break,
-            },
+                for (node, ms) in delay_map {
+                    if !is_builtin_proxy_name(&node) && seen.insert(node.clone()) {
+                        let outcome = Ok(ms.max(1));
+                        unsent.push((node.clone(), probe_delay(&outcome)));
+                        outcomes.push((node, outcome));
+                    }
+                }
+            }
+            Err(KernelError::Unsupported(_)) => {}
+            Err(err) if is_timeout_delay_error(&err) => {
+                used_group_delay = true;
+                for (node, _) in &targets {
+                    let outcome = Err(KernelError::Timeout);
+                    unsent.push((node.clone(), None));
+                    outcomes.push((node.clone(), outcome));
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    group = %group_name,
+                    error = %err,
+                    "group delay endpoint failed; falling back to per-node probes"
+                );
+            }
+        }
+    }
+
+    if !used_group_delay {
+        let is_batch = targets.len() > 1;
+        let mut probes = stream::iter(targets.into_iter().enumerate())
+            .map(|(idx, (node, url))| {
+                let kernel = Arc::clone(&kernel);
+                let cancel = cancel.clone();
+                let semaphore = Arc::clone(&semaphore);
+                let stagger = if is_batch && idx < MAX_CONCURRENT_DELAY_TESTS {
+                    BATCH_PROBE_STAGGER_STEP.saturating_mul(u32::try_from(idx).unwrap_or(u32::MAX))
+                } else {
+                    Duration::ZERO
+                };
+                async move {
+                    let outcome = probe_node_with_retry(
+                        &*kernel, &cancel, &semaphore, &node, &url, timeout, stagger,
+                    )
+                    .await;
+                    (node, outcome)
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_DELAY_TESTS);
+
+        let mut flush = tokio::time::interval(DELAY_PROGRESS_INTERVAL);
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        flush.reset();
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    reply.fail(CoreError::ChannelClosed);
+                    return;
+                }
+                _ = flush.tick(), if !unsent.is_empty() => {
+                    let measured = std::mem::take(&mut unsent);
+                    let _ = tx.send(InternalEvent::DelayProgress { batch, measured });
+                }
+                next = probes.next() => match next {
+                    Some((node, outcome)) => {
+                        unsent.push((node.clone(), probe_delay(&outcome)));
+                        outcomes.push((node, outcome));
+                    }
+                    None => break,
+                },
+            }
         }
     }
 

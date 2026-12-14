@@ -23,6 +23,7 @@ use verve_config::atomic_write_bytes;
 
 use crate::error::CoreError;
 use crate::http::{OutboundHttpOptions, build_outbound_client, is_loopback_url};
+use crate::subscription::ProxyCredentials;
 
 /// Subdirectory next to the application executable holding bundled default geo databases.
 pub const BUNDLED_GEO_DATA_DIR_NAME: &str = "geodata";
@@ -162,9 +163,11 @@ impl GeoDataState {
 
 /// Returns the geo databases required to load `compiled_yaml` (the final runtime config).
 ///
-/// Detects `GEOIP` / `SRC-GEOIP`, `GEOSITE`, and `IP-ASN` / `SRC-IP-ASN` matchers in `rules`
-/// and `sub-rules` (including nested logical rules), `geosite:` references in the `dns` section,
-/// and DNS `fallback-filter.geoip`. `geodata-mode: true` switches GEOIP to `GeoIP.dat`.
+/// Detects `GEOIP` / `SRC-GEOIP`, `GEOSITE`, and `IP-ASN` / `SRC-IP-ASN` matchers in `rules`,
+/// `sub-rules`, and inline `rule-providers` payloads (including nested logical `AND`/`OR`/`NOT`
+/// rules), `geosite:` / `geoip:` references in the `dns` section, and DNS `fallback-filter.geoip`
+/// (which Mihomo defaults to `true` whenever `dns.fallback` is non-empty). `geodata-mode: true`
+/// switches GEOIP to `GeoIP.dat`.
 pub fn required_geo_files(compiled_yaml: &str) -> Vec<GeoFile> {
     let Ok(root) = serde_yaml_ng::from_str::<Value>(compiled_yaml) else {
         return Vec::new();
@@ -179,10 +182,7 @@ pub fn required_geo_files(compiled_yaml: &str) -> Vec<GeoFile> {
     let mut needs_asn = false;
 
     let mut scan_rule = |rule: &str| {
-        let upper = rule.to_ascii_uppercase();
-        needs_ip |= upper.contains("GEOIP,");
-        needs_site |= upper.contains("GEOSITE,");
-        needs_asn |= upper.contains("IP-ASN,");
+        scan_rule_for_geo(rule, &mut needs_ip, &mut needs_site, &mut needs_asn);
     };
     if let Some(rules) = root.get("rules").and_then(Value::as_sequence) {
         rules
@@ -198,22 +198,32 @@ pub fn required_geo_files(compiled_yaml: &str) -> Vec<GeoFile> {
             .filter_map(Value::as_str)
             .for_each(&mut scan_rule);
     }
+    if let Some(rule_providers) = root.get("rule-providers").and_then(Value::as_mapping) {
+        for provider in rule_providers.values() {
+            if let Some(payload) = provider.get("payload").and_then(Value::as_sequence) {
+                payload
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .for_each(&mut scan_rule);
+            }
+        }
+    }
 
-    if let Some(dns) = root.get("dns") {
-        if dns
+    if let Some(dns) = root.get("dns")
+        && dns.get("enable").and_then(Value::as_bool) != Some(false)
+    {
+        let has_fallback = dns
+            .get("fallback")
+            .and_then(Value::as_sequence)
+            .is_some_and(|list| !list.is_empty());
+        let fallback_geoip = dns
             .get("fallback-filter")
             .and_then(|filter| filter.get("geoip"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+            .and_then(Value::as_bool);
+        if fallback_geoip.unwrap_or(has_fallback) {
             needs_ip = true;
         }
-        if serde_yaml_ng::to_string(dns)
-            .map(|text| text.to_ascii_lowercase().contains("geosite:"))
-            .unwrap_or(false)
-        {
-            needs_site = true;
-        }
+        scan_dns_value_for_geo(dns, &mut needs_ip, &mut needs_site);
         if dns
             .get("fallback-filter")
             .and_then(|filter| filter.get("geosite"))
@@ -239,6 +249,124 @@ pub fn required_geo_files(compiled_yaml: &str) -> Vec<GeoFile> {
         files.push(GEO_ASN_MMDB);
     }
     files
+}
+
+/// Recursively scans a Mihomo `dns` YAML tree for string references containing `geosite:` or
+/// `geoip:` (for example `nameserver-policy` keys such as `'geosite:cn'` or `fake-ip-filter`
+/// entries) without falsely matching YAML keys like `fallback-filter.geoip: false`.
+fn scan_dns_value_for_geo(val: &Value, needs_ip: &mut bool, needs_site: &mut bool) {
+    match val {
+        Value::String(s) => {
+            let lower = s.to_ascii_lowercase();
+            if lower.contains("geosite:") {
+                *needs_site = true;
+            }
+            if lower.contains("geoip:") {
+                *needs_ip = true;
+            }
+        }
+        Value::Sequence(seq) => {
+            for item in seq {
+                scan_dns_value_for_geo(item, needs_ip, needs_site);
+            }
+        }
+        Value::Mapping(map) => {
+            for (k, v) in map {
+                scan_dns_value_for_geo(k, needs_ip, needs_site);
+                scan_dns_value_for_geo(v, needs_ip, needs_site);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_rule_for_geo(rule: &str, needs_ip: &mut bool, needs_site: &mut bool, needs_asn: &mut bool) {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some((raw_kind, rest)) = trimmed.split_once(',') else {
+        return;
+    };
+    let kind = raw_kind.trim().to_ascii_uppercase();
+    match kind.as_str() {
+        "GEOIP" | "SRC-GEOIP" => *needs_ip = true,
+        "GEOSITE" => *needs_site = true,
+        "IP-ASN" | "SRC-IP-ASN" => *needs_asn = true,
+        "AND" | "OR" | "NOT" => {
+            scan_logical_payload(rest, needs_ip, needs_site, needs_asn);
+        }
+        _ => {}
+    }
+}
+
+fn scan_logical_payload(
+    payload: &str,
+    needs_ip: &mut bool,
+    needs_site: &mut bool,
+    needs_asn: &mut bool,
+) {
+    let trimmed = payload.trim();
+    let Some(start_rel) = trimmed.find('(') else {
+        return;
+    };
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut end_rel = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(start_rel) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_rel = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end_rel) = end_rel else {
+        return;
+    };
+    let inner = trimmed[start_rel + 1..end_rel].trim();
+    if inner.is_empty() {
+        return;
+    }
+
+    // Split top-level parenthesized sub-expressions like `(GEOSITE,cn),(NETWORK,udp)`.
+    let mut sub_depth = 0usize;
+    let mut sub_start = None;
+    let mut found_group = false;
+    for (idx, &b) in inner.as_bytes().iter().enumerate() {
+        match b {
+            b'(' => {
+                if sub_depth == 0 {
+                    sub_start = Some(idx + 1);
+                }
+                sub_depth += 1;
+            }
+            b')' if sub_depth > 0 => {
+                sub_depth -= 1;
+                if sub_depth == 0
+                    && let Some(start) = sub_start.take()
+                {
+                    found_group = true;
+                    let candidate = inner[start..idx].trim();
+                    if candidate.starts_with('(') {
+                        scan_logical_payload(candidate, needs_ip, needs_site, needs_asn);
+                    } else {
+                        scan_rule_for_geo(candidate, needs_ip, needs_site, needs_asn);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !found_group {
+        scan_rule_for_geo(inner, needs_ip, needs_site, needs_asn);
+    }
 }
 
 /// Returns `true` when `file` (or its lower-case variant Mihomo also accepts) exists in `dir`.
@@ -347,23 +475,50 @@ pub fn seed_missing_geo_files(bundled_dir: &Path, runtime_dir: &Path, files: &[G
 /// Bounded, checksum-verified downloader for `meta-rules-dat` geo databases.
 #[derive(Debug, Clone)]
 pub struct GeoDataDownloader {
-    client: reqwest::Client,
+    direct_client: reqwest::Client,
+    os_proxy_client: Option<reqwest::Client>,
     sources: Vec<String>,
+}
+
+enum GeoFetchError {
+    Transport(String),
+    Fatal(String),
 }
 
 impl GeoDataDownloader {
     /// Creates a downloader trying `sources` (release base URLs) in order.
     ///
     /// Loopback-only source lists (local mirrors and tests) bypass any configured HTTP proxy.
+    /// Remote sources try any supplied running kernel proxy first (via
+    /// [`Self::download_missing_with_proxy`]), then OS system proxy, and finally an explicit
+    /// direct (`.no_proxy()`) fallback.
     pub fn new(sources: Vec<String>) -> Result<Self, CoreError> {
         let loopback_only = !sources.is_empty() && sources.iter().all(|s| is_loopback_url(s));
-        let client = build_outbound_client(
+        let direct_client = build_outbound_client(
             OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(CONNECT_TIMEOUT)
-                .no_proxy(loopback_only),
+                .no_proxy(true),
         )
-        .map_err(|err| CoreError::GeoData(format!("failed to build HTTP client: {err}")))?;
-        Ok(Self { client, sources })
+        .map_err(|err| CoreError::GeoData(format!("failed to build direct HTTP client: {err}")))?;
+        let os_proxy_client = if loopback_only {
+            None
+        } else {
+            Some(
+                build_outbound_client(
+                    OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .no_proxy(false),
+                )
+                .map_err(|err| {
+                    CoreError::GeoData(format!("failed to build OS-proxy HTTP client: {err}"))
+                })?,
+            )
+        };
+        Ok(Self {
+            direct_client,
+            os_proxy_client,
+            sources,
+        })
     }
 
     /// Downloads every file in `files` into `dir`, reporting progress through `on_progress`.
@@ -376,11 +531,34 @@ impl GeoDataDownloader {
         files: &[GeoFile],
         on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
     ) -> Result<usize, CoreError> {
+        self.download_missing_with_proxy(dir, files, None, on_progress)
+            .await
+    }
+
+    /// Like [`Self::download_missing`], optionally trying a running local Mihomo kernel proxy
+    /// (`http://127.0.0.1:<port>` + optional Basic credentials) before falling back to OS proxy
+    /// and direct (`.no_proxy()`) routes.
+    pub async fn download_missing_with_proxy(
+        &self,
+        dir: &Path,
+        files: &[GeoFile],
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
+    ) -> Result<usize, CoreError> {
         if self.sources.is_empty() {
             return Err(CoreError::GeoData(
                 "no geo data download source configured".into(),
             ));
         }
+        let kernel_client = kernel_proxy.and_then(|(proxy_url, auth)| {
+            build_outbound_client(
+                OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .proxy_url(proxy_url)
+                    .proxy_auth(auth),
+            )
+            .ok()
+        });
         let count = u32::try_from(files.len()).unwrap_or(u32::MAX);
         let mut written = 0;
         let mut errors = Vec::new();
@@ -390,7 +568,14 @@ impl GeoDataDownloader {
             let mut data = None;
             for source in &self.sources {
                 match self
-                    .fetch_verified(source, file, index, count, on_progress)
+                    .fetch_verified_across_routes(
+                        source,
+                        file,
+                        index,
+                        count,
+                        kernel_client.as_ref(),
+                        on_progress,
+                    )
                     .await
                 {
                     Ok(bytes) => {
@@ -421,18 +606,58 @@ impl GeoDataDownloader {
         }
     }
 
-    async fn fetch_verified(
+    async fn fetch_verified_across_routes(
         &self,
         source: &str,
         file: &GeoFile,
         index: u32,
         count: u32,
+        kernel_client: Option<&reqwest::Client>,
         on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
     ) -> Result<Vec<u8>, String> {
+        let mut clients: Vec<&reqwest::Client> = Vec::with_capacity(3);
+        if is_loopback_url(source) {
+            clients.push(&self.direct_client);
+        } else {
+            if let Some(kc) = kernel_client {
+                clients.push(kc);
+            }
+            if let Some(os) = self.os_proxy_client.as_ref() {
+                clients.push(os);
+            }
+            clients.push(&self.direct_client);
+        }
+
+        let mut last_err = None;
+        for client in clients {
+            match self
+                .fetch_verified(client, source, file, index, count, on_progress)
+                .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(GeoFetchError::Fatal(msg)) => return Err(msg),
+                Err(GeoFetchError::Transport(msg)) => {
+                    last_err = Some(msg);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| format!("failed to fetch {} from {source}", file.name)))
+    }
+
+    async fn fetch_verified(
+        &self,
+        client: &reqwest::Client,
+        source: &str,
+        file: &GeoFile,
+        index: u32,
+        count: u32,
+        on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
+    ) -> Result<Vec<u8>, GeoFetchError> {
         let base = source.trim_end_matches('/');
         let url = format!("{base}/{}", file.upstream);
         let sum_text = self
             .get_bounded(
+                client,
                 &format!("{url}.sha256sum"),
                 SUM_TIMEOUT,
                 MAX_SUM_BYTES,
@@ -441,10 +666,10 @@ impl GeoDataDownloader {
             .await?;
         let expected = parse_sha256sum(&String::from_utf8_lossy(&sum_text), file.upstream)
             .ok_or_else(|| {
-                format!(
+                GeoFetchError::Fatal(format!(
                     "{}.sha256sum does not contain a SHA-256 digest",
                     file.upstream
-                )
+                ))
             })?;
 
         let progress = |received_bytes: u64, total_bytes: Option<u64>| GeoDataState::Downloading {
@@ -463,61 +688,69 @@ impl GeoDataDownloader {
             }
         };
         let data = self
-            .get_bounded(&url, FILE_TIMEOUT, MAX_GEO_FILE_BYTES, &mut report)
+            .get_bounded(client, &url, FILE_TIMEOUT, MAX_GEO_FILE_BYTES, &mut report)
             .await?;
 
         let actual = hex_digest(&data);
         if !actual.eq_ignore_ascii_case(&expected) {
-            return Err(format!(
+            return Err(GeoFetchError::Fatal(format!(
                 "SHA-256 mismatch for {} (expected {expected}, got {actual})",
                 file.upstream
-            ));
+            )));
         }
-        check_format(file, &data)?;
+        check_format(file, &data).map_err(GeoFetchError::Fatal)?;
         Ok(data)
     }
 
     /// Streams `url` into memory, enforcing `timeout` and the `max_bytes` cap.
     async fn get_bounded(
         &self,
+        client: &reqwest::Client,
         url: &str,
         timeout: Duration,
         max_bytes: u64,
         on_chunk: &mut (dyn FnMut(u64, Option<u64>) + Send),
-    ) -> Result<Vec<u8>, String> {
-        let fetch = async {
-            let mut response = self
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(|err| format!("request to {url} failed: {err}"))?;
-            if !response.status().is_success() {
-                return Err(format!("{url} returned HTTP {}", response.status()));
-            }
-            let total = response.content_length();
-            if total.is_some_and(|len| len > max_bytes) {
-                return Err(format!("{url} is larger than the {max_bytes}-byte limit"));
-            }
-            let capacity = usize::try_from(total.unwrap_or(0).min(max_bytes)).unwrap_or(0);
-            let mut body = Vec::with_capacity(capacity);
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|err| format!("reading {url} failed: {err}"))?
-            {
-                let next_len = body.len() as u64 + chunk.len() as u64;
-                if next_len > max_bytes {
-                    return Err(format!("{url} exceeded the {max_bytes}-byte limit"));
+    ) -> Result<Vec<u8>, GeoFetchError> {
+        let fetch =
+            async {
+                let mut response = client.get(url).send().await.map_err(|err| {
+                    GeoFetchError::Transport(format!("request to {url} failed: {err}"))
+                })?;
+                if !response.status().is_success() {
+                    let status = response.status();
+                    let msg = format!("{url} returned HTTP {status}");
+                    if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                        || status.is_server_error()
+                    {
+                        return Err(GeoFetchError::Transport(msg));
+                    }
+                    return Err(GeoFetchError::Fatal(msg));
                 }
-                body.extend_from_slice(&chunk);
-                on_chunk(next_len, total);
-            }
-            Ok(body)
-        };
-        tokio::time::timeout(timeout, fetch)
-            .await
-            .map_err(|_| format!("{url} timed out after {}s", timeout.as_secs()))?
+                let total = response.content_length();
+                if total.is_some_and(|len| len > max_bytes) {
+                    return Err(GeoFetchError::Fatal(format!(
+                        "{url} is larger than the {max_bytes}-byte limit"
+                    )));
+                }
+                let capacity = usize::try_from(total.unwrap_or(0).min(max_bytes)).unwrap_or(0);
+                let mut body = Vec::with_capacity(capacity);
+                while let Some(chunk) = response.chunk().await.map_err(|err| {
+                    GeoFetchError::Transport(format!("reading {url} failed: {err}"))
+                })? {
+                    let next_len = body.len() as u64 + chunk.len() as u64;
+                    if next_len > max_bytes {
+                        return Err(GeoFetchError::Fatal(format!(
+                            "{url} exceeded the {max_bytes}-byte limit"
+                        )));
+                    }
+                    body.extend_from_slice(&chunk);
+                    on_chunk(next_len, total);
+                }
+                Ok(body)
+            };
+        tokio::time::timeout(timeout, fetch).await.map_err(|_| {
+            GeoFetchError::Transport(format!("{url} timed out after {}s", timeout.as_secs()))
+        })?
     }
 }
 
@@ -800,5 +1033,60 @@ dns:
         assert!(!bad_dir.path().join("GeoSite.dat").exists());
 
         server.abort();
+    }
+
+    #[test]
+    fn required_geo_files_exact_rule_types_dns_fallback_default_and_rule_providers() {
+        // 1. Substring in DOMAIN-KEYWORD / DOMAIN must NOT trigger GeoIP / GeoSite.
+        let non_geo = "\
+rules:
+  - DOMAIN-KEYWORD,geoip,DIRECT
+  - DOMAIN,my-geosite.example.com,PROXY
+  - MATCH,DIRECT
+";
+        assert!(required_geo_files(non_geo).is_empty());
+
+        // 2. dns.fallback without explicit fallback-filter.geoip defaults geoip to true.
+        let dns_fallback_default = "\
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+  fallback: [https://1.1.1.1/dns-query]
+rules:
+  - MATCH,DIRECT
+";
+        assert_eq!(
+            required_geo_files(dns_fallback_default),
+            vec![GEO_COUNTRY_MMDB]
+        );
+
+        // 3. Explicit fallback-filter.geoip: false disables GeoIP requirement.
+        let dns_fallback_disabled = "\
+dns:
+  enable: true
+  nameserver: [223.5.5.5]
+  fallback: [https://1.1.1.1/dns-query]
+  fallback-filter:
+    geoip: false
+rules:
+  - MATCH,DIRECT
+";
+        assert!(required_geo_files(dns_fallback_disabled).is_empty());
+
+        // 4. Nested logical rules (AND/OR/NOT) and inline rule-providers payload are detected.
+        let nested_and_provider = "\
+rule-providers:
+  inline-geo:
+    type: inline
+    behavior: classical
+    payload:
+      - GEOSITE,cn
+rules:
+  - AND,((GEOIP,CN),(DOMAIN,example.com)),DIRECT
+  - MATCH,PROXY
+";
+        let files = required_geo_files(nested_and_provider);
+        assert!(files.contains(&GEO_COUNTRY_MMDB));
+        assert!(files.contains(&GEO_GEOSITE_DAT));
     }
 }

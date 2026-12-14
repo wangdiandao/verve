@@ -61,6 +61,8 @@ pub struct FetchedSubscriptionDetails {
     pub update_interval_mins: Option<u32>,
     /// Optional provider homepage URL extracted from `profile-web-page-url`.
     pub web_page_url: Option<String>,
+    /// `true` when the server replied `304 Not Modified` (body is empty and existing YAML stays intact).
+    pub not_modified: bool,
 }
 
 impl From<FetchedSubscription> for FetchedSubscriptionDetails {
@@ -69,6 +71,7 @@ impl From<FetchedSubscription> for FetchedSubscriptionDetails {
             subscription,
             update_interval_mins: None,
             web_page_url: None,
+            not_modified: false,
         }
     }
 }
@@ -169,6 +172,8 @@ pub struct FetchOptions {
     pub user_agent: Option<String>,
     /// Maximum HTTP request duration before timing out.
     pub timeout: Duration,
+    /// Whether to accept invalid or self-signed TLS certificates for this profile.
+    pub accept_invalid_certs: bool,
 }
 
 impl Default for FetchOptions {
@@ -180,6 +185,7 @@ impl Default for FetchOptions {
             system_proxy: None,
             user_agent: None,
             timeout: SUBSCRIPTION_TIMEOUT,
+            accept_invalid_certs: false,
         }
     }
 }
@@ -253,15 +259,20 @@ impl ReqwestSubscriptionFetcher {
         }
     }
 
-    fn default_client(&self) -> &reqwest::Client {
-        self.client.get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(SUBSCRIPTION_TIMEOUT)
-                .user_agent(DEFAULT_SUBSCRIPTION_USER_AGENT)
-                .no_proxy()
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
+    fn default_client(&self) -> Result<&reqwest::Client, CoreError> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let built = reqwest::Client::builder()
+            .timeout(SUBSCRIPTION_TIMEOUT)
+            .user_agent(DEFAULT_SUBSCRIPTION_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|err| {
+                CoreError::Subscription(format!("failed to build direct HTTP client: {err}"))
+            })?;
+        Ok(self.client.get_or_init(|| built))
     }
 
     fn build_client(&self, options: &FetchOptions) -> Result<reqwest::Client, CoreError> {
@@ -274,14 +285,20 @@ impl ReqwestSubscriptionFetcher {
         if options.route() == FetchRoute::Direct
             && custom_ua.is_none()
             && options.timeout == SUBSCRIPTION_TIMEOUT
+            && !options.accept_invalid_certs
         {
-            return Ok(self.default_client().clone());
+            return Ok(self.default_client()?.clone());
         }
 
         let mut builder = reqwest::Client::builder()
             .timeout(options.timeout)
             .user_agent(custom_ua.unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT))
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy();
+
+        if options.accept_invalid_certs {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
 
         if options.use_proxy {
             let proxy_url = format!("http://127.0.0.1:{}", options.proxy_port);
@@ -301,6 +318,40 @@ impl ReqwestSubscriptionFetcher {
         builder
             .build()
             .map_err(|err| CoreError::Subscription(format!("failed to build HTTP client: {err}")))
+    }
+}
+
+const MAX_REDIRECT_HOPS: usize = 10;
+
+/// Returns `true` when `err` represents a deterministic non-network failure (invalid URL, HTTP
+/// 4xx client error other than 407 Proxy Auth, oversized response, redirect loop, or non-YAML
+/// body) that should short-circuit route fallback instead of retrying across other proxies.
+pub(crate) fn is_non_network_subscription_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::InvalidInput(_) => true,
+        CoreError::Subscription(msg) => {
+            if let Some(rest) = msg.strip_prefix("subscription server returned HTTP ") {
+                let code = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok());
+                if let Some(code) = code {
+                    return (400..500).contains(&code) && code != 407;
+                }
+            }
+            msg.contains("exceeds limit of")
+                || msg.contains("exceeded maximum allowed size")
+                || msg.contains("too many redirects")
+                || msg.contains("redirect target must start with http://")
+                || msg.contains("share-link list")
+                || msg.contains("HTML page")
+                || msg.contains("invalid YAML subscription document")
+                || msg.contains("subscription YAML root must be a mapping")
+                || msg.contains("subscription response body is empty")
+                || msg.contains("neither `proxies` nor `proxy-providers`")
+                || msg.contains("not valid UTF-8")
+        }
+        _ => false,
     }
 }
 
@@ -341,46 +392,128 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
             }
 
             let client = self.build_client(options)?;
-            let response = client.get(trimmed).send().await.map_err(|err| {
-                CoreError::Subscription(format!("HTTP request failed: {}", err.without_url()))
-            })?;
+
+            let mut current_url = trimmed.to_owned();
+            let mut userinfo_header: Option<String> = None;
+            let mut profile_title: Option<String> = None;
+            let mut content_disposition: Option<String> = None;
+            let mut update_interval_mins: Option<u32> = None;
+            let mut web_page_url: Option<String> = None;
+
+            let response = {
+                let mut hops = 0usize;
+                loop {
+                    let resp = client.get(&current_url).send().await.map_err(|err| {
+                        CoreError::Subscription(format!(
+                            "HTTP request failed: {}",
+                            err.without_url()
+                        ))
+                    })?;
+
+                    let headers = resp.headers();
+                    if let Some(h) = header_to_string(headers, "subscription-userinfo")
+                        .or_else(|| header_to_string(headers, "x-oss-meta-subscription-userinfo"))
+                    {
+                        userinfo_header = Some(h);
+                    }
+                    if let Some(h) = header_to_string(headers, "profile-title") {
+                        profile_title = Some(h);
+                    }
+                    if let Some(h) = header_to_string(headers, "content-disposition") {
+                        content_disposition = Some(h);
+                    }
+                    if let Some(mins) = header_to_string(headers, "profile-update-interval")
+                        .as_deref()
+                        .and_then(parse_profile_update_interval_mins)
+                    {
+                        update_interval_mins = Some(mins);
+                    }
+                    if let Some(page) = header_to_string(headers, "profile-web-page-url")
+                        .as_deref()
+                        .and_then(parse_profile_web_page_url)
+                    {
+                        web_page_url = Some(page);
+                    }
+
+                    let status = resp.status();
+                    if matches!(
+                        status,
+                        reqwest::StatusCode::MOVED_PERMANENTLY
+                            | reqwest::StatusCode::FOUND
+                            | reqwest::StatusCode::SEE_OTHER
+                            | reqwest::StatusCode::TEMPORARY_REDIRECT
+                            | reqwest::StatusCode::PERMANENT_REDIRECT
+                    ) {
+                        let Some(location) = header_to_string(headers, "location") else {
+                            return Err(CoreError::Subscription(format!(
+                                "subscription server returned HTTP {status} without Location header"
+                            )));
+                        };
+                        hops += 1;
+                        if hops > MAX_REDIRECT_HOPS {
+                            return Err(CoreError::Subscription(format!(
+                                "subscription exceeded too many redirects (> {MAX_REDIRECT_HOPS})"
+                            )));
+                        }
+                        let base = reqwest::Url::parse(&current_url).map_err(|err| {
+                            CoreError::Subscription(format!("invalid redirect base URL: {err}"))
+                        })?;
+                        let next = base.join(&location).map_err(|err| {
+                            CoreError::Subscription(format!("invalid redirect target URL: {err}"))
+                        })?;
+                        let next_str = next.as_str();
+                        if !is_supported_http_url(next_str) {
+                            return Err(CoreError::Subscription(
+                                "redirect target must start with http:// or https://".into(),
+                            ));
+                        }
+                        current_url = next_str.to_owned();
+                        continue;
+                    }
+
+                    break resp;
+                }
+            };
+
+            let usage = userinfo_header
+                .as_deref()
+                .and_then(parse_subscription_userinfo);
+            let suggested_name = infer_profile_name(
+                &current_url,
+                profile_title.as_deref(),
+                content_disposition.as_deref(),
+            );
 
             let status = response.status();
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                return Ok(FetchedSubscriptionDetails {
+                    subscription: FetchedSubscription {
+                        raw_yaml: String::new(),
+                        suggested_name,
+                        usage,
+                    },
+                    update_interval_mins,
+                    web_page_url,
+                    not_modified: true,
+                });
+            }
             if !status.is_success() {
                 return Err(CoreError::Subscription(format!(
                     "subscription server returned HTTP {status}"
                 )));
             }
 
-            let headers = response.headers();
-            let userinfo_header = header_to_string(headers, "subscription-userinfo")
-                .or_else(|| header_to_string(headers, "x-oss-meta-subscription-userinfo"));
-            let profile_title = header_to_string(headers, "profile-title");
-            let content_disposition = header_to_string(headers, "content-disposition");
-            let update_interval_mins = header_to_string(headers, "profile-update-interval")
-                .as_deref()
-                .and_then(parse_profile_update_interval_mins);
-            let web_page_url = header_to_string(headers, "profile-web-page-url")
-                .as_deref()
-                .and_then(parse_profile_web_page_url);
-
-            let usage = userinfo_header
-                .as_deref()
-                .and_then(parse_subscription_userinfo);
-            let suggested_name = infer_profile_name(
-                trimmed,
-                profile_title.as_deref(),
-                content_disposition.as_deref(),
-            );
-
+            let content_type = header_to_string(response.headers(), "content-type");
             let bytes = read_response_bytes_capped(response, MAX_SUBSCRIPTION_BODY_BYTES)
                 .await
                 .map_err(CoreError::Subscription)?;
-            let mut raw_yaml = String::from_utf8(bytes).map_err(|err| {
-                CoreError::Subscription(format!("subscription response is not valid UTF-8: {err}"))
-            })?;
+            let mut raw_yaml = decode_subscription_bytes(&bytes, content_type.as_deref())?;
             if raw_yaml.starts_with('\u{feff}') {
                 raw_yaml.drain(..'\u{feff}'.len_utf8());
+            }
+
+            if let Some(decoded_yaml) = try_decode_base64_clash_yaml(&raw_yaml) {
+                raw_yaml = decoded_yaml;
             }
 
             validate_remote_profile_yaml(&raw_yaml)?;
@@ -393,9 +526,198 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
                 },
                 update_interval_mins,
                 web_page_url,
+                not_modified: false,
             })
         })
     }
+}
+
+/// Decodes raw subscription response bytes into a Rust `String`, handling UTF-8 (with optional
+/// BOM), UTF-16LE/BE (BOM or `charset=`), ISO-8859-1 / Windows-1252, and GBK/GB18030 (using
+/// native Windows `MultiByteToWideChar` when available, with a graceful lossy fallback on other
+/// platforms for non-binary text).
+fn decode_subscription_bytes(
+    bytes: &[u8],
+    content_type: Option<&str>,
+) -> Result<String, CoreError> {
+    if let Some(stripped) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        && let Ok(text) = std::str::from_utf8(stripped)
+    {
+        return Ok(text.to_owned());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return Ok(decode_utf16_le(rest));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return Ok(decode_utf16_be(rest));
+    }
+
+    let charset = content_type.and_then(extract_charset_param);
+    if let Some(cs) = charset.as_deref() {
+        let lower = cs.to_ascii_lowercase();
+        if lower == "utf-16le" || lower == "utf16le" {
+            return Ok(decode_utf16_le(bytes));
+        }
+        if lower == "utf-16be" || lower == "utf16be" {
+            return Ok(decode_utf16_be(bytes));
+        }
+    }
+
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(text.to_owned());
+    }
+
+    if let Some(cs) = charset.as_deref() {
+        let lower = cs.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" | "cp1252"
+        ) {
+            return Ok(bytes.iter().map(|&b| char::from(b)).collect());
+        }
+        #[cfg(windows)]
+        if matches!(
+            lower.as_str(),
+            "gbk" | "gb2312" | "gb18030" | "cp936" | "x-gbk"
+        ) {
+            let code_page = if lower == "gb18030" { 54936 } else { 936 };
+            if let Some(decoded) = decode_windows_codepage(bytes, code_page) {
+                return Ok(decoded);
+            }
+        }
+    }
+
+    // Reject binary payloads containing NUL bytes; otherwise try Windows GBK/GB18030 auto-decode
+    // before falling back to lossy UTF-8 so YAML with a stray GBK comment/node name still loads.
+    if bytes.contains(&0) {
+        return Err(CoreError::Subscription(
+            "subscription response is not valid UTF-8".into(),
+        ));
+    }
+
+    #[cfg(windows)]
+    if let Some(decoded) =
+        decode_windows_codepage(bytes, 54936).or_else(|| decode_windows_codepage(bytes, 936))
+    {
+        return Ok(decoded);
+    }
+
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn extract_charset_param(content_type: &str) -> Option<String> {
+    for part in content_type.split(';').skip(1) {
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("charset") {
+            let cleaned = val.trim().trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn decode_utf16_le(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_le_bytes(*chunk))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn decode_utf16_be(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|chunk| u16::from_be_bytes(*chunk))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], code_page: u32) -> Option<String> {
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    let len = i32::try_from(bytes.len()).ok()?;
+    if len == 0 {
+        return Some(String::new());
+    }
+    // SAFETY: `bytes` is valid for `len` bytes; passing null output queries the needed UTF-16 length.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has capacity `needed` u16 elements for the conversion output.
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    String::from_utf16(&wide).ok()
+}
+
+/// Decodes a Base64-wrapped Clash/Mihomo YAML body into raw YAML text when the raw payload is not
+/// already a YAML mapping and decodes to a valid mapping containing `proxies` or `proxy-providers`.
+pub(crate) fn try_decode_base64_clash_yaml(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed),
+        Ok(serde_yaml_ng::Value::Mapping(_))
+    ) {
+        return None;
+    }
+    let looks_base64 = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=')
+            || b.is_ascii_whitespace()
+    });
+    if !looks_base64 {
+        return None;
+    }
+    let decoded = decode_base64_utf8(trimmed)?;
+    let decoded_clean = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+    validate_remote_profile_yaml(decoded_clean).ok()?;
+    Some(decoded_clean.to_owned())
 }
 
 /// Reads an HTTP response body incrementally while enforcing a strict maximum byte ceiling.
@@ -468,17 +790,21 @@ pub fn parse_profile_web_page_url(header: &str) -> Option<String> {
     is_supported_http_url(trimmed).then(|| trimmed.to_owned())
 }
 
-/// Parses a `clash://install-config?url=...&name=...` or `clash-verge://install-config?...`
-/// deep-link URL into a validated [`DeepLinkImportRequest`].
+/// Parses a `clash://`, `clash-verge://`, `mihomo://`, `clashmeta://`, or `verve://`
+/// `install-config?url=...&name=...` deep-link URL into a validated [`DeepLinkImportRequest`].
 pub fn parse_deep_link_import_url(raw: &str) -> Result<DeepLinkImportRequest, CoreError> {
     let trimmed = raw.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return Err(CoreError::InvalidInput(
-            "deep-link URL must include a scheme (`clash://` or `clash-verge://`)".into(),
+            "deep-link URL must include a scheme (`clash://`, `clash-verge://`, `mihomo://`, `clashmeta://`, or `verve://`)"
+                .into(),
         ));
     };
 
-    if !scheme.eq_ignore_ascii_case("clash") && !scheme.eq_ignore_ascii_case("clash-verge") {
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "clash" | "clash-verge" | "mihomo" | "clashmeta" | "verve"
+    ) {
         return Err(CoreError::InvalidInput(format!(
             "unsupported deep-link scheme `{scheme}`"
         )));
@@ -495,37 +821,72 @@ pub fn parse_deep_link_import_url(raw: &str) -> Result<DeepLinkImportRequest, Co
     }
 
     let query = query.split('#').next().unwrap_or(query);
-    let mut subscription_url: Option<String> = None;
-    let mut name: Option<String> = None;
+    let mut subscription_url_raw: Option<String> = None;
+    let mut name_raw: Option<String> = None;
+    let mut collecting_url = false;
 
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
         }
-        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = decode_query_component(raw_key);
-        let val = decode_query_component(raw_val);
-        let val_trimmed = val.trim();
-        if val_trimmed.is_empty() {
-            continue;
+        let split = pair.split_once('=');
+        let key_opt = split.map(|(k, _)| decode_query_component(k));
+        if let Some(ref key) = key_opt {
+            if key.eq_ignore_ascii_case("url") {
+                let raw_val = split.map_or("", |(_, v)| v);
+                subscription_url_raw = Some(raw_val.to_owned());
+                collecting_url = true;
+                continue;
+            }
+            if key.eq_ignore_ascii_case("name") {
+                let raw_val = split.map_or("", |(_, v)| v);
+                name_raw = Some(raw_val.to_owned());
+                collecting_url = false;
+                continue;
+            }
         }
-        if key.eq_ignore_ascii_case("url") {
-            subscription_url = Some(val_trimmed.to_owned());
-        } else if key.eq_ignore_ascii_case("name") {
-            name = Some(val_trimmed.to_owned());
+        // Preserve unencoded `&foo=bar` query parameters belonging to an unencoded `url=https://...`.
+        if collecting_url && let Some(ref mut current) = subscription_url_raw {
+            current.push('&');
+            current.push_str(pair);
         }
     }
 
-    let url = subscription_url.ok_or_else(|| {
-        CoreError::InvalidInput("deep-link URL is missing required `url` parameter".into())
-    })?;
-    if !is_supported_http_url(&url) {
+    let url_decoded = subscription_url_raw
+        .as_deref()
+        .map(decode_deep_link_url_param)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::InvalidInput("deep-link URL is missing required `url` parameter".into())
+        })?;
+    if !is_supported_http_url(&url_decoded) {
         return Err(CoreError::InvalidInput(
             "deep-link `url` parameter must start with http:// or https://".into(),
         ));
     }
 
-    Ok(DeepLinkImportRequest { url, name })
+    let name = name_raw
+        .as_deref()
+        .map(decode_query_component)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    Ok(DeepLinkImportRequest {
+        url: url_decoded,
+        name,
+    })
+}
+
+fn decode_deep_link_url_param(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // If the inner URL already starts with an unencoded `http://` or `https://`, preserve it
+    // verbatim (keeping literal `+` signs and any inner `%XX` tokens intact).
+    if is_supported_http_url(trimmed) {
+        return trimmed.to_owned();
+    }
+    // Otherwise percent-decode WITHOUT replacing `+` with space, because `+` is common in tokens.
+    percent_decode_str(trimmed).decode_utf8_lossy().into_owned()
 }
 
 fn decode_query_component(raw: &str) -> String {
@@ -540,6 +901,9 @@ fn decode_query_component(raw: &str) -> String {
 /// Expects semicolon-separated `key=value` tokens such as
 /// `"upload=123; download=456; total=1073741824; expire=1800000000"`.
 pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionUserInfo> {
+    const MAX_SQLITE_U64: u64 = i64::MAX as u64;
+    const MILLIS_THRESHOLD: u64 = 1_000_000_000_000;
+
     let mut upload_bytes = 0u64;
     let mut download_bytes = 0u64;
     let mut total_bytes: Option<u64> = None;
@@ -555,11 +919,18 @@ pub fn parse_subscription_userinfo(header: &str) -> Option<SubscriptionUserInfo>
             continue;
         };
         match key.as_str() {
-            "upload" => upload_bytes = parsed,
-            "download" => download_bytes = parsed,
-            "total" => total_bytes = (parsed > 0).then_some(parsed),
+            "upload" => upload_bytes = parsed.min(MAX_SQLITE_U64),
+            "download" => download_bytes = parsed.min(MAX_SQLITE_U64),
+            "total" => {
+                total_bytes = (parsed > 0 && parsed <= MAX_SQLITE_U64).then_some(parsed);
+            }
             "expire" => {
-                expire_unix_secs = i64::try_from(parsed).ok().filter(|&secs| secs > 0);
+                let normalized = if parsed >= MILLIS_THRESHOLD {
+                    parsed / 1000
+                } else {
+                    parsed
+                };
+                expire_unix_secs = i64::try_from(normalized).ok().filter(|&secs| secs > 0);
             }
             _ => continue,
         }
@@ -582,8 +953,14 @@ fn parse_userinfo_number(raw: &str) -> Option<u64> {
         return Some(int);
     }
     let float = trimmed.parse::<f64>().ok()?;
+    if !float.is_finite() || float < 0.0 {
+        return None;
+    }
+    if float >= u64::MAX as f64 {
+        return Some(u64::MAX);
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    (float.is_finite() && float >= 0.0).then_some(float as u64)
+    Some(float as u64)
 }
 
 /// Infers a human-readable profile name from `profile-title`, `content-disposition`, or `url`.
@@ -612,11 +989,9 @@ fn decode_profile_title(raw: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(encoded) = trimmed
-        .strip_prefix("base64:")
-        .or_else(|| trimmed.strip_prefix("BASE64:"))
-    {
-        if let Some(decoded) = decode_base64_utf8(encoded.trim()) {
+    // Case-insensitive `base64:` prefix (e.g. `base64:`, `Base64:`, `BASE64:`).
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("base64:") {
+        if let Some(decoded) = decode_base64_utf8(trimmed[7..].trim()) {
             let clean = decoded.trim();
             if !clean.is_empty() {
                 return Some(clean.to_owned());
@@ -625,7 +1000,105 @@ fn decode_profile_title(raw: &str) -> Option<String> {
         return None;
     }
 
+    // RFC 2047 encoded words such as `=?UTF-8?B?...?=` or `=?UTF-8?Q?...?=`.
+    if let Some(decoded) = decode_rfc2047_words(trimmed) {
+        let clean = decoded.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_owned());
+        }
+    }
+
+    // Percent-encoded UTF-8 titles (e.g. `%E6%9C%BA%E5%9C%BA`).
+    if has_percent_escape(trimmed) {
+        let decoded = percent_decode_str(trimmed).decode_utf8_lossy();
+        let clean = decoded.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_owned());
+        }
+    }
+
     Some(trimmed.to_owned())
+}
+
+fn has_percent_escape(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+}
+
+fn decode_rfc2047_words(input: &str) -> Option<String> {
+    if !input.contains("=?") || !input.contains("?=") {
+        return None;
+    }
+    let mut out = String::new();
+    let mut rest = input;
+    let mut decoded_any = false;
+    while let Some(start) = rest.find("=?") {
+        let before = &rest[..start];
+        if !decoded_any || !before.trim().is_empty() {
+            out.push_str(before);
+        }
+        let after_prefix = &rest[start + 2..];
+        let Some(end) = after_prefix.find("?=") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let token = &after_prefix[..end];
+        let mut parts = token.splitn(3, '?');
+        let charset = parts.next().unwrap_or("");
+        let encoding = parts.next().unwrap_or("");
+        let payload = parts.next().unwrap_or("");
+        let decoded_chunk = if charset.eq_ignore_ascii_case("utf-8")
+            || charset.eq_ignore_ascii_case("utf8")
+            || charset.eq_ignore_ascii_case("us-ascii")
+        {
+            if encoding.eq_ignore_ascii_case("B") {
+                decode_base64_utf8(payload)
+            } else if encoding.eq_ignore_ascii_case("Q") {
+                decode_rfc2047_q(payload)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(text) = decoded_chunk {
+            out.push_str(&text);
+            decoded_any = true;
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after_prefix[end + 2..];
+    }
+    out.push_str(rest);
+    decoded_any.then_some(out)
+}
+
+fn decode_rfc2047_q(payload: &str) -> Option<String> {
+    let bytes = payload.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'_' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'=' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+                let val = u8::from_str_radix(hex, 16).ok()?;
+                out.push(val);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn decode_base64_utf8(input: &str) -> Option<String> {
@@ -721,13 +1194,14 @@ fn infer_name_from_url(url: &str) -> Option<String> {
         }
     }
 
-    let host = host_port
-        .rsplit_once('@')
-        .map_or(host_port, |(_, h)| h)
-        .split(':')
-        .next()
-        .unwrap_or(host_port)
-        .trim();
+    let after_at = host_port.rsplit_once('@').map_or(host_port, |(_, h)| h);
+    let host = if let Some(rest) = after_at.strip_prefix('[') {
+        rest.split_once(']')
+            .map_or(after_at, |(ipv6, _)| ipv6)
+            .trim()
+    } else {
+        after_at.split(':').next().unwrap_or(after_at).trim()
+    };
     (!host.is_empty()).then(|| host.to_owned())
 }
 
@@ -753,11 +1227,19 @@ pub fn validate_profile_yaml(raw_yaml: &str) -> Result<(), CoreError> {
 }
 
 /// Validates a downloaded remote subscription like [`validate_profile_yaml`] and additionally
-/// requires a `proxies` or `proxy-providers` section, matching Clash Verge Rev's import check.
+/// requires a non-null `proxies` sequence or `proxy-providers` mapping, matching Clash Verge Rev's
+/// import check.
 pub fn validate_remote_profile_yaml(raw_yaml: &str) -> Result<(), CoreError> {
     let mapping = parse_profile_mapping(raw_yaml)?;
-    let has_section = |key: &str| mapping.contains_key(serde_yaml_ng::Value::from(key));
-    if !has_section("proxies") && !has_section("proxy-providers") {
+    let has_proxies = matches!(
+        mapping.get(serde_yaml_ng::Value::from("proxies")),
+        Some(serde_yaml_ng::Value::Sequence(_))
+    );
+    let has_providers = matches!(
+        mapping.get(serde_yaml_ng::Value::from("proxy-providers")),
+        Some(serde_yaml_ng::Value::Mapping(_))
+    );
+    if !has_proxies && !has_providers {
         return Err(CoreError::Subscription(
             "subscription profile contains neither `proxies` nor `proxy-providers`; the URL may \
              not be a Clash/Mihomo subscription"
@@ -771,6 +1253,15 @@ fn parse_profile_mapping(raw_yaml: &str) -> Result<serde_yaml_ng::Mapping, CoreE
     if raw_yaml.trim().is_empty() {
         return Err(CoreError::Subscription(
             "subscription response body is empty".into(),
+        ));
+    }
+
+    if matches!(
+        detect_non_profile_body(raw_yaml),
+        Some(NonProfileBody::Html)
+    ) {
+        return Err(CoreError::Subscription(
+            NonProfileBody::Html.message().into(),
         ));
     }
 
@@ -1271,5 +1762,179 @@ mod tests {
         );
         assert_eq!(generate_profile_id("中文订阅", &[]), "profile");
         assert_eq!(generate_profile_id("中文订阅", &["profile"]), "profile-2");
+    }
+
+    #[tokio::test]
+    async fn reqwest_fetcher_preserves_headers_across_redirects_and_handles_304_and_encodings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. 302 redirect preserving subscription-userinfo, profile-title, update-interval, web-page-url
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Hop 1: 302 with metadata headers
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\n\
+                     Location: http://{addr}/final.yaml\r\n\
+                     subscription-userinfo: upload=10; download=20; total=100; expire=1735689600000\r\n\
+                     profile-title: Base64:5py65Zy6\r\n\
+                     profile-update-interval: 12\r\n\
+                     profile-web-page-url: https://panel.example.com\r\n\
+                     Content-Length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+            // Hop 2: 200 with Base64-wrapped Clash YAML and NO metadata headers
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                // Base64 of "proxies:\n  - { name: hk, type: direct }\n"
+                let b64_yaml = "cHJveGllczoKICAtIHsgbmFtZTogaGssIHR5cGU6IGRpcmVjdCB9Cg==";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{b64_yaml}",
+                    b64_yaml.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let fetcher = ReqwestSubscriptionFetcher::new();
+        let details = fetcher
+            .fetch_detailed_with_options(&format!("http://{addr}/start"), &FetchOptions::default())
+            .await
+            .expect("redirected base64 clash yaml must succeed");
+        let _ = server.await;
+        assert!(!details.not_modified);
+        assert!(details.subscription.raw_yaml.contains("name: hk"));
+        assert_eq!(details.subscription.suggested_name.as_deref(), Some("机场"));
+        assert_eq!(details.update_interval_mins, Some(720));
+        assert_eq!(
+            details.web_page_url.as_deref(),
+            Some("https://panel.example.com")
+        );
+        let usage = details.subscription.usage.expect("usage preserved");
+        assert_eq!(usage.expire_unix_secs, Some(1_735_689_600));
+
+        // 2. HTTP 304 Not Modified returns not_modified = true
+        let listener304 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr304 = listener304.local_addr().unwrap();
+        let server304 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener304.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let details304 = fetcher
+            .fetch_detailed_with_options(&format!("http://{addr304}/sub"), &FetchOptions::default())
+            .await
+            .expect("304 must succeed");
+        let _ = server304.await;
+        assert!(details304.not_modified);
+
+        // 3. UTF-16LE BOM response body decodes cleanly
+        let listener16 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr16 = listener16.local_addr().unwrap();
+        let server16 = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener16.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let yaml = "proxies:\n  - { name: utf16, type: direct }\n";
+                let mut body = vec![0xFFu8, 0xFEu8];
+                for u in yaml.encode_utf16() {
+                    body.extend_from_slice(&u.to_le_bytes());
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-16le\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+        let details16 = fetcher
+            .fetch_detailed_with_options(&format!("http://{addr16}/sub"), &FetchOptions::default())
+            .await
+            .expect("UTF-16LE body must decode");
+        let _ = server16.await;
+        assert!(details16.subscription.raw_yaml.contains("name: utf16"));
+    }
+
+    #[test]
+    fn wave2_parsing_edge_cases_userinfo_titles_ipv6_deeplinks_and_validation() {
+        // userinfo: > i64::MAX total saturates / omits cleanly, 13-digit ms expire normalized
+        let huge_total = (i64::MAX as u64) + 12345;
+        let info = parse_subscription_userinfo(&format!(
+            "upload=1; download=2; total={huge_total}; expire=1800000000000"
+        ))
+        .expect("huge userinfo parses");
+        assert_eq!(info.total_bytes, None);
+        assert_eq!(info.expire_unix_secs, Some(1_800_000_000));
+
+        // profile-title: percent-encoded, case-insensitive Base64:, RFC 2047
+        assert_eq!(
+            infer_profile_name("https://example.com", Some("%E6%9C%BA%E5%9C%BA"), None).as_deref(),
+            Some("机场")
+        );
+        assert_eq!(
+            infer_profile_name("https://example.com", Some("BASE64:5py65Zy6"), None).as_deref(),
+            Some("机场")
+        );
+        assert_eq!(
+            infer_profile_name("https://example.com", Some("=?UTF-8?B?5py65Zy6?="), None)
+                .as_deref(),
+            Some("机场")
+        );
+
+        // IPv6 host inference
+        assert_eq!(
+            infer_profile_name("http://[::1]:8080/", None, None).as_deref(),
+            Some("::1")
+        );
+
+        // Deep links: unencoded &, literal +, and extended schemes
+        let dl1 = parse_deep_link_import_url(
+            "mihomo://install-config?url=https://sub.example.com/get?token=a+b&flag=clash&name=My+Sub",
+        )
+        .expect("mihomo deep link");
+        assert_eq!(dl1.url, "https://sub.example.com/get?token=a+b&flag=clash");
+        assert_eq!(dl1.name.as_deref(), Some("My Sub"));
+
+        let dl2 = parse_deep_link_import_url(
+            "clashmeta://install-config?url=https%3A%2F%2Fsub.example.com%2Fp%3Fk%3Dv",
+        )
+        .expect("clashmeta deep link");
+        assert_eq!(dl2.url, "https://sub.example.com/p?k=v");
+
+        let dl3 = parse_deep_link_import_url(
+            "verve://install-config?url=https://sub.example.com/v&name=VerveSub",
+        )
+        .expect("verve deep link");
+        assert_eq!(dl3.url, "https://sub.example.com/v");
+        assert_eq!(dl3.name.as_deref(), Some("VerveSub"));
+
+        // proxies: null and HTML with colon rejected
+        assert!(validate_remote_profile_yaml("proxies: null\nrules: []\n").is_err());
+        assert!(
+            validate_profile_yaml("<html><title>Error: 403</title></html>").is_err(),
+            "HTML containing colons must be rejected"
+        );
+
+        // Non-network error classification short-circuits fallback
+        assert!(is_non_network_subscription_error(&CoreError::Subscription(
+            "subscription server returned HTTP 404 Not Found".into()
+        )));
+        assert!(is_non_network_subscription_error(&CoreError::Subscription(
+            "invalid YAML subscription document".into()
+        )));
+        assert!(!is_non_network_subscription_error(
+            &CoreError::Subscription("request timed out".into())
+        ));
     }
 }

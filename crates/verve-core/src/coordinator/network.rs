@@ -18,7 +18,10 @@ use verve_sys::{
 };
 
 use crate::commands::{KernelCommand, ServiceControlAction};
-use crate::coordinator::lifecycle::{flush_dns_cache_best_effort, precheck_mixed_port_available};
+use crate::coordinator::lifecycle::{
+    flush_dns_cache_best_effort, precheck_external_controller_available,
+    precheck_mixed_port_available, precheck_mixed_port_ipv6_only,
+};
 use crate::coordinator::recovery::DeferredStart;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, ServiceProbeResult, proxy_mode_to_str, send_reply,
@@ -29,6 +32,13 @@ use crate::snapshot::{ServiceBusyAction, ServiceStatus};
 
 /// Timeout for probing Mihomo health after OS wake or network change.
 const WAKE_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Minimum cooldown between bounded wake/network-change TUN self-heal attempts.
+const TUN_WAKE_RECOVERY_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Short delay before retrying a failed post-wake `fetch_version()` probe prior to escalating to
+/// kernel recovery.
+const WAKE_HEALTH_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Interval between OS system proxy / live TUN read-backs while the kernel runs (independent of
 /// the System Proxy Guard re-apply interval). Reading WinINET / `GET /configs` is cheap.
@@ -238,7 +248,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return;
         }
 
-        self.reconcile_sysproxy_state(guard_due).await;
+        self.reconcile_sysproxy_state(guard_due, true).await;
         if readback_due {
             self.verify_live_tun_state_readback().await;
         }
@@ -247,13 +257,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// Optionally re-applies Verve's takeover on drift (`reapply`, System Proxy Guard), then reads
     /// back the live OS proxy and publishes whether it actually routes through Verve.
     ///
+    /// When `count_tamper` is `false` (for example after an OS wake or network-change event),
+    /// re-applying drift does not increment the tamper circuit-breaker counter.
+    ///
     /// If the OS proxy was changed externally while the guard is disabled, Verve relinquishes
     /// ownership (drops its takeover marker) so stopping the kernel never overwrites the
     /// user's or another application's newer proxy settings.
-    pub(super) async fn reconcile_sysproxy_state(&mut self, reapply: bool) {
+    pub(super) async fn reconcile_sysproxy_state(&mut self, reapply: bool, count_tamper: bool) {
         self.last_runtime_readback = Instant::now();
         if reapply {
-            self.verify_sysproxy_guard_now().await;
+            self.verify_sysproxy_guard_now(count_tamper).await;
         }
 
         let Some(live) = self.read_os_sysproxy_routes_to_verve().await else {
@@ -319,7 +332,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// within [`SYSPROXY_TAMPER_WINDOW`], the guard pauses (publishing
     /// `RuntimeSlice::sysproxy_guard_paused`) instead of fighting it; toggling System Proxy or
     /// the guard setting resumes it.
-    pub(super) async fn verify_sysproxy_guard_now(&mut self) {
+    pub(super) async fn verify_sysproxy_guard_now(&mut self, count_tamper: bool) {
         self.last_sysproxy_guard_check = Instant::now();
         if !self.sysproxy_applied || self.sysproxy_guard_paused {
             return;
@@ -347,7 +360,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         }
 
-        if self.record_sysproxy_tamper(Instant::now()) {
+        if count_tamper && self.record_sysproxy_tamper(Instant::now()) {
             tracing::warn!(
                 limit = SYSPROXY_TAMPER_LIMIT,
                 window_secs = SYSPROXY_TAMPER_WINDOW.as_secs(),
@@ -422,40 +435,110 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
-    /// Responds to `OsEvent::WakeUp` or `OsEvent::NetworkChanged` by checking kernel liveness,
-    /// probing Mihomo health, recycling telemetry WS streams, re-verifying System Proxy Guard via
-    /// `spawn_blocking`, refreshing proxies, and asynchronously refreshing host netinfo.
+    /// Responds to debounced `OsEvent::WakeUp` or `OsEvent::NetworkChanged` by verifying kernel
+    /// liveness & control-plane health (escalating unresponsive kernels to recovery), closing stale
+    /// connections, flushing kernel DNS/Fake-IP & OS DNS caches, recycling telemetry WS streams,
+    /// re-verifying System Proxy Guard without incrementing tamper counts, attempting bounded TUN
+    /// self-heal when TUN died across sleep, refreshing proxies, clearing offline profile refresh
+    /// backoffs, and asynchronously refreshing host netinfo.
     pub(super) async fn handle_os_wake_or_network_change(&mut self, reason: &'static str) {
+        self.system_suspended = false;
         tracing::info!(reason, "handling OS power/network transition event");
         self.check_kernel_liveness().await;
         if self.kernel_expected_running && self.supervisor.is_running() {
-            match tokio::time::timeout(WAKE_HEALTH_PROBE_TIMEOUT, self.kernel.fetch_version()).await
-            {
-                Ok(Ok(version)) => {
-                    tracing::debug!(
-                        reason,
-                        ?version,
-                        "Mihomo control plane healthy after OS transition"
-                    );
+            let mut health_err: Option<String> = None;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(WAKE_HEALTH_RETRY_DELAY).await;
                 }
-                Ok(Err(err)) => {
-                    tracing::warn!(reason, error = %err, "Mihomo health probe failed after OS transition");
-                }
-                Err(_) => {
-                    tracing::warn!(reason, "Mihomo health probe timed out after OS transition");
+                match tokio::time::timeout(WAKE_HEALTH_PROBE_TIMEOUT, self.kernel.fetch_version())
+                    .await
+                {
+                    Ok(Ok(version)) => {
+                        tracing::debug!(
+                            reason,
+                            ?version,
+                            "Mihomo control plane healthy after OS transition"
+                        );
+                        health_err = None;
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        health_err = Some(err.to_string());
+                    }
+                    Err(_) => {
+                        health_err = Some("control-plane probe timed out".into());
+                    }
                 }
             }
+
+            if let Some(detail) = health_err {
+                let loss_msg =
+                    format!("Mihomo control plane unresponsive after {reason}: {detail}");
+                tracing::error!(reason, detail = %detail, "escalating post-transition control-plane failure to kernel recovery");
+                let _ = self.stop_supervisor().await;
+                self.handle_confirmed_kernel_loss(loss_msg, None).await;
+                self.on_network_recovered_profile_updates();
+                return;
+            }
+
+            // Close stale half-open sockets and flush DNS/Fake-IP caches across sleep or network
+            // changes so subsequent requests do not hang on stale routes or expired DNS answers.
+            if let Err(err) = self.kernel.close_connection(None).await {
+                tracing::debug!(reason, error = %err, "failed to close stale connections after OS transition");
+            }
+            if let Err(err) = self.kernel.flush_dns_cache().await {
+                tracing::debug!(reason, error = %err, "failed to flush kernel DNS cache after OS transition");
+            }
+            if let Err(err) = self.kernel.flush_fakeip_cache().await {
+                tracing::debug!(reason, error = %err, "failed to flush kernel Fake-IP cache after OS transition");
+            }
+            flush_dns_cache_best_effort(reason).await;
 
             // Recycle leased telemetry WebSockets so half-open pipes reconnect immediately.
             self.telemetry.reconnect_all();
 
-            // Read back (and, with the guard enabled, re-apply) the OS proxy and confirm TUN so
-            // the switches reflect reality after sleep or a network change.
+            // Read back (and, with the guard enabled, re-apply) the OS proxy WITHOUT counting this
+            // OS transition against the external-tamper circuit breaker.
             self.reconcile_sysproxy_state(
                 self.sysproxy_applied && self.syncable.sysproxy_guard_enabled,
+                false,
             )
             .await;
             self.verify_live_tun_state_readback().await;
+
+            // If TUN is desired and is confirmed down (outside an active startup grace window),
+            // attempt bounded self-healing once per cooldown window.
+            if self.syncable.tun_enabled
+                && self.tun_start_verify.is_none()
+                && !self.snapshots.snapshot().runtime.tun_enabled
+            {
+                let cooldown_ok = self
+                    .last_tun_wake_recovery
+                    .is_none_or(|at| at.elapsed() >= TUN_WAKE_RECOVERY_COOLDOWN);
+                if cooldown_ok {
+                    self.last_tun_wake_recovery = Some(Instant::now());
+                    tracing::warn!(
+                        reason,
+                        "TUN device down after OS transition; attempting bounded TUN recovery"
+                    );
+                    let patch = serde_json::json!({ "tun": { "enable": true } });
+                    let patched = self.kernel.patch_config(&patch).await.is_ok();
+                    if patched {
+                        self.begin_tun_start_verification().await;
+                    } else if let Some(active_id) = self.syncable.active_profile_id.clone()
+                        && let Err(err) = self
+                            .compile_reload_and_refresh_active(&active_id, None)
+                            .await
+                    {
+                        tracing::warn!(
+                            reason,
+                            error = %err,
+                            "bounded TUN recovery reload after OS transition failed"
+                        );
+                    }
+                }
+            }
 
             if let Err(err) = self.refresh_proxies_internal().await {
                 tracing::debug!(
@@ -465,6 +548,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 );
             }
         }
+
+        // Clear offline subscription-refresh backoff and promptly re-check any due profiles.
+        self.on_network_recovered_profile_updates();
+
         tokio::task::spawn_blocking(move || {
             let interfaces = collect_network_interfaces();
             tracing::debug!(
@@ -475,19 +562,57 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Switches global proxy mode via fast `PATCH /configs` (`<5ms`, zero connection drop!) and
-    /// persists `settings.toml` without blocking `run_loop` on a synchronous `mihomo -t` preflight.
-    ///
-    /// Subsequent kernel starts/reloads always recompile `active.yaml` fresh from `settings.toml`.
+    /// Switches global proxy mode via fast `PATCH /configs` (`<5ms`), persists `settings.toml`,
+    /// updates committed `active.yaml` (and re-stages it in Service Mode so rollback never
+    /// silently reverts the proxy mode), honors `auto_close_connections`, and refreshes proxies
+    /// when switching to `ProxyMode::Global` so `GLOBAL.now` stays up-to-date.
     pub(super) async fn handle_set_proxy_mode(&mut self, mode: ProxyMode) -> Result<(), CoreError> {
         let mode_str = proxy_mode_to_str(mode).to_owned();
+        let mode_changed = self.syncable.proxy_mode != mode_str;
 
         if self.supervisor.is_running() {
             self.kernel.set_mode(mode).await?;
         }
 
-        self.syncable.proxy_mode = mode_str;
+        self.syncable.proxy_mode = mode_str.clone();
         self.config_manager.save_syncable(&self.syncable)?;
+
+        // Keep committed `active.yaml` (and service-staged copy) in sync with the new mode so
+        // subsequent restarts or rollbacks never revert to a stale proxy mode.
+        let runtime_dir = self.config_manager.runtime_dir();
+        let active_path = runtime_dir.join("active.yaml");
+        if active_path.is_file()
+            && let Ok(existing) = tokio::fs::read_to_string(&active_path).await
+        {
+            let updated = update_yaml_top_level_mode(&existing, &mode_str);
+            if updated != existing {
+                let write_path = active_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    verve_config::atomic_write_str(&write_path, &updated)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "failed to update active.yaml mode");
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "failed to join active.yaml mode update");
+                    }
+                }
+            }
+            if matches!(self.supervisor, KernelSupervisor::Service(_))
+                && let Err(err) = self
+                    .supervisor
+                    .stage_runtime(&active_path, &runtime_dir)
+                    .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    "failed to re-stage service active.yaml after proxy mode change"
+                );
+            }
+        }
 
         self.snapshots.publish_runtime(|runtime| {
             runtime.proxy_mode = mode;
@@ -495,6 +620,29 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
+
+        if self.supervisor.is_running() {
+            if mode_changed && self.syncable.auto_close_connections {
+                if let Err(err) = self.kernel.close_connection(None).await {
+                    tracing::warn!(
+                        error = %err,
+                        "auto_close_connections after proxy mode change failed"
+                    );
+                } else {
+                    self.snapshots.publish_activity(|activity| {
+                        activity.connections = Arc::new(Vec::new());
+                    });
+                }
+            }
+            if mode == ProxyMode::Global
+                && let Err(err) = self.refresh_proxies_internal().await
+            {
+                tracing::debug!(
+                    error = %err,
+                    "proxy topology refresh after switching to Global mode failed"
+                );
+            }
+        }
 
         Ok(())
     }
@@ -600,7 +748,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         // Privilege gating on platforms where Direct Mode TUN requires OS elevation (e.g. Windows
         // Wintun): require either an available & compatible privileged service or elevated privileges.
         if enabled && verve_sys::PlatformCapabilities::current().requires_elevated_direct_tun() {
-            let probe = probe_service_status_detailed(self.config.service_ipc_client.clone()).await;
+            let probe = probe_service_status_detailed(
+                self.config.service_ipc_client.clone(),
+                self.resolve_kernel_binary(),
+            )
+            .await;
             let service_ready =
                 matches!(probe.status, ServiceStatus::Available { .. }) && !probe.needs_repair;
             let elevated = is_process_elevated();
@@ -802,6 +954,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         });
 
+        if self.supervisor.is_running()
+            && self.syncable.auto_close_connections
+            && enabled != prev_syncable.tun_enabled
+        {
+            if let Err(err) = self.kernel.close_connection(None).await {
+                tracing::warn!(
+                    error = %err,
+                    "auto_close_connections after TUN toggle failed"
+                );
+            } else {
+                self.snapshots.publish_activity(|activity| {
+                    activity.connections = Arc::new(Vec::new());
+                });
+            }
+        }
+
         flush_dns_cache_best_effort(if enabled {
             "tun_enabled"
         } else {
@@ -812,7 +980,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    /// Transactional inbound network update with `mixed_port` conflict precheck and rollback.
+    /// Transactional inbound network update with `mixed_port` / `allow_lan` / IPv6 conflict
+    /// precheck and rollback.
     pub(super) async fn handle_update_network_settings(
         &mut self,
         mixed_port: u16,
@@ -832,10 +1001,26 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         candidate.normalize_and_validate()?;
 
         let port_changed = candidate.mixed_port != self.syncable.mixed_port;
-        if port_changed && self.config.precheck_mixed_port {
+        let allow_lan_widened = !self.syncable.allow_lan && candidate.allow_lan;
+        let ipv6_enabled = !self.syncable.ipv6 && candidate.ipv6;
+        if (port_changed || allow_lan_widened || ipv6_enabled) && self.config.precheck_mixed_port {
             let service_mode = matches!(self.supervisor, KernelSupervisor::Service(_));
-            precheck_mixed_port_available(candidate.mixed_port, candidate.allow_lan, service_mode)
+            if port_changed || allow_lan_widened {
+                precheck_mixed_port_available(
+                    candidate.mixed_port,
+                    candidate.allow_lan,
+                    candidate.ipv6,
+                    service_mode,
+                )
                 .await?;
+            } else {
+                precheck_mixed_port_ipv6_only(
+                    candidate.mixed_port,
+                    candidate.allow_lan,
+                    service_mode,
+                )
+                .await?;
+            }
         }
 
         let prev_syncable = std::mem::replace(&mut self.syncable, candidate);
@@ -1150,6 +1335,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         candidate.external_controller = config;
         candidate.normalize_and_validate()?;
 
+        let addr_needs_precheck = candidate.external_controller.enabled
+            && self.config.precheck_mixed_port
+            && (!self.syncable.external_controller.enabled
+                || candidate.external_controller.listen_addr
+                    != self.syncable.external_controller.listen_addr
+                || !self.supervisor.is_running());
+        if addr_needs_precheck {
+            let service_mode = matches!(self.supervisor, KernelSupervisor::Service(_));
+            precheck_external_controller_available(
+                &candidate.external_controller.listen_addr,
+                service_mode,
+            )
+            .await?;
+        }
+
         let prev_secret = self.expected_controller_secret();
         let new_secret = (candidate.external_controller.enabled
             && !candidate.external_controller.secret.is_empty())
@@ -1226,6 +1426,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let backend = Arc::clone(&self.service_control_backend);
         let tx = self.internal_tx.clone();
 
+        let resolved_bin = self.resolve_kernel_binary();
         match action {
             ServiceControlAction::CheckStatus => {
                 let epoch = self.service_probe_epoch;
@@ -1235,7 +1436,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                 });
                 tokio::spawn(async move {
-                    let probe = probe_service_status_detailed(ipc_client).await;
+                    let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
@@ -1332,7 +1533,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .install_service_with_options(&trusted_dirs, &allowed_sha256)
                         .await
                     {
-                        let probe = probe_service_status_detailed(ipc_client).await;
+                        let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             epoch,
                             action: ServiceControlAction::Install,
@@ -1346,8 +1547,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
                     // Poll service readiness up to 5s after installation so SCM startup completes
                     // before updating RuntimeSlice and replying to callers.
-                    let probe =
-                        poll_service_ready(ipc_client, SERVICE_INSTALL_READY_POLL_TIMEOUT).await;
+                    let probe = poll_service_ready(
+                        ipc_client,
+                        resolved_bin,
+                        SERVICE_INSTALL_READY_POLL_TIMEOUT,
+                    )
+                    .await;
                     let result = match &probe.status {
                         ServiceStatus::Available { .. } if !probe.needs_repair => {
                             Ok(probe.status.clone())
@@ -1413,7 +1618,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
                 tokio::spawn(async move {
                     if let Err(err) = backend.uninstall_service().await {
-                        let probe = probe_service_status_detailed(ipc_client).await;
+                        let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             epoch,
                             action: ServiceControlAction::Uninstall,
@@ -1425,7 +1630,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         return;
                     }
 
-                    let probe = probe_service_status_detailed(ipc_client).await;
+                    let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
@@ -1508,11 +1713,12 @@ pub(super) fn is_non_user_writable_install_dir(binary_path: &Path) -> bool {
 
 async fn poll_service_ready(
     client: Option<Arc<dyn ServiceIpcClient>>,
+    resolved_binary: Option<PathBuf>,
     max_wait: Duration,
 ) -> ServiceProbeResult {
     let deadline = tokio::time::Instant::now() + max_wait;
     loop {
-        let probe = probe_service_status_detailed(client.clone()).await;
+        let probe = probe_service_status_detailed(client.clone(), resolved_binary.clone()).await;
         if matches!(probe.status, ServiceStatus::Available { .. }) {
             return probe;
         }
@@ -1527,6 +1733,7 @@ async fn poll_service_ready(
 
 pub(super) async fn probe_service_status_detailed(
     client: Option<Arc<dyn ServiceIpcClient>>,
+    resolved_binary: Option<PathBuf>,
 ) -> ServiceProbeResult {
     let Some(client) = client else {
         return ServiceProbeResult {
@@ -1549,6 +1756,20 @@ pub(super) async fn probe_service_status_detailed(
                 .service_version
                 .as_deref()
                 .is_some_and(|v| !v.is_empty() && v != expected_version);
+            let policy_drift = match (info.policy.as_ref(), resolved_binary.as_deref()) {
+                (Some(policy), Some(bin_path)) => {
+                    check_service_policy_drift(policy, bin_path).await
+                }
+                _ => false,
+            };
+            let needs_repair = version_mismatch || policy_drift;
+            let error_kind = if version_mismatch {
+                Some(ServiceErrorKind::UnsupportedVersion)
+            } else if policy_drift {
+                Some(ServiceErrorKind::UntrustedBinary)
+            } else {
+                None
+            };
             ServiceProbeResult {
                 status: ServiceStatus::Available {
                     running_pid: if info.status.running {
@@ -1558,8 +1779,8 @@ pub(super) async fn probe_service_status_detailed(
                     },
                 },
                 service_version: info.service_version,
-                needs_repair: version_mismatch,
-                error_kind: version_mismatch.then_some(ServiceErrorKind::UnsupportedVersion),
+                needs_repair,
+                error_kind,
                 supports_staging: info.supports_stage_runtime,
                 last_exit_reason: info.last_exit_reason,
                 restart_count: info.restart_count,
@@ -1580,6 +1801,109 @@ pub(super) async fn probe_service_status_detailed(
             }
         }
     }
+}
+
+/// Checks whether `bin_path` is disallowed by `policy` (moved portable directory, replaced
+/// user-writable binary outside `trusted_dirs`, or missing/mismatched SHA-256 pin).
+async fn check_service_policy_drift(
+    policy: &verve_kernel::RemoteServicePolicy,
+    bin_path: &Path,
+) -> bool {
+    if !policy.trusted_dirs.is_empty() {
+        let in_trusted = policy
+            .trusted_dirs
+            .iter()
+            .any(|dir| path_is_inside_dir(bin_path, dir));
+        if !in_trusted {
+            return true;
+        }
+    }
+
+    let needs_pin = bin_path.is_file() && !is_non_user_writable_install_dir(bin_path);
+    if needs_pin {
+        if !policy.allow_sha256.is_empty() {
+            let bin_clone = bin_path.to_path_buf();
+            let actual = tokio::task::spawn_blocking(move || {
+                std::fs::read(&bin_clone)
+                    .ok()
+                    .map(|bytes| sha256_hex(&bytes))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(hash) = actual
+                && !policy
+                    .allow_sha256
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(&hash))
+            {
+                return true;
+            }
+        } else if policy.pinned_sha256_count == 0 {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let raw = canonical.to_string_lossy();
+        #[cfg(windows)]
+        {
+            let clean = raw.replace('/', "\\").to_ascii_lowercase();
+            clean
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&clean)
+                .trim_end_matches('\\')
+                .to_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            raw.trim_end_matches('/').to_owned()
+        }
+    };
+    let p = norm(path);
+    let d = norm(dir);
+    if d.is_empty() {
+        return false;
+    }
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    p == d || (p.starts_with(&d) && p.as_bytes().get(d.len()).is_some_and(|&b| b == sep as u8))
+}
+
+/// Updates (or prepends) the top-level `mode:` scalar in a compiled `active.yaml` document
+/// without running a full recompile or `mihomo -t` preflight.
+pub(super) fn update_yaml_top_level_mode(yaml: &str, mode_str: &str) -> String {
+    let line_ending = if yaml.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut replaced = false;
+    let mut out = String::with_capacity(yaml.len() + 16);
+    for segment in yaml.split_inclusive('\n') {
+        let stripped = segment.trim_end_matches(['\r', '\n']);
+        if !replaced
+            && !stripped.starts_with([' ', '\t', '#'])
+            && let Some(rest) = stripped.strip_prefix("mode:")
+            && (rest.is_empty() || rest.starts_with([' ', '\t']))
+        {
+            out.push_str("mode: ");
+            out.push_str(mode_str);
+            out.push_str(line_ending);
+            replaced = true;
+            continue;
+        }
+        out.push_str(segment);
+    }
+    if !replaced {
+        let mut prefixed = String::with_capacity(yaml.len() + mode_str.len() + 10);
+        prefixed.push_str("mode: ");
+        prefixed.push_str(mode_str);
+        prefixed.push_str(line_ending);
+        prefixed.push_str(yaml);
+        return prefixed;
+    }
+    out
 }
 
 #[cfg(test)]

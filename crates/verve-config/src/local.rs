@@ -225,14 +225,22 @@ impl LocalMachineConfig {
             CURRENT_LOCAL_SCHEMA_VERSION,
             migrate_local_step,
         )?;
+        #[cfg(windows)]
+        dpapi::unprotect_webdav_secrets(&mut config.webdav);
         config.normalize_and_validate()?;
         Ok((config, report))
     }
 
     /// Validates and serializes this configuration into a TOML string.
+    ///
+    /// On Windows, non-empty `webdav.password` and `webdav.backup_passphrase` values are
+    /// transparently protected with per-user DPAPI (`CryptProtectData` with
+    /// `CRYPTPROTECT_UI_FORBIDDEN`) and stored with a `"dpapi:"` prefix.
     pub fn to_toml_string(&self) -> Result<String, ConfigError> {
         let mut normalized = self.clone();
         normalized.normalize_and_validate()?;
+        #[cfg(windows)]
+        dpapi::protect_webdav_secrets(&mut normalized.webdav)?;
         Ok(toml::to_string_pretty(&normalized)?)
     }
 
@@ -298,6 +306,223 @@ fn migrate_local_step(from_version: u32, _table: &mut toml::Table) -> Result<(),
     }
 }
 
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use super::WebDavConfig;
+    use crate::ConfigError;
+
+    const DPAPI_PREFIX: &str = "dpapi:";
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[repr(C)]
+    struct CryptIntegerBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const CryptIntegerBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const CryptIntegerBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptIntegerBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const CryptIntegerBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const CryptIntegerBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *const c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptIntegerBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    pub(super) fn protect_webdav_secrets(webdav: &mut WebDavConfig) -> Result<(), ConfigError> {
+        webdav.password = protect_secret("webdav.password", &webdav.password)?;
+        webdav.backup_passphrase =
+            protect_secret("webdav.backup_passphrase", &webdav.backup_passphrase)?;
+        Ok(())
+    }
+
+    pub(super) fn unprotect_webdav_secrets(webdav: &mut WebDavConfig) {
+        unprotect_secret_in_place(&mut webdav.password);
+        unprotect_secret_in_place(&mut webdav.backup_passphrase);
+    }
+
+    fn protect_secret(field: &'static str, raw: &str) -> Result<String, ConfigError> {
+        if raw.is_empty() || raw.starts_with(DPAPI_PREFIX) {
+            return Ok(raw.to_owned());
+        }
+        let plain = raw.as_bytes();
+        let cb_data = u32::try_from(plain.len()).map_err(|_| ConfigError::InvalidField {
+            field,
+            value: "[REDACTED]".into(),
+            reason: "secret exceeds DPAPI buffer length".into(),
+        })?;
+        let input = CryptIntegerBlob {
+            cb_data,
+            pb_data: plain.as_ptr().cast_mut(),
+        };
+        let mut output = CryptIntegerBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        // SAFETY: `input` points to valid bytes for the duration of the call; `output` is
+        // populated by Windows and released via `LocalFree` before returning.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err(ConfigError::InvalidField {
+                field,
+                value: "[REDACTED]".into(),
+                reason: format!(
+                    "Windows DPAPI CryptProtectData failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        // SAFETY: `output.pb_data` is non-null with `output.cb_data` initialized bytes allocated
+        // by DPAPI. Copy into a Rust `Vec<u8>` and immediately release with `LocalFree`.
+        let cipher = unsafe {
+            let slice = std::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
+            let copied = slice.to_vec();
+            LocalFree(output.pb_data.cast());
+            copied
+        };
+        Ok(format!("{DPAPI_PREFIX}{}", encode_base64(&cipher)))
+    }
+
+    fn unprotect_secret_in_place(value: &mut String) {
+        let Some(encoded) = value.strip_prefix(DPAPI_PREFIX) else {
+            // Legacy plaintext entry: preserve seamlessly without modification.
+            return;
+        };
+        let Some(cipher) = decode_base64(encoded.trim()) else {
+            value.clear();
+            return;
+        };
+        let Ok(cb_data) = u32::try_from(cipher.len()) else {
+            value.clear();
+            return;
+        };
+        let input = CryptIntegerBlob {
+            cb_data,
+            pb_data: cipher.as_ptr().cast_mut(),
+        };
+        let mut output = CryptIntegerBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        // SAFETY: `input` points to `cipher` for the duration of the call; `output` is allocated
+        // by Windows and freed via `LocalFree`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            // Decryption fails when a portable config moves across Windows user/machine profiles;
+            // clear the unusable secret so the rest of `local.toml` still loads intact.
+            value.clear();
+            return;
+        }
+        // SAFETY: `output.pb_data` is non-null with `output.cb_data` bytes; copy and free.
+        let plain = unsafe {
+            let slice = std::slice::from_raw_parts(output.pb_data, output.cb_data as usize);
+            let copied = slice.to_vec();
+            LocalFree(output.pb_data.cast());
+            copied
+        };
+        match String::from_utf8(plain) {
+            Ok(decoded) => *value = decoded,
+            Err(_) => value.clear(),
+        }
+    }
+
+    const B64_TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn encode_base64(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(B64_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(B64_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            if i + 1 < input.len() {
+                out.push(B64_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if i + 2 < input.len() {
+                out.push(B64_TABLE[(triple & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            i += 3;
+        }
+        out
+    }
+
+    fn decode_base64(input: &str) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut accum: u32 = 0;
+        let mut bits: u8 = 0;
+        for byte in input.bytes() {
+            if byte.is_ascii_whitespace() || byte == b'=' {
+                continue;
+            }
+            let val = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            accum = (accum << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((accum >> bits) & 0xFF) as u8);
+            }
+        }
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +561,72 @@ mod tests {
         let local_rendered = format!("{local:?}");
         assert!(!local_rendered.contains("super-secret-password"));
         assert!(!local_rendered.contains("vault-master-passphrase"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dpapi_protects_webdav_secrets_and_reads_legacy_plaintext() {
+        let local = LocalMachineConfig {
+            webdav: WebDavConfig {
+                enabled: true,
+                url: "https://dav.example.com/remote.php/dav".into(),
+                username: "alice".into(),
+                password: "super-secret-password".into(),
+                remote_dir: "/verve-backups".into(),
+                backup_passphrase: "vault-master-passphrase".into(),
+                auto_sync_interval_mins: Some(30),
+                use_proxy: true,
+            },
+            ..Default::default()
+        };
+
+        let serialized = local.to_toml_string().expect("serialize with DPAPI");
+        assert!(!serialized.contains("super-secret-password"));
+        assert!(!serialized.contains("vault-master-passphrase"));
+        assert!(serialized.contains("password = \"dpapi:"));
+        assert!(serialized.contains("backup_passphrase = \"dpapi:"));
+
+        let restored = LocalMachineConfig::from_toml_str(&serialized).expect("decrypt DPAPI");
+        assert_eq!(restored.webdav.password, "super-secret-password");
+        assert_eq!(restored.webdav.backup_passphrase, "vault-master-passphrase");
+        assert!(restored.webdav.use_proxy);
+
+        // Legacy plaintext `local.toml` continues to load seamlessly.
+        let legacy_toml = r#"
+schema_version = 1
+
+[webdav]
+enabled = true
+url = "https://dav.example.com"
+username = "bob"
+password = "legacy-plain-password"
+backup_passphrase = "legacy-plain-passphrase"
+"#;
+        let legacy = LocalMachineConfig::from_toml_str(legacy_toml).expect("legacy plaintext");
+        assert_eq!(legacy.webdav.password, "legacy-plain-password");
+        assert_eq!(legacy.webdav.backup_passphrase, "legacy-plain-passphrase");
+
+        // Corrupt DPAPI payload clears only the unusable secret without failing config load.
+        let corrupt_toml = r#"
+schema_version = 1
+
+[webdav]
+enabled = false
+url = "https://dav.example.com"
+username = "carol"
+password = "dpapi:!!!not-valid-dpapi!!!"
+backup_passphrase = "dpapi:AAAA"
+"#;
+        let recovered = LocalMachineConfig::from_toml_str(corrupt_toml).expect("corrupt dpapi");
+        assert_eq!(recovered.webdav.username, "carol");
+        assert!(recovered.webdav.password.is_empty());
+        assert!(recovered.webdav.backup_passphrase.is_empty());
+
+        // Sanitized diagnostic TOML uses REDACTED_PLACEHOLDER, never DPAPI ciphertext.
+        let sanitized = local.to_sanitized_toml_string().expect("sanitized toml");
+        assert!(sanitized.contains(REDACTED_PLACEHOLDER));
+        assert!(!sanitized.contains("dpapi:"));
+        assert!(!sanitized.contains("super-secret-password"));
+        assert!(!sanitized.contains("vault-master-passphrase"));
     }
 }

@@ -6,6 +6,7 @@ use verve_config::HotkeysConfig;
 use verve_kernel::{ProxyKernel, ProxyMode};
 use verve_sys::{GlobalHotkeyManager, HotkeyAction, HotkeySpec, HotkeySyncReport};
 
+use crate::coordinator::recovery::DeferredStart;
 use crate::coordinator::{AppCoordinator, parse_proxy_mode};
 use crate::error::CoreError;
 
@@ -80,10 +81,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
             }
             HotkeyAction::RestartKernel => {
-                if let Err(err) = self.handle_restart_kernel().await {
-                    tracing::warn!(error = %err, "hotkey RestartKernel failed");
-                    self.snapshots.publish_runtime(|r| r.set_core_error(&err));
-                }
+                self.reset_crash_recovery();
+                self.start_with_geo_gate(DeferredStart::Restart(None)).await;
             }
         }
     }

@@ -248,7 +248,12 @@ impl ImportClient {
             return Some(dir.to_path_buf());
         }
         let nested_candidates: &[&[&str]] = match self {
-            Self::ClashVergeRev | Self::FlClash => &[],
+            Self::ClashVergeRev => &[
+                &[".config"],
+                &[".config", "io.github.clash-verge-rev.clash-verge-rev"],
+                &[".config", "clash-verge"],
+            ],
+            Self::FlClash => &[],
             Self::ClashParty | Self::Sparkle | Self::ClashForWindows | Self::GuiForClash => {
                 &[&["data"]]
             }
@@ -632,7 +637,154 @@ pub fn read_client_import_plan(
         ImportClient::GuiForClash => gui_for_clash::read_plan(client, &mut ctx)?,
     };
     plan.notes.extend(std::mem::take(&mut ctx.notes));
+    finalize_client_import_plan(&mut plan);
     Ok(plan)
+}
+
+/// Validates cached YAML, deduplicates profiles within the same source client, and notes local
+/// file-based provider references that cannot be copied automatically.
+fn finalize_client_import_plan(plan: &mut ClientImportPlan) {
+    let mut kept: Vec<ClientProfilePlan> = Vec::with_capacity(plan.profiles.len());
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut seen_local_yaml: HashSet<String> = HashSet::new();
+
+    for mut profile in std::mem::take(&mut plan.profiles) {
+        // 1. Validate cached YAML so HTML error pages or corrupt files fall back to refresh
+        //    (remote) or are skipped cleanly (local) instead of failing import/activation.
+        let mut parsed_mapping: Option<serde_yaml_ng::Mapping> = None;
+        if let Some(raw) = profile.yaml.as_deref() {
+            match validate_cached_profile_yaml(raw) {
+                Ok(map) => parsed_mapping = Some(map),
+                Err(error) => match profile.source {
+                    ProfileSource::Remote { .. } => {
+                        profile.yaml = None;
+                        let note = ClientImportNote::RemoteProfileNeedsRefresh {
+                            name: profile.name.clone(),
+                        };
+                        if !plan.notes.contains(&note) {
+                            plan.notes.push(note);
+                        }
+                    }
+                    ProfileSource::Local => {
+                        plan.notes.push(ClientImportNote::Unparsable {
+                            file: profile.name.clone(),
+                            error,
+                        });
+                        plan.notes.push(ClientImportNote::LocalProfileSkipped {
+                            name: profile.name.clone(),
+                        });
+                        continue;
+                    }
+                },
+            }
+        }
+
+        // 2. Deduplicate profiles within the same source client (same remote URL or identical
+        //    local YAML body).
+        match &profile.source {
+            ProfileSource::Remote { url, .. } => {
+                let key = url.trim().to_owned();
+                if !seen_urls.insert(key.clone()) {
+                    if profile.current && !kept.iter().any(|p| p.current)
+                        && let Some(prev) = kept.iter_mut().find(|p| {
+                            matches!(&p.source, ProfileSource::Remote { url: u, .. } if u.trim() == key)
+                        })
+                    {
+                        prev.current = true;
+                    }
+                    plan.notes.push(ClientImportNote::ProfileAlreadyPresent {
+                        name: profile.name.clone(),
+                    });
+                    continue;
+                }
+            }
+            ProfileSource::Local => {
+                if let Some(raw) = profile.yaml.as_deref() {
+                    let key = raw.trim().to_owned();
+                    if !seen_local_yaml.insert(key.clone()) {
+                        if profile.current
+                            && !kept.iter().any(|p| p.current)
+                            && let Some(prev) = kept.iter_mut().find(|p| {
+                                matches!(p.source, ProfileSource::Local)
+                                    && p.yaml.as_deref().map(str::trim) == Some(key.as_str())
+                            })
+                        {
+                            prev.current = true;
+                        }
+                        plan.notes.push(ClientImportNote::ProfileAlreadyPresent {
+                            name: profile.name.clone(),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. Emit a note when an imported profile references local file-based providers.
+        if let Some(map) = parsed_mapping.as_ref() {
+            let local_providers = find_local_file_providers(map);
+            if !local_providers.is_empty() {
+                let already_noted = plan.notes.iter().any(|n| {
+                    matches!(
+                        n,
+                        ClientImportNote::PartialMapping { detail }
+                            if detail.contains("file providers") && detail.contains(&profile.name)
+                    )
+                });
+                if !already_noted {
+                    plan.notes.push(ClientImportNote::PartialMapping {
+                        detail: format!(
+                            "Profile `{}` references local file provider(s) [{}]; local provider files are not copied automatically",
+                            profile.name,
+                            local_providers.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+
+        kept.push(profile);
+    }
+
+    plan.profiles = kept;
+}
+
+fn validate_cached_profile_yaml(raw: &str) -> Result<serde_yaml_ng::Mapping, String> {
+    crate::subscription::validate_profile_yaml(raw).map_err(|err| err.to_string())?;
+    match serde_yaml_ng::from_str::<Value>(raw) {
+        Ok(Value::Mapping(map)) => Ok(map),
+        Ok(_) => Err("cached profile YAML root must be a mapping".into()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn find_local_file_providers(doc: &serde_yaml_ng::Mapping) -> Vec<String> {
+    let mut found = Vec::new();
+    for section in ["proxy-providers", "rule-providers"] {
+        let Some(providers) = doc.get(section).and_then(Value::as_mapping) else {
+            continue;
+        };
+        for (name_val, cfg_val) in providers {
+            let Some(cfg) = cfg_val.as_mapping() else {
+                continue;
+            };
+            let kind = cfg.get("type").and_then(Value::as_str).map(str::trim);
+            let has_path = cfg
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty());
+            let has_url = cfg
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| !u.trim().is_empty());
+            let is_local_file = kind.is_some_and(|k| k.eq_ignore_ascii_case("file"))
+                || (kind.is_none() && has_path && !has_url);
+            if is_local_file && let Some(name) = name_val.as_str() {
+                found.push(format!("{section}.{name}"));
+            }
+        }
+    }
+    found
 }
 
 // -------------------------------------------------------------------------------------------
@@ -640,7 +792,13 @@ pub fn read_client_import_plan(
 
 fn looks_like_dir_direct(client: ImportClient, dir: &Path) -> bool {
     match client {
-        ImportClient::ClashVergeRev | ImportClient::ClashVerge => {
+        ImportClient::ClashVergeRev => {
+            dir.join("verge.yaml").is_file()
+                || dir.join("profiles.yaml").is_file()
+                || (dir.join("PORTABLE").exists()
+                    && (dir.join("config.yaml").is_file() || dir.join("profiles").is_dir()))
+        }
+        ImportClient::ClashVerge => {
             dir.join("verge.yaml").is_file() || dir.join("profiles.yaml").is_file()
         }
         ImportClient::ClashParty | ImportClient::Sparkle => {

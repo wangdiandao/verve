@@ -107,9 +107,9 @@ pub(crate) fn build_diagnostic_preview(
     let redacted_local_toml = input.local.to_sanitized_toml_string()?;
 
     let active_yaml_path = input.runtime_dir.join("active.yaml");
-    let redacted_active_yaml = match std::fs::read_to_string(&active_yaml_path) {
-        Ok(raw) => sanitize_yaml_secrets(&raw),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let raw_active_yaml = match std::fs::read_to_string(&active_yaml_path) {
+        Ok(raw) => Some(raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
             return Err(CoreError::Diagnostics(format!(
                 "failed to read `{}`: {err}",
@@ -117,10 +117,15 @@ pub(crate) fn build_diagnostic_preview(
             )));
         }
     };
+    let redacted_active_yaml = raw_active_yaml
+        .as_deref()
+        .map(sanitize_yaml_secrets)
+        .unwrap_or_default();
 
     let network_interfaces = collect_network_interfaces();
 
-    let literal_secrets = collect_known_secrets(&input.syncable, &input.local);
+    let literal_secrets =
+        collect_known_secrets_with_yaml(&input.syncable, &input.local, raw_active_yaml.as_deref());
     let recent_logs_tail =
         build_sanitized_logs_tail(&input.logs, &input.logs_dir, &literal_secrets);
 
@@ -190,8 +195,12 @@ pub(crate) fn build_diagnostic_preview(
 }
 
 /// Atomically writes a deflated diagnostic `.zip` bundle to `output_path`.
+///
+/// Always includes the latest sanitized `crash-*.log` (when present in `logs_dir`) as its own ZIP
+/// entry in addition to `recent-logs.txt`, even when a newer `verve.log.*` exists after restart.
 pub(crate) fn write_diagnostic_bundle_zip(
     preview: &DiagnosticPreview,
+    latest_crash_log: Option<(&str, &str)>,
     output_path: &Path,
 ) -> Result<(), CoreError> {
     let mut cursor = Cursor::new(Vec::with_capacity(16 * 1024));
@@ -225,6 +234,15 @@ pub(crate) fn write_diagnostic_bundle_zip(
             })?;
         }
 
+        if let Some((crash_name, crash_text)) = latest_crash_log {
+            writer.start_file(crash_name, options).map_err(|err| {
+                CoreError::Diagnostics(format!("zip start `{crash_name}` failed: {err}"))
+            })?;
+            writer.write_all(crash_text.as_bytes()).map_err(|err| {
+                CoreError::Diagnostics(format!("zip write `{crash_name}` failed: {err}"))
+            })?;
+        }
+
         writer
             .finish()
             .map_err(|err| CoreError::Diagnostics(format!("zip finalize failed: {err}")))?;
@@ -233,6 +251,20 @@ pub(crate) fn write_diagnostic_bundle_zip(
     let archive_bytes = cursor.into_inner();
     atomic_write_bytes(output_path, &archive_bytes)?;
     Ok(())
+}
+
+/// Reads and sanitizes the latest `crash-*.log` in `logs_dir`, if present.
+pub(crate) fn read_sanitized_latest_crash_log(
+    input: &DiagnosticBuildInput,
+) -> Option<(String, String)> {
+    let (file_name, raw) = read_latest_crash_log_tail(&input.logs_dir)?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let raw_active_yaml = std::fs::read_to_string(input.runtime_dir.join("active.yaml")).ok();
+    let secrets =
+        collect_known_secrets_with_yaml(&input.syncable, &input.local, raw_active_yaml.as_deref());
+    Some((file_name, sanitize_log_text(&raw, &secrets)))
 }
 
 /// Formats log entries as `[HH:MM:SS.mmm] [LEVEL] payload` lines.
@@ -258,18 +290,22 @@ pub fn format_logs_text(logs: &VecDeque<LogEntry>) -> String {
     out
 }
 
-/// Atomically exports formatted log lines to `output_path` and returns the number of lines written.
+/// Atomically exports sanitized formatted log lines to `output_path` and returns the number of
+/// lines written.
 pub(crate) fn write_logs_text_file(
     logs: &VecDeque<LogEntry>,
     output_path: &Path,
+    literal_secrets: &[String],
 ) -> Result<usize, CoreError> {
     let text = format_logs_text(logs);
-    atomic_write_str(output_path, &text)?;
+    let sanitized = sanitize_log_text(&text, literal_secrets);
+    atomic_write_str(output_path, &sanitized)?;
     Ok(logs.len())
 }
 
-/// Scrubs credentials, bearer tokens, sensitive key/value pairs, URL tokens, and known literal
-/// secrets from diagnostic log text.
+/// Scrubs credentials, bearer tokens, sensitive key/value pairs (including space-separated
+/// `key: value` / `"password": "secret"` forms), URL tokens, and known literal secrets from
+/// diagnostic log text.
 pub fn sanitize_log_text(raw: &str, literal_secrets: &[String]) -> String {
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
@@ -292,9 +328,28 @@ fn sanitize_log_line(line: &str, literal_secrets: &[String]) -> String {
     scrubbed = redact_auth_scheme_tokens(&scrubbed, "bearer ");
     scrubbed = redact_auth_scheme_tokens(&scrubbed, "basic ");
 
-    // Scrub whitespace-delimited tokens containing URLs or sensitive `key=value` / `key: value` pairs.
-    let mut tokens: Vec<String> = Vec::new();
-    for token in scrubbed.split_whitespace() {
+    // Scrub whitespace-delimited tokens containing URLs, inline `key=value`/`key:value`, and
+    // space-separated `key: value` / `"password": "secret"` pairs.
+    let raw_tokens: Vec<&str> = scrubbed.split_whitespace().collect();
+    let mut tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        let token = raw_tokens[i];
+        if i + 1 < raw_tokens.len() && is_sensitive_key_prefix_token(token) {
+            let next = raw_tokens[i + 1];
+            // Preserve `Authorization: Bearer [REDACTED]` / `Basic [REDACTED]` already scrubbed above.
+            let is_auth_scheme = (next.eq_ignore_ascii_case("bearer")
+                || next.eq_ignore_ascii_case("basic"))
+                && raw_tokens
+                    .get(i + 2)
+                    .is_some_and(|after| after.contains(REDACTED_PLACEHOLDER));
+            if !is_auth_scheme {
+                tokens.push(token.to_owned());
+                tokens.push(redact_standalone_value_token(next));
+                i += 2;
+                continue;
+            }
+        }
         if token.contains("://") {
             tokens.push(sanitize_url_token(token));
         } else if let Some(redacted) = redact_sensitive_kv_token(token) {
@@ -302,9 +357,65 @@ fn sanitize_log_line(line: &str, literal_secrets: &[String]) -> String {
         } else {
             tokens.push(token.to_owned());
         }
+        i += 1;
     }
 
     tokens.join(" ")
+}
+
+fn is_sensitive_key_name(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "secret"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "token"
+            | "uuid"
+            | "psk"
+            | "pre-shared-key"
+            | "preshared-key"
+            | "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "api-key"
+            | "api_key"
+            | "access_token"
+            | "access-token"
+            | "private_key"
+            | "private-key"
+            | "auth"
+            | "authentication"
+            | "protocol-param"
+    ) || key_lower.contains("secret")
+        || key_lower.contains("password")
+        || key_lower.contains("passphrase")
+        || key_lower.contains("token")
+}
+
+/// Returns `true` when `token` is a standalone sensitive key followed by `:` or `=` (such as
+/// `"password":`, `secret:`, or `token=`) whose value resides in the next whitespace-delimited token.
+fn is_sensitive_key_prefix_token(token: &str) -> bool {
+    let Some(lhs) = token.strip_suffix(':').or_else(|| token.strip_suffix('=')) else {
+        return false;
+    };
+    let key_lower = lhs
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    !key_lower.is_empty() && is_sensitive_key_name(&key_lower)
+}
+
+fn redact_standalone_value_token(val: &str) -> String {
+    let leading_trim = val.trim_start_matches(['"', '\'', '(', '[', '{', '`']);
+    let prefix_len = val.len() - leading_trim.len();
+    let trimmed = leading_trim.trim_end_matches(['"', '\'', ',', ';', ')', ']', '}', '`']);
+    let suffix_len = leading_trim.len() - trimmed.len();
+    let prefix = &val[..prefix_len];
+    let suffix = &val[val.len() - suffix_len..];
+    if trimmed.is_empty() {
+        return val.to_owned();
+    }
+    format!("{prefix}{REDACTED_PLACEHOLDER}{suffix}")
 }
 
 fn redact_auth_scheme_tokens(input: &str, scheme_prefix: &str) -> String {
@@ -367,30 +478,7 @@ fn redact_sensitive_kv_token(token: &str) -> Option<String> {
     let key_lower = lhs
         .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .to_ascii_lowercase();
-    let sensitive = matches!(
-        key_lower.as_str(),
-        "secret"
-            | "password"
-            | "passwd"
-            | "passphrase"
-            | "token"
-            | "uuid"
-            | "psk"
-            | "authorization"
-            | "cookie"
-            | "api-key"
-            | "api_key"
-            | "access_token"
-            | "access-token"
-            | "private_key"
-            | "private-key"
-            | "auth"
-    ) || key_lower.contains("secret")
-        || key_lower.contains("password")
-        || key_lower.contains("passphrase")
-        || key_lower.contains("token");
-
-    if !sensitive {
+    if !is_sensitive_key_name(&key_lower) {
         return None;
     }
 
@@ -403,7 +491,20 @@ fn redact_sensitive_kv_token(token: &str) -> Option<String> {
     Some(format!("{lhs}{sep}{REDACTED_PLACEHOLDER}{suffix}"))
 }
 
-fn collect_known_secrets(syncable: &SyncableConfig, local: &LocalMachineConfig) -> Vec<String> {
+pub(crate) fn collect_known_secrets_for_export(
+    syncable: &SyncableConfig,
+    local: &LocalMachineConfig,
+    runtime_dir: &Path,
+) -> Vec<String> {
+    let raw_active_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).ok();
+    collect_known_secrets_with_yaml(syncable, local, raw_active_yaml.as_deref())
+}
+
+fn collect_known_secrets_with_yaml(
+    syncable: &SyncableConfig,
+    local: &LocalMachineConfig,
+    raw_active_yaml: Option<&str>,
+) -> Vec<String> {
     let mut secrets = Vec::new();
     let mut push_if_non_empty = |val: &str| {
         let trimmed = val.trim();
@@ -413,6 +514,7 @@ fn collect_known_secrets(syncable: &SyncableConfig, local: &LocalMachineConfig) 
     };
 
     push_if_non_empty(&syncable.external_controller.secret);
+    push_if_non_empty(&local.webdav.username);
     push_if_non_empty(&local.webdav.password);
     push_if_non_empty(&local.webdav.backup_passphrase);
     push_if_non_empty(&local.webdav.url);
@@ -421,10 +523,61 @@ fn collect_known_secrets(syncable: &SyncableConfig, local: &LocalMachineConfig) 
             push_if_non_empty(url);
         }
     }
+    if let Some(yaml) = raw_active_yaml {
+        collect_active_yaml_secrets(yaml, &mut push_if_non_empty);
+    }
     // Scrub longer literals first so substrings never partially match ahead of full URLs/secrets.
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets.dedup();
     secrets
+}
+
+fn collect_active_yaml_secrets(yaml: &str, push: &mut impl FnMut(&str)) {
+    let Ok(root) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml) else {
+        return;
+    };
+    if let Some(secret) = root.get("secret").and_then(serde_yaml_ng::Value::as_str) {
+        push(secret);
+    }
+    if let Some(auth_list) = root
+        .get("authentication")
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    {
+        for entry in auth_list.iter().filter_map(serde_yaml_ng::Value::as_str) {
+            push(entry);
+            if let Some((user, pass)) = entry.split_once(':') {
+                push(user);
+                push(pass);
+            }
+        }
+    }
+    if let Some(proxies) = root
+        .get("proxies")
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    {
+        const PROXY_SECRET_KEYS: &[&str] = &[
+            "password",
+            "uuid",
+            "private-key",
+            "pre-shared-key",
+            "preshared-key",
+            "psk",
+            "auth-str",
+            "token",
+            "protocol-param",
+            "username",
+        ];
+        for proxy in proxies.iter().filter_map(serde_yaml_ng::Value::as_mapping) {
+            for &key in PROXY_SECRET_KEYS {
+                if let Some(val) = proxy
+                    .get(serde_yaml_ng::Value::from(key))
+                    .and_then(serde_yaml_ng::Value::as_str)
+                {
+                    push(val);
+                }
+            }
+        }
+    }
 }
 
 fn build_sanitized_logs_tail(
@@ -461,6 +614,15 @@ fn build_sanitized_logs_tail_with_service_candidates(
         let sanitized = sanitize_log_text(&disk_tail, literal_secrets);
         sections.push(format!(
             "=== Application Log Tail ({file_name}) ===\n{sanitized}"
+        ));
+    }
+
+    if let Some((crash_name, crash_tail)) = read_latest_crash_log_tail(logs_dir)
+        && !crash_tail.trim().is_empty()
+    {
+        let sanitized = sanitize_log_text(&crash_tail, literal_secrets);
+        sections.push(format!(
+            "=== Latest Crash Report ({crash_name}) ===\n{sanitized}"
         ));
     }
 
@@ -528,7 +690,44 @@ fn read_latest_rotated_log_tail(logs_dir: &Path) -> Option<(String, String)> {
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if file_name == "verve-service.log" || file_name == "verve-service.log.1" {
+        if file_name == "verve-service.log"
+            || file_name == "verve-service.log.1"
+            || is_crash_log_file_name(&file_name)
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if newest
+            .as_ref()
+            .is_none_or(|(best_t, _, _)| modified > *best_t)
+        {
+            newest = Some((modified, path, file_name));
+        }
+    }
+
+    let (_, path, file_name) = newest?;
+    let tail = read_log_file_tail(&path)?;
+    Some((file_name, tail))
+}
+
+fn is_crash_log_file_name(file_name: &str) -> bool {
+    file_name.starts_with("crash-") && file_name.ends_with(".log")
+}
+
+fn read_latest_crash_log_tail(logs_dir: &Path) -> Option<(String, String)> {
+    let entries = std::fs::read_dir(logs_dir).ok()?;
+    let mut newest: Option<(SystemTime, PathBuf, String)> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !is_crash_log_file_name(&file_name) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -688,5 +887,101 @@ mod tests {
             );
         }
         assert!(with_service.contains(REDACTED_PLACEHOLDER));
+    }
+
+    #[test]
+    fn wave2_diagnostics_space_colon_redaction_active_yaml_secrets_and_crash_log_bundling() {
+        // 1. Space-separated `key: value` and JSON `"password": "secret"` redaction
+        let raw = concat!(
+            "2026-12-14 INFO password: MyColonPassword\n",
+            "2026-12-14 INFO {\"password\": \"JsonSecret42\", \"token\": \"Tok99\"}\n",
+        );
+        let scrubbed = sanitize_log_text(raw, &[]);
+        for secret in ["MyColonPassword", "JsonSecret42", "Tok99"] {
+            assert!(
+                !scrubbed.contains(secret),
+                "scrubbed log leaked `{secret}`:\n{scrubbed}"
+            );
+        }
+
+        // 2. collect_known_secrets_with_yaml captures webdav.username and active YAML proxy creds
+        let syncable = SyncableConfig::default();
+        let mut local = LocalMachineConfig::default();
+        local.webdav.username = "dav_alice_user".into();
+        let active_yaml = "\
+secret: ActiveCtrlSecret
+authentication:
+  - proxyuser:proxypass99
+proxies:
+  - name: hk
+    type: vmess
+    uuid: 99999999-aaaa-bbbb-cccc-dddddddddddd
+    password: NodePassword88
+    private-key: WgPrivKey77
+";
+        let secrets = collect_known_secrets_with_yaml(&syncable, &local, Some(active_yaml));
+        for expected in [
+            "dav_alice_user",
+            "ActiveCtrlSecret",
+            "proxyuser",
+            "proxypass99",
+            "99999999-aaaa-bbbb-cccc-dddddddddddd",
+            "NodePassword88",
+            "WgPrivKey77",
+        ] {
+            assert!(
+                secrets.iter().any(|s| s == expected),
+                "missing `{expected}` in {secrets:?}"
+            );
+        }
+
+        // 3. Latest crash-*.log is ALWAYS included in both tail and ZIP even when verve.log is newer
+        let dir = tempfile::tempdir().unwrap();
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(
+            logs_dir.join("crash-2026-12-10.log"),
+            "PANIC at main.rs:10 password=CrashSecret123\n",
+        )
+        .unwrap();
+        // Write verve.log after crash log so verve.log has a strictly newer mtime.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(logs_dir.join("verve.log"), "2026-12-14 INFO healthy\n").unwrap();
+
+        let in_mem = VecDeque::new();
+        let tail = build_sanitized_logs_tail_with_service_candidates(&in_mem, &logs_dir, &[], &[]);
+        assert!(tail.contains("=== Latest Crash Report (crash-2026-12-10.log) ==="));
+        assert!(tail.contains("PANIC at main.rs:10"));
+        assert!(!tail.contains("CrashSecret123"));
+
+        let zip_path = dir.path().join("diag.zip");
+        let preview = DiagnosticPreview {
+            summary_text: "{}".into(),
+            system_info_json: "{}".into(),
+            network_interfaces: Vec::new(),
+            redacted_settings_toml: String::new(),
+            redacted_local_toml: String::new(),
+            redacted_active_yaml: String::new(),
+            recent_logs_tail: tail,
+        };
+        let latest_crash = read_latest_crash_log_tail(&logs_dir)
+            .map(|(name, raw)| (name, sanitize_log_text(&raw, &[])));
+        write_diagnostic_bundle_zip(
+            &preview,
+            latest_crash
+                .as_ref()
+                .map(|(name, body)| (name.as_str(), body.as_str())),
+            &zip_path,
+        )
+        .unwrap();
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut crash_entry = archive
+            .by_name("crash-2026-12-10.log")
+            .expect("crash log must be bundled into diagnostic ZIP");
+        let mut crash_body = String::new();
+        std::io::Read::read_to_string(&mut crash_entry, &mut crash_body).unwrap();
+        assert!(crash_body.contains("PANIC at main.rs:10"));
+        assert!(!crash_body.contains("CrashSecret123"));
     }
 }

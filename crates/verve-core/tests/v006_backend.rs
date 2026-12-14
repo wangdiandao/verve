@@ -1161,10 +1161,10 @@ rules:
         .expect("export logs text");
     assert_eq!(exported_count, 2);
     let logs_txt = std::fs::read_to_string(&logs_txt_path).expect("read exported logs");
-    assert!(logs_txt.contains("[01:02:03.456] [INFO] connected via Bearer TopSecretCtrl#9999\n"));
-    assert!(
-        logs_txt.contains("[01:02:04.000] [ERROR] upstream failed for VaultMasterPassphrase77\n")
-    );
+    assert!(logs_txt.contains("[01:02:03.456] [INFO] connected via Bearer <REDACTED>\n"));
+    assert!(logs_txt.contains("[01:02:04.000] [ERROR] upstream failed for <REDACTED>\n"));
+    assert!(!logs_txt.contains("TopSecretCtrl#9999"));
+    assert!(!logs_txt.contains("VaultMasterPassphrase77"));
 
     handle.shutdown().await.expect("shutdown");
 }

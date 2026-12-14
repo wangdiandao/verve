@@ -28,7 +28,10 @@ use verve_kernel::{
     KernelSupervisor, LogLevel, ProviderKind, ProxyKernel, ProxyMode, TelemetryKind,
 };
 use verve_sync::{BackupMeta, DynBackupBackend};
-use verve_sys::{AutoLaunchBackend, GlobalHotkeyManager, OsEvent, OsEventBus, SystemProxyManager};
+use verve_sys::{
+    AutoLaunchBackend, AutoLaunchManager, GlobalHotkeyManager, OsEvent, OsEventBus,
+    SystemProxyManager,
+};
 
 use crate::commands::{AppCommand, BatchRefreshResult, CommandBus, ServiceControlAction};
 use crate::error::CoreError;
@@ -60,6 +63,11 @@ use builder::{
 };
 
 const AUTO_UPDATE_TICK_SECS: u64 = 60;
+/// Short startup delay before checking due remote profile updates so boot stays responsive
+/// without waiting a full 60-second tick.
+const INITIAL_PROFILE_AUTO_UPDATE_DELAY: Duration = Duration::from_secs(5);
+/// Trailing-edge debounce window for OS `WakeUp` / `NetworkChanged` bursts inside the coordinator.
+const OS_TRANSITION_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// Structured output of probing `verve-service` over Protocol v2.
 #[derive(Debug, Clone)]
@@ -96,11 +104,17 @@ pub(super) enum InternalEvent {
     RefreshProfile {
         profile_id: String,
         generation: u64,
+        requested_url: String,
         result: Result<FetchedSubscriptionDetails, CoreError>,
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
     },
     BatchRefresh {
-        results: Vec<(String, u64, Result<FetchedSubscriptionDetails, CoreError>)>,
+        results: Vec<(
+            String,
+            u64,
+            String,
+            Result<FetchedSubscriptionDetails, CoreError>,
+        )>,
         reply: Option<oneshot::Sender<Result<BatchRefreshResult, CoreError>>>,
     },
     /// A latency test batch resolved its targets; they are now in flight.
@@ -140,8 +154,9 @@ pub(super) enum InternalEvent {
         result: Result<BackupMeta, CoreError>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     },
-    WebDavRestored {
-        result: Result<Box<SyncableConfig>, CoreError>,
+    WebDavArchivePulled {
+        passphrase: String,
+        result: Result<Vec<u8>, CoreError>,
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
     UpdateChecked {
@@ -222,8 +237,18 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) next_profile_refresh_gen: u64,
     /// Single-flight guard for WebDAV backup uploads.
     pub(super) webdav_backup_in_flight: bool,
+    /// Single-flight guard for WebDAV snapshot restores.
+    pub(super) webdav_restore_in_flight: bool,
     /// Single-flight guard for GitHub update checks.
     pub(super) update_check_in_flight: bool,
+    /// Pending debounced OS wake/network transition `(reason, fire_at)`.
+    pub(super) pending_os_transition: Option<(&'static str, tokio::time::Instant)>,
+    /// Whether the OS recently signalled a suspend transition (`PBT_APMSUSPEND`).
+    pub(super) system_suspended: bool,
+    /// Last time wake/network recovery attempted a bounded TUN self-heal.
+    pub(super) last_tun_wake_recovery: Option<Instant>,
+    /// Idempotent guard ensuring `handle_shutdown` / `handle_session_ending` run at most once.
+    pub(super) shutdown_completed: bool,
     pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
     pub(super) shutdown_token: CancellationToken,
     pub(super) config: CoordinatorConfig,
@@ -253,10 +278,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let LoadedSettings {
             syncable,
             mut local,
-            store_notices,
+            mut store_notices,
         } = loaded;
         clear_stale_skipped_update_version(&mut local, env!("CARGO_PKG_VERSION"), &config_manager);
-        let state_store = config_manager.open_state_store()?;
+        let (state_store, state_store_notice) = config_manager.open_state_store_or_recover()?;
+        if let Some(notice) = state_store_notice {
+            tracing::warn!(
+                file = %notice.file,
+                kind = ?notice.kind,
+                "SQLite state store recovered at startup"
+            );
+            store_notices.push(notice);
+        }
         let sysproxy_backend = config
             .system_proxy_backend
             .clone()
@@ -471,7 +504,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             in_flight_profile_refreshes: BTreeMap::new(),
             next_profile_refresh_gen: 1,
             webdav_backup_in_flight: false,
+            webdav_restore_in_flight: false,
             update_check_in_flight: false,
+            pending_os_transition: None,
+            system_suspended: false,
+            last_tun_wake_recovery: None,
+            shutdown_completed: false,
             internal_tx,
             shutdown_token,
             config,
@@ -515,25 +553,27 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             });
         }
 
-        // Re-sync the OS login auto-launch target path on boot so moving/reinstalling Verve to
-        // a different directory (e.g. `C:\Program Files\Verve` -> `D:\Program Files\Verve`) never
-        // leaves a stale startup registry entry while `local.auto_launch` remains `true`.
-        if self.local.auto_launch && !self.has_custom_auto_launch_backend {
+        // Reconcile the OS login auto-launch target path on boot without overriding a user's
+        // manual disable in Windows Task Manager (`StartupApproved\Run`).
+        if !self.has_custom_auto_launch_backend {
+            let desired_auto_launch = self.local.auto_launch;
             let silent_start = self.local.silent_start;
             tokio::task::spawn_blocking(move || {
                 match builder::default_auto_launch_backend(silent_start) {
                     Ok(backend) => {
-                        if let Err(err) = backend.set_enabled(true) {
+                        let manager =
+                            AutoLaunchManager::new(builder::SharedAutoLaunchBackend(backend));
+                        if let Err(err) = manager.reconcile(desired_auto_launch) {
                             tracing::warn!(
                                 error = %err,
-                                "background startup auto-launch path sync failed"
+                                "background startup auto-launch reconciliation failed"
                             );
                         }
                     }
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
-                            "failed to initialize auto-launch backend for startup path sync"
+                            "failed to initialize auto-launch backend for startup reconciliation"
                         );
                     }
                 }
@@ -552,6 +592,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.schedule_due_update_check();
 
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
+        let mut suspend_rx = self.os_events.as_ref().map(OsEventBus::subscribe_suspend);
+        let mut initial_profile_update_due =
+            Some(tokio::time::Instant::now() + INITIAL_PROFILE_AUTO_UPDATE_DELAY);
         let mut auto_update_tick =
             tokio::time::interval(Duration::from_secs(AUTO_UPDATE_TICK_SECS));
         auto_update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -588,10 +631,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             self.handle_hotkey_triggered(action).await;
                         }
                         Ok(OsEvent::WakeUp) => {
-                            self.handle_os_wake_or_network_change("wake_up").await;
+                            self.queue_os_transition("wake_up");
                         }
                         Ok(OsEvent::NetworkChanged) => {
-                            self.handle_os_wake_or_network_change("network_changed").await;
+                            self.queue_os_transition("network_changed");
                         }
                         Ok(OsEvent::SessionEnding) => {
                             tracing::info!("received OsEvent::SessionEnding; running urgent cleanup");
@@ -606,6 +649,31 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             os_rx = None;
                         }
                     }
+                }
+                suspend_evt = recv_optional_suspend(&mut suspend_rx), if suspend_rx.is_some() => {
+                    match suspend_evt {
+                        Ok(()) => {
+                            tracing::info!("received OS suspend signal; deferring network transitions until wake");
+                            self.system_suspended = true;
+                            self.pending_os_transition = None;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            self.system_suspended = true;
+                            self.pending_os_transition = None;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            suspend_rx = None;
+                        }
+                    }
+                }
+                () = sleep_until_optional(self.pending_os_transition.map(|(_, at)| at)), if self.pending_os_transition.is_some() => {
+                    if let Some((reason, _)) = self.pending_os_transition.take() {
+                        self.handle_os_wake_or_network_change(reason).await;
+                    }
+                }
+                () = sleep_until_optional(initial_profile_update_due), if initial_profile_update_due.is_some() => {
+                    initial_profile_update_due = None;
+                    self.schedule_due_profile_updates();
                 }
                 () = sleep_until_optional(self.crash_restart_due), if self.crash_restart_due.is_some() => {
                     self.run_scheduled_crash_restart().await;
@@ -628,6 +696,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         let _ = self.handle_shutdown().await;
+    }
+
+    fn queue_os_transition(&mut self, reason: &'static str) {
+        if reason == "wake_up" {
+            self.system_suspended = false;
+        }
+        let merged_reason = match self.pending_os_transition {
+            Some(("wake_up", _)) => "wake_up",
+            _ => reason,
+        };
+        self.pending_os_transition = Some((
+            merged_reason,
+            tokio::time::Instant::now() + OS_TRANSITION_DEBOUNCE,
+        ));
     }
 
     /// Reconciles the kernel `/logs` stream severity with `syncable.log_level`, reopening a leased
@@ -657,11 +739,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             InternalEvent::RefreshProfile {
                 profile_id,
                 generation,
+                requested_url,
                 result,
                 reply,
             } => {
                 let res = self
-                    .commit_refreshed_profile(&profile_id, generation, result)
+                    .commit_refreshed_profile(&profile_id, generation, &requested_url, result)
                     .await;
                 send_reply("refresh_profile", reply, res);
             }
@@ -792,11 +875,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 send_reply("webdav_backup_now", reply, result);
             }
-            InternalEvent::WebDavRestored { result, reply } => {
-                let res = match result {
-                    Ok(restored) => self.apply_restored_syncable(*restored).await,
-                    Err(err) => Err(err),
-                };
+            InternalEvent::WebDavArchivePulled {
+                passphrase,
+                result,
+                reply,
+            } => {
+                let res = self.finish_webdav_restore(passphrase, result).await;
+                self.webdav_restore_in_flight = false;
                 send_reply("webdav_restore_snapshot", reply, res);
             }
             InternalEvent::UpdateChecked {
@@ -936,6 +1021,7 @@ pub(super) fn parse_log_level(raw: &str) -> LogLevel {
         "debug" => LogLevel::Debug,
         "warning" | "warn" => LogLevel::Warning,
         "error" => LogLevel::Error,
+        "silent" => LogLevel::Silent,
         _ => LogLevel::Info,
     }
 }
@@ -975,6 +1061,15 @@ async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
 async fn recv_optional_os_event(
     rx: &mut Option<broadcast::Receiver<OsEvent>>,
 ) -> Result<OsEvent, broadcast::error::RecvError> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_optional_suspend(
+    rx: &mut Option<broadcast::Receiver<()>>,
+) -> Result<(), broadcast::error::RecvError> {
     match rx {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,

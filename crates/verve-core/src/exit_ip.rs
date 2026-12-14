@@ -6,10 +6,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::error::CoreError;
 use crate::http::{OutboundHttpOptions, build_outbound_client};
-use crate::subscription::read_response_bytes_capped;
+use crate::subscription::{ProxyCredentials, read_response_bytes_capped};
 
 const EXIT_IP_TIMEOUT: Duration = Duration::from_secs(8);
 const EXIT_IP_USER_AGENT: &str = concat!("Verve/", env!("CARGO_PKG_VERSION"));
@@ -54,6 +55,18 @@ pub trait ExitIpLookup: Send + Sync + 'static {
         &'a self,
         proxy_port: Option<u16>,
     ) -> Pin<Box<dyn Future<Output = Result<ExitIpInfo, CoreError>> + Send + 'a>>;
+
+    /// Probes the current public egress IP with optional proxy Basic credentials and cancellation.
+    ///
+    /// Defaults to delegating to [`Self::lookup`] for backwards compatibility with existing mocks.
+    fn lookup_with_options<'a>(
+        &'a self,
+        proxy_port: Option<u16>,
+        _proxy_auth: Option<ProxyCredentials>,
+        _cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<ExitIpInfo, CoreError>> + Send + 'a>> {
+        self.lookup(proxy_port)
+    }
 }
 
 /// Production [`ExitIpLookup`] backed by `reqwest` with lazy TLS initialization.
@@ -94,13 +107,18 @@ impl ReqwestExitIpLookup {
         }
     }
 
-    fn build_client(&self, proxy_port: Option<u16>) -> Result<reqwest::Client, CoreError> {
+    fn build_client(
+        &self,
+        proxy_port: Option<u16>,
+        proxy_auth: Option<&ProxyCredentials>,
+    ) -> Result<reqwest::Client, CoreError> {
         if let Some(port) = proxy_port {
             let proxy_url = format!("http://127.0.0.1:{port}");
             return build_outbound_client(
                 OutboundHttpOptions::new(EXIT_IP_USER_AGENT)
                     .timeout(self.timeout)
-                    .proxy_url(&proxy_url),
+                    .proxy_url(&proxy_url)
+                    .proxy_auth(proxy_auth),
             )
             .map_err(|err| {
                 CoreError::ExitIp(format!(
@@ -109,15 +127,16 @@ impl ReqwestExitIpLookup {
             });
         }
 
-        let client = self.direct_client.get_or_init(|| {
-            build_outbound_client(
-                OutboundHttpOptions::new(EXIT_IP_USER_AGENT)
-                    .timeout(self.timeout)
-                    .no_proxy(true),
-            )
-            .unwrap_or_else(|_| reqwest::Client::new())
-        });
-        Ok(client.clone())
+        if let Some(client) = self.direct_client.get() {
+            return Ok(client.clone());
+        }
+        let client = build_outbound_client(
+            OutboundHttpOptions::new(EXIT_IP_USER_AGENT)
+                .timeout(self.timeout)
+                .no_proxy(true),
+        )
+        .map_err(|err| CoreError::ExitIp(format!("failed to build direct HTTP client: {err}")))?;
+        Ok(self.direct_client.get_or_init(|| client).clone())
     }
 }
 
@@ -126,19 +145,38 @@ impl ExitIpLookup for ReqwestExitIpLookup {
         &'a self,
         proxy_port: Option<u16>,
     ) -> Pin<Box<dyn Future<Output = Result<ExitIpInfo, CoreError>> + Send + 'a>> {
+        self.lookup_with_options(proxy_port, None, CancellationToken::new())
+    }
+
+    fn lookup_with_options<'a>(
+        &'a self,
+        proxy_port: Option<u16>,
+        proxy_auth: Option<ProxyCredentials>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<ExitIpInfo, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             if self.endpoints.is_empty() {
                 return Err(CoreError::ExitIp(
                     "no exit IP probe endpoints configured".into(),
                 ));
             }
+            if cancel.is_cancelled() {
+                return Err(CoreError::ExitIp("exit IP lookup cancelled".into()));
+            }
 
-            let client = self.build_client(proxy_port)?;
+            let client = self.build_client(proxy_port, proxy_auth.as_ref())?;
             let via_proxy = proxy_port.is_some();
             let mut last_error: Option<String> = None;
 
             for endpoint in &self.endpoints {
-                match probe_single_endpoint(&client, endpoint, via_proxy).await {
+                let probe = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(CoreError::ExitIp("exit IP lookup cancelled".into()));
+                    }
+                    res = probe_single_endpoint(&client, endpoint, via_proxy) => res,
+                };
+                match probe {
                     Ok(info) => return Ok(info),
                     Err(err) => {
                         tracing::debug!(endpoint = %endpoint, error = %err, "exit IP probe endpoint failed");

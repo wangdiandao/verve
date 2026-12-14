@@ -245,9 +245,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             previous.push((file, self.config_manager.read_override_file(file).ok()));
             self.config_manager.write_override_file(file, content)?;
         }
+        // CFW Mixin's enabled switch lives in Chromium LevelDB and uses shallow replacement, so
+        // keep Global Merge disabled after import until the user reviews and enables it.
+        let auto_enable_merge = plan.client != ImportClient::ClashForWindows;
         let result = self
             .handle_set_global_overrides_enabled(
-                plan.global_merge.as_ref().map(|_| true),
+                plan.global_merge.as_ref().map(|_| auto_enable_merge),
                 plan.global_script.as_ref().map(|_| true),
             )
             .await;
