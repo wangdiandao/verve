@@ -4,6 +4,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-15
+
 ### Core & Kernel
 
 - Fixed direct subscription refreshes and direct WebDAV requests being hijacked by an active TUN default route / Fake-IP DNS (causing origin panels that reject proxy exit IPs to close the connection): added `verve_sys::discover_physical_outbound_addrs()` (Windows `GetAdaptersAddresses` gateway-bearing non-TUN adapter selection), bound direct outbound sockets to the physical interface's source IP with IPv4/IPv6 dual-stack fallback while resolving real non-Fake-IP addresses through Mihomo's `/dns/query` (skipping loopback hosts), invalidated cached `fetch_route_memory` entries when editing a profile's URL or fetch settings, replaced the boot-time frozen GeoData OS-proxy client with a fresh per-batch client, fell back on `HTTP 407 Proxy Authentication Required` in `verve-core/src/http.rs`, and surfaced full URL-sanitized `Error::source()` chains across subscription, updater, GeoData, exit-IP, and WebDAV requests.
@@ -41,11 +43,16 @@ See [versioning and releases](docs/release.md) for the version policy and releas
   - Removed Verve's temporary `ModeButtonGroup` elevation-flattening and foreground-crossfade workaround now that `gpui-material 0.7.0` natively guards drop shadows on transparent containers, suppresses unset segment/overflow elevations and mid-flight stationary hover state layers, aligns active feedback geometry to the sliding capsule, and smoothly crossfades segment foreground ink.
   - Migrated `TrayController`, `WindowOpener`, and UI test harnesses onto `gpui::AnyWindowHandle` (dropping `gpui_base::Root` from tray/window-handle signatures), updated `project_base_theme` imports to `gpui_material::foundation`, and mounted an interactive `gpui_material::Scrollbar` on `verve-editor`'s completion popup.
 - Hardened desktop UI across all views: display-bounds window clamping and geometry persistence on tray hide/quit, panic-hook best-effort system proxy cleanup, deferred `crash-notice.ack` until rendered/dismissed, Windows fatal startup `MessageBoxW`, cycle-safe proxy group leaf resolution + `Smart` badge + `GLOBAL -> DIRECT`/`REJECT` banners + hidden-groups toggle + paginated providers, unsaved-change confirmation across all 5 navigation/close paths + zero-clone editor dirty tracking + debounced large-document search + external disk edit reload, IPv6 `IP-CIDR6`/`PROCESS-PATH`/auto-`no-resolve` quick rules + multi-term AND connection search, and Settings controls for `LogLevel::Silent`, DNS sniffer, TUN include/exclude interfaces, WebDAV proxy routing, and hotkey conflict warnings.
-
 - Unified shell alert banners, title-bar/Overview health indicators, tray error states, and Overview stopped-kernel gating onto the structured `RuntimeSlice::active_fault` / `is_cleanly_stopped` projections and authoritative backend busy states (`kernel_transition`, `service_busy`, `tun_verifying`, `webdav_backing_up`); added structural fault-based banner dismissal, `Role::Status` semantics on the Overview stopped-kernel banner, warning logs on failed async coordinator calls, and shared `verve-config` validation bounds (`MIN_TUN_MTU`, guard interval, delay timeout) across Settings inputs.
 - Localized `verve-editor` YAML/JavaScript completion descriptions for Chinese locales, refreshed all Settings input placeholders live on locale changes, decoupled `shell` from `features::overview` by moving `terminal_proxy` to `bridge`, shared `ShellHandle::confirm_discard_unsaved_sheet_with` across unsaved-sheet guards, and fixed Maintenance's dirty-bar saving indicator (`webdav_saving`) so WebDAV backup uploads no longer lock the form save state.
 - Surfaced actionable service-recovery messaging and a one-click **Repair Service** action in the top runtime alert banner when Service Mode is enabled and `verve-service` is unreachable (`os error 2`), instead of displaying raw OS I/O errors with a futile **Restart Kernel** button; added in-flight loading and toast feedback to top-bar kernel split-button start/stop/restart actions.
 - Added a clear **Proxy kernel is stopped** banner with a direct **Start Kernel** button on Overview when an active profile is cleanly stopped, disabled the Overview TUN switch with a localized tooltip while the kernel is stopped (matching System Proxy), suppressed benign `stopped by client request` warning banners in Settings, and added a dismiss button to the **Last Kernel Exit Reason** warning banner in both Kernel and Network settings.
+
+### Contributors
+
+- [@wangdiandao](https://github.com/wangdiandao)
+
+**Full Changelog**: https://github.com/wangdiandao/verve/compare/v0.6.1...v0.7.0
 
 ## 0.6.1 - 2026-12-14
 

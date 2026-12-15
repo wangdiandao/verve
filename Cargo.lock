@@ -8538,7 +8538,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "verve-app"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8561,7 +8561,7 @@ dependencies = [
 
 [[package]]
 name = "verve-compiler"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "rquickjs",
  "serde",
@@ -8576,7 +8576,7 @@ dependencies = [
 
 [[package]]
 name = "verve-config"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "directories",
  "rand 0.10.5",
@@ -8590,7 +8590,7 @@ dependencies = [
 
 [[package]]
 name = "verve-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "futures-util",
@@ -8621,7 +8621,7 @@ dependencies = [
 
 [[package]]
 name = "verve-editor"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "gpui",
  "gpui-base",
@@ -8640,7 +8640,7 @@ dependencies = [
 
 [[package]]
 name = "verve-kernel"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "futures-util",
  "libc",
@@ -8654,7 +8654,7 @@ dependencies = [
 
 [[package]]
 name = "verve-kernel-mihomo"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -8676,7 +8676,7 @@ dependencies = [
 
 [[package]]
 name = "verve-protocol"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "postcard",
  "serde",
@@ -8685,7 +8685,7 @@ dependencies = [
 
 [[package]]
 name = "verve-service"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "serde",
@@ -8705,7 +8705,7 @@ dependencies = [
 
 [[package]]
 name = "verve-sync"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -8730,7 +8730,7 @@ dependencies = [
 
 [[package]]
 name = "verve-sys"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "auto-launch",
  "ksni",
@@ -8749,7 +8749,7 @@ dependencies = [
 
 [[package]]
 name = "verve-ui-kit"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "gpui",
  "gpui-base",
