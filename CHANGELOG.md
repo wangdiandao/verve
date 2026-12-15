@@ -4,6 +4,10 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ## Unreleased
 
+### Core & Kernel
+
+- Changed the default latency probe URL (`DEFAULT_DELAY_TEST_URL`) from `http://www.gstatic.com/generate_204` to `https://cp.cloudflare.com/generate_204` so default latency tests use Cloudflare Anycast over HTTPS (avoiding plain-HTTP hijack fallbacks under `unified-delay` and aligning closer with Clash Verge Rev).
+
 ## 0.7.0 - 2026-12-15
 
 ### Core & Kernel

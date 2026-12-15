@@ -49,6 +49,11 @@ fn generate_controller_secret_is_strong_alphanumeric_and_unique() {
 fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     let defaults = SyncableConfig::default();
     assert!(defaults.unified_delay);
+    assert_eq!(
+        DEFAULT_DELAY_TEST_URL,
+        "https://cp.cloudflare.com/generate_204"
+    );
+    assert_eq!(defaults.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
     assert!(defaults.use_default_bypass);
     assert!(defaults.sysproxy_guard_enabled);
     assert_eq!(
