@@ -1245,4 +1245,131 @@ mod tests {
             .expect("fractional DPI text draw");
         }
     }
+
+    #[test]
+    fn mode_button_group_segment_style_flattens_all_elevations_and_preserves_disabled_content() {
+        use gpui_material::theme::Elevation;
+
+        let fg = gpui::hsla(0.3, 0.5, 0.5, 1.0);
+        let style = editorial::mode_button_group_segment_style(fg);
+
+        assert_eq!(style.elevations.resting, Some(Elevation::Level0));
+        assert_eq!(style.elevations.pressed, Some(Elevation::Level0));
+        assert_eq!(style.elevations.focused, Some(Elevation::Level0));
+        assert_eq!(style.elevations.hovered, Some(Elevation::Level0));
+        assert_eq!(style.elevations.dragged, Some(Elevation::Level0));
+        assert_eq!(style.elevations.disabled, Some(Elevation::Level0));
+        assert_eq!(style.colors.content, Some(fg));
+        assert_eq!(style.colors.checked_content, Some(fg));
+        assert_eq!(style.colors.disabled_content, None);
+        assert_eq!(style.colors.container, None);
+        assert_eq!(style.colors.checked_container, None);
+    }
+
+    #[gpui::test]
+    fn mode_button_group_sliding_indicator_handles_hover_switch_cleanly(cx: &mut TestAppContext) {
+        use gpui::{ElementId, Modifiers, SharedString, VisualTestContext, size};
+        use gpui_material::ControlSize;
+        use std::time::Duration;
+
+        cx.update(|cx| {
+            let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+            gpui_material::init(dark, cx);
+            cx.set_reduce_motion(false);
+        });
+
+        struct SlidingHoverHarness {
+            selected: SharedString,
+        }
+
+        impl Render for SlidingHoverHarness {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let view = cx.weak_entity();
+                let switcher = ModeButtonGroup::new(
+                    "activity-tabs-hover-test",
+                    "Activity tabs",
+                    [
+                        ModeOption::new("connections", "连接"),
+                        ModeOption::new("rules", "规则 · 9816"),
+                        ModeOption::new("logs", "日志"),
+                    ],
+                )
+                .size(ControlSize::Small)
+                .selected(self.selected.clone())
+                .on_change(move |next, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.selected = next;
+                        cx.notify();
+                    });
+                });
+
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(switcher)
+            }
+        }
+
+        let window = cx.open_window(size(px(720.0), px(200.0)), |_window, _cx| {
+            SlidingHoverHarness {
+                selected: SharedString::new_static("connections"),
+            }
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+        let rules_id = ElementId::from((
+            ElementId::from("activity-tabs-hover-test"),
+            SharedString::new_static("rules"),
+        ));
+
+        let mut rules_center = None;
+        for _ in 0..3 {
+            vcx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                rules_center = gpui_base::test_support::find(window, &[], &rules_id)
+                    .map(|node| node.bounds().center());
+            })
+            .expect("initial draw");
+            vcx.run_until_parked();
+        }
+        let target = rules_center.expect("rules tab bounds must be measurable");
+
+        // Hover over the unselected "rules" segment, then click to trigger the sliding indicator
+        // transition while keeping the cursor hovered over "rules".
+        vcx.simulate_mouse_move(target, None, Modifiers::default());
+        for _ in 0..6 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(16));
+            vcx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .expect("hover draw");
+            vcx.run_until_parked();
+        }
+
+        vcx.simulate_click(target, Modifiers::default());
+        vcx.simulate_mouse_move(target, None, Modifiers::default());
+        let mut mid_flight_quads = 0usize;
+        for _ in 0..15 {
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(16));
+            vcx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                mid_flight_quads = mid_flight_quads.max(window.painted_quads().len());
+            })
+            .expect("sliding transition draw");
+            vcx.run_until_parked();
+        }
+
+        assert!(
+            mid_flight_quads >= 2,
+            "sliding indicator and track quads must render cleanly during hovered transition"
+        );
+        let final_selected = window
+            .read_with(&vcx, |view, _| view.selected.clone())
+            .expect("read selected");
+        assert_eq!(final_selected.as_ref(), "rules");
+    }
 }
