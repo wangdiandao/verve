@@ -305,7 +305,7 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
     });
 
     // 1. Healthy baseline: no alert banner is rendered.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(shell.read(cx).active_runtime_alert_message(cx).is_none());
         assert!(
@@ -331,7 +331,7 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
         |cx| cx.read(|cx| store.read(cx).runtime().last_error.is_some()),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(
             shell.read(cx).active_runtime_alert_message(cx).as_deref(),
@@ -368,7 +368,7 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
     .unwrap();
 
     // 3. Dismissing hides current alert until a new error or service_needs_repair arrives.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| s.dismiss_runtime_alert(cx));
         let _ = window.draw(cx);
         assert!(shell.read(cx).active_runtime_alert_message(cx).is_none());
@@ -396,7 +396,7 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
         |cx| cx.read(|cx| store.read(cx).runtime().service_needs_repair),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(
             shell.read(cx).active_runtime_alert_message(cx).as_deref(),
@@ -447,7 +447,7 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
             })
         },
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(
@@ -472,7 +472,7 @@ fn shell_surfaces_runtime_last_error_and_service_repair_banner_with_recovery_act
 
     // Render cleanly in zh-CN as well.
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         window.remove_window();
     })
@@ -588,7 +588,7 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
 
     // 1. Submit Network form while backend reload rejects -> MUST NOT emit green "Saved" toast!
     let _ = drain_toasts(&toast_rx);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.set_mixed_port_draft("18888", window, cx);
             assert!(v.apply_network_form(window, cx));
@@ -632,7 +632,7 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
         |cx| cx.read(|cx| store.read(cx).settings().syncable.dns.enabled),
     );
     let _ = drain_toasts(&toast_rx);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.select_category(SettingsCategory::Kernel, cx);
             assert!(v.apply_dns_form(window, cx));
@@ -663,7 +663,7 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
 
     // 2b. Kernel form with valid non-reload field persists and emits Saved toast ONLY after backend replies Ok.
     let _ = drain_toasts(&toast_rx);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.set_delay_timeout_draft("4200", window, cx);
             assert!(v.apply_kernel_form(window, cx));
@@ -708,7 +708,7 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         // Kernel category shows Start/Stop, Restart, and last exit reason.
         assert!(
@@ -821,7 +821,7 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
             })
         },
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(
@@ -872,7 +872,7 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         #[cfg(feature = "test-support")]
         assert!(
@@ -913,7 +913,7 @@ fn settings_service_repair_diagnostics_and_no_optimistic_saved_toast_on_backend_
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(
@@ -1005,7 +1005,7 @@ fn overview_guards_system_proxy_when_stopped_and_surfaces_toggle_errors(cx: &mut
     // 1. With kernel stopped, both System Proxy and TUN switches are disabled and enabling either
     //    emits a truthful error toast.
     let _ = drain_toasts(&toast_rx);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         let sw =
             gpui_base::test_support::find(window, &[], &ElementId::from("overview-system-proxy"))
@@ -1051,7 +1051,7 @@ fn overview_guards_system_proxy_when_stopped_and_surfaces_toggle_errors(cx: &mut
         "UiStore receives active profile while cleanly stopped",
         |cx| cx.read(|cx| store.read(cx).runtime().active_profile_id.is_some()),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(
@@ -1085,7 +1085,7 @@ fn overview_guards_system_proxy_when_stopped_and_surfaces_toggle_errors(cx: &mut
 
     // 2. Starting kernel with no active profile emits real backend error and clears busy flag.
     let _ = drain_toasts(&toast_rx);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         overview.update(cx, |v, cx| {
             assert!(v.toggle_kernel_power(window, cx));
             assert!(v.is_kernel_lifecycle_busy());
@@ -1108,7 +1108,7 @@ fn overview_guards_system_proxy_when_stopped_and_surfaces_toggle_errors(cx: &mut
         "failed kernel start must surface backend error toast"
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();

@@ -245,7 +245,7 @@ fn crash_notice_ack_is_deferred_until_banner_renders_in_window(cx: &mut TestAppC
     });
 
     // Once the window actually draws the crash notice banner, crash-notice.ack IS written.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(element_exists(window, "shell-crash-notice-banner"));
     })
@@ -256,7 +256,7 @@ fn crash_notice_ack_is_deferred_until_banner_renders_in_window(cx: &mut TestAppC
     );
     assert!(find_unreported_crash(dir.path()).is_none());
 
-    let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    let _ = cx.update_window(window, |_, window, _| window.remove_window());
     cx.run_until_parked();
     rt.block_on(async { handle.shutdown().await.unwrap() });
 }
@@ -343,7 +343,7 @@ fn dirty_sheet_before_close_guards_navigate_replace_and_tray_quit(cx: &mut TestA
     let dirty = Arc::new(AtomicBool::new(true));
 
     // Open a dirty sheet with a standard before_close guard.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let sh = shell.read(cx).shell_handle().clone();
         let body = cx.new(|_| DummyDirtySheet {
             dirty: Arc::clone(&dirty),
@@ -407,7 +407,7 @@ fn dirty_sheet_before_close_guards_navigate_replace_and_tray_quit(cx: &mut TestA
     assert!(cx.read(|cx| shell.read(cx).confirm_host().read(cx).is_open(cx)));
 
     // Confirming discard (closing the sheet) completes the deferred quit cleanly.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let sh = shell.read(cx).shell_handle().clone();
         sh.close_sheet(window, cx);
     })
@@ -488,7 +488,7 @@ fn workbench_guards_template_large_doc_wrap_remote_warning_and_external_mtime(
     });
 
     let sheet: Entity<OverrideWorkbenchSheet> = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let sh = shell.read(cx).shell_handle().clone();
             let s = cx.new(|cx| {
                 OverrideWorkbenchSheet::for_profile(
@@ -516,7 +516,7 @@ fn workbench_guards_template_large_doc_wrap_remote_warning_and_external_mtime(
     });
 
     // 5. apply_starter_template prompts when buffer is dirty instead of silently overwriting.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.set_editor_text(
                 "prepend-rules:\n  - DOMAIN,custom.test,DIRECT\n",
@@ -544,7 +544,7 @@ fn workbench_guards_template_large_doc_wrap_remote_warning_and_external_mtime(
 
     // Large document disables soft_wrap cleanly.
     let large_yaml = "  - DOMAIN-SUFFIX,example.com,DIRECT\n".repeat(3_000);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.set_editor_text(large_yaml.clone(), window, cx);
             assert!(s.is_large_document(cx));
@@ -559,7 +559,7 @@ fn workbench_guards_template_large_doc_wrap_remote_warning_and_external_mtime(
 
     // External disk modification detection on RawYaml tab.
     let raw_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let sh = shell.read(cx).shell_handle().clone();
             sh.close_sheet(window, cx);
             let s = cx.new(|cx| {
@@ -598,7 +598,7 @@ fn workbench_guards_template_large_doc_wrap_remote_warning_and_external_mtime(
     )
     .expect("external edit");
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(raw_sheet.read(cx).has_external_disk_modification());
         raw_sheet.update(cx, |s, cx| s.save_and_apply(window, cx));
         assert!(
@@ -655,7 +655,7 @@ fn workbench_guards_template_large_doc_wrap_remote_warning_and_external_mtime(
             })
         },
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let remote_sheet = cx.new(|cx| {
             OverrideWorkbenchSheet::for_profile(
                 "remote-1".into(),
@@ -671,7 +671,7 @@ fn workbench_guards_template_large_doc_wrap_remote_warning_and_external_mtime(
     })
     .unwrap();
 
-    let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    let _ = cx.update_window(window, |_, window, _| window.remove_window());
     cx.run_until_parked();
     rt.block_on(async { handle.shutdown().await.unwrap() });
 }
@@ -804,7 +804,7 @@ fn proxies_hardening_hidden_reveal_reject_banner_pinning_and_provider_pagination
     });
 
     // Navigate to Proxies and test hidden group reveal + built-in probe suppression.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| s.navigate(RouteId::Proxies, window, cx));
         let _ = window.draw(cx);
         let proxies_view = shell.read(cx).active_proxies_view().expect("proxies view");
@@ -844,7 +844,7 @@ fn proxies_hardening_hidden_reveal_reject_banner_pinning_and_provider_pagination
         "UiStore syncs Global proxy mode",
         |cx| cx.read(|cx| store.read(cx).runtime().proxy_mode == ProxyMode::Global),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let proxies_view = shell.read(cx).active_proxies_view().expect("proxies view");
         assert!(!proxies_view.update(cx, |v, cx| v.focus_group("Main", window, cx)));
         let _ = window.draw(cx);
@@ -852,7 +852,7 @@ fn proxies_hardening_hidden_reveal_reject_banner_pinning_and_provider_pagination
     })
     .unwrap();
 
-    let _ = cx.update_window(window.into(), |_, window, _| window.remove_window());
+    let _ = cx.update_window(window, |_, window, _| window.remove_window());
     cx.run_until_parked();
     rt.block_on(async { handle.shutdown().await.unwrap() });
 }

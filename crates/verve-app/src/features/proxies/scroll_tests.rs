@@ -222,7 +222,7 @@ impl ProxiesHarness {
             let shell = shell_entity.read(cx).shell_handle().clone();
             cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell, cx))
         });
-        let window: gpui::AnyWindowHandle = window.into();
+        let window: gpui::AnyWindowHandle = window;
         Self {
             _dir: dir,
             rt,

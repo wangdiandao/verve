@@ -294,7 +294,7 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
     // 1. Render empty state in zh-CN and en-US.
     for locale in ["zh-CN", "en-US"] {
         verve_app::i18n::apply_locale(locale);
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             view.update(cx, |_, cx| cx.notify());
             let _ = window.draw(cx);
         })
@@ -302,7 +302,7 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
     }
 
     // 2. Reject invalid subscription URL with inline error.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.set_remote_url_input("ftp://invalid.example.com/sub", window, cx);
             assert!(!v.submit_remote_url(window, cx));
@@ -313,7 +313,7 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
     .unwrap();
 
     // 3. Submit valid remote subscription URL and wait for coordinator + UiStore update.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.set_remote_url_input(sub_url, window, cx);
             assert!(v.submit_remote_url(window, cx));
@@ -343,7 +343,7 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
     // Draw populated remote profile card in both zh-CN and en-US.
     for locale in ["zh-CN", "en-US"] {
         verve_app::i18n::apply_locale(locale);
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             view.update(cx, |_, cx| cx.notify());
             let _ = window.draw(cx);
         })
@@ -365,7 +365,7 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
             .replace('?', "%3F")
             .replace('=', "%3D")
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.set_remote_url_input(&deep_link, window, cx);
             assert!(v.submit_remote_url(window, cx));
@@ -390,13 +390,13 @@ fn profiles_empty_state_and_remote_url_import_in_bilingual_locales(cx: &mut Test
             })
         },
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |_, cx| cx.notify());
         let _ = window.draw(cx);
     })
     .expect("deep-link populated segmented list draw must succeed");
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -583,7 +583,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
                 build_material_theme(mode, Some(DEFAULT_SEED_ARGB), mode == AppearanceMode::Dark);
             apply_theme(theme, cx);
         });
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             view.update(cx, |_, cx| cx.notify());
             let _ = window.draw(cx);
         })
@@ -591,7 +591,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
     }
 
     // 2. Open NewLocalProfileSheet via ProfilesView and verify SideSheetHost opens & draws cleanly.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.open_new_local_sheet(window, cx));
         let _ = window.draw(cx);
         assert!(shell.read(cx).sheet_host().read(cx).is_open(cx));
@@ -602,7 +602,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
     .unwrap();
 
     // 3. Test NewLocalProfileSheet: CreateNew validation + valid creation.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let shell_handle = shell.read(cx).shell_handle().clone();
         let sheet = cx.new(|cx| {
             NewLocalProfileSheet::new(
@@ -669,7 +669,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
     std::fs::write(&bad_yaml_path, "proxies:\n  - [unclosed\n").expect("write bad yaml");
 
     let import_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let shell_handle = shell.read(cx).shell_handle().clone();
             let sheet = cx.new(|cx| {
                 NewLocalProfileSheet::new(
@@ -718,7 +718,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
     );
 
     // Valid YAML file with empty name defaults to file stem ("tokyo-custom")
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         import_sheet.update(cx, |s, cx| {
             s.set_file_path(&yaml_file_path.to_string_lossy(), window, cx);
             assert!(s.submit(window, cx));
@@ -756,7 +756,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         ("en-US", "home-local"),
     ] {
         verve_app::i18n::apply_locale(locale);
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             view.update(cx, |v, cx| {
                 assert!(v.open_profile_detail(target_id, window, cx));
             });
@@ -779,7 +779,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
             .any(|p| p.id == expired_remote_id)
     }));
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             assert!(v.open_delete_confirm(&expired_remote_id, window, cx));
         });
@@ -807,7 +807,7 @@ fn profiles_local_sheet_detail_sheet_and_delete_confirm_flows(cx: &mut TestAppCo
         },
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -886,7 +886,7 @@ fn profiles_renders_compile_diagnostic_banner_when_activation_fails(cx: &mut Tes
     // Navigate AppShell to RouteId::Profiles and draw with diagnostic banner in both locales.
     for locale in ["en-US", "zh-CN"] {
         verve_app::i18n::apply_locale(locale);
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             shell.update(cx, |s, cx| s.navigate(RouteId::Profiles, window, cx));
             let _ = window.draw(cx);
             assert!(
@@ -908,7 +908,7 @@ fn profiles_renders_compile_diagnostic_banner_when_activation_fails(cx: &mut Tes
         .expect("Profiles route with diagnostic banner must draw cleanly");
     }
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -992,7 +992,7 @@ fn profile_detail_sheet_trigger_opens_and_renders_in_both_locales(cx: &mut TestA
     // Draw Profiles route (including the overflow menu with the "Details" item) and trigger ProfileDetailSheet.
     for locale in ["en-US", "zh-CN"] {
         verve_app::i18n::apply_locale(locale);
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             shell.update(cx, |s, cx| s.navigate(RouteId::Profiles, window, cx));
             let _ = window.draw(cx);
             let opened =
@@ -1009,7 +1009,7 @@ fn profile_detail_sheet_trigger_opens_and_renders_in_both_locales(cx: &mut TestA
         .expect("ProfileDetailSheet render must succeed");
     }
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();

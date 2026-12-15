@@ -1,6 +1,6 @@
 //! Concept C ("Editorial Sanctuary") Material 3 Expressive UI primitives for Verve.
 //!
-//! Built on top of real `gpui-material 0.6.0` widgets, spring motion, and shape views,
+//! Built on top of real `gpui-material 0.7.0` widgets, spring motion, and shape views,
 //! following M3 Expressive tonal hierarchy, segmented containment (`24px` outer / `4px` inner),
 //! zero nested `1px` box borders, and zero dim explanatory micro-copy.
 
@@ -17,20 +17,18 @@ use gpui::{
 };
 #[cfg(any(test, feature = "test-support"))]
 use gpui_base::TestSupportExt;
-use gpui_material::foundation::{
-    animate, color as material_color, current_material_theme, is_activation_key, mix_color,
-};
+use gpui_material::foundation::{animate, current_material_theme, is_activation_key, mix_color};
 use gpui_material::theme::{
     ColorRole, CornerShape, Elevation, LogicalEdges, MaterialShape, MotionKind, MotionSpec,
     MotionSpeed, TypeRole,
 };
 use gpui_material::{
     ButtonColors, ButtonGroup, ButtonGroupItem, ButtonGroupSelection, ButtonGroupWidth,
-    ButtonSegmentStyle, ButtonVariant, Collapsible, ControlElevations, ControlShapes, ControlSize,
-    EmptyView, Icon, LinearProgress, LoadingIndicator, MaterialShapeView, MenuItem,
-    MenuSurfaceStyle, ProgressShape, SemanticTone, SplitButton, Text, ToggleButton, Toolbar,
-    ToolbarAction, ToolbarColor, ToolbarColors, ToolbarOrientation, ToolbarPlacement,
-    ToolbarScrollBehavior, ToolbarScrollState, Tooltip,
+    ButtonSegmentStyle, ButtonVariant, Collapsible, ControlShapes, ControlSize, EmptyView, Icon,
+    LinearProgress, LoadingIndicator, MaterialShapeView, MenuItem, MenuSurfaceStyle, ProgressShape,
+    SemanticTone, SplitButton, Text, ToggleButton, Toolbar, ToolbarAction, ToolbarColor,
+    ToolbarColors, ToolbarOrientation, ToolbarPlacement, ToolbarScrollBehavior, ToolbarScrollState,
+    Tooltip,
 };
 
 use crate::theme::{KernelHealthState, UiDensity, with_theme_tokens};
@@ -1294,68 +1292,10 @@ impl ModeButtonGroup {
     }
 }
 
-/// Returns flat (`Level0`) elevations for every interaction state of a [`ModeButtonGroup`] segment.
-///
-/// Workaround for upstream `gpui-material 0.6.0`: `ButtonGroup::sliding_indicator(true)` clears
-/// segment fills to transparent while `ButtonVariant::Filled` retains `hover_elevation = Level1`,
-/// causing `paint_container_surface` / `paint_drop_shadows` to draw a dark capsule silhouette over
-/// transparent segments and on top of the sliding indicator.
-/// Remove once upstream suppresses segment elevation under `sliding_indicator` and skips drop
-/// shadows on transparent container surfaces.
-pub(crate) const fn mode_button_group_segment_elevations() -> ControlElevations {
-    ControlElevations {
-        resting: Some(Elevation::Level0),
-        pressed: Some(Elevation::Level0),
-        focused: Some(Elevation::Level0),
-        hovered: Some(Elevation::Level0),
-        dragged: Some(Elevation::Level0),
-        disabled: Some(Elevation::Level0),
-    }
-}
-
-/// Builds the per-segment [`ButtonSegmentStyle`] for a [`ModeButtonGroup`] item with flat
-/// elevations and a smoothly blended foreground tint (preserving Material's disabled foreground).
-pub(crate) fn mode_button_group_segment_style(foreground: Hsla) -> ButtonSegmentStyle {
-    ButtonSegmentStyle {
-        colors: ButtonColors {
-            content: Some(foreground),
-            checked_content: Some(foreground),
-            ..Default::default()
-        },
-        elevations: mode_button_group_segment_elevations(),
-        ..Default::default()
-    }
-}
-
 impl RenderOnce for ModeButtonGroup {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = current_material_theme(window, cx);
-        let fg_motion =
-            theme
-                .motion
-                .spec(MotionKind::Effects, MotionSpeed::Fast, cx.reduce_motion());
-        let unselected_fg = material_color(theme.colors.color(ColorRole::OnSurfaceVariant));
-        let selected_fg = material_color(theme.colors.color(ColorRole::OnPrimary));
-
-        let group_id = self.id.clone();
-        let selected_id = self.selected.clone();
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let items = self.options.into_iter().map(|opt| {
-            let is_selected = opt.id == selected_id;
-            let blend = animate(
-                (
-                    ElementId::from((group_id.clone(), opt.id.clone())),
-                    "verve-mode-fg-blend",
-                ),
-                f32::from(is_selected),
-                fg_motion,
-                window,
-                cx,
-            )
-            .clamp(0.0, 1.0);
-            let fg = mix_color(unselected_fg, selected_fg, blend);
-            let mut item = ButtonGroupItem::new(opt.id, opt.label)
-                .disabled(opt.disabled)
-                .style(mode_button_group_segment_style(fg));
+            let mut item = ButtonGroupItem::new(opt.id, opt.label).disabled(opt.disabled);
             if let Some(factory) = opt.icon {
                 item = item.leading_icon(move || factory());
             }

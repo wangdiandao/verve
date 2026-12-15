@@ -649,17 +649,23 @@ mod tests {
             let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
             init_ui_kit(light, cx);
             cx.set_reduce_motion(false);
-            let motion = gpui_material::project_base_theme(gpui_material::material_theme(cx), cx)
-                .scrollbar
-                .motion();
+            let motion = gpui_material::foundation::project_base_theme(
+                gpui_material::material_theme(cx),
+                cx,
+            )
+            .scrollbar
+            .motion();
             assert!(motion.enter() > Duration::ZERO);
             assert!(motion.exit() > Duration::ZERO);
             assert!(motion.expand() > Duration::ZERO);
 
             cx.set_reduce_motion(true);
-            let reduced = gpui_material::project_base_theme(gpui_material::material_theme(cx), cx)
-                .scrollbar
-                .motion();
+            let reduced = gpui_material::foundation::project_base_theme(
+                gpui_material::material_theme(cx),
+                cx,
+            )
+            .scrollbar
+            .motion();
             assert_eq!(reduced.enter(), Duration::ZERO);
             assert_eq!(reduced.exit(), Duration::ZERO);
             assert_eq!(reduced.expand(), Duration::ZERO);
@@ -1244,26 +1250,6 @@ mod tests {
             })
             .expect("fractional DPI text draw");
         }
-    }
-
-    #[test]
-    fn mode_button_group_segment_style_flattens_all_elevations_and_preserves_disabled_content() {
-        use gpui_material::theme::Elevation;
-
-        let fg = gpui::hsla(0.3, 0.5, 0.5, 1.0);
-        let style = editorial::mode_button_group_segment_style(fg);
-
-        assert_eq!(style.elevations.resting, Some(Elevation::Level0));
-        assert_eq!(style.elevations.pressed, Some(Elevation::Level0));
-        assert_eq!(style.elevations.focused, Some(Elevation::Level0));
-        assert_eq!(style.elevations.hovered, Some(Elevation::Level0));
-        assert_eq!(style.elevations.dragged, Some(Elevation::Level0));
-        assert_eq!(style.elevations.disabled, Some(Elevation::Level0));
-        assert_eq!(style.colors.content, Some(fg));
-        assert_eq!(style.colors.checked_content, Some(fg));
-        assert_eq!(style.colors.disabled_content, None);
-        assert_eq!(style.colors.container, None);
-        assert_eq!(style.colors.checked_container, None);
     }
 
     #[gpui::test]

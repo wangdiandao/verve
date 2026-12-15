@@ -264,7 +264,7 @@ fn dns_query_sheet_resolves_records_guards_in_flight_and_flushes_caches(cx: &mut
         let host = host.read(cx);
         (host.settings.clone(), host.sheet_host.clone())
     });
-    cx.update_window(settings_window.into(), |_, window, cx| {
+    cx.update_window(settings_window, |_, window, cx| {
         settings.update(cx, |this, cx| {
             this.open_dns_query_sheet(window, cx);
         });
@@ -284,7 +284,7 @@ fn dns_query_sheet_resolves_records_guards_in_flight_and_flushes_caches(cx: &mut
     });
 
     // Empty domain sets inline validation error without hitting kernel.
-    cx.update_window(sheet_window.into(), |_, window, cx| {
+    cx.update_window(sheet_window, |_, window, cx| {
         sheet.update(cx, |this, cx| {
             this.query_now(window, cx);
         });
@@ -296,7 +296,7 @@ fn dns_query_sheet_resolves_records_guards_in_flight_and_flushes_caches(cx: &mut
     // Set domain + AAAA record type and gate completion to verify in-flight busy guard.
     let gate = Arc::new(Notify::new());
     *kernel.state.gate.lock().unwrap() = Some(Arc::clone(&gate));
-    cx.update_window(sheet_window.into(), |_, window, cx| {
+    cx.update_window(sheet_window, |_, window, cx| {
         sheet.update(cx, |this, cx| {
             this.set_domain("example.com", window, cx);
             this.set_record_type("AAAA", cx);
@@ -332,7 +332,7 @@ fn dns_query_sheet_resolves_records_guards_in_flight_and_flushes_caches(cx: &mut
     // Flush FakeIP & DNS caches -> info toasts pushed.
     let toast_rx = commands.subscribe_toasts();
     while toast_rx.try_recv().is_ok() {}
-    cx.update_window(sheet_window.into(), |_, window, cx| {
+    cx.update_window(sheet_window, |_, window, cx| {
         sheet.update(cx, |this, cx| {
             this.flush_fakeip_cache(window, cx);
             this.flush_dns_cache(window, cx);
@@ -354,7 +354,7 @@ fn dns_query_sheet_resolves_records_guards_in_flight_and_flushes_caches(cx: &mut
 
     // Error path pushes error toast.
     kernel.state.fail_flushes.store(true, Ordering::SeqCst);
-    cx.update_window(sheet_window.into(), |_, window, cx| {
+    cx.update_window(sheet_window, |_, window, cx| {
         sheet.update(cx, |this, cx| {
             this.flush_dns_cache(window, cx);
         });

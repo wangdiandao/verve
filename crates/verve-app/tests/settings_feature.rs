@@ -351,7 +351,7 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
         for locale in ["zh-CN", "en-US"] {
             verve_app::i18n::apply_locale(locale);
             for category in SettingsCategory::ALL {
-                cx.update_window(window.into(), |_, window, cx| {
+                cx.update_window(window, |_, window, cx| {
                     settings_view.update(cx, |v, cx| v.select_category(category, cx));
                     let _ = window.draw(cx);
                 })
@@ -363,7 +363,7 @@ fn settings_renders_categories_bilingual_and_responsive_widths(cx: &mut TestAppC
             }
         }
 
-        cx.update_window(window.into(), |_, window, _| {
+        cx.update_window(window, |_, window, _| {
             window.remove_window();
         })
         .unwrap();
@@ -456,13 +456,13 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     });
 
     // Initial render initializes TextFieldState entities.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
 
     // 1. Network form: invalid port shows inline error and does not dispatch.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.set_mixed_port_draft("0", window, cx);
             assert!(!v.apply_network_form(window, cx));
@@ -473,7 +473,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     .unwrap();
 
     // Valid port + multiline/comma bypass list dispatches and persists.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.set_mixed_port_draft("10808", window, cx);
             v.set_bypass_draft("localhost, 127.0.0.1\n*.internal.local", window, cx);
@@ -498,7 +498,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     );
 
     // Reset bypass clears bypass list back to empty system default.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.reset_bypass(window, cx));
         let _ = window.draw(cx);
     })
@@ -521,7 +521,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     );
 
     // 2. TUN form: invalid MTU (< 1280) sets inline error; valid fields persist; Safe Defaults restores.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.set_tun_mtu_draft("1200", window, cx);
             assert!(!v.apply_tun_form(window, cx));
@@ -554,7 +554,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.apply_tun_safe_defaults(window, cx));
         let _ = window.draw(cx);
     })
@@ -616,7 +616,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         settings_view.update(cx, |v, cx| v.request_service_uninstall(window, cx));
         let _ = window.draw(cx);
@@ -631,7 +631,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
         .find(|p| p.id == "terracotta")
         .expect("terracotta preset");
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.select_category(SettingsCategory::General, cx);
             v.apply_seed_color(Some(terracotta.argb), window, cx);
@@ -658,7 +658,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     );
 
     // Select custom ARGB seed via native ColorPickerState -> updates theme live & persists; Reset Default restores.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.select_seed_color_in_picker(0xFF4F_5B92, window, cx);
         });
@@ -676,7 +676,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
         |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_seed_color == Some(0xFF4F_5B92)),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.apply_seed_color(None, window, cx);
             v.apply_theme_mode(AppearanceMode::Dark, window, cx);
@@ -703,7 +703,7 @@ fn settings_dispatches_network_tun_service_and_dynamic_seed_commands(cx: &mut Te
     );
 
     // Clean shutdown and verify on-disk persistence in settings.toml & local.toml.
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -797,7 +797,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     let general_tab_id = tab_id_for("general");
 
     // 1. Centered connected ModeButtonGroup exposes Role::Group + accessible radio/toggle buttons with localized names and checked state.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         let group = gpui_base::test_support::find(window, &[], &tabs_group_id)
             .expect("settings-category-tabs group must be observable");
@@ -835,7 +835,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         .find(|p| p.id == "ocean")
         .expect("ocean preset");
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
 
         let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
@@ -879,7 +879,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     let density_group_id = ElementId::from("settings-ui-density");
     let compact_id = ElementId::from((density_group_id.clone(), SharedString::from("compact")));
     let standard_id = ElementId::from((density_group_id.clone(), SharedString::from("standard")));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         let group = gpui_base::test_support::find(window, &[], &density_group_id)
             .expect("settings-ui-density group must be observable");
@@ -909,7 +909,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
     // 3. Switch to en-US and verify localized English accessible labels & updated selection
     //    (including all 4 category segments remaining visible without ButtonGroup overflow trap).
     verve_app::i18n::apply_locale("en-US");
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         let general_tab = gpui_base::test_support::find(window, &[], &general_tab_id)
             .expect("general tab in en-US");
@@ -947,7 +947,7 @@ fn settings_exposes_accessible_category_nav_and_seed_swatches(cx: &mut TestAppCo
         },
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1049,7 +1049,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
     });
 
     // 1. Render all 4 categories cleanly and verify Kernel form validation + DNS YAML sheet.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
         let _ = window.draw(cx);
@@ -1094,7 +1094,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
     let custom_bin = export_dir.path().join("custom-mihomo.exe");
     std::fs::write(&custom_bin, b"stub-mihomo").expect("write custom stub binary");
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.set_kernel_binary_path_draft(missing_bin.to_string_lossy().into_owned(), window, cx);
             v.apply_kernel_binary_path(window, cx);
@@ -1110,7 +1110,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         |cx| cx.read(|cx| settings_view.read(cx).kernel_binary_error().is_some()),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.set_kernel_binary_path_draft(custom_bin.to_string_lossy().into_owned(), window, cx);
             v.apply_kernel_binary_path(window, cx);
@@ -1134,7 +1134,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         settings_view.update(cx, |v, cx| v.reset_kernel_binary_path(window, cx));
         let _ = window.draw(cx);
@@ -1157,7 +1157,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
     // 2. General category with silent start + Maintenance category with local backup, WebDAV, updates, reset.
     let backup_file = export_dir.path().join("ui-export.verve-backup");
     let backup_file_str = backup_file.to_string_lossy().into_owned();
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::General, cx));
         let _ = window.draw(cx);
 
@@ -1195,7 +1195,7 @@ fn settings_005_kernel_dns_maintenance_backup_webdav_updates_and_reset(cx: &mut 
     );
 
     // 3. Open WebDAV History SideSheet and Reset Default Settings confirmation dialog.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.open_webdav_history_sheet(window, cx));
         let _ = window.draw(cx);
         assert!(sheet_host.read(cx).is_open(cx));
@@ -1317,7 +1317,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
     // 2. Render Update Dialog in zh-CN & en-US and click Skip This Version.
     for locale in ["zh-CN", "en-US"] {
         verve_app::i18n::apply_locale(locale);
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             let _ = window.draw(cx);
         })
         .unwrap();
@@ -1325,7 +1325,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
     verve_app::i18n::apply_locale("zh-CN");
 
     // Toggle auto-check checkbox inside the dialog -> persists false.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         click_observed_element(window, "verve-update-auto-check", cx);
         let _ = window.draw(cx);
@@ -1340,7 +1340,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
     );
 
     // Click Skip This Version -> persists skipped_update_version and closes dialog.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         click_observed_element(window, "verve-update-skip-version", cx);
         let _ = window.draw(cx);
@@ -1366,7 +1366,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
     );
 
     // 3. Navigate to Settings -> Maintenance, toggle auto-check back on, and manually open Update Dialog.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.navigate(verve_app::RouteId::Settings, window, cx);
         });
@@ -1379,7 +1379,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
         ElementId::from("settings-category-tabs"),
         SharedString::from("maintenance"),
     ));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         click_observed_element(window, maint_tab_id, cx);
         let _ = window.draw(cx);
         click_observed_element(window, "settings-auto-check-updates", cx);
@@ -1402,7 +1402,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
     );
 
     // 4. Click Download Update -> downloads NSIS installer -> ReadyToInstall -> click Install & Restart.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         click_observed_element(window, "verve-update-download", cx);
         let _ = window.draw(cx);
@@ -1423,7 +1423,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         click_observed_element(window, "verve-update-install-now", cx);
         let _ = window.draw(cx);
@@ -1441,7 +1441,7 @@ fn about_card_startup_autocheck_dialog_skip_download_and_nsis_install_ui_flow(
         },
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1554,7 +1554,7 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
 
     // The Data & Maintenance card exposes the multi-client dropdown trigger and lists all 9 clients
     // without clipping the 9th item or bottom corners on a standard 1096x728 desktop window.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         let trigger = gpui_base::test_support::find(
             window,
@@ -1618,7 +1618,7 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
     .unwrap();
 
     let sheet_slot: Rc<RefCell<Option<Entity<ClientImportSheet>>>> = Rc::new(RefCell::new(None));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let sheet = cx.new(|cx| {
             ClientImportSheet::new(ImportClient::ClashVergeRev, commands.clone(), window, cx)
         });
@@ -1651,7 +1651,7 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
     });
 
     // Import only the profiles.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |sheet, cx| {
             for part in ClientImportPart::ALL {
                 sheet.set_part_selected(part, part == ClientImportPart::Profiles, cx);
@@ -1675,7 +1675,7 @@ fn client_import_dropdown_and_sheet_scans_selects_parts_and_imports(cx: &mut Tes
         assert!(!settings.global_merge_enabled);
     });
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1764,7 +1764,7 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
     let browse_zip_id = ElementId::from("client-import-browse-zip");
 
     // 1. FlClash accepts `.zip` backup archives -> both folder and zip chooser buttons render.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             let _ = v.open_client_import_sheet(ImportClient::FlClash, window, cx);
         });
@@ -1781,7 +1781,7 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
     .unwrap();
 
     // 2. Clash Party is folder-only -> folder chooser renders and zip chooser is absent.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             let _ = v.open_client_import_sheet(ImportClient::ClashParty, window, cx);
         });
@@ -1801,7 +1801,7 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
 
     // 3. Clash Mi accepts `.zip` backup archives and localizes cleanly in zh-CN.
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         let trigger = gpui_base::test_support::find(
             window,
@@ -1896,7 +1896,7 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
         assert!(partial.contains("GUI.for.Clash composite ruleset"));
     }
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1996,7 +1996,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     let initial_allow_lan = cx.read(|cx| store.read(cx).settings().syncable.allow_lan);
     let initial_guard = cx.read(|cx| store.read(cx).settings().syncable.sysproxy_guard_enabled);
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(window, &[], &dirty_save_id).is_none(),
@@ -2022,14 +2022,14 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     );
 
     // Step mixed_port up via NumberInput increment -> dirty bar appears -> Discard reverts & hides bar.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         click_observed_element(window, mixed_port_inc.clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(window, &[], &dirty_save_id).is_some(),
@@ -2045,7 +2045,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(window, &[], &dirty_save_id).is_none(),
@@ -2065,14 +2065,14 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         mixed_port_inc.clone(),
         mixed_port_dec.clone(),
     ] {
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             let _ = window.draw(cx);
             click_observed_element(window, target, cx);
         })
         .unwrap();
         cx.run_until_parked();
     }
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_some());
 
@@ -2092,7 +2092,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(
             gpui_base::test_support::find(window, &[], &dirty_save_id).is_none(),
@@ -2102,7 +2102,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     .unwrap();
 
     // 2. Native Collapsible two-way toggle on System Proxy Guard.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         click_observed_element(window, guard_trigger.clone(), cx);
         let _ = window.draw(cx);
@@ -2118,7 +2118,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(
             gpui_base::test_support::find(window, &[], &guard_content).is_some(),
@@ -2139,7 +2139,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(
             gpui_base::test_support::find(window, &[], &guard_content).is_some(),
@@ -2173,7 +2173,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
             .default_delay_test_timeout_ms
     });
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_none());
@@ -2184,7 +2184,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     .unwrap();
     cx.run_until_parked();
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_some());
         click_observed_element(window, dirty_save_id.clone(), cx);
@@ -2208,7 +2208,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_none());
 
@@ -2225,7 +2225,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         |cx| cx.read(|cx| store.read(cx).settings().syncable.dns.enabled),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &dns_content).is_some());
         // Collapse DNS override back cleanly (two-way Collapsible check).
@@ -2241,7 +2241,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         |cx| cx.read(|cx| !store.read(cx).settings().syncable.dns.enabled),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &dns_content).is_none());
 
@@ -2279,7 +2279,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     let hotkeys_content =
         ElementId::from((ElementId::from("settings-hotkeys-collapsible"), "content"));
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::General, cx));
         let _ = window.draw(cx);
         // Scroll down so Global Hotkeys Collapsible sits comfortably inside the 1080px viewport.
@@ -2308,7 +2308,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         |cx| cx.read(|cx| store.read(cx).settings().syncable.hotkeys.enabled),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &hotkeys_content).is_some());
         click_observed_element(window, hotkeys_trigger, cx);
@@ -2324,7 +2324,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     );
 
     // 5. Maintenance polish: SoftBurstEmblem About logo mark & SelectableText in DiagnosticPreviewSheet.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| {
             v.select_category(SettingsCategory::Maintenance, cx);
         });
@@ -2350,7 +2350,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         Duration::from_secs(5),
         "diagnostic preview loaded and rendered SelectableText",
         |cx| {
-            cx.update_window(window.into(), |_, window, cx| {
+            cx.update_window(window, |_, window, cx| {
                 let _ = window.draw(cx);
                 gpui_base::test_support::find(
                     window,
@@ -2366,7 +2366,7 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         },
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();

@@ -19,10 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
-    Window, WindowHandle, div,
+    AnyWindowHandle, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
+    TestAppContext, Window, div,
 };
-use gpui_base::Root;
 use gpui_material::MaterialRoot;
 use verve_app::features::activity::{
     ActivityTab, ActivityView, ConnectionSortColumn, ConnectionsViewMode, LogLevelFilter,
@@ -90,7 +89,7 @@ fn open_feature_host<V: Render + 'static>(
     store: Entity<UiStore>,
     commands: CommandDispatcher,
     build: impl FnOnce(ShellHandle, &mut Window, &mut Context<V>) -> V + 'static,
-) -> (Entity<V>, Entity<SideSheetHost>, WindowHandle<Root>) {
+) -> (Entity<V>, Entity<SideSheetHost>, AnyWindowHandle) {
     use gpui_material::test::TestAppContextExt as _;
 
     let opts = cx.read(default_main_window_options);
@@ -353,7 +352,7 @@ fn overview_exit_ip_is_strictly_on_demand_and_handles_success_and_error(cx: &mut
         move |shell_handle, _, cx| OverviewView::new(store_c, cmds_c, shell_handle, cx),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -363,7 +362,7 @@ fn overview_exit_ip_is_strictly_on_demand_and_handles_success_and_error(cx: &mut
     assert!(cx.read(|cx| view.read(cx).exit_ip().is_none()));
 
     // Trigger manual on-demand lookup -> success
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(view.update(cx, |v, cx| v.refresh_exit_ip(window, cx)));
         assert!(view.read(cx).is_exit_ip_loading());
         // Duplicate call while loading is suppressed
@@ -391,14 +390,14 @@ fn overview_exit_ip_is_strictly_on_demand_and_handles_success_and_error(cx: &mut
         Some("Japan · Tokyo · Cloudflare · AS13335")
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
 
     // Error handling path
     fail_next.store(true, Ordering::SeqCst);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(view.update(cx, |v, cx| v.refresh_exit_ip(window, cx)));
     })
     .unwrap();
@@ -407,7 +406,7 @@ fn overview_exit_ip_is_strictly_on_demand_and_handles_success_and_error(cx: &mut
         cx.read(|cx| view.read(cx).exit_ip_error().is_some() && !view.read(cx).is_exit_ip_loading())
     });
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -534,7 +533,7 @@ fn overview_exit_ip_preserves_single_row_status_bar_for_long_results(cx: &mut Te
         let view = cx.read(|cx| host.read(cx).body.clone());
 
         let measure_bar = |cx: &mut TestAppContext| {
-            cx.update_window(window.into(), |_, window, cx| {
+            cx.update_window(window, |_, window, cx| {
                 let _ = window.draw(cx);
                 let _ = window.draw(cx);
                 let bar = gpui_base::test_support::find(
@@ -562,7 +561,7 @@ fn overview_exit_ip_preserves_single_row_status_bar_for_long_results(cx: &mut Te
 
         let (bar_before, leading_before, exit_before) = measure_bar(cx);
 
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             assert!(view.update(cx, |v, cx| v.refresh_exit_ip(window, cx)));
         })
         .unwrap();
@@ -712,7 +711,7 @@ fn proxies_unfix_and_profiles_copy_url_and_reorder(cx: &mut TestAppContext) {
         move |shell_handle, _, cx| ProxiesView::new(store_p, cmds_p, shell_handle, cx),
     );
 
-    cx.update_window(proxies_window.into(), |_, window, cx| {
+    cx.update_window(proxies_window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -759,7 +758,7 @@ fn proxies_unfix_and_profiles_copy_url_and_reorder(cx: &mut TestAppContext) {
         move |shell_handle, _, cx| ProfilesView::new(store_pr, cmds_pr, shell_handle, cx),
     );
 
-    cx.update_window(profiles_window.into(), |_, window, cx| {
+    cx.update_window(profiles_window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(profiles_view.update(cx, |v, cx| v.copy_profile_url("p1", cx)));
         assert!(!profiles_view.update(cx, |v, cx| v.copy_profile_url("p2", cx)));
@@ -929,7 +928,7 @@ fn activity_closed_connections_logs_export_and_10k_row_cache_hits(cx: &mut TestA
     );
 
     // 1. 10k Connections repeated renders hit cache (rebuilds == 1 across 3 draws)
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         let _ = window.draw(cx);
         let _ = window.draw(cx);
@@ -944,7 +943,7 @@ fn activity_closed_connections_logs_export_and_10k_row_cache_hits(cx: &mut TestA
     .unwrap();
 
     // 2. Closed connections toggle, read-only detail sheet, clear history
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.set_connections_view_mode(ConnectionsViewMode::Closed, cx)
         });
@@ -974,7 +973,7 @@ fn activity_closed_connections_logs_export_and_10k_row_cache_hits(cx: &mut TestA
     );
 
     // 3. 10k Rules zero-alloc fast path when query empty + cache hit when searching
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.switch_tab(ActivityTab::Rules, cx));
         let _ = window.draw(cx);
         let _ = window.draw(cx);
@@ -989,7 +988,7 @@ fn activity_closed_connections_logs_export_and_10k_row_cache_hits(cx: &mut TestA
 
     // 4. 1k Logs zero-alloc unfiltered fast path + cache hit when filtered + Export (.txt)
     let export_path = dir.path().join("exported-logs.txt");
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.switch_tab(ActivityTab::Logs, cx));
         let _ = window.draw(cx);
         let _ = window.draw(cx);
@@ -1084,7 +1083,7 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
     let generated = generate_controller_secret();
     assert_eq!(generated.len(), 32);
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
         assert!(!settings_view.read(cx).is_external_controller_expanded());
         let _ = window.draw(cx);
@@ -1130,7 +1129,7 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
     );
 
     // 2. General: Hotkeys validation + apply (disabled to avoid grabbing real OS hotkeys) + clear
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::General, cx));
         let _ = window.draw(cx);
 
@@ -1181,7 +1180,7 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
     });
 
     // Clear hotkeys
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.clear_hotkeys(window, cx));
     })
     .unwrap();
@@ -1201,7 +1200,7 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
     // 3. Maintenance: DiagnosticPreviewSheet + .zip bundle export
     let diag_zip = dir.path().join("verve-diag-test.zip");
     let diag_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             settings_view.update(cx, |v, cx| {
                 v.select_category(SettingsCategory::Maintenance, cx)
             });
@@ -1234,14 +1233,14 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
         DiagnosticSection::ActiveYaml,
         DiagnosticSection::RecentLogs,
     ] {
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             diag_sheet.update(cx, |s, cx| s.set_section(sec, cx));
             let _ = window.draw(cx);
         })
         .unwrap();
     }
 
-    cx.update_window(window.into(), |_, window, _| window.remove_window())
+    cx.update_window(window, |_, window, _| window.remove_window())
         .unwrap();
     cx.run_until_parked();
 
@@ -1311,7 +1310,7 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
     let main_win = cx
         .read(|cx| tray.read(cx).active_window())
         .expect("active window");
-    cx.update_window(main_win.into(), |_, window, cx| {
+    cx.update_window(main_win, |_, window, cx| {
         let body = cx.new(|_| DummySheetBody);
         let sh = shell_for_confirm.read(cx).shell_handle().clone();
         sh.open_sheet(SideSheetSpec::new("Test", body.into()), window, cx);

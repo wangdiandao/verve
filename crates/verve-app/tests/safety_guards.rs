@@ -243,20 +243,20 @@ fn global_direct_and_previous_revision_banners_render_in_overview_and_proxies(
     });
 
     // Overview renders both Global-on-DIRECT and Previous-Revision banners in en-US and zh-CN.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("draw Overview with safety banners (en-US)");
 
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |_, cx| cx.notify());
         let _ = window.draw(cx);
     })
     .expect("draw Overview with safety banners (zh-CN)");
 
     // Navigate to Proxies and render Global-on-DIRECT banner there as well.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| s.navigate(RouteId::Proxies, window, cx));
         let _ = window.draw(cx);
     })
@@ -267,7 +267,7 @@ fn global_direct_and_previous_revision_banners_render_in_overview_and_proxies(
         runtime.proxy_mode = ProxyMode::Rule;
         runtime.running_previous_revision = None;
     });
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
         let _ = window.draw(cx);
     })
@@ -275,7 +275,7 @@ fn global_direct_and_previous_revision_banners_render_in_overview_and_proxies(
 
     drop(shell);
     drop(store);
-    let _ = cx.update_window(window.into(), |_, window, _| {
+    let _ = cx.update_window(window, |_, window, _| {
         window.remove_window();
     });
     cx.run_until_parked();
@@ -358,7 +358,7 @@ fn unsaved_changes_close_guard_intercepts_dirty_override_and_dns_sheets(cx: &mut
 
     // 1. DnsYamlEditorSheet: clean closes immediately; dirty intercepts with ConfirmDialogHost.
     let dns_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let shell_handle = shell.read(cx).shell_handle().clone();
             let sheet =
                 cx.new(|cx| DnsYamlEditorSheet::new(store.clone(), commands.clone(), window, cx));
@@ -419,7 +419,7 @@ fn unsaved_changes_close_guard_intercepts_dirty_override_and_dns_sheets(cx: &mut
 
     // 2. OverrideWorkbenchSheet: dirty intercepts close; saving clears dirty so close succeeds.
     let override_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let shell_handle = shell.read(cx).shell_handle().clone();
             let sheet = cx.new(|cx| {
                 OverrideWorkbenchSheet::for_profile(
@@ -458,7 +458,7 @@ fn unsaved_changes_close_guard_intercepts_dirty_override_and_dns_sheets(cx: &mut
         |cx| !cx.read_entity(&override_sheet, |s, _| s.is_loading()),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let shell_handle = shell.read(cx).shell_handle().clone();
         assert!(!override_sheet.read(cx).is_dirty(cx));
 
@@ -486,7 +486,7 @@ fn unsaved_changes_close_guard_intercepts_dirty_override_and_dns_sheets(cx: &mut
         !cx.read_entity(&override_sheet, |s, _| s.is_busy())
     });
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let shell_handle = shell.read(cx).shell_handle().clone();
         assert!(!override_sheet.read(cx).is_dirty(cx));
         assert!(shell_handle.request_close_sheet(window, cx));
@@ -498,7 +498,7 @@ fn unsaved_changes_close_guard_intercepts_dirty_override_and_dns_sheets(cx: &mut
     drop(override_sheet);
     drop(shell);
     drop(store);
-    let _ = cx.update_window(window.into(), |_, window, _| {
+    let _ = cx.update_window(window, |_, window, _| {
         window.remove_window();
     });
     cx.run_until_parked();

@@ -135,7 +135,7 @@ fn crash_notice_banner_is_offered_once_and_dismissable(cx: &mut TestAppContext) 
         cx.new(|cx| AppShell::new(store, commands, window, cx))
     });
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert!(banner_rendered(window, "shell-crash-notice-banner"));
         assert!(banner_rendered(window, "shell-crash-open-logs"));
@@ -143,7 +143,7 @@ fn crash_notice_banner_is_offered_once_and_dismissable(cx: &mut TestAppContext) 
     })
     .unwrap();
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         verve_app::dismiss_crash_notice(cx);
         shell.update(cx, |_, cx| cx.notify());
         let _ = window.draw(cx);
