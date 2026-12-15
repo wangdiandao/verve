@@ -275,7 +275,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
     });
 
     // 1. Open workbench via ProfilesView helper and draw in zh-CN & en-US.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             assert!(v.open_profile_workbench(
                 "work-prof",
@@ -293,7 +293,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
     let sheet_ref: Rc<RefCell<Option<Entity<OverrideWorkbenchSheet>>>> =
         Rc::new(RefCell::new(None));
     let sheet_cap = Rc::clone(&sheet_ref);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let shell_handle = shell.read(cx).shell_handle().clone();
         let sheet = cx.new(|cx| {
             OverrideWorkbenchSheet::for_profile(
@@ -330,7 +330,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
     );
 
     // 3. Switch to Merge tab, insert starter template, validate valid YAML, then broken YAML.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.select_tab(OverrideWorkbenchTab::Merge, window, cx);
         });
@@ -342,7 +342,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         cx.read(|cx| !sheet.read(cx).is_loading())
     });
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.apply_starter_template(window, cx);
             assert_eq!(s.editor_text(cx), STARTER_MERGE_YAML_TEMPLATE);
@@ -361,7 +361,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
     assert!(cx.read(|cx| sheet.read(cx).diagnostics().is_empty()));
 
     // Validate broken Merge YAML -> inline diagnostic applied + jump_to_diagnostic works.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.set_editor_text("dns:\n  enable: [broken\n", window, cx);
             s.validate_draft(window, cx);
@@ -377,7 +377,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         |cx| cx.read(|cx| !sheet.read(cx).is_busy() && !sheet.read(cx).diagnostics().is_empty()),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let diag_count = sheet
             .read(cx)
             .editor_state()
@@ -397,7 +397,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
     .unwrap();
 
     // 4. Switch to JS Script tab, save a valid script emitting console.log, verify console capture.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.select_tab(OverrideWorkbenchTab::Script, window, cx);
         });
@@ -412,7 +412,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
   return config;
 }
 "#;
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.set_editor_text(valid_js, window, cx);
             s.save_and_apply(window, cx);
@@ -445,7 +445,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
     );
 
     // Open the Test run panel before running a trial to verify the EmptyCanvas state renders cleanly.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.set_panel_tab(WorkbenchPanelTab::TestRun, cx);
         });
@@ -466,7 +466,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
   return config;
 }
 "#;
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.set_editor_text(trial_js, window, cx);
             s.run_trial(window, cx);
@@ -493,14 +493,14 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         cx.read(|cx| sheet.read(cx).panel_tab()),
         WorkbenchPanelTab::TestRun
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
 
     // Save broken JS script -> verify inline diagnostic & Diagnostics panel opens.
     let broken_js = "function main(config) {\n  let broken = ;\n  return config;\n}\n";
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.set_editor_text(broken_js, window, cx);
             s.save_and_apply(window, cx);
@@ -520,7 +520,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
     );
 
     // 5. Switch to read-only Active Runtime YAML preview tab, verify loaded & immutable.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| {
             s.select_tab(OverrideWorkbenchTab::RuntimePreview, window, cx);
         });
@@ -539,7 +539,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let before = sheet.read(cx).editor_text(cx);
         sheet.update(cx, |s, cx| {
             s.set_editor_text("mutated: true\n", window, cx);
@@ -612,7 +612,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
                 build_material_theme(mode, Some(DEFAULT_SEED_ARGB), mode == AppearanceMode::Dark);
             apply_theme(theme, cx);
         });
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             sheet.update(cx, |_, cx| cx.notify());
             view.update(cx, |_, cx| cx.notify());
             let _ = window.draw(cx);
@@ -620,7 +620,7 @@ fn profile_override_workbench_tabs_diagnostics_console_and_runtime_preview(
         .expect("workbench draw across locales and themes must succeed");
     }
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -748,7 +748,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
     let global_ref: Rc<RefCell<Option<Entity<OverrideWorkbenchSheet>>>> =
         Rc::new(RefCell::new(None));
     let global_cap = Rc::clone(&global_ref);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let shell_handle = shell.read(cx).shell_handle().clone();
         let sheet = cx.new(|cx| {
             OverrideWorkbenchSheet::global(
@@ -787,7 +787,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         global_sheet.update(cx, |s, cx| {
             s.set_editor_text(
                 "prepend-rules:\n  - DOMAIN,global-rule.example,DIRECT\n",
@@ -806,7 +806,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
         })
     });
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         global_sheet.update(cx, |s, cx| {
             s.select_tab(OverrideWorkbenchTab::GlobalScript, window, cx);
         });
@@ -816,7 +816,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
         cx.read(|cx| !global_sheet.read(cx).is_loading())
     });
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         global_sheet.update(cx, |s, cx| {
             s.set_editor_text(
                 "function main(c) { console.log(\"global-script-ran\"); return c; }\n",
@@ -848,7 +848,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
     // 2. Open ProfileMetaSheet for remote profile: validate errors, expand Advanced, and persist.
     let meta_ref: Rc<RefCell<Option<Entity<ProfileMetaSheet>>>> = Rc::new(RefCell::new(None));
     let meta_cap = Rc::clone(&meta_ref);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let entry = store
             .read(cx)
             .profiles()
@@ -872,7 +872,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
     .unwrap();
     let meta_sheet = meta_ref.borrow().clone().unwrap();
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(
             gpui_base::test_support::find(window, &[], &"profile-meta-advanced".into()).is_some(),
             "Advanced section must render via native Collapsible"
@@ -942,7 +942,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
     );
 
     // Verify local profile metadata sheet via ProfilesView helper.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             assert!(v.open_profile_meta(&local_id, window, cx));
         });
@@ -956,7 +956,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
     // 3. Batch "Update All": full success, then partial failure.
     while toast_rx.try_recv().is_ok() {}
     let fetches_before = fetcher.count();
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             assert!(v.refresh_all_remote_profiles(window, cx));
         });
@@ -980,7 +980,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
 
     // Now make url_b fail -> Update All emits partial failure error toast.
     fetcher.set_response(url_b, Err("simulated upstream 503".into()));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             assert!(v.refresh_all_remote_profiles(window, cx));
         });
@@ -1004,13 +1004,13 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
         let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
         apply_theme(light, cx);
     });
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |_, cx| cx.notify());
         let _ = window.draw(cx);
     })
     .unwrap();
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();

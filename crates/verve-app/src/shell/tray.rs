@@ -3,8 +3,9 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{App, AsyncApp, ClipboardItem, Context, Entity, Subscription, WeakEntity, WindowHandle};
-use gpui_base::Root;
+use gpui::{
+    AnyWindowHandle, App, AsyncApp, ClipboardItem, Context, Entity, Subscription, WeakEntity,
+};
 use tokio::sync::mpsc;
 use verve_core::config::ProfileSource;
 use verve_core::kernel::{ProxyMode, TelemetryKind};
@@ -32,7 +33,7 @@ pub const MAX_TRAY_PROFILES: usize = 30;
 pub const MAX_TRAY_OUTBOUND_NODES: usize = 50;
 
 /// Factory opening a fresh main [`crate::shell::AppShell`] window asynchronously.
-pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Task<gpui::Result<WindowHandle<Root>>>>;
+pub type WindowOpener = Rc<dyn Fn(&mut App) -> gpui::Task<gpui::Result<AnyWindowHandle>>>;
 
 /// Callback invoked when the user triggers Quit from the system tray.
 pub type QuitCallback = Rc<dyn Fn(&mut App)>;
@@ -48,7 +49,7 @@ pub struct TrayController {
     dynamic_menu: TrayDynamicMenu,
     store: Entity<UiStore>,
     commands: CommandDispatcher,
-    main_window: Option<WindowHandle<Root>>,
+    main_window: Option<AnyWindowHandle>,
     open_window: WindowOpener,
     on_quit: QuitCallback,
     quitting: bool,
@@ -263,12 +264,12 @@ impl TrayController {
     }
 
     /// Returns the currently open main window handle, if any.
-    pub fn active_window(&self) -> Option<WindowHandle<Root>> {
+    pub fn active_window(&self) -> Option<AnyWindowHandle> {
         self.main_window
     }
 
     /// Attaches an externally opened main window and updates `window_visible = true`.
-    pub fn attach_window(&mut self, handle: WindowHandle<Root>, cx: &mut Context<Self>) {
+    pub fn attach_window(&mut self, handle: AnyWindowHandle, cx: &mut Context<Self>) {
         self.pending_trim_task = None;
         self.main_window = Some(handle);
         self.state.window_visible = true;
@@ -283,7 +284,7 @@ impl TrayController {
     pub fn show_or_focus_window(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> gpui::Task<gpui::Result<WindowHandle<Root>>> {
+    ) -> gpui::Task<gpui::Result<AnyWindowHandle>> {
         if let Some(handle) = self.main_window
             && cx
                 .windows()
@@ -334,7 +335,7 @@ impl TrayController {
 
     fn open_quit_confirm_or_quit(
         &mut self,
-        window_handle: WindowHandle<Root>,
+        window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
         let active_shell = cx

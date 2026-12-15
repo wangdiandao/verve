@@ -392,7 +392,7 @@ fn activity_view_telemetry_lease_lifecycle_and_zero_idle_on_drop(cx: &mut TestAp
     });
 
     // 2. Switch to Rules -> connections == 0, logs == 0, triggers refresh_rules().
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.switch_tab(ActivityTab::Rules, cx));
         let _ = window.draw(cx);
     })
@@ -413,7 +413,7 @@ fn activity_view_telemetry_lease_lifecycle_and_zero_idle_on_drop(cx: &mut TestAp
     );
 
     // 3. Switch to Logs -> connections == 0, logs == 1.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.switch_tab(ActivityTab::Logs, cx));
         let _ = window.draw(cx);
     })
@@ -428,7 +428,7 @@ fn activity_view_telemetry_lease_lifecycle_and_zero_idle_on_drop(cx: &mut TestAp
 
     // 4. Drop ActivityView -> connections == 0, logs == 0.
     drop(view);
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         wrapper.update(cx, |w, cx| {
             w.view = None;
             cx.notify();
@@ -444,7 +444,7 @@ fn activity_view_telemetry_lease_lifecycle_and_zero_idle_on_drop(cx: &mut TestAp
         assert_eq!(s.telemetry_ref_count(TelemetryKind::Logs), 0);
     });
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -536,14 +536,14 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         ActivityTab::Rules,
         ActivityTab::Logs,
     ] {
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             view.update(cx, |v, cx| v.switch_tab(tab, cx));
             let _ = window.draw(cx);
         })
         .expect("empty tab draw must succeed");
     }
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _empty_providers = view.update(cx, |v, cx| v.open_rule_providers_sheet(window, cx));
         assert!(sheet_host.read(cx).is_open(cx));
         let _ = window.draw(cx);
@@ -605,7 +605,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     // -------------------------------------------------------------------------
     // 2. Connections tab: filter, protocol, sort, pause freeze, close, detail & quick rule
     // -------------------------------------------------------------------------
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.switch_tab(ActivityTab::Connections, cx));
         let _ = window.draw(cx);
 
@@ -716,7 +716,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
 
     // Real Ctrl+F keystroke opens & focuses collapsible search cleanly
     {
-        let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
         vcx.simulate_keystrokes("ctrl-f");
         vcx.read(|cx| {
             assert!(
@@ -753,7 +753,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     });
 
     // Resume -> now sees live 1 connection; then restore all 3 for sheet tests.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.toggle_connections_pause(cx));
         assert!(!view.read(cx).is_connections_paused());
         assert_eq!(view.read(cx).visible_connections(cx).len(), 1);
@@ -772,7 +772,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     );
 
     // Close single connection & Close All confirmation dialog
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.read(cx).close_connection("conn-2");
         view.update(cx, |v, cx| v.confirm_close_all_connections(window, cx));
         assert!(confirm_host.read(cx).is_open(cx));
@@ -794,7 +794,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
 
     // Open ConnectionDetailSheet -> transition to QuickRuleSheet -> submit AddQuickRule
     let quick_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let detail = view.update(cx, |v, cx| {
                 v.open_connection_detail(conns[0].clone(), window, cx)
             });
@@ -872,7 +872,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     );
 
     // Verify ConnectionDetailSheet::close_connection closes both connection and sheet.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let detail = view.update(cx, |v, cx| {
             v.open_connection_detail(conns[2].clone(), window, cx)
         });
@@ -900,7 +900,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     // 3. Rules tab: search, copy, RuleProvidersSheet update single & all
     // -------------------------------------------------------------------------
     let providers_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             view.update(cx, |v, cx| v.switch_tab(ActivityTab::Rules, cx));
             let _ = window.draw(cx);
 
@@ -940,7 +940,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
         },
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet_host.update(cx, |h, cx| h.close(window, cx));
     })
     .unwrap();
@@ -948,7 +948,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     // -------------------------------------------------------------------------
     // 4. Logs tab: level filter, search, reverse order, copy, pause & clear
     // -------------------------------------------------------------------------
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.switch_tab(ActivityTab::Logs, cx));
         let _ = window.draw(cx);
 
@@ -1015,7 +1015,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
     });
 
     // Clear logs dispatches clear_logs() and clears paused buffer
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.clear_logs(cx));
         assert!(view.read(cx).visible_logs(cx).is_empty());
         let _ = window.draw(cx);
@@ -1065,7 +1065,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
             ActivityTab::Rules,
             ActivityTab::Logs,
         ] {
-            cx.update_window(window.into(), |_, window, cx| {
+            cx.update_window(window, |_, window, cx| {
                 view.update(cx, |v, cx| v.switch_tab(tab, cx));
                 let _ = window.draw(cx);
             })
@@ -1075,7 +1075,7 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
 
     // Restore default locale and clean up cleanly.
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1188,7 +1188,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
 
     // Navigate to Activity -> Rules
     let activity_view = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             shell_entity.update(cx, |shell, cx| {
                 shell.navigate(RouteId::Activity, window, cx);
             });
@@ -1207,7 +1207,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     assert_eq!(buckets.len(), 3);
     assert_eq!(buckets[0], ("Proxy".to_owned(), 2));
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert_eq!(activity_view.read(cx).visible_rules(cx).len(), 4);
 
         activity_view.update(cx, |v, cx| {
@@ -1238,7 +1238,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
 
     // 2. Quick Rules Management Sheet: view, add (manual + MATCH), and delete
     let manage_sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             // Verify ActivityView opens QuickRulesManageSheet into ShellHandle's SideSheetHost
             let view_sheet =
                 activity_view.update(cx, |v, cx| v.open_quick_rules_manage_sheet(window, cx));
@@ -1301,7 +1301,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     assert!(saw_added_toast, "adding quick rule must emit info snackbar");
 
     // MATCH is rejected so quick rules cannot shadow all subsequent rules; IP-CIDR auto-appends `,no-resolve`
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(manage_sheet.read(cx).payload().is_empty());
         manage_sheet.update(cx, |s, cx| {
             s.select_rule_type("MATCH", cx);
@@ -1336,7 +1336,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     );
 
     // Delete DOMAIN-SUFFIX,example.com,Proxy via remove_quick_rule
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(manage_sheet.update(cx, |s, cx| {
             s.remove_rule("DOMAIN-SUFFIX,example.com,Proxy", window, cx)
         }));
@@ -1374,7 +1374,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     drop(manage_sheet);
 
     // 3. Jump from a rule target to its matching proxy group
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         // Non-group built-in target DIRECT does not jump
         assert!(!activity_view.update(cx, |v, cx| v.jump_to_proxy_group("DIRECT", window, cx)));
         assert_eq!(shell_entity.read(cx).active_route(), RouteId::Activity);
@@ -1394,7 +1394,7 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     .expect("jump to proxy group");
 
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();

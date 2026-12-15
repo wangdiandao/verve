@@ -295,7 +295,7 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
 
     // Verify all 5 routes render cleanly without panicking.
     for route in RouteId::ALL {
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             shell.update(cx, |s, cx| s.navigate(route, window, cx));
             let _ = window.draw(cx);
         })
@@ -305,7 +305,7 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
 
     // Verify Concept C top navigation bar, compact-nav toggle, and zero-sidebar chrome.
     cx.update(|cx| cx.set_reduce_motion(false));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| s.toggle_compact_nav(cx));
         let _ = window.draw(cx);
         assert!(
@@ -323,7 +323,7 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
     assert!(cx.read(|cx| shell.read(cx).is_compact_nav()));
 
     cx.update(|cx| cx.set_reduce_motion(true));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| s.toggle_compact_nav(cx));
         let _ = window.draw(cx);
     })
@@ -345,7 +345,7 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
     let confirmed = Rc::new(AtomicBool::new(false));
     let confirmed_c = Rc::clone(&confirmed);
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let handle = shell.read(cx).shell_handle().clone();
         let body = cx.new(|_| DummySheetBody);
         handle.open_sheet(SideSheetSpec::new("Inspect", body.into()), window, cx);
@@ -371,7 +371,7 @@ fn shell_navigates_all_routes_toggles_theme_and_opens_hosts(cx: &mut TestAppCont
 
     assert!(!confirmed.load(Ordering::SeqCst));
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -469,7 +469,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     });
     let win1 = foreground.block_test(open_task).expect("open first window");
 
-    cx.update_window(win1.into(), |_, window, cx| {
+    cx.update_window(win1, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -481,7 +481,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
 
     // Close the window: AppShell + OverviewView must drop, releasing all TelemetryLeases (`ref_count == 0`),
     // while AppCoordinator and TrayController remain alive!
-    cx.update_window(win1.into(), |_, window, _| {
+    cx.update_window(win1, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -559,7 +559,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     let win2 = cx
         .read(|cx| tray.read(cx).active_window())
         .expect("reopened window must exist");
-    cx.update_window(win2.into(), |_, window, cx| {
+    cx.update_window(win2, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .unwrap();
@@ -584,7 +584,7 @@ fn window_close_drops_telemetry_leases_and_tray_reopens_with_live_state(cx: &mut
     assert_eq!(telemetry_hub.ref_count(TelemetryKind::Memory), 1);
 
     // Cleanly close and shut down coordinator.
-    cx.update_window(win2.into(), |_, window, _| {
+    cx.update_window(win2, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -716,7 +716,7 @@ fn bilingual_locale_switching_updates_ui_tray_and_persists(cx: &mut TestAppConte
     );
 
     for route in RouteId::ALL {
-        cx.update_window(win.into(), |_, window, cx| {
+        cx.update_window(win, |_, window, cx| {
             shell.update(cx, |s, cx| s.navigate(route, window, cx));
             let _ = window.draw(cx);
         })
@@ -747,7 +747,7 @@ fn bilingual_locale_switching_updates_ui_tray_and_persists(cx: &mut TestAppConte
     );
 
     for route in RouteId::ALL {
-        cx.update_window(win.into(), |_, window, cx| {
+        cx.update_window(win, |_, window, cx| {
             shell.update(cx, |s, cx| s.navigate(route, window, cx));
             let _ = window.draw(cx);
         })
@@ -767,7 +767,7 @@ fn bilingual_locale_switching_updates_ui_tray_and_persists(cx: &mut TestAppConte
     );
     assert_eq!(RouteId::Overview.localized_label(), "概览");
 
-    cx.update_window(win.into(), |_, window, _| {
+    cx.update_window(win, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1230,7 +1230,7 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     });
 
     // Initial render focuses AppShell.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(shell.read(cx).active_route(), RouteId::Overview);
         assert!(!shell.read(cx).is_compact_nav());
@@ -1238,7 +1238,7 @@ fn app_shell_keyboard_shortcuts_navigate_toggle_sidebar_and_respect_input_contex
     .unwrap();
 
     // Ctrl+1..5 navigate across all 5 routes; Ctrl+B toggles compact top navigation bar mode.
-    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    let mut vcx = gpui::VisualTestContext::from_window(window, cx);
     vcx.simulate_keystrokes("ctrl-2");
     vcx.read(|cx| assert_eq!(shell.read(cx).active_route(), RouteId::Proxies));
 
@@ -1375,7 +1375,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
         verve_app::i18n::apply_locale(locale);
         // Draw two frames so nav pill canvas measurements settle.
         for _ in 0..2 {
-            cx.update_window(window.into(), |_, window, cx| {
+            cx.update_window(window, |_, window, cx| {
                 window.refresh();
                 let _ = window.draw(cx);
             })
@@ -1383,7 +1383,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
             cx.run_until_parked();
         }
 
-        cx.update_window(window.into(), |_, window, _cx| {
+        cx.update_window(window, |_, window, _cx| {
             let viewport_width = f32::from(window.viewport_size().width);
             let nav = gpui_base::test_support::find(
                 window,
@@ -1438,7 +1438,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
 
     // Exercise spring sliding indicator and page fade-through across route transitions with motion enabled.
     let overview_pill_x = cx
-        .update_window(window.into(), |_, window, _| {
+        .update_window(window, |_, window, _| {
             f32::from(
                 gpui_base::test_support::find(
                     window,
@@ -1453,7 +1453,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
         .unwrap();
 
     for route in [RouteId::Proxies, RouteId::Settings] {
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             shell.update(cx, |s, cx| s.navigate(route, window, cx));
             let _ = window.draw(cx);
             let _ = window.draw(cx);
@@ -1465,7 +1465,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
     // Verify sliding pill advances toward Settings tab once reduced motion snaps it settled.
     cx.update(|cx| cx.set_reduce_motion(true));
     let settings_pill_x = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             window.refresh();
             let _ = window.draw(cx);
             f32::from(
@@ -1488,7 +1488,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
     // Exercise real SideSheetHost enter & exit spring presence with motion enabled, plus
     // immediate settlement under reduce_motion.
     cx.update(|cx| cx.set_reduce_motion(false));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let sheet_body = cx.new(|_| DummySheetBody);
         let handle = shell.read(cx).shell_handle().clone();
         handle.open_sheet(
@@ -1518,7 +1518,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
 
     // Switching reduce_motion on snaps any active exit animation cleanly and drops closing_spec.
     cx.update(|cx| cx.set_reduce_motion(true));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         window.refresh();
         let _ = window.draw(cx);
         assert!(
@@ -1528,7 +1528,7 @@ fn top_nav_pill_is_mathematically_centered_with_spring_indicator_and_logo(cx: &m
     })
     .unwrap();
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1684,7 +1684,7 @@ fn app_shell_snackbar_priority_replacement_and_error_protection(cx: &mut TestApp
 
     // 4. Dismissing the active error promotes the coalesced latest info toast, and subsequent
     //    info toasts resume immediate replacement with pending_len() == 0.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         snackbar_host.update(cx, |host, cx| {
             host.dismiss(window, cx);
         });
@@ -1715,7 +1715,7 @@ fn app_shell_snackbar_priority_replacement_and_error_protection(cx: &mut TestApp
         },
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -1781,7 +1781,7 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
 
     // 1. ConfirmDialogHost and ModalDialogHost retain closing_spec while animating out,
     //    and snap immediately once reduce_motion is enabled.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let shell_handle = shell.read(cx).shell_handle().clone();
         shell_handle.open_confirm(
             ConfirmDialogSpec::new("Confirm Exit", "Are you sure?", "Confirm", |_, _| {}),
@@ -1821,7 +1821,7 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
     .unwrap();
 
     cx.update(|cx| cx.set_reduce_motion(true));
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         window.refresh();
         let _ = window.draw(cx);
         assert!(
@@ -1837,7 +1837,7 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
 
     // 2. CommandPalette opens on Ctrl+K, executes real navigation & mode commands, and dismisses
     //    cleanly on Escape restoring focus to the shell.
-    let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+    let mut vcx = gpui::VisualTestContext::from_window(window, cx);
     vcx.update(|window, cx| {
         let focus = shell.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
@@ -1917,7 +1917,7 @@ fn confirm_modal_exit_animations_and_command_palette_lifecycle(cx: &mut TestAppC
         },
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -2006,7 +2006,7 @@ fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppConte
         .primary;
 
     // 1. In "system" mode, OS switching to Dark immediately switches theme while preserving seed & density.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.sync_system_appearance(gpui::WindowAppearance::Dark, cx);
         });
@@ -2034,7 +2034,7 @@ fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppConte
     );
 
     // 2. Switching OS back to Light returns the theme to Light.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.sync_system_appearance(gpui::WindowAppearance::Light, cx);
         });
@@ -2056,7 +2056,7 @@ fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppConte
         |cx| cx.read(|cx| store.read(cx).settings().syncable.theme_mode == "light"),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.sync_system_appearance(gpui::WindowAppearance::Dark, cx);
         });
@@ -2079,7 +2079,7 @@ fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppConte
     );
     assert!(cx.read(|cx| theme_tokens(cx).is_dark));
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.sync_system_appearance(gpui::WindowAppearance::Light, cx);
         });
@@ -2102,7 +2102,7 @@ fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppConte
     );
     assert!(!cx.read(|cx| theme_tokens(cx).is_dark));
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         shell.update(cx, |s, cx| {
             s.sync_system_appearance(gpui::WindowAppearance::VibrantDark, cx);
         });
@@ -2115,7 +2115,7 @@ fn app_shell_follows_system_appearance_only_in_system_mode(cx: &mut TestAppConte
         "returning to system mode must resume following OS appearance changes"
     );
 
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();

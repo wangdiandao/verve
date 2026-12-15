@@ -445,7 +445,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     let wide_shell_weak = wide_shell.downgrade();
 
     // Draw Overview in zh-CN at wide (1080x720) viewport -> two-column layout.
-    cx.update_window(wide_window.into(), |_, window, cx| {
+    cx.update_window(wide_window, |_, window, cx| {
         assert!(uses_two_column_layout(f32::from(
             window.viewport_size().width
         )));
@@ -475,14 +475,14 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
 
     // Switch locale to en-US and redraw wide Overview.
     verve_app::i18n::apply_locale("en-US");
-    cx.update_window(wide_window.into(), |_, window, cx| {
+    cx.update_window(wide_window, |_, window, cx| {
         wide_shell.update(cx, |_, cx| cx.notify());
         let _ = window.draw(cx);
     })
     .expect("wide en-US draw must succeed");
 
     // Navigate away from Overview to Profiles: OverviewView drops and releases Traffic & Memory leases!
-    cx.update_window(wide_window.into(), |_, window, cx| {
+    cx.update_window(wide_window, |_, window, cx| {
         wide_shell.update(cx, |s, cx| s.navigate(RouteId::Profiles, window, cx));
         let _ = window.draw(cx);
     })
@@ -498,7 +498,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     );
 
     // Navigate back to Overview: both leases increment back to 1.
-    cx.update_window(wide_window.into(), |_, window, cx| {
+    cx.update_window(wide_window, |_, window, cx| {
         wide_shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
         let _ = window.draw(cx);
     })
@@ -515,7 +515,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
 
     // Release strong handle before closing window so GPUI drops AppShell + OverviewView cleanly.
     drop(wide_shell);
-    cx.update_window(wide_window.into(), |_, window, _| {
+    cx.update_window(wide_window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -542,7 +542,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     });
     let narrow_shell_weak = narrow_shell.downgrade();
 
-    cx.update_window(narrow_window.into(), |_, window, cx| {
+    cx.update_window(narrow_window, |_, window, cx| {
         assert!(!uses_two_column_layout(f32::from(
             window.viewport_size().width
         )));
@@ -551,7 +551,7 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     .expect("narrow en-US draw must succeed");
 
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(narrow_window.into(), |_, window, cx| {
+    cx.update_window(narrow_window, |_, window, cx| {
         narrow_shell.update(cx, |_, cx| cx.notify());
         let _ = window.draw(cx);
     })
@@ -576,14 +576,14 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
         "UiStore syncs Direct mode update",
         |cx| cx.read(|cx| store.read(cx).runtime().proxy_mode == ProxyMode::Direct),
     );
-    cx.update_window(narrow_window.into(), |_, window, cx| {
+    cx.update_window(narrow_window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("narrow Direct + expired quota draw must succeed");
 
     // Cleanly close narrow window and shut down coordinator.
     drop(narrow_shell);
-    cx.update_window(narrow_window.into(), |_, window, _| {
+    cx.update_window(narrow_window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -747,7 +747,7 @@ fn overview_profile_refresh_shows_spinner_and_blocks_duplicate_clicks(cx: &mut T
     let refresh_btn_id = ElementId::from("overview-profile-refresh");
     let spinner_id = ElementId::from((refresh_btn_id.clone(), "loading-spinner"));
 
-    let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+    let mut visual_cx = VisualTestContext::from_window(window_handle, cx);
     let refresh_center = visual_cx.update(|window, cx| {
         let _ = window.draw(cx);
         let btn = gpui_base::test_support::find(window, &[], &refresh_btn_id)
@@ -950,7 +950,7 @@ fn overview_editorial_sanctuary_controls_containment_and_terminal_proxy_interact
         cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
     });
 
-    let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+    let mut visual_cx = VisualTestContext::from_window(window_handle, cx);
     let collapsible_trigger_id =
         ElementId::from((ElementId::from("overview-outbound-collapsible"), "trigger"));
     let expand_bounds = visual_cx.update(|window, cx| {
@@ -1156,7 +1156,7 @@ fn overview_default_1080x720_fits_viewport_without_dock_and_deduplicates_switche
         cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
     });
 
-    let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+    let mut visual_cx = VisualTestContext::from_window(window_handle, cx);
 
     let assert_rows_fit_viewport = |window: &mut gpui::Window, phase: &str| {
         let viewport_bottom = window.viewport_size().height;

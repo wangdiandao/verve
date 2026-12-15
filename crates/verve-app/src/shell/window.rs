@@ -2188,7 +2188,7 @@ mod tests {
 
         let mut active_error_id: Option<SnackbarId> = None;
 
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             host.update(cx, |host, cx| {
                 // 1. Rapid info toasts immediately replace each other with pending_len() == 0.
                 dispatch_toast_snackbar(
@@ -2352,7 +2352,7 @@ mod tests {
         })
         .unwrap();
 
-        cx.update_window(window.into(), |_, window, _| {
+        cx.update_window(window, |_, window, _| {
             window.remove_window();
         })
         .unwrap();

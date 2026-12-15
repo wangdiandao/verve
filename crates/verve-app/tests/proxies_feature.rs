@@ -328,7 +328,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     });
 
     // 1. Render initial empty state (kernel stopped) cleanly.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("stopped empty state draw must succeed");
@@ -344,7 +344,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         "UiStore reflects kernel running",
         |cx| cx.read(|cx| store.read(cx).runtime().kernel_running),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("running empty state draw must succeed");
@@ -365,7 +365,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     );
 
     // Draw in zh-CN Light mode.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("zh-CN multi-group draw must succeed with zero ID collisions");
@@ -376,13 +376,13 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
         apply_theme(dark, cx);
     });
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("en-US dark multi-group draw must succeed");
 
     // 4. Test per-group collapse & expand.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(!view.read(cx).is_group_collapsed("Proxy"));
         view.update(cx, |v, cx| v.toggle_group_collapsed("Proxy", cx));
         assert!(view.read(cx).is_group_collapsed("Proxy"));
@@ -396,7 +396,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     .expect("collapse/expand draw must succeed");
 
     // 5. Test per-group sort modes (Default -> Latency -> Name -> Default).
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert_eq!(
             view.read(cx).group_sort_mode("Proxy"),
             ProxySortMode::Default
@@ -424,7 +424,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     .expect("sort mode transitions must draw cleanly");
 
     // 6. Test toggleable pill search bar + global search filtering (partial match + zero-match empty state + clear search).
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(!view.read(cx).is_search_open());
         view.update(cx, |v, cx| v.toggle_search_open(window, cx));
         assert!(view.read(cx).is_search_open());
@@ -449,7 +449,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
 
     // 6b. Test group-chip jump (`focus_group`), dock-level sort-all, and simultaneous MorphLoader
     //     rendering across overlapping nodes in multiple groups (zero GPUI element ID collisions).
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(view.update(cx, |v, cx| v.focus_group("Streaming", window, cx)));
         assert_eq!(view.read(cx).highlighted_group(), Some("Streaming"));
         view.update(cx, |v, cx| {
@@ -480,7 +480,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         "UiStore reflects delay_testing on overlapping node hk-01",
         |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.contains("hk-01")),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("active MorphLoader and pinned badge across multi-group tiles must draw cleanly");
@@ -498,7 +498,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     );
 
     // 7. Test locate-selected: collapses group + hides selected node via search, then locates it.
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.toggle_group_collapsed("Proxy", cx);
             v.set_search_query("trojan", window, cx);
@@ -555,7 +555,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         |_| !kernel.tested_nodes.lock().unwrap().is_empty(),
     );
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("post-command redraw must succeed");
@@ -582,7 +582,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     wait_until(cx, Duration::from_secs(2), "delay-only update", |cx| {
         cx.read(|cx| store.read(cx).proxies().revision != revision_before)
     });
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         assert_eq!(view.read(cx).layout_build_count(), builds_before);
         assert_eq!(view.read(cx).list_layout().rows, rows_before);
@@ -621,7 +621,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         "UiStore reflects Global mode",
         |cx| cx.read(|cx| store.read(cx).runtime().proxy_mode == ProxyMode::Global),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("Global mode view must draw cleanly");
@@ -636,7 +636,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         "UiStore reflects Direct mode",
         |cx| cx.read(|cx| store.read(cx).runtime().proxy_mode == ProxyMode::Direct),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("Direct mode empty state must draw cleanly");
@@ -664,7 +664,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
     use gpui::{ElementId, Role};
     use gpui_material::test::{TestQueryExt as _, TestWindowExt as _};
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         let elements = window.elements();
         let has_id = |needle: &'static str| {
@@ -717,13 +717,13 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
 
     // Smooth open & close of native Collapsible + SearchBar::inline + card tonal crossfade.
     // Ensure search starts closed (step 7's set_search_query left search_open = true).
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         if view.read(cx).is_search_open() {
             view.update(cx, |v, cx| v.toggle_search_open(window, cx));
         }
     })
     .unwrap();
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         window.draw(cx).clear(cx);
     })
     .unwrap();
@@ -731,25 +731,23 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         cx.background_executor
             .advance_clock(Duration::from_millis(16));
         let pending = cx
-            .update_window(window.into(), |_, window, cx| {
-                window.simulate_next_frame(cx)
-            })
+            .update_window(window, |_, window, cx| window.simulate_next_frame(cx))
             .unwrap();
         if pending == 0 {
             break;
         }
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
         })
         .unwrap();
     }
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(!view.read(cx).is_search_open());
         view.update(cx, |v, cx| v.toggle_search_open(window, cx));
     })
     .unwrap();
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         window.draw(cx).clear(cx);
         assert!(
             !window.find_all_by_role(Role::Search).is_empty(),
@@ -762,24 +760,22 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         cx.background_executor
             .advance_clock(Duration::from_millis(16));
         let pending = cx
-            .update_window(window.into(), |_, window, cx| {
-                window.simulate_next_frame(cx)
-            })
+            .update_window(window, |_, window, cx| window.simulate_next_frame(cx))
             .unwrap();
         if pending == 0 {
             break;
         }
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
         })
         .unwrap();
     }
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.toggle_search_open(window, cx));
     })
     .unwrap();
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         window.draw(cx).clear(cx);
     })
     .expect("closing SearchBar::inline must animate cleanly");
@@ -789,21 +785,19 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
         cx.background_executor
             .advance_clock(Duration::from_millis(16));
         let pending = cx
-            .update_window(window.into(), |_, window, cx| {
-                window.simulate_next_frame(cx)
-            })
+            .update_window(window, |_, window, cx| window.simulate_next_frame(cx))
             .unwrap();
         if pending == 0 {
             break;
         }
         close_frames += 1;
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
         })
         .unwrap();
     }
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let found = window.find_all_by_role(Role::Search);
         let next_pending = window.simulate_next_frame(cx);
         assert!(
@@ -824,7 +818,7 @@ fn proxies_view_renders_multi_group_grid_search_sort_collapse_locate_and_bilingu
 
     // Restore default locale and shut down cleanly.
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();
@@ -924,7 +918,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
 
     // 1. Open providers sheet while providers list is empty & kernel stopped -> draws empty state in zh-CN & en-US.
     let sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let sheet = view.update(cx, |v, cx| v.open_providers_sheet(window, cx));
             assert!(sheet_host.read(cx).is_open(cx));
             let _ = window.draw(cx);
@@ -933,7 +927,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         .expect("empty providers sheet zh-CN draw must succeed");
 
     verve_app::i18n::apply_locale("en-US");
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("empty providers sheet en-US draw must succeed");
@@ -985,7 +979,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
     );
 
     let sheet = cx
-        .update_window(window.into(), |_, window, cx| {
+        .update_window(window, |_, window, cx| {
             let next_sheet = view.update(cx, |v, cx| v.open_providers_sheet(window, cx));
             let _ = window.draw(cx);
             drop(sheet);
@@ -1015,13 +1009,13 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
             );
             apply_theme(theme, cx);
         });
-        cx.update_window(window.into(), |_, window, cx| {
+        cx.update_window(window, |_, window, cx| {
             let _ = window.draw(cx);
         })
         .expect("populated providers sheet collapsed draw must succeed");
     }
 
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         assert!(!sheet.read(cx).is_provider_expanded("airport-main"));
         sheet.update(cx, |s, cx| s.toggle_provider_expanded("airport-main", cx));
         assert!(sheet.read(cx).is_provider_expanded("airport-main"));
@@ -1040,7 +1034,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         "UiStore reflects delay_testing for provider node hk-01",
         |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.contains("hk-01")),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
     })
     .expect("provider sheet with active delay_testing MorphLoader must draw cleanly");
@@ -1054,7 +1048,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
         "UiStore clears delay_testing for provider node hk-01",
         |cx| cx.read(|cx| !store.read(cx).proxies().delay_testing.contains("hk-01")),
     );
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         sheet.update(cx, |s, cx| s.toggle_provider_expanded("airport-main", cx));
         assert!(!sheet.read(cx).is_provider_expanded("airport-main"));
         let _ = window.draw(cx);
@@ -1105,7 +1099,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
     let resolved_path: Rc<RefCell<Option<std::path::PathBuf>>> = Rc::new(RefCell::new(None));
     let resolved_cap = Rc::clone(&resolved_path);
     let cmds_async = commands.clone();
-    cx.update_window(window.into(), |_, window, cx| {
+    cx.update_window(window, |_, window, cx| {
         window
             .spawn(cx, async move |_| {
                 let path = cmds_async
@@ -1132,7 +1126,7 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
 
     // Restore default locale and shut down cleanly.
     verve_app::i18n::apply_locale("zh-CN");
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.remove_window();
     })
     .unwrap();

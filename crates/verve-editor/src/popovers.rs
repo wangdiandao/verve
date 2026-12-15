@@ -18,8 +18,8 @@ use gpui_base::input::{
     MoveDown, MoveUp, PrepaintCaretGeometry, highlight_prefix,
 };
 use gpui_material::foundation::elevation_shadows;
-use gpui_material::material_theme;
 use gpui_material::theme::ColorRole;
+use gpui_material::{Scrollbar, material_theme};
 use lsp_types::{CompletionItem, CompletionItemKind};
 use verve_ui_kit::{ThemeTokens, role_color, theme_tokens};
 
@@ -380,106 +380,127 @@ impl Render for CompletionMenu {
                     .p(px(4.0))
                     .child(
                         div()
-                            .id("verve-editor-completion-scroll")
-                            .max_h(MAX_MENU_HEIGHT)
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll_handle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .children(items.iter().enumerate().map(|(ix, item)| {
-                                let is_selected = ix == selected_ix;
-                                let (badge_text, badge_bg, badge_fg) =
-                                    completion_kind_badge(item.kind, &tokens);
-                                let highlights = retained_highlight_ranges(
-                                    &item.label,
-                                    (highlight)(query.as_ref(), item),
-                                )
-                                .into_iter()
-                                .map(|range| {
-                                    (
-                                        range,
-                                        HighlightStyle {
-                                            color: Some(tokens.primary),
-                                            font_weight: Some(FontWeight::SEMIBOLD),
-                                            ..Default::default()
-                                        },
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-
-                                let item_clone = item.clone();
-                                let menu_for_click = menu.clone();
+                            .relative()
+                            .w_full()
+                            .child(
                                 div()
-                                    .id(("verve-editor-completion-row", ix))
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(8.0))
+                                    .id("verve-editor-completion-scroll")
+                                    .max_h(MAX_MENU_HEIGHT)
+                                    .overflow_y_scroll()
+                                    .track_scroll(&scroll_handle)
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .when(is_selected, |this| {
-                                        this.bg(tokens.secondary_container)
-                                            .text_color(tokens.on_secondary_container)
-                                    })
-                                    .when(!is_selected, |this| this.text_color(tokens.on_surface))
-                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                        if let Some(menu) = menu_for_click.upgrade() {
-                                            menu.update(cx, |this, cx| {
-                                                this.selected_ix = ix;
-                                                this.select_item(&item_clone, window, cx);
-                                            });
-                                        }
-                                    })
-                                    .child(
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .children(items.iter().enumerate().map(|(ix, item)| {
+                                        let is_selected = ix == selected_ix;
+                                        let (badge_text, badge_bg, badge_fg) =
+                                            completion_kind_badge(item.kind, &tokens);
+                                        let highlights = retained_highlight_ranges(
+                                            &item.label,
+                                            (highlight)(query.as_ref(), item),
+                                        )
+                                        .into_iter()
+                                        .map(|range| {
+                                            (
+                                                range,
+                                                HighlightStyle {
+                                                    color: Some(tokens.primary),
+                                                    font_weight: Some(FontWeight::SEMIBOLD),
+                                                    ..Default::default()
+                                                },
+                                            )
+                                        })
+                                        .collect::<Vec<_>>();
+
+                                        let item_clone = item.clone();
+                                        let menu_for_click = menu.clone();
                                         div()
-                                            .w(px(18.0))
-                                            .h(px(18.0))
-                                            .flex_none()
-                                            .rounded(px(5.0))
-                                            .bg(badge_bg)
-                                            .text_color(badge_fg)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(badge_text),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .id(("verve-editor-completion-row", ix))
+                                            .w_full()
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .justify_between()
-                                            .gap(px(10.0))
-                                            .text_sm()
-                                            .child(
-                                                StyledText::new(item.label.clone())
-                                                    .with_highlights(highlights),
+                                            .gap(px(8.0))
+                                            .cursor_pointer()
+                                            .when(is_selected, |this| {
+                                                this.bg(tokens.secondary_container)
+                                                    .text_color(tokens.on_secondary_container)
+                                            })
+                                            .when(!is_selected, |this| {
+                                                this.text_color(tokens.on_surface)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_, window, cx| {
+                                                    if let Some(menu) = menu_for_click.upgrade() {
+                                                        menu.update(cx, |this, cx| {
+                                                            this.selected_ix = ix;
+                                                            this.select_item(
+                                                                &item_clone,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                },
                                             )
-                                            .when_some(item.detail.as_ref(), |this, detail| {
-                                                this.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(if is_selected {
-                                                            tokens
-                                                                .on_secondary_container
-                                                                .opacity(0.8)
-                                                        } else {
-                                                            tokens.on_surface_variant
-                                                        })
-                                                        .truncate()
-                                                        .child(detail.clone()),
-                                                )
-                                            }),
-                                    )
-                            })),
+                                            .child(
+                                                div()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .flex_none()
+                                                    .rounded(px(5.0))
+                                                    .bg(badge_bg)
+                                                    .text_color(badge_fg)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(badge_text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .text_sm()
+                                                    .child(
+                                                        StyledText::new(item.label.clone())
+                                                            .with_highlights(highlights),
+                                                    )
+                                                    .when_some(
+                                                        item.detail.as_ref(),
+                                                        |this, detail| {
+                                                            this.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(if is_selected {
+                                                                        tokens
+                                                                            .on_secondary_container
+                                                                            .opacity(0.8)
+                                                                    } else {
+                                                                        tokens.on_surface_variant
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(detail.clone()),
+                                                            )
+                                                        },
+                                                    ),
+                                            )
+                                    })),
+                            )
+                            .child(Scrollbar::vertical(
+                                "verve-editor-completion-scrollbar",
+                                &scroll_handle,
+                            )),
                     )
                     .on_mouse_down_out({
                         let menu = menu.clone();

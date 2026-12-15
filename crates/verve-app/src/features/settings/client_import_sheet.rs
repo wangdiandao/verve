@@ -836,7 +836,7 @@ impl SettingsView {
         // Rendering the 9-client list under `Density::Compact` (44px rows + 12px editorial
         // surface padding = 408px) keeps all 9 items visible without scrolling on standard
         // desktop windows, while still scrolling cleanly (with unclipped rounded corners and
-        // shadows in `gpui-material 0.6.0`) on very short viewports.
+        // shadows in `gpui-material 0.6.0+`) on very short viewports.
         let item_style = MenuItemStyle {
             shape: Some(CornerRole::Medium.shape()),
             ..Default::default()
