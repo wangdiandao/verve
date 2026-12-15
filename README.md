@@ -5,80 +5,123 @@
 <h1 align="center">Verve</h1>
 
 <p align="center">
-  A fast, native desktop client for the <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> proxy kernel.
+  A fast, lightweight native desktop client for the <a href="https://github.com/MetaCubeX/mihomo">Mihomo</a> proxy kernel.
+</p>
+
+<p align="center">
+  <a href="https://github.com/wangdiandao/verve/releases/latest"><img src="https://img.shields.io/github/v/release/wangdiandao/verve?style=flat-square&label=Release" alt="Latest release" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" alt="Windows 10/11 x64" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/wangdiandao/verve?style=flat-square&label=License" alt="GPL-3.0-or-later" /></a>
 </p>
 
 <p align="center">
   English | <a href="README.zh.md">中文</a>
 </p>
 
-Verve is a proxy client built with **Rust** and **GPUI**. It manages Mihomo subscriptions, proxy groups, system proxy and TUN mode through a calm Material 3 Expressive interface with dynamic accent theming, and keeps nothing but a light background core and tray icon running once its window is closed.
+<p align="center">
+  <img src="assets/screenshots/overview.png" alt="Verve Overview showing live throughput, kernel health, and takeover controls" width="92%" />
+</p>
 
-## Features
+Verve is built from the ground up with **Rust** and **GPUI** — no Electron, no embedded browser. It pairs a calm Material 3 Expressive interface with dynamic theming and stays out of your way: close the window and only a lightweight background core and system tray icon remain.
 
-- **Profiles**: import subscriptions by URL, `clash://` / `clash-verge://` links or local YAML files; scheduled updates with traffic and expiry info.
-- **Proxies**: proxy groups with node search, sorting and single/group latency tests; your selections are remembered.
-- **System proxy and TUN**: one-click system proxy takeover with automatic restore on exit or crash; TUN mode through a minimal privileged service, so the app itself never runs as administrator.
-- **Overrides**: per-profile and global YAML Merge and sandboxed JavaScript scripts, edited in a built-in editor with highlighting, completion and live diagnostics.
-- **Activity**: live connections, rules and logs, with one-click rule creation from a connection.
-- **DNS, GeoData and kernel settings**: a simple DNS form or raw YAML, GeoData updates, mixed port, LAN access, IPv6 and more.
-- **Backup and sync**: encrypted local archives and WebDAV sync.
-- **Everyday comfort**: light/dark themes with dynamic accent colors, tray menu, global hotkeys, autostart, silent start, in-app updates, English and Simplified Chinese.
+---
 
-## Requirements
+## Highlights
 
-- Windows 10 or 11 (x64). macOS and Linux are not supported yet.
-- The installer bundles a verified Mihomo build; no separate download is needed.
+- **Overview at a glance**: Live download/upload speed chart, kernel status, routing mode (`Rule` / `Global` / `Direct`), one-click **System Proxy** & **TUN** switches, and a copyable terminal proxy command.
+- **Fast proxy switching**: Group tabs, instant node search and sorting, single-node or group latency tests, and persistent node selection across restarts.
+- **Effortless profile management**: Import subscriptions by URL, `clash://` / `clash-verge://` deep links, or local YAML files, with scheduled updates plus traffic and expiry display.
+- **Safe system takeover**: System Proxy includes drift protection and automatic restoration on exit or crash. **TUN Mode** runs via a minimal privileged helper service (`verve-service`), so the desktop app itself never runs as administrator.
+- **Built-in overrides workbench**: Customize per-profile or global **YAML Merge** overlays and sandboxed **JavaScript** scripts with syntax highlighting, auto-completion, live diagnostics, and dry-run validation.
+- **Real-time inspection & tuning**: Inspect live connections, search routing rules, view logs, create quick rules from any connection, and configure DNS (form or raw YAML) and GeoData updates.
+- **Backup, sync & daily comfort**: Encrypted local backups and WebDAV sync, light/dark themes with dynamic accent colors, tray menu, global hotkeys, autostart, silent startup, in-app verified updates, and English / Simplified Chinese UI.
 
-## Installation
+| Proxy Groups & Latency Tests | Built-in YAML & JS Overrides Editor |
+| :---: | :---: |
+| ![Verve Proxies screen](assets/screenshots/proxies.png) | ![Verve Global Overrides YAML editor](assets/screenshots/overrides.png) |
 
-1. Download `Verve-<version>-windows-x64-setup.exe` from the [latest release](https://github.com/wangdiandao/verve/releases/latest).
-2. Optionally verify it against `SHA256SUMS.txt` from the same release.
-3. Run the installer. Verve installs into `Program Files` and registers the `clash://` link handler.
+---
 
-Later versions are offered in the app and installed after checksum verification.
+## Download & Install
 
-Prefer not to install? Extract `Verve-<version>-windows-x64-portable.zip` instead: the portable copy keeps all data in its own `Verve\data` folder. See [Installing Verve](docs/user/install.md) for checksums, SmartScreen, silent install flags and uninstalling.
+> **System requirements**: Windows 10 or 11 (x64). macOS and Linux are not supported yet.
+> Every release bundles a checksum-verified Mihomo kernel — no separate download required.
 
-## Getting started
+Choose the package that fits you best from the [**Latest Release**](https://github.com/wangdiandao/verve/releases/latest):
 
-1. Open **Profiles**, paste your subscription URL and select **Import**.
-2. Activate the profile. The kernel starts automatically.
-3. On **Overview**, turn on **System Proxy** for browsers and most apps, or **TUN** to capture all traffic.
-4. Pick nodes on **Proxies** and switch between **Rule**, **Global** and **Direct** mode as needed.
+| Package | Best for | How to use |
+| --- | --- | --- |
+| **`Verve-<version>-windows-x64-setup.exe`** *(Recommended)* | Daily use & automatic updates | Run the installer. Installs to `Program Files` and registers `clash://` links. Future updates are offered and verified in-app. |
+| **`Verve-<version>-windows-x64-portable.zip`** | USB / no-install / multi-instance | Extract anywhere and run `verve-app.exe`. All data stays inside its own `Verve\data` folder. |
 
-### TUN mode
+Optional: verify downloads against `SHA256SUMS.txt` attached to the same release. For SmartScreen notes, silent install flags, and uninstalling, see [Installing Verve](docs/user/install.md).
 
-TUN needs administrator rights to create a virtual network adapter. Install the small `verve-service` background service once under **Settings → Network & Takeover** (Windows asks for permission), then turn on **TUN**. Verve itself keeps running as a normal user.
+---
 
-### Troubleshooting
+## Quick Start
 
-- **"Port is already in use"**: another proxy client (for example Clash Verge Rev) is using the same mixed port. Quit it, or change the port under **Settings → Network & Takeover**.
-- **Subscription fails to update**: check the URL in a browser. If the provider returns share links instead of a Clash/Mihomo config, request the Clash subscription format from your provider.
-- **No internet after a crash**: start Verve again and it restores the original system proxy automatically, or turn off the proxy in Windows Settings.
-- Logs are stored in `%LOCALAPPDATA%\Verve\Verve\data\logs` (`Verve\data\logs` for the portable copy); **Settings → Data & Maintenance** can export a sanitized diagnostics bundle for bug reports.
+1. **Add a profile**: Open **Profiles**, paste your subscription URL (or import a local YAML file), and click **Import**.
+2. **Activate**: Select **Activate** on the imported profile — the Mihomo kernel starts automatically.
+3. **Route traffic**: On **Overview**, enable **System Proxy** for browsers and most desktop apps, or turn on **TUN Mode** to capture all system traffic.
+4. **Pick nodes & mode**: Choose your preferred nodes under **Proxies**, and switch between **Rule**, **Global**, and **Direct** modes anytime from Overview, Proxies, or the system tray.
 
-More answers are in the [user guide](docs/user/guide.md) and the [FAQ](docs/user/faq.md).
+### Using TUN Mode
 
-## Building from source
+TUN mode requires administrator privileges only to create the virtual network adapter. Go to **Settings → Network & Takeover**, install the lightweight `verve-service` helper once (Windows will prompt for permission), and toggle **TUN Mode** on. Verve's interface stays running as a standard user.
 
-Install the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and Visual Studio Build Tools (Desktop development with C++), then:
+---
+
+## Troubleshooting
+
+<details>
+<summary><strong>"Port is already in use"</strong></summary>
+
+Another proxy client (such as Clash Verge Rev) is using the same mixed port. Quit the other client, or change the mixed port under **Settings → Network & Takeover**.
+
+</details>
+
+<details>
+<summary><strong>Subscription fails to update</strong></summary>
+
+Open the subscription URL in a browser to verify it is reachable. If your provider returns plain share links instead of a Clash/Mihomo YAML config, request the Clash subscription format from your provider.
+
+</details>
+
+<details>
+<summary><strong>No internet access after an unexpected crash</strong></summary>
+
+Reopen Verve and it will automatically restore your original system proxy settings — or manually turn off the proxy toggle in Windows Settings.
+
+</details>
+
+<details>
+<summary><strong>Where to find logs & diagnostics</strong></summary>
+
+Logs are stored in `%LOCALAPPDATA%\Verve\Verve\data\logs` (or `Verve\data\logs` for portable installs). When reporting an issue, use **Settings → Data & Maintenance** to export a sanitized diagnostics bundle.
+
+</details>
+
+For deeper walkthroughs and answers, read the [User Guide](docs/user/guide.md) and [FAQ](docs/user/faq.md).
+
+---
+
+## Documentation
+
+- **For users**: [Installing Verve](docs/user/install.md) · [User Guide](docs/user/guide.md) · [FAQ](docs/user/faq.md)
+- **For contributors**: [Documentation Index](docs/index.md) · [Development Guide](docs/development.md) · [Contributing](CONTRIBUTING.md)
+- **Project**: [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md)
+
+## Building from Source
+
+Install the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and Visual Studio Build Tools (*Desktop development with C++*), then run:
 
 ```powershell
 ./scripts/fetch-mihomo.ps1
 cargo run -p verve-app
 ```
 
-See the [development guide](docs/development.md) for checks, tests and packaging.
-
-## Documentation
-
-- [Installing Verve](docs/user/install.md), [user guide](docs/user/guide.md) and [FAQ](docs/user/faq.md)
-- [Documentation index](docs/index.md)
-- [Changelog](CHANGELOG.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
+See the [Development Guide](docs/development.md) for checks, tests, and packaging details.
 
 ## License
 
-Verve is licensed under [GPL-3.0-or-later](LICENSE). Mihomo is a separate project distributed under its own license.
+Verve is licensed under [GPL-3.0-or-later](LICENSE). Mihomo is an independent project distributed under its own license.
