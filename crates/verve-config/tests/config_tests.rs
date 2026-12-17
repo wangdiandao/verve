@@ -219,6 +219,7 @@ fn syncable_and_local_configs_round_trip() {
             hosts: BTreeMap::from([(" my.local ".into(), " 127.0.0.1 ".into())]),
             raw_yaml: DEFAULT_DNS_RAW_YAML.into(),
             sniffer_enabled: true,
+            respect_rules: false,
             fallback_filter_geoip: Some(false),
         },
         log_retention_days: 14,
@@ -1311,11 +1312,14 @@ fn tun_and_dns_defaults_include_ncsi_safe_filters_and_preserve_legacy_toml_compa
         );
     }
 
-    assert!(DEFAULT_DNS_RAW_YAML.contains("respect-rules: true"));
+    assert!(DEFAULT_DNS_RAW_YAML.contains("respect-rules: false"));
     assert!(DEFAULT_DNS_RAW_YAML.contains("use-hosts: true"));
+    assert!(DEFAULT_DNS_RAW_YAML.contains("use-system-hosts: true"));
     assert!(DEFAULT_DNS_RAW_YAML.contains("proxy-server-nameserver:"));
-    assert!(DEFAULT_DNS_RAW_YAML.contains("fallback-filter:"));
+    assert!(DEFAULT_DNS_RAW_YAML.contains("tls://223.5.5.5:853"));
     assert!(DEFAULT_DNS_RAW_YAML.contains("dns.msftncsi.com"));
+    assert!(!dns.respect_rules);
+    assert!(dns.fallback.is_empty());
 
     // Backward compatibility: legacy settings.toml with minimal fields still parses cleanly.
     let legacy_toml = r#"

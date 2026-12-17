@@ -311,13 +311,12 @@ impl CompilerStage for QuickRulesStage {
 const CONFLICTING_LISTENER_KEYS: [&str; 4] = ["port", "socks-port", "redir-port", "tproxy-port"];
 
 /// Fallback `default-nameserver` list used when TUN requires DNS and the profile omitted it.
-const FALLBACK_DEFAULT_NAMESERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
+const FALLBACK_DEFAULT_NAMESERVERS: [&str; 3] = ["system", "223.5.5.5", "119.29.29.29"];
 
 /// Fallback `nameserver` list used when TUN requires DNS and the profile omitted it.
-const FALLBACK_NAMESERVERS: [&str; 2] = [
-    "https://doh.pub/dns-query",
-    "https://dns.alidns.com/dns-query",
-];
+/// Matches Mihomo `DefaultRawConfig()`: IP-based DoT (`tls://223.5.5.5:853`) avoids extra
+/// bootstrap resolution hops.
+const FALLBACK_NAMESERVERS: [&str; 2] = ["tls://223.5.5.5:853", "https://doh.pub/dns-query"];
 
 /// Default IPv4 Fake-IP CIDR pool.
 const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
@@ -841,6 +840,17 @@ fn enforce_tun_dns_invariant(
 
     dns_map.insert("enable".into(), Value::Bool(true));
     dns_map.insert("ipv6".into(), Value::Bool(ipv6));
+    dns_map
+        .entry("use-hosts".to_owned())
+        .or_insert(Value::Bool(true));
+    dns_map
+        .entry("use-system-hosts".to_owned())
+        .or_insert(Value::Bool(true));
+    if ipv6 {
+        dns_map
+            .entry("ipv6-timeout".to_owned())
+            .or_insert_with(|| Value::Number(100.into()));
+    }
 
     let explicit_redir_host = dns_map
         .get("enhanced-mode")
@@ -1045,19 +1055,32 @@ fn apply_dns_override(
         return Ok(());
     }
 
-    // Curated form mode: synthesize a clean, CN-safe Mihomo `dns` mapping and optional `hosts`.
+    // Curated form mode: merge curated fields into the profile's existing `dns` mapping so
+    // provider-supplied optimizations (`prefer-h3`, `cache-algorithm`, `proxy-server-nameserver`,
+    // `proxy-server-nameserver-policy`, `nameserver-policy`, etc.) are preserved.
     let enhanced_mode = if dns.enhanced_mode.trim().is_empty() {
         "fake-ip".to_owned()
     } else {
         dns.enhanced_mode.trim().to_owned()
     };
 
-    let mut dns_map = Map::new();
+    let mut dns_map = match root_map.remove("dns") {
+        Some(Value::Object(existing)) => existing,
+        _ => Map::new(),
+    };
     dns_map.insert("enable".into(), Value::Bool(true));
     dns_map.insert("ipv6".into(), Value::Bool(ipv6));
     dns_map.insert("use-hosts".into(), Value::Bool(true));
-    dns_map.insert("respect-rules".into(), Value::Bool(true));
+    dns_map
+        .entry("use-system-hosts".to_owned())
+        .or_insert(Value::Bool(true));
+    dns_map.insert("respect-rules".into(), Value::Bool(dns.respect_rules));
     dns_map.insert("enhanced-mode".into(), Value::String(enhanced_mode.clone()));
+    if ipv6 {
+        dns_map
+            .entry("ipv6-timeout".to_owned())
+            .or_insert_with(|| Value::Number(100.into()));
+    }
 
     if enhanced_mode.eq_ignore_ascii_case("fake-ip") {
         let fake_ip_range = if dns.fake_ip_range.trim().is_empty() {
@@ -1085,7 +1108,11 @@ fn apply_dns_override(
             "default-nameserver".into(),
             string_list_value(&dns.default_nameserver),
         );
-    } else {
+    } else if !dns_map
+        .get("default-nameserver")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
         dns_map.insert(
             "default-nameserver".into(),
             str_slice_value(&FALLBACK_DEFAULT_NAMESERVERS),
@@ -1094,7 +1121,11 @@ fn apply_dns_override(
 
     if !dns.nameserver.is_empty() {
         dns_map.insert("nameserver".into(), string_list_value(&dns.nameserver));
-    } else {
+    } else if !dns_map
+        .get("nameserver")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
         dns_map.insert("nameserver".into(), str_slice_value(&FALLBACK_NAMESERVERS));
     }
     if !dns.direct_nameserver.is_empty() {
@@ -1105,10 +1136,15 @@ fn apply_dns_override(
     }
 
     // Preserve profile-provided `proxy-server-nameserver` when present so airport-specific
-    // proxy host resolution continues working; otherwise inject reliable domestic DoH resolvers.
+    // proxy host resolution continues working; otherwise inject low-latency domestic DoT/DoH
+    // defaults (essential whenever `respect-rules: true`).
     if let Some(proxy_ns) = preserved_proxy_server_ns {
         dns_map.insert("proxy-server-nameserver".into(), proxy_ns);
-    } else {
+    } else if !dns_map
+        .get("proxy-server-nameserver")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+    {
         dns_map.insert(
             "proxy-server-nameserver".into(),
             str_slice_value(DEFAULT_PROXY_SERVER_NAMESERVERS),

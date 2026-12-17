@@ -448,6 +448,10 @@ pub struct RuntimeSlice {
     pub active_profile_id: Option<String>,
     /// Display name of the currently active profile, if selected.
     pub active_profile_name: Option<String>,
+    /// Whether the active raw profile defines provider DNS policies (`dns.proxy-server-nameserver`
+    /// or `dns.nameserver-policy`), surfaced when DNS override is enabled.
+    #[serde(default)]
+    pub active_profile_has_dns_policy: bool,
     /// Combined HTTP/SOCKS5 inbound listening port (`mixed-port`).
     pub mixed_port: u16,
     /// Whether the host OS proxy currently routes through Verve (read back from the OS, not the
@@ -775,6 +779,7 @@ impl Default for RuntimeSlice {
             kernel_started_at_unix_secs: None,
             active_profile_id: None,
             active_profile_name: None,
+            active_profile_has_dns_policy: false,
             mixed_port: defaults.mixed_port,
             system_proxy_enabled: false,
             tun_enabled: false,

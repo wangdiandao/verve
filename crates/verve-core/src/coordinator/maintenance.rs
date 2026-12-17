@@ -1358,6 +1358,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profiles.global_script_enabled = self.syncable.global_script_enabled;
             profiles.quick_rules = self.syncable.quick_rules.clone();
         });
+        let active_profile_has_dns_policy = super::overrides::detect_active_profile_dns_policy(
+            &self.config_manager,
+            &self.syncable,
+        );
         self.snapshots.publish_runtime(|runtime| {
             runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
             runtime.mixed_port = self.syncable.mixed_port;
@@ -1367,6 +1371,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             runtime.active_profile_id = self.syncable.active_profile_id.clone();
             runtime.active_profile_name = active_profile_name;
+            runtime.active_profile_has_dns_policy = active_profile_has_dns_policy;
         });
 
         let new_secret = (self.syncable.external_controller.enabled

@@ -743,6 +743,7 @@ fn runtime_injection_applies_unified_delay_and_dns_form_and_yaml_modes() {
         hosts: std::collections::BTreeMap::from([("app.local".into(), "127.0.0.1".into())]),
         raw_yaml: String::new(),
         sniffer_enabled: false,
+        respect_rules: false,
         fallback_filter_geoip: None,
     };
 
@@ -1197,18 +1198,22 @@ fn tun_dns_invariant_bootstraps_complete_dns_even_when_dns_override_is_disabled(
 
     assert_eq!(doc["dns"]["enable"], json!(true));
     assert_eq!(doc["dns"]["ipv6"], json!(true));
+    assert_eq!(doc["dns"]["use-hosts"], json!(true));
+    assert_eq!(doc["dns"]["use-system-hosts"], json!(true));
+    assert_eq!(doc["dns"]["ipv6-timeout"], json!(100));
     assert_eq!(doc["dns"]["enhanced-mode"], json!("fake-ip"));
     assert_eq!(doc["dns"]["fake-ip-range"], json!("198.18.0.1/16"));
     assert_eq!(doc["dns"]["fake-ip-range6"], json!("2001:2::0/64"));
     let filters = doc["dns"]["fake-ip-filter"].as_array().unwrap();
     assert!(filters.iter().any(|v| v == "dns.msftncsi.com"));
     assert!(filters.iter().any(|v| v == "www.msftconnecttest.com"));
-    assert!(!doc["dns"]["nameserver"].as_array().unwrap().is_empty());
-    assert!(
-        !doc["dns"]["default-nameserver"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        doc["dns"]["nameserver"],
+        json!(["tls://223.5.5.5:853", "https://doh.pub/dns-query"])
+    );
+    assert_eq!(
+        doc["dns"]["default-nameserver"],
+        json!(["system", "223.5.5.5", "119.29.29.29"])
     );
     assert_eq!(doc["profile"]["store-fake-ip"], json!(true));
     assert_eq!(doc["profile"]["store-selected"], json!(true));
@@ -1226,12 +1231,16 @@ fn tun_dns_invariant_bootstraps_complete_dns_even_when_dns_override_is_disabled(
 }
 
 #[test]
-fn curated_dns_sets_cn_safe_fields_and_preserves_airport_dns_overrides() {
+fn curated_dns_merges_profile_dns_tuning_and_preserves_airport_dns_overrides() {
     let raw_profile = r#"
 dns:
   enable: true
+  prefer-h3: true
+  cache-algorithm: arc
   proxy-server-nameserver:
     - https://airport-dns.example/dns-query
+  proxy-server-nameserver-policy:
+    "airport.example": "223.5.5.5"
   nameserver-policy:
     "corp.internal": "10.0.0.53"
     "dev.internal": "10.0.0.54"
@@ -1253,19 +1262,24 @@ rules:
 
     assert_eq!(dns["enable"], json!(true));
     assert_eq!(dns["ipv6"], json!(true));
+    assert_eq!(dns["ipv6-timeout"], json!(100));
     assert_eq!(dns["use-hosts"], json!(true));
-    assert_eq!(dns["respect-rules"], json!(true));
+    assert_eq!(dns["use-system-hosts"], json!(true));
+    assert_eq!(dns["respect-rules"], json!(false));
     assert_eq!(dns["fake-ip-range6"], json!("2001:2::0/64"));
-    assert_eq!(dns["fallback-filter"]["geoip"], json!(true));
-    assert_eq!(dns["fallback-filter"]["geoip-code"], json!("CN"));
-    assert_eq!(
-        dns["fallback-filter"]["ipcidr"],
-        json!(["240.0.0.0/4", "0.0.0.0/32"])
-    );
-    // Airport-supplied proxy-server-nameserver and nameserver-policy must be preserved!
+    // Safe defaults leave fallback empty so regular queries avoid proxy RTT.
+    assert!(dns.get("fallback").is_none());
+    assert!(dns.get("fallback-filter").is_none());
+    // Merge semantics preserve profile-supplied tuning & airport DNS policies!
+    assert_eq!(dns["prefer-h3"], json!(true));
+    assert_eq!(dns["cache-algorithm"], json!("arc"));
     assert_eq!(
         dns["proxy-server-nameserver"],
         json!(["https://airport-dns.example/dns-query"])
+    );
+    assert_eq!(
+        dns["proxy-server-nameserver-policy"]["airport.example"],
+        json!("223.5.5.5")
     );
     assert_eq!(
         dns["nameserver-policy"]["corp.internal"],
@@ -1273,16 +1287,30 @@ rules:
     );
     assert_eq!(dns["nameserver-policy"]["dev.internal"], json!("10.0.0.54"));
 
-    // Without profile-supplied proxy-server-nameserver, inject reliable domestic defaults.
+    // Opting into `respect_rules: true` and explicit `fallback` injects both + `fallback-filter`.
+    let mut ctx_fb = ctx.clone();
+    ctx_fb.runtime.dns.respect_rules = true;
+    ctx_fb.runtime.dns.fallback = vec!["https://1.1.1.1/dns-query".into()];
+    let compiled_fb = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &ctx_fb)
+        .expect("curated DNS with fallback must compile");
+    let dns_fb = &compiled_fb.document["dns"];
+    assert_eq!(dns_fb["respect-rules"], json!(true));
+    assert_eq!(dns_fb["fallback"], json!(["https://1.1.1.1/dns-query"]));
+    assert_eq!(dns_fb["fallback-filter"]["geoip"], json!(true));
+    assert_eq!(dns_fb["fallback-filter"]["geoip-code"], json!("CN"));
+    assert_eq!(
+        dns_fb["fallback-filter"]["ipcidr"],
+        json!(["240.0.0.0/4", "0.0.0.0/32"])
+    );
+
+    // Without profile-supplied proxy-server-nameserver, inject low-latency domestic DoT/DoH defaults.
     let plain_compiled = CompilerPipeline::default()
         .compile_to_yaml("rules:\n  - MATCH,DIRECT\n", &ctx)
         .expect("curated DNS without profile dns must compile");
     assert_eq!(
         plain_compiled.document["dns"]["proxy-server-nameserver"],
-        json!([
-            "https://doh.pub/dns-query",
-            "https://dns.alidns.com/dns-query"
-        ])
+        json!(["tls://223.5.5.5:853", "https://doh.pub/dns-query"])
     );
 
     // Regression: when curated DNS has empty `nameserver` and `tun_enabled == false`,
@@ -1300,14 +1328,11 @@ rules:
         .expect("curated DNS with empty nameserver must fall back cleanly");
     assert_eq!(
         compiled_empty_ns.document["dns"]["nameserver"],
-        json!([
-            "https://doh.pub/dns-query",
-            "https://dns.alidns.com/dns-query"
-        ])
+        json!(["tls://223.5.5.5:853", "https://doh.pub/dns-query"])
     );
     assert_eq!(
         compiled_empty_ns.document["dns"]["default-nameserver"],
-        json!(["223.5.5.5", "119.29.29.29"])
+        json!(["system", "223.5.5.5", "119.29.29.29"])
     );
 
     // Regression: wrapped raw DNS YAML (`dns: { ... }`) without explicit `enable` must default

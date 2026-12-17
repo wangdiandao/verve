@@ -1000,6 +1000,7 @@ impl SettingsView {
             hosts: parse_hosts_entries(hosts_e.read(cx).value().as_ref()),
             raw_yaml: current_dns.raw_yaml.clone(),
             sniffer_enabled: current_dns.sniffer_enabled,
+            respect_rules: current_dns.respect_rules,
             fallback_filter_geoip: current_dns.fallback_filter_geoip,
         };
 
@@ -1962,7 +1963,23 @@ impl SettingsView {
             },
         );
 
-        let mut revealed_list = ListSection::segmented("settings-dns-form-list")
+        let active_profile_has_dns_policy =
+            self.store.read(cx).runtime().active_profile_has_dns_policy;
+        let mut revealed_list = ListSection::segmented("settings-dns-form-list");
+        if dns.enabled && active_profile_has_dns_policy {
+            revealed_list = revealed_list.item(setting_content_item(
+                "settings-dns-profile-policy-row",
+                rust_i18n::t!("settings.dns.profile_policy_notice").into_owned(),
+                tonal_banner(
+                    "settings-dns-profile-policy-notice",
+                    rust_i18n::t!("settings.dns.profile_policy_notice").into_owned(),
+                    SemanticTone::Info,
+                )
+                .icon(symbol_icon(Symbol::INFO)),
+                &tokens,
+            ));
+        }
+        revealed_list = revealed_list
             .item(setting_control_item(
                 "settings-dns-mode-row",
                 rust_i18n::t!("settings.dns.mode_label").into_owned(),
@@ -2002,12 +2019,29 @@ impl SettingsView {
                 enh_cmd.update_dns_settings(next);
             });
 
-            revealed_list = revealed_list.item(setting_control_item(
-                "settings-dns-enhanced-mode-row",
-                rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
-                enhanced_selector,
+            let rr_cmd = self.commands.clone();
+            let rr_dns = dns.clone();
+            let respect_rules_row = setting_switch_tile(
+                "settings-dns-respect-rules",
+                rust_i18n::t!("settings.dns.respect_rules").into_owned(),
+                dns.respect_rules,
+                false,
                 &tokens,
-            ));
+                move |enabled, _, _| {
+                    let mut next = rr_dns.clone();
+                    next.respect_rules = enabled;
+                    rr_cmd.update_dns_settings(next);
+                },
+            );
+
+            revealed_list = revealed_list
+                .item(setting_control_item(
+                    "settings-dns-enhanced-mode-row",
+                    rust_i18n::t!("settings.dns.enhanced_mode_label").into_owned(),
+                    enhanced_selector,
+                    &tokens,
+                ))
+                .item(respect_rules_row);
 
             if current_enhanced == "fake-ip" {
                 let fake_ip_range_field = editorial_text_field(

@@ -16,8 +16,15 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 - Hardened Windows System Proxy Guard drift detection: enumerated only active RAS/VPN connections via `RasEnumConnectionsW` (while still restoring any previously captured disconnected RAS entries on disable), logged the exact drifted field in `SystemProxyState::drift_reason`, and skipped guard checks whenever system proxy intent is off.
 - Prevented false Windows `OsEvent::NetworkChanged` storms that dropped active connections: filtered loopback, virtual tunnel, and auxiliary virtual adapters (Hyper-V, WSL, Docker, VMware, VirtualBox, Bluetooth, Teredo/ISATAP) in `NotifyIpInterfaceChange` and gated emission after the 800 ms debounce on actual primary physical outbound route changes (adapter LUID, IPv4/gateway, and IPv6 `/64` prefix/gateway).
 
+### Compiler & Overrides
+
+- Upgraded TUN DNS fallback and curated DNS overrides for lower resolution latency and safer profile compatibility:
+  - Switched fallback nameservers to IP-based DoT (`tls://223.5.5.5:853`) + `https://doh.pub/dns-query` and bootstrap `default-nameserver` to `["system", "223.5.5.5", "119.29.29.29"]`, and populated `use-hosts: true`, `use-system-hosts: true`, and `ipv6-timeout: 100` (when IPv6 is enabled) if absent.
+  - Added explicit `DnsConfig::respect_rules` (default `false`), changed default curated `fallback` to empty (avoiding forced proxy-RTT lookups unless opted in), and changed curated form mode in `RuntimeInjectionStage::apply_dns_override` from full replacement to deep merging into the profile's existing `dns` mapping so provider-supplied `prefer-h3`, `cache-algorithm`, `proxy-server-nameserver`, `proxy-server-nameserver-policy`, and `nameserver-policy` entries are preserved.
+
 ### UI & UX
 
+- Added a **Respect Routing Rules (`respect-rules`)** switch to the Settings → Kernel curated DNS override form, updated DNS placeholders to the new low-latency defaults, and added an informational banner when the active profile defines provider DNS policies while DNS override is enabled.
 - Added a **TCP Concurrent** (`tcp-concurrent`) toggle to Settings → Kernel behavior card.
 - Added `Mips` to the Settings → Network TUN stack selector (`Mips` / `Mixed` / `System` / `gVisor`), updated the MTU placeholder to `1500`, and added a warning banner with a one-click **Disable System Proxy** action in TUN settings whenever both TUN and System Proxy are active simultaneously.
 

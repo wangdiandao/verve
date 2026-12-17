@@ -1328,6 +1328,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.snapshots.publish_runtime(|runtime| {
                 runtime.active_profile_id = None;
                 runtime.active_profile_name = None;
+                runtime.active_profile_has_dns_policy = false;
             });
         }
 
@@ -1370,9 +1371,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             settings.syncable = self.syncable.clone();
         });
         let running = self.supervisor.is_running();
+        let active_has_dns_policy = super::overrides::detect_active_profile_dns_policy(
+            &self.config_manager,
+            &self.syncable,
+        );
         self.snapshots.publish_runtime(|runtime| {
             runtime.active_profile_id = Some(profile.id.clone());
             runtime.active_profile_name = Some(profile.name.clone());
+            runtime.active_profile_has_dns_policy = active_has_dns_policy;
             runtime.mixed_port = self.syncable.mixed_port;
             runtime.proxy_mode = parse_proxy_mode(&self.syncable.proxy_mode);
             runtime.system_proxy_enabled = self.sysproxy_applied;
