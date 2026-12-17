@@ -16,6 +16,7 @@ mixed-port: 7897
 allow-lan: false
 ipv6: false
 unified-delay: false
+tcp-concurrent: true
 mode: rule
 log-level: info
 profile:

@@ -105,6 +105,14 @@ pub enum KernelCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Toggles Mihomo `tcp-concurrent` in `settings.toml`, hot-patching the running kernel via
+    /// `PATCH /configs` when active.
+    SetTcpConcurrent {
+        /// Target `tcp-concurrent` boolean value.
+        enabled: bool,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Persists an optional custom Mihomo binary path in `local.toml` and updates live preflight resolution.
     SetMihomoBinaryPath {
         /// Custom Mihomo executable path (`None` reverts to auto-discovery).
@@ -308,6 +316,17 @@ impl CommandBus {
                 auto_close_connections,
                 default_delay_test_url: default_delay_test_url.into(),
                 default_delay_test_timeout_ms,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Toggles Mihomo `tcp-concurrent` and hot-patches the running kernel when active.
+    pub async fn set_tcp_concurrent(&self, enabled: bool) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Kernel(KernelCommand::SetTcpConcurrent {
+                enabled,
                 reply: Some(reply),
             })
         })

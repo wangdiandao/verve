@@ -514,13 +514,33 @@ impl SystemProxyConnectionState {
 
     /// Returns `true` when this connection's proxy state matches Verve's manual proxy takeover.
     pub fn matches_takeover(&self, host: &str, port: u16, bypass: &[String]) -> bool {
-        self.enable
-            && !self.has_active_pac()
-            && !self.auto_detect
-            && self.raw_server.is_none()
-            && normalize_host_for_compare(&self.host) == normalize_host_for_compare(host)
-            && self.port == port
-            && normalize_bypass_entries(&self.bypass) == normalize_bypass_slice(bypass)
+        self.drift_reason(host, port, bypass).is_none()
+    }
+
+    /// Returns a concise diagnostic string describing why this connection drifted from Verve's
+    /// takeover target, or `None` when it matches.
+    pub fn drift_reason(&self, host: &str, port: u16, bypass: &[String]) -> Option<&'static str> {
+        if !self.enable {
+            return Some("disabled");
+        }
+        if self.has_active_pac() {
+            return Some("pac");
+        }
+        if self.auto_detect {
+            return Some("auto_detect");
+        }
+        if self.raw_server.is_some() {
+            return Some("raw_server");
+        }
+        if normalize_host_for_compare(&self.host) != normalize_host_for_compare(host)
+            || self.port != port
+        {
+            return Some("endpoint");
+        }
+        if normalize_bypass_entries(&self.bypass) != normalize_bypass_slice(bypass) {
+            return Some("bypass");
+        }
+        None
     }
 
     /// Converts this connection state into a [`SystemProxyState`] (with empty `connections`).
@@ -616,18 +636,23 @@ impl SystemProxyState {
     /// matching normalized bypass list, no conflicting PAC or AutoDetect, and no per-protocol raw
     /// override).
     pub fn matches_takeover(&self, host: &str, port: u16, bypass: &[String]) -> bool {
-        let lan_matches = self.enable
-            && !self.has_active_pac()
-            && !self.auto_detect
-            && self.raw_server.is_none()
-            && normalize_host_for_compare(&self.host) == normalize_host_for_compare(host)
-            && self.port == port
-            && normalize_bypass_entries(&self.bypass) == normalize_bypass_slice(bypass);
-        lan_matches
-            && self
-                .connections
-                .values()
-                .all(|conn| conn.matches_takeover(host, port, bypass))
+        self.drift_reason(host, port, bypass).is_none()
+    }
+
+    /// Returns a concise diagnostic string describing which field or connection drifted from
+    /// Verve's takeover target, or `None` when LAN and all active RAS connections match.
+    pub fn drift_reason(&self, host: &str, port: u16, bypass: &[String]) -> Option<String> {
+        if let Some(reason) =
+            SystemProxyConnectionState::from_state(self).drift_reason(host, port, bypass)
+        {
+            return Some(format!("lan:{reason}"));
+        }
+        for (name, conn) in &self.connections {
+            if let Some(reason) = conn.drift_reason(host, port, bypass) {
+                return Some(format!("ras({name}):{reason}"));
+            }
+        }
+        None
     }
 }
 
@@ -956,8 +981,20 @@ impl<B: SystemProxyBackend> SystemProxyManager<B> {
     ///
     /// Returns `Ok(true)` if drift is detected, or `Ok(false)` when the OS proxy matches.
     pub fn check_drift(&self, host: &str, port: u16, bypass: &[String]) -> Result<bool, SysError> {
+        Ok(self.check_drift_reason(host, port, bypass)?.is_some())
+    }
+
+    /// Checks whether the live OS system proxy has drifted from Verve's desired takeover target,
+    /// returning a concise diagnostic label (`Some("lan:bypass")`, `Some("ras(Corp):disabled")`,
+    /// etc.) when drift is detected, or `Ok(None)` when the OS proxy matches.
+    pub fn check_drift_reason(
+        &self,
+        host: &str,
+        port: u16,
+        bypass: &[String],
+    ) -> Result<Option<String>, SysError> {
         let current = self.backend.get_detailed()?;
-        Ok(!current.matches_takeover(host, port, bypass))
+        Ok(current.drift_reason(host, port, bypass))
     }
 
     /// Verifies the live OS system proxy against `host:port` + `bypass` and re-applies takeover if
@@ -1858,5 +1895,42 @@ mod tests {
         assert!(restarted.heal_if_crashed().unwrap());
         assert!(!restarted.marker_path().exists());
         assert_eq!(backend.snapshot(), manual);
+    }
+
+    #[test]
+    fn drift_reason_reports_specific_lan_and_ras_drift_causes() {
+        let bypass = vec!["localhost".to_owned()];
+        let mut state = SystemProxyState {
+            enable: true,
+            host: "127.0.0.1".into(),
+            port: 7897,
+            bypass: "localhost".into(),
+            ..Default::default()
+        };
+        assert_eq!(state.drift_reason("127.0.0.1", 7897, &bypass), None);
+
+        state.auto_detect = true;
+        assert_eq!(
+            state.drift_reason("127.0.0.1", 7897, &bypass).as_deref(),
+            Some("lan:auto_detect")
+        );
+        state.auto_detect = false;
+
+        state.connections.insert(
+            "CorpVPN".into(),
+            SystemProxyConnectionState {
+                enable: false,
+                host: String::new(),
+                port: 0,
+                bypass: String::new(),
+                raw_server: None,
+                auto_config_url: None,
+                auto_detect: false,
+            },
+        );
+        assert_eq!(
+            state.drift_reason("127.0.0.1", 7897, &bypass).as_deref(),
+            Some("ras(CorpVPN):disabled")
+        );
     }
 }

@@ -167,6 +167,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     .await;
                 send_reply("update_kernel_settings", reply, res);
             }
+            KernelCommand::SetTcpConcurrent { enabled, reply } => {
+                let res = self.handle_set_tcp_concurrent(enabled).await;
+                send_reply("set_tcp_concurrent", reply, res);
+            }
             KernelCommand::SetMihomoBinaryPath { binary_path, reply } => {
                 let res = self.handle_set_mihomo_binary_path(binary_path);
                 send_reply("set_mihomo_binary_path", reply, res);
@@ -338,22 +342,27 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// the guard setting resumes it.
     pub(super) async fn verify_sysproxy_guard_now(&mut self, count_tamper: bool) {
         self.last_sysproxy_guard_check = Instant::now();
-        if !self.sysproxy_applied || self.sysproxy_guard_paused {
+        if !self.sysproxy_applied
+            || !self.syncable.system_proxy_enabled
+            || self.sysproxy_guard_paused
+        {
             return;
         }
 
         let manager = self.sysproxy_manager.clone();
         let port = self.syncable.mixed_port;
         let bypass = self.effective_bypass_list();
-        let drifted = {
+        let drift_reason = {
             let manager = manager.clone();
             let bypass = bypass.clone();
-            tokio::task::spawn_blocking(move || manager.check_drift("127.0.0.1", port, &bypass))
-                .await
+            tokio::task::spawn_blocking(move || {
+                manager.check_drift_reason("127.0.0.1", port, &bypass)
+            })
+            .await
         };
-        match drifted {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => return,
+        let reason = match drift_reason {
+            Ok(Ok(Some(reason))) => reason,
+            Ok(Ok(None)) => return,
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "system proxy guard failed to read OS proxy");
                 return;
@@ -362,12 +371,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 tracing::warn!(error = %err, "system proxy guard blocking task failed");
                 return;
             }
-        }
+        };
 
         if count_tamper && self.record_sysproxy_tamper(Instant::now()) {
             tracing::warn!(
                 limit = SYSPROXY_TAMPER_LIMIT,
                 window_secs = SYSPROXY_TAMPER_WINDOW.as_secs(),
+                drift_reason = %reason,
                 "OS system proxy keeps being changed by another application; pausing System Proxy Guard"
             );
             self.snapshots.publish_runtime(|runtime| {
@@ -381,7 +391,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             Ok(Ok(())) => {
                 tracing::warn!(
                     desired_port = port,
-                    "system proxy drift (host/port/bypass/PAC/AutoDetect) detected by guard; re-applied Verve takeover"
+                    drift_reason = %reason,
+                    "system proxy drift detected by guard; re-applied Verve takeover"
                 );
             }
             Ok(Err(err)) => {
@@ -1135,6 +1146,38 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let prev_syncable = std::mem::replace(&mut self.syncable, candidate);
 
         if requires_reload
+            && self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+            && let Err(err) = self
+                .compile_reload_and_refresh_active(&active_id, None)
+                .await
+        {
+            self.syncable = prev_syncable;
+            return Err(err);
+        }
+
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        Ok(())
+    }
+
+    /// Transactional `tcp-concurrent` toggle; hits Mihomo's `PATCH /configs` fast path without
+    /// reloading or dropping active connections when the kernel is running.
+    pub(super) async fn handle_set_tcp_concurrent(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.tcp_concurrent = enabled;
+        candidate.normalize_and_validate()?;
+
+        let changed = candidate.tcp_concurrent != self.syncable.tcp_concurrent;
+        let prev_syncable = std::mem::replace(&mut self.syncable, candidate);
+
+        if changed
             && self.supervisor.is_running()
             && let Some(active_id) = self.syncable.active_profile_id.clone()
             && let Err(err) = self

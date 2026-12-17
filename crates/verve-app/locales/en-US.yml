@@ -816,6 +816,7 @@ settings:
       error: "Error"
       silent: "Silent"
     unified_delay: "Unified Delay"
+    tcp_concurrent: "TCP Concurrent"
     auto_close_connections: "Auto-Close Connections on Proxy Switch"
     delay_url_label: "Default Delay Test URL"
     delay_url_placeholder: "https://cp.cloudflare.com/generate_204"

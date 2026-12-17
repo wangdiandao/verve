@@ -381,6 +381,7 @@ impl CompilerStage for RuntimeInjectionStage {
         root_map.insert("allow-lan".into(), Value::Bool(runtime.allow_lan));
         root_map.insert("ipv6".into(), Value::Bool(runtime.ipv6));
         root_map.insert("unified-delay".into(), Value::Bool(runtime.unified_delay));
+        root_map.insert("tcp-concurrent".into(), Value::Bool(runtime.tcp_concurrent));
         root_map.insert(
             "mode".into(),
             Value::String(proxy_mode_str(runtime.mode).into()),

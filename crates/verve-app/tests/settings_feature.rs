@@ -2206,11 +2206,29 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
             .default_delay_test_timeout_ms
     });
 
+    assert!(
+        cx.read(|cx| store.read(cx).settings().syncable.tcp_concurrent),
+        "tcp_concurrent must default to true"
+    );
     cx.update_window(window, |_, window, cx| {
         settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
         let _ = window.draw(cx);
         assert!(gpui_base::test_support::find(window, &[], &dirty_save_id).is_none());
 
+        // Full-row SwitchTile click toggles tcp_concurrent via zero-reload command.
+        click_observed_element(window, "settings-tcp-concurrent", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "tcp_concurrent toggled off via SwitchTile click",
+        |cx| cx.read(|cx| !store.read(cx).settings().syncable.tcp_concurrent),
+    );
+
+    cx.update_window(window, |_, window, cx| {
         // Step delay timeout (+100ms) -> dirty bar appears -> Save & Apply persists.
         click_observed_element(window, timeout_inc, cx);
     })

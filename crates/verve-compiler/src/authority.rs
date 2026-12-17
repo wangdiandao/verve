@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::RuntimeInjectionConfig;
 
 /// Top-level keys always owned by runtime injection.
-const ALWAYS_PROTECTED: [&str; 15] = [
+const ALWAYS_PROTECTED: [&str; 16] = [
     "mixed-port",
     "port",
     "socks-port",
@@ -21,6 +21,7 @@ const ALWAYS_PROTECTED: [&str; 15] = [
     "allow-lan",
     "ipv6",
     "unified-delay",
+    "tcp-concurrent",
     "mode",
     "log-level",
     "external-controller",
@@ -233,6 +234,7 @@ mod tests {
             tun_enabled: tun,
             tun: crate::TunInjectionConfig::default(),
             unified_delay: false,
+            tcp_concurrent: true,
             dns: dns_config,
             external_controller: verve_config::ExternalControllerConfig::default(),
         }

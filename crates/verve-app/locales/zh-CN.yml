@@ -816,6 +816,7 @@ settings:
       error: "Error"
       silent: "Silent"
     unified_delay: "统一延迟"
+    tcp_concurrent: "TCP 并发连接"
     auto_close_connections: "切换节点时自动断开旧连接"
     delay_url_label: "默认测速 URL"
     delay_url_placeholder: "https://cp.cloudflare.com/generate_204"

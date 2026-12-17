@@ -165,6 +165,8 @@ pub struct SyncableConfig {
     pub default_delay_test_timeout_ms: u64,
     /// Whether Mihomo unified delay measurement (`unified-delay`) is enabled.
     pub unified_delay: bool,
+    /// Whether Mihomo concurrent TCP dialing (`tcp-concurrent`) is enabled.
+    pub tcp_concurrent: bool,
     /// Whether active connections are automatically closed when switching proxy nodes.
     pub auto_close_connections: bool,
     /// DNS override configuration (curated form or raw YAML dual-mode).
@@ -208,7 +210,8 @@ impl Default for SyncableConfig {
             default_delay_test_url: DEFAULT_DELAY_TEST_URL.into(),
             default_delay_test_timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
             unified_delay: true,
-            auto_close_connections: false,
+            tcp_concurrent: true,
+            auto_close_connections: true,
             dns: DnsConfig::default(),
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
             hotkeys: HotkeysConfig::default(),

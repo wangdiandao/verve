@@ -3,13 +3,13 @@
 //! binary fallback parsing, PAC (`AutoConfigURL`) / `AutoDetect` preservation, and loss-free
 //! proxy server parsing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GlobalFree, HGLOBAL};
-use windows_sys::Win32::NetworkManagement::Rras::{RASENTRYNAMEW, RasEnumEntriesW};
+use windows_sys::Win32::NetworkManagement::Rras::{RASCONNW, RasEnumConnectionsW};
 use windows_sys::Win32::Networking::WinInet::{
     INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_PROXY_SETTINGS_CHANGED,
     INTERNET_OPTION_REFRESH, INTERNET_PER_CONN_AUTOCONFIG_URL, INTERNET_PER_CONN_FLAGS,
@@ -443,73 +443,63 @@ fn query_wininet_connection(connection_wide: Option<&[u16]>) -> Result<SystemPro
     })
 }
 
-fn zeroed_ras_entry(entry_size: u32) -> RASENTRYNAMEW {
-    // SAFETY: `RASENTRYNAMEW` is a plain C POD struct of integers and fixed-size integer arrays.
-    let mut entry: RASENTRYNAMEW = unsafe { std::mem::zeroed() };
-    entry.dwSize = entry_size;
-    entry
+fn zeroed_ras_conn(conn_size: u32) -> RASCONNW {
+    // SAFETY: `RASCONNW` is a plain C POD struct of handles, integers, and fixed-size integer arrays.
+    let mut conn: RASCONNW = unsafe { std::mem::zeroed() };
+    conn.dwSize = conn_size;
+    conn
 }
 
-/// Enumerates all configured Windows RAS/VPN dial-up connection names via `RasEnumEntriesW`.
+/// Enumerates only currently active/connected Windows RAS/VPN dial-up connection names via
+/// `RasEnumConnectionsW` so disconnected phonebook entries never trigger spurious System Proxy
+/// Guard drift or unnecessary WinINET broadcasts.
 fn enumerate_ras_connections() -> Vec<Vec<u16>> {
-    let entry_size = u32::try_from(std::mem::size_of::<RASENTRYNAMEW>())
-        .expect("RASENTRYNAMEW size fits in u32");
-    let mut entries = vec![zeroed_ras_entry(entry_size)];
-    let mut cb = entry_size;
+    let conn_size =
+        u32::try_from(std::mem::size_of::<RASCONNW>()).expect("RASCONNW size fits in u32");
+    let mut conns = vec![zeroed_ras_conn(conn_size)];
+    let mut cb = conn_size;
     let mut count: u32 = 0;
 
-    // SAFETY: `entries` has 1 initialized `RASENTRYNAMEW` with `dwSize` set as required by Win32.
-    let mut status = unsafe {
-        RasEnumEntriesW(
-            ptr::null(),
-            ptr::null(),
-            entries.as_mut_ptr(),
-            &raw mut cb,
-            &raw mut count,
-        )
-    };
+    // SAFETY: `conns` has 1 initialized `RASCONNW` with `dwSize` set as required by Win32.
+    let mut status =
+        unsafe { RasEnumConnectionsW(conns.as_mut_ptr(), &raw mut cb, &raw mut count) };
 
     if status == ERROR_RAS_BUFFER_TOO_SMALL && cb > 0 {
         let needed = (cb as usize)
-            .div_ceil(std::mem::size_of::<RASENTRYNAMEW>())
+            .div_ceil(std::mem::size_of::<RASCONNW>())
             .max(count as usize)
             .max(1);
-        entries = vec![zeroed_ras_entry(entry_size); needed];
-        cb =
-            u32::try_from(entries.len() * std::mem::size_of::<RASENTRYNAMEW>()).unwrap_or(u32::MAX);
-        // SAFETY: `entries` is sized to hold `cb` bytes and each element has `dwSize` set.
-        status = unsafe {
-            RasEnumEntriesW(
-                ptr::null(),
-                ptr::null(),
-                entries.as_mut_ptr(),
-                &raw mut cb,
-                &raw mut count,
-            )
-        };
+        conns = vec![zeroed_ras_conn(conn_size); needed];
+        cb = u32::try_from(conns.len() * std::mem::size_of::<RASCONNW>()).unwrap_or(u32::MAX);
+        // SAFETY: `conns` is sized to hold `cb` bytes and each element has `dwSize` set.
+        status = unsafe { RasEnumConnectionsW(conns.as_mut_ptr(), &raw mut cb, &raw mut count) };
     }
 
     if status != ERROR_SUCCESS {
         tracing::debug!(
             error_code = status,
-            "RasEnumEntriesW did not return dial-up entries; continuing with LAN connection only"
+            "RasEnumConnectionsW did not return active dial-up connections; continuing with LAN connection only"
         );
         return Vec::new();
     }
 
-    let valid_count = (count as usize).min(entries.len());
+    let valid_count = (count as usize).min(conns.len());
+    let mut seen = BTreeSet::new();
     let mut names = Vec::with_capacity(valid_count);
-    for entry in &entries[..valid_count] {
-        let nul_pos = entry
+    for conn in &conns[..valid_count] {
+        let nul_pos = conn
             .szEntryName
             .iter()
             .position(|&ch| ch == 0)
-            .unwrap_or(entry.szEntryName.len());
+            .unwrap_or(conn.szEntryName.len());
         if nul_pos > 0 {
-            let mut wide = Vec::with_capacity(nul_pos + 1);
-            wide.extend_from_slice(&entry.szEntryName[..nul_pos]);
-            wide.push(0);
-            names.push(wide);
+            let label = String::from_utf16_lossy(&conn.szEntryName[..nul_pos]);
+            if seen.insert(label) {
+                let mut wide = Vec::with_capacity(nul_pos + 1);
+                wide.extend_from_slice(&conn.szEntryName[..nul_pos]);
+                wide.push(0);
+                names.push(wide);
+            }
         }
     }
     names
@@ -763,8 +753,19 @@ pub(crate) fn apply_detailed(state: &SystemProxyState) -> Result<(), SysError> {
 
     apply_single_connection(None, state)?;
 
-    for conn in enumerate_ras_connections() {
-        let name = String::from_utf16_lossy(&conn[..conn.len().saturating_sub(1)]);
+    let mut target_connections: BTreeSet<String> = enumerate_ras_connections()
+        .into_iter()
+        .map(|wide| String::from_utf16_lossy(&wide[..wide.len().saturating_sub(1)]))
+        .filter(|name| !name.is_empty())
+        .collect();
+    for saved_name in state.connections.keys() {
+        if !saved_name.is_empty() {
+            target_connections.insert(saved_name.clone());
+        }
+    }
+
+    for name in target_connections {
+        let conn = wide_null(&name);
         let target_state = state
             .connections
             .get(&name)

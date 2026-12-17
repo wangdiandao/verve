@@ -174,11 +174,24 @@ async fn kernel_settings_dns_override_geodata_and_auto_close_work_end_to_end() {
     .unwrap();
     bus.activate_profile("main").await.unwrap();
 
-    // Auto-close disabled by default: select_proxy does not close connections.
+    // Auto-close enabled by default: select_proxy automatically closes connections.
     bus.select_proxy("Proxy", "node-b").await.unwrap();
-    assert_eq!(kernel.close_all_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(kernel.close_all_calls.load(Ordering::SeqCst), 1);
 
-    // Enable unified_delay & auto_close_connections + update log_level & delay probe timeout.
+    // Disable auto_close_connections explicitly: select_proxy must keep connections open.
+    bus.update_kernel_settings(
+        "info",
+        true,
+        false,
+        "https://cp.cloudflare.com/generate_204",
+        5_000,
+    )
+    .await
+    .unwrap();
+    bus.select_proxy("Proxy", "node-a").await.unwrap();
+    assert_eq!(kernel.close_all_calls.load(Ordering::SeqCst), 1);
+
+    // Re-enable unified_delay & auto_close_connections + update log_level & delay probe timeout.
     bus.update_kernel_settings(
         "debug",
         true,
@@ -191,12 +204,13 @@ async fn kernel_settings_dns_override_geodata_and_auto_close_work_end_to_end() {
     let syncable = handle.snapshot().settings.syncable.clone();
     assert_eq!(syncable.log_level, "debug");
     assert!(syncable.unified_delay);
+    assert!(syncable.tcp_concurrent);
     assert!(syncable.auto_close_connections);
     assert_eq!(syncable.default_delay_test_timeout_ms, 3_500);
 
-    // Now select_proxy automatically closes active connections.
-    bus.select_proxy("Proxy", "node-a").await.unwrap();
-    assert_eq!(kernel.close_all_calls.load(Ordering::SeqCst), 1);
+    // Now select_proxy automatically closes active connections again.
+    bus.select_proxy("Proxy", "node-b").await.unwrap();
+    assert_eq!(kernel.close_all_calls.load(Ordering::SeqCst), 2);
 
     // Enable DNS override in curated form mode and verify compiled YAML.
     let mut dns = DnsConfig::safe_defaults();
@@ -206,6 +220,7 @@ async fn kernel_settings_dns_override_geodata_and_auto_close_work_end_to_end() {
     bus.update_dns_settings(dns).await.unwrap();
     let committed = bus.activate_profile("main").await.unwrap();
     assert!(committed.yaml.contains("unified-delay: true"));
+    assert!(committed.yaml.contains("tcp-concurrent: true"));
     assert!(committed.yaml.contains("enhanced-mode: fake-ip"));
     assert!(committed.yaml.contains("corp.local: 10.1.2.3"));
 

@@ -161,6 +161,10 @@ impl TunInjectionConfig {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Runtime network and control-plane settings injected by [`crate::RuntimeInjectionStage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInjectionConfig {
@@ -184,6 +188,9 @@ pub struct RuntimeInjectionConfig {
     /// Whether Mihomo unified delay measurement (`unified-delay`) is enabled.
     #[serde(default)]
     pub unified_delay: bool,
+    /// Whether Mihomo concurrent TCP dialing (`tcp-concurrent`) is enabled.
+    #[serde(default = "default_true")]
+    pub tcp_concurrent: bool,
     /// Optional DNS override configuration (curated form or raw YAML dual-mode).
     #[serde(default)]
     pub dns: verve_config::DnsConfig,
