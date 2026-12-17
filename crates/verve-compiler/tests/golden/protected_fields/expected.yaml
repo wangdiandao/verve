@@ -5,7 +5,7 @@ rules:
 profile:
   store-selected: true
   store-fake-ip: true
-unified-delay: false
+tcp-concurrent: true
 tun:
   enable: false
   stack: system
@@ -13,4 +13,5 @@ log-level: info
 custom: kept
 allow-lan: false
 ipv6: false
+unified-delay: false
 external-controller-pipe: \\.\pipe\verve-golden

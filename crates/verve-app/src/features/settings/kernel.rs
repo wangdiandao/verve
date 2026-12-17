@@ -1713,6 +1713,18 @@ impl SettingsView {
             },
         );
 
+        let tc_cmd = self.commands.clone();
+        let tcp_concurrent_row = setting_switch_tile(
+            "settings-tcp-concurrent",
+            rust_i18n::t!("settings.kernel.tcp_concurrent").into_owned(),
+            syncable.tcp_concurrent,
+            false,
+            &tokens,
+            move |enabled, _, _| {
+                tc_cmd.set_tcp_concurrent(enabled);
+            },
+        );
+
         let ac_cmd = self.commands.clone();
         let ac_syncable = syncable.clone();
         let auto_close_row = setting_switch_tile(
@@ -1833,6 +1845,7 @@ impl SettingsView {
         let section = ListSection::segmented("settings-kernel-behavior-list")
             .item(log_level_tile)
             .item(unified_delay_row)
+            .item(tcp_concurrent_row)
             .item(auto_close_row)
             .item(probe_row)
             .item(action_row);

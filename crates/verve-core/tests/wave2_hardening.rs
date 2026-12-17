@@ -706,6 +706,17 @@ async fn wake_and_network_change_preserve_fakeip_and_cooldown_coalesces_network_
     handle.bus().flush_fakeip_cache().await.unwrap();
     assert_eq!(kernel.state.flush_fakeip_calls.load(Ordering::SeqCst), 1);
 
+    // 5. Toggling `tcp-concurrent` hot-patches via `PATCH /configs` without a full reload.
+    assert!(handle.snapshot().settings.syncable.tcp_concurrent);
+    let patch_before = kernel.state.patch_calls.load(Ordering::SeqCst);
+    handle.bus().set_tcp_concurrent(false).await.unwrap();
+    assert!(!handle.snapshot().settings.syncable.tcp_concurrent);
+    assert_eq!(
+        kernel.state.patch_calls.load(Ordering::SeqCst),
+        patch_before + 1,
+        "set_tcp_concurrent must apply via zero-reload PATCH /configs"
+    );
+
     handle.shutdown().await.unwrap();
 }
 

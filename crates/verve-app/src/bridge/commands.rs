@@ -822,6 +822,14 @@ impl CommandDispatcher {
         .await
     }
 
+    /// Toggles Mihomo `tcp-concurrent` (hot-patched via `PATCH /configs` when running).
+    pub fn set_tcp_concurrent(&self, enabled: bool) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_tcp_concurrent", async move {
+            bus.set_tcp_concurrent(enabled).await
+        });
+    }
+
     /// Validates and persists DNS override settings (`form` or `yaml` mode).
     pub fn update_dns_settings(&self, dns: DnsConfig) {
         let bus = self.bus.clone();

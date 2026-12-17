@@ -45,6 +45,7 @@ fn base_context() -> CompileContext {
             tun_enabled: false,
             tun: TunInjectionConfig::default(),
             unified_delay: false,
+            tcp_concurrent: true,
             dns: verve_config::DnsConfig::default(),
             external_controller: verve_config::ExternalControllerConfig::default(),
         },
@@ -244,6 +245,7 @@ rules:
             auto_detect_interface: None,
         },
         unified_delay: true,
+        tcp_concurrent: true,
         dns: verve_config::DnsConfig::default(),
         external_controller: verve_config::ExternalControllerConfig::default(),
     };

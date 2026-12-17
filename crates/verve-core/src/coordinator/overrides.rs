@@ -829,6 +829,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 auto_detect_interface: self.syncable.tun.auto_detect_interface,
             },
             unified_delay: self.syncable.unified_delay,
+            tcp_concurrent: self.syncable.tcp_concurrent,
             dns: self.syncable.dns.clone(),
             external_controller: self.syncable.external_controller.clone(),
         }

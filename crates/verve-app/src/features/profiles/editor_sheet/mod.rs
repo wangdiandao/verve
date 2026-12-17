@@ -1251,6 +1251,7 @@ mod tests {
                 tun_enabled: false,
                 tun: verve_core::compiler::TunInjectionConfig::default(),
                 unified_delay: false,
+                tcp_concurrent: true,
                 dns: verve_core::config::DnsConfig::default(),
                 external_controller: verve_core::config::ExternalControllerConfig::default(),
             },

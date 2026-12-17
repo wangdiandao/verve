@@ -65,6 +65,7 @@ fn context(dir: &Path) -> CompileContext {
             tun_enabled: settings.tun_enabled,
             tun: TunInjectionConfig::default(),
             unified_delay: false,
+            tcp_concurrent: true,
             dns: verve_config::DnsConfig::default(),
             external_controller: verve_config::ExternalControllerConfig::default(),
         },

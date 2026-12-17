@@ -49,6 +49,8 @@ fn generate_controller_secret_is_strong_alphanumeric_and_unique() {
 fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     let defaults = SyncableConfig::default();
     assert!(defaults.unified_delay);
+    assert!(defaults.tcp_concurrent);
+    assert!(defaults.auto_close_connections);
     assert_eq!(
         DEFAULT_DELAY_TEST_URL,
         "https://cp.cloudflare.com/generate_204"
@@ -69,6 +71,8 @@ fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     let legacy = SyncableConfig::from_toml_str("schema_version = 1\nproxy_mode = \"rule\"\n")
         .expect("legacy TOML must load");
     assert!(legacy.unified_delay);
+    assert!(legacy.tcp_concurrent);
+    assert!(legacy.auto_close_connections);
     assert!(legacy.use_default_bypass);
     assert!(legacy.sysproxy_guard_enabled);
     assert_eq!(legacy.sysproxy_guard_interval_secs, 30);
@@ -77,12 +81,15 @@ fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     assert!(!legacy.tun.strict_route);
     assert!(legacy.profile_web_page_urls.is_empty());
 
-    // Explicit `unified_delay = false` in an existing config is preserved.
+    // Explicit `unified_delay = false` / `tcp_concurrent = false` / `auto_close_connections = false`
+    // in an existing config is preserved.
     let explicit_off = SyncableConfig::from_toml_str(
-        "schema_version = 1\nproxy_mode = \"rule\"\nunified_delay = false\n",
+        "schema_version = 1\nproxy_mode = \"rule\"\nunified_delay = false\ntcp_concurrent = false\nauto_close_connections = false\n",
     )
-    .expect("explicit unified_delay=false must load");
+    .expect("explicit booleans=false must load");
     assert!(!explicit_off.unified_delay);
+    assert!(!explicit_off.tcp_concurrent);
+    assert!(!explicit_off.auto_close_connections);
 
     // Out-of-range sysproxy_guard_interval_secs is rejected.
     for bad_interval in [0u64, 4, 3601] {
@@ -197,6 +204,7 @@ fn syncable_and_local_configs_round_trip() {
         default_delay_test_url: "  https://cp.cloudflare.com/generate_204  ".into(),
         default_delay_test_timeout_ms: 4_500,
         unified_delay: true,
+        tcp_concurrent: true,
         auto_close_connections: true,
         dns: DnsConfig {
             enabled: true,
