@@ -1001,7 +1001,7 @@ pub(super) fn parse_bypass_list(raw: &str) -> Vec<String> {
 }
 
 /// Extracts Verve-supported TUN fields from a Mihomo `tun:` YAML mapping, keeping `current` for
-/// omitted or unsupported values (such as `stack: mips`).
+/// omitted or unsupported values.
 pub(super) fn extract_tun_config(
     tun_map: &Mapping,
     current: &TunConfig,
@@ -1010,7 +1010,7 @@ pub(super) fn extract_tun_config(
     let mut tun = current.clone();
     if let Some(raw_stack) = get_str(tun_map, "stack") {
         let stack = raw_stack.to_ascii_lowercase();
-        if matches!(stack.as_str(), "system" | "gvisor" | "mixed") {
+        if matches!(stack.as_str(), "mips" | "system" | "gvisor" | "mixed") {
             tun.stack = stack;
         } else {
             notes.push(ClientImportNote::PartialMapping {
@@ -1361,11 +1361,17 @@ mod tests {
         let tun_map = parse_mapping("stack: mips\nmtu: 9000\nauto-route: false\n").unwrap();
         let mut tun_notes = Vec::new();
         let tun = extract_tun_config(&tun_map, &TunConfig::default(), &mut tun_notes);
-        assert_eq!(tun.stack, TunConfig::default().stack);
+        assert_eq!(tun.stack, "mips");
         assert_eq!(tun.mtu, 9000);
         assert!(!tun.auto_route);
+        assert!(tun_notes.is_empty());
+
+        let bad_tun_map = parse_mapping("stack: lwip\n").unwrap();
+        let mut bad_tun_notes = Vec::new();
+        let bad_tun = extract_tun_config(&bad_tun_map, &TunConfig::default(), &mut bad_tun_notes);
+        assert_eq!(bad_tun.stack, TunConfig::default().stack);
         assert!(matches!(
-            tun_notes.as_slice(),
+            bad_tun_notes.as_slice(),
             [ClientImportNote::PartialMapping { .. }]
         ));
 

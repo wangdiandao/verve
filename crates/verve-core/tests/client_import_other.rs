@@ -290,7 +290,6 @@ async fn flclash_v0_shared_preferences_plans_and_applies_via_coordinator() {
     .unwrap();
 
     let mut handle = spawn(data.path(), "flclash-v0-test");
-    let current_stack = handle.snapshot().settings.syncable.tun.stack.clone();
     let plan = handle
         .bus()
         .plan_client_import(ImportClient::FlClash, Some(src.path().to_path_buf()))
@@ -338,7 +337,7 @@ async fn flclash_v0_shared_preferences_plans_and_applies_via_coordinator() {
     assert_eq!(net.mixed_port, port);
     assert!(net.allow_lan && net.ipv6);
     assert_eq!(net.system_proxy_bypass, ["localhost", "127.0.0.1"]);
-    assert_eq!(net.tun.stack, current_stack, "mips stack keeps Verve stack");
+    assert_eq!(net.tun.stack, "mips", "mips stack is imported natively");
     assert_eq!(net.tun.mtu, 9000);
 
     let prefs = plan.preferences.as_ref().expect("preferences");
@@ -356,10 +355,13 @@ async fn flclash_v0_shared_preferences_plans_and_applies_via_coordinator() {
     assert_eq!(kernel.default_delay_test_timeout_ms, 3500);
 
     assert!(plan.notes.contains(&ClientImportNote::SwitchesSkipped));
-    assert!(plan.notes.iter().any(|n| matches!(
-        n,
-        ClientImportNote::PartialMapping { detail } if detail.contains("mips")
-    )));
+    assert!(
+        !plan.notes.iter().any(|n| matches!(
+            n,
+            ClientImportNote::PartialMapping { detail } if detail.contains("mips")
+        )),
+        "mips stack is natively supported and should not warn"
+    );
     assert!(plan.notes.iter().any(|n| matches!(
         n,
         ClientImportNote::PartialMapping { detail } if detail.contains("FlClash Custom")
@@ -1101,7 +1103,8 @@ kernel:
 }
 
 #[tokio::test]
-async fn gui_for_clash_warns_on_mips_stack_and_gui_mixin_priority_and_ignores_default_script() {
+async fn gui_for_clash_warns_on_unsupported_stack_and_gui_mixin_priority_and_ignores_default_script()
+ {
     let src = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1110,7 +1113,7 @@ async fn gui_for_clash_warns_on_mips_stack_and_gui_mixin_priority_and_ignores_de
   name: Reverse Mixin Profile
   tunConfig:
     enable: false
-    stack: Mips
+    stack: Lwip
   mixinConfig:
     priority: gui
     format: yaml
@@ -1138,7 +1141,7 @@ async fn gui_for_clash_warns_on_mips_stack_and_gui_mixin_priority_and_ignores_de
     assert_eq!(plan.network.as_ref().unwrap().tun.stack, current_stack);
     assert!(plan.notes.iter().any(|n| matches!(
         n,
-        ClientImportNote::PartialMapping { detail } if detail.contains("Mips")
+        ClientImportNote::PartialMapping { detail } if detail.contains("Lwip")
     )));
     assert!(plan.notes.iter().any(|n| matches!(
         n,

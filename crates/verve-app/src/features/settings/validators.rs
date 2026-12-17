@@ -329,9 +329,10 @@ pub fn parse_optional_interval_mins(raw: &str) -> Result<Option<u32>, std::num::
     Ok((parsed > 0).then_some(parsed))
 }
 
-/// Validates and normalizes a TUN network stack identifier (`"system"`, `"gvisor"`, or `"mixed"`).
+/// Validates and normalizes a TUN network stack identifier (`"mips"`, `"system"`, `"gvisor"`, or `"mixed"`).
 pub fn normalize_tun_stack(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "mips" => Some("mips"),
         "system" => Some("system"),
         "gvisor" => Some("gvisor"),
         "mixed" => Some("mixed"),
@@ -509,6 +510,7 @@ mod tests {
 
     #[test]
     fn normalizes_tun_stack_and_optional_text() {
+        assert_eq!(normalize_tun_stack("MIPS"), Some("mips"));
         assert_eq!(normalize_tun_stack("System"), Some("system"));
         assert_eq!(normalize_tun_stack(" gvisor "), Some("gvisor"));
         assert_eq!(normalize_tun_stack("MIXED"), Some("mixed"));

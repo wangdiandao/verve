@@ -724,16 +724,16 @@ fn apply_tun_injection(
     };
 
     let stack = if runtime.tun.stack.trim().is_empty() {
-        "mixed".to_owned()
+        "mips".to_owned()
     } else {
         let normalized = runtime.tun.stack.trim().to_ascii_lowercase();
-        if !matches!(normalized.as_str(), "system" | "gvisor" | "mixed") {
+        if !matches!(normalized.as_str(), "mips" | "system" | "gvisor" | "mixed") {
             return Err(CompileDiagnostic {
                 stage: stage.to_owned(),
                 line: None,
                 column: None,
                 message: format!(
-                    "invalid `tun.stack` `{}`: expected one of \"system\", \"gvisor\", or \"mixed\"",
+                    "invalid `tun.stack` `{}`: expected one of \"mips\", \"system\", \"gvisor\", or \"mixed\"",
                     runtime.tun.stack
                 ),
             });

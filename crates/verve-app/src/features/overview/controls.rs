@@ -21,9 +21,11 @@ const COMPACT_TERMINAL_LABEL_BREAKPOINT_PX: f32 = 820.0;
 
 fn format_tun_stack_badge(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "mips" => rust_i18n::t!("settings.tun.stack.mips").into_owned(),
         "system" => rust_i18n::t!("settings.tun.stack.system").into_owned(),
         "gvisor" => rust_i18n::t!("settings.tun.stack.gvisor").into_owned(),
-        _ => rust_i18n::t!("settings.tun.stack.mixed").into_owned(),
+        "mixed" => rust_i18n::t!("settings.tun.stack.mixed").into_owned(),
+        _ => rust_i18n::t!("settings.tun.stack.mips").into_owned(),
     }
 }
 

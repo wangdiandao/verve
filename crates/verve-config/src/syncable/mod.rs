@@ -193,7 +193,7 @@ impl Default for SyncableConfig {
             use_default_bypass: true,
             sysproxy_guard_enabled: true,
             sysproxy_guard_interval_secs: DEFAULT_SYSPROXY_GUARD_INTERVAL_SECS,
-            auto_disable_sysproxy_on_tun: false,
+            auto_disable_sysproxy_on_tun: true,
             tun_enabled: false,
             tun: TunConfig::default(),
             active_profile_id: None,

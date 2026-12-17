@@ -111,7 +111,7 @@ pub struct CompileReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TunInjectionConfig {
-    /// Network stack (`"system"`, `"gvisor"`, or `"mixed"`).
+    /// Network stack (`"mips"`, `"system"`, `"gvisor"`, or `"mixed"`).
     pub stack: String,
     /// Whether automatic route configuration is enabled (`auto-route`).
     pub auto_route: bool,

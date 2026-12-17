@@ -235,8 +235,8 @@ const YAML_TUN_KEYS: &[StaticCandidate] = &[
     },
     StaticCandidate {
         label: "stack",
-        insert_text: "stack: mixed",
-        detail: "TUN network stack (system | gvisor | mixed)",
+        insert_text: "stack: mips",
+        detail: "TUN network stack (mips | system | gvisor | mixed)",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
@@ -444,6 +444,12 @@ const YAML_ENUM_VALUES: &[StaticCandidate] = &[
         label: "redir-host",
         insert_text: "redir-host",
         detail: "DNS enhanced-mode: resolve real upstream IPs",
+        kind: CompletionItemKind::ENUM_MEMBER,
+    },
+    StaticCandidate {
+        label: "mips",
+        insert_text: "mips",
+        detail: "TUN stack: Mihomo lightweight zero-copy netstack (default)",
         kind: CompletionItemKind::ENUM_MEMBER,
     },
     StaticCandidate {
@@ -875,7 +881,7 @@ fn zh_completion_detail(label: &str) -> Option<&'static str> {
         "use-hosts" => "DNS 解析时读取 hosts 静态映射",
         "use-system-hosts" => "DNS 解析时读取系统 hosts 文件",
         "respect-rules" => "上游 DNS 查询遵循分流规则",
-        "stack" => "TUN 网络协议栈（system | gvisor | mixed）",
+        "stack" => "TUN 网络协议栈（mips | system | gvisor | mixed）",
         "auto-route" => "自动配置系统路由表接管流量",
         "strict-route" => "强制严格路由策略防止流量泄漏",
         "auto-detect-interface" => "自动绑定默认出站物理网卡",

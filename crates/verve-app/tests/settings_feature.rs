@@ -2101,7 +2101,40 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     })
     .unwrap();
 
-    // 2. Native Collapsible two-way toggle on System Proxy Guard.
+    // 2. Native Collapsible two-way toggle on System Proxy Guard & TUN mips stack selector.
+    let tun_stack_group_id = ElementId::from("settings-tun-stack");
+    let tun_mips_id = ElementId::from((tun_stack_group_id.clone(), SharedString::from("mips")));
+    let tun_mixed_id = ElementId::from((tun_stack_group_id.clone(), SharedString::from("mixed")));
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            gpui_base::test_support::find(window, &[], &tun_mips_id)
+                .expect("mips TUN stack option must be observable")
+                .checked(),
+            Some(true),
+            "mips must be the default selected TUN stack"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-tun-dual-takeover-warning")
+            )
+            .is_none(),
+            "dual-takeover warning must stay hidden when TUN and System Proxy are not both active"
+        );
+        click_observed_element(window, tun_mixed_id.clone(), cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "TUN stack updated to mixed via ModeButtonGroup click",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.tun.stack == "mixed"),
+    );
+
+    // 2b. Native Collapsible two-way toggle on System Proxy Guard.
     cx.update_window(window, |_, window, cx| {
         let _ = window.draw(cx);
         click_observed_element(window, guard_trigger.clone(), cx);

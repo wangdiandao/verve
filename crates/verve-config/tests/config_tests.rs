@@ -60,7 +60,9 @@ fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
         defaults.sysproxy_guard_interval_secs,
         DEFAULT_SYSPROXY_GUARD_INTERVAL_SECS
     );
-    assert!(!defaults.auto_disable_sysproxy_on_tun);
+    assert!(defaults.auto_disable_sysproxy_on_tun);
+    assert_eq!(defaults.tun.stack, "mips");
+    assert!(!defaults.tun.strict_route);
     assert!(defaults.profile_web_page_urls.is_empty());
 
     // Legacy TOML omitting the new CVR fields deserializes cleanly with safe defaults.
@@ -70,7 +72,9 @@ fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     assert!(legacy.use_default_bypass);
     assert!(legacy.sysproxy_guard_enabled);
     assert_eq!(legacy.sysproxy_guard_interval_secs, 30);
-    assert!(!legacy.auto_disable_sysproxy_on_tun);
+    assert!(legacy.auto_disable_sysproxy_on_tun);
+    assert_eq!(legacy.tun.stack, "mips");
+    assert!(!legacy.tun.strict_route);
     assert!(legacy.profile_web_page_urls.is_empty());
 
     // Explicit `unified_delay = false` in an existing config is preserved.

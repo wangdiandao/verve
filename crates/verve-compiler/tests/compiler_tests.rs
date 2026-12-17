@@ -1187,7 +1187,7 @@ fn tun_dns_invariant_bootstraps_complete_dns_even_when_dns_override_is_disabled(
     let doc = &compiled.document;
 
     assert_eq!(doc["tun"]["enable"], json!(true));
-    assert_eq!(doc["tun"]["stack"], json!("mixed"));
+    assert_eq!(doc["tun"]["stack"], json!("mips"));
     assert_eq!(doc["tun"]["auto-route"], json!(true));
     assert_eq!(doc["tun"]["auto-detect-interface"], json!(true));
     assert_eq!(doc["tun"]["mtu"], json!(1500));

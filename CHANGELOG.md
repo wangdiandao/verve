@@ -7,7 +7,12 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 ### Core & Kernel
 
 - Changed the default latency probe URL (`DEFAULT_DELAY_TEST_URL`) from `http://www.gstatic.com/generate_204` to `https://cp.cloudflare.com/generate_204` so default latency tests use Cloudflare Anycast over HTTPS (avoiding plain-HTTP hijack fallbacks under `unified-delay` and aligning closer with Clash Verge Rev).
+- Added full support for Mihomo's `mips` TUN network stack (`verve-config`, `verve-compiler`, multi-client migration import, `verve-editor` completions, Overview badge, and Settings) and aligned safe defaults (`tun.stack = "mips"`, `tun.strict_route = false`, `auto_disable_sysproxy_on_tun = true`) to match Mihomo/Clash Verge Rev and prevent accidental TUN + System Proxy double-proxying.
 - Preserved Mihomo's Fake-IP mappings across OS wake and network-change recovery (removing automatic `flush_fakeip_cache` on `WakeUp` / `NetworkChanged` while keeping manual flush intact), restricted OS-wide DNS resolver flushes to wake / TUN toggle / kernel stop, and added a 5-second cooldown for `network_changed` recovery bursts.
+
+### UI & UX
+
+- Added `Mips` to the Settings → Network TUN stack selector (`Mips` / `Mixed` / `System` / `gVisor`), updated the MTU placeholder to `1500`, and added a warning banner with a one-click **Disable System Proxy** action in TUN settings whenever both TUN and System Proxy are active simultaneously.
 
 ### System & Service
 
