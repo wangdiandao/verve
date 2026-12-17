@@ -766,10 +766,16 @@ pub(crate) enum DelayScope {
     AllGroups { url: String },
 }
 
+struct GroupDelayTarget {
+    group_name: String,
+    group_url: String,
+    leaf_nodes: Vec<String>,
+}
+
 struct ResolvedDelayPlan {
-    /// Optional automatic group (`URLTest` / `Fallback` / `Smart`) to probe via
-    /// `GET /group/{group}/delay` so Mihomo immediately re-evaluates its automatic selection.
-    group_delay_target: Option<(String, String)>,
+    /// Automatic groups (`URLTest` / `Fallback` / `Smart`) to probe via
+    /// `GET /group/{group}/delay` so Mihomo immediately re-evaluates their automatic selection.
+    group_delay_targets: Vec<GroupDelayTarget>,
     targets: Vec<(String, String)>,
 }
 
@@ -784,7 +790,7 @@ impl DelayScope {
                     )));
                 }
                 Ok(ResolvedDelayPlan {
-                    group_delay_target: None,
+                    group_delay_targets: Vec::new(),
                     targets: vec![(node, url)],
                 })
             }
@@ -797,19 +803,21 @@ impl DelayScope {
                     .ok_or_else(|| {
                         CoreError::InvalidInput(format!("proxy group `{group}` not found"))
                     })?;
-                let group_delay_target = matches!(
+                let targets = delay_targets(&topology, std::iter::once(target), &url);
+                let group_delay_targets = if matches!(
                     target.kind,
                     ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::Smart
-                )
-                .then(|| {
-                    (
-                        target.name.clone(),
-                        target.effective_test_url(&url).to_owned(),
-                    )
-                });
-                let targets = delay_targets(&topology, std::iter::once(target), &url);
+                ) {
+                    vec![GroupDelayTarget {
+                        group_name: target.name.clone(),
+                        group_url: target.effective_test_url(&url).to_owned(),
+                        leaf_nodes: targets.iter().map(|(node, _)| node.clone()).collect(),
+                    }]
+                } else {
+                    Vec::new()
+                };
                 Ok(ResolvedDelayPlan {
-                    group_delay_target,
+                    group_delay_targets,
                     targets,
                 })
             }
@@ -818,8 +826,29 @@ impl DelayScope {
                 // Include hidden groups as well so leaf nodes reachable only through hidden
                 // groups are still tested.
                 let targets = delay_targets(&topology, topology.groups.iter(), &url);
+                let mut group_delay_targets = Vec::new();
+                for group in &topology.groups {
+                    if !matches!(
+                        group.kind,
+                        ProxyGroupKind::UrlTest | ProxyGroupKind::Fallback | ProxyGroupKind::Smart
+                    ) {
+                        continue;
+                    }
+                    let leaf_nodes: Vec<String> =
+                        delay_targets(&topology, std::iter::once(group), &url)
+                            .into_iter()
+                            .map(|(node, _)| node)
+                            .collect();
+                    if !leaf_nodes.is_empty() {
+                        group_delay_targets.push(GroupDelayTarget {
+                            group_name: group.name.clone(),
+                            group_url: group.effective_test_url(&url).to_owned(),
+                            leaf_nodes,
+                        });
+                    }
+                }
                 Ok(ResolvedDelayPlan {
-                    group_delay_target: None,
+                    group_delay_targets,
                     targets,
                 })
             }
@@ -1052,60 +1081,106 @@ async fn run_delay_test<K: ProxyKernel>(
 
     // For automatic groups (`URLTest` / `Fallback` / `Smart`), prefer Mihomo's native
     // `GET /group/{group}/delay` endpoint so Mihomo immediately re-evaluates its automatic
-    // selection, falling back to per-node probes when the backend returns `Unsupported`.
-    let mut used_group_delay = false;
-    if let Some((group_name, group_url)) = plan.group_delay_target {
-        let group_res = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
+    // selection on both single-group and all-groups tests, falling back to per-node probes
+    // when the backend returns `Unsupported` or fails for any remaining uncovered nodes.
+    let mut covered: HashMap<String, Result<u16, KernelError>> = HashMap::new();
+    if !plan.group_delay_targets.is_empty() {
+        const MAX_CONCURRENT_GROUP_DELAYS: usize = 4;
+        let mut group_probes = stream::iter(plan.group_delay_targets)
+            .map(|group_target| {
+                let kernel = Arc::clone(&kernel);
+                let cancel = cancel.clone();
+                async move {
+                    let res = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return None,
+                        res = kernel.test_group_delay(
+                            &group_target.group_name,
+                            &group_target.group_url,
+                            timeout,
+                        ) => res,
+                    };
+                    Some((group_target, res))
+                }
+            })
+            .buffer_unordered(MAX_CONCURRENT_GROUP_DELAYS);
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    reply.fail(CoreError::ChannelClosed);
+                    return;
+                }
+                next = group_probes.next() => next,
+            };
+            let Some(item) = next else {
+                break;
+            };
+            let Some((group_target, group_res)) = item else {
                 reply.fail(CoreError::ChannelClosed);
                 return;
-            }
-            res = kernel.test_group_delay(&group_name, &group_url, timeout) => res,
-        };
-        match group_res {
-            Ok(delay_map) => {
-                used_group_delay = true;
-                let mut seen = HashSet::new();
-                for (node, _) in &targets {
-                    seen.insert(node.clone());
-                    let outcome = match delay_map.get(node) {
-                        Some(&ms) => Ok(ms.max(1)),
-                        None => Err(KernelError::Timeout),
-                    };
-                    unsent.push((node.clone(), probe_delay(&outcome)));
-                    outcomes.push((node.clone(), outcome));
-                }
-                for (node, ms) in delay_map {
-                    if !is_builtin_proxy_name(&node) && seen.insert(node.clone()) {
-                        let outcome = Ok(ms.max(1));
-                        unsent.push((node.clone(), probe_delay(&outcome)));
-                        outcomes.push((node, outcome));
+            };
+            match group_res {
+                Ok(delay_map) => {
+                    for node in group_target.leaf_nodes {
+                        match delay_map.get(&node) {
+                            Some(&ms) => {
+                                covered.insert(node, Ok(ms.max(1)));
+                            }
+                            None => {
+                                covered.entry(node).or_insert(Err(KernelError::Timeout));
+                            }
+                        }
+                    }
+                    for (node, ms) in delay_map {
+                        if !is_builtin_proxy_name(&node) {
+                            covered.insert(node, Ok(ms.max(1)));
+                        }
                     }
                 }
-            }
-            Err(KernelError::Unsupported(_)) => {}
-            Err(err) if is_timeout_delay_error(&err) => {
-                used_group_delay = true;
-                for (node, _) in &targets {
-                    let outcome = Err(KernelError::Timeout);
-                    unsent.push((node.clone(), None));
-                    outcomes.push((node.clone(), outcome));
+                Err(KernelError::Unsupported(_)) => {}
+                Err(err) if is_timeout_delay_error(&err) => {
+                    for node in group_target.leaf_nodes {
+                        covered.entry(node).or_insert(Err(KernelError::Timeout));
+                    }
                 }
-            }
-            Err(err) => {
-                tracing::debug!(
-                    group = %group_name,
-                    error = %err,
-                    "group delay endpoint failed; falling back to per-node probes"
-                );
+                Err(err) => {
+                    tracing::debug!(
+                        group = %group_target.group_name,
+                        error = %err,
+                        "group delay endpoint failed; falling back to per-node probes"
+                    );
+                }
             }
         }
     }
 
-    if !used_group_delay {
-        let is_batch = targets.len() > 1;
-        let mut probes = stream::iter(targets.into_iter().enumerate())
+    let mut remaining_targets = Vec::new();
+    let mut emitted_nodes = HashSet::new();
+    for (node, url) in targets {
+        if let Some(outcome) = covered.remove(&node) {
+            emitted_nodes.insert(node.clone());
+            unsent.push((node.clone(), probe_delay(&outcome)));
+            outcomes.push((node, outcome));
+        } else {
+            remaining_targets.push((node, url));
+        }
+    }
+    for (node, outcome) in covered {
+        if !is_builtin_proxy_name(&node) && emitted_nodes.insert(node.clone()) {
+            unsent.push((node.clone(), probe_delay(&outcome)));
+            outcomes.push((node, outcome));
+        }
+    }
+
+    if !remaining_targets.is_empty() {
+        if !unsent.is_empty() {
+            let measured = std::mem::take(&mut unsent);
+            let _ = tx.send(InternalEvent::DelayProgress { batch, measured });
+        }
+        let is_batch = remaining_targets.len() > 1;
+        let mut probes = stream::iter(remaining_targets.into_iter().enumerate())
             .map(|(idx, (node, url))| {
                 let kernel = Arc::clone(&kernel);
                 let cancel = cancel.clone();

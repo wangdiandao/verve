@@ -53,9 +53,10 @@ fn cvr_daily_driver_fields_defaults_validation_and_web_page_urls() {
     assert!(defaults.auto_close_connections);
     assert_eq!(
         DEFAULT_DELAY_TEST_URL,
-        "https://cp.cloudflare.com/generate_204"
+        "http://cp.cloudflare.com/generate_204"
     );
     assert_eq!(defaults.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(defaults.default_delay_test_timeout_ms, 10_000);
     assert!(defaults.use_default_bypass);
     assert!(defaults.sysproxy_guard_enabled);
     assert_eq!(

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
-use verve_core::config::DEFAULT_DELAY_TEST_URL;
+use verve_core::config::{DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL};
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
 
 pub use crate::bridge::proxy_groups::{
@@ -12,7 +12,8 @@ pub use crate::bridge::proxy_groups::{
     resolve_group_leaf, select_primary_selector_group, visible_groups_for_mode,
 };
 
-pub(crate) const DEFAULT_DELAY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_DELAY_TIMEOUT: Duration =
+    Duration::from_millis(DEFAULT_DELAY_TEST_TIMEOUT_MS);
 
 /// Ordering strategy applied to members within a proxy group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1254,9 +1255,10 @@ mod tests {
     fn resolve_delay_test_url_falls_back_to_cloudflare_default() {
         assert_eq!(
             resolve_delay_test_url(""),
-            "https://cp.cloudflare.com/generate_204"
+            "http://cp.cloudflare.com/generate_204"
         );
         assert_eq!(resolve_delay_test_url("   "), DEFAULT_DELAY_TEST_URL);
+        assert_eq!(resolve_delay_test_timeout(0), Duration::from_secs(10));
         assert_eq!(
             resolve_delay_test_url("  https://example.com/204  "),
             "https://example.com/204"
