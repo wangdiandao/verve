@@ -2375,31 +2375,34 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
     );
 
     // 5. Maintenance polish: SoftBurstEmblem About logo mark & SelectableText in DiagnosticPreviewSheet.
-    cx.update_window(window, |_, window, cx| {
-        settings_view.update(cx, |v, cx| {
-            v.select_category(SettingsCategory::Maintenance, cx);
-        });
-        let _ = window.draw(cx);
-        assert!(
-            gpui_base::test_support::find(
-                window,
-                &[],
-                &ElementId::from("settings-about-logo-mark")
-            )
-            .is_some(),
-            "About card SoftBurstEmblem + VerveLogoMark must render"
-        );
+    let diag_sheet = cx
+        .update_window(window, |_, window, cx| {
+            settings_view.update(cx, |v, cx| {
+                v.select_category(SettingsCategory::Maintenance, cx);
+            });
+            let _ = window.draw(cx);
+            assert!(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("settings-about-logo-mark")
+                )
+                .is_some(),
+                "About card SoftBurstEmblem + VerveLogoMark must render"
+            );
 
-        settings_view.update(cx, |v, cx| v.open_diagnostic_preview_sheet(window, cx));
-        let _ = window.draw(cx);
-        assert!(sheet_host.read(cx).is_open(cx));
-    })
-    .unwrap();
+            let sheet =
+                settings_view.update(cx, |v, cx| v.open_diagnostic_preview_sheet(window, cx));
+            let _ = window.draw(cx);
+            assert!(sheet_host.read(cx).is_open(cx));
+            sheet
+        })
+        .unwrap();
 
     wait_until(
         cx,
         Duration::from_secs(5),
-        "diagnostic preview loaded and rendered SelectableText",
+        "diagnostic preview loaded and rendered SelectableText and connection quality self-check",
         |cx| {
             cx.update_window(window, |_, window, cx| {
                 let _ = window.draw(cx);
@@ -2410,12 +2413,21 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
                 )
                 .is_some_and(|snap| {
                     snap.role() == Some(Role::Label)
-                        && snap.value().is_some_and(|v| !v.trim().is_empty())
+                        && snap.value().is_some_and(|v| {
+                            v.contains("Connection Quality Self-Check: 4/5 optimal")
+                        })
                 })
             })
             .unwrap_or(false)
         },
     );
+
+    let preview = cx.read(|cx| diag_sheet.read(cx).preview().cloned().unwrap());
+    assert_eq!(preview.connection_quality_checks.len(), 5);
+    assert!(preview.connection_quality_checks.iter().any(|c| {
+        c.id == verve_core::ConnectionQualityCheckId::TcpConcurrentDisabled
+            && c.severity == verve_core::ConnectionQualitySeverity::Warning
+    }));
 
     cx.update_window(window, |_, window, _| {
         window.remove_window();

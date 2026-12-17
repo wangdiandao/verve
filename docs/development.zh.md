@@ -91,7 +91,7 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 
 ## 锁定版本的 Mihomo 侧车
 
-Verve 在 [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json) 中统一锁定官方 `MetaCubeX/mihomo` 发布版本、各平台产物与 SHA-256 校验和。本地运行桌面端前，先拉取并校验同目录侧车到 `target/debug`：
+Verve 在 [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json) 中统一锁定官方 `MetaCubeX/mihomo` 发布版本、各平台产物（`x86_64` 平台采用 `amd64-v2` 构建，`aarch64` 平台采用 `arm64` 构建）与 SHA-256 校验和。本地运行桌面端前，先拉取并校验同目录侧车到 `target/debug`：
 
 ```powershell
 # Windows (PowerShell)

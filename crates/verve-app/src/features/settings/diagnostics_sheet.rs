@@ -13,7 +13,7 @@ use gpui_material::{
     Button, ControlSize, Scrollbar, SelectableText, SelectableTextGroup, SemanticTone, Text,
 };
 use gpui_material_symbols::Symbol;
-use verve_core::DiagnosticPreview;
+use verve_core::{ConnectionQualityCheckId, ConnectionQualitySeverity, DiagnosticPreview};
 use verve_ui_kit::{
     EditorialHeader, EmptyCanvas, ModeButtonGroup, ModeOption, MorphLoader, SegmentedGroup,
     SegmentedRow, SheetBody, SheetFooter, ThemeTokens, TonalPill, TonalPillTone, mono_font_family,
@@ -325,6 +325,152 @@ impl Render for DiagnosticPreviewSheet {
         } else if let Some(preview) = self.preview.as_ref() {
             match self.active_section {
                 DiagnosticSection::Summary => {
+                    let optimal_count = preview
+                        .connection_quality_checks
+                        .iter()
+                        .filter(|check| check.severity == ConnectionQualitySeverity::Ok)
+                        .count();
+                    let quality_group = SegmentedGroup::new().rows(
+                        preview.connection_quality_checks.iter().map(|check| {
+                            let (title, hint) = match check.id {
+                                ConnectionQualityCheckId::DualTakeover => (
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.dual_takeover.title"
+                                    )
+                                    .into_owned(),
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.dual_takeover.hint"
+                                    )
+                                    .into_owned(),
+                                ),
+                                ConnectionQualityCheckId::TunStackOrStrictRoute => (
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.tun_stack_or_strict_route.title"
+                                    )
+                                    .into_owned(),
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.tun_stack_or_strict_route.hint"
+                                    )
+                                    .into_owned(),
+                                ),
+                                ConnectionQualityCheckId::AutoCloseDisabled => (
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.auto_close_disabled.title"
+                                    )
+                                    .into_owned(),
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.auto_close_disabled.hint"
+                                    )
+                                    .into_owned(),
+                                ),
+                                ConnectionQualityCheckId::TcpConcurrentDisabled => (
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.tcp_concurrent_disabled.title"
+                                    )
+                                    .into_owned(),
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.tcp_concurrent_disabled.hint"
+                                    )
+                                    .into_owned(),
+                                ),
+                                ConnectionQualityCheckId::DnsHeavyFallback => (
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.dns_heavy_fallback.title"
+                                    )
+                                    .into_owned(),
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_checks.dns_heavy_fallback.hint"
+                                    )
+                                    .into_owned(),
+                                ),
+                            };
+                            let (status_label, status_tone) = match check.severity {
+                                ConnectionQualitySeverity::Ok => (
+                                    rust_i18n::t!("settings.maintenance.diagnostics.quality_ok")
+                                        .into_owned(),
+                                    TonalPillTone::Success,
+                                ),
+                                ConnectionQualitySeverity::Warning => (
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_warning"
+                                    )
+                                    .into_owned(),
+                                    TonalPillTone::Warning,
+                                ),
+                            };
+                            let mut row_content = div()
+                                .id(SharedString::from(format!(
+                                    "diagnostics-quality-check-{}",
+                                    check.id.as_str()
+                                )))
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    Text::body_medium(title)
+                                                        .emphasized(true)
+                                                        .color(ColorRole::OnSurface),
+                                                )
+                                                .child(
+                                                    TonalPill::new(status_label)
+                                                        .tone(status_tone)
+                                                        .leading_dot(true),
+                                                ),
+                                        )
+                                        .child(
+                                            div().font_family(mono_font.clone()).child(
+                                                Text::body_small(check.detail.clone())
+                                                    .color(ColorRole::OnSurfaceVariant),
+                                            ),
+                                        ),
+                                );
+                            if check.severity == ConnectionQualitySeverity::Warning {
+                                row_content = row_content.child(
+                                    Text::body_small(hint).color(ColorRole::OnSurfaceVariant),
+                                );
+                            }
+                            SegmentedRow::new().padding_y(px(12.0)).child(row_content)
+                        }),
+                    );
+
+                    let quality_section = div()
+                        .id("diagnostics-quality-check-section")
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div().px(px(4.0)).child(
+                                EditorialHeader::new(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.diagnostics.quality_title",
+                                        optimal = optimal_count,
+                                        total = preview.connection_quality_checks.len()
+                                    )
+                                    .into_owned(),
+                                )
+                                .section(),
+                            ),
+                        )
+                        .child(quality_group);
+
                     let iface_group = if preview.network_interfaces.is_empty() {
                         SegmentedGroup::new().row(
                             SegmentedRow::new()
@@ -451,6 +597,7 @@ impl Render for DiagnosticPreviewSheet {
                             self.selection_group.clone(),
                             0,
                         ))
+                        .child(quality_section)
                         .child(iface_section)
                         .child(Self::render_code_block(
                             "diagnostics-preview-system-info",

@@ -1905,3 +1905,54 @@ rules:
         })
     );
 }
+
+#[test]
+fn normalize_stage_wraps_scalar_hysteria_alpn_into_list() {
+    let raw_profile = r#"
+proxies:
+  - name: hy-legacy
+    type: hysteria
+    server: 1.1.1.1
+    port: 443
+    alpn: h3
+  - name: hy-array
+    type: hysteria
+    server: 2.2.2.2
+    port: 443
+    alpn:
+      - h3
+  - name: vless-node
+    type: vless
+    server: 3.3.3.3
+    port: 443
+    alpn: h2
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - hy-legacy
+      - hy-array
+      - vless-node
+rules:
+  - MATCH,Proxy
+"#;
+    let compiled = CompilerPipeline::default()
+        .compile_to_yaml(raw_profile, &base_context())
+        .expect("hysteria scalar alpn must normalize cleanly");
+    let proxies = compiled.document["proxies"]
+        .as_array()
+        .expect("proxies array");
+    assert_eq!(proxies[0]["alpn"], json!(["h3"]));
+    assert_eq!(proxies[1]["alpn"], json!(["h3"]));
+    assert_eq!(proxies[2]["alpn"], json!("h2"));
+    assert!(
+        compiled.logs.iter().any(|log| {
+            log.stage == "normalize"
+                && log.level == verve_compiler::StageLogLevel::Warning
+                && log.message.contains("hy-legacy")
+                && log.message.contains("alpn")
+        }),
+        "expected normalize warning for hy-legacy scalar alpn: {:?}",
+        compiled.logs
+    );
+}
