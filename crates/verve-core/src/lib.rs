@@ -29,7 +29,10 @@ pub use coordinator::{
     AppCoordinator, CoordinatorConfig, CoordinatorHandle, DEFAULT_SHUTDOWN_TIMEOUT,
     MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
 };
-pub use diagnostics::{DiagnosticPreview, format_logs_text, sanitize_log_text};
+pub use diagnostics::{
+    ConnectionQualityCheck, ConnectionQualityCheckId, ConnectionQualitySeverity, DiagnosticPreview,
+    evaluate_connection_quality_checks, format_logs_text, sanitize_log_text,
+};
 pub use dynamic_kernel::DynamicMihomoKernel;
 pub use error::{CoreError, TUN_UNAVAILABLE_PREFIX, TunUnavailableReason};
 pub use exit_ip::{

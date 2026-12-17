@@ -6,6 +6,8 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Core & Kernel
 
+- Upgraded pinned `x86_64` bundled Mihomo sidecar binaries (`windows-x86_64`, `macos-x86_64`, `linux-x86_64`) in `scripts/mihomo-sidecar.json` from `amd64-compatible` (`GOAMD64=v1`) to `amd64-v2` (`v1.19.35`) with verified SHA-256 digests, enabling SSE4.2/POPCNT/AES-NI acceleration matching Clash Verge Rev.
+- Added automated Connection Quality Self-Check evaluation (`ConnectionQualityCheck` / `ConnectionQualityCheckId` / `ConnectionQualitySeverity`) to `DiagnosticPreview` and `system-info.json` inside exported diagnostic bundles, inspecting dual TUN + System Proxy takeover, TUN stack/`strict-route`, `auto_close_connections`, `tcp_concurrent`, and heavy DNS `respect-rules` + `fallback` combinations.
 - Aligned default latency probe settings with Clash Verge Rev (`DEFAULT_DELAY_TEST_URL = "http://cp.cloudflare.com/generate_204"` and `DEFAULT_DELAY_TEST_TIMEOUT_MS = 10_000`) and updated all-groups latency testing (`DelayScope::AllGroups`) to also invoke Mihomo's `GET /group/{group}/delay` on automatic groups (`URLTest`, `Fallback`, `Smart`) so automatic group selections refresh immediately on Test All.
 - Added first-class Mihomo `tcp-concurrent` support (`SyncableConfig::tcp_concurrent`, defaulting to `true`, injected by `RuntimeInjectionStage`, and hot-patched via `PATCH /configs` without kernel reloads) and updated `auto_close_connections` default to `true` (matching Clash Verge Rev while preserving group-scoped connection closing).
 - Added full support for Mihomo's `mips` TUN network stack (`verve-config`, `verve-compiler`, multi-client migration import, `verve-editor` completions, Overview badge, and Settings) and aligned safe defaults (`tun.stack = "mips"`, `tun.strict_route = false`, `auto_disable_sysproxy_on_tun = true`) to match Mihomo/Clash Verge Rev and prevent accidental TUN + System Proxy double-proxying.
@@ -18,12 +20,14 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Compiler & Overrides
 
+- Normalized legacy scalar string `alpn` fields on `type: hysteria` proxies into single-element arrays (`[alpn]`) during `NormalizeStage` with a warning `StageLog`, preventing subscription preflight failures on older Hysteria configs.
 - Upgraded TUN DNS fallback and curated DNS overrides for lower resolution latency and safer profile compatibility:
   - Switched fallback nameservers to IP-based DoT (`tls://223.5.5.5:853`) + `https://doh.pub/dns-query` and bootstrap `default-nameserver` to `["system", "223.5.5.5", "119.29.29.29"]`, and populated `use-hosts: true`, `use-system-hosts: true`, and `ipv6-timeout: 100` (when IPv6 is enabled) if absent.
   - Added explicit `DnsConfig::respect_rules` (default `false`), changed default curated `fallback` to empty (avoiding forced proxy-RTT lookups unless opted in), and changed curated form mode in `RuntimeInjectionStage::apply_dns_override` from full replacement to deep merging into the profile's existing `dns` mapping so provider-supplied `prefer-h3`, `cache-algorithm`, `proxy-server-nameserver`, `proxy-server-nameserver-policy`, and `nameserver-policy` entries are preserved.
 
 ### UI & UX
 
+- Added a **Connection Quality Self-Check** section inside Settings → Maintenance → Sanitized Diagnostic Preview showing pass/attention status pills and actionable hints for each connection tuning check.
 - Added a **Reset to Default** action beside Apply in the Settings → Kernel latency probe form to restore the default test URL (`http://cp.cloudflare.com/generate_204`) and timeout (`10000` ms) in one click, and updated latency placeholders accordingly.
 - Added a **Respect Routing Rules (`respect-rules`)** switch to the Settings → Kernel curated DNS override form, updated DNS placeholders to the new low-latency defaults, and added an informational banner when the active profile defines provider DNS policies while DNS override is enabled.
 - Added a **TCP Concurrent** (`tcp-concurrent`) toggle to Settings → Kernel behavior card.

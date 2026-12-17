@@ -1220,10 +1220,11 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
         |cx| cx.read(|cx| diag_sheet.read(cx).preview().is_some()) && diag_zip.exists(),
     );
 
-    // Verify secret is redacted in preview!
+    // Verify secret is redacted in preview and connection quality checks are populated!
     let preview = cx.read(|cx| diag_sheet.read(cx).preview().cloned().unwrap());
     assert!(preview.redacted_settings_toml.contains("<REDACTED>"));
     assert!(!preview.summary_text.is_empty());
+    assert_eq!(preview.connection_quality_checks.len(), 5);
 
     // Render every section tab inside DiagnosticPreviewSheet cleanly
     for sec in [

@@ -48,6 +48,8 @@ const SIMPLE_RULE_TYPES: [&str; 24] = [
 ///
 /// - removes malformed non-object `proxies` / `proxy-groups` and deduplicates names or names
 ///   colliding with built-in outbounds (`DIRECT`, `REJECT`, etc.);
+/// - normalizes legacy scalar string `alpn` fields on `type: hysteria` proxies into single-element
+///   arrays (`[alpn]`) for Mihomo compatibility;
 /// - removes `proxy-groups[].proxies` members naming proxies or groups that do not exist,
 ///   breaks multi-hop proxy-group cycles, and removes `use` entries naming missing
 ///   `proxy-providers`;
@@ -84,6 +86,7 @@ impl CompilerStage for NormalizeStage {
         let mut warnings = Vec::new();
         fix_bind_address(root_map, &mut warnings);
         clean_proxies_and_groups_definitions(root_map, &mut warnings);
+        normalize_hysteria_alpn(root_map, &mut warnings);
         clean_groups(root_map, &mut warnings);
         clean_dialer_proxies(root_map, &mut warnings);
         clean_rules(root_map, &mut warnings);
@@ -244,6 +247,49 @@ fn clean_proxies_and_groups_definitions(
                 summarize(&duplicates)
             ));
         }
+    }
+}
+
+/// Normalizes legacy scalar string `alpn` values on `type: hysteria` proxies into single-element
+/// arrays (`["h3"]`) so Mihomo preflight does not reject older Hysteria subscriptions.
+fn normalize_hysteria_alpn(root_map: &mut Map<String, Value>, warnings: &mut Vec<String>) {
+    let Some(Value::Array(proxies)) = root_map.get_mut("proxies") else {
+        return;
+    };
+    let mut normalized = Vec::new();
+    for proxy in proxies.iter_mut() {
+        let Some(obj) = proxy.as_object_mut() else {
+            continue;
+        };
+        let is_hysteria = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("hysteria"));
+        if !is_hysteria {
+            continue;
+        }
+        let Some(alpn_str) = obj.get("alpn").and_then(Value::as_str) else {
+            continue;
+        };
+        let trimmed = alpn_str.trim();
+        let replacement = if trimmed.is_empty() {
+            Value::Array(Vec::new())
+        } else {
+            Value::Array(vec![Value::String(trimmed.to_owned())])
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed")
+            .to_owned();
+        obj.insert("alpn".into(), replacement);
+        normalized.push(name);
+    }
+    if !normalized.is_empty() {
+        warnings.push(format!(
+            "normalized scalar `alpn` to a list on hysteria proxy/proxies: {}",
+            summarize(&normalized)
+        ));
     }
 }
 

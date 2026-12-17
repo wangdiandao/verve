@@ -1033,6 +1033,25 @@ settings:
       iface_down: "未启用"
       iface_loopback: "回环"
       iface_nic: "网卡"
+      quality_title: "连接质量自检（%{optimal}/%{total}）"
+      quality_ok: "正常"
+      quality_warning: "建议优化"
+      quality_checks:
+        dual_takeover:
+          title: "单一流量接管模式"
+          hint: "TUN 与系统代理同时启用，建议在开启 TUN 时关闭系统代理以避免双重代理与额外延迟。"
+        tun_stack_or_strict_route:
+          title: "TUN 协议栈与路由"
+          hint: "推荐使用 mips 协议栈并关闭严格路由（Strict Route），以降低转发开销并避免局域网兼容问题。"
+        auto_close_disabled:
+          title: "切换节点自动断开旧连接"
+          hint: "建议在内核设置中开启「切换节点时自动断开旧连接」，避免旧连接残留拖慢体感切换。"
+        tcp_concurrent_disabled:
+          title: "TCP 并发连接（Happy Eyeballs）"
+          hint: "建议在内核设置中开启「TCP 并发连接」，并行拨号多 IP 以缩短建连首包延迟。"
+        dns_heavy_fallback:
+          title: "低延迟 DNS 解析路径"
+          hint: "当前 DNS 覆写同时开启了「遵循分流规则」与 Fallback 上游，常规解析可能产生额外代理 RTT。"
       empty_section: "此项暂无内容"
       copied_toast: "已复制当前诊断内容到剪贴板"
       export_success_toast: "已导出脱敏诊断包至 %{path}"

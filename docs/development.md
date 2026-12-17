@@ -91,7 +91,7 @@ When working across parallel Git worktrees, point `CARGO_TARGET_DIR` to the main
 
 ## Pinned Mihomo sidecar
 
-Verve pins official `MetaCubeX/mihomo` release assets and SHA-256 checksums in [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json). Fetch and verify the sibling sidecar into `target/debug` before local desktop runs:
+Verve pins official `MetaCubeX/mihomo` release assets (`amd64-v2` builds for `x86_64` targets and `arm64` builds for `aarch64` targets) and SHA-256 checksums in [`scripts/mihomo-sidecar.json`](../scripts/mihomo-sidecar.json). Fetch and verify the sibling sidecar into `target/debug` before local desktop runs:
 
 ```powershell
 # Windows (PowerShell)

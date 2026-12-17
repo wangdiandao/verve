@@ -1033,6 +1033,25 @@ settings:
       iface_down: "DOWN"
       iface_loopback: "Loopback"
       iface_nic: "NIC"
+      quality_title: "Connection Quality Self-Check (%{optimal}/%{total})"
+      quality_ok: "Optimal"
+      quality_warning: "Attention"
+      quality_checks:
+        dual_takeover:
+          title: "Single Traffic Takeover"
+          hint: "Both TUN and System Proxy are enabled. Disable System Proxy while using TUN to avoid double proxying."
+        tun_stack_or_strict_route:
+          title: "TUN Stack & Routing"
+          hint: "Prefer the mips stack with Strict Route disabled for lower latency and better LAN/multicast compatibility."
+        auto_close_disabled:
+          title: "Auto-Close Connections on Switch"
+          hint: "Enable Auto-Close Connections in Kernel settings so switching nodes does not leave stale sessions alive."
+        tcp_concurrent_disabled:
+          title: "TCP Concurrent (Happy Eyeballs)"
+          hint: "Enable TCP Concurrent in Kernel settings to race parallel IP handshakes for faster connection establishment."
+        dns_heavy_fallback:
+          title: "Low-Latency DNS Resolution"
+          hint: "DNS override has both Respect Rules and Fallback enabled, adding proxy RTT to regular lookups."
       empty_section: "No data available for this section"
       copied_toast: "Copied diagnostic section to clipboard"
       export_success_toast: "Exported diagnostic bundle to %{path}"

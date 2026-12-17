@@ -24,11 +24,169 @@ const MAX_DISK_LOG_TAIL_LINES: usize = 300;
 /// Maximum raw byte budget read from the tail of the newest rotated log file on disk.
 const MAX_DISK_LOG_TAIL_BYTES: usize = 256 * 1024;
 
+/// Severity of an automated connection-quality diagnostic check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionQualitySeverity {
+    /// Setting matches recommended low-latency and stability defaults.
+    Ok,
+    /// Setting may increase latency, handshakes, or connection instability.
+    Warning,
+}
+
+/// Stable identifier for a built-in connection quality self-check item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionQualityCheckId {
+    /// TUN mode and OS System Proxy are enabled simultaneously (double proxying).
+    DualTakeover,
+    /// TUN mode is enabled with a non-`mips` stack or `strict-route: true`.
+    TunStackOrStrictRoute,
+    /// `auto_close_connections` is disabled (stale sessions may linger after proxy switch).
+    AutoCloseDisabled,
+    /// `tcp-concurrent` is disabled (Happy Eyeballs parallel TCP dialing is off).
+    TcpConcurrentDisabled,
+    /// DNS override is enabled with both `respect-rules: true` and non-empty `fallback`.
+    DnsHeavyFallback,
+}
+
+impl ConnectionQualityCheckId {
+    /// Returns the stable `snake_case` identifier for UI keys and diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DualTakeover => "dual_takeover",
+            Self::TunStackOrStrictRoute => "tun_stack_or_strict_route",
+            Self::AutoCloseDisabled => "auto_close_disabled",
+            Self::TcpConcurrentDisabled => "tcp_concurrent_disabled",
+            Self::DnsHeavyFallback => "dns_heavy_fallback",
+        }
+    }
+}
+
+/// Result of a single connection quality self-check evaluated during diagnostic preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionQualityCheck {
+    /// Stable check identifier for UI localization and telemetry.
+    pub id: ConnectionQualityCheckId,
+    /// Whether the check passed (`Ok`) or flagged a tuning opportunity (`Warning`).
+    pub severity: ConnectionQualitySeverity,
+    /// Compact sanitized diagnostic detail string.
+    pub detail: String,
+}
+
+/// Evaluates Verve's built-in connection quality self-checks against active runtime & config state.
+#[must_use]
+pub fn evaluate_connection_quality_checks(
+    syncable: &SyncableConfig,
+    system_proxy_enabled: bool,
+    tun_enabled: bool,
+) -> Vec<ConnectionQualityCheck> {
+    let dual_takeover = if tun_enabled && system_proxy_enabled {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::DualTakeover,
+            severity: ConnectionQualitySeverity::Warning,
+            detail: "tun=true, system_proxy=true".into(),
+        }
+    } else {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::DualTakeover,
+            severity: ConnectionQualitySeverity::Ok,
+            detail: format!("tun={tun_enabled}, system_proxy={system_proxy_enabled}"),
+        }
+    };
+
+    let tun_stack_check =
+        if tun_enabled && (syncable.tun.stack != "mips" || syncable.tun.strict_route) {
+            ConnectionQualityCheck {
+                id: ConnectionQualityCheckId::TunStackOrStrictRoute,
+                severity: ConnectionQualitySeverity::Warning,
+                detail: format!(
+                    "stack={}, strict_route={}",
+                    syncable.tun.stack, syncable.tun.strict_route
+                ),
+            }
+        } else {
+            ConnectionQualityCheck {
+                id: ConnectionQualityCheckId::TunStackOrStrictRoute,
+                severity: ConnectionQualitySeverity::Ok,
+                detail: format!(
+                    "tun={tun_enabled}, stack={}, strict_route={}",
+                    syncable.tun.stack, syncable.tun.strict_route
+                ),
+            }
+        };
+
+    let auto_close = if syncable.auto_close_connections {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::AutoCloseDisabled,
+            severity: ConnectionQualitySeverity::Ok,
+            detail: "auto_close_connections=true".into(),
+        }
+    } else {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::AutoCloseDisabled,
+            severity: ConnectionQualitySeverity::Warning,
+            detail: "auto_close_connections=false".into(),
+        }
+    };
+
+    let tcp_concurrent = if syncable.tcp_concurrent {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::TcpConcurrentDisabled,
+            severity: ConnectionQualitySeverity::Ok,
+            detail: "tcp_concurrent=true".into(),
+        }
+    } else {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::TcpConcurrentDisabled,
+            severity: ConnectionQualitySeverity::Warning,
+            detail: "tcp_concurrent=false".into(),
+        }
+    };
+
+    let dns_heavy = if syncable.dns.enabled
+        && syncable.dns.respect_rules
+        && !syncable.dns.fallback.is_empty()
+    {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::DnsHeavyFallback,
+            severity: ConnectionQualitySeverity::Warning,
+            detail: format!(
+                "dns_override=true, respect_rules=true, fallback_count={}",
+                syncable.dns.fallback.len()
+            ),
+        }
+    } else {
+        ConnectionQualityCheck {
+            id: ConnectionQualityCheckId::DnsHeavyFallback,
+            severity: ConnectionQualitySeverity::Ok,
+            detail: format!(
+                "dns_override={}, respect_rules={}, fallback_count={}",
+                syncable.dns.enabled,
+                syncable.dns.respect_rules,
+                syncable.dns.fallback.len()
+            ),
+        }
+    };
+
+    vec![
+        dual_takeover,
+        tun_stack_check,
+        auto_close,
+        tcp_concurrent,
+        dns_heavy,
+    ]
+}
+
 /// Sanitized diagnostic snapshot suitable for in-app preview and `.zip` bundle export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticPreview {
     /// Concise human-readable summary header (version, OS/arch, runtime status, counts).
     pub summary_text: String,
+    /// Automated connection quality self-check results evaluated from runtime and syncable config.
+    #[serde(default)]
+    pub connection_quality_checks: Vec<ConnectionQualityCheck>,
     /// Pretty-printed JSON of sanitized system, runtime, and network interface metadata.
     pub system_info_json: String,
     /// Sanitized local network interface summaries collected from `verve-sys`.
@@ -73,6 +231,7 @@ struct SystemInfoDocument {
     generated_at_unix_secs: i64,
     runtime: RuntimeDiagnosticInfo,
     counts: CountsDiagnosticInfo,
+    connection_quality_checks: Vec<ConnectionQualityCheck>,
     network_interfaces: Vec<NetworkInterfaceSummary>,
 }
 
@@ -129,6 +288,16 @@ pub(crate) fn build_diagnostic_preview(
     let recent_logs_tail =
         build_sanitized_logs_tail(&input.logs, &input.logs_dir, &literal_secrets);
 
+    let connection_quality_checks = evaluate_connection_quality_checks(
+        &input.syncable,
+        input.system_proxy_enabled,
+        input.tun_enabled,
+    );
+    let optimal_checks = connection_quality_checks
+        .iter()
+        .filter(|check| check.severity == ConnectionQualitySeverity::Ok)
+        .count();
+
     let generated_at_unix_secs = now_unix_secs();
     let doc = SystemInfoDocument {
         app_version: env!("CARGO_PKG_VERSION"),
@@ -154,6 +323,7 @@ pub(crate) fn build_diagnostic_preview(
             rules: input.rules_count,
             in_memory_logs: input.logs.len(),
         },
+        connection_quality_checks: connection_quality_checks.clone(),
         network_interfaces: network_interfaces.clone(),
     };
 
@@ -162,7 +332,7 @@ pub(crate) fn build_diagnostic_preview(
     })?;
 
     let summary_text = format!(
-        "Verve {} ({}/{})\nKernel: {} ({})\nMode: {:?} | Mixed Port: {} | System Proxy: {} | TUN: {}\nProfiles: {} | Active Connections: {} | Closed History: {} | Rules: {} | Interfaces: {}",
+        "Verve {} ({}/{})\nKernel: {} ({})\nMode: {:?} | Mixed Port: {} | System Proxy: {} | TUN: {}\nProfiles: {} | Active Connections: {} | Closed History: {} | Rules: {} | Interfaces: {}\nConnection Quality Self-Check: {}/{} optimal",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -181,10 +351,13 @@ pub(crate) fn build_diagnostic_preview(
         input.closed_connections_count,
         input.rules_count,
         network_interfaces.len(),
+        optimal_checks,
+        connection_quality_checks.len(),
     );
 
     Ok(DiagnosticPreview {
         summary_text,
+        connection_quality_checks,
         system_info_json,
         network_interfaces,
         redacted_settings_toml,
@@ -957,6 +1130,7 @@ proxies:
         let zip_path = dir.path().join("diag.zip");
         let preview = DiagnosticPreview {
             summary_text: "{}".into(),
+            connection_quality_checks: Vec::new(),
             system_info_json: "{}".into(),
             network_interfaces: Vec::new(),
             redacted_settings_toml: String::new(),
@@ -983,5 +1157,44 @@ proxies:
         std::io::Read::read_to_string(&mut crash_entry, &mut crash_body).unwrap();
         assert!(crash_body.contains("PANIC at main.rs:10"));
         assert!(!crash_body.contains("CrashSecret123"));
+    }
+
+    #[test]
+    fn connection_quality_checks_flag_suboptimal_configs_and_pass_defaults() {
+        let defaults = SyncableConfig::default();
+        let ok_checks = evaluate_connection_quality_checks(&defaults, true, false);
+        assert_eq!(ok_checks.len(), 5);
+        assert!(
+            ok_checks
+                .iter()
+                .all(|c| c.severity == ConnectionQualitySeverity::Ok),
+            "default config with system proxy only must pass all 5 quality checks: {ok_checks:?}"
+        );
+
+        let tun_ok = evaluate_connection_quality_checks(&defaults, false, true);
+        assert!(
+            tun_ok
+                .iter()
+                .all(|c| c.severity == ConnectionQualitySeverity::Ok),
+            "default mips TUN config without system proxy must pass all 5 quality checks"
+        );
+
+        let mut degraded = SyncableConfig::default();
+        degraded.tun.stack = "gvisor".into();
+        degraded.tun.strict_route = true;
+        degraded.auto_close_connections = false;
+        degraded.tcp_concurrent = false;
+        degraded.dns.enabled = true;
+        degraded.dns.respect_rules = true;
+        degraded.dns.fallback = vec!["tls://8.8.4.4:853".into()];
+
+        let warnings = evaluate_connection_quality_checks(&degraded, true, true);
+        assert_eq!(warnings.len(), 5);
+        assert!(
+            warnings
+                .iter()
+                .all(|c| c.severity == ConnectionQualitySeverity::Warning),
+            "all 5 checks must emit Warning when every suboptimal toggle is active: {warnings:?}"
+        );
     }
 }
