@@ -86,6 +86,268 @@ pub(crate) fn collect() -> Vec<NetworkInterfaceSummary> {
     query_adapters_addresses(flags, parse_adapter_list).unwrap_or_default()
 }
 
+/// Primary physical IPv4 outbound route identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrimaryIpv4Route {
+    pub(crate) luid: u64,
+    pub(crate) local_ip: Ipv4Addr,
+    pub(crate) gateway: Ipv4Addr,
+}
+
+/// Primary physical IPv6 outbound route identity.
+///
+/// Tracks the `/64` network prefix rather than the full 128-bit address so RFC 4941 temporary
+/// privacy address rotations do not trigger false network-change events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrimaryIpv6Route {
+    pub(crate) luid: u64,
+    pub(crate) prefix_64: [u8; 8],
+    pub(crate) gateway: Ipv6Addr,
+}
+
+/// Snapshot of the primary active physical outbound route (lowest-metric up, non-loopback,
+/// non-TUN, non-virtual adapter carrying a default gateway).
+///
+/// Used by `power_net` to distinguish genuine primary outbound network switches (Wi-Fi SSID/subnet
+/// change, Ethernet plug/unplug, reconnect after offline) from benign OS interface churn (DHCP
+/// lease renewal, IPv6 RFC 4941 temporary privacy address rotation, virtual adapter updates).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PrimaryOutboundFingerprint {
+    /// Primary physical IPv4 outbound route, if any.
+    pub(crate) ipv4: Option<PrimaryIpv4Route>,
+    /// Primary physical IPv6 outbound route, if any.
+    pub(crate) ipv6: Option<PrimaryIpv6Route>,
+}
+
+impl PrimaryOutboundFingerprint {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ipv4.is_none() && self.ipv6.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrimaryOutboundFingerprintCandidate {
+    luid: u64,
+    ipv4_metric: u32,
+    ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
+    ipv6_metric: u32,
+    ipv6: Option<([u8; 8], Ipv6Addr)>,
+}
+
+/// Returns `true` when `name` or `description` identifies a virtual/auxiliary adapter (Hyper-V,
+/// WSL, Docker, VMware, VirtualBox, Bluetooth PAN, Teredo/ISATAP/6to4, Wi-Fi Direct, etc.) that
+/// should not trigger primary outbound network-change recovery.
+pub(crate) fn is_virtual_auxiliary_adapter(name: &str, description: &str) -> bool {
+    const SUBSTRINGS: [&str; 15] = [
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "docker",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "bluetooth",
+        "npcap",
+        "loopback",
+        "teredo",
+        "isatap",
+        "6to4",
+        "wi-fi direct",
+        "kernel debug",
+    ];
+    for text in [name, description] {
+        let lower = text.to_ascii_lowercase();
+        if SUBSTRINGS.iter().any(|needle| lower.contains(needle)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn discover_primary_outbound_fingerprint() -> PrimaryOutboundFingerprint {
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+    query_adapters_addresses(flags, parse_primary_outbound_fingerprint_candidates)
+        .map(select_primary_outbound_fingerprint)
+        .unwrap_or_default()
+}
+
+fn select_primary_outbound_fingerprint(
+    candidates: impl IntoIterator<Item = PrimaryOutboundFingerprintCandidate>,
+) -> PrimaryOutboundFingerprint {
+    let mut best_v4: Option<(u32, PrimaryIpv4Route)> = None;
+    let mut best_v6: Option<(u32, PrimaryIpv6Route)> = None;
+
+    for candidate in candidates {
+        if let Some((local_ip, gateway)) = candidate.ipv4
+            && is_usable_physical_ipv4(local_ip)
+            && best_v4.is_none_or(|(metric, _)| candidate.ipv4_metric < metric)
+        {
+            best_v4 = Some((
+                candidate.ipv4_metric,
+                PrimaryIpv4Route {
+                    luid: candidate.luid,
+                    local_ip,
+                    gateway,
+                },
+            ));
+        }
+        if let Some((prefix_64, gateway)) = candidate.ipv6
+            && best_v6.is_none_or(|(metric, _)| candidate.ipv6_metric < metric)
+        {
+            best_v6 = Some((
+                candidate.ipv6_metric,
+                PrimaryIpv6Route {
+                    luid: candidate.luid,
+                    prefix_64,
+                    gateway,
+                },
+            ));
+        }
+    }
+
+    PrimaryOutboundFingerprint {
+        ipv4: best_v4.map(|(_, entry)| entry),
+        ipv6: best_v6.map(|(_, entry)| entry),
+    }
+}
+
+fn parse_primary_outbound_fingerprint_candidates(
+    head: *const IP_ADAPTER_ADDRESSES_LH,
+) -> Vec<PrimaryOutboundFingerprintCandidate> {
+    let mut candidates = Vec::new();
+    let mut current = head;
+
+    while !current.is_null() {
+        // SAFETY: `current` points to a valid IP_ADAPTER_ADDRESSES_LH node owned by `storage`.
+        let adapter = unsafe { &*current };
+
+        let is_up = adapter.OperStatus == IfOperStatusUp;
+        let is_loopback = adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+        let name = sanitize_label(&wide_ptr_to_string(adapter.FriendlyName));
+        let description = sanitize_label(&wide_ptr_to_string(adapter.Description));
+        let is_tunnel_type =
+            adapter.IfType == IF_TYPE_TUNNEL || adapter.IfType == IF_TYPE_PROP_VIRTUAL;
+        let is_tun_like =
+            !is_loopback && is_tun_like_interface(is_tunnel_type, &name, &description);
+        let is_virtual = is_virtual_auxiliary_adapter(&name, &description);
+
+        if is_up && !is_loopback && !is_tun_like && !is_virtual {
+            let mut v4_gw: Option<Ipv4Addr> = None;
+            let mut v6_gw: Option<Ipv6Addr> = None;
+            let mut gw = adapter.FirstGatewayAddress;
+            while !gw.is_null() {
+                // SAFETY: `gw` is a valid IP_ADAPTER_GATEWAY_ADDRESS_LH node within `storage`.
+                let addr = unsafe { &(*gw).Address };
+                if !addr.lpSockaddr.is_null() && addr.iSockaddrLength > 0 {
+                    let sockaddr_len = addr.iSockaddrLength as usize;
+                    // SAFETY: `lpSockaddr` is non-null with at least `iSockaddrLength` bytes.
+                    let family = unsafe { (*addr.lpSockaddr).sa_family };
+                    if v4_gw.is_none()
+                        && family == AF_INET
+                        && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN>()
+                    {
+                        // SAFETY: Family is AF_INET and buffer covers SOCKADDR_IN.
+                        let sin = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                        // SAFETY: Reading the 4-byte network-order representation of IN_ADDR.
+                        let octets = unsafe {
+                            let b = sin.sin_addr.S_un.S_un_b;
+                            [b.s_b1, b.s_b2, b.s_b3, b.s_b4]
+                        };
+                        let gw_ip = Ipv4Addr::from(octets);
+                        if !gw_ip.is_unspecified() {
+                            v4_gw = Some(gw_ip);
+                        }
+                    } else if v6_gw.is_none()
+                        && family == AF_INET6
+                        && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN6>()
+                    {
+                        // SAFETY: Family is AF_INET6 and buffer covers SOCKADDR_IN6.
+                        let sin6 = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN6>()) };
+                        // SAFETY: Reading the 16-byte network-order representation of IN6_ADDR.
+                        let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                        let gw_ip = Ipv6Addr::from(bytes);
+                        if !gw_ip.is_unspecified() {
+                            v6_gw = Some(gw_ip);
+                        }
+                    }
+                }
+                // SAFETY: Advances to the next gateway node in the linked list.
+                gw = unsafe { (*gw).Next };
+            }
+
+            if v4_gw.is_some() || v6_gw.is_some() {
+                let mut ipv4 = None;
+                let mut ipv6_prefix: Option<[u8; 8]> = None;
+                let mut unicast = adapter.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    // SAFETY: `unicast` is a valid IP_ADAPTER_UNICAST_ADDRESS_LH node within `storage`.
+                    let addr = unsafe { &(*unicast).Address };
+                    if !addr.lpSockaddr.is_null() && addr.iSockaddrLength > 0 {
+                        let sockaddr_len = addr.iSockaddrLength as usize;
+                        // SAFETY: `lpSockaddr` is non-null with at least `iSockaddrLength` bytes.
+                        let family = unsafe { (*addr.lpSockaddr).sa_family };
+                        if v4_gw.is_some()
+                            && ipv4.is_none()
+                            && family == AF_INET
+                            && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN>()
+                        {
+                            // SAFETY: Family is AF_INET and buffer covers SOCKADDR_IN.
+                            let sin = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN>()) };
+                            // SAFETY: Reading the 4-byte network-order representation of IN_ADDR.
+                            let octets = unsafe {
+                                let b = sin.sin_addr.S_un.S_un_b;
+                                [b.s_b1, b.s_b2, b.s_b3, b.s_b4]
+                            };
+                            let candidate_ip = Ipv4Addr::from(octets);
+                            if is_usable_physical_ipv4(candidate_ip) {
+                                ipv4 = Some(candidate_ip);
+                            }
+                        } else if v6_gw.is_some()
+                            && ipv6_prefix.is_none()
+                            && family == AF_INET6
+                            && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN6>()
+                        {
+                            // SAFETY: Family is AF_INET6 and buffer covers SOCKADDR_IN6.
+                            let sin6 = unsafe { &*(addr.lpSockaddr.cast::<SOCKADDR_IN6>()) };
+                            // SAFETY: Reading the 16-byte network-order representation of IN6_ADDR.
+                            let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                            let candidate_ip = Ipv6Addr::from(bytes);
+                            if is_usable_physical_ipv6(candidate_ip) {
+                                let mut prefix = [0u8; 8];
+                                prefix.copy_from_slice(&bytes[..8]);
+                                ipv6_prefix = Some(prefix);
+                            }
+                        }
+                    }
+                    // SAFETY: Advances to the next unicast address node in the linked list.
+                    unicast = unsafe { (*unicast).Next };
+                }
+
+                let v4_entry = ipv4.zip(v4_gw);
+                let v6_entry = ipv6_prefix.zip(v6_gw);
+                if v4_entry.is_some() || v6_entry.is_some() {
+                    // SAFETY: Reading the 64-bit `Value` view of `NET_LUID_LH`.
+                    let luid = unsafe { adapter.Luid.Value };
+                    candidates.push(PrimaryOutboundFingerprintCandidate {
+                        luid,
+                        ipv4_metric: adapter.Ipv4Metric,
+                        ipv4: v4_entry,
+                        ipv6_metric: adapter.Ipv6Metric,
+                        ipv6: v6_entry,
+                    });
+                }
+            }
+        }
+
+        current = adapter.Next;
+    }
+
+    candidates
+}
+
 pub(crate) fn discover_physical_outbound_addrs() -> PhysicalOutboundAddrs {
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
@@ -581,4 +843,87 @@ fn inspect_ipv6_tcp_table(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_primary_outbound_fingerprint_picks_lowest_metric_and_filters_unusable_ipv4() {
+        let selected = select_primary_outbound_fingerprint([
+            PrimaryOutboundFingerprintCandidate {
+                luid: 10,
+                ipv4_metric: 50,
+                ipv4: Some((
+                    Ipv4Addr::new(192, 168, 1, 20),
+                    Ipv4Addr::new(192, 168, 1, 1),
+                )),
+                ipv6_metric: 50,
+                ipv6: Some((
+                    [0x24, 0x0e, 0x03, 0xb7, 0x12, 0x34, 0x00, 0x01],
+                    "fe80::1".parse().unwrap(),
+                )),
+            },
+            PrimaryOutboundFingerprintCandidate {
+                luid: 20,
+                ipv4_metric: 5,
+                // Fake-IP must be rejected even with lower metric.
+                ipv4: Some((Ipv4Addr::new(198, 18, 0, 1), Ipv4Addr::new(198, 18, 0, 2))),
+                ipv6_metric: 5,
+                ipv6: None,
+            },
+            PrimaryOutboundFingerprintCandidate {
+                luid: 30,
+                ipv4_metric: 15,
+                ipv4: Some((Ipv4Addr::new(10, 0, 0, 5), Ipv4Addr::new(10, 0, 0, 1))),
+                ipv6_metric: 15,
+                ipv6: Some((
+                    [0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x01],
+                    "fe80::2".parse().unwrap(),
+                )),
+            },
+        ]);
+
+        assert_eq!(
+            selected.ipv4,
+            Some(PrimaryIpv4Route {
+                luid: 30,
+                local_ip: Ipv4Addr::new(10, 0, 0, 5),
+                gateway: Ipv4Addr::new(10, 0, 0, 1),
+            })
+        );
+        assert_eq!(
+            selected.ipv6,
+            Some(PrimaryIpv6Route {
+                luid: 30,
+                prefix_64: [0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x01],
+                gateway: "fe80::2".parse().unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn virtual_auxiliary_adapter_filter_matches_hypervisors_and_keeps_physical_nics() {
+        assert!(is_virtual_auxiliary_adapter(
+            "vEthernet (WSL)",
+            "Hyper-V Virtual Ethernet Adapter",
+        ));
+        assert!(is_virtual_auxiliary_adapter(
+            "DockerNAT",
+            "Hyper-V Virtual Ethernet Adapter",
+        ));
+        assert!(is_virtual_auxiliary_adapter(
+            "Bluetooth Network Connection",
+            "Bluetooth Device (Personal Area Network)",
+        ));
+        assert!(!is_virtual_auxiliary_adapter(
+            "Wi-Fi",
+            "Intel(R) Wi-Fi 6E AX211",
+        ));
+        assert!(!is_virtual_auxiliary_adapter(
+            "Ethernet",
+            "Realtek PCIe GbE Family Controller",
+        ));
+    }
 }
