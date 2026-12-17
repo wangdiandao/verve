@@ -126,7 +126,7 @@
 | **网络与接管**：特权服务模式安装 / 卸载 / 状态检查（Linux 含 `setcap` 引导） | **P0** | 清晰的状态卡与单步授权引导 |
 | **网络与接管**：混合端口（`mixed-port`）、允许局域网（`allow-lan`）、IPv6 | **P0** | 单一混合端口即可满足 99% 场景，**移除**独立 HTTP/SOCKS/Redir/TProxy 8 项端口矩阵 |
 | **内核与覆写**：统一延迟、TCP 并发连接（`tcp-concurrent`）、切节点自动断开旧连接、日志等级、GeoData 更新、运行配置预览、内核重启 | **P1** | 直接放在“内核与覆写”分类中（`tcp-concurrent` 与 `auto_close_connections` 默认开启，其中 `tcp-concurrent` 通过 `PATCH /configs` 热更新无感生效） |
-| **内核与覆写**：DNS 覆写（Fake-IP / Redir-Host、默认/代理/直连 Nameserver、Fallback、Hosts + 原始 YAML 切换） | **P1** | 收敛为精简常用项 + “直接编辑 DNS YAML”双模式，**移除** 20+ 零碎输入框堆叠 |
+| **内核与覆写**：DNS 覆写（Fake-IP / Redir-Host、`respect-rules`、默认/代理/直连 Nameserver、Fallback、Hosts + 原始 YAML 切换） | **P1** | 收敛为精简常用项（深度合并保留订阅 DNS 策略与性能调优，并在检测到订阅自带策略时展示提示横幅） + “直接编辑 DNS YAML”双模式，**移除** 20+ 零碎输入框堆叠 |
 | **内核与覆写**：外部控制（TCP 地址 / Secret / CORS） | **P2** | 默认走安全 Named Pipe / UDS，外部 TCP 控制默认关闭并收在高级折叠区 |
 | **数据与维护**：本地加密备份/恢复 + WebDAV 自动/手动备份与历史恢复 + 恢复默认设置 | **P1** | 基于 `verve-sync` 的简洁抽屉，仅备份同步域；恢复默认设置（含破坏性确认）置于数据与维护分组末尾 |
 | **数据与维护**：从其他 Clash/Mihomo 客户端导入（Clash Verge Rev、Clash Party / Mihomo Party、Sparkle、Clash Nyanpasu v1/v2、Clash Verge、FlClash、Clash for Windows、Clash Mi、GUI.for.Clash） | **P1** | 维护页右侧客户端下拉菜单（自动标记已检测到的客户端）打开只读扫描抽屉，支持目录及 FlClash / Clash Mi 的 `.zip` 备份，生成可勾选部分与兼容性提示；应用前先备份 Verve 数据，各部分独立成功或失败 |

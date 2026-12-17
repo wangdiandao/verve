@@ -2426,3 +2426,160 @@ fn settings_native_number_input_collapsible_dirty_bar_and_maintenance_polish(
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn settings_dns_curated_respect_rules_and_profile_policy_notice(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let auto_launch_backend = Arc::new(InMemoryAutoLaunchBackend::default());
+    let service_control = Arc::new(MockServiceControlBackend::default());
+    let service_ipc = Arc::new(MockServiceIpcClient::new(true));
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-dns-pr4"),
+                system_proxy_backend: Some(sysproxy_backend),
+                auto_launch_backend: Some(auto_launch_backend),
+                service_control_backend: Some(service_control),
+                service_ipc_client: Some(service_ipc),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    // Import and activate a profile carrying `dns.nameserver-policy`, then enable DNS override.
+    let profile_yaml = "mixed-port: 7890\ndns:\n  enable: true\n  nameserver-policy:\n    '+.corp.example': '10.0.0.53'\nproxies: []\n";
+    rt.block_on(async {
+        let bus = handle.bus();
+        let entry = bus
+            .import_local_profile("dns-policy", "DNS Policy Profile", profile_yaml, None)
+            .await
+            .expect("create profile");
+        bus.activate_profile(&entry.id)
+            .await
+            .expect("activate profile");
+        let mut dns = handle.snapshot().settings.syncable.dns.clone();
+        dns.enabled = true;
+        bus.update_dns_settings(dns)
+            .await
+            .expect("enable dns override");
+    });
+
+    assert!(
+        handle.snapshot().runtime.active_profile_has_dns_policy,
+        "activating a profile with dns.nameserver-policy must set active_profile_has_dns_policy"
+    );
+    assert!(
+        !handle.snapshot().settings.syncable.dns.respect_rules,
+        "dns.respect_rules must default to false"
+    );
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let (window, host) = {
+        use gpui_material::test::TestAppContextExt as _;
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let opts = cx.update(|cx| window_options_with_size(1100.0, 1400.0, cx));
+        cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let handle: ShellHandle = shell.read(cx).shell_handle().clone();
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let modal_host = shell.read(cx).modal_host().clone();
+            let settings =
+                cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
+            cx.new(|_| SettingsTestHost {
+                settings,
+                sheet_host,
+                confirm_host,
+                modal_host,
+            })
+        })
+    };
+
+    let settings_view = cx.read(|cx| host.read(cx).settings.clone());
+
+    cx.update_window(window, |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
+        let _ = window.draw(cx);
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(550.0), px(540.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        let _ = window.draw(cx);
+
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-dns-profile-policy-notice"),
+            )
+            .is_some(),
+            "profile DNS policy merge notice must render when dns override is enabled"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-dns-respect-rules"),
+            )
+            .is_some(),
+            "DNS respect-rules toggle must render in curated DNS form"
+        );
+
+        click_observed_element(window, ElementId::from("settings-dns-respect-rules"), cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "dns.respect_rules toggled on via settings UI",
+        |cx| cx.read(|cx| store.read(cx).settings().syncable.dns.respect_rules),
+    );
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

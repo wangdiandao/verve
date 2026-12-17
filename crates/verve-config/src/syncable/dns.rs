@@ -15,10 +15,8 @@ pub const DEFAULT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
 pub const DEFAULT_FAKE_IP_RANGE6: &str = "2001:2::0/64";
 
 /// Default DNS servers used to resolve proxy node hostnames without looping through proxy rules.
-pub const DEFAULT_PROXY_SERVER_NAMESERVERS: &[&str] = &[
-    "https://doh.pub/dns-query",
-    "https://dns.alidns.com/dns-query",
-];
+pub const DEFAULT_PROXY_SERVER_NAMESERVERS: &[&str] =
+    &["tls://223.5.5.5:853", "https://doh.pub/dns-query"];
 
 /// Default Fake-IP filter list preserving LAN/mDNS, Windows NCSI connectivity probes, NTP, and STUN.
 pub const DEFAULT_FAKE_IP_FILTERS: &[&str] = &[
@@ -40,7 +38,8 @@ pub const DEFAULT_FAKE_IP_FILTERS: &[&str] = &[
 pub const DEFAULT_DNS_RAW_YAML: &str = "\
 enable: true
 use-hosts: true
-respect-rules: true
+use-system-hosts: true
+respect-rules: false
 enhanced-mode: fake-ip
 fake-ip-range: 198.18.0.1/16
 fake-ip-filter:
@@ -57,23 +56,15 @@ fake-ip-filter:
   - \"+.stun.*.*\"
   - \"+.stun.*.*.*\"
 default-nameserver:
+  - system
   - 223.5.5.5
   - 119.29.29.29
 proxy-server-nameserver:
+  - tls://223.5.5.5:853
   - https://doh.pub/dns-query
-  - https://dns.alidns.com/dns-query
 nameserver:
+  - tls://223.5.5.5:853
   - https://doh.pub/dns-query
-  - https://dns.alidns.com/dns-query
-fallback:
-  - https://1.1.1.1/dns-query
-  - https://dns.google/dns-query
-fallback-filter:
-  geoip: true
-  geoip-code: CN
-  ipcidr:
-    - 240.0.0.0/4
-    - 0.0.0.0/32
 ";
 
 /// DNS override configuration persisted in `settings.toml`.
@@ -107,6 +98,8 @@ pub struct DnsConfig {
     pub raw_yaml: String,
     /// Whether Mihomo TLS/HTTP/QUIC domain sniffing (`sniffer`) is injected when compiled.
     pub sniffer_enabled: bool,
+    /// Whether DNS upstream queries follow routing rules (`dns.respect-rules`, default `false`).
+    pub respect_rules: bool,
     /// Optional override for `dns.fallback-filter.geoip` in curated form mode (`None` defaults to `true`).
     pub fallback_filter_geoip: Option<bool>,
 }
@@ -129,19 +122,17 @@ impl DnsConfig {
                 .iter()
                 .map(|entry| (*entry).to_owned())
                 .collect(),
-            default_nameserver: vec!["223.5.5.5".into(), "119.29.29.29".into()],
+            default_nameserver: vec!["system".into(), "223.5.5.5".into(), "119.29.29.29".into()],
             nameserver: vec![
+                "tls://223.5.5.5:853".into(),
                 "https://doh.pub/dns-query".into(),
-                "https://dns.alidns.com/dns-query".into(),
             ],
             direct_nameserver: Vec::new(),
-            fallback: vec![
-                "https://1.1.1.1/dns-query".into(),
-                "https://dns.google/dns-query".into(),
-            ],
+            fallback: Vec::new(),
             hosts: BTreeMap::new(),
             raw_yaml: DEFAULT_DNS_RAW_YAML.into(),
             sniffer_enabled: false,
+            respect_rules: false,
             fallback_filter_geoip: None,
         }
     }

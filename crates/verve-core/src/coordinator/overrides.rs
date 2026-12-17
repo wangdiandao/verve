@@ -762,6 +762,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         profile_id: &str,
     ) -> Result<(ProfileEntry, CommittedConfig), CoreError> {
         let (profile, raw_yaml, ctx) = self.build_compile_inputs(profile_id)?;
+        let has_dns_policy = raw_profile_has_dns_policy(&raw_yaml);
         let report = self.run_compile_report_blocking(raw_yaml, ctx).await?;
 
         if !report.diagnostics.is_empty() {
@@ -794,6 +795,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         {
             Ok(committed) => {
                 self.publish_compile_report_to_profiles(&[], &report.skipped, &committed.logs);
+                if self.syncable.active_profile_id.as_deref() == Some(profile.id.as_str()) {
+                    self.snapshots.publish_runtime(|runtime| {
+                        runtime.active_profile_has_dns_policy = has_dns_policy;
+                    });
+                }
                 Ok((profile, committed))
             }
             Err(diag) => {
@@ -834,6 +840,46 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             external_controller: self.syncable.external_controller.clone(),
         }
     }
+}
+
+/// Returns `true` when `raw_yaml` defines non-empty `dns.proxy-server-nameserver` or
+/// `dns.nameserver-policy` entries (provider-specific DNS policies).
+pub(super) fn raw_profile_has_dns_policy(raw_yaml: &str) -> bool {
+    let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(raw_yaml) else {
+        return false;
+    };
+    let Some(dns) = value.get("dns").and_then(serde_yaml_ng::Value::as_mapping) else {
+        return false;
+    };
+    let has_proxy_ns = dns
+        .get("proxy-server-nameserver")
+        .and_then(serde_yaml_ng::Value::as_sequence)
+        .is_some_and(|items| !items.is_empty());
+    let has_ns_policy = dns
+        .get("nameserver-policy")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+        .is_some_and(|entries| !entries.is_empty());
+    has_proxy_ns || has_ns_policy
+}
+
+/// Checks whether the currently active profile file on disk defines provider DNS policies.
+pub(super) fn detect_active_profile_dns_policy(
+    config_manager: &verve_config::ConfigManager,
+    syncable: &verve_config::SyncableConfig,
+) -> bool {
+    let Some(active_id) = syncable.active_profile_id.as_deref() else {
+        return false;
+    };
+    let Some(entry) = syncable.profiles.iter().find(|p| p.id == active_id) else {
+        return false;
+    };
+    let Ok(path) = config_manager.profile_file_path(&entry.file_name) else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    raw_profile_has_dns_policy(&raw)
 }
 
 /// Compiler stage that runs the override stored in `target`, if any.

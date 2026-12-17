@@ -374,6 +374,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .find(|entry| entry.id == active_id)
                 .map(|entry| entry.name.clone())
         });
+        let active_profile_has_dns_policy =
+            overrides::detect_active_profile_dns_policy(&config_manager, &syncable);
 
         let initial_running = supervisor.is_running();
         let initial_kernel_binary = lifecycle::resolve_kernel_binary_resolution_for(
@@ -391,6 +393,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 kernel_started_at_unix_secs: None,
                 active_profile_id: syncable.active_profile_id.clone(),
                 active_profile_name,
+                active_profile_has_dns_policy,
                 mixed_port: syncable.mixed_port,
                 system_proxy_enabled: false,
                 tun_enabled: initial_running && syncable.tun_enabled,
