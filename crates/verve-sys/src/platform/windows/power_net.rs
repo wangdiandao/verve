@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, NO_ERROR, WPARAM};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, ConvertInterfaceLuidToAlias, GetIfEntry2, MIB_IF_ROW2,
-    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
+    CancelMibChangeNotify2, ConvertInterfaceLuidToAlias, GetIfEntry2, IF_TYPE_PROP_VIRTUAL,
+    IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, MIB_IF_ROW2, MIB_IPINTERFACE_ROW,
+    MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,6 +33,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
 
+use crate::platform::netinfo::{
+    PrimaryOutboundFingerprint, discover_primary_outbound_fingerprint, is_virtual_auxiliary_adapter,
+};
 use crate::{OsEvent, OsEventBus, SysError};
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
@@ -160,11 +164,27 @@ fn is_self_tun_interface(alias: &str, description: &str) -> bool {
         || alias_lc.starts_with("wintun")
 }
 
+/// Returns `true` when `if_type`, `alias`, or `description` identifies a loopback, TUN/VPN, or
+/// virtual/auxiliary adapter whose interface notifications should be ignored by the network-change
+/// monitor.
+fn is_ignored_net_change_interface(if_type: Option<u32>, alias: &str, description: &str) -> bool {
+    if matches!(
+        if_type,
+        Some(IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL | IF_TYPE_PROP_VIRTUAL)
+    ) {
+        return true;
+    }
+    is_self_tun_interface(alias, description)
+        || crate::netinfo::is_tun_like_interface(false, alias, description)
+        || is_virtual_auxiliary_adapter(alias, description)
+}
+
 /// Inspects an IP interface notification row to determine whether the event originates from a
-/// Wintun / Mihomo virtual TUN adapter.
+/// loopback, TUN/VPN, or virtual/auxiliary adapter that cannot represent a physical outbound route
+/// change.
 ///
 /// SAFETY: `row` must be null or point to a valid `MIB_IPINTERFACE_ROW` supplied by Win32.
-unsafe fn is_self_tun_notification(row: *const MIB_IPINTERFACE_ROW) -> bool {
+unsafe fn should_ignore_ip_interface_notification(row: *const MIB_IPINTERFACE_ROW) -> bool {
     if row.is_null() {
         return false;
     }
@@ -179,7 +199,7 @@ unsafe fn is_self_tun_notification(row: *const MIB_IPINTERFACE_ROW) -> bool {
     if unsafe { GetIfEntry2(&raw mut if_row) } == NO_ERROR {
         let alias = utf16_slice_to_string(&if_row.Alias);
         let desc = utf16_slice_to_string(&if_row.Description);
-        return is_self_tun_interface(&alias, &desc);
+        return is_ignored_net_change_interface(Some(if_row.Type), &alias, &desc);
     }
 
     // Fallback when interface was just removed and `GetIfEntry2` no longer resolves it.
@@ -190,10 +210,30 @@ unsafe fn is_self_tun_notification(row: *const MIB_IPINTERFACE_ROW) -> bool {
     } == NO_ERROR
     {
         let alias = utf16_slice_to_string(&alias_buf);
-        return is_self_tun_interface(&alias, "");
+        return is_ignored_net_change_interface(None, &alias, "");
     }
 
     false
+}
+
+/// Decides whether a debounced `NotifyIpInterfaceChange` burst represents a genuine primary
+/// physical outbound route transition, updating `previous` to `current`.
+///
+/// - Unchanged fingerprint (DHCP renewal, IPv6 privacy address rotation, link-local RA, or
+///   disconnected secondary adapter churn) returns `false`.
+/// - Transition to offline (`current.is_empty()`) updates `previous` without emitting so the
+///   subsequent reconnect (`empty -> active`) always emits once.
+/// - Any change to a new active primary outbound adapter, IPv4/gateway, or IPv6 `/64` prefix/gateway
+///   returns `true`.
+fn should_emit_network_changed(
+    previous: &mut PrimaryOutboundFingerprint,
+    current: PrimaryOutboundFingerprint,
+) -> bool {
+    if current == *previous {
+        return false;
+    }
+    *previous = current;
+    !previous.is_empty()
 }
 
 /// Helper reading the `ListenerContext` pointer stored in `GWLP_USERDATA`.
@@ -264,8 +304,8 @@ unsafe extern "system" fn ip_interface_change_callback(
         return;
     }
     // SAFETY: `row` is provided by Win32 for the duration of the callback.
-    if unsafe { is_self_tun_notification(row) } {
-        tracing::trace!("ignoring NotifyIpInterfaceChange for Wintun/Mihomo virtual adapter");
+    if unsafe { should_ignore_ip_interface_notification(row) } {
+        tracing::trace!("ignoring NotifyIpInterfaceChange for loopback/TUN/virtual adapter");
         return;
     }
     // SAFETY: `caller_context` is an `Arc<ListenerContext>` pointer kept alive until after
@@ -281,6 +321,7 @@ fn spawn_net_debounce_thread(
     std::thread::Builder::new()
         .name("verve-net-debounce-win32".into())
         .spawn(move || {
+            let mut last_fingerprint = discover_primary_outbound_fingerprint();
             let (lock, cv) = &*debounce;
             let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
             loop {
@@ -296,7 +337,19 @@ fn spawn_net_debounce_thread(
                         if now >= deadline {
                             state.deadline = None;
                             drop(state);
-                            bus.emit(OsEvent::NetworkChanged);
+                            let current = discover_primary_outbound_fingerprint();
+                            if should_emit_network_changed(&mut last_fingerprint, current) {
+                                tracing::info!(
+                                    ipv4 = ?last_fingerprint.ipv4.map(|r| (r.local_ip, r.gateway)),
+                                    ipv6_active = last_fingerprint.ipv6.is_some(),
+                                    "primary physical outbound route changed; emitting OsEvent::NetworkChanged"
+                                );
+                                bus.emit(OsEvent::NetworkChanged);
+                            } else {
+                                tracing::debug!(
+                                    "ignoring NotifyIpInterfaceChange burst with unchanged primary physical outbound route"
+                                );
+                            }
                             state = lock.lock().unwrap_or_else(|p| p.into_inner());
                         } else {
                             let wait_dur = deadline.saturating_duration_since(now);
@@ -528,6 +581,124 @@ mod tests {
             "Realtek PCIe GbE Family Controller"
         ));
         assert!(!is_self_tun_interface("Tailscale", "Tailscale Tunnel"));
+    }
+
+    #[test]
+    fn ignored_net_change_interface_filters_virtual_tunnel_and_auxiliary_adapters() {
+        assert!(is_ignored_net_change_interface(
+            Some(IF_TYPE_SOFTWARE_LOOPBACK),
+            "Loopback Pseudo-Interface 1",
+            "Software Loopback Interface 1",
+        ));
+        assert!(is_ignored_net_change_interface(
+            Some(IF_TYPE_TUNNEL),
+            "Local Area Connection* 10",
+            "Microsoft Teredo Tunneling Adapter",
+        ));
+        assert!(is_ignored_net_change_interface(
+            Some(IF_TYPE_PROP_VIRTUAL),
+            "vEthernet (WSL)",
+            "Hyper-V Virtual Ethernet Adapter",
+        ));
+        assert!(is_ignored_net_change_interface(
+            None,
+            "vEthernet (Default Switch)",
+            "Hyper-V Virtual Ethernet Adapter",
+        ));
+        assert!(is_ignored_net_change_interface(
+            None,
+            "VMware Network Adapter VMnet8",
+            "VMware Virtual Ethernet Adapter for VMnet8",
+        ));
+        assert!(is_ignored_net_change_interface(
+            None,
+            "Bluetooth Network Connection",
+            "Bluetooth Device (Personal Area Network)",
+        ));
+        assert!(is_ignored_net_change_interface(
+            None,
+            "Tailscale",
+            "Tailscale Tunnel",
+        ));
+        assert!(is_ignored_net_change_interface(
+            None,
+            "Meta",
+            "Wintun Userspace Tunnel",
+        ));
+
+        // Real physical Wi-Fi and Ethernet adapters must NOT be ignored.
+        assert!(!is_ignored_net_change_interface(
+            Some(71),
+            "Wi-Fi",
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+        ));
+        assert!(!is_ignored_net_change_interface(
+            Some(6),
+            "Ethernet",
+            "Realtek PCIe GbE Family Controller",
+        ));
+    }
+
+    #[test]
+    fn primary_outbound_fingerprint_suppresses_unchanged_noise_and_emits_real_switches() {
+        use std::net::Ipv4Addr;
+
+        use crate::platform::netinfo::PrimaryIpv4Route;
+
+        let wifi_home = PrimaryOutboundFingerprint {
+            ipv4: Some(PrimaryIpv4Route {
+                luid: 100,
+                local_ip: Ipv4Addr::new(192, 168, 1, 50),
+                gateway: Ipv4Addr::new(192, 168, 1, 1),
+            }),
+            ipv6: None,
+        };
+        let wifi_hotspot = PrimaryOutboundFingerprint {
+            ipv4: Some(PrimaryIpv4Route {
+                luid: 100,
+                local_ip: Ipv4Addr::new(172, 20, 10, 2),
+                gateway: Ipv4Addr::new(172, 20, 10, 1),
+            }),
+            ipv6: None,
+        };
+        let ethernet_dock = PrimaryOutboundFingerprint {
+            ipv4: Some(PrimaryIpv4Route {
+                luid: 200,
+                local_ip: Ipv4Addr::new(192, 168, 1, 50),
+                gateway: Ipv4Addr::new(192, 168, 1, 1),
+            }),
+            ipv6: None,
+        };
+
+        let mut prev = wifi_home.clone();
+        // DHCP renewal / RA / secondary adapter noise: fingerprint identical -> suppressed.
+        assert!(!should_emit_network_changed(&mut prev, wifi_home.clone()));
+        assert_eq!(prev, wifi_home);
+
+        // Switch Wi-Fi SSID / subnet -> emitted.
+        assert!(should_emit_network_changed(&mut prev, wifi_hotspot.clone()));
+        assert_eq!(prev, wifi_hotspot);
+
+        // Plug in Ethernet dock (different LUID even on same subnet) -> emitted.
+        assert!(should_emit_network_changed(
+            &mut prev,
+            ethernet_dock.clone()
+        ));
+        assert_eq!(prev, ethernet_dock);
+
+        // Go completely offline -> updates baseline without firing recovery while offline.
+        assert!(!should_emit_network_changed(
+            &mut prev,
+            PrimaryOutboundFingerprint::default()
+        ));
+        assert!(prev.is_empty());
+
+        // Reconnect back online -> emitted once to clean up stale routes.
+        assert!(should_emit_network_changed(
+            &mut prev,
+            ethernet_dock.clone()
+        ));
+        assert_eq!(prev, ethernet_dock);
     }
 
     #[tokio::test]

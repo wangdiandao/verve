@@ -36,6 +36,10 @@ const WAKE_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Minimum cooldown between bounded wake/network-change TUN self-heal attempts.
 const TUN_WAKE_RECOVERY_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Minimum cooldown between consecutive `network_changed` recoveries so rapid OS bursts cannot
+/// repeatedly tear down live connections. Never suppresses `wake_up`.
+const NETWORK_CHANGE_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
+
 /// Short delay before retrying a failed post-wake `fetch_version()` probe prior to escalating to
 /// kernel recovery.
 const WAKE_HEALTH_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -437,12 +441,26 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     /// Responds to debounced `OsEvent::WakeUp` or `OsEvent::NetworkChanged` by verifying kernel
     /// liveness & control-plane health (escalating unresponsive kernels to recovery), closing stale
-    /// connections, flushing kernel DNS/Fake-IP & OS DNS caches, recycling telemetry WS streams,
-    /// re-verifying System Proxy Guard without incrementing tamper counts, attempting bounded TUN
-    /// self-heal when TUN died across sleep, refreshing proxies, clearing offline profile refresh
-    /// backoffs, and asynchronously refreshing host netinfo.
+    /// connections, flushing Mihomo's regular DNS cache (preserving Fake-IP mappings so live apps
+    /// holding cached `198.18.x.x` addresses do not break), flushing OS DNS cache on wake,
+    /// recycling telemetry WS streams, re-verifying System Proxy Guard without incrementing tamper
+    /// counts, attempting bounded TUN self-heal when TUN died across sleep, refreshing proxies,
+    /// clearing offline profile refresh backoffs, and asynchronously refreshing host netinfo.
     pub(super) async fn handle_os_wake_or_network_change(&mut self, reason: &'static str) {
         self.system_suspended = false;
+        if reason == "network_changed" {
+            if self
+                .last_network_change_recovery
+                .is_some_and(|at| at.elapsed() < NETWORK_CHANGE_RECOVERY_COOLDOWN)
+            {
+                tracing::debug!(
+                    cooldown_secs = NETWORK_CHANGE_RECOVERY_COOLDOWN.as_secs(),
+                    "skipping duplicate network_changed recovery inside cooldown window"
+                );
+                return;
+            }
+            self.last_network_change_recovery = Some(Instant::now());
+        }
         tracing::info!(reason, "handling OS power/network transition event");
         self.check_kernel_liveness().await;
         if self.kernel_expected_running && self.supervisor.is_running() {
@@ -482,18 +500,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 return;
             }
 
-            // Close stale half-open sockets and flush DNS/Fake-IP caches across sleep or network
-            // changes so subsequent requests do not hang on stale routes or expired DNS answers.
+            // Close stale half-open sockets and flush Mihomo's regular DNS cache across sleep or
+            // genuine primary outbound network switches so subsequent requests do not hang on stale
+            // routes. Preserve Mihomo's Fake-IP pool (`flush_fakeip_cache` remains manual-only) so
+            // applications caching `198.18.x.x` addresses continue mapping cleanly, and restrict
+            // OS-wide resolver flushes to system wake (TUN toggle and kernel stop flush explicitly).
             if let Err(err) = self.kernel.close_connection(None).await {
                 tracing::debug!(reason, error = %err, "failed to close stale connections after OS transition");
             }
             if let Err(err) = self.kernel.flush_dns_cache().await {
                 tracing::debug!(reason, error = %err, "failed to flush kernel DNS cache after OS transition");
             }
-            if let Err(err) = self.kernel.flush_fakeip_cache().await {
-                tracing::debug!(reason, error = %err, "failed to flush kernel Fake-IP cache after OS transition");
+            if reason == "wake_up" {
+                flush_dns_cache_best_effort(reason).await;
             }
-            flush_dns_cache_best_effort(reason).await;
 
             // Recycle leased telemetry WebSockets so half-open pipes reconnect immediately.
             self.telemetry.reconnect_all();

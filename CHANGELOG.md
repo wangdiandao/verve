@@ -7,6 +7,11 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 ### Core & Kernel
 
 - Changed the default latency probe URL (`DEFAULT_DELAY_TEST_URL`) from `http://www.gstatic.com/generate_204` to `https://cp.cloudflare.com/generate_204` so default latency tests use Cloudflare Anycast over HTTPS (avoiding plain-HTTP hijack fallbacks under `unified-delay` and aligning closer with Clash Verge Rev).
+- Preserved Mihomo's Fake-IP mappings across OS wake and network-change recovery (removing automatic `flush_fakeip_cache` on `WakeUp` / `NetworkChanged` while keeping manual flush intact), restricted OS-wide DNS resolver flushes to wake / TUN toggle / kernel stop, and added a 5-second cooldown for `network_changed` recovery bursts.
+
+### System & Service
+
+- Prevented false Windows `OsEvent::NetworkChanged` storms that dropped active connections: filtered loopback, virtual tunnel, and auxiliary virtual adapters (Hyper-V, WSL, Docker, VMware, VirtualBox, Bluetooth, Teredo/ISATAP) in `NotifyIpInterfaceChange` and gated emission after the 800 ms debounce on actual primary physical outbound route changes (adapter LUID, IPv4/gateway, and IPv6 `/64` prefix/gateway).
 
 ## 0.7.0 - 2026-12-15
 

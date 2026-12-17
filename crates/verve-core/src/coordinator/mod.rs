@@ -247,6 +247,8 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) system_suspended: bool,
     /// Last time wake/network recovery attempted a bounded TUN self-heal.
     pub(super) last_tun_wake_recovery: Option<Instant>,
+    /// Last time a `network_changed` recovery ran, used to coalesce rapid back-to-back OS bursts.
+    pub(super) last_network_change_recovery: Option<Instant>,
     /// Idempotent guard ensuring `handle_shutdown` / `handle_session_ending` run at most once.
     pub(super) shutdown_completed: bool,
     pub(super) internal_tx: mpsc::UnboundedSender<InternalEvent>,
@@ -509,6 +511,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             pending_os_transition: None,
             system_suspended: false,
             last_tun_wake_recovery: None,
+            last_network_change_recovery: None,
             shutdown_completed: false,
             internal_tx,
             shutdown_token,

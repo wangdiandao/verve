@@ -608,6 +608,108 @@ async fn session_ending_is_idempotent_and_notifies_os_bus_and_wake_does_not_tamp
 }
 
 #[tokio::test]
+async fn wake_and_network_change_preserve_fakeip_and_cooldown_coalesces_network_bursts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::open(dir.path()).unwrap();
+    let fake_bin = dir.path().join("mihomo.exe");
+    std::fs::write(&fake_bin, b"fake-mihomo-binary").unwrap();
+
+    let stage_dir = dir.path().join("staged");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    let ipc = Arc::new(PolicyMockIpc::new(None, stage_dir));
+    let kernel = Arc::new(Wave2MockKernel::new());
+    let os_events = OsEventBus::default();
+
+    let mut local = cfg_mgr.load_local().unwrap();
+    local.service_mode_enabled = true;
+    cfg_mgr.save_local(&local).unwrap();
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Service(DaemonIpcSupervisor::new(
+            Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>,
+            "mihomo",
+            "pipe://wave2-net-cooldown",
+        )),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("wave2-net-cooldown"),
+            kernel_binary_path: Some(fake_bin),
+            service_ipc_client: Some(Arc::clone(&ipc) as Arc<dyn ServiceIpcClient>),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            os_events: Some(os_events.clone()),
+            precheck_mixed_port: false,
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let profile = handle
+        .bus()
+        .import_local_profile(
+            "net-local",
+            "Net Local",
+            "proxies:\n  - { name: hk-1, type: direct }\nrules:\n  - MATCH,DIRECT\n",
+            None,
+        )
+        .await
+        .unwrap();
+    handle.bus().activate_profile(&profile.id).await.unwrap();
+    handle.bus().start_kernel().await.unwrap();
+
+    // 1. First genuine NetworkChanged closes stale sockets and flushes regular DNS,
+    //    but MUST NOT flush Fake-IP mappings.
+    os_events.emit(OsEvent::NetworkChanged);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while kernel.state.flush_dns_calls.load(Ordering::SeqCst) < 1
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(kernel.state.flush_dns_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(kernel.state.closed_connections.lock().unwrap().len(), 1);
+    assert_eq!(
+        kernel.state.flush_fakeip_calls.load(Ordering::SeqCst),
+        0,
+        "network_changed must not flush Fake-IP mappings automatically"
+    );
+
+    // 2. A second NetworkChanged inside the 5s recovery cooldown must be skipped.
+    os_events.emit(OsEvent::NetworkChanged);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        kernel.state.flush_dns_calls.load(Ordering::SeqCst),
+        1,
+        "duplicate network_changed inside cooldown must not re-run recovery"
+    );
+    assert_eq!(kernel.state.closed_connections.lock().unwrap().len(), 1);
+    assert_eq!(kernel.state.flush_fakeip_calls.load(Ordering::SeqCst), 0);
+
+    // 3. WakeUp must NEVER be suppressed by the network_changed cooldown, and still preserves Fake-IP.
+    os_events.emit(OsEvent::WakeUp);
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while kernel.state.flush_dns_calls.load(Ordering::SeqCst) < 2
+        && tokio::time::Instant::now() < deadline2
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(kernel.state.flush_dns_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(kernel.state.closed_connections.lock().unwrap().len(), 2);
+    assert_eq!(
+        kernel.state.flush_fakeip_calls.load(Ordering::SeqCst),
+        0,
+        "wake_up must not flush Fake-IP mappings automatically"
+    );
+
+    // 4. Manual FlushFakeIpCache command remains fully functional.
+    handle.bus().flush_fakeip_cache().await.unwrap();
+    assert_eq!(kernel.state.flush_fakeip_calls.load(Ordering::SeqCst), 1);
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn service_policy_drift_sets_service_needs_repair_and_service_mode_proxy_mode_restages() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_mgr = ConfigManager::open(dir.path()).unwrap();
