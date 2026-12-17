@@ -561,3 +561,181 @@ async fn batch_delay_test_respects_concurrency_limit() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[derive(Clone)]
+struct GroupDelayAwareKernel {
+    topology: Arc<Mutex<ProxyTopology>>,
+    group_delay_calls: Arc<Mutex<Vec<(String, String)>>>,
+    node_delay_calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ProxyKernel for GroupDelayAwareKernel {
+    fn capabilities(&self) -> KernelCapabilities {
+        KernelCapabilities::default()
+    }
+
+    async fn validate_config(&self, _path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+        Ok(())
+    }
+
+    async fn reload_config(&self, _path: &Path) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+        Ok(self.topology.lock().unwrap().clone())
+    }
+
+    async fn select_proxy(&self, _group: &str, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn test_delay(
+        &self,
+        name: &str,
+        url: &str,
+        _timeout: Duration,
+    ) -> Result<u16, KernelError> {
+        self.node_delay_calls
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), url.to_owned()));
+        Ok(match name {
+            "jp" => 70,
+            _ => 90,
+        })
+    }
+
+    async fn test_group_delay(
+        &self,
+        group: &str,
+        url: &str,
+        _timeout: Duration,
+    ) -> Result<BTreeMap<String, u16>, KernelError> {
+        self.group_delay_calls
+            .lock()
+            .unwrap()
+            .push((group.to_owned(), url.to_owned()));
+        let mut topo = self.topology.lock().unwrap();
+        if let Some(auto) = topo.groups.iter_mut().find(|g| g.name == group) {
+            // Simulate Mihomo immediately switching automatic group `now` to the fastest node.
+            auto.now = Some("sg".into());
+        }
+        let mut map = BTreeMap::new();
+        if group == "Auto" {
+            map.insert("hk".into(), 60);
+            map.insert("sg".into(), 25);
+        } else if group == "SmartGroup" {
+            map.insert("sg".into(), 22);
+            map.insert("us".into(), 110);
+        }
+        Ok(map)
+    }
+
+    async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+        Ok(RuleSnapshot::default())
+    }
+
+    async fn update_provider(&self, _kind: ProviderKind, _name: &str) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    async fn open_telemetry(&self, _kind: TelemetryKind) -> Result<TelemetryStream, KernelError> {
+        Ok(Box::pin(futures_util::stream::pending()))
+    }
+}
+
+#[tokio::test]
+async fn test_all_groups_invokes_group_delay_on_automatic_groups_and_reselects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let groups = vec![
+        group("Proxy", ProxyGroupKind::Select, &["jp", "Auto"], None),
+        group(
+            "Auto",
+            ProxyGroupKind::UrlTest,
+            &["hk", "sg"],
+            Some(AUTO_URL),
+        ),
+        group("SmartGroup", ProxyGroupKind::Smart, &["sg", "us"], None),
+    ];
+    let nodes = ["hk", "jp", "sg", "us"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_owned(),
+                ProxyNode {
+                    name: name.to_owned(),
+                    protocol: "trojan".into(),
+                    udp: true,
+                    latest_delay_ms: None,
+                    alive: true,
+                },
+            )
+        })
+        .collect();
+    let kernel = GroupDelayAwareKernel {
+        topology: Arc::new(Mutex::new(ProxyTopology { groups, nodes })),
+        group_delay_calls: Arc::new(Mutex::new(Vec::new())),
+        node_delay_calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut handle = AppCoordinator::spawn(
+        ConfigManager::open(dir.path()).expect("config manager"),
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(kernel.clone()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("delay-all-auto-reselect"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let results = handle
+        .bus()
+        .test_all_groups_delay(DEFAULT_URL, Duration::from_secs(10))
+        .await
+        .expect("test all succeeds");
+    assert_eq!(results.len(), 4);
+    assert_eq!(results.get("hk"), Some(&Some(60)));
+    assert_eq!(results.get("jp"), Some(&Some(70)));
+    assert_eq!(results.get("us"), Some(&Some(110)));
+    assert!(matches!(results.get("sg"), Some(Some(22 | 25))));
+
+    let mut group_calls = kernel.group_delay_calls.lock().unwrap().clone();
+    group_calls.sort();
+    assert_eq!(
+        group_calls,
+        vec![
+            ("Auto".to_owned(), AUTO_URL.to_owned()),
+            ("SmartGroup".to_owned(), DEFAULT_URL.to_owned()),
+        ],
+        "AllGroups must probe every automatic group via /group/{{group}}/delay"
+    );
+
+    let node_calls = kernel.node_delay_calls.lock().unwrap().clone();
+    assert_eq!(
+        node_calls,
+        vec![("jp".to_owned(), DEFAULT_URL.to_owned())],
+        "nodes already covered by automatic group delay calls must not be re-probed individually"
+    );
+
+    let snap = handle.snapshot();
+    let auto_group = snap
+        .proxies
+        .groups
+        .iter()
+        .find(|g| g.name == "Auto")
+        .expect("Auto group present");
+    assert_eq!(
+        auto_group.now.as_deref(),
+        Some("sg"),
+        "refreshed topology must reflect Mihomo's newly selected fastest node"
+    );
+
+    handle.shutdown().await.unwrap();
+}

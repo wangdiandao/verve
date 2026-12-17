@@ -75,10 +75,10 @@ pub struct ProfileEntry {
 }
 
 /// Default probe URL used for proxy latency measurements.
-pub const DEFAULT_DELAY_TEST_URL: &str = "https://cp.cloudflare.com/generate_204";
+pub const DEFAULT_DELAY_TEST_URL: &str = "http://cp.cloudflare.com/generate_204";
 
 /// Default timeout in milliseconds used for proxy latency probes.
-pub const DEFAULT_DELAY_TEST_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_DELAY_TEST_TIMEOUT_MS: u64 = 10_000;
 
 /// Minimum permitted delay test timeout in milliseconds.
 pub const MIN_DELAY_TEST_TIMEOUT_MS: u64 = 500;

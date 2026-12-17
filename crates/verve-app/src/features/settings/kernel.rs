@@ -15,7 +15,8 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{
-    DnsConfig, ExternalControllerConfig, MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS,
+    DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, DnsConfig, ExternalControllerConfig,
+    MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS,
 };
 use verve_core::{KernelTransitionState, MihomoBinaryResolution, Revision, SettingsSlice};
 use verve_ui_kit::{
@@ -878,6 +879,34 @@ impl SettingsView {
         self.kernel.delay_timeout_error = None;
         self.kernel.kernel_apply_error = None;
         cx.notify();
+    }
+
+    /// Restores the default latency probe URL (`http://cp.cloudflare.com/generate_204`) and
+    /// timeout (`10000` ms) and persists them immediately.
+    pub fn reset_delay_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.kernel.kernel_saving {
+            return false;
+        }
+        let settings = self.store.read(cx).settings().clone();
+        let (url_ent, timeout_ent) = {
+            let inputs = self.kernel.ensure_inputs(&settings, window, cx);
+            (
+                inputs.delay_test_url.clone(),
+                inputs.delay_test_timeout_ms.clone(),
+            )
+        };
+        url_ent.update(cx, |state, cx| {
+            state.set_value(DEFAULT_DELAY_TEST_URL, window, cx);
+        });
+        timeout_ent.update(cx, |state, cx| {
+            state.set_text(DEFAULT_DELAY_TEST_TIMEOUT_MS.to_string(), window, cx);
+        });
+        self.kernel.dirty.delay_test_url = true;
+        self.kernel.dirty.delay_test_timeout_ms = true;
+        self.kernel.delay_url_error = None;
+        self.kernel.delay_timeout_error = None;
+        self.kernel.kernel_apply_error = None;
+        self.apply_kernel_form(window, cx)
     }
 
     /// Validates kernel delay URL/timeout inputs and dispatches [`crate::bridge::CommandDispatcher::request_update_kernel_settings`].
@@ -1798,8 +1827,22 @@ impl SettingsView {
             &tokens,
         );
 
-        let apply_view = cx.weak_entity();
         let kernel_busy = self.kernel.kernel_saving;
+        let reset_view = cx.weak_entity();
+        let reset_delay_btn = Button::tonal(
+            "settings-delay-defaults-reset",
+            rust_i18n::t!("settings.kernel.reset_delay_defaults").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::RESTART_ALT))
+        .disabled(kernel_busy)
+        .on_activate(move |window, cx| {
+            let _ = reset_view.update(cx, |this, cx| {
+                this.reset_delay_defaults(window, cx);
+            });
+        });
+
+        let apply_view = cx.weak_entity();
         let apply_btn = Button::filled(
             "settings-kernel-apply",
             rust_i18n::t!("settings.kernel.apply").into_owned(),
@@ -1834,6 +1877,7 @@ impl SettingsView {
                 .items_center()
                 .justify_end()
                 .gap(px(8.0))
+                .child(reset_delay_btn)
                 .child(apply_btn),
         );
         let action_row = setting_content_item(

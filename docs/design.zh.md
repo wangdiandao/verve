@@ -125,7 +125,7 @@
 | **网络与接管**：TUN 模式（Stack：`mips` / `mixed` / `system` / `gvisor`、自动路由、严格路由、开启 TUN 时自动关闭系统代理、DNS 劫持、MTU、排除网段） | **P0** | 精简保留高频有效字段，采用低延迟安全默认值（`mips` 协议栈、`strict-route: false`、默认开启 TUN 时自动关闭系统代理、`mtu: 1500`），在 TUN 与系统代理同时启用时展示警示横幅与一键关闭按钮 |
 | **网络与接管**：特权服务模式安装 / 卸载 / 状态检查（Linux 含 `setcap` 引导） | **P0** | 清晰的状态卡与单步授权引导 |
 | **网络与接管**：混合端口（`mixed-port`）、允许局域网（`allow-lan`）、IPv6 | **P0** | 单一混合端口即可满足 99% 场景，**移除**独立 HTTP/SOCKS/Redir/TProxy 8 项端口矩阵 |
-| **内核与覆写**：统一延迟、TCP 并发连接（`tcp-concurrent`）、切节点自动断开旧连接、日志等级、GeoData 更新、运行配置预览、内核重启 | **P1** | 直接放在“内核与覆写”分类中（`tcp-concurrent` 与 `auto_close_connections` 默认开启，其中 `tcp-concurrent` 通过 `PATCH /configs` 热更新无感生效） |
+| **内核与覆写**：统一延迟、TCP 并发连接（`tcp-concurrent`）、切节点自动断开旧连接、默认测速 URL/超时（默认 `http://cp.cloudflare.com/generate_204`、`10000 ms`，提供「还原默认」按钮）、日志等级、GeoData 更新、运行配置预览、内核重启 | **P1** | 直接放在“内核与覆写”分类中（`tcp-concurrent` 与 `auto_close_connections` 默认开启，其中 `tcp-concurrent` 通过 `PATCH /configs` 热更新无感生效） |
 | **内核与覆写**：DNS 覆写（Fake-IP / Redir-Host、`respect-rules`、默认/代理/直连 Nameserver、Fallback、Hosts + 原始 YAML 切换） | **P1** | 收敛为精简常用项（深度合并保留订阅 DNS 策略与性能调优，并在检测到订阅自带策略时展示提示横幅） + “直接编辑 DNS YAML”双模式，**移除** 20+ 零碎输入框堆叠 |
 | **内核与覆写**：外部控制（TCP 地址 / Secret / CORS） | **P2** | 默认走安全 Named Pipe / UDS，外部 TCP 控制默认关闭并收在高级折叠区 |
 | **数据与维护**：本地加密备份/恢复 + WebDAV 自动/手动备份与历史恢复 + 恢复默认设置 | **P1** | 基于 `verve-sync` 的简洁抽屉，仅备份同步域；恢复默认设置（含破坏性确认）置于数据与维护分组末尾 |
