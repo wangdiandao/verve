@@ -64,7 +64,7 @@ pub fn validate_tun_interface_name(name: &str) -> Result<(), ConfigError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TunConfig {
-    /// Network stack (`"system"`, `"gvisor"`, or `"mixed"`).
+    /// Network stack (`"mips"`, `"system"`, `"gvisor"`, or `"mixed"`).
     pub stack: String,
     /// Whether the kernel should automatically configure OS routing tables.
     pub auto_route: bool,
@@ -87,9 +87,9 @@ pub struct TunConfig {
 impl Default for TunConfig {
     fn default() -> Self {
         Self {
-            stack: "mixed".into(),
+            stack: "mips".into(),
             auto_route: true,
-            strict_route: true,
+            strict_route: false,
             dns_hijack: DEFAULT_TUN_DNS_HIJACK
                 .iter()
                 .map(|entry| (*entry).to_owned())
@@ -104,7 +104,7 @@ impl Default for TunConfig {
 }
 
 impl TunConfig {
-    /// Returns the safe default TUN configuration (`stack = "mixed"`, `mtu = 1500`).
+    /// Returns the safe default TUN configuration (`stack = "mips"`, `strict_route = false`, `mtu = 1500`).
     pub fn safe_defaults() -> Self {
         Self::default()
     }
@@ -121,14 +121,14 @@ impl TunConfig {
     pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
         let normalized_stack = self.stack.trim().to_ascii_lowercase();
         match normalized_stack.as_str() {
-            "system" | "gvisor" | "mixed" => {
+            "mips" | "system" | "gvisor" | "mixed" => {
                 self.stack = normalized_stack;
             }
             _ => {
                 return Err(ConfigError::InvalidField {
                     field: "tun.stack",
                     value: self.stack.clone(),
-                    reason: "expected one of \"system\", \"gvisor\", or \"mixed\"".into(),
+                    reason: "expected one of \"mips\", \"system\", \"gvisor\", or \"mixed\"".into(),
                 });
             }
         }

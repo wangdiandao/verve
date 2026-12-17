@@ -1629,7 +1629,7 @@ impl SettingsView {
             return div().into_any_element();
         };
 
-        let current_stack = normalize_tun_stack(&tun.stack).unwrap_or("mixed");
+        let current_stack = normalize_tun_stack(&tun.stack).unwrap_or("mips");
         let stack_commands = self.commands.clone();
         let stack_tun = tun.clone();
         let stack_iface = local_iface.clone();
@@ -1638,16 +1638,20 @@ impl SettingsView {
             rust_i18n::t!("settings.tun.stack_label").into_owned(),
             [
                 ModeOption::new(
+                    "mips",
+                    rust_i18n::t!("settings.tun.stack.mips").into_owned(),
+                ),
+                ModeOption::new(
+                    "mixed",
+                    rust_i18n::t!("settings.tun.stack.mixed").into_owned(),
+                ),
+                ModeOption::new(
                     "system",
                     rust_i18n::t!("settings.tun.stack.system").into_owned(),
                 ),
                 ModeOption::new(
                     "gvisor",
                     rust_i18n::t!("settings.tun.stack.gvisor").into_owned(),
-                ),
-                ModeOption::new(
-                    "mixed",
-                    rust_i18n::t!("settings.tun.stack.mixed").into_owned(),
                 ),
             ],
         )
@@ -1866,7 +1870,33 @@ impl SettingsView {
             &tokens,
         );
 
-        let section = ListSection::segmented("settings-tun-list")
+        let runtime = self.store.read(cx).runtime().clone();
+        let mut section = ListSection::segmented("settings-tun-list");
+        if runtime.tun_enabled && runtime.system_proxy_enabled {
+            let disable_commands = self.commands.clone();
+            let disable_btn = Button::tonal(
+                "settings-tun-disable-sysproxy",
+                rust_i18n::t!("settings.tun.disable_sysproxy_action").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .on_activate(move |_, _| {
+                disable_commands.set_system_proxy(false);
+            });
+            section = section.item(setting_content_item(
+                "settings-tun-dual-takeover-row",
+                rust_i18n::t!("settings.tun.dual_takeover_warning").into_owned(),
+                tonal_banner(
+                    "settings-tun-dual-takeover-warning",
+                    rust_i18n::t!("settings.tun.dual_takeover_warning").into_owned(),
+                    SemanticTone::Warning,
+                )
+                .icon(symbol_icon(Symbol::WARNING))
+                .actions_content(disable_btn),
+                &tokens,
+            ));
+        }
+
+        section = section
             .item(setting_control_item(
                 "settings-tun-stack-row",
                 rust_i18n::t!("settings.tun.stack_label").into_owned(),

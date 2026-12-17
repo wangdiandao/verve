@@ -124,7 +124,7 @@ Priority tiers:
 | Audited Feature | Tier | Rationale & Handling |
 | --- | :---: | --- |
 | **Network**: System proxy + Bypass list + Proxy guard | **P0** | Inline/sheet controls; **drop** PAC script editor and embedded PAC HTTP server. |
-| **Network**: TUN mode (`Stack`, `Auto Route`, `Strict Route`, `DNS Hijack`, `MTU`, exclude CIDRs) | **P0** | Curated high-signal fields with safe defaults. |
+| **Network**: TUN mode (`Stack`: `mips` / `mixed` / `system` / `gvisor`, `Auto Route`, `Strict Route`, `Disable System Proxy on TUN`, `DNS Hijack`, `MTU`, exclude CIDRs) | **P0** | Curated high-signal fields with low-latency defaults (`mips` stack, `strict-route: false`, `auto_disable_sysproxy_on_tun: true`, `mtu: 1500`) and a warning banner with one-click disable when both TUN and System Proxy are active. |
 | **Network**: Privileged service install/uninstall/status (Linux `setcap` helper) | **P0** | Clear status tile and single-step elevation flow. |
 | **Network**: `mixed-port`, `allow-lan`, `IPv6` | **P0** | Single mixed port covers 99% of setups; **drop** 8-field legacy HTTP/SOCKS/Redir/TProxy port matrix. |
 | **Kernel**: Unified delay, log level, GeoData update, runtime config preview, restart | **P1** | Direct controls in Kernel category. |
