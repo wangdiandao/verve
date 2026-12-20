@@ -13,9 +13,11 @@ use verve_kernel::{
     ProxyKernel, ProxyTopology,
 };
 use verve_kernel_mihomo::{MihomoBinaryResolution, resolve_mihomo_binary};
+use verve_sys::WindowsServiceScmState;
 
 use crate::coordinator::apply::{ApplyPlan, patch_touches_tun, plan_config_apply};
 use crate::coordinator::network::probe_service_status_detailed;
+use crate::coordinator::recovery::is_permanent_start_error;
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs};
 use crate::error::{CoreError, TunUnavailableReason};
 use crate::service_ipc::ServiceErrorKind;
@@ -45,6 +47,104 @@ const TUN_START_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Per-request timeout for live TUN state probes (`GET /configs`).
 const TUN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Backoff delays between non-blocking cold-boot `verve-service` pipe readiness retries
+/// (`500ms, 1s, 2s, 2s, 3s, 3s, 4s`), capped overall by [`BOOT_SERVICE_RETRY_MAX_WINDOW`].
+pub(super) const BOOT_SERVICE_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+];
+
+/// Hard total window for cold-boot `verve-service` pipe readiness retries (25 s).
+pub(super) const BOOT_SERVICE_RETRY_MAX_WINDOW: Duration = Duration::from_secs(25);
+
+/// Maximum system uptime (`GetTickCount64`) during which an `AutoStart` service still in SCM
+/// `Stopped` state is treated as a cold-boot startup race rather than a dead service.
+pub(super) const COLD_BOOT_UPTIME_THRESHOLD: Duration = Duration::from_secs(120);
+
+/// Tracks an active non-blocking cold-boot `verve-service` pipe readiness retry schedule.
+#[derive(Debug, Clone)]
+pub(crate) struct BootServiceRetryState {
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) next_attempt: tokio::time::Instant,
+    pub(super) attempt_index: usize,
+}
+
+/// Returns `true` when an unprivileged Windows SCM observation indicates `verve-service` is still
+/// starting during cold boot and warrants bounded non-blocking pipe retries.
+pub(super) const fn should_retry_boot_service(
+    scm_state: WindowsServiceScmState,
+    system_uptime: Duration,
+) -> bool {
+    match scm_state {
+        WindowsServiceScmState::StartPending => true,
+        WindowsServiceScmState::Stopped { auto_start: true } => {
+            system_uptime.as_secs() < COLD_BOOT_UPTIME_THRESHOLD.as_secs()
+        }
+        WindowsServiceScmState::NotInstalled
+        | WindowsServiceScmState::Disabled
+        | WindowsServiceScmState::Stopped { auto_start: false }
+        | WindowsServiceScmState::Running => false,
+    }
+}
+
+fn is_service_pipe_not_ready_kernel_error(err: &KernelError) -> bool {
+    match err {
+        KernelError::Io(io_err) => {
+            io_err.kind() == std::io::ErrorKind::NotFound
+                || io_err.kind() == std::io::ErrorKind::ConnectionRefused
+                || io_err.raw_os_error() == Some(2)
+        }
+        KernelError::ServiceIpc {
+            kind: verve_kernel::ServiceErrorKind::Unreachable,
+            ..
+        }
+        | KernelError::ServiceUnavailable => true,
+        _ => false,
+    }
+}
+
+fn is_service_pipe_not_ready_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Kernel(k_err) => is_service_pipe_not_ready_kernel_error(k_err),
+        CoreError::ServiceUnavailable {
+            kind: ServiceErrorKind::Unreachable,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+async fn probe_boot_service_scm(
+    probe_override: Option<crate::coordinator::BootServiceScmProbe>,
+) -> Option<(WindowsServiceScmState, Duration)> {
+    if let Some(probe) = probe_override {
+        return tokio::task::spawn_blocking(move || probe())
+            .await
+            .ok()
+            .flatten();
+    }
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(|| {
+            verve_sys::query_windows_service_state(verve_protocol::WINDOWS_SERVICE_NAME)
+                .ok()
+                .map(|state| (state, verve_sys::windows_system_uptime()))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 /// Tracks an active non-blocking TUN startup/reload verification grace window.
 #[derive(Debug, Clone, Copy)]
@@ -118,26 +218,264 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
+    /// Returns the next scheduled cold-boot `verve-service` retry instant, if armed.
+    pub(super) fn boot_service_retry_next_attempt(&self) -> Option<tokio::time::Instant> {
+        self.boot_service_retry.as_ref().map(|s| s.next_attempt)
+    }
+
+    /// Cancels any active cold-boot `verve-service` retry schedule.
+    pub(super) fn cancel_boot_service_retry(&mut self, reset_transition_if_starting: bool) {
+        if self.boot_service_retry.take().is_some()
+            && reset_transition_if_starting
+            && self.snapshots.snapshot().runtime.kernel_transition
+                == KernelTransitionState::Starting
+        {
+            self.set_kernel_transition(KernelTransitionState::Idle);
+        }
+    }
+
+    fn boot_service_retry_delays(&self) -> &[Duration] {
+        self.config
+            .boot_service_retry_delays_override
+            .as_deref()
+            .unwrap_or(BOOT_SERVICE_RETRY_BACKOFFS)
+    }
+
+    fn boot_service_retry_max_window(&self) -> Duration {
+        self.config
+            .boot_service_retry_max_window_override
+            .unwrap_or(BOOT_SERVICE_RETRY_MAX_WINDOW)
+    }
+
+    async fn try_arm_boot_service_retry(&mut self, err: &CoreError) -> bool {
+        let Some((scm_state, uptime)) =
+            probe_boot_service_scm(self.config.boot_service_scm_probe.clone()).await
+        else {
+            return false;
+        };
+        if !should_retry_boot_service(scm_state, uptime) {
+            tracing::debug!(
+                ?scm_state,
+                uptime_secs = uptime.as_secs(),
+                "skipping cold-boot service pipe retry based on SCM state"
+            );
+            return false;
+        }
+        let max_window = self.boot_service_retry_max_window();
+        let Some(&first_delay) = self.boot_service_retry_delays().first() else {
+            return false;
+        };
+        if max_window.is_zero() {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let deadline = now + max_window;
+        let next_attempt = (now + first_delay).min(deadline);
+        tracing::info!(
+            ?scm_state,
+            uptime_secs = uptime.as_secs(),
+            delay_ms = u64::try_from(first_delay.as_millis()).unwrap_or(u64::MAX),
+            max_window_secs = max_window.as_secs(),
+            error = %err,
+            "verve-service pipe not ready during cold boot; scheduling non-blocking retry"
+        );
+        self.boot_service_retry = Some(BootServiceRetryState {
+            deadline,
+            next_attempt,
+            attempt_index: 1,
+        });
+        self.set_kernel_transition(KernelTransitionState::Starting);
+        true
+    }
+
+    async fn try_reschedule_boot_service_retry(
+        &mut self,
+        state: BootServiceRetryState,
+        err: &CoreError,
+    ) -> bool {
+        let Some((scm_state, uptime)) =
+            probe_boot_service_scm(self.config.boot_service_scm_probe.clone()).await
+        else {
+            return false;
+        };
+        if !should_retry_boot_service(scm_state, uptime) {
+            tracing::info!(
+                ?scm_state,
+                uptime_secs = uptime.as_secs(),
+                "stopping cold-boot service pipe retries after SCM state changed"
+            );
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= state.deadline {
+            return false;
+        }
+        let Some(&delay) = self.boot_service_retry_delays().get(state.attempt_index) else {
+            return false;
+        };
+        let next_attempt = (now + delay).min(state.deadline);
+        tracing::debug!(
+            attempt = state.attempt_index + 1,
+            ?scm_state,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            error = %err,
+            "verve-service pipe still not ready; scheduling next cold-boot retry"
+        );
+        self.boot_service_retry = Some(BootServiceRetryState {
+            deadline: state.deadline,
+            next_attempt,
+            attempt_index: state.attempt_index + 1,
+        });
+        self.set_kernel_transition(KernelTransitionState::Starting);
+        true
+    }
+
+    fn publish_boot_service_unavailable(&self, detail: &str) -> CoreError {
+        let err = CoreError::ServiceUnavailable {
+            kind: ServiceErrorKind::Unreachable,
+            detail: detail.to_owned(),
+        };
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.service_status = ServiceStatus::Unavailable {
+                reason: Some(detail.to_owned()),
+            };
+            runtime.service_error_kind = Some(ServiceErrorKind::Unreachable);
+            runtime.service_needs_repair = false;
+        });
+        err
+    }
+
+    /// Advances an armed non-blocking cold-boot `verve-service` retry attempt on `run_loop`.
+    pub(super) async fn poll_boot_service_retry(&mut self) {
+        let Some(state) = self.boot_service_retry.take() else {
+            return;
+        };
+        if !self.local.service_mode_enabled
+            || !matches!(self.supervisor, KernelSupervisor::Service(_))
+            || self.supervisor.is_running()
+            || self.service_maintenance.is_some()
+            || self.syncable.active_profile_id.is_none()
+        {
+            if self.snapshots.snapshot().runtime.kernel_transition
+                == KernelTransitionState::Starting
+            {
+                self.set_kernel_transition(KernelTransitionState::Idle);
+            }
+            self.mark_initial_bootstrap_settled("boot_service_retry_superseded");
+            return;
+        }
+
+        match self.bootstrap_runtime_inner(true).await {
+            Ok(()) => {
+                tracing::info!(
+                    attempts = state.attempt_index + 1,
+                    "verve-service became ready during cold-boot retry; kernel started"
+                );
+                self.pending_network_boot_retry = false;
+                self.set_kernel_transition(KernelTransitionState::Idle);
+                self.spawn_service_probe();
+                self.mark_initial_bootstrap_settled("boot_service_retry_succeeded");
+            }
+            Err(err) => {
+                if is_service_pipe_not_ready_error(&err)
+                    && self
+                        .try_reschedule_boot_service_retry(state.clone(), &err)
+                        .await
+                {
+                    return;
+                }
+                self.set_kernel_transition(KernelTransitionState::Idle);
+                let final_err = if is_service_pipe_not_ready_error(&err) {
+                    let detail = format!(
+                        "verve-service pipe did not become ready after {} cold-boot attempt(s): {}",
+                        state.attempt_index + 1,
+                        err
+                    );
+                    self.publish_boot_service_unavailable(&detail)
+                } else {
+                    err
+                };
+                tracing::warn!(
+                    error = %final_err,
+                    "cold-boot verve-service retry stopped without starting kernel"
+                );
+                self.snapshots
+                    .publish_runtime(|r| r.set_core_error(&final_err));
+                self.spawn_service_probe();
+                self.mark_initial_bootstrap_settled("boot_service_retry_exhausted");
+            }
+        }
+    }
+
     /// Async boot/runtime bootstrap: adopts any already-running service-supervised kernel, starts
     /// the kernel if an active profile is configured, applies desired OS system proxy intent once
     /// ready, and probes `verve-service` metadata afterwards so stale pre-start probes never
     /// overwrite the live running PID or re-inject a cleared `last_exit_reason`.
+    ///
+    /// When Service Mode encounters a `NotFound` pipe error during Windows cold boot while SCM
+    /// reports the service is still starting, arms a non-blocking `boot_service_retry` schedule
+    /// instead of immediately publishing a red fault.
     pub(super) async fn handle_bootstrap_runtime(&mut self) -> Result<(), CoreError> {
-        let res = self.bootstrap_runtime_inner().await;
-        self.spawn_service_probe();
-        res
+        self.cancel_boot_service_retry(false);
+        match self.bootstrap_runtime_inner(true).await {
+            Ok(()) => {
+                self.pending_network_boot_retry = false;
+                self.set_kernel_transition(KernelTransitionState::Idle);
+                self.spawn_service_probe();
+                self.mark_initial_bootstrap_settled("bootstrap_succeeded");
+                Ok(())
+            }
+            Err(err) => {
+                if matches!(self.supervisor, KernelSupervisor::Service(_))
+                    && is_service_pipe_not_ready_error(&err)
+                {
+                    if self.try_arm_boot_service_retry(&err).await {
+                        return Ok(());
+                    }
+                    self.set_kernel_transition(KernelTransitionState::Idle);
+                    let detail = err.to_string();
+                    let final_err = self.publish_boot_service_unavailable(&detail);
+                    self.spawn_service_probe();
+                    self.mark_initial_bootstrap_settled("bootstrap_service_unavailable");
+                    return Err(final_err);
+                }
+
+                self.set_kernel_transition(KernelTransitionState::Idle);
+                self.spawn_service_probe();
+                if self.config.launched_at_login && !is_permanent_start_error(&err) {
+                    self.pending_network_boot_retry = true;
+                }
+                self.mark_initial_bootstrap_settled("bootstrap_failed");
+                Err(err)
+            }
+        }
     }
 
-    async fn bootstrap_runtime_inner(&mut self) -> Result<(), CoreError> {
+    async fn bootstrap_runtime_inner(
+        &mut self,
+        defer_unreachable_for_boot_retry: bool,
+    ) -> Result<(), CoreError> {
         if matches!(self.supervisor, KernelSupervisor::Service(_)) {
-            let _ = self.supervisor.refresh_running().await;
-            if self.reconcile_existing_running_kernel().await?.is_some() {
-                return Ok(());
+            match self.supervisor.refresh_running().await {
+                Ok(_) => {
+                    if self.reconcile_existing_running_kernel().await?.is_some() {
+                        return Ok(());
+                    }
+                }
+                Err(err)
+                    if defer_unreachable_for_boot_retry
+                        && self.syncable.active_profile_id.is_some()
+                        && is_service_pipe_not_ready_kernel_error(&err) =>
+                {
+                    return Err(CoreError::Kernel(err));
+                }
+                Err(_) => {}
             }
         }
 
         if self.syncable.active_profile_id.is_some() && !self.supervisor.is_running() {
-            self.handle_start_kernel().await?;
+            self.handle_start_kernel_mode(defer_unreachable_for_boot_retry)
+                .await?;
         } else if self.supervisor.is_running()
             && self.syncable.system_proxy_enabled
             && !self.sysproxy_applied
@@ -312,19 +650,35 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_start_kernel(&mut self) -> Result<u32, CoreError> {
+        self.cancel_boot_service_retry(false);
+        self.pending_network_boot_retry = false;
+        self.handle_start_kernel_mode(false).await
+    }
+
+    async fn handle_start_kernel_mode(
+        &mut self,
+        defer_unreachable_for_boot_retry: bool,
+    ) -> Result<u32, CoreError> {
         let owns_transition =
             self.snapshots.snapshot().runtime.kernel_transition == KernelTransitionState::Idle;
         if owns_transition {
             self.set_kernel_transition(KernelTransitionState::Starting);
         }
-        let res = self.handle_start_kernel_inner().await;
-        if owns_transition {
+        let res = self
+            .handle_start_kernel_inner(defer_unreachable_for_boot_retry)
+            .await;
+        let keep_starting_for_boot_retry = defer_unreachable_for_boot_retry
+            && res.as_ref().is_err_and(is_service_pipe_not_ready_error);
+        if owns_transition && !keep_starting_for_boot_retry {
             self.set_kernel_transition(KernelTransitionState::Idle);
         }
         res
     }
 
-    async fn handle_start_kernel_inner(&mut self) -> Result<u32, CoreError> {
+    async fn handle_start_kernel_inner(
+        &mut self,
+        defer_unreachable_for_boot_retry: bool,
+    ) -> Result<u32, CoreError> {
         self.bump_service_probe_epoch();
         let _ = self.supervisor.refresh_running().await;
         if let Some(adopted_pid) = self.reconcile_existing_running_kernel().await? {
@@ -400,6 +754,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             Ok(pid) => pid,
             Err(err) => {
                 if matches!(self.supervisor, KernelSupervisor::Service(_)) {
+                    if defer_unreachable_for_boot_retry
+                        && is_service_pipe_not_ready_kernel_error(&err)
+                    {
+                        return Err(CoreError::Kernel(err));
+                    }
                     let kind = ServiceErrorKind::from_kernel_error(&err);
                     let needs_repair = kind.needs_service_repair();
                     let reason = err.to_string();
@@ -453,6 +812,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_stop_kernel(&mut self) -> Result<(), CoreError> {
+        self.cancel_boot_service_retry(true);
+        self.pending_network_boot_retry = false;
+        self.mark_initial_bootstrap_settled("stop_kernel");
         let owns_transition =
             self.snapshots.snapshot().runtime.kernel_transition == KernelTransitionState::Idle;
         if owns_transition {
@@ -511,6 +873,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) async fn handle_restart_kernel(&mut self) -> Result<u32, CoreError> {
+        self.cancel_boot_service_retry(false);
+        self.pending_network_boot_retry = false;
         self.set_kernel_transition(KernelTransitionState::Restarting);
         let res = async {
             let _ = self.supervisor.refresh_running().await;
@@ -1057,6 +1421,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let was_tun_active = self.snapshots.snapshot().runtime.tun_enabled;
         self.shutdown_token.cancel();
+        self.cancel_boot_service_retry(true);
+        self.pending_network_boot_retry = false;
+        self.mark_initial_bootstrap_settled("shutdown");
         self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;
@@ -1105,6 +1472,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let deadline = tokio::time::Instant::now() + SESSION_ENDING_HARD_DEADLINE;
         self.shutdown_token.cancel();
+        self.cancel_boot_service_retry(true);
+        self.pending_network_boot_retry = false;
+        self.mark_initial_bootstrap_settled("session_ending");
         self.clear_tun_start_verification();
         self.kernel_expected_running = false;
         self.watchdog_consecutive_ipc_failures = 0;

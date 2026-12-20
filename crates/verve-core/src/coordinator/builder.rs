@@ -20,7 +20,7 @@ use verve_sync::DynBackupBackend;
 use verve_sys::{
     AutoLaunchBackend, InMemoryAutoLaunchBackend, InMemorySystemProxyBackend, OsAutoLaunchBackend,
     OsEventBus, OsSystemProxyBackend, SysError, SystemProxyBackend, SystemProxySnapshot,
-    SystemProxyState,
+    SystemProxyState, WindowsServiceScmState,
 };
 
 use crate::commands::CommandBus;
@@ -46,6 +46,12 @@ const DEFAULT_CRASH_RESTART_BASE_DELAY: Duration = Duration::from_secs(1);
 
 /// Callback invoked when `local.mihomo_binary_path` or discovered kernel binary path updates.
 pub type BinaryPathUpdater = Arc<dyn Fn(PathBuf) + Send + Sync>;
+
+/// Optional read-only probe returning `(WindowsServiceScmState, system_uptime)` for cold-boot
+/// `verve-service` pipe readiness retries (defaults to unprivileged Windows SCM + `GetTickCount64`
+/// on Windows, or overridable for deterministic cross-platform headless tests).
+pub type BootServiceScmProbe =
+    Arc<dyn Fn() -> Option<(WindowsServiceScmState, Duration)> + Send + Sync>;
 
 /// Configuration parameters for spawning an [`AppCoordinator`].
 #[derive(Clone)]
@@ -76,6 +82,12 @@ pub struct CoordinatorConfig {
     /// Defaults to `false` so headless tests never hit the network unexpectedly; desktop
     /// bootstrap enables this via [`MihomoCoordinatorBuilder::auto_check_updates_on_boot`].
     pub auto_check_updates_on_boot: bool,
+    /// Whether this process was launched by OS login auto-start (`--autostart`).
+    ///
+    /// When `true`, background startup release checks stagger an extra 15 s after
+    /// `initial_bootstrap_settled` to avoid login I/O storms, and transient offline boot failures
+    /// arm a one-shot retry on the first `OsEvent::NetworkChanged`.
+    pub launched_at_login: bool,
     /// Whether to precheck TCP bindability of `mixed_port` before starting the kernel or
     /// changing `mixed_port`.
     ///
@@ -90,6 +102,17 @@ pub struct CoordinatorConfig {
     /// Optional override for the TUN device startup/toggle verification grace window
     /// (primarily for fast deterministic tests).
     pub tun_start_verify_timeout_override: Option<Duration>,
+    /// Optional override probe for Windows SCM state + OS uptime during cold-boot service retries.
+    pub boot_service_scm_probe: Option<BootServiceScmProbe>,
+    /// Optional override backoff delays for cold-boot `verve-service` pipe readiness retries.
+    pub boot_service_retry_delays_override: Option<Vec<Duration>>,
+    /// Optional override total time budget for cold-boot `verve-service` retries (defaults to 25 s).
+    pub boot_service_retry_max_window_override: Option<Duration>,
+    /// Optional override safety timeout before `initial_bootstrap_settled` force-settles (defaults to 30 s).
+    pub bootstrap_settle_timeout_override: Option<Duration>,
+    /// Optional override stagger delay before running the startup automatic update check when
+    /// [`Self::launched_at_login`] is `true` (defaults to 15 s).
+    pub autostart_update_check_delay_override: Option<Duration>,
     /// First automatic restart delay after an unexpected kernel exit; later attempts double it
     /// (1 s, 2 s, 4 s by default) until more than three crashes within 60 s stop the retries.
     pub crash_restart_base_delay: Duration,
@@ -144,6 +167,12 @@ impl CoordinatorConfig {
         self
     }
 
+    /// Marks whether this process was launched by OS login auto-start (`--autostart`).
+    pub fn with_launched_at_login(mut self, enabled: bool) -> Self {
+        self.launched_at_login = enabled;
+        self
+    }
+
     /// Enables or disables `mixed_port` TCP bindability prechecks before kernel start/port change.
     pub fn with_port_precheck(mut self, enabled: bool) -> Self {
         self.precheck_mixed_port = enabled;
@@ -175,6 +204,7 @@ impl fmt::Debug for CoordinatorConfig {
                 "auto_check_updates_on_boot",
                 &self.auto_check_updates_on_boot,
             )
+            .field("launched_at_login", &self.launched_at_login)
             .field("precheck_mixed_port", &self.precheck_mixed_port)
             .field("kernel_watchdog_interval", &self.kernel_watchdog_interval)
             .field(
@@ -184,6 +214,26 @@ impl fmt::Debug for CoordinatorConfig {
             .field(
                 "tun_start_verify_timeout_override",
                 &self.tun_start_verify_timeout_override,
+            )
+            .field(
+                "has_boot_service_scm_probe",
+                &self.boot_service_scm_probe.is_some(),
+            )
+            .field(
+                "boot_service_retry_delays_override",
+                &self.boot_service_retry_delays_override,
+            )
+            .field(
+                "boot_service_retry_max_window_override",
+                &self.boot_service_retry_max_window_override,
+            )
+            .field(
+                "bootstrap_settle_timeout_override",
+                &self.bootstrap_settle_timeout_override,
+            )
+            .field(
+                "autostart_update_check_delay_override",
+                &self.autostart_update_check_delay_override,
             )
             .field("crash_restart_base_delay", &self.crash_restart_base_delay)
             .field("geo_data_sources", &self.geo_data_sources)
@@ -237,10 +287,16 @@ impl Default for CoordinatorConfig {
             closed_connections_capacity: DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
             auto_start_on_boot: false,
             auto_check_updates_on_boot: false,
+            launched_at_login: false,
             precheck_mixed_port: false,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
             sysproxy_guard_interval_override: None,
             tun_start_verify_timeout_override: None,
+            boot_service_scm_probe: None,
+            boot_service_retry_delays_override: None,
+            boot_service_retry_max_window_override: None,
+            bootstrap_settle_timeout_override: None,
+            autostart_update_check_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: Vec::new(),
             bundled_geo_data_dir: None,
@@ -270,6 +326,7 @@ pub struct CoordinatorHandle<K: ProxyKernel> {
     snapshots: Arc<SnapshotStore>,
     telemetry: TelemetryHub<K>,
     kernel: Arc<K>,
+    initial_bootstrap_settled: tokio::sync::watch::Receiver<bool>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -279,6 +336,7 @@ impl<K: ProxyKernel> CoordinatorHandle<K> {
         snapshots: Arc<SnapshotStore>,
         telemetry: TelemetryHub<K>,
         kernel: Arc<K>,
+        initial_bootstrap_settled: tokio::sync::watch::Receiver<bool>,
         task: JoinHandle<()>,
     ) -> Self {
         Self {
@@ -286,8 +344,20 @@ impl<K: ProxyKernel> CoordinatorHandle<K> {
             snapshots,
             telemetry,
             kernel,
+            initial_bootstrap_settled,
             task: Some(task),
         }
+    }
+
+    /// Returns a cloned watch receiver signalling when initial boot reconciliation (geo download,
+    /// kernel start, and any cold-boot `verve-service` retries) has settled or hit its 30 s cap.
+    pub fn subscribe_initial_bootstrap_settled(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.initial_bootstrap_settled.clone()
+    }
+
+    /// Returns `true` once the coordinator's initial bootstrap phase has settled.
+    pub fn is_initial_bootstrap_settled(&self) -> bool {
+        *self.initial_bootstrap_settled.borrow()
     }
 
     /// Returns a reference to the clonable [`CommandBus`].
@@ -406,6 +476,7 @@ pub struct MihomoCoordinatorBuilder {
     closed_connections_capacity: usize,
     auto_start_on_boot: bool,
     auto_check_updates_on_boot: bool,
+    launched_at_login: bool,
     precheck_mixed_port: bool,
     kernel_watchdog_interval: Duration,
     geo_data_sources: Vec<String>,
@@ -441,6 +512,7 @@ impl MihomoCoordinatorBuilder {
             closed_connections_capacity: DEFAULT_CLOSED_CONNECTIONS_CAPACITY,
             auto_start_on_boot: false,
             auto_check_updates_on_boot: false,
+            launched_at_login: false,
             precheck_mixed_port: true,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
             geo_data_sources: crate::geo::DEFAULT_GEO_DATA_SOURCES
@@ -531,6 +603,12 @@ impl MihomoCoordinatorBuilder {
     /// Enables or disables automatic boot-time release update checks (when `local.auto_check_updates` is `true`).
     pub fn auto_check_updates_on_boot(mut self, enabled: bool) -> Self {
         self.auto_check_updates_on_boot = enabled;
+        self
+    }
+
+    /// Marks whether this process was started by OS login auto-launch (`--autostart`).
+    pub fn launched_at_login(mut self, enabled: bool) -> Self {
+        self.launched_at_login = enabled;
         self
     }
 
@@ -683,10 +761,16 @@ impl MihomoCoordinatorBuilder {
             closed_connections_capacity: self.closed_connections_capacity,
             auto_start_on_boot: self.auto_start_on_boot,
             auto_check_updates_on_boot: self.auto_check_updates_on_boot,
+            launched_at_login: self.launched_at_login,
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
             tun_start_verify_timeout_override: None,
+            boot_service_scm_probe: None,
+            boot_service_retry_delays_override: None,
+            boot_service_retry_max_window_override: None,
+            bootstrap_settle_timeout_override: None,
+            autostart_update_check_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
             bundled_geo_data_dir: self.bundled_geo_data_dir,
@@ -772,10 +856,16 @@ impl MihomoCoordinatorBuilder {
             closed_connections_capacity: self.closed_connections_capacity,
             auto_start_on_boot: self.auto_start_on_boot,
             auto_check_updates_on_boot: self.auto_check_updates_on_boot,
+            launched_at_login: self.launched_at_login,
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
             tun_start_verify_timeout_override: None,
+            boot_service_scm_probe: None,
+            boot_service_retry_delays_override: None,
+            boot_service_retry_max_window_override: None,
+            bootstrap_settle_timeout_override: None,
+            autostart_update_check_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
             bundled_geo_data_dir: self.bundled_geo_data_dir,
@@ -854,6 +944,14 @@ pub(super) fn default_system_proxy_backend() -> Arc<dyn SystemProxyBackend> {
     }
 }
 
+pub(crate) const fn auto_launch_args(silent_start: bool) -> &'static [&'static str] {
+    if silent_start {
+        &["--autostart", "--silent"]
+    } else {
+        &["--autostart"]
+    }
+}
+
 pub(super) fn default_auto_launch_backend(
     silent_start: bool,
 ) -> Result<Arc<dyn AutoLaunchBackend>, CoreError> {
@@ -861,7 +959,7 @@ pub(super) fn default_auto_launch_backend(
         return Ok(Arc::new(InMemoryAutoLaunchBackend::default()));
     }
     let exe = std::env::current_exe().map_err(|err| CoreError::Sys(SysError::Io(err)))?;
-    let args: &[&str] = if silent_start { &["--silent"] } else { &[] };
+    let args = auto_launch_args(silent_start);
     // Keep debug (`cargo run`) builds separate from installed release builds so development
     // sessions never overwrite `HKCU\Run\Verve`.
     let app_name = if verve_config::is_dev_build() {
@@ -887,6 +985,10 @@ impl AutoLaunchBackend for SharedAutoLaunchBackend {
 
     fn is_disabled_by_os(&self) -> Result<bool, SysError> {
         self.0.is_disabled_by_os()
+    }
+
+    fn matches_expected_command(&self) -> Result<bool, SysError> {
+        self.0.matches_expected_command()
     }
 }
 
@@ -914,4 +1016,15 @@ pub(crate) struct LoadedSettings {
     pub(crate) syncable: SyncableConfig,
     pub(crate) local: LocalMachineConfig,
     pub(crate) store_notices: Vec<StoreNotice>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_launch_args_always_include_autostart_and_coordinate_silent_flag() {
+        assert_eq!(auto_launch_args(false), &["--autostart"]);
+        assert_eq!(auto_launch_args(true), &["--autostart", "--silent"]);
+    }
 }

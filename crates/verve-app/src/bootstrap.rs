@@ -83,6 +83,31 @@ where
         .any(|arg| matches!(arg.as_ref(), "--silent" | "-s"))
 }
 
+/// Returns `true` when CLI arguments indicate OS login auto-launch (`--autostart`).
+pub fn resolve_autostart_from_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|arg| arg.as_ref() == "--autostart")
+}
+
+/// Decides whether Verve should remain hidden in the system tray at startup.
+///
+/// Even when silent start is configured or requested via `--silent`, falls back to opening the
+/// main window if `tray_is_native` is `false` (for example after Explorer tray creation failed and
+/// fell back to [`verve_core::sys::HeadlessTrayBackend`]), preventing an unreachable ghost process.
+pub const fn should_start_silently(
+    cli_silent: bool,
+    config_silent_start: bool,
+    has_initial_deep_link: bool,
+    tray_is_native: bool,
+) -> bool {
+    (cli_silent || config_silent_start) && !has_initial_deep_link && tray_is_native
+}
+
 fn init_logging(data_dir: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let logs_dir = data_dir.join("logs");
@@ -115,14 +140,19 @@ struct BootBackend {
     shutdown_fn: Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>,
 }
 
-fn spawn_backend(data_dir: &Path, os_events: OsEventBus) -> Result<BootBackend, CoreError> {
+fn spawn_backend(
+    data_dir: &Path,
+    os_events: OsEventBus,
+    launched_at_login: bool,
+) -> Result<BootBackend, CoreError> {
     let service_ipc_client: Arc<dyn ServiceIpcClient> =
         Arc::new(ProtocolServiceIpcClient::new(default_service_ipc_endpoint()));
     let mut builder = MihomoCoordinatorBuilder::new(data_dir)
         .service_ipc_client(service_ipc_client)
         .os_events(os_events)
         .auto_start_on_boot(true)
-        .auto_check_updates_on_boot(true);
+        .auto_check_updates_on_boot(true)
+        .launched_at_login(launched_at_login);
     if is_dev_build() {
         // `verve-mihomo-default` belongs to an installed release that may run alongside.
         builder = builder.control_endpoint(ControlEndpoint::default_for_session("dev"));
@@ -211,6 +241,7 @@ pub fn run_desktop_app() {
     let args: Vec<String> = std::env::args().collect();
     let data_dir = resolve_data_dir_from_args(&args);
     let cli_silent = resolve_silent_start_from_args(&args);
+    let cli_autostart = resolve_autostart_from_args(&args);
     let initial_deep_link = extract_deep_link_from_args(&args);
     let _log_guard = init_logging(&data_dir);
     crate::crash::install_panic_hook(data_dir.join("logs"));
@@ -285,7 +316,9 @@ pub fn run_desktop_app() {
         }
     });
 
-    let backend = match tokio_rt.block_on(async { spawn_backend(&data_dir, os_events.clone()) }) {
+    let backend = match tokio_rt
+        .block_on(async { spawn_backend(&data_dir, os_events.clone(), cli_autostart) })
+    {
         Ok(backend) => backend,
         Err(err) => {
             report_fatal_startup_error(
@@ -318,7 +351,7 @@ pub fn run_desktop_app() {
                 cx.set_global(PendingCrashNotice(crash_notice));
                 let initial_settings = snapshots.snapshot().settings.clone();
                 let syncable = initial_settings.syncable.clone();
-                let start_silently = (cli_silent || initial_settings.local.silent_start)
+                let requested_silent = (cli_silent || initial_settings.local.silent_start)
                     && initial_deep_link.is_none();
                 let initial_window_size = resolve_saved_window_size(&initial_settings.local);
                 crate::i18n::apply_locale(&syncable.locale);
@@ -342,6 +375,13 @@ pub fn run_desktop_app() {
                 let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
                 let (tray_rich_tx, tray_rich_rx) = tokio::sync::mpsc::unbounded_channel();
                 let tray_backend = create_platform_tray_with_rich_actions(tray_tx, tray_rich_tx);
+                let tray_is_native = tray_backend.is_native();
+                let start_silently = should_start_silently(
+                    cli_silent,
+                    initial_settings.local.silent_start,
+                    initial_deep_link.is_some(),
+                    tray_is_native,
+                );
 
                 let open_store = store.clone();
                 let open_commands = commands.clone();
@@ -391,6 +431,11 @@ pub fn run_desktop_app() {
                 if start_silently {
                     tracing::info!("silent start active; staying resident in system tray");
                 } else {
+                    if requested_silent && !tray_is_native {
+                        tracing::warn!(
+                            "silent start requested, but native system tray is unavailable; opening main window to prevent an unreachable background process"
+                        );
+                    }
                     let open_task = tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx));
                     cx.spawn(async move |_| {
                         if let Err(err) = open_task.await {
@@ -534,5 +579,41 @@ mod tests {
             "/tmp/verve",
             "--silent"
         ]));
+    }
+
+    #[test]
+    fn resolves_autostart_flag_from_cli_args() {
+        assert!(!resolve_autostart_from_args(["verve"]));
+        assert!(!resolve_autostart_from_args(["verve", "--silent"]));
+        assert!(resolve_autostart_from_args(["verve", "--autostart"]));
+        assert!(resolve_autostart_from_args([
+            "verve",
+            "--autostart",
+            "--silent"
+        ]));
+    }
+
+    #[test]
+    fn headless_tray_backend_disables_silent_start_to_prevent_ghost_process() {
+        use verve_core::sys::{HeadlessTrayBackend, TrayBackend};
+
+        let (headless, _rx) = HeadlessTrayBackend::new();
+        assert!(!headless.is_native());
+        assert!(
+            !should_start_silently(true, false, false, headless.is_native()),
+            "CLI --silent with headless tray must open main window"
+        );
+        assert!(
+            !should_start_silently(false, true, false, headless.is_native()),
+            "config silent_start with headless tray must open main window"
+        );
+        assert!(
+            should_start_silently(true, false, false, true),
+            "CLI --silent with native tray stays hidden in tray"
+        );
+        assert!(
+            !should_start_silently(true, true, true, true),
+            "deep-link launch opens main window even with native tray"
+        );
     }
 }

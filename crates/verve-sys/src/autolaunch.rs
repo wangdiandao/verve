@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 
@@ -24,6 +24,16 @@ pub trait AutoLaunchBackend: Send + Sync {
     /// Verve does not clobber a user's manual disable in Windows Task Manager.
     fn is_disabled_by_os(&self) -> Result<bool, SysError> {
         Ok(false)
+    }
+
+    /// Returns `true` when the registered OS auto-launch target matches this backend's expected
+    /// executable path and arguments (or when the backend does not track command drift).
+    ///
+    /// Startup reconciliation uses this to refresh stale `HKCU\...\Run` entries after moving a
+    /// portable directory or updating `--autostart` / `--silent` flags while still honoring
+    /// [`Self::is_disabled_by_os`].
+    fn matches_expected_command(&self) -> Result<bool, SysError> {
+        Ok(true)
     }
 }
 
@@ -91,19 +101,145 @@ fn is_windows_task_manager_disabled(app_name: &str) -> bool {
     is_startup_approved_disabled(&buf[..len])
 }
 
+/// Formats the canonical Windows `HKCU\...\Run` command line matching `auto-launch`'s quoting
+/// rules (`"<exe>" arg1 arg2 ...`) so drift checks compare identically across installs and flags.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn format_windows_run_command(app_path: &str, args: &[&str]) -> String {
+    let trimmed = app_path
+        .strip_prefix('"')
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap_or(app_path);
+    let mut command = format!("\"{trimmed}\"");
+    for arg in args {
+        command.push(' ');
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+            command.push_str(arg);
+            continue;
+        }
+        command.push('"');
+        let mut backslashes = 0usize;
+        for c in arg.chars() {
+            if c == '\\' {
+                backslashes += 1;
+                continue;
+            }
+            let count = if c == '"' {
+                backslashes * 2 + 1
+            } else {
+                backslashes
+            };
+            for _ in 0..count {
+                command.push('\\');
+            }
+            command.push(c);
+            backslashes = 0;
+        }
+        for _ in 0..(backslashes * 2) {
+            command.push('\\');
+        }
+        command.push('"');
+    }
+    command
+}
+
+#[cfg(windows)]
+fn read_windows_run_command(app_name: &str) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    const RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+
+    let subkey: Vec<u16> = OsStr::new(RUN_SUBKEY)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = OsStr::new(app_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: Read-only registry open with NUL-terminated UTF-16 subkey.
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return None;
+    }
+
+    let mut reg_type: u32 = 0;
+    let mut cb_data: u32 = 0;
+    // SAFETY: Size probe for the registry string value.
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            &mut reg_type,
+            ptr::null_mut(),
+            &mut cb_data,
+        )
+    };
+    if size_status != ERROR_SUCCESS
+        || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+        || cb_data == 0
+    {
+        // SAFETY: Closing the handle opened by `RegOpenKeyExW`.
+        unsafe { RegCloseKey(hkey) };
+        return None;
+    }
+
+    let wide_len = (cb_data as usize).div_ceil(2);
+    let mut buf = vec![0u16; wide_len];
+    let mut read_bytes = u32::try_from(buf.len().saturating_mul(2)).unwrap_or(cb_data);
+    // SAFETY: `buf` is at least `read_bytes` bytes long and `hkey` is open.
+    let query_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut read_bytes,
+        )
+    };
+    // SAFETY: Closing the handle opened by `RegOpenKeyExW`.
+    unsafe { RegCloseKey(hkey) };
+
+    if query_status != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+        return None;
+    }
+    let units = ((read_bytes as usize) / 2).min(buf.len());
+    let slice = &buf[..units];
+    let trimmed = match slice.iter().position(|&c| c == 0) {
+        Some(pos) => &slice[..pos],
+        None => slice,
+    };
+    Some(String::from_utf16_lossy(trimmed))
+}
+
 /// Production [`AutoLaunchBackend`] backed by the `auto-launch` crate with Windows Task Manager
-/// `StartupApproved\Run` awareness.
+/// `StartupApproved\Run` awareness and target command drift detection.
 #[derive(Debug, Clone)]
 pub struct OsAutoLaunchBackend {
     inner: AutoLaunch,
     #[cfg_attr(not(windows), allow(dead_code))]
     app_name: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    expected_command: String,
 }
 
 impl OsAutoLaunchBackend {
     /// Builds a platform auto-launch handle for `app_name` pointing to `app_path` with `args`.
     pub fn new(app_name: &str, app_path: &Path, args: &[&str]) -> Result<Self, SysError> {
         let app_path_str = app_path.to_string_lossy();
+        let expected_command = format_windows_run_command(app_path_str.as_ref(), args);
         let mut builder = AutoLaunchBuilder::new();
         builder
             .set_app_name(app_name)
@@ -119,6 +255,7 @@ impl OsAutoLaunchBackend {
         Ok(Self {
             inner,
             app_name: app_name.to_owned(),
+            expected_command,
         })
     }
 }
@@ -155,13 +292,35 @@ impl AutoLaunchBackend for OsAutoLaunchBackend {
             Ok(false)
         }
     }
+
+    fn matches_expected_command(&self) -> Result<bool, SysError> {
+        #[cfg(windows)]
+        {
+            let Some(actual) = read_windows_run_command(&self.app_name) else {
+                return Ok(false);
+            };
+            Ok(actual.trim() == self.expected_command.trim())
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(true)
+        }
+    }
 }
 
 /// In-memory [`AutoLaunchBackend`] for tests that must not touch host registry/autostart files.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InMemoryAutoLaunchBackend {
     enabled: Arc<AtomicBool>,
     disabled_by_os: Arc<AtomicBool>,
+    command_matches: Arc<AtomicBool>,
+    enable_calls: Arc<AtomicUsize>,
+}
+
+impl Default for InMemoryAutoLaunchBackend {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl InMemoryAutoLaunchBackend {
@@ -170,12 +329,24 @@ impl InMemoryAutoLaunchBackend {
         Self {
             enabled: Arc::new(AtomicBool::new(initial)),
             disabled_by_os: Arc::new(AtomicBool::new(false)),
+            command_matches: Arc::new(AtomicBool::new(true)),
+            enable_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     /// Simulates Windows Task Manager disabling or re-approving the auto-launch entry.
     pub fn set_disabled_by_os(&self, disabled: bool) {
         self.disabled_by_os.store(disabled, Ordering::SeqCst);
+    }
+
+    /// Simulates executable path or argument drift in the registered OS auto-launch entry.
+    pub fn set_command_matches(&self, matches: bool) {
+        self.command_matches.store(matches, Ordering::SeqCst);
+    }
+
+    /// Returns how many times [`AutoLaunchBackend::set_enabled`] was called with `true`.
+    pub fn enable_calls(&self) -> usize {
+        self.enable_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -191,12 +362,18 @@ impl AutoLaunchBackend for InMemoryAutoLaunchBackend {
         self.enabled.store(enabled, Ordering::SeqCst);
         if enabled {
             self.disabled_by_os.store(false, Ordering::SeqCst);
+            self.command_matches.store(true, Ordering::SeqCst);
+            self.enable_calls.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
     }
 
     fn is_disabled_by_os(&self) -> Result<bool, SysError> {
         Ok(self.disabled_by_os.load(Ordering::SeqCst))
+    }
+
+    fn matches_expected_command(&self) -> Result<bool, SysError> {
+        Ok(self.command_matches.load(Ordering::SeqCst))
     }
 }
 
@@ -239,8 +416,12 @@ impl<B: AutoLaunchBackend> AutoLaunchManager<B> {
             return Ok(false);
         }
         let current = self.backend.is_enabled()?;
-        if current != desired_enabled {
-            self.backend.set_enabled(desired_enabled)?;
+        if desired_enabled {
+            if !current || !self.backend.matches_expected_command()? {
+                self.backend.set_enabled(true)?;
+            }
+        } else if current {
+            self.backend.set_enabled(false)?;
         }
         Ok(desired_enabled)
     }
@@ -308,5 +489,42 @@ mod tests {
         assert!(is_startup_approved_disabled(&[
             0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         ]));
+    }
+
+    #[test]
+    fn reconcile_refreshes_drifted_command_when_not_disabled_by_os() {
+        let backend = InMemoryAutoLaunchBackend::new(true);
+        backend.set_command_matches(false);
+        let manager = AutoLaunchManager::new(backend.clone());
+
+        assert!(manager.reconcile(true).unwrap());
+        assert_eq!(backend.enable_calls(), 1);
+        assert!(backend.matches_expected_command().unwrap());
+
+        // No redundant writes once command matches.
+        assert!(manager.reconcile(true).unwrap());
+        assert_eq!(backend.enable_calls(), 1);
+
+        // Drift must still be ignored when Task Manager disabled the startup item.
+        backend.set_command_matches(false);
+        backend.set_disabled_by_os(true);
+        assert!(!manager.reconcile(true).unwrap());
+        assert_eq!(backend.enable_calls(), 1);
+        assert!(backend.is_disabled_by_os().unwrap());
+    }
+
+    #[test]
+    fn format_windows_run_command_matches_auto_launch_quoting() {
+        assert_eq!(
+            format_windows_run_command(r"C:\Program Files\Verve\verve-app.exe", &["--autostart"]),
+            r#""C:\Program Files\Verve\verve-app.exe" --autostart"#
+        );
+        assert_eq!(
+            format_windows_run_command(
+                r"C:\Program Files\Verve\verve-app.exe",
+                &["--autostart", "--silent"],
+            ),
+            r#""C:\Program Files\Verve\verve-app.exe" --autostart --silent"#
+        );
     }
 }

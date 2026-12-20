@@ -390,6 +390,15 @@ pub trait TrayBackend: Send {
     fn update_tooltip_detail(&mut self, _detail: &str) -> Result<(), SysError> {
         Ok(())
     }
+
+    /// Returns `true` when this backend renders a real OS system tray icon, or `false` for
+    /// headless fallback backends such as [`HeadlessTrayBackend`].
+    ///
+    /// Desktop bootstrap checks this so `silent_start` falls back to opening the main window when
+    /// no native tray icon can be registered (preventing an unreachable ghost process).
+    fn is_native(&self) -> bool {
+        true
+    }
 }
 
 /// Headless in-memory [`TrayBackend`] recording state transitions and injecting test actions.
@@ -496,6 +505,10 @@ impl TrayBackend for HeadlessTrayBackend {
     fn update_tooltip_detail(&mut self, detail: &str) -> Result<(), SysError> {
         self.tooltip_details.push(detail.to_owned());
         Ok(())
+    }
+
+    fn is_native(&self) -> bool {
+        false
     }
 }
 
@@ -610,6 +623,10 @@ mod tests {
         let (action_tx, mut rx) = mpsc::unbounded_channel();
         let (rich_tx, mut rich_rx) = mpsc::unbounded_channel();
         let mut backend = HeadlessTrayBackend::with_rich_sender(action_tx, rich_tx);
+        assert!(
+            !backend.is_native(),
+            "headless fallback tray must report is_native() == false"
+        );
 
         let state1 = TrayMenuState {
             window_visible: true,

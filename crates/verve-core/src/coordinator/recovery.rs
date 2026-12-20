@@ -77,7 +77,7 @@ pub(crate) enum DeferredStart {
 }
 
 /// Errors that a plain restart cannot fix (configuration, port conflict, or installation/service problems).
-fn is_permanent_start_error(err: &CoreError) -> bool {
+pub(super) fn is_permanent_start_error(err: &CoreError) -> bool {
     match err {
         CoreError::Compile(_)
         | CoreError::NoActiveProfile
@@ -228,6 +228,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         resume_kernel: bool,
         start_on_success: bool,
     ) {
+        self.cancel_boot_service_retry(true);
         tracing::info!(
             resume_kernel,
             start_on_success,

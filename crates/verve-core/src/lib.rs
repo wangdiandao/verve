@@ -26,8 +26,8 @@ pub use commands::{
     ProxyCommand, ServiceControlAction, SettingsCommand,
 };
 pub use coordinator::{
-    AppCoordinator, CoordinatorConfig, CoordinatorHandle, DEFAULT_SHUTDOWN_TIMEOUT,
-    MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
+    AppCoordinator, BootServiceScmProbe, CoordinatorConfig, CoordinatorHandle,
+    DEFAULT_SHUTDOWN_TIMEOUT, MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
 };
 pub use diagnostics::{
     ConnectionQualityCheck, ConnectionQualityCheckId, ConnectionQualitySeverity, DiagnosticPreview,

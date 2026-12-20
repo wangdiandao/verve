@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use verve_compiler::CompilerPipeline;
 use verve_config::{
@@ -53,8 +53,8 @@ use crate::updater::{
 };
 
 pub use builder::{
-    CoordinatorConfig, CoordinatorHandle, DEFAULT_SHUTDOWN_TIMEOUT, MihomoCoordinatorBuilder,
-    resolve_default_mihomo_kernel,
+    BootServiceScmProbe, CoordinatorConfig, CoordinatorHandle, DEFAULT_SHUTDOWN_TIMEOUT,
+    MihomoCoordinatorBuilder, resolve_default_mihomo_kernel,
 };
 
 use builder::{
@@ -63,9 +63,14 @@ use builder::{
 };
 
 const AUTO_UPDATE_TICK_SECS: u64 = 60;
-/// Short startup delay before checking due remote profile updates so boot stays responsive
-/// without waiting a full 60-second tick.
+/// Short startup delay before checking due remote profile updates once initial bootstrap settles.
 const INITIAL_PROFILE_AUTO_UPDATE_DELAY: Duration = Duration::from_secs(5);
+/// Safety cap before `initial_bootstrap_settled` force-settles so background checks are never
+/// starved indefinitely if startup stalls.
+const INITIAL_BOOTSTRAP_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Additional stagger applied to the startup automatic update check when launched at OS login
+/// (`--autostart`) so release checks avoid cold-boot I/O and DHCP storms.
+const AUTOSTART_UPDATE_CHECK_DELAY: Duration = Duration::from_secs(15);
 /// Trailing-edge debounce window for OS `WakeUp` / `NetworkChanged` bursts inside the coordinator.
 const OS_TRANSITION_DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -210,6 +215,19 @@ pub struct AppCoordinator<K: ProxyKernel> {
     /// Non-blocking grace window while waiting for Mihomo/Wintun to bring up the TUN device
     /// after kernel start, clean restart, or an in-place TUN `PATCH /configs`.
     tun_start_verify: Option<lifecycle::TunStartVerifyState>,
+    /// Non-blocking cold-boot retry state while waiting for `verve-service` to bind its Named Pipe.
+    pub(super) boot_service_retry: Option<lifecycle::BootServiceRetryState>,
+    /// Unified startup settlement gate (`false` -> `true` once boot/geo/service retries settle or
+    /// after the 30 s safety fallback) for staggering startup background checks.
+    pub(super) initial_bootstrap_settled_tx: watch::Sender<bool>,
+    /// Safety fallback deadline ensuring `initial_bootstrap_settled` always resolves within 30 s.
+    pub(super) bootstrap_settle_deadline: Option<tokio::time::Instant>,
+    /// Scheduled instant for the staggered initial automatic release update check.
+    pub(super) initial_update_check_due: Option<tokio::time::Instant>,
+    /// Scheduled instant for the initial due remote profile refresh check after bootstrap settles.
+    pub(super) initial_profile_update_due: Option<tokio::time::Instant>,
+    /// Armed when an offline cold boot fails so the first `OsEvent::NetworkChanged` retries once.
+    pub(super) pending_network_boot_retry: bool,
     /// Recent times the System Proxy Guard found the OS proxy changed away from Verve.
     pub(super) sysproxy_guard_tampers: VecDeque<Instant>,
     /// Whether the guard stopped re-applying because of repeated external changes.
@@ -457,6 +475,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let (tx, rx) = mpsc::channel(config.command_buffer_capacity.max(1));
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        let (initial_bootstrap_settled_tx, initial_bootstrap_settled_rx) = watch::channel(false);
         let bus = CommandBus::new(tx);
 
         let shutdown_token = CancellationToken::new();
@@ -495,6 +514,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             last_sysproxy_guard_check: Instant::now(),
             last_runtime_readback: Instant::now(),
             tun_start_verify: None,
+            boot_service_retry: None,
+            initial_bootstrap_settled_tx,
+            bootstrap_settle_deadline: None,
+            initial_update_check_due: None,
+            initial_profile_update_due: None,
+            pending_network_boot_retry: false,
             sysproxy_guard_tampers: VecDeque::new(),
             sysproxy_guard_paused: false,
             crash_tracker: recovery::CrashTracker::default(),
@@ -539,7 +564,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let task = tokio::spawn(coordinator.run_loop(rx, internal_rx));
 
         Ok(CoordinatorHandle::new(
-            bus, snapshots, telemetry, kernel, task,
+            bus,
+            snapshots,
+            telemetry,
+            kernel,
+            initial_bootstrap_settled_rx,
+            task,
         ))
     }
 
@@ -589,18 +619,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.seed_bundled_geo_files(&crate::geo::ALL_GEO_FILES)
             .await;
 
+        self.cleanup_stale_update_installers();
+
         if self.config.auto_start_on_boot {
+            self.bootstrap_settle_deadline =
+                Some(tokio::time::Instant::now() + self.bootstrap_settle_timeout());
             self.start_with_geo_gate(recovery::DeferredStart::Bootstrap(None))
                 .await;
+            if !self.geo_download_in_flight && self.boot_service_retry.is_none() {
+                self.mark_initial_bootstrap_settled("bootstrap_completed");
+            }
+        } else {
+            self.mark_initial_bootstrap_settled("no_auto_start");
         }
-
-        self.cleanup_stale_update_installers();
-        self.schedule_due_update_check();
 
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
         let mut suspend_rx = self.os_events.as_ref().map(OsEventBus::subscribe_suspend);
-        let mut initial_profile_update_due =
-            Some(tokio::time::Instant::now() + INITIAL_PROFILE_AUTO_UPDATE_DELAY);
         let mut auto_update_tick =
             tokio::time::interval(Duration::from_secs(AUTO_UPDATE_TICK_SECS));
         auto_update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -677,8 +711,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         self.handle_os_wake_or_network_change(reason).await;
                     }
                 }
-                () = sleep_until_optional(initial_profile_update_due), if initial_profile_update_due.is_some() => {
-                    initial_profile_update_due = None;
+                () = sleep_until_optional(self.boot_service_retry_next_attempt()), if self.boot_service_retry.is_some() => {
+                    self.poll_boot_service_retry().await;
+                    self.sync_log_stream_level();
+                }
+                () = sleep_until_optional(self.bootstrap_settle_deadline), if self.bootstrap_settle_deadline.is_some() => {
+                    self.mark_initial_bootstrap_settled("timeout_fallback");
+                }
+                () = sleep_until_optional(self.initial_update_check_due), if self.initial_update_check_due.is_some() => {
+                    self.initial_update_check_due = None;
+                    self.schedule_due_update_check();
+                }
+                () = sleep_until_optional(self.initial_profile_update_due), if self.initial_profile_update_due.is_some() => {
+                    self.initial_profile_update_due = None;
                     self.schedule_due_profile_updates();
                 }
                 () = sleep_until_optional(self.crash_restart_due), if self.crash_restart_due.is_some() => {
@@ -702,6 +747,67 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         let _ = self.handle_shutdown().await;
+    }
+
+    /// Returns a watch receiver notified when initial bootstrap settles (or hits the 30 s cap).
+    #[allow(dead_code)]
+    pub(super) fn subscribe_initial_bootstrap_settled(&self) -> watch::Receiver<bool> {
+        self.initial_bootstrap_settled_tx.subscribe()
+    }
+
+    /// Returns `true` once initial bootstrap has settled.
+    pub(super) fn is_initial_bootstrap_settled(&self) -> bool {
+        *self.initial_bootstrap_settled_tx.borrow()
+    }
+
+    fn bootstrap_settle_timeout(&self) -> Duration {
+        self.config
+            .bootstrap_settle_timeout_override
+            .unwrap_or(INITIAL_BOOTSTRAP_SETTLE_TIMEOUT)
+    }
+
+    fn autostart_update_check_delay(&self) -> Duration {
+        if self.config.launched_at_login {
+            self.config
+                .autostart_update_check_delay_override
+                .unwrap_or(AUTOSTART_UPDATE_CHECK_DELAY)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Marks the initial bootstrap phase settled (idempotent) and arms staggered startup
+    /// background checks (release update check and initial due profile refresh).
+    pub(super) fn mark_initial_bootstrap_settled(&mut self, reason: &'static str) {
+        self.bootstrap_settle_deadline = None;
+        let transitioned = self
+            .initial_bootstrap_settled_tx
+            .send_if_modified(|settled| {
+                if *settled {
+                    false
+                } else {
+                    *settled = true;
+                    true
+                }
+            });
+        if !transitioned {
+            return;
+        }
+        tracing::debug!(reason, "initial bootstrap settled");
+
+        let now = tokio::time::Instant::now();
+        self.initial_profile_update_due = Some(now + INITIAL_PROFILE_AUTO_UPDATE_DELAY);
+
+        let update_delay = self.autostart_update_check_delay();
+        if update_delay.is_zero() {
+            self.schedule_due_update_check();
+        } else {
+            tracing::debug!(
+                delay_ms = u64::try_from(update_delay.as_millis()).unwrap_or(u64::MAX),
+                "staggering startup automatic update check after login auto-launch"
+            );
+            self.initial_update_check_due = Some(now + update_delay);
+        }
     }
 
     fn queue_os_transition(&mut self, reason: &'static str) {

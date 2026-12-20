@@ -21,8 +21,9 @@ use verve_protocol::{
 use windows_service::define_windows_service;
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
-    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    ServiceDependency, ServiceErrorControl, ServiceExitCode, ServiceFailureActions,
+    ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
+    ServiceType,
 };
 use windows_service::service_control_handler::{
     self, ServiceControlHandlerResult, ServiceStatusHandle,
@@ -1949,7 +1950,7 @@ pub(crate) fn install_windows_service(
         error_control: ServiceErrorControl::Normal,
         executable_path: staged_program,
         launch_arguments,
-        dependencies: Vec::new(),
+        dependencies: windows_service_dependencies(),
         account_name: None, // NT AUTHORITY\SYSTEM
         account_password: None,
     };
@@ -2024,6 +2025,14 @@ pub(crate) fn install_windows_service(
         "installed and verified Windows privileged service"
     );
     Ok(())
+}
+
+/// SCM service dependencies declared for `verve-service` on Windows.
+///
+/// Depending on `nsi` (Network Store Interface) guarantees the Windows IP stack is initialized
+/// before `verve-service` starts on cold boot without blocking on DHCP lease acquisition.
+fn windows_service_dependencies() -> Vec<ServiceDependency> {
+    vec![ServiceDependency::Service(OsString::from("nsi"))]
 }
 
 /// Stops and uninstalls `verve-service` and removes its firewall rule.
@@ -2336,5 +2345,13 @@ mod tests {
         let netsh = system_netsh_path();
         let lower = normalize_windows_path(&netsh);
         assert!(lower.ends_with(r"\system32\netsh.exe"), "{lower}");
+    }
+
+    #[test]
+    fn windows_service_declares_nsi_dependency() {
+        assert_eq!(
+            windows_service_dependencies(),
+            vec![ServiceDependency::Service(OsString::from("nsi"))]
+        );
     }
 }
