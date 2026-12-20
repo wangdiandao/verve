@@ -32,6 +32,7 @@ Verve enforces a unidirectional Cargo Workspace DAG documented in [System archit
   - High-frequency telemetry streams must be bound to RAII `TelemetryLease` guards owned by the subscribing feature entity.
 - **No mock-only UI sprawl**: Every control rendered in `verve-app` must bind to a real `AppCommand` and real `AppSnapshot` slice defined in `verve-core`.
 - **Atomic persistence**: All disk writes for configuration and compiled profiles must go through same-directory `tempfile -> sync_all -> atomic rename`.
+- **Schema stability (do not bump schema versions unnecessarily)**: Keep `CURRENT_SYNCABLE_SCHEMA_VERSION`, `CURRENT_LOCAL_SCHEMA_VERSION`, and `CURRENT_STATE_DB_SCHEMA_VERSION` at `1` unless an existing field changes semantics incompatibly or existing on-disk data must be rewritten. Add new capabilities via `#[serde(default)]` optional TOML fields (without `deny_unknown_fields`), idempotent `CREATE TABLE IF NOT EXISTS` tables applied in both the baseline step and `ensure_additive_tables()` on open, or namespaced keys in `state.db`'s `kv_meta` table (max 4 KiB per value). Never `ALTER` existing SQLite tables. Note that downgrading to an older release that re-saves `settings.toml` or `local.toml` will drop unknown newer fields.
 - **Idiomatic Rust**: Prefer narrow module visibility (`pub(super)` / `pub(crate)`), explicit domain error enums (`thiserror`) at library boundaries, and static dispatch / closed enums over unnecessary trait objects.
 
 <a id="testing-conventions"></a>

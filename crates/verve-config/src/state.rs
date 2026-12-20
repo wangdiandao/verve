@@ -13,6 +13,18 @@ use crate::schema::{
     CURRENT_STATE_DB_SCHEMA_VERSION, MigrationReport, SchemaDomain, backup_path_for_version,
 };
 
+/// Maximum allowed UTF-8 byte length for a single `kv_meta` value (4 KiB).
+pub const MAX_KV_META_VALUE_BYTES: usize = 4096;
+
+/// `kv_meta` key prefix for per-profile subscription HTTP cache metadata (`sub_http:<profile_id>`).
+pub const KV_META_SUB_HTTP_PREFIX: &str = "sub_http:";
+
+const ADDITIVE_TABLES_DDL: &str = "CREATE TABLE IF NOT EXISTS kv_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at_unix_secs INTEGER NOT NULL
+);";
+
 /// Traffic usage and expiration metadata recorded for a subscription profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileUsage {
@@ -152,6 +164,8 @@ impl StateStore {
             configure_pragmas(&conn)?;
             false
         };
+
+        ensure_additive_tables(&mut conn)?;
 
         let report = if migrated {
             MigrationReport {
@@ -305,8 +319,9 @@ impl StateStore {
         Ok(usages)
     }
 
-    /// Deletes usage and proxy selection metadata associated with `profile_id` inside an
-    /// `IMMEDIATE` transaction so WAL write-lock contention honors `busy_timeout`.
+    /// Deletes usage, proxy selection, and subscription HTTP metadata (`sub_http:<profile_id>`)
+    /// associated with `profile_id` inside an `IMMEDIATE` transaction so WAL write-lock contention
+    /// honors `busy_timeout`.
     pub fn remove_profile_metadata(&self, profile_id: &str) -> Result<(), ConfigError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute(
@@ -317,6 +332,8 @@ impl StateStore {
             "DELETE FROM proxy_selections WHERE profile_id = ?1",
             params![profile_id],
         )?;
+        let sub_http_key = format!("{KV_META_SUB_HTTP_PREFIX}{profile_id}");
+        tx.execute("DELETE FROM kv_meta WHERE key = ?1", params![sub_http_key])?;
         tx.commit()?;
         Ok(())
     }
@@ -422,6 +439,112 @@ impl StateStore {
         }
         Ok(map)
     }
+
+    /// Returns all cached `(node_name -> (delay_ms, tested_at_unix_secs))` measurements.
+    pub fn get_delay_cache_entries(&self) -> Result<BTreeMap<String, (u16, i64)>, ConfigError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_name, delay_ms, tested_at_unix_secs
+             FROM delay_cache
+             ORDER BY node_name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let node: String = row.get(0)?;
+            let raw_delay: i64 = row.get(1)?;
+            let delay = u16::try_from(raw_delay).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Integer,
+                    Box::new(err),
+                )
+            })?;
+            let tested_at_unix_secs: i64 = row.get(2)?;
+            Ok((node, (delay, tested_at_unix_secs)))
+        })?;
+
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (node, entry) = row?;
+            map.insert(node, entry);
+        }
+        Ok(map)
+    }
+
+    /// Fetches a namespaced metadata value and its `updated_at_unix_secs` timestamp from `kv_meta`.
+    pub fn get_kv_meta(&self, key: &str) -> Result<Option<(String, i64)>, ConfigError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT value, updated_at_unix_secs
+                 FROM kv_meta
+                 WHERE key = ?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or updates a namespaced metadata entry in `kv_meta`.
+    ///
+    /// Rejects blank keys and values exceeding [`MAX_KV_META_VALUE_BYTES`] (4 KiB).
+    pub fn set_kv_meta(
+        &self,
+        key: &str,
+        value: &str,
+        updated_at_unix_secs: i64,
+    ) -> Result<(), ConfigError> {
+        if key.trim().is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "kv_meta.key",
+                value: key.to_owned(),
+                reason: "kv_meta key must not be empty or whitespace".into(),
+            });
+        }
+        if value.len() > MAX_KV_META_VALUE_BYTES {
+            return Err(ConfigError::InvalidField {
+                field: "kv_meta.value",
+                value: format!("{} bytes", value.len()),
+                reason: format!("kv_meta value must not exceed {MAX_KV_META_VALUE_BYTES} bytes"),
+            });
+        }
+
+        self.conn.execute(
+            "INSERT INTO kv_meta (key, value, updated_at_unix_secs)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at_unix_secs = excluded.updated_at_unix_secs",
+            params![key, value, updated_at_unix_secs],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a single namespaced metadata entry from `kv_meta`, if present.
+    pub fn delete_kv_meta(&self, key: &str) -> Result<(), ConfigError> {
+        self.conn
+            .execute("DELETE FROM kv_meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Deletes all `kv_meta` entries whose key starts with `prefix` (exact, case-sensitive match),
+    /// returning the number of deleted rows.
+    ///
+    /// Rejects an empty `prefix` to prevent accidental full-table clears.
+    pub fn delete_kv_meta_prefix(&self, prefix: &str) -> Result<usize, ConfigError> {
+        if prefix.is_empty() {
+            return Err(ConfigError::InvalidField {
+                field: "kv_meta.prefix",
+                value: String::new(),
+                reason: "kv_meta prefix must not be empty".into(),
+            });
+        }
+
+        let deleted = self.conn.execute(
+            "DELETE FROM kv_meta WHERE substr(key, 1, length(?1)) = ?1",
+            params![prefix],
+        )?;
+        Ok(deleted)
+    }
 }
 
 fn verify_quick_check(conn: &rusqlite::Connection) -> Result<(), String> {
@@ -454,6 +577,13 @@ fn quarantine_corrupt_sqlite_files(path: &Path) -> Option<PathBuf> {
     }
 
     moved_main
+}
+
+fn ensure_additive_tables(conn: &mut rusqlite::Connection) -> Result<(), ConfigError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(ADDITIVE_TABLES_DDL)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn configure_pragmas(conn: &rusqlite::Connection) -> Result<(), ConfigError> {
@@ -579,6 +709,7 @@ fn apply_migration_step(
                     applied_at_unix_secs INTEGER NOT NULL
                 );",
             )?;
+            tx.execute_batch(ADDITIVE_TABLES_DDL)?;
 
             let now_secs = current_unix_secs();
             tx.execute(

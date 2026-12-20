@@ -29,7 +29,10 @@ pub use schema::{
     CURRENT_LOCAL_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, CURRENT_STATE_DB_SCHEMA_VERSION,
     CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain, backup_path_for_version,
 };
-pub use state::{ProfileUsage, StateDbMigrationRecord, StateStore};
+pub use state::{
+    KV_META_SUB_HTTP_PREFIX, MAX_KV_META_VALUE_BYTES, ProfileUsage, StateDbMigrationRecord,
+    StateStore,
+};
 pub use syncable::{
     DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, DEFAULT_DNS_RAW_YAML,
     DEFAULT_EXTERNAL_CONTROLLER_ADDR, DEFAULT_FAKE_IP_FILTERS, DEFAULT_FAKE_IP_RANGE,

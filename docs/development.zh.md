@@ -32,6 +32,7 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
   - 高频遥测流必须绑定由订阅视图持有的 RAII `TelemetryLease`，卸载或关窗时自动回收。
 - **禁止纯假数据 UI 堆砌**：`verve-app` 中呈现的每个控件必须对应 `verve-core` 中真实存在的 `AppCommand` 与 `AppSnapshot` 分域切片。
 - **原子落盘**：配置文件与编译产物写入统一经过同目录 `tempfile -> sync_all -> atomic rename`。
+- **Schema 稳定约束（非必要不增加 schema 版本号）**：除非既有字段发生破坏性语义变更或必须改写存量数据，否则保持 `CURRENT_SYNCABLE_SCHEMA_VERSION`、`CURRENT_LOCAL_SCHEMA_VERSION` 与 `CURRENT_STATE_DB_SCHEMA_VERSION` 为 `1`。新增能力优先使用 `#[serde(default)]` 可选 TOML 字段（不使用 `deny_unknown_fields`）、在基线迁移与每次打开时的 `ensure_additive_tables()` 中同步执行的幂等 `CREATE TABLE IF NOT EXISTS` 表，或 `state.db` 的 `kv_meta` 命名空间键（单值不超过 4 KiB）；**禁止 `ALTER` 既有 SQLite 表**。注意降级限制：旧版本读取并重写 `settings.toml` 或 `local.toml` 时会丢弃它不认识的新字段。
 - **Rust 工程约定**：收窄内部可见性（`pub(super)` / `pub(crate)`），库边界使用 `thiserror` 明确领域错误类型，优先静态分发与封闭枚举，避免无必要的动态虚表。
 
 <a id="testing-conventions"></a>
