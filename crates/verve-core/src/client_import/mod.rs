@@ -416,6 +416,12 @@ pub enum ClientImportNote {
         /// Concise description of the partial mapping or caveat.
         detail: String,
     },
+    /// An imported remote profile preserves disabled TLS certificate verification from the source
+    /// client; surfaced as a security reminder.
+    AcceptInvalidCertsEnabled {
+        /// Profile name.
+        name: String,
+    },
 }
 
 /// One profile to import from an external client.

@@ -779,6 +779,9 @@ pub fn note_text(note: &ClientImportNote) -> String {
         ClientImportNote::PartialMapping { detail } => {
             rust_i18n::t!(key("partial_mapping"), detail = detail.as_str())
         }
+        ClientImportNote::AcceptInvalidCertsEnabled { name } => {
+            rust_i18n::t!(key("accept_invalid_certs"), name = name.as_str())
+        }
     }
     .into_owned()
 }

@@ -3,8 +3,8 @@
 //! and animated `WavyQuotaBar` progress.
 
 use gpui::{
-    ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled,
-    Subscription, Window, div, px,
+    ClipboardItem, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{ControlSize, IconButton, Text, Tooltip};
@@ -88,14 +88,16 @@ impl Render for ProfileDetailSheet {
             (entry, usage, active)
         };
 
-        let (source_label, raw_remote_url) = match &entry.source {
+        let (source_label, raw_remote_url, accept_invalid_certs) = match &entry.source {
             ProfileSource::Local => (
                 rust_i18n::t!("profiles.sheet.source_local").into_owned(),
                 None,
+                false,
             ),
             ProfileSource::Remote {
                 url,
                 update_interval_mins,
+                accept_invalid_certs,
                 ..
             } => {
                 let redacted_url = redact_subscription_url(url);
@@ -111,7 +113,7 @@ impl Render for ProfileDetailSheet {
                             .into_owned()
                     }
                 };
-                (label, Some(url.clone()))
+                (label, Some(url.clone()), *accept_invalid_certs)
             }
         };
 
@@ -167,7 +169,7 @@ impl Render for ProfileDetailSheet {
                 .into_any_element()
         };
 
-        let info_group = SegmentedGroup::new()
+        let mut info_group = SegmentedGroup::new()
             .row(
                 SegmentedRow::new()
                     .padding_x(px(16.0))
@@ -198,7 +200,45 @@ impl Render for ProfileDetailSheet {
             .row(detail_row(
                 rust_i18n::t!("profiles.sheet.source").into_owned(),
                 source_value,
-            ))
+            ));
+
+        if accept_invalid_certs {
+            let tls_label = rust_i18n::t!("profiles.sheet.tls_verification").into_owned();
+            let disabled_label =
+                rust_i18n::t!("profiles.sheet.tls_verification_disabled").into_owned();
+            let accessible_label = format!("{tls_label}: {disabled_label}");
+            let tls_row = div()
+                .id("profile-detail-invalid-certs")
+                .role(Role::Status)
+                .aria_label(accessible_label)
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(Text::label_medium(tls_label).color(ColorRole::OnSurfaceVariant))
+                .child(Tooltip::plain(
+                    "profile-detail-invalid-certs-tip",
+                    TonalPill::new(disabled_label)
+                        .tone(TonalPillTone::Warning)
+                        .leading_icon(symbol_icon(Symbol::WARNING).size(px(13.0))),
+                    rust_i18n::t!("profiles.meta_sheet.accept_invalid_certs_tooltip").into_owned(),
+                ));
+            #[cfg(any(test, feature = "test-support"))]
+            let tls_row = {
+                use gpui_base::TestSupportExt as _;
+                tls_row.test_support()
+            };
+            info_group = info_group.row(
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(12.0))
+                    .child(tls_row),
+            );
+        }
+
+        let info_group = info_group
             .row(detail_row(
                 rust_i18n::t!("profiles.sheet.yaml_file").into_owned(),
                 Text::title_small(entry.file_name.clone())

@@ -772,6 +772,62 @@ fn remote_profile_options_defaults_and_validation() {
                 ..
             })
         ));
+
+        let bad_toml = format!(
+            r#"
+            schema_version = 1
+            [[profiles]]
+            id = "p1"
+            name = "Bad Timeout"
+            file_name = "p1.yaml"
+            [profiles.source]
+            kind = "remote"
+            url = "https://example.com/sub.yaml"
+            timeout_secs = {bad_timeout}
+        "#
+        );
+        assert!(matches!(
+            SyncableConfig::from_toml_str(&bad_toml),
+            Err(ConfigError::InvalidField {
+                field: "profiles.source.timeout_secs",
+                ..
+            })
+        ));
+    }
+
+    // Valid boundaries (1..=300) and accept_invalid_certs round-trip under v1 schema.
+    assert_eq!(CURRENT_SYNCABLE_SCHEMA_VERSION, 1);
+    for (boundary, allow_invalid) in [
+        (verve_config::MIN_SUBSCRIPTION_TIMEOUT_SECS, false),
+        (verve_config::MAX_SUBSCRIPTION_TIMEOUT_SECS, true),
+    ] {
+        let mut valid = SyncableConfig::default();
+        valid.profiles.push(ProfileEntry {
+            id: "p1".into(),
+            name: "Boundary Sub".into(),
+            source: ProfileSource::Remote {
+                url: "https://example.com/sub.yaml".into(),
+                update_interval_mins: None,
+                use_proxy: false,
+                user_agent: None,
+                timeout_secs: Some(boundary),
+                accept_invalid_certs: allow_invalid,
+            },
+            file_name: "p1.yaml".into(),
+            merge_file_name: None,
+            script_file_name: None,
+        });
+        let raw = valid.to_toml_string().expect("valid boundary serializes");
+        let parsed = SyncableConfig::from_toml_str(&raw).expect("valid boundary parses");
+        assert_eq!(parsed.schema_version, 1);
+        assert!(matches!(
+            parsed.profiles[0].source,
+            ProfileSource::Remote {
+                timeout_secs: Some(t),
+                accept_invalid_certs,
+                ..
+            } if t == boundary && accept_invalid_certs == allow_invalid
+        ));
     }
 }
 

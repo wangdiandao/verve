@@ -71,6 +71,8 @@ pub enum ProfileCommand {
         user_agent: Option<String>,
         /// Optional custom HTTP timeout in seconds (`1..=300`) for remote fetches.
         timeout_secs: Option<u64>,
+        /// Whether TLS certificate verification errors should be ignored for remote fetches.
+        accept_invalid_certs: bool,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
@@ -247,6 +249,7 @@ impl CommandBus {
         use_proxy: bool,
         user_agent: Option<String>,
         timeout_secs: Option<u64>,
+        accept_invalid_certs: bool,
     ) -> Result<(), CoreError> {
         self.call(|reply| {
             AppCommand::Profile(ProfileCommand::UpdateProfileMeta {
@@ -257,6 +260,7 @@ impl CommandBus {
                 use_proxy,
                 user_agent,
                 timeout_secs,
+                accept_invalid_certs,
                 reply: Some(reply),
             })
         })

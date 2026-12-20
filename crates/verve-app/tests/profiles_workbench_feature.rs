@@ -688,13 +688,13 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
         .expect("spawn coordinator")
     });
 
-    let (sub_a_id, local_id) = rt.block_on(async {
+    let (sub_a_id, sub_b_id, local_id) = rt.block_on(async {
         let a = handle
             .bus()
             .import_remote_profile(url_a, None)
             .await
             .unwrap();
-        let _b = handle
+        let b = handle
             .bus()
             .import_remote_profile(url_b, None)
             .await
@@ -705,7 +705,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
             .await
             .unwrap();
         handle.bus().activate_profile(&a.id).await.unwrap();
-        (a.id, local.id)
+        (a.id, b.id, local.id)
     });
 
     init_app_with_editor(cx, AppearanceMode::Dark);
@@ -882,9 +882,32 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
                 !m.is_advanced_expanded(),
                 "Advanced section must start collapsed"
             );
+            assert!(
+                !m.accept_invalid_certs(),
+                "accept_invalid_certs must default to false"
+            );
+            assert!(!m.is_dirty(cx), "sheet must start clean");
+            m.set_accept_invalid_certs(true, cx);
+            assert!(
+                m.is_dirty(cx),
+                "toggling accept_invalid_certs must mark sheet dirty"
+            );
+            m.set_accept_invalid_certs(false, cx);
+            assert!(
+                !m.is_dirty(cx),
+                "restoring accept_invalid_certs must return sheet to clean"
+            );
+
             m.set_advanced_expanded(true, cx);
             assert!(m.is_advanced_expanded());
-
+        });
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"profile-meta-accept-invalid-certs".into())
+                .is_some(),
+            "Advanced section must render the accept_invalid_certs Switch when expanded"
+        );
+        meta_sheet.update(cx, |m, cx| {
             // Reject invalid timeout
             m.set_timeout("301", window, cx);
             assert!(!m.submit(window, cx));
@@ -896,13 +919,14 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
             assert!(!m.submit(window, cx));
             assert!(m.error_message().is_some());
 
-            // Submit valid metadata update
+            // Submit valid metadata update including accept_invalid_certs = true
             m.set_name("Sub A Renamed", window, cx);
             m.set_url(url_a, window, cx);
             m.set_interval("120", window, cx);
             m.set_use_proxy(true, cx);
             m.set_user_agent("VerveCustomUA/2.0", window, cx);
             m.set_timeout("45", window, cx);
+            m.set_accept_invalid_certs(true, cx);
             assert!(m.submit(window, cx));
         });
         let _ = window.draw(cx);
@@ -933,6 +957,7 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
                                 use_proxy: true,
                                 ref user_agent,
                                 timeout_secs: Some(45),
+                                accept_invalid_certs: true,
                                 ..
                             } if user_agent.as_deref() == Some("VerveCustomUA/2.0")
                         )
@@ -940,6 +965,34 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
             })
         },
     );
+
+    // Verify ProfileDetailSheet surfaces the warning indicator ONLY when accept_invalid_certs is true.
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            assert!(v.open_profile_detail(&sub_a_id, window, cx));
+        });
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"profile-detail-invalid-certs".into())
+                .is_some(),
+            "ProfileDetailSheet must indicate disabled TLS verification when enabled"
+        );
+        let handle = shell.read(cx).shell_handle().clone();
+        handle.close_sheet(window, cx);
+        let _ = window.draw(cx);
+
+        view.update(cx, |v, cx| {
+            assert!(v.open_profile_detail(&sub_b_id, window, cx));
+        });
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"profile-detail-invalid-certs".into())
+                .is_none(),
+            "ProfileDetailSheet must hide the TLS warning row when accept_invalid_certs is false"
+        );
+        handle.close_sheet(window, cx);
+    })
+    .unwrap();
 
     // Verify local profile metadata sheet via ProfilesView helper.
     cx.update_window(window, |_, window, cx| {

@@ -1630,3 +1630,123 @@ async fn verge_and_nyanpasu_bad_files_and_portable_layouts_are_handled_gracefull
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cvr_import_maps_danger_accept_invalid_certs_with_security_note() {
+    let cvr = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let profiles_dir = cvr.path().join("profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(cvr.path().join("verge.yaml"), "language: zh\n").unwrap();
+    std::fs::write(cvr.path().join("config.yaml"), "mixed-port: 7897\n").unwrap();
+    std::fs::write(
+        cvr.path().join("profiles.yaml"),
+        r#"
+current: Rselfsigned
+items:
+  - uid: Rselfsigned
+    type: remote
+    name: Self-Signed Airport
+    file: Rselfsigned.yaml
+    url: https://selfsigned.example.test/sub.yaml
+    option:
+      danger_accept_invalid_certs: true
+      timeout_seconds: 20
+  - uid: Rstrict
+    type: remote
+    name: Strict Airport
+    file: Rstrict.yaml
+    url: https://strict.example.test/sub.yaml
+    option:
+      danger_accept_invalid_certs: false
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        profiles_dir.join("Rselfsigned.yaml"),
+        "proxies:\n  - { name: ss1, type: direct }\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles_dir.join("Rstrict.yaml"),
+        "proxies:\n  - { name: st1, type: direct }\nrules:\n  - MATCH,DIRECT\n",
+    )
+    .unwrap();
+
+    let mut handle = spawn(data.path(), false);
+    let plan = handle
+        .bus()
+        .plan_client_import(ImportClient::ClashVergeRev, Some(cvr.path().to_path_buf()))
+        .await
+        .expect("plan CVR danger_accept_invalid_certs");
+
+    assert_eq!(plan.profiles.len(), 2);
+    assert!(matches!(
+        plan.profiles[0].source,
+        ProfileSource::Remote {
+            timeout_secs: Some(20),
+            accept_invalid_certs: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        plan.profiles[1].source,
+        ProfileSource::Remote {
+            accept_invalid_certs: false,
+            ..
+        }
+    ));
+    // Security reminder note emitted ONLY for the profile with danger_accept_invalid_certs: true.
+    assert!(
+        plan.notes
+            .contains(&ClientImportNote::AcceptInvalidCertsEnabled {
+                name: "Self-Signed Airport".into(),
+            })
+    );
+    assert!(
+        !plan
+            .notes
+            .contains(&ClientImportNote::AcceptInvalidCertsEnabled {
+                name: "Strict Airport".into(),
+            })
+    );
+
+    // Apply import and verify accept_invalid_certs persists cleanly in settings.toml.
+    let report = handle
+        .bus()
+        .apply_client_import(plan, BTreeSet::from([ClientImportPart::Profiles]))
+        .await
+        .expect("apply CVR profiles");
+    assert_eq!(report.imported_profiles.len(), 2);
+
+    let persisted = ConfigManager::open(data.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    let self_signed = persisted
+        .profiles
+        .iter()
+        .find(|p| p.name == "Self-Signed Airport")
+        .expect("imported self-signed profile");
+    let strict = persisted
+        .profiles
+        .iter()
+        .find(|p| p.name == "Strict Airport")
+        .expect("imported strict profile");
+    assert!(matches!(
+        self_signed.source,
+        ProfileSource::Remote {
+            accept_invalid_certs: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        strict.source,
+        ProfileSource::Remote {
+            accept_invalid_certs: false,
+            ..
+        }
+    ));
+
+    handle.shutdown().await.unwrap();
+}

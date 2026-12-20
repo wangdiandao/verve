@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_yaml_ng::{Mapping, Value};
 use verve_config::{
-    DnsConfig, HotkeysConfig, MAX_DELAY_TEST_TIMEOUT_MS, MAX_SYSPROXY_GUARD_INTERVAL_SECS,
-    MIN_DELAY_TEST_TIMEOUT_MS, MIN_SYSPROXY_GUARD_INTERVAL_SECS, ProfileSource, SyncableConfig,
+    DnsConfig, HotkeysConfig, MAX_DELAY_TEST_TIMEOUT_MS, MAX_SUBSCRIPTION_TIMEOUT_SECS,
+    MAX_SYSPROXY_GUARD_INTERVAL_SECS, MIN_DELAY_TEST_TIMEOUT_MS, MIN_SUBSCRIPTION_TIMEOUT_SECS,
+    MIN_SYSPROXY_GUARD_INTERVAL_SECS, ProfileSource, SyncableConfig,
 };
 
 use crate::error::CoreError;
@@ -275,20 +276,31 @@ fn plan_cvr_profiles(ctx: &mut ReadContext<'_>, index: &Mapping, plan: &mut Clie
         );
 
         let source = match remote_url {
-            Some(url) => ProfileSource::Remote {
-                url,
-                update_interval_mins: get_u64(&item.option, "update_interval")
-                    .and_then(|mins| u32::try_from(mins).ok())
-                    .filter(|mins| *mins > 0),
-                use_proxy: get_bool(&item.option, "self_proxy")
-                    .or_else(|| get_bool(&item.option, "with_proxy"))
-                    .unwrap_or(false),
-                user_agent: get_str(&item.option, "user_agent").map(str::to_owned),
-                timeout_secs: get_u64(&item.option, "timeout_seconds")
-                    .filter(|secs| *secs > 0)
-                    .map(|secs| secs.clamp(1, 300)),
-                accept_invalid_certs: false,
-            },
+            Some(url) => {
+                let accept_invalid_certs =
+                    get_bool(&item.option, "danger_accept_invalid_certs").unwrap_or(false);
+                if accept_invalid_certs {
+                    ctx.notes.push(ClientImportNote::AcceptInvalidCertsEnabled {
+                        name: item.name.clone(),
+                    });
+                }
+                ProfileSource::Remote {
+                    url,
+                    update_interval_mins: get_u64(&item.option, "update_interval")
+                        .and_then(|mins| u32::try_from(mins).ok())
+                        .filter(|mins| *mins > 0),
+                    use_proxy: get_bool(&item.option, "self_proxy")
+                        .or_else(|| get_bool(&item.option, "with_proxy"))
+                        .unwrap_or(false),
+                    user_agent: get_str(&item.option, "user_agent").map(str::to_owned),
+                    timeout_secs: get_u64(&item.option, "timeout_seconds")
+                        .filter(|secs| *secs > 0)
+                        .map(|secs| {
+                            secs.clamp(MIN_SUBSCRIPTION_TIMEOUT_SECS, MAX_SUBSCRIPTION_TIMEOUT_SECS)
+                        }),
+                    accept_invalid_certs,
+                }
+            }
             None => ProfileSource::Local,
         };
         let usage = item.extra.as_ref().map(|extra| {
