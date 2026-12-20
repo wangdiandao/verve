@@ -160,6 +160,9 @@ impl BucketAccum {
         if is_new {
             self.total_connections = self.total_connections.saturating_add(1);
         }
+        self.total_connections = self
+            .total_connections
+            .max(u64::from(self.active_connections));
         self.upload_bps = self.upload_bps.saturating_add(conn.upload_bps);
         self.download_bps = self.download_bps.saturating_add(conn.download_bps);
         self.upload_bytes = self.upload_bytes.saturating_add(dup);
@@ -631,5 +634,22 @@ mod tests {
         let reset_snap = agg.snapshot();
         assert!(reset_snap.is_empty());
         assert_eq!(reset_snap.started_at_unix_secs, 1_750_000_000);
+
+        // Continuing active connections after reset (is_new = false) must never report
+        // total_connections < active_connections.
+        let post_reset = vec![
+            sample_conn("2", "p2.exe", "d2.com", "", None, 100, 200, "Proxy"),
+            sample_conn("2b", "p2.exe", "d2.com", "", None, 50, 50, "Proxy"),
+        ];
+        agg.ingest_frame(&post_reset, &[(10, 20, false), (5, 5, false)], 5_000);
+        let snap_after = agg.snapshot();
+        let p2_after = snap_after
+            .by_process
+            .iter()
+            .find(|b| b.key == "p2.exe")
+            .expect("p2 recreated after reset");
+        assert_eq!(p2_after.active_connections, 2);
+        assert_eq!(p2_after.total_connections, 2);
+        assert!(p2_after.total_connections >= u64::from(p2_after.active_connections));
     }
 }

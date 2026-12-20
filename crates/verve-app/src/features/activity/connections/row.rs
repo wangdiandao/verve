@@ -12,7 +12,7 @@ use gpui_material::Text;
 use gpui_material::theme::ColorRole;
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
-use verve_core::{ClosedConnectionInfo, TrafficBucket};
+use verve_core::{ClosedConnectionInfo, ConnectionStatsSnapshot, TrafficBucket};
 use verve_ui_kit::{
     ThemeTokens, TonalPill, TonalPillTone, format_bytes_shared, format_elapsed_compact_shared,
     format_unix_time_hms_ms, write_throughput_bps,
@@ -666,11 +666,23 @@ pub(crate) fn render_stats_table_header(
         .into_any_element()
 }
 
+fn stats_bucket_at(
+    stats: &ConnectionStatsSnapshot,
+    view_mode: ConnectionsViewMode,
+    src_idx: usize,
+) -> Option<&TrafficBucket> {
+    match view_mode {
+        ConnectionsViewMode::ByProcess => stats.by_process.get(src_idx),
+        ConnectionsViewMode::ByDomain => stats.by_domain.get(src_idx),
+        ConnectionsViewMode::Active | ConnectionsViewMode::Closed => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_stats_row(
     ix: usize,
     src_idx: usize,
-    buckets: &Arc<Vec<TrafficBucket>>,
+    stats_source: &Arc<ConnectionStatsSnapshot>,
     max_total_bytes: u64,
     view_mode: ConnectionsViewMode,
     show_secondary_cols: bool,
@@ -684,7 +696,7 @@ pub(crate) fn render_stats_row(
     drill_tooltip: &SharedString,
     quick_rule_tooltip: &SharedString,
 ) -> AnyElement {
-    let Some(bucket) = buckets.get(src_idx) else {
+    let Some(bucket) = stats_bucket_at(stats_source, view_mode, src_idx) else {
         return div().into_any_element();
     };
     let display_label: SharedString = if bucket.label.trim().is_empty() {
@@ -732,7 +744,7 @@ pub(crate) fn render_stats_row(
         },
     );
 
-    let qr_buckets = Arc::clone(buckets);
+    let qr_stats = Arc::clone(stats_source);
     let qr_store = store.clone();
     let qr_commands = commands.clone();
     let qr_shell = shell.clone();
@@ -743,7 +755,7 @@ pub(crate) fn render_stats_row(
         Symbol::ADD_CIRCLE,
         false,
         move |window, cx| {
-            if let Some(bucket) = qr_buckets.get(src_idx) {
+            if let Some(bucket) = stats_bucket_at(&qr_stats, view_mode, src_idx) {
                 let candidates = build_quick_rule_candidates_from_bucket(view_mode, bucket);
                 let _ = open_quick_rule_sheet_from_candidates(
                     candidates,
@@ -757,7 +769,7 @@ pub(crate) fn render_stats_row(
         },
     );
 
-    let rclick_buckets = Arc::clone(buckets);
+    let rclick_stats = Arc::clone(stats_source);
     let rclick_store = store.clone();
     let rclick_commands = commands.clone();
     let rclick_shell = shell.clone();
@@ -786,7 +798,7 @@ pub(crate) fn render_stats_row(
             });
         })
         .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            if let Some(bucket) = rclick_buckets.get(src_idx) {
+            if let Some(bucket) = stats_bucket_at(&rclick_stats, view_mode, src_idx) {
                 let candidates = build_quick_rule_candidates_from_bucket(view_mode, bucket);
                 let _ = open_quick_rule_sheet_from_candidates(
                     candidates,

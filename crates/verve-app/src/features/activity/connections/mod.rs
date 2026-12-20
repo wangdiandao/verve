@@ -87,6 +87,7 @@ struct StatsCacheKey {
     source_rev: Revision,
     paused: bool,
     query: String,
+    unknown_label: String,
     sort_column: StatsSortColumn,
     sort_direction: SortDirection,
 }
@@ -308,6 +309,7 @@ impl ConnectionsTabState {
             && cache.key.source_rev == source_rev
             && cache.key.paused == paused
             && cache.key.query == trimmed
+            && cache.key.unknown_label == unknown_label
             && cache.key.sort_column == self.stats_sort_column
             && cache.key.sort_direction == self.stats_sort_direction
         {
@@ -347,6 +349,7 @@ impl ConnectionsTabState {
                 source_rev,
                 paused,
                 query: trimmed.to_owned(),
+                unknown_label: unknown_label.to_owned(),
                 sort_column: self.stats_sort_column,
                 sort_direction: self.stats_sort_direction,
             },
@@ -683,8 +686,7 @@ pub(crate) fn render_connections_tab(
                     activity.connection_stats_rev,
                     unknown_process_label.as_ref(),
                 );
-                let buckets = Arc::new(slice.to_vec());
-                (None, Some(buckets), max_bytes, indices, total, summary)
+                (None, Some(stats_source), max_bytes, indices, total, summary)
             }
             ConnectionsViewMode::Closed => {
                 let source = Arc::clone(&activity.closed_connections);
@@ -957,7 +959,7 @@ pub(crate) fn render_connections_tab(
             .justify_center()
             .child(empty)
             .into_any_element()
-    } else if let Some(buckets) = stats_buckets {
+    } else if let Some(stats_source) = stats_buckets {
         let indices = Arc::clone(&filtered_indices);
         let row_tokens = *tokens;
         let row_mono = mono_font;
@@ -992,7 +994,7 @@ pub(crate) fn render_connections_tab(
                             render_stats_row(
                                 ix,
                                 src_idx,
-                                &buckets,
+                                &stats_source,
                                 stats_max_bytes,
                                 view_mode,
                                 show_secondary_cols,
