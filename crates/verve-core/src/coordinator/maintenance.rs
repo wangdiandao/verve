@@ -2030,8 +2030,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             && !self.syncable.external_controller.secret.is_empty())
         .then(|| self.syncable.external_controller.secret.clone());
 
-        if let Err(err) = self.sync_hotkeys_with_os() {
-            tracing::warn!(error = %err, "failed to re-sync global hotkeys after config restore");
+        match self.sync_hotkeys_with_os() {
+            Ok(report) if !report.is_ok() => {
+                tracing::warn!(
+                    errors = ?report.errors,
+                    "some global hotkeys could not be registered after config restore"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to re-sync global hotkeys after config restore");
+            }
         }
 
         // Disable OS system proxy upfront if the restored config disables it so traffic is never

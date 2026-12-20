@@ -1122,6 +1122,10 @@ pub struct SettingsSlice {
     /// or opened read-only because a newer Verve wrote them.
     #[serde(default)]
     pub store_notices: Vec<StoreNotice>,
+    /// Global hotkey registration failures reported by the latest OS synchronization
+    /// (startup, backup restore, or manual save). In-memory only; never persisted.
+    #[serde(default)]
+    pub hotkey_registration_errors: Vec<verve_sys::HotkeyRegistrationError>,
 }
 
 /// Immutable root snapshot composed of six independently versioned `Arc` domain slices.

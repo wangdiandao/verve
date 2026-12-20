@@ -484,6 +484,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 syncable: syncable.clone(),
                 local: local.clone(),
                 store_notices,
+                hotkey_registration_errors: Vec::new(),
             }),
             ..Default::default()
         };

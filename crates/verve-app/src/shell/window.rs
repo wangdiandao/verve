@@ -269,6 +269,12 @@ pub(crate) struct ActiveAppShell(pub(crate) WeakEntity<AppShell>);
 
 impl Global for ActiveAppShell {}
 
+/// One-time per-session guard ensuring startup global hotkey registration failures emit at most
+/// one toast on the first window open (closing/reopening the main window does not repeat it).
+struct StartupHotkeyErrorsNotified;
+
+impl Global for StartupHotkeyErrorsNotified {}
+
 /// Returns `true` when `appearance` represents a dark OS window appearance.
 pub(crate) const fn is_dark_window_appearance(appearance: WindowAppearance) -> bool {
     matches!(
@@ -514,7 +520,31 @@ impl AppShell {
             _error_task: error_task,
         };
         shell.maybe_auto_prompt_update(window, cx);
+        shell.maybe_notify_startup_hotkey_errors(cx);
         shell
+    }
+
+    fn maybe_notify_startup_hotkey_errors(&self, cx: &mut Context<Self>) {
+        if cx.has_global::<StartupHotkeyErrorsNotified>() {
+            return;
+        }
+        let count = self
+            .store
+            .read(cx)
+            .settings()
+            .hotkey_registration_errors
+            .len();
+        if count == 0 {
+            return;
+        }
+        cx.set_global(StartupHotkeyErrorsNotified);
+        self.commands.notify_error(
+            rust_i18n::t!(
+                "settings.hotkeys.startup_registration_failed_toast",
+                count = count
+            )
+            .into_owned(),
+        );
     }
 
     /// Synchronizes the active [`MaterialTheme`] with a changed OS window `appearance`

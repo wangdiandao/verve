@@ -829,9 +829,11 @@ settings:
     clear_all: "Clear All"
     saved_toast: "Global hotkeys updated"
     partial_conflict_toast: "Hotkeys saved with %{count} conflict(s)"
+    startup_registration_failed_toast: "%{count} global hotkey(s) failed to register at startup — review in Settings → General"
     cleared_toast: "Global hotkeys cleared"
     conflict_windows_reserved: "Windows reserved"
     conflict_ime: "IME conflict"
+    conflict_in_app: "In-app shortcut conflict"
   external_controller:
     title: "Advanced: External TCP Controller"
     status_enabled: "Enabled"

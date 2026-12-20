@@ -3311,3 +3311,188 @@ fn webdav_sync_status_projects_banners_and_auto_history_badge(cx: &mut TestAppCo
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn settings_hotkeys_surface_startup_errors_in_app_conflicts_and_f24_plus_parity(
+    cx: &mut TestAppContext,
+) {
+    use gpui_material::test::TestAppContextExt as _;
+    use verve_core::sys::{
+        HotkeyAction, HotkeyRegistrationError, HotkeyRegistrationFailureKind, HotkeySpec,
+    };
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let mut handle = rt.block_on(async {
+        let manager = ConfigManager::open(dir.path()).expect("open config");
+        let syncable = verve_core::config::SyncableConfig {
+            hotkeys: verve_core::config::HotkeysConfig {
+                enabled: true,
+                toggle_window: Some("Ctrl+F13".into()),
+                toggle_tun: Some("Ctrl+K".into()),
+                ..Default::default()
+            },
+            ..verve_core::config::SyncableConfig::default()
+        };
+        manager.save_syncable(&syncable).expect("save syncable");
+        AppCoordinator::spawn(
+            manager,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session(
+                    "settings-hotkeys-startup-feedback",
+                ),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::new(false))),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    // Simulate a startup hotkey registration failure published into SettingsSlice before window open.
+    handle.snapshots().publish_settings(|settings| {
+        settings.hotkey_registration_errors = vec![HotkeyRegistrationError {
+            action: HotkeyAction::ToggleWindow,
+            spec: HotkeySpec::parse("Ctrl+F13").unwrap(),
+            kind: HotkeyRegistrationFailureKind::AlreadyRegistered,
+            message: "shortcut already registered by another application".into(),
+        }];
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let toast_rx = commands.subscribe_toasts();
+    let store =
+        cx.update(|cx| cx.new(|cx| UiStore::new(snapshots, telemetry, rt.handle().clone(), cx)));
+
+    let (window, host) = {
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let opts = cx.update(|cx| window_options_with_size(1100.0, 1200.0, cx));
+        cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let handle: ShellHandle = shell.read(cx).shell_handle().clone();
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let modal_host = shell.read(cx).modal_host().clone();
+            let settings =
+                cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
+            cx.new(|_| SettingsTestHost {
+                settings,
+                sheet_host,
+                confirm_host,
+                modal_host,
+            })
+        })
+    };
+
+    // 1. First window open emits a single one-time toast for startup hotkey failures.
+    let toast = toast_rx
+        .try_recv()
+        .expect("AppShell::new must emit a one-time startup hotkey failure toast");
+    assert!(
+        toast.message.contains("1 global hotkey(s) failed"),
+        "unexpected startup toast message: {}",
+        toast.message
+    );
+
+    // Opening a second AppShell instance in the same App session must NOT repeat the startup toast.
+    let (second_window, _) = {
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let opts = cx.update(|cx| window_options_with_size(1100.0, 900.0, cx));
+        cx.open_material_window(opts, move |window, cx| {
+            cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx))
+        })
+    };
+    assert!(
+        toast_rx.try_recv().is_err(),
+        "reopening a window must not emit a duplicate startup hotkey failure toast"
+    );
+    cx.update_window(second_window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+
+    // 2. Settings -> General renders the startup error pill on ToggleWindow AND the InAppShortcut
+    //    conflict warning pill on ToggleTun (`Ctrl+K`) immediately on open.
+    let settings_view = cx.read(|cx| host.read(cx).settings.clone());
+    cx.update_window(window, |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::General, cx));
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-hotkey-error-toggle-window"),
+            )
+            .is_some(),
+            "startup registration error pill must render on ToggleWindow row"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-hotkey-conflict-toggle-tun"),
+            )
+            .is_some(),
+            "InAppShortcut warning pill must render for Ctrl+K on ToggleTun row"
+        );
+        assert_eq!(
+            settings_view
+                .read(cx)
+                .hotkey_action_error(HotkeyAction::ToggleWindow),
+            Some("shortcut already registered by another application")
+        );
+
+        // 3. Updating hotkeys to `Ctrl+F24` and `Ctrl+Plus` validates and saves cleanly.
+        settings_view.update(cx, |v, cx| {
+            v.set_hotkey_inputs("Ctrl+F24", "Ctrl+Plus", "", "", "", window, cx);
+            assert!(
+                v.apply_hotkeys_form(window, cx),
+                "F24 and Plus bindings must pass form validation and apply"
+            );
+        });
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "Ctrl+F24 and Ctrl+Plus hotkeys persisted via coordinator",
+        |cx| {
+            cx.read(|cx| {
+                let hk = &store.read(cx).settings().syncable.hotkeys;
+                hk.toggle_window.as_deref() == Some("Ctrl+F24")
+                    && hk.toggle_system_proxy.as_deref() == Some("Ctrl+Plus")
+            })
+        },
+    );
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

@@ -29,6 +29,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 
     pub(super) fn sync_hotkeys_with_os(&mut self) -> Result<HotkeySyncReport, CoreError> {
+        let report = self.sync_hotkeys_with_os_inner()?;
+        self.publish_hotkey_registration_errors(&report.errors);
+        Ok(report)
+    }
+
+    fn sync_hotkeys_with_os_inner(&mut self) -> Result<HotkeySyncReport, CoreError> {
         if !self.syncable.hotkeys.enabled {
             if let Some(ref mgr) = self.hotkey_manager {
                 return Ok(mgr.sync_bindings(&BTreeMap::new())?);
@@ -47,6 +53,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         match self.hotkey_manager {
             Some(ref mgr) => Ok(mgr.sync_bindings(&desired)?),
             None => Ok(HotkeySyncReport::default()),
+        }
+    }
+
+    fn publish_hotkey_registration_errors(&self, errors: &[verve_sys::HotkeyRegistrationError]) {
+        if self
+            .snapshots
+            .snapshot()
+            .settings
+            .hotkey_registration_errors
+            != errors
+        {
+            let errors = errors.to_vec();
+            self.snapshots.publish_settings(|settings| {
+                settings.hotkey_registration_errors = errors;
+            });
         }
     }
 
