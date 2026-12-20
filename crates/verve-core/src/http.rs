@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 
+use crate::direct_bypass::DirectBypass;
 use crate::subscription::ProxyCredentials;
 
 /// Configuration for building a route-aware `reqwest::Client`.
@@ -18,6 +19,7 @@ pub(crate) struct OutboundHttpOptions<'a> {
     pub(crate) proxy_url: Option<&'a str>,
     pub(crate) proxy_auth: Option<&'a ProxyCredentials>,
     pub(crate) no_proxy: bool,
+    pub(crate) direct_bypass: Option<&'a DirectBypass>,
 }
 
 impl<'a> OutboundHttpOptions<'a> {
@@ -29,6 +31,7 @@ impl<'a> OutboundHttpOptions<'a> {
             proxy_url: None,
             proxy_auth: None,
             no_proxy: false,
+            direct_bypass: None,
         }
     }
 
@@ -56,6 +59,38 @@ impl<'a> OutboundHttpOptions<'a> {
         self.no_proxy = no_proxy;
         self
     }
+
+    pub(crate) fn direct_bypass(mut self, direct_bypass: Option<&'a DirectBypass>) -> Self {
+        self.direct_bypass = direct_bypass;
+        self
+    }
+}
+
+/// Concrete outbound network route used by shared fallback and retry helpers.
+#[derive(Debug, Clone)]
+pub(crate) enum OutboundRoute<'a> {
+    /// Local Mihomo kernel mixed-port proxy with optional `Basic` credentials.
+    KernelProxy {
+        proxy_url: &'a str,
+        proxy_auth: Option<&'a ProxyCredentials>,
+    },
+    /// Current operating system system proxy (via `reqwest`'s `system-proxy`).
+    SystemProxy,
+    /// Direct connection bound to a physical non-TUN interface with real-IP DNS resolution.
+    DirectBypass(&'a DirectBypass),
+    /// Plain direct `.no_proxy()` connection.
+    Direct,
+}
+
+impl OutboundRoute<'_> {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::KernelProxy { .. } => "kernel proxy",
+            Self::SystemProxy => "system proxy",
+            Self::DirectBypass(_) => "direct (TUN bypass)",
+            Self::Direct => "direct",
+        }
+    }
 }
 
 /// Builds a `reqwest::Client` applying consistent user-agent, timeout, and proxy routing policy.
@@ -81,46 +116,56 @@ pub(crate) fn build_outbound_client(
         builder = builder.no_proxy().proxy(proxy);
     } else if opts.no_proxy {
         builder = builder.no_proxy();
+        if let Some(bypass) = opts.direct_bypass {
+            builder = bypass.apply_to_client_builder(builder, opts.connect_timeout);
+        }
     }
     builder.build()
 }
 
-/// Sends a GET request trying, in order:
-/// 1. `kernel_proxy` (when `Some`, targeting the running Mihomo `mixed-port` with optional Basic auth),
-/// 2. the current OS system proxy (via `reqwest`'s `system-proxy`),
-/// 3. a direct `.no_proxy()` connection.
+/// Constructs the ordered outbound route list for `url`:
+/// 1. `kernel_proxy` (when `Some`),
+/// 2. OS system proxy,
+/// 3. physical-interface `DirectBypass` (when TUN is active and applicable to `url`),
+/// 4. plain direct `.no_proxy()`.
 ///
-/// Loopback URLs always use a single direct `.no_proxy()` request.
-pub(crate) async fn send_get_with_proxy_fallback(
+/// Loopback URLs use a single [`OutboundRoute::Direct`] when `skip_proxy_for_loopback` is `true`.
+pub(crate) fn build_outbound_routes<'a>(
     url: &str,
-    user_agent: &str,
-    timeout: Option<Duration>,
-    connect_timeout: Option<Duration>,
-    headers: &[(&str, &str)],
-    kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
-) -> Result<reqwest::Response, reqwest::Error> {
-    send_get_with_proxy_fallback_inner(
-        url,
-        user_agent,
-        timeout,
-        connect_timeout,
-        headers,
-        kernel_proxy,
-        true,
-    )
-    .await
+    kernel_proxy: Option<(&'a str, Option<&'a ProxyCredentials>)>,
+    direct_bypass: Option<&'a DirectBypass>,
+    skip_proxy_for_loopback: bool,
+) -> Vec<OutboundRoute<'a>> {
+    if skip_proxy_for_loopback && is_loopback_url(url) {
+        return vec![OutboundRoute::Direct];
+    }
+    let mut routes = Vec::with_capacity(4);
+    if let Some((proxy_url, proxy_auth)) = kernel_proxy {
+        routes.push(OutboundRoute::KernelProxy {
+            proxy_url,
+            proxy_auth,
+        });
+    }
+    routes.push(OutboundRoute::SystemProxy);
+    if let Some(bypass) =
+        direct_bypass.filter(|b| b.applies_to_url(url) || b.fallback_for_url(url).is_some())
+    {
+        routes.push(OutboundRoute::DirectBypass(bypass));
+    }
+    routes.push(OutboundRoute::Direct);
+    routes
 }
 
-async fn send_get_with_proxy_fallback_inner(
+/// Sends a single GET request on `route` (handling `DirectBypass` dual-stack fallback when needed).
+pub(crate) async fn send_get_on_route(
     url: &str,
     user_agent: &str,
     timeout: Option<Duration>,
     connect_timeout: Option<Duration>,
     headers: &[(&str, &str)],
-    kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
-    skip_proxy_for_loopback: bool,
+    route: &OutboundRoute<'_>,
 ) -> Result<reqwest::Response, reqwest::Error> {
-    let send_with_opts = |mut opts: OutboundHttpOptions<'_>| {
+    let send_once = |mut opts: OutboundHttpOptions<'_>| {
         if let Some(t) = timeout {
             opts = opts.timeout(t);
         }
@@ -138,75 +183,135 @@ async fn send_get_with_proxy_fallback_inner(
         }
     };
 
-    if skip_proxy_for_loopback && is_loopback_url(url) {
-        return send_with_opts(OutboundHttpOptions::new(user_agent).no_proxy(true)).await;
+    match route {
+        OutboundRoute::KernelProxy {
+            proxy_url,
+            proxy_auth,
+        } => {
+            send_once(
+                OutboundHttpOptions::new(user_agent)
+                    .proxy_url(proxy_url)
+                    .proxy_auth(*proxy_auth),
+            )
+            .await
+        }
+        OutboundRoute::SystemProxy => {
+            send_once(OutboundHttpOptions::new(user_agent).no_proxy(false)).await
+        }
+        OutboundRoute::DirectBypass(bypass) => {
+            if bypass.applies_to_url(url) {
+                match send_once(
+                    OutboundHttpOptions::new(user_agent)
+                        .no_proxy(true)
+                        .direct_bypass(Some(bypass)),
+                )
+                .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(primary_err) => {
+                        if let Some(alt) = bypass.fallback_for_url(url)
+                            && let Ok(resp) = send_once(
+                                OutboundHttpOptions::new(user_agent)
+                                    .no_proxy(true)
+                                    .direct_bypass(Some(&alt)),
+                            )
+                            .await
+                        {
+                            return Ok(resp);
+                        }
+                        Err(primary_err)
+                    }
+                }
+            } else if let Some(alt) = bypass.fallback_for_url(url) {
+                send_once(
+                    OutboundHttpOptions::new(user_agent)
+                        .no_proxy(true)
+                        .direct_bypass(Some(&alt)),
+                )
+                .await
+            } else {
+                send_once(OutboundHttpOptions::new(user_agent).no_proxy(true)).await
+            }
+        }
+        OutboundRoute::Direct => {
+            send_once(OutboundHttpOptions::new(user_agent).no_proxy(true)).await
+        }
     }
+}
 
+/// Sends a GET request trying, in order:
+/// 1. `kernel_proxy` (when `Some`, targeting the running Mihomo `mixed-port` with optional Basic auth),
+/// 2. the current OS system proxy (via `reqwest`'s `system-proxy`),
+/// 3. physical-interface `direct_bypass` (when TUN is active and applicable),
+/// 4. a plain direct `.no_proxy()` connection.
+///
+/// Loopback URLs always use a single direct `.no_proxy()` request.
+pub(crate) async fn send_get_with_proxy_fallback(
+    url: &str,
+    user_agent: &str,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    headers: &[(&str, &str)],
+    kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+    direct_bypass: Option<&DirectBypass>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    send_get_with_proxy_fallback_inner(
+        url,
+        user_agent,
+        timeout,
+        connect_timeout,
+        headers,
+        kernel_proxy,
+        direct_bypass,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_get_with_proxy_fallback_inner(
+    url: &str,
+    user_agent: &str,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    headers: &[(&str, &str)],
+    kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+    direct_bypass: Option<&DirectBypass>,
+    skip_proxy_for_loopback: bool,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let routes = build_outbound_routes(url, kernel_proxy, direct_bypass, skip_proxy_for_loopback);
     let mut first_err: Option<reqwest::Error> = None;
     let mut proxy_auth_resp: Option<reqwest::Response> = None;
 
-    if let Some((proxy_url, proxy_auth)) = kernel_proxy {
-        match send_with_opts(
-            OutboundHttpOptions::new(user_agent)
-                .proxy_url(proxy_url)
-                .proxy_auth(proxy_auth),
-        )
-        .await
-        {
+    for route in &routes {
+        match send_get_on_route(url, user_agent, timeout, connect_timeout, headers, route).await {
             Ok(resp) if resp.status() != StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
                 return Ok(resp);
             }
             Ok(resp) => {
                 tracing::debug!(
                     url,
-                    proxy_url,
-                    "outbound HTTP request via local kernel proxy returned HTTP 407; falling back to OS proxy"
+                    route = route.label(),
+                    "outbound HTTP request returned HTTP 407; falling back to next route"
                 );
-                proxy_auth_resp = Some(resp);
+                proxy_auth_resp.get_or_insert(resp);
             }
             Err(err) => {
                 tracing::debug!(
                     url,
-                    proxy_url,
+                    route = route.label(),
                     error = %format_reqwest_error_ref(&err),
-                    "outbound HTTP request via local kernel proxy failed; falling back to OS proxy"
+                    "outbound HTTP request failed; falling back to next route"
                 );
-                first_err = Some(err);
+                first_err.get_or_insert(err);
             }
         }
     }
 
-    match send_with_opts(OutboundHttpOptions::new(user_agent).no_proxy(false)).await {
-        Ok(resp) if resp.status() != StatusCode::PROXY_AUTHENTICATION_REQUIRED => Ok(resp),
-        Ok(resp) => {
-            tracing::debug!(
-                url,
-                "outbound HTTP request via OS proxy returned HTTP 407; retrying direct without proxy"
-            );
-            proxy_auth_resp.get_or_insert(resp);
-            match send_with_opts(OutboundHttpOptions::new(user_agent).no_proxy(true)).await {
-                Ok(direct_resp) => Ok(direct_resp),
-                Err(_) => Ok(proxy_auth_resp.expect("stored HTTP 407 response")),
-            }
-        }
-        Err(os_err) => {
-            tracing::debug!(
-                url,
-                error = %format_reqwest_error_ref(&os_err),
-                "outbound HTTP request via OS proxy failed; retrying direct without proxy"
-            );
-            let primary_err = first_err.unwrap_or(os_err);
-            match send_with_opts(OutboundHttpOptions::new(user_agent).no_proxy(true)).await {
-                Ok(direct_resp) => Ok(direct_resp),
-                Err(_) => {
-                    if let Some(resp) = proxy_auth_resp {
-                        Ok(resp)
-                    } else {
-                        Err(primary_err)
-                    }
-                }
-            }
-        }
+    if let Some(resp) = proxy_auth_resp {
+        Ok(resp)
+    } else {
+        Err(first_err.expect("build_outbound_routes always returns at least one route"))
     }
 }
 
@@ -356,6 +461,7 @@ mod tests {
             Some(Duration::from_secs(2)),
             &[],
             Some((proxy_url.as_str(), None)),
+            None,
             false,
         )
         .await
@@ -364,6 +470,59 @@ mod tests {
         assert_eq!(resp.text().await.expect("read body"), "ok");
 
         proxy_task.await.expect("proxy task");
+        origin_task.await.expect("origin task");
+    }
+
+    #[tokio::test]
+    async fn proxy_fallback_uses_direct_bypass_and_filters_fake_ips() {
+        use std::sync::Arc;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::direct_bypass::DirectDnsLookup;
+
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake origin");
+        let origin_port = origin_listener.local_addr().expect("origin addr").port();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.expect("accept origin");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nbypass";
+            sock.write_all(resp.as_bytes()).await.expect("write 200");
+            let _ = sock.shutdown().await;
+        });
+
+        let lookup: DirectDnsLookup = Arc::new(|host, want_ipv6| {
+            Box::pin(async move {
+                assert_eq!(host, "update-bypass.invalid");
+                if want_ipv6 {
+                    vec!["2001:2::6d".parse().unwrap()]
+                } else {
+                    vec![
+                        "198.18.0.185".parse().unwrap(),
+                        "127.0.0.1".parse().unwrap(),
+                    ]
+                }
+            })
+        });
+        let bypass = DirectBypass::with_dns_lookup("::1".parse().unwrap(), lookup)
+            .with_fallback_local_addr(Some("127.0.0.1".parse().unwrap()));
+
+        let target_url = format!("http://update-bypass.invalid:{origin_port}/release");
+        let resp = send_get_on_route(
+            &target_url,
+            "verve-test/1.0",
+            Some(Duration::from_secs(5)),
+            Some(Duration::from_secs(2)),
+            &[],
+            &OutboundRoute::DirectBypass(&bypass),
+        )
+        .await
+        .expect("DirectBypass should filter Fake-IPs and fall back across IP families");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.text().await.expect("read body"), "bypass");
         origin_task.await.expect("origin task");
     }
 }

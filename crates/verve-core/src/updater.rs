@@ -2,18 +2,23 @@
 //! verification, and Windows NSIS installer launcher targeting GitHub Releases.
 
 use std::future::Future;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::direct_bypass::DirectBypass;
 use crate::error::CoreError;
-use crate::http::{format_reqwest_error, send_get_with_proxy_fallback};
+use crate::http::{
+    build_outbound_routes, format_reqwest_error, send_get_on_route, send_get_with_proxy_fallback,
+};
 use crate::subscription::{ProxyCredentials, read_response_bytes_capped};
 
 /// Canonical GitHub repository URL for Verve.
@@ -28,6 +33,8 @@ pub const DEFAULT_GITHUB_RELEASES_PAGE: &str = "https://github.com/wangdiandao/v
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_DOWNLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_DOWNLOAD_MAX_RETRIES: usize = 3;
 const UPDATE_CHECKSUM_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_UPDATE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHECKSUM_BODY_BYTES: usize = 256 * 1024;
@@ -132,6 +139,22 @@ impl UpdateStage {
                 | Self::Installing
         )
     }
+
+    /// Stable lowercase stage name used in logs and sanitized diagnostics.
+    #[must_use]
+    pub const fn stage_name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::UpToDate => "up_to_date",
+            Self::Available => "available",
+            Self::Downloading { .. } => "downloading",
+            Self::Verifying => "verifying",
+            Self::ReadyToInstall { .. } => "ready_to_install",
+            Self::Installing => "installing",
+            Self::Failed { .. } => "failed",
+        }
+    }
 }
 
 /// Aggregate updater state projected into [`crate::RuntimeSlice::update`].
@@ -166,12 +189,13 @@ pub trait UpdateChecker: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>>;
 
     /// Checks whether a newer release is available, optionally preferring the running local kernel
-    /// proxy (`http://127.0.0.1:<port>` + optional Basic auth) before falling back to OS proxy and
-    /// direct connections.
+    /// proxy (`http://127.0.0.1:<port>` + optional Basic auth) and TUN physical-interface
+    /// [`DirectBypass`] before falling back to OS proxy and direct connections.
     fn check_latest_with_proxy<'a>(
         &'a self,
         current_version: &'a str,
         _kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+        _direct_bypass: Option<DirectBypass>,
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
         self.check_latest(current_version)
     }
@@ -192,7 +216,8 @@ pub trait UpdateDownloader: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>>;
 
     /// Downloads and verifies `asset` into `dest_dir`, optionally preferring the running local
-    /// kernel proxy before falling back to OS proxy and direct connections.
+    /// kernel proxy and TUN physical-interface [`DirectBypass`] before falling back to OS proxy
+    /// and direct connections.
     fn download_installer_with_proxy<'a>(
         &'a self,
         asset: &'a UpdateAsset,
@@ -200,6 +225,7 @@ pub trait UpdateDownloader: Send + Sync + 'static {
         cancel: CancellationToken,
         on_progress: UpdateDownloadProgressFn,
         _kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+        _direct_bypass: Option<DirectBypass>,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
         self.download_installer(asset, dest_dir, cancel, on_progress)
     }
@@ -273,13 +299,14 @@ impl UpdateChecker for GitHubUpdateChecker {
         &'a self,
         current_version: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
-        self.check_latest_with_proxy(current_version, None)
+        self.check_latest_with_proxy(current_version, None, None)
     }
 
     fn check_latest_with_proxy<'a>(
         &'a self,
         current_version: &'a str,
         kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+        direct_bypass: Option<DirectBypass>,
     ) -> Pin<Box<dyn Future<Output = Result<UpdateCheckResult, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             let current = strip_v_prefix(current_version).to_owned();
@@ -295,6 +322,7 @@ impl UpdateChecker for GitHubUpdateChecker {
                 None,
                 &[("Accept", "application/vnd.github+json")],
                 proxy_ref,
+                direct_bypass.as_ref(),
             )
             .await
             .map_err(|err| {
@@ -369,21 +397,56 @@ impl UpdateChecker for GitHubUpdateChecker {
     }
 }
 
-/// Production [`UpdateDownloader`] streaming installer binaries via `reqwest` with incremental
-/// SHA-256 verification and atomic `.part` -> final rename.
+/// Production [`UpdateDownloader`] streaming installer binaries via `reqwest` with 30-second
+/// per-chunk idle timeouts, route-fallback retries (`KernelProxy` → `SystemProxy` →
+/// `DirectBypass` → `Direct`), HTTP `Range` resume (`206 Partial Content` / `200 OK` reset),
+/// incremental SHA-256 verification, and atomic `.part` -> final rename.
 ///
-/// Builds a fresh `reqwest::Client` per download so current local kernel proxy and OS proxy state
-/// are respected instead of freezing whatever proxy existed at boot time, falling back to
-/// `.no_proxy()` on connect error.
-#[derive(Debug, Clone, Default)]
-pub struct ReqwestUpdateDownloader;
+/// Builds a fresh `reqwest::Client` per attempt so current local kernel proxy, OS proxy, and TUN
+/// direct-bypass state are always respected instead of freezing whatever proxy existed at boot.
+#[derive(Debug, Clone)]
+pub struct ReqwestUpdateDownloader {
+    chunk_idle_timeout: Duration,
+    max_retries: usize,
+    skip_proxy_for_loopback: bool,
+}
+
+impl Default for ReqwestUpdateDownloader {
+    fn default() -> Self {
+        Self {
+            chunk_idle_timeout: UPDATE_DOWNLOAD_CHUNK_IDLE_TIMEOUT,
+            max_retries: UPDATE_DOWNLOAD_MAX_RETRIES,
+            skip_proxy_for_loopback: true,
+        }
+    }
+}
 
 impl ReqwestUpdateDownloader {
+    /// Creates a production [`ReqwestUpdateDownloader`] with the default 30-second chunk idle
+    /// timeout and up to 3 route-fallback retries.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    fn with_test_config(
+        chunk_idle_timeout: Duration,
+        max_retries: usize,
+        skip_proxy_for_loopback: bool,
+    ) -> Self {
+        Self {
+            chunk_idle_timeout,
+            max_retries,
+            skip_proxy_for_loopback,
+        }
+    }
+
     async fn send_get_with_fallback(
         &self,
         url: &str,
         timeout: Option<Duration>,
         kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        direct_bypass: Option<&DirectBypass>,
     ) -> Result<reqwest::Response, reqwest::Error> {
         send_get_with_proxy_fallback(
             url,
@@ -392,6 +455,7 @@ impl ReqwestUpdateDownloader {
             Some(UPDATE_DOWNLOAD_CONNECT_TIMEOUT),
             &[],
             kernel_proxy,
+            direct_bypass,
         )
         .await
     }
@@ -405,6 +469,7 @@ impl ReqwestUpdateDownloader {
         &self,
         asset: &UpdateAsset,
         kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        direct_bypass: Option<&DirectBypass>,
     ) -> Result<String, CoreError> {
         if let Some(ref digest) = asset.sha256
             && let Some(clean) = normalize_sha256_hex(digest)
@@ -421,7 +486,12 @@ impl ReqwestUpdateDownloader {
         validate_download_url(checksum_url)?;
 
         let resp = self
-            .send_get_with_fallback(checksum_url, Some(UPDATE_CHECKSUM_TIMEOUT), kernel_proxy)
+            .send_get_with_fallback(
+                checksum_url,
+                Some(UPDATE_CHECKSUM_TIMEOUT),
+                kernel_proxy,
+                direct_bypass,
+            )
             .await
             .map_err(|err| {
                 CoreError::UpdateCheck(format!(
@@ -450,6 +520,56 @@ impl ReqwestUpdateDownloader {
     }
 }
 
+/// Result of a single streaming attempt in [`ReqwestUpdateDownloader`].
+enum DownloadAttemptOutcome {
+    /// Complete response stream was received and written to disk.
+    Completed,
+    /// Transient transport, idle-timeout, or route error that may succeed on the next route/retry.
+    Retryable(CoreError),
+    /// Non-retryable error (cancellation, fatal 4xx, size limit, disk I/O error).
+    Fatal(CoreError),
+}
+
+async fn reset_part_file_and_hasher(
+    file: &mut tokio::fs::File,
+    hasher: &mut Sha256,
+    downloaded: &mut u64,
+) -> Result<(), CoreError> {
+    file.set_len(0).await.map_err(|err| {
+        CoreError::UpdateCheck(format!("failed to reset staging installer file: {err}"))
+    })?;
+    file.seek(SeekFrom::Start(0)).await.map_err(|err| {
+        CoreError::UpdateCheck(format!("failed to rewind staging installer file: {err}"))
+    })?;
+    *hasher = Sha256::new();
+    *downloaded = 0;
+    Ok(())
+}
+
+/// Parses an HTTP `Content-Range: bytes <start>-<end>/<total|*>` header into `(start, total)`.
+fn parse_content_range(header: &str) -> Option<(u64, Option<u64>)> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?
+        .trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let total = match total_part.trim() {
+        "*" => None,
+        digits => Some(digits.parse::<u64>().ok()?),
+    };
+    Some((start, total))
+}
+
+fn is_retryable_download_status(status: StatusCode) -> bool {
+    status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 impl UpdateDownloader for ReqwestUpdateDownloader {
     fn download_installer<'a>(
         &'a self,
@@ -458,7 +578,7 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
         cancel: CancellationToken,
         on_progress: UpdateDownloadProgressFn,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
-        self.download_installer_with_proxy(asset, dest_dir, cancel, on_progress, None)
+        self.download_installer_with_proxy(asset, dest_dir, cancel, on_progress, None, None)
     }
 
     fn download_installer_with_proxy<'a>(
@@ -468,6 +588,7 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
         cancel: CancellationToken,
         on_progress: UpdateDownloadProgressFn,
         kernel_proxy: Option<(String, Option<ProxyCredentials>)>,
+        direct_bypass: Option<DirectBypass>,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf, CoreError>> + Send + 'a>> {
         Box::pin(async move {
             validate_download_url(&asset.download_url)?;
@@ -482,7 +603,9 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
             let proxy_ref = kernel_proxy
                 .as_ref()
                 .map(|(url, auth)| (url.as_str(), auth.as_ref()));
-            let expected_sha256 = self.resolve_expected_sha256(asset, proxy_ref).await?;
+            let expected_sha256 = self
+                .resolve_expected_sha256(asset, proxy_ref, direct_bypass.as_ref())
+                .await?;
             let final_path = dest_dir.join(&safe_name);
             let part_seq = PART_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let part_path = dest_dir.join(format!(
@@ -494,41 +617,30 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                 return Err(CoreError::UpdateCheck("update download cancelled".into()));
             }
 
-            let mut resp = self
-                .send_get_with_fallback(&asset.download_url, None, proxy_ref)
+            let routes = build_outbound_routes(
+                &asset.download_url,
+                proxy_ref,
+                direct_bypass.as_ref(),
+                self.skip_proxy_for_loopback,
+            );
+            let max_attempts = (self.max_retries.saturating_add(1)).max(routes.len());
+
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&part_path)
                 .await
                 .map_err(|err| {
                     CoreError::UpdateCheck(format!(
-                        "installer download request failed: {}",
-                        format_reqwest_error(err)
+                        "failed to create staging installer file `{}`: {err}",
+                        part_path.display()
                     ))
                 })?;
 
-            if !resp.status().is_success() {
-                return Err(CoreError::UpdateCheck(format!(
-                    "installer download returned HTTP {}",
-                    resp.status().as_u16()
-                )));
-            }
-
-            let total_bytes = resp.content_length().or(asset.size_bytes);
-            if let Some(total) = total_bytes
-                && total > MAX_INSTALLER_DOWNLOAD_BYTES
-            {
-                return Err(CoreError::UpdateCheck(format!(
-                    "installer size {total} bytes exceeds safety limit of {MAX_INSTALLER_DOWNLOAD_BYTES} bytes"
-                )));
-            }
-
-            let mut file = tokio::fs::File::create(&part_path).await.map_err(|err| {
-                CoreError::UpdateCheck(format!(
-                    "failed to create staging installer file `{}`: {err}",
-                    part_path.display()
-                ))
-            })?;
-
             let mut hasher = Sha256::new();
             let mut downloaded: u64 = 0;
+            let mut total_bytes: Option<u64> = asset.size_bytes;
             let mut last_emit = Instant::now();
             on_progress(UpdateProgress {
                 downloaded_bytes: 0,
@@ -536,53 +648,301 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
             });
 
             let stream_result: Result<(), CoreError> = async {
-                loop {
-                    let next_chunk = tokio::select! {
+                let mut last_err: Option<CoreError> = None;
+
+                for attempt in 0..max_attempts {
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::UpdateCheck("update download cancelled".into()));
+                    }
+
+                    let route = &routes[attempt.min(routes.len() - 1)];
+                    let range_value = (downloaded > 0).then(|| format!("bytes={downloaded}-"));
+                    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(1);
+                    if let Some(ref range) = range_value {
+                        headers.push(("Range", range.as_str()));
+                    }
+
+                    let connect_timeout = self
+                        .chunk_idle_timeout
+                        .min(UPDATE_DOWNLOAD_CONNECT_TIMEOUT);
+                    let resp_res = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
                             return Err(CoreError::UpdateCheck("update download cancelled".into()));
                         }
-                        chunk = resp.chunk() => chunk,
+                        res = send_get_on_route(
+                            &asset.download_url,
+                            DEFAULT_UPDATE_USER_AGENT,
+                            None,
+                            Some(connect_timeout),
+                            &headers,
+                            route,
+                        ) => res,
                     };
 
-                    let chunk = next_chunk.map_err(|err| {
-                        CoreError::UpdateCheck(format!(
-                            "installer stream read failed: {}",
-                            format_reqwest_error(err)
-                        ))
-                    })?;
-                    let Some(bytes) = chunk else {
-                        break;
+                    let mut resp = match resp_res {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            let core_err = CoreError::UpdateCheck(format!(
+                                "installer download request failed via {}: {}",
+                                route.label(),
+                                format_reqwest_error(err)
+                            ));
+                            tracing::debug!(
+                                attempt = attempt + 1,
+                                max_attempts,
+                                route = route.label(),
+                                downloaded,
+                                error = %core_err,
+                                "installer download connect failed; retrying"
+                            );
+                            last_err = Some(core_err);
+                            continue;
+                        }
                     };
 
-                    downloaded = downloaded.saturating_add(bytes.len() as u64);
-                    if downloaded > MAX_INSTALLER_DOWNLOAD_BYTES {
+                    let status = resp.status();
+                    if status == StatusCode::RANGE_NOT_SATISFIABLE && downloaded > 0 {
+                        tracing::debug!(
+                            attempt = attempt + 1,
+                            route = route.label(),
+                            downloaded,
+                            "installer server returned HTTP 416; resetting partial file and retrying from byte 0"
+                        );
+                        reset_part_file_and_hasher(&mut file, &mut hasher, &mut downloaded).await?;
+                        on_progress(UpdateProgress {
+                            downloaded_bytes: 0,
+                            total_bytes,
+                        });
+                        last_err = Some(CoreError::UpdateCheck(
+                            "installer download returned HTTP 416".into(),
+                        ));
+                        continue;
+                    }
+
+                    if !status.is_success() {
+                        let core_err = CoreError::UpdateCheck(format!(
+                            "installer download returned HTTP {}",
+                            status.as_u16()
+                        ));
+                        if is_retryable_download_status(status) {
+                            tracing::debug!(
+                                attempt = attempt + 1,
+                                max_attempts,
+                                route = route.label(),
+                                status = status.as_u16(),
+                                "retryable HTTP status during installer download; trying next route"
+                            );
+                            last_err = Some(core_err);
+                            continue;
+                        }
+                        return Err(core_err);
+                    }
+
+                    let expected_attempt_bytes = resp.content_length();
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        let parsed_range = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range);
+                        if downloaded == 0 {
+                            if let Some((start, total)) = parsed_range {
+                                if start != 0 {
+                                    last_err = Some(CoreError::UpdateCheck(format!(
+                                        "installer server returned unexpected Content-Range start {start} for fresh download"
+                                    )));
+                                    continue;
+                                }
+                                if let Some(total) = total {
+                                    total_bytes = Some(total);
+                                }
+                            } else if let Some(len) = expected_attempt_bytes {
+                                total_bytes = Some(len);
+                            }
+                        } else if let Some((start, range_total)) = parsed_range {
+                            if start == downloaded {
+                                if let Some(total) = range_total {
+                                    total_bytes = Some(total);
+                                } else if let Some(rem) = expected_attempt_bytes {
+                                    total_bytes = total_bytes.or_else(|| downloaded.checked_add(rem));
+                                }
+                            } else if start == 0 {
+                                tracing::debug!(
+                                    route = route.label(),
+                                    downloaded,
+                                    "server returned HTTP 206 starting at byte 0; resetting staging file and hasher"
+                                );
+                                reset_part_file_and_hasher(&mut file, &mut hasher, &mut downloaded)
+                                    .await?;
+                                if let Some(total) = range_total.or(expected_attempt_bytes) {
+                                    total_bytes = Some(total);
+                                }
+                                on_progress(UpdateProgress {
+                                    downloaded_bytes: 0,
+                                    total_bytes,
+                                });
+                            } else {
+                                tracing::debug!(
+                                    route = route.label(),
+                                    downloaded,
+                                    start,
+                                    "server returned mismatched Content-Range start; resetting staging file and retrying"
+                                );
+                                reset_part_file_and_hasher(&mut file, &mut hasher, &mut downloaded)
+                                    .await?;
+                                on_progress(UpdateProgress {
+                                    downloaded_bytes: 0,
+                                    total_bytes,
+                                });
+                                last_err = Some(CoreError::UpdateCheck(format!(
+                                    "installer server returned mismatched Content-Range start {start}"
+                                )));
+                                continue;
+                            }
+                        } else if let Some(rem) = expected_attempt_bytes {
+                            total_bytes = total_bytes.or_else(|| downloaded.checked_add(rem));
+                        }
+                    } else {
+                        // HTTP 200 OK (or other 2xx): server is sending the full body from byte 0.
+                        if downloaded > 0 {
+                            tracing::debug!(
+                                route = route.label(),
+                                downloaded,
+                                "installer server ignored Range request with HTTP 200; resetting staging file and SHA-256 hasher"
+                            );
+                            reset_part_file_and_hasher(&mut file, &mut hasher, &mut downloaded)
+                                .await?;
+                            on_progress(UpdateProgress {
+                                downloaded_bytes: 0,
+                                total_bytes,
+                            });
+                        }
+                        total_bytes = expected_attempt_bytes.or(asset.size_bytes);
+                    }
+
+                    if let Some(total) = total_bytes
+                        && total > MAX_INSTALLER_DOWNLOAD_BYTES
+                    {
                         return Err(CoreError::UpdateCheck(format!(
-                            "installer download exceeded safety limit of {MAX_INSTALLER_DOWNLOAD_BYTES} bytes"
+                            "installer size {total} bytes exceeds safety limit of {MAX_INSTALLER_DOWNLOAD_BYTES} bytes"
                         )));
                     }
 
-                    file.write_all(&bytes).await.map_err(|err| {
-                        CoreError::UpdateCheck(format!("failed to write installer chunk: {err}"))
-                    })?;
-                    hasher.update(&bytes);
+                    let mut attempt_bytes_read: u64 = 0;
+                    let attempt_outcome = loop {
+                        let next_chunk = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                break DownloadAttemptOutcome::Fatal(CoreError::UpdateCheck(
+                                    "update download cancelled".into(),
+                                ));
+                            }
+                            timed = tokio::time::timeout(self.chunk_idle_timeout, resp.chunk()) => {
+                                match timed {
+                                    Ok(res) => res,
+                                    Err(_) => {
+                                        break DownloadAttemptOutcome::Retryable(CoreError::UpdateCheck(
+                                            format!(
+                                                "installer download timed out after {}s without data via {}",
+                                                self.chunk_idle_timeout.as_secs().max(1),
+                                                route.label(),
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        };
 
-                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                        last_emit = Instant::now();
-                        on_progress(UpdateProgress {
-                            downloaded_bytes: downloaded,
-                            total_bytes,
-                        });
+                        let chunk = match next_chunk {
+                            Ok(chunk) => chunk,
+                            Err(err) => {
+                                break DownloadAttemptOutcome::Retryable(CoreError::UpdateCheck(
+                                    format!(
+                                        "installer stream read failed via {}: {}",
+                                        route.label(),
+                                        format_reqwest_error(err)
+                                    ),
+                                ));
+                            }
+                        };
+
+                        let Some(bytes) = chunk else {
+                            if let Some(expected_len) = expected_attempt_bytes
+                                && attempt_bytes_read < expected_len
+                            {
+                                break DownloadAttemptOutcome::Retryable(CoreError::UpdateCheck(
+                                    format!(
+                                        "installer stream ended prematurely via {} ({attempt_bytes_read}/{expected_len} bytes)",
+                                        route.label()
+                                    ),
+                                ));
+                            }
+                            break DownloadAttemptOutcome::Completed;
+                        };
+
+                        let chunk_len = bytes.len() as u64;
+                        downloaded = downloaded.saturating_add(chunk_len);
+                        attempt_bytes_read = attempt_bytes_read.saturating_add(chunk_len);
+                        if downloaded > MAX_INSTALLER_DOWNLOAD_BYTES {
+                            break DownloadAttemptOutcome::Fatal(CoreError::UpdateCheck(format!(
+                                "installer download exceeded safety limit of {MAX_INSTALLER_DOWNLOAD_BYTES} bytes"
+                            )));
+                        }
+
+                        if let Err(err) = file.write_all(&bytes).await {
+                            break DownloadAttemptOutcome::Fatal(CoreError::UpdateCheck(format!(
+                                "failed to write installer chunk: {err}"
+                            )));
+                        }
+                        hasher.update(&bytes);
+
+                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                            last_emit = Instant::now();
+                            on_progress(UpdateProgress {
+                                downloaded_bytes: downloaded,
+                                total_bytes,
+                            });
+                        }
+                    };
+
+                    match attempt_outcome {
+                        DownloadAttemptOutcome::Completed => {
+                            file.flush().await.map_err(|err| {
+                                CoreError::UpdateCheck(format!(
+                                    "failed to flush installer file: {err}"
+                                ))
+                            })?;
+                            file.sync_all().await.map_err(|err| {
+                                CoreError::UpdateCheck(format!(
+                                    "failed to sync installer file: {err}"
+                                ))
+                            })?;
+                            return Ok(());
+                        }
+                        DownloadAttemptOutcome::Fatal(err) => return Err(err),
+                        DownloadAttemptOutcome::Retryable(err) => {
+                            tracing::debug!(
+                                attempt = attempt + 1,
+                                max_attempts,
+                                route = route.label(),
+                                downloaded,
+                                error = %err,
+                                "installer download interrupted; retrying with Range resume"
+                            );
+                            if let Err(flush_err) = file.flush().await {
+                                return Err(CoreError::UpdateCheck(format!(
+                                    "failed to flush partial installer file before retry: {flush_err}"
+                                )));
+                            }
+                            last_err = Some(err);
+                        }
                     }
                 }
 
-                file.flush().await.map_err(|err| {
-                    CoreError::UpdateCheck(format!("failed to flush installer file: {err}"))
-                })?;
-                file.sync_all().await.map_err(|err| {
-                    CoreError::UpdateCheck(format!("failed to sync installer file: {err}"))
-                })?;
-                Ok(())
+                Err(last_err.unwrap_or_else(|| {
+                    CoreError::UpdateCheck("installer download failed across all routes".into())
+                }))
             }
             .await;
 
@@ -1149,7 +1509,7 @@ mod tests {
             sha256: None,
             checksum_url: None,
         };
-        let err = ReqwestUpdateDownloader
+        let err = ReqwestUpdateDownloader::default()
             .download_installer(
                 &asset,
                 dir.path(),
@@ -1170,5 +1530,278 @@ mod tests {
                 .is_none(),
             "no installer bytes may be written"
         );
+    }
+
+    #[test]
+    fn parse_content_range_handles_valid_and_invalid_headers() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/200"),
+            Some((100, Some(200)))
+        );
+        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, None)));
+        assert_eq!(parse_content_range("BYTES 0-10/11"), Some((0, Some(11))));
+        assert_eq!(parse_content_range("items 0-10/11"), None);
+        assert_eq!(parse_content_range("bytes */200"), None);
+    }
+
+    #[tokio::test]
+    async fn reqwest_downloader_resumes_with_http_206_after_chunk_idle_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0..8192u32).map(|i| ((i * 31) & 0xff) as u8).collect();
+        let expected_sha = format_sha256_hex(&Sha256::digest(&payload));
+        let split_at = 2048usize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let port = listener.local_addr().expect("addr").port();
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            // Request 1: send first 2048 bytes, then stall past chunk_idle_timeout.
+            let (mut sock1, _) = listener.accept().await.expect("accept 1");
+            let mut req1 = [0u8; 2048];
+            let n1 = sock1.read(&mut req1).await.expect("read req 1");
+            let req1_str = String::from_utf8_lossy(&req1[..n1]);
+            assert!(
+                !req1_str.to_ascii_lowercase().contains("\r\nrange:"),
+                "initial request must not send Range header: {req1_str}"
+            );
+            let hdr1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            sock1.write_all(hdr1.as_bytes()).await.expect("write hdr 1");
+            sock1
+                .write_all(&server_payload[..split_at])
+                .await
+                .expect("write partial 1");
+            sock1.flush().await.expect("flush partial 1");
+            // Keep sock1 open without sending more bytes so client hits chunk idle timeout.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                drop(sock1);
+            });
+
+            // Request 2: must carry `Range: bytes=2048-`; respond 206 Partial Content.
+            let (mut sock2, _) = listener.accept().await.expect("accept 2");
+            let mut req2 = [0u8; 2048];
+            let n2 = sock2.read(&mut req2).await.expect("read req 2");
+            let req2_str = String::from_utf8_lossy(&req2[..n2]);
+            assert!(
+                req2_str
+                    .to_ascii_lowercase()
+                    .contains(&format!("range: bytes={split_at}-")),
+                "resumed request must carry Range header: {req2_str}"
+            );
+            let remaining = &server_payload[split_at..];
+            let hdr2 = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                split_at,
+                server_payload.len() - 1,
+                server_payload.len(),
+                remaining.len()
+            );
+            sock2.write_all(hdr2.as_bytes()).await.expect("write hdr 2");
+            sock2.write_all(remaining).await.expect("write rest");
+            let _ = sock2.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asset = UpdateAsset {
+            name: "Verve-1.0.0-windows-x64-setup.exe".into(),
+            download_url: format!("http://127.0.0.1:{port}/Verve-1.0.0-windows-x64-setup.exe"),
+            size_bytes: Some(payload.len() as u64),
+            sha256: Some(expected_sha),
+            checksum_url: None,
+        };
+        let downloader =
+            ReqwestUpdateDownloader::with_test_config(Duration::from_millis(200), 3, true);
+        let final_path = downloader
+            .download_installer(
+                &asset,
+                dir.path(),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect("206 Range resume after chunk idle timeout must succeed");
+        server.await.expect("server task");
+
+        assert_eq!(std::fs::read(&final_path).expect("read final"), payload);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "no leftover .part files: {entries:?}");
+    }
+
+    #[tokio::test]
+    async fn reqwest_downloader_resets_file_and_sha256_when_retry_returns_http_200() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 17 + 5) & 0xff) as u8).collect();
+        let expected_sha = format_sha256_hex(&Sha256::digest(&payload));
+        let split_at = 1024usize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let port = listener.local_addr().expect("addr").port();
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            // Request 1: write partial body then abruptly close connection.
+            let (mut sock1, _) = listener.accept().await.expect("accept 1");
+            let mut req1 = [0u8; 2048];
+            let _ = sock1.read(&mut req1).await;
+            let hdr1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            sock1.write_all(hdr1.as_bytes()).await.expect("write hdr 1");
+            sock1
+                .write_all(&server_payload[..split_at])
+                .await
+                .expect("write partial 1");
+            let _ = sock1.shutdown().await;
+            drop(sock1);
+
+            // Request 2: receives Range header, ignores it and replies 200 OK with full payload.
+            let (mut sock2, _) = listener.accept().await.expect("accept 2");
+            let mut req2 = [0u8; 2048];
+            let n2 = sock2.read(&mut req2).await.expect("read req 2");
+            let req2_str = String::from_utf8_lossy(&req2[..n2]);
+            assert!(
+                req2_str
+                    .to_ascii_lowercase()
+                    .contains(&format!("range: bytes={split_at}-")),
+                "retry request must carry Range header: {req2_str}"
+            );
+            let hdr2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            sock2.write_all(hdr2.as_bytes()).await.expect("write hdr 2");
+            sock2
+                .write_all(&server_payload)
+                .await
+                .expect("write full payload");
+            let _ = sock2.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asset = UpdateAsset {
+            name: "Verve-1.0.1-windows-x64-setup.exe".into(),
+            download_url: format!("http://127.0.0.1:{port}/Verve-1.0.1-windows-x64-setup.exe"),
+            size_bytes: Some(payload.len() as u64),
+            sha256: Some(expected_sha),
+            checksum_url: None,
+        };
+        let downloader =
+            ReqwestUpdateDownloader::with_test_config(Duration::from_millis(500), 3, true);
+        let final_path = downloader
+            .download_installer(
+                &asset,
+                dir.path(),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+            .await
+            .expect("200 OK fallback must truncate file, reset hasher, and pass SHA-256");
+        server.await.expect("server task");
+
+        let written = std::fs::read(&final_path).expect("read final");
+        assert_eq!(written.len(), payload.len());
+        assert_eq!(written, payload);
+    }
+
+    #[tokio::test]
+    async fn reqwest_downloader_falls_back_from_stalled_proxy_to_direct_with_range_resume() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0..6144u32).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+        let expected_sha = format_sha256_hex(&Sha256::digest(&payload));
+        let split_at = 1536usize;
+
+        // Fake proxy: sends first 1536 bytes then stalls.
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake proxy");
+        let proxy_port = proxy_listener.local_addr().expect("proxy addr").port();
+        let proxy_payload = payload.clone();
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = proxy_listener.accept().await.expect("accept proxy");
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                proxy_payload.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.expect("proxy hdr");
+            sock.write_all(&proxy_payload[..split_at])
+                .await
+                .expect("proxy partial");
+            sock.flush().await.expect("proxy flush");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(sock);
+        });
+
+        // Origin server: serves 206 Partial Content when fallback route connects directly.
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake origin");
+        let origin_port = origin_listener.local_addr().expect("origin addr").port();
+        let origin_payload = payload.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.expect("accept origin");
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.expect("read origin req");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains(&format!("range: bytes={split_at}-")),
+                "fallback route must resume with Range header: {req}"
+            );
+            let remaining = &origin_payload[split_at..];
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                split_at,
+                origin_payload.len() - 1,
+                origin_payload.len(),
+                remaining.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.expect("origin hdr");
+            sock.write_all(remaining).await.expect("origin remaining");
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asset = UpdateAsset {
+            name: "Verve-1.0.2-windows-x64-setup.exe".into(),
+            download_url: format!(
+                "http://127.0.0.1:{origin_port}/Verve-1.0.2-windows-x64-setup.exe"
+            ),
+            size_bytes: Some(payload.len() as u64),
+            sha256: Some(expected_sha),
+            checksum_url: None,
+        };
+        let downloader =
+            ReqwestUpdateDownloader::with_test_config(Duration::from_millis(200), 3, false);
+        let final_path = downloader
+            .download_installer_with_proxy(
+                &asset,
+                dir.path(),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+                Some((format!("http://127.0.0.1:{proxy_port}"), None)),
+                None,
+            )
+            .await
+            .expect("stalled proxy must fall back to next route and resume via Range");
+        origin_task.await.expect("origin task");
+        proxy_task.abort();
+
+        assert_eq!(std::fs::read(&final_path).expect("read final"), payload);
     }
 }

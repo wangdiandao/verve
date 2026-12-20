@@ -16,7 +16,14 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::CoreError;
+use crate::http::redact_urls_in_error_text;
 use crate::snapshot::ServiceStatus;
+use crate::updater::{UpdateRuntimeState, UpdateStage};
+
+/// Stable installation-mode label recorded in sanitized diagnostics (`installed` vs. `portable`).
+pub(crate) const fn install_mode_label(portable: bool) -> &'static str {
+    if portable { "portable" } else { "installed" }
+}
 
 /// Maximum number of lines retained from the newest rotated log file on disk.
 const MAX_DISK_LOG_TAIL_LINES: usize = 300;
@@ -221,18 +228,31 @@ pub(crate) struct DiagnosticBuildInput {
     pub closed_connections_count: usize,
     pub rules_count: usize,
     pub logs: VecDeque<LogEntry>,
+    pub install_mode: &'static str,
+    pub update_state: UpdateRuntimeState,
 }
 
 #[derive(Debug, Serialize)]
 struct SystemInfoDocument {
     app_version: &'static str,
+    install_mode: &'static str,
     os: &'static str,
     arch: &'static str,
     generated_at_unix_secs: i64,
     runtime: RuntimeDiagnosticInfo,
+    update: UpdateDiagnosticInfo,
     counts: CountsDiagnosticInfo,
     connection_quality_checks: Vec<ConnectionQualityCheck>,
     network_interfaces: Vec<NetworkInterfaceSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct UpdateDiagnosticInfo {
+    stage: &'static str,
+    latest_version: Option<String>,
+    has_update: bool,
+    last_checked_unix_secs: Option<i64>,
+    last_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -298,9 +318,37 @@ pub(crate) fn build_diagnostic_preview(
         .filter(|check| check.severity == ConnectionQualitySeverity::Ok)
         .count();
 
+    let update_last_error = match &input.update_state.stage {
+        UpdateStage::Failed { message } => {
+            let url_redacted = redact_urls_in_error_text(message);
+            Some(
+                sanitize_log_text(&url_redacted, &literal_secrets)
+                    .trim()
+                    .to_owned(),
+            )
+        }
+        _ => None,
+    };
+    let update_info = UpdateDiagnosticInfo {
+        stage: input.update_state.stage.stage_name(),
+        latest_version: input
+            .update_state
+            .latest
+            .as_ref()
+            .map(|latest| latest.latest_version.clone()),
+        has_update: input
+            .update_state
+            .latest
+            .as_ref()
+            .is_some_and(|latest| latest.has_update),
+        last_checked_unix_secs: input.update_state.last_checked_unix_secs,
+        last_error: update_last_error,
+    };
+
     let generated_at_unix_secs = now_unix_secs();
     let doc = SystemInfoDocument {
         app_version: env!("CARGO_PKG_VERSION"),
+        install_mode: input.install_mode,
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         generated_at_unix_secs,
@@ -316,6 +364,7 @@ pub(crate) fn build_diagnostic_preview(
             active_profile_name: input.active_profile_name.clone(),
             has_control_endpoint: input.has_control_endpoint,
         },
+        update: update_info,
         counts: CountsDiagnosticInfo {
             profiles: input.syncable.profiles.len(),
             active_connections: input.active_connections_count,
@@ -331,11 +380,16 @@ pub(crate) fn build_diagnostic_preview(
         CoreError::Diagnostics(format!("failed to serialize system-info.json: {err}"))
     })?;
 
+    let update_summary = match &doc.update.last_error {
+        Some(err) if !err.is_empty() => format!("{} ({err})", doc.update.stage),
+        _ => doc.update.stage.to_owned(),
+    };
     let summary_text = format!(
-        "Verve {} ({}/{})\nKernel: {} ({})\nMode: {:?} | Mixed Port: {} | System Proxy: {} | TUN: {}\nProfiles: {} | Active Connections: {} | Closed History: {} | Rules: {} | Interfaces: {}\nConnection Quality Self-Check: {}/{} optimal",
+        "Verve {} ({}/{}, {})\nKernel: {} ({})\nMode: {:?} | Mixed Port: {} | System Proxy: {} | TUN: {}\nUpdate: {}\nProfiles: {} | Active Connections: {} | Closed History: {} | Rules: {} | Interfaces: {}\nConnection Quality Self-Check: {}/{} optimal",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
+        input.install_mode,
         if input.kernel_running {
             "running"
         } else {
@@ -346,6 +400,7 @@ pub(crate) fn build_diagnostic_preview(
         input.mixed_port,
         input.system_proxy_enabled,
         input.tun_enabled,
+        update_summary,
         input.syncable.profiles.len(),
         input.active_connections_count,
         input.closed_connections_count,
@@ -1196,5 +1251,119 @@ proxies:
                 .all(|c| c.severity == ConnectionQualitySeverity::Warning),
             "all 5 checks must emit Warning when every suboptimal toggle is active: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn diagnostics_records_install_mode_and_redacted_update_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = dir.path().join("runtime");
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let installed_preview = build_diagnostic_preview(DiagnosticBuildInput {
+            syncable: SyncableConfig::default(),
+            local: LocalMachineConfig::default(),
+            runtime_dir: runtime_dir.clone(),
+            logs_dir: logs_dir.clone(),
+            kernel_running: true,
+            kernel_version: Some("Mihomo v1.19.35".into()),
+            proxy_mode: ProxyMode::Rule,
+            mixed_port: 7897,
+            system_proxy_enabled: true,
+            tun_enabled: false,
+            service_status: ServiceStatus::default(),
+            active_profile_id: None,
+            active_profile_name: None,
+            has_control_endpoint: true,
+            active_connections_count: 0,
+            closed_connections_count: 0,
+            rules_count: 0,
+            logs: VecDeque::new(),
+            install_mode: install_mode_label(false),
+            update_state: UpdateRuntimeState {
+                stage: UpdateStage::Failed {
+                    message: "installer download request failed for https://alice:topsecret@updates.example.com/setup.exe?token=tok123: timed out".into(),
+                },
+                latest: None,
+                last_checked_unix_secs: Some(1_700_000_000),
+                triggered_automatically: false,
+            },
+        })
+        .expect("installed diagnostic preview");
+
+        assert!(
+            installed_preview.summary_text.contains("installed"),
+            "summary must include installed mode: {}",
+            installed_preview.summary_text
+        );
+        assert!(
+            installed_preview.summary_text.contains("Update: failed"),
+            "summary must include update stage: {}",
+            installed_preview.summary_text
+        );
+        assert!(!installed_preview.summary_text.contains("topsecret"));
+        assert!(!installed_preview.summary_text.contains("tok123"));
+
+        let installed_json: serde_json::Value =
+            serde_json::from_str(&installed_preview.system_info_json).expect("valid json");
+        assert_eq!(installed_json["install_mode"], "installed");
+        assert_eq!(installed_json["update"]["stage"], "failed");
+        let err_text = installed_json["update"]["last_error"]
+            .as_str()
+            .expect("redacted last_error");
+        assert!(err_text.contains("https://updates.example.com/<redacted>"));
+        assert!(!err_text.contains("topsecret"));
+        assert!(!err_text.contains("tok123"));
+
+        let portable_preview = build_diagnostic_preview(DiagnosticBuildInput {
+            syncable: SyncableConfig::default(),
+            local: LocalMachineConfig::default(),
+            runtime_dir,
+            logs_dir,
+            kernel_running: false,
+            kernel_version: None,
+            proxy_mode: ProxyMode::Rule,
+            mixed_port: 7897,
+            system_proxy_enabled: false,
+            tun_enabled: false,
+            service_status: ServiceStatus::default(),
+            active_profile_id: None,
+            active_profile_name: None,
+            has_control_endpoint: false,
+            active_connections_count: 0,
+            closed_connections_count: 0,
+            rules_count: 0,
+            logs: VecDeque::new(),
+            install_mode: install_mode_label(true),
+            update_state: UpdateRuntimeState {
+                stage: UpdateStage::Available,
+                latest: Some(crate::updater::UpdateCheckResult {
+                    current_version: "0.7.0".into(),
+                    latest_version: "0.8.0".into(),
+                    has_update: true,
+                    release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.8.0".into(),
+                    release_notes: None,
+                    published_at: None,
+                    installer_asset: None,
+                }),
+                last_checked_unix_secs: Some(1_700_000_123),
+                triggered_automatically: true,
+            },
+        })
+        .expect("portable diagnostic preview");
+
+        assert!(
+            portable_preview.summary_text.contains("portable"),
+            "summary must include portable mode: {}",
+            portable_preview.summary_text
+        );
+        let portable_json: serde_json::Value =
+            serde_json::from_str(&portable_preview.system_info_json).expect("valid json");
+        assert_eq!(portable_json["install_mode"], "portable");
+        assert_eq!(portable_json["update"]["stage"], "available");
+        assert_eq!(portable_json["update"]["latest_version"], "0.8.0");
+        assert_eq!(portable_json["update"]["has_update"], true);
+        assert!(portable_json["update"]["last_error"].is_null());
     }
 }

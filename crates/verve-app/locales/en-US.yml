@@ -1115,6 +1115,16 @@ update_dialog:
   no_installer_fallback_toast: "No Windows NSIS installer asset was attached; opened the GitHub release page"
   skipped_toast: "Skipped version v%{version} for automatic prompts"
   close_label: "Close update dialog"
+  error_network: "Could not reach the update server or the download stalled (network error or timeout). Check your network or proxy and try again."
+  error_checksum: "Installer integrity verification failed (SHA-256 mismatch or missing checksum). The partial file was discarded; please retry or download manually from GitHub."
+  error_disk: "Failed to read or write the local update file. Check disk space, antivirus exclusions, or folder permissions and try again."
+  error_uac_cancelled: "Administrator permission was cancelled and the installer could not start. If the proxy kernel was running, your kernel and system proxy have been restored."
+  error_no_asset: "In-app NSIS installation is unavailable for this release or installation mode. Please download manually from the GitHub Releases page."
+  error_other: "An error occurred during the update. Please retry or download manually from the GitHub Releases page."
+  error_details_toggle: "Technical Details"
+  eta_seconds: "%{secs}s left"
+  eta_minutes: "%{mins}m %{secs}s left"
+  eta_hours: "%{hours}h %{mins}m left"
 
 errors:
   core:

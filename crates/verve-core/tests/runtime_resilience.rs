@@ -1157,3 +1157,133 @@ async fn overlapping_service_install_is_rejected_while_busy() {
 
     h.handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn install_update_failure_restores_running_kernel_and_system_proxy() {
+    use verve_core::{
+        StaticUpdateChecker, StaticUpdateDownloader, UpdateAsset, UpdateCheckResult,
+        UpdateInstaller, UpdateStage,
+    };
+
+    struct FailingUpdateInstaller {
+        service: Arc<FakeService>,
+        sysproxy: InMemorySystemProxyBackend,
+        attempts: AtomicUsize,
+        saw_stopped_before_launch: AtomicBool,
+    }
+
+    impl UpdateInstaller for FailingUpdateInstaller {
+        fn launch_installer(&self, _installer_path: &Path) -> Result<(), CoreError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let stopped =
+                !self.service.running.load(Ordering::SeqCst) && !self.sysproxy.snapshot().enable;
+            self.saw_stopped_before_launch
+                .store(stopped, Ordering::SeqCst);
+            Err(CoreError::UpdateCheck(
+                "failed to launch NSIS installer: ShellExecuteW failed with code 5 while launching installer"
+                    .into(),
+            ))
+        }
+    }
+
+    let payload = b"MZ-uac-cancel-rollback-installer".to_vec();
+    let release = UpdateCheckResult {
+        current_version: "0.7.0".into(),
+        latest_version: "0.8.0".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.8.0".into(),
+        release_notes: Some("notes".into()),
+        published_at: None,
+        installer_asset: Some(UpdateAsset {
+            name: "Verve-0.8.0-windows-x64-setup.exe".into(),
+            download_url: "https://github.com/wangdiandao/verve/releases/download/v0.8.0/Verve-0.8.0-windows-x64-setup.exe".into(),
+            size_bytes: Some(payload.len() as u64),
+            sha256: None,
+            checksum_url: None,
+        }),
+    };
+
+    let installer_holder: Arc<Mutex<Option<Arc<FailingUpdateInstaller>>>> =
+        Arc::new(Mutex::new(None));
+    let holder_clone = Arc::clone(&installer_holder);
+
+    let (mut h, yaml) = spawn_service_mode(SIMPLE_PROFILE, move |config, service, sysproxy| {
+        let failing = Arc::new(FailingUpdateInstaller {
+            service: Arc::clone(service),
+            sysproxy: sysproxy.clone(),
+            attempts: AtomicUsize::new(0),
+            saw_stopped_before_launch: AtomicBool::new(false),
+        });
+        *holder_clone.lock().unwrap() = Some(Arc::clone(&failing));
+        config.update_checker = Some(Arc::new(StaticUpdateChecker::new(release)));
+        config.update_downloader = Some(Arc::new(StaticUpdateDownloader::new(payload)));
+        config.update_installer = Some(failing as Arc<dyn UpdateInstaller>);
+    });
+    let installer = installer_holder.lock().unwrap().clone().expect("installer");
+
+    h.activate(&yaml).await;
+    let first_pid = h.handle.bus().start_kernel().await.expect("start kernel");
+    h.handle
+        .bus()
+        .set_system_proxy(true)
+        .await
+        .expect("enable sysproxy");
+    assert!(h.handle.snapshot().runtime.kernel_running);
+    assert!(h.handle.snapshot().runtime.system_proxy_enabled);
+    assert!(h.sysproxy.snapshot().enable);
+
+    // Check and download update to reach ReadyToInstall.
+    let _ = h
+        .handle
+        .bus()
+        .check_for_updates()
+        .await
+        .expect("check updates");
+    let installer_path = h
+        .handle
+        .bus()
+        .download_update()
+        .await
+        .expect("download update");
+    assert!(installer_path.is_file());
+
+    // Launch fails (simulating cancelled UAC): kernel and OS system proxy MUST be restored!
+    let err = h
+        .handle
+        .bus()
+        .install_update()
+        .await
+        .expect_err("failing installer must propagate error");
+    assert!(
+        err.to_string().contains("code 5"),
+        "expected UAC error detail: {err}"
+    );
+    assert_eq!(installer.attempts.load(Ordering::SeqCst), 1);
+    assert!(
+        installer.saw_stopped_before_launch.load(Ordering::SeqCst),
+        "kernel and system proxy must be cleanly stopped before launching installer"
+    );
+
+    let snap = h.handle.snapshot();
+    assert!(
+        snap.runtime.kernel_running && h.service.running.load(Ordering::SeqCst),
+        "kernel must automatically restart after installer launch failure: {:?}",
+        snap.runtime
+    );
+    assert!(
+        snap.runtime.kernel_pid.is_some_and(|pid| pid != first_pid),
+        "restarted kernel should have a fresh PID (first={first_pid}, now={:?})",
+        snap.runtime.kernel_pid
+    );
+    assert!(
+        snap.runtime.system_proxy_enabled && h.sysproxy.snapshot().enable,
+        "OS system proxy must be automatically restored after installer launch failure"
+    );
+    assert!(
+        matches!(snap.runtime.update.stage, UpdateStage::Failed { .. }),
+        "updater stage should record Failed after launch failure: {:?}",
+        snap.runtime.update.stage
+    );
+
+    h.handle.shutdown().await.expect("shutdown");
+}

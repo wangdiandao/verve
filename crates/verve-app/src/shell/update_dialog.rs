@@ -2,8 +2,10 @@
 //! preference toggle, Skip / Remind Later / Download actions, streaming download progress,
 //! and Windows NSIS installer handoff.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, Global, Image, ImageFormat,
@@ -13,12 +15,13 @@ use gpui::{
 use gpui_material::theme::CornerShape;
 use gpui_material::{
     Banner, BannerColors, Button, Checkbox, CheckboxState, ControlSize, Icon, IconButton, IconName,
-    Scrollbar, SemanticTone, Text, Tooltip,
+    LogicalEdges, Scrollbar, SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::{DomainKind, UpdateCheckResult, UpdateStage};
 use verve_ui_kit::{
-    TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar, format_bytes, theme_tokens,
+    CollapsibleColors, TonalPill, TonalPillTone, VerveLogoMark, WavyQuotaBar,
+    editorial_collapsible, format_bytes, mono_font_family, theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
@@ -102,6 +105,187 @@ pub fn open_update_dialog(
     view
 }
 
+const DOWNLOAD_SPEED_WINDOW: Duration = Duration::from_secs(3);
+const MIN_DOWNLOAD_SPEED_SAMPLE_DURATION: Duration = Duration::from_millis(200);
+
+/// High-level localized error category derived from raw `CoreError::UpdateCheck` strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateErrorCategory {
+    UacCancelled,
+    Checksum,
+    NoAsset,
+    Disk,
+    Network,
+    Other,
+}
+
+fn classify_update_error(raw: &str) -> UpdateErrorCategory {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("shellexecutew failed with code 5")
+        || lower.contains("shellexecutew failed with code 1223")
+        || lower.contains("uac")
+        || lower.contains("elevation")
+        || lower.contains("cancelled by the user")
+        || lower.contains("canceled by the user")
+        || (lower.contains("launch")
+            && (lower.contains("access is denied")
+                || lower.contains("code 5")
+                || lower.contains("code 1223")))
+    {
+        return UpdateErrorCategory::UacCancelled;
+    }
+    if lower.contains("sha-256")
+        || lower.contains("sha256")
+        || lower.contains("checksum")
+        || lower.contains("mismatch")
+        || lower.contains("unverifiable")
+    {
+        return UpdateErrorCategory::Checksum;
+    }
+    if lower.contains("no windows nsis installer")
+        || lower.contains("portable copies")
+        || lower.contains("non-nsis installer")
+        || lower.contains("no verified installer")
+    {
+        return UpdateErrorCategory::NoAsset;
+    }
+    if lower.contains("failed to create")
+        || lower.contains("failed to write")
+        || lower.contains("failed to flush")
+        || lower.contains("failed to sync")
+        || lower.contains("failed to finalize")
+        || lower.contains("failed to reset staging")
+        || lower.contains("failed to rewind staging")
+        || lower.contains("not found at")
+        || lower.contains("does not exist")
+        || lower.contains("permission denied")
+        || lower.contains("no space")
+        || lower.contains("disk full")
+        || lower.contains("os error 112")
+        || lower.contains("os error 32")
+    {
+        return UpdateErrorCategory::Disk;
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("http ")
+        || lower.contains("request failed")
+        || lower.contains("stream read failed")
+        || lower.contains("stream ended prematurely")
+        || lower.contains("failed across all routes")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe")
+        || lower.contains("proxy")
+        || lower.contains("network")
+    {
+        return UpdateErrorCategory::Network;
+    }
+    UpdateErrorCategory::Other
+}
+
+fn localized_update_error(raw: &str) -> String {
+    match classify_update_error(raw) {
+        UpdateErrorCategory::UacCancelled => {
+            rust_i18n::t!("update_dialog.error_uac_cancelled").into_owned()
+        }
+        UpdateErrorCategory::Checksum => rust_i18n::t!("update_dialog.error_checksum").into_owned(),
+        UpdateErrorCategory::NoAsset => rust_i18n::t!("update_dialog.error_no_asset").into_owned(),
+        UpdateErrorCategory::Disk => rust_i18n::t!("update_dialog.error_disk").into_owned(),
+        UpdateErrorCategory::Network => rust_i18n::t!("update_dialog.error_network").into_owned(),
+        UpdateErrorCategory::Other => rust_i18n::t!("update_dialog.error_other").into_owned(),
+    }
+}
+
+fn format_eta_secs(secs: u64) -> String {
+    let clamped = secs.max(1);
+    if clamped < 60 {
+        rust_i18n::t!("update_dialog.eta_seconds", secs = clamped).into_owned()
+    } else if clamped < 3600 {
+        let mins = clamped / 60;
+        let rem_secs = clamped % 60;
+        rust_i18n::t!("update_dialog.eta_minutes", mins = mins, secs = rem_secs).into_owned()
+    } else {
+        let hours = clamped / 3600;
+        let mins = (clamped % 3600) / 60;
+        rust_i18n::t!("update_dialog.eta_hours", hours = hours, mins = mins).into_owned()
+    }
+}
+
+/// View-local sliding-window estimator computing real-time download throughput and ETA from
+/// `UpdateStage::Downloading` byte progress samples without changing `verve-core`.
+#[derive(Debug, Default)]
+struct DownloadSpeedTracker {
+    samples: VecDeque<(Instant, u64)>,
+    last_bytes: u64,
+    speed_bytes_per_sec: Option<u64>,
+    eta_secs: Option<u64>,
+}
+
+impl DownloadSpeedTracker {
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.last_bytes = 0;
+        self.speed_bytes_per_sec = None;
+        self.eta_secs = None;
+    }
+
+    fn observe(&mut self, now: Instant, downloaded_bytes: u64, total_bytes: Option<u64>) {
+        if downloaded_bytes < self.last_bytes {
+            self.reset();
+        }
+        self.last_bytes = downloaded_bytes;
+
+        if let Some((last_t, last_b)) = self.samples.back_mut()
+            && *last_t == now
+        {
+            *last_b = downloaded_bytes;
+        } else {
+            self.samples.push_back((now, downloaded_bytes));
+        }
+
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) > DOWNLOAD_SPEED_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+
+        if let Some(&(first_t, first_bytes)) = self.samples.front() {
+            let elapsed = now.saturating_duration_since(first_t);
+            let delta = downloaded_bytes.saturating_sub(first_bytes);
+            if elapsed >= MIN_DOWNLOAD_SPEED_SAMPLE_DURATION && delta > 0 {
+                let speed = (delta as f64 / elapsed.as_secs_f64()).round() as u64;
+                self.speed_bytes_per_sec = (speed > 0).then_some(speed);
+            } else if downloaded_bytes == 0 {
+                self.speed_bytes_per_sec = None;
+            }
+        }
+
+        self.eta_secs = match (total_bytes, self.speed_bytes_per_sec) {
+            (Some(total), Some(speed)) if total > downloaded_bytes && speed > 0 => {
+                Some((total - downloaded_bytes).div_ceil(speed))
+            }
+            _ => None,
+        };
+    }
+
+    fn formatted_metrics(&self) -> Option<String> {
+        let speed = self.speed_bytes_per_sec?;
+        let speed_text = format!("{}/s", format_bytes(speed));
+        match self.eta_secs {
+            Some(eta) => Some(format!("{speed_text} · {}", format_eta_secs(eta))),
+            None => Some(speed_text),
+        }
+    }
+}
+
 /// Centered Material 3 dialog presenting release CHANGELOG notes and full download/install actions.
 pub struct UpdateDialogView {
     store: Entity<UiStore>,
@@ -109,6 +293,8 @@ pub struct UpdateDialogView {
     shell: ShellHandle,
     changelog_scroll: ScrollHandle,
     installing_busy: bool,
+    error_details_expanded: bool,
+    download_tracker: DownloadSpeedTracker,
     _store_sub: Subscription,
 }
 
@@ -120,18 +306,46 @@ impl UpdateDialogView {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
-            if matches!(ev.0, DomainKind::Runtime | DomainKind::Settings) {
+        let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
+            if ev.0 == DomainKind::Runtime {
+                this.sync_stage_trackers(cx);
+                cx.notify();
+            } else if ev.0 == DomainKind::Settings {
                 cx.notify();
             }
         });
-        Self {
+        let mut view = Self {
             store,
             commands,
             shell,
             changelog_scroll: ScrollHandle::new(),
             installing_busy: false,
+            error_details_expanded: false,
+            download_tracker: DownloadSpeedTracker::default(),
             _store_sub: store_sub,
+        };
+        view.sync_stage_trackers(cx);
+        view
+    }
+
+    fn sync_stage_trackers(&mut self, cx: &Context<Self>) {
+        let stage = self.store.read(cx).runtime().update.stage.clone();
+        match stage {
+            UpdateStage::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                self.download_tracker
+                    .observe(Instant::now(), downloaded_bytes, total_bytes);
+                self.error_details_expanded = false;
+            }
+            UpdateStage::Failed { .. } => {
+                self.download_tracker.reset();
+            }
+            _ => {
+                self.download_tracker.reset();
+                self.error_details_expanded = false;
+            }
         }
     }
 
@@ -196,6 +410,11 @@ impl UpdateDialogView {
         self.commands.cancel_update_download();
     }
 
+    /// Returns the currently formatted download throughput and ETA readout, if available.
+    pub fn download_speed_eta_text(&self) -> Option<String> {
+        self.download_tracker.formatted_metrics()
+    }
+
     /// Launches the verified Windows NSIS installer and triggers a graceful app shutdown if registered.
     pub fn install_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.installing_busy {
@@ -222,7 +441,7 @@ impl UpdateDialogView {
                             }
                         }
                         Err(err) => {
-                            commands.notify_core_error(&err);
+                            commands.notify_error(localized_update_error(&err.to_string()));
                         }
                     }
                 });
@@ -360,46 +579,57 @@ impl UpdateDialogView {
                     ),
                 };
 
-                Some(
-                    div()
-                        .w_full()
-                        .p(px(14.0))
-                        .rounded(px(16.0))
-                        .bg(tokens.surface_container)
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Text::body_medium(
-                                            rust_i18n::t!(
-                                                "update_dialog.downloading_label",
-                                                name = asset_name
-                                            )
-                                            .into_owned(),
+                let speed_eta_text = self.download_tracker.formatted_metrics();
+                let mut status_box = div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(16.0))
+                    .bg(tokens.surface_container)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::body_medium(
+                                        rust_i18n::t!(
+                                            "update_dialog.downloading_label",
+                                            name = asset_name
                                         )
-                                        .emphasized(true)
-                                        .truncate_to_container()
-                                        .color_override(tokens.on_surface),
-                                    ),
-                                )
-                                .child(
-                                    div().flex_none().child(
-                                        Text::label_medium(progress_text)
-                                            .color_override(tokens.on_surface_variant),
-                                    ),
+                                        .into_owned(),
+                                    )
+                                    .emphasized(true)
+                                    .truncate_to_container()
+                                    .color_override(tokens.on_surface),
                                 ),
-                        )
-                        .child(div().w_full().child(progress_bar))
-                        .into_any_element(),
-                )
+                            )
+                            .child(
+                                div().flex_none().child(
+                                    Text::label_medium(progress_text)
+                                        .color_override(tokens.on_surface_variant),
+                                ),
+                            ),
+                    )
+                    .child(div().w_full().child(progress_bar));
+
+                if let Some(metrics_text) = speed_eta_text {
+                    status_box = status_box.child(
+                        div().w_full().flex().justify_end().child(
+                            div().id("verve-update-speed-eta").child(
+                                Text::label_small(metrics_text)
+                                    .color_override(tokens.on_surface_variant),
+                            ),
+                        ),
+                    );
+                }
+
+                Some(status_box.into_any_element())
             }
             UpdateStage::Verifying => Some(
                 div()
@@ -467,6 +697,15 @@ impl UpdateDialogView {
                     .map(|r| r.release_url.clone())
                     .unwrap_or_else(|| verve_core::DEFAULT_GITHUB_RELEASES_PAGE.to_owned());
                 let open_cmds = self.commands.clone();
+                let localized_message = localized_update_error(message);
+                let weak_details = cx.weak_entity();
+                let raw_detail_body = div()
+                    .w_full()
+                    .font_family(mono_font_family(cx))
+                    .text_xs()
+                    .text_color(tokens.on_surface_variant)
+                    .child(message.clone());
+
                 Some(
                     div()
                         .w_full()
@@ -474,7 +713,7 @@ impl UpdateDialogView {
                         .flex_col()
                         .gap(px(8.0))
                         .child(
-                            Banner::new("verve-update-error-banner", message.clone())
+                            Banner::new("verve-update-error-banner", localized_message)
                                 .tone(SemanticTone::Danger)
                                 .shape(CornerShape::Radii([20.0; 4]))
                                 .colors(BannerColors {
@@ -485,6 +724,27 @@ impl UpdateDialogView {
                                     border: Some(gpui::transparent_black()),
                                     dismiss: Some(tokens.on_error_container),
                                 }),
+                        )
+                        .child(
+                            editorial_collapsible(
+                                "verve-update-error-details",
+                                rust_i18n::t!("update_dialog.error_details_toggle").into_owned(),
+                                self.error_details_expanded,
+                            )
+                            .content_padding(LogicalEdges::new(0.0, 14.0, 12.0, 14.0))
+                            .colors(CollapsibleColors {
+                                container: Some(tokens.surface_container_low),
+                                title: Some(tokens.on_surface_variant),
+                                icon: Some(tokens.on_surface_variant),
+                                ..Default::default()
+                            })
+                            .on_open_change(move |open, _, cx| {
+                                let _ = weak_details.update(cx, |this, cx| {
+                                    this.error_details_expanded = open;
+                                    cx.notify();
+                                });
+                            })
+                            .content(raw_detail_body),
                         )
                         .child(
                             div().flex().justify_end().child(
@@ -915,5 +1175,78 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn classifies_update_errors_into_localized_categories() {
+        assert_eq!(
+            classify_update_error(
+                "failed to launch NSIS installer: ShellExecuteW failed with code 5"
+            ),
+            UpdateErrorCategory::UacCancelled
+        );
+        assert_eq!(
+            classify_update_error("ShellExecuteW failed with code 1223"),
+            UpdateErrorCategory::UacCancelled
+        );
+        assert_eq!(
+            classify_update_error("installer SHA-256 mismatch: expected aaa, got bbb"),
+            UpdateErrorCategory::Checksum
+        );
+        assert_eq!(
+            classify_update_error("failed to write installer chunk: disk full"),
+            UpdateErrorCategory::Disk
+        );
+        assert_eq!(
+            classify_update_error("no Windows NSIS installer asset was published for this release"),
+            UpdateErrorCategory::NoAsset
+        );
+        assert_eq!(
+            classify_update_error("installer download timed out after 30s without data via direct"),
+            UpdateErrorCategory::Network
+        );
+        assert_eq!(
+            classify_update_error("unexpected custom failure"),
+            UpdateErrorCategory::Other
+        );
+
+        let zh_uac = rust_i18n::t!("update_dialog.error_uac_cancelled", locale = "zh-CN");
+        assert!(!zh_uac.contains("ShellExecuteW"));
+        assert!(zh_uac.contains("管理员授权") || zh_uac.contains("安装程序"));
+
+        let en_net = rust_i18n::t!("update_dialog.error_network", locale = "en-US");
+        assert!(!en_net.contains("30s"));
+        assert!(en_net.contains("network") || en_net.contains("timeout"));
+
+        // Ensure runtime helper returns a non-empty localized string regardless of active locale.
+        let rendered = localized_update_error("ShellExecuteW failed with code 5");
+        assert!(!rendered.is_empty());
+        assert!(!rendered.contains("ShellExecuteW"));
+    }
+
+    #[test]
+    fn download_speed_tracker_computes_speed_eta_and_resets_on_rewind() {
+        let mut tracker = DownloadSpeedTracker::default();
+        let t0 = Instant::now();
+        let total = Some(5 * 1024 * 1024);
+
+        tracker.observe(t0, 0, total);
+        assert!(tracker.formatted_metrics().is_none());
+
+        // 1 MiB after 1 second -> 1 MiB/s, 4 MiB left -> 4s ETA.
+        tracker.observe(t0 + Duration::from_secs(1), 1024 * 1024, total);
+        assert_eq!(tracker.speed_bytes_per_sec, Some(1024 * 1024));
+        assert_eq!(tracker.eta_secs, Some(4));
+        let m1 = tracker
+            .formatted_metrics()
+            .expect("speed and ETA after 1s sample");
+        assert!(m1.contains("/s"), "expected speed readout: {m1}");
+        assert!(m1.contains('4'), "expected 4s ETA in readout: {m1}");
+
+        // HTTP 200 fallback rewind to 0 bytes must reset stale speed/ETA cleanly.
+        tracker.observe(t0 + Duration::from_secs(2), 0, total);
+        assert_eq!(tracker.speed_bytes_per_sec, None);
+        assert_eq!(tracker.eta_secs, None);
+        assert!(tracker.formatted_metrics().is_none());
     }
 }

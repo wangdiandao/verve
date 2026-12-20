@@ -347,7 +347,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let update_downloader = config
             .update_downloader
             .clone()
-            .unwrap_or_else(|| Arc::new(ReqwestUpdateDownloader));
+            .unwrap_or_else(|| Arc::new(ReqwestUpdateDownloader::default()));
         let update_installer = config
             .update_installer
             .clone()
