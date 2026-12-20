@@ -223,6 +223,8 @@ struct RawProxyEntry {
     hidden: bool,
     #[serde(rename = "testUrl", default)]
     test_url: Option<String>,
+    #[serde(rename = "dialer-proxy", alias = "dialerProxy", default)]
+    dialer_proxy: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     history: Vec<RawDelayHistory>,
 }
@@ -231,6 +233,8 @@ struct RawProxyEntry {
 struct RawDelayHistory {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     delay: u64,
+    #[serde(default)]
+    time: Option<String>,
 }
 
 impl ProxiesResponse {
@@ -256,13 +260,35 @@ impl ProxiesResponse {
                     test_url: normalize_group_test_url(raw.test_url),
                 });
             } else {
-                // Only inspect the most recent probe in `history`: if the latest check timed out
-                // (`delay == 0`), report `None` rather than resurrecting a stale historical value.
-                let latest_delay_ms = raw
-                    .history
-                    .last()
-                    .filter(|entry| entry.delay > 0)
-                    .map(|entry| u16::try_from(entry.delay).unwrap_or(u16::MAX));
+                // Only inspect the most recent probe in `history`: empty history is `Untested`,
+                // `delay == 0` is `Timeout`, and `delay > 0` is `Measured` (never resurrecting a
+                // stale historical value after a timeout).
+                let (delay_state, latest_delay_ms, delay_tested_at_unix_secs) =
+                    match raw.history.last() {
+                        None => (verve_kernel::ProxyDelayState::Untested, None, None),
+                        Some(entry) => {
+                            let tested_at = entry
+                                .time
+                                .as_deref()
+                                .and_then(parse_rfc3339_to_unix_ms)
+                                .and_then(|ms| i64::try_from(ms / 1000).ok())
+                                .filter(|&secs| secs > 0);
+                            if entry.delay == 0 {
+                                (verve_kernel::ProxyDelayState::Timeout, None, tested_at)
+                            } else {
+                                let ms = u16::try_from(entry.delay).unwrap_or(u16::MAX).max(1);
+                                (
+                                    verve_kernel::ProxyDelayState::Measured { delay_ms: ms },
+                                    Some(ms),
+                                    tested_at,
+                                )
+                            }
+                        }
+                    };
+                let dialer_proxy = raw
+                    .dialer_proxy
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
 
                 nodes.insert(
                     name.clone(),
@@ -271,6 +297,9 @@ impl ProxiesResponse {
                         protocol: raw.kind,
                         udp: raw.udp,
                         latest_delay_ms,
+                        delay_state,
+                        delay_tested_at_unix_secs,
+                        dialer_proxy,
                         alive: raw.alive,
                     },
                 );
@@ -1381,14 +1410,23 @@ mod tests {
             "proxies": {
                 "timed-out": {
                     "type": "VLESS",
-                    "history": [{"delay": 45}, {"delay": 0}]
+                    "dialer-proxy": " Relay-HK ",
+                    "history": [
+                        {"delay": 45, "time": "2026-01-01T00:00:00Z"},
+                        {"delay": 0, "time": "2026-01-02T03:04:05Z"}
+                    ]
                 },
                 "recovered": {
-                    "type": "VLESS",
-                    "history": [{"delay": 0}, {"delay": 63}]
+                    "type": "Trojan",
+                    "dialerProxy": "Entry-SG",
+                    "history": [
+                        {"delay": 0, "time": "2026-01-01T00:00:00Z"},
+                        {"delay": 63, "time": "2026-01-02T11:04:05+08:00"}
+                    ]
                 },
                 "never-tested": {
                     "type": "VLESS",
+                    "dialer-proxy": "   ",
                     "history": []
                 }
             }
@@ -1396,9 +1434,36 @@ mod tests {
         let topo = serde_json::from_str::<ProxiesResponse>(json)
             .unwrap()
             .into_topology();
-        assert_eq!(topo.nodes["timed-out"].latest_delay_ms, None);
-        assert_eq!(topo.nodes["recovered"].latest_delay_ms, Some(63));
-        assert_eq!(topo.nodes["never-tested"].latest_delay_ms, None);
+        let expected_ts =
+            i64::try_from(parse_rfc3339_to_unix_ms("2026-01-02T03:04:05Z").unwrap() / 1000)
+                .unwrap();
+
+        let timed_out = &topo.nodes["timed-out"];
+        assert_eq!(timed_out.latest_delay_ms, None);
+        assert_eq!(
+            timed_out.delay_state,
+            verve_kernel::ProxyDelayState::Timeout
+        );
+        assert_eq!(timed_out.delay_tested_at_unix_secs, Some(expected_ts));
+        assert_eq!(timed_out.dialer_proxy.as_deref(), Some("Relay-HK"));
+
+        let recovered = &topo.nodes["recovered"];
+        assert_eq!(recovered.latest_delay_ms, Some(63));
+        assert_eq!(
+            recovered.delay_state,
+            verve_kernel::ProxyDelayState::Measured { delay_ms: 63 }
+        );
+        assert_eq!(recovered.delay_tested_at_unix_secs, Some(expected_ts));
+        assert_eq!(recovered.dialer_proxy.as_deref(), Some("Entry-SG"));
+
+        let never_tested = &topo.nodes["never-tested"];
+        assert_eq!(never_tested.latest_delay_ms, None);
+        assert_eq!(
+            never_tested.delay_state,
+            verve_kernel::ProxyDelayState::Untested
+        );
+        assert_eq!(never_tested.delay_tested_at_unix_secs, None);
+        assert_eq!(never_tested.dialer_proxy, None);
     }
 
     #[test]

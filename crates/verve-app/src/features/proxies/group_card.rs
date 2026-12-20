@@ -20,19 +20,20 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::ProxiesSlice;
-use verve_core::kernel::{ProxyGroup, ProxyGroupKind};
+use verve_core::kernel::{ProxyDelayState, ProxyGroup, ProxyGroupKind, ProxyNode};
 use verve_ui_kit::{
-    AnimatedChevron, LatencyBadge, MorphLoader, ThemeTokens, TonalPill, TonalPillTone,
-    editorial_menu_style, lerp_hsla,
+    AnimatedChevron, LatencyBadge, LatencyDisplayState, MorphLoader, ThemeTokens, TonalPill,
+    TonalPillTone, editorial_menu_style, lerp_hsla,
 };
 
+use crate::features::profile_metrics::current_unix_secs;
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 
 use super::ProxiesView;
 use super::model::{
     ArrangedGroup, PROXY_CARD_BOTTOM_PADDING, PROXY_NODE_CARD_HEIGHT, ProxyListLayout,
-    ProxyListRow, ProxySortMode, is_builtin_proxy, is_group_clickable, is_group_fixed,
-    localized_group_kind, resolve_group_leaf,
+    ProxyListRow, ProxySortMode, format_delay_age, is_builtin_proxy, is_delay_stale,
+    is_group_clickable, is_group_fixed, localized_group_kind, resolve_group_leaf,
 };
 
 /// Wide editorial gallery column width matching `PageCanvas::new().wide()`.
@@ -43,6 +44,54 @@ pub(super) const EDITORIAL_PAGE_PADDING_X: f32 = 28.0;
 const GROUP_PADDING_X: f32 = 20.0;
 /// Outer corner radius for M3 Expressive tonal group containers.
 const GROUP_OUTER_RADIUS: f32 = 24.0;
+
+/// Resolves four-state [`LatencyDisplayState`], render-time staleness (`> 30m`, zero timers),
+/// and relative-time tooltip for `node`.
+fn resolve_node_delay_badge(
+    node: Option<&ProxyNode>,
+    now_unix: i64,
+) -> (LatencyDisplayState, bool, SharedString) {
+    let delay_state = node.map_or(ProxyDelayState::Untested, ProxyNode::effective_delay_state);
+    let tested_at = node.and_then(|n| n.delay_tested_at_unix_secs);
+    let display_state = match delay_state {
+        ProxyDelayState::Untested => LatencyDisplayState::Untested,
+        ProxyDelayState::Measured { delay_ms } => LatencyDisplayState::Measured(delay_ms),
+        ProxyDelayState::Timeout => {
+            LatencyDisplayState::Timeout(rust_i18n::t!("proxies.delay.timeout").into_owned().into())
+        }
+        ProxyDelayState::Error => {
+            LatencyDisplayState::Error(rust_i18n::t!("proxies.delay.error").into_owned().into())
+        }
+    };
+    let stale = delay_state.is_measured() && is_delay_stale(tested_at, now_unix);
+    let tooltip: SharedString = match (delay_state, tested_at.filter(|&ts| ts > 0)) {
+        (ProxyDelayState::Measured { delay_ms }, Some(ts)) => {
+            let status = format!("{delay_ms} ms");
+            let age = format_delay_age(ts, now_unix);
+            rust_i18n::t!("proxies.delay.tooltip_with_age", status = status, age = age)
+                .into_owned()
+                .into()
+        }
+        (ProxyDelayState::Timeout, Some(ts)) => {
+            let status = rust_i18n::t!("proxies.delay.timeout").into_owned();
+            let age = format_delay_age(ts, now_unix);
+            rust_i18n::t!("proxies.delay.tooltip_with_age", status = status, age = age)
+                .into_owned()
+                .into()
+        }
+        (ProxyDelayState::Error, Some(ts)) => {
+            let status = rust_i18n::t!("proxies.delay.error").into_owned();
+            let age = format_delay_age(ts, now_unix);
+            rust_i18n::t!("proxies.delay.tooltip_with_age", status = status, age = age)
+                .into_owned()
+                .into()
+        }
+        _ => rust_i18n::t!("proxies.click_to_probe_tooltip")
+            .into_owned()
+            .into(),
+    };
+    (display_state, stale, tooltip)
+}
 
 /// Delay probe settings shared by every row of one frame.
 #[derive(Clone)]
@@ -206,15 +255,16 @@ impl ProxiesView {
             .map(str::to_owned);
         let delay_target = resolved_leaf.as_deref().or(active_now.as_deref());
         let active_is_builtin = delay_target.is_some_and(is_builtin_proxy);
-        let selected_delay = delay_target
+        let now_unix = current_unix_secs();
+        let selected_node = delay_target
             .and_then(|name| proxies.nodes.get(name))
-            .and_then(|node| node.latest_delay_ms)
             .or_else(|| {
                 active_now
                     .as_deref()
                     .and_then(|name| proxies.nodes.get(name))
-                    .and_then(|node| node.latest_delay_ms)
             });
+        let (selected_delay_state, selected_stale, selected_tooltip) =
+            resolve_node_delay_badge(selected_node, now_unix);
         let any_testing = !proxies.delay_testing.is_empty();
         let selected_testing = any_testing
             && (delay_target.is_some_and(|name| proxies.delay_testing.contains(name))
@@ -229,7 +279,7 @@ impl ProxiesView {
 
         let kind_label = localized_group_kind(&group.kind);
         let kind_tone = kind_pill_tone(&group.kind);
-        let count_label = if self.search_query.trim().is_empty() {
+        let count_label = if !self.has_active_filters() {
             arranged.total.to_string()
         } else {
             rust_i18n::t!(
@@ -339,7 +389,10 @@ impl ProxiesView {
                             )
                         } else {
                             Some(
-                                LatencyBadge::new(selected_delay)
+                                LatencyBadge::new(None)
+                                    .state(selected_delay_state)
+                                    .stale(selected_stale)
+                                    .tooltip(selected_tooltip)
                                     .id(SharedString::from(format!(
                                         "proxy-group-active-latency-{group_idx}"
                                     )))
@@ -566,20 +619,20 @@ impl ProxiesView {
                         .clone(),
                 }
             };
-            let delay = proxies
+            let now_unix = current_unix_secs();
+            let delay_node = proxies
                 .nodes
                 .get(effective_node_name)
-                .and_then(|n| n.latest_delay_ms)
-                .or_else(|| {
-                    proxies
-                        .nodes
-                        .get(member.as_str())
-                        .and_then(|n| n.latest_delay_ms)
-                });
+                .or_else(|| proxies.nodes.get(member.as_str()));
+            let (delay_display_state, delay_stale, probe_tooltip) =
+                resolve_node_delay_badge(delay_node, now_unix);
             let testing = any_testing
                 && (proxies.delay_testing.contains(member.as_str())
                     || nested_leaf.is_some_and(|leaf| proxies.delay_testing.contains(leaf)));
             let udp = node_meta.is_some_and(|n| n.udp);
+            let dialer_proxy = node_meta
+                .and_then(|n| n.dialer_proxy.as_deref())
+                .filter(|d| !d.trim().is_empty());
 
             let anim_slot = if tile_motion.is_some() {
                 self.node_anim_slots.borrow_mut().slot_for(
@@ -685,10 +738,9 @@ impl ProxiesView {
             };
 
             let latency_slot: Option<AnyElement> = (!member_is_builtin).then(|| {
-                let probe_tooltip: SharedString = rust_i18n::t!("proxies.click_to_probe_tooltip")
-                    .into_owned()
-                    .into();
-                let mut badge = LatencyBadge::new(delay)
+                let mut badge = LatencyBadge::new(None)
+                    .state(delay_display_state)
+                    .stale(delay_stale)
                     .id(SharedString::from(format!(
                         "proxy-probe-{group_idx}-{member_idx}"
                     )))
@@ -728,6 +780,43 @@ impl ProxiesView {
                                 .color_override(chip_fg),
                         ),
                 );
+            if let Some(dialer) = dialer_proxy {
+                let dialer_id =
+                    SharedString::from(format!("proxy-dialer-{group_idx}-{member_idx}"));
+                let dialer_tip =
+                    rust_i18n::t!("proxies.dialer_proxy_tooltip", dialer = dialer).into_owned();
+                let dialer_pill = div()
+                    .id(dialer_id.clone())
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .max_w(px(120.0))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(tokens.tertiary_container)
+                    .text_color(tokens.on_tertiary_container)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(symbol_icon(Symbol::LINK).size(px(12.0)))
+                    .child(
+                        Text::label_medium(dialer.to_owned())
+                            .emphasized(true)
+                            .truncate_to_container()
+                            .color_override(tokens.on_tertiary_container),
+                    );
+                #[cfg(any(test, feature = "test-support"))]
+                let dialer_pill = {
+                    use gpui_base::TestSupportExt as _;
+                    dialer_pill.test_support()
+                };
+                meta_chips = meta_chips.child(Tooltip::plain(
+                    (gpui::ElementId::from(dialer_id), "tip"),
+                    dialer_pill,
+                    dialer_tip,
+                ));
+            }
             if let Some(leaf) = nested_leaf {
                 meta_chips = meta_chips.child(
                     div()

@@ -66,6 +66,9 @@ impl Default for MockState {
                 protocol: "ss".into(),
                 udp: true,
                 latest_delay_ms: None,
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -76,6 +79,9 @@ impl Default for MockState {
                 protocol: "ss".into(),
                 udp: true,
                 latest_delay_ms: None,
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );

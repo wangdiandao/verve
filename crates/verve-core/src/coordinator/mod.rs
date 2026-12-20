@@ -13,7 +13,7 @@ mod profiles;
 mod proxies;
 mod recovery;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -125,7 +125,7 @@ pub(super) enum InternalEvent {
     /// Latency results that arrived since the previous progress event of the batch.
     DelayProgress {
         batch: proxies::DelayBatchId,
-        measured: Vec<(String, Option<u16>)>,
+        measured: Vec<(String, verve_kernel::ProxyDelayState)>,
     },
     DelayFinished(Box<proxies::DelayFinished>),
     ProviderOperationCompleted {
@@ -258,6 +258,10 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) log_stream_level: LogLevel,
     /// Latency test batches still in flight.
     pub(super) delay_tests: proxies::DelayTests,
+    /// Session-local non-persisted latency failure states (`Timeout` / `Error`) with timestamps.
+    session_delay_states: HashMap<String, (verve_kernel::ProxyDelayState, i64)>,
+    /// Read-only `dialer-proxy` relay metadata extracted from the compiled `active.yaml`.
+    compiled_dialer_proxies: apply::CompiledDialerProxyMap,
     /// Remote profile IDs currently being refreshed mapped to their monotonic generation.
     pub(super) in_flight_profile_refreshes: BTreeMap<String, u64>,
     pub(super) next_profile_refresh_gen: u64,
@@ -514,6 +518,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let shutdown_token = CancellationToken::new();
         let delay_tests = proxies::DelayTests::new(shutdown_token.clone());
+        let compiled_dialer_proxies = config_manager
+            .read_active_yaml()
+            .ok()
+            .flatten()
+            .map(|yaml| apply::extract_dialer_proxies_from_yaml(&yaml))
+            .unwrap_or_default();
+
         let mut coordinator = Self {
             config_manager,
             state_store,
@@ -568,6 +579,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             deferred_starts: Vec::new(),
             log_stream_level,
             delay_tests,
+            session_delay_states: HashMap::new(),
+            compiled_dialer_proxies,
             in_flight_profile_refreshes: BTreeMap::new(),
             next_profile_refresh_gen: 1,
             webdav_backup_in_flight: false,

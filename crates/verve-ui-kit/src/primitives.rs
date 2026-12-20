@@ -48,16 +48,53 @@ pub fn segmented_group(group: impl IntoElement) -> Div {
         .child(group)
 }
 
-/// Compact latency pill displaying `"42 ms"` or `"--"` tinted by [`LatencyBand`], or `"…"`
-/// while a test is in flight.
+/// Four-state display representation for [`LatencyBadge`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LatencyDisplayState {
+    /// Node has not been tested yet (`"--"`).
+    #[default]
+    Untested,
+    /// Node responded with a measured round-trip delay in milliseconds (`"<ms> ms"`).
+    Measured(u16),
+    /// Most recent probe timed out, rendered with the supplied localized label.
+    Timeout(SharedString),
+    /// Most recent probe failed with a non-timeout error, rendered with the supplied localized label.
+    Error(SharedString),
+}
+
+impl LatencyDisplayState {
+    /// Returns the measured delay in milliseconds if [`Self::Measured`].
+    pub const fn measured_ms(&self) -> Option<u16> {
+        match self {
+            Self::Measured(ms) => Some(*ms),
+            Self::Untested | Self::Timeout(_) | Self::Error(_) => None,
+        }
+    }
+
+    /// Returns the [`LatencyBand`] for this display state.
+    pub const fn band(&self) -> LatencyBand {
+        match self {
+            Self::Untested => LatencyBand::Unavailable,
+            Self::Measured(ms) => LatencyBand::from_delay_ms(Some(*ms)),
+            Self::Timeout(_) => LatencyBand::Timeout,
+            Self::Error(_) => LatencyBand::Error,
+        }
+    }
+}
+
+/// Compact latency pill displaying `"42 ms"`, `"--"`, timeout/error labels tinted by
+/// [`LatencyBand`], or `"…"` while a test is in flight.
 ///
-/// Optionally accepts an [`ElementId`] (enabling a short `Effects/Fast` color crossfade when
-/// transitioning between latency bands, `0fps` once settled, respecting `cx.reduce_motion()`),
-/// a [`Self::tooltip`], and an [`Self::on_click`] handler for click-to-probe interactions.
+/// Optionally accepts a [`LatencyDisplayState`] via [`Self::state`], render-time staleness
+/// dimming via [`Self::stale`] (zero background timers, `0fps` idle), an [`ElementId`] (enabling
+/// a short `Effects/Fast` color crossfade when transitioning between latency bands, `0fps` once
+/// settled, respecting `cx.reduce_motion()`), a [`Self::tooltip`], and an [`Self::on_click`]
+/// handler for click-to-probe interactions.
 #[derive(IntoElement)]
 pub struct LatencyBadge {
-    delay_ms: Option<u16>,
+    state: LatencyDisplayState,
     testing: bool,
+    stale: bool,
     disabled: bool,
     id: Option<ElementId>,
     tooltip: Option<SharedString>,
@@ -67,9 +104,14 @@ pub struct LatencyBadge {
 impl LatencyBadge {
     /// Creates a latency badge for an optional delay measurement in milliseconds.
     pub const fn new(delay_ms: Option<u16>) -> Self {
+        let state = match delay_ms {
+            Some(ms) => LatencyDisplayState::Measured(ms),
+            None => LatencyDisplayState::Untested,
+        };
         Self {
-            delay_ms,
+            state,
             testing: false,
+            stale: false,
             disabled: false,
             id: None,
             tooltip: None,
@@ -77,10 +119,25 @@ impl LatencyBadge {
         }
     }
 
+    /// Sets the four-state [`LatencyDisplayState`] (`Untested`, `Measured`, `Timeout`, `Error`).
+    #[must_use]
+    pub fn state(mut self, state: LatencyDisplayState) -> Self {
+        self.state = state;
+        self
+    }
+
     /// Shows the pending state instead of the delay while a latency test is in flight.
     #[must_use]
     pub const fn testing(mut self, testing: bool) -> Self {
         self.testing = testing;
+        self
+    }
+
+    /// Applies subtle dimmed styling (`opacity(0.68)`) when the measurement is stale (e.g. older
+    /// than 30 minutes) without changing layout geometry or scheduling background timers.
+    #[must_use]
+    pub const fn stale(mut self, stale: bool) -> Self {
+        self.stale = stale;
         self
     }
 
@@ -118,7 +175,12 @@ impl LatencyBadge {
 
     /// Returns the measured delay in milliseconds, if available.
     pub const fn delay_ms(&self) -> Option<u16> {
-        self.delay_ms
+        self.state.measured_ms()
+    }
+
+    /// Returns `true` when this badge is marked stale.
+    pub const fn is_stale(&self) -> bool {
+        self.stale
     }
 
     /// Returns the resolved [`LatencyBand`] for this badge ([`LatencyBand::Unavailable`] while
@@ -127,34 +189,40 @@ impl LatencyBadge {
         if self.testing {
             LatencyBand::Unavailable
         } else {
-            LatencyBand::from_delay_ms(self.delay_ms)
+            self.state.band()
         }
     }
 
-    /// Formats the badge display string (`"<ms> ms"`, `"--"`, or `"…"` while testing).
+    /// Formats the badge display string (`"<ms> ms"`, `"--"`, timeout/error label, or `"…"` while testing).
     pub fn formatted_text(&self) -> String {
         if self.testing {
             return TESTING_TEXT.to_owned();
         }
-        match self.delay_ms {
-            Some(ms) => {
+        match &self.state {
+            LatencyDisplayState::Measured(ms) => {
                 let mut out = String::with_capacity(8);
-                push_u64(&mut out, u64::from(ms));
+                push_u64(&mut out, u64::from(*ms));
                 out.push_str(" ms");
                 out
             }
-            None => "--".to_owned(),
+            LatencyDisplayState::Untested => "--".to_owned(),
+            LatencyDisplayState::Timeout(label) | LatencyDisplayState::Error(label) => {
+                label.to_string()
+            }
         }
     }
 
-    /// Formats the badge display text as a [`SharedString`], avoiding heap allocation for `None`.
+    /// Formats the badge display text as a [`SharedString`], avoiding heap allocation for `Untested`.
     pub fn formatted_shared_text(&self) -> SharedString {
         if self.testing {
             return SharedString::new_static(TESTING_TEXT);
         }
-        match self.delay_ms {
-            Some(_) => self.formatted_text().into(),
-            None => SharedString::new_static("--"),
+        match &self.state {
+            LatencyDisplayState::Measured(_) => self.formatted_text().into(),
+            LatencyDisplayState::Untested => SharedString::new_static("--"),
+            LatencyDisplayState::Timeout(label) | LatencyDisplayState::Error(label) => {
+                label.clone()
+            }
         }
     }
 }
@@ -277,6 +345,10 @@ impl RenderOnce for LatencyBadge {
             .py(px(3.0))
             .rounded_full()
             .bg(bg_color)
+            .when(
+                self.stale && !self.testing && !(self.disabled && self.on_click.is_some()),
+                |el| el.opacity(0.68),
+            )
             .child(
                 Text::label_medium(label.clone())
                     .emphasized(true)

@@ -112,6 +112,9 @@ impl ProxyKernel for SimpleMockKernel {
                 protocol: "direct".into(),
                 udp: true,
                 latest_delay_ms: Some(10),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );

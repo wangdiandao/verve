@@ -103,6 +103,9 @@ impl ProxyKernel for TestKernel {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(38),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -113,6 +116,9 @@ impl ProxyKernel for TestKernel {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(64),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );

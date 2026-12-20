@@ -10,10 +10,13 @@ pub mod providers_sheet;
 mod scroll_tests;
 
 pub use model::{
-    ArrangedGroup, GLOBAL_PROXY_GROUP, GlobalModeSafetyIssue, ProxyLayoutKey, ProxyListLayout,
-    ProxyListRow, ProxySortMode, build_proxy_list_layout, compute_grid_columns,
-    filter_group_members, global_mode_safety_issue, is_builtin_proxy, is_group_clickable,
-    is_group_fixed, is_group_pinnable, is_group_selectable, proxy_layout_key,
+    ArrangedGroup, DELAY_STALE_THRESHOLD_SECS, GLOBAL_PROXY_GROUP, GlobalModeSafetyIssue,
+    MAX_PROTOCOL_FILTER_CHIPS, ProxyLayoutKey, ProxyListLayout, ProxyListRow, ProxyMemberFilter,
+    ProxySortMode, build_proxy_list_layout, build_proxy_list_layout_with_groups,
+    compute_grid_columns, extract_top_protocols, filter_group_members,
+    filter_group_members_with_options, format_delay_age, global_mode_safety_issue,
+    is_builtin_proxy, is_delay_stale, is_group_clickable, is_group_fixed, is_group_pinnable,
+    is_group_selectable, proxy_layout_key, proxy_layout_key_with_filter,
     proxy_topology_fingerprint, resolve_group_leaf, select_primary_selector_group,
     sort_group_members, visible_groups_for_mode,
 };
@@ -25,10 +28,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, ScrollDelta, ScrollHandle, ScrollStrategy, SharedString, Size,
-    StatefulInteractiveElement, Styled, Subscription, TouchPhase, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, size,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, Global,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, Pixels, Render, ScrollDelta,
+    ScrollHandle, ScrollStrategy, SharedString, Size, StatefulInteractiveElement, Styled,
+    Subscription, TouchPhase, Window, canvas, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder, px, size,
 };
 use gpui_base::{Collapsible as BaseCollapsible, VirtualListScrollHandle, v_virtual_list};
 use gpui_material::foundation::{animate_with_status, current_material_theme};
@@ -43,7 +47,8 @@ use verve_core::kernel::{ProxyGroup, ProxyMode};
 use verve_core::{DomainKind, Revision};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, PageCanvas,
-    ToolbarExitDirection, ToolbarScrollBehavior, ToolbarScrollState, theme_tokens,
+    ThemeTokens, TonalPill, TonalPillTone, ToolbarExitDirection, ToolbarScrollBehavior,
+    ToolbarScrollState, theme_tokens,
 };
 
 use crate::bridge::proxy_groups::{
@@ -56,6 +61,78 @@ use crate::shell::{ShellHandle, SideSheetSpec};
 
 use group_card::{EDITORIAL_PAGE_PADDING_X, EDITORIAL_WIDE_MAX_WIDTH, ProbeSettings, RowMotion};
 use model::{resolve_delay_test_timeout, resolve_delay_test_url};
+
+/// Key context attached to the root [`ProxiesView`] container for scoped shortcuts (`Ctrl/Cmd+F`).
+pub const PROXIES_KEY_CONTEXT: &str = "VerveProxies";
+
+const PROXIES_SEARCH_PREDICATE: &str = "VerveProxies && !HotkeyRecorder";
+
+fn tonal_filter_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    tokens: &ThemeTokens,
+) -> Chip {
+    Chip::filter(id, label)
+        .tonal(true)
+        .selected(selected)
+        .shapes(ControlShapes {
+            resting: Some(CornerShape::Full),
+            pressed: Some(CornerShape::Radii([12.0; 4])),
+            checked: Some(CornerShape::Radii([14.0; 4])),
+        })
+        .colors(ChipColors {
+            enabled: ChipStateColors {
+                container: Some(tokens.surface_container_low),
+                label: Some(tokens.on_surface),
+                leading: Some(tokens.on_surface_variant),
+                trailing: Some(tokens.on_surface_variant),
+                ..Default::default()
+            },
+            selected: ChipStateColors {
+                container: Some(tokens.secondary_container),
+                label: Some(tokens.on_secondary_container),
+                leading: Some(tokens.on_secondary_container),
+                trailing: Some(tokens.on_secondary_container),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+}
+
+gpui::actions!(
+    verve_proxies,
+    [
+        /// Opens and focuses the Proxies inline search & quick-filter bar (`Ctrl+F` / `Cmd+F`).
+        OpenProxiesSearch,
+    ]
+);
+
+struct ProxiesShortcutsBound;
+impl Global for ProxiesShortcutsBound {}
+
+fn bind_proxies_shortcuts(cx: &mut App) {
+    if cx.has_global::<ProxiesShortcutsBound>() {
+        return;
+    }
+    cx.set_global(ProxiesShortcutsBound);
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut bindings = vec![KeyBinding::new(
+        "ctrl-f",
+        OpenProxiesSearch,
+        Some(PROXIES_SEARCH_PREDICATE),
+    )];
+
+    #[cfg(target_os = "macos")]
+    bindings.push(KeyBinding::new(
+        "cmd-f",
+        OpenProxiesSearch,
+        Some(PROXIES_SEARCH_PREDICATE),
+    ));
+
+    cx.bind_keys(bindings);
+}
 
 const PROVIDERS_SHEET_WIDTH_PX: f32 = 460.0;
 const FLOATING_DOCK_CLEARANCE_PX: f32 = 108.0;
@@ -199,6 +276,7 @@ pub struct ProxiesView {
     store: Entity<UiStore>,
     pub(super) commands: CommandDispatcher,
     shell: ShellHandle,
+    focus_handle: FocusHandle,
     list_scroll: VirtualListScrollHandle,
     dock_scroll_state: Entity<ToolbarScrollState>,
     last_dock_scroll_top: Rc<Cell<f32>>,
@@ -217,6 +295,9 @@ pub struct ProxiesView {
     _search_sub: Option<Subscription>,
     search_query: String,
     search_open: bool,
+    filter_reachable: bool,
+    filter_udp: bool,
+    filter_protocol: Option<String>,
     show_hidden_groups: bool,
     active_group: Option<String>,
     collapsed_groups: HashSet<String>,
@@ -235,6 +316,7 @@ impl ProxiesView {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
+        bind_proxies_shortcuts(cx);
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(
                 ev.0,
@@ -244,10 +326,12 @@ impl ProxiesView {
             }
         });
         let dock_scroll_state = cx.new(|_| ToolbarScrollState::new());
+        let focus_handle = cx.focus_handle();
         Self {
             store,
             commands,
             shell,
+            focus_handle,
             list_scroll: VirtualListScrollHandle::new(),
             dock_scroll_state,
             last_dock_scroll_top: Rc::new(Cell::new(0.0)),
@@ -266,6 +350,9 @@ impl ProxiesView {
             _search_sub: None,
             search_query: String::new(),
             search_open: false,
+            filter_reachable: false,
+            filter_udp: false,
+            filter_protocol: None,
             show_hidden_groups: false,
             active_group: None,
             collapsed_groups: HashSet::new(),
@@ -275,6 +362,11 @@ impl ProxiesView {
             node_anim_slots: RefCell::new(BoundedNodeAnimSlots::default()),
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns the view's root [`FocusHandle`] (used for scoped `Ctrl/Cmd+F` search focus).
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     /// Opens the scoped [`ProxyProvidersSheet`] in the shell's right-hand side sheet host
@@ -358,28 +450,139 @@ impl ProxiesView {
         cx.notify();
     }
 
-    /// Returns `true` when the pill search bar is currently expanded or has an active query.
-    pub fn is_search_open(&self) -> bool {
-        self.search_open || !self.search_query.is_empty()
+    /// Returns the combined search query and quick-filter chip criteria currently active.
+    pub fn active_filter(&self) -> ProxyMemberFilter {
+        ProxyMemberFilter {
+            query: self.search_query.clone(),
+            reachable_only: self.filter_reachable,
+            udp_only: self.filter_udp,
+            protocol: self.filter_protocol.clone(),
+        }
     }
 
-    /// Toggles visibility of the pill search bar, clearing any active query when closed.
+    /// Returns `true` when any text query or quick-filter chip is active.
+    pub fn has_active_filters(&self) -> bool {
+        self.active_filter().is_active()
+    }
+
+    /// Returns `true` when the pill search bar is currently expanded or has an active query/filter.
+    pub fn is_search_open(&self) -> bool {
+        self.search_open || self.has_active_filters()
+    }
+
+    /// Opens the inline search & quick-filter bar and focuses the search input (`Ctrl/Cmd+F`).
+    pub fn open_and_focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        let state = self.ensure_search_state(window, cx);
+        state.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Toggles visibility of the pill search bar, clearing any active query and filter chips when closed.
     pub fn toggle_search_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_search_open() {
             self.search_open = false;
-            if !self.search_query.is_empty() {
-                self.clear_search(window, cx);
+            if self.has_active_filters() {
+                self.clear_all_filters(window, cx);
             } else {
                 cx.notify();
             }
         } else {
-            self.search_open = true;
-            let state = self.ensure_search_state(window, cx);
-            state.update(cx, |editor, cx| {
-                editor.focus(window, cx);
-            });
+            self.open_and_focus_search(window, cx);
+        }
+    }
+
+    /// Returns `true` when the `Reachable` quick-filter chip is enabled.
+    pub const fn filter_reachable(&self) -> bool {
+        self.filter_reachable
+    }
+
+    /// Enables or disables the `Reachable` quick-filter chip.
+    pub fn set_filter_reachable(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.filter_reachable != enabled {
+            self.filter_reachable = enabled;
+            if enabled {
+                self.search_open = true;
+            }
+            self.highlighted_target = None;
+            self.highlighted_group = None;
+            self.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
             cx.notify();
         }
+    }
+
+    /// Toggles the `Reachable` quick-filter chip.
+    pub fn toggle_filter_reachable(&mut self, cx: &mut Context<Self>) {
+        self.set_filter_reachable(!self.filter_reachable, cx);
+    }
+
+    /// Returns `true` when the `UDP` quick-filter chip is enabled.
+    pub const fn filter_udp(&self) -> bool {
+        self.filter_udp
+    }
+
+    /// Enables or disables the `UDP` quick-filter chip.
+    pub fn set_filter_udp(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.filter_udp != enabled {
+            self.filter_udp = enabled;
+            if enabled {
+                self.search_open = true;
+            }
+            self.highlighted_target = None;
+            self.highlighted_group = None;
+            self.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
+            cx.notify();
+        }
+    }
+
+    /// Toggles the `UDP` quick-filter chip.
+    pub fn toggle_filter_udp(&mut self, cx: &mut Context<Self>) {
+        self.set_filter_udp(!self.filter_udp, cx);
+    }
+
+    /// Returns the currently selected protocol quick-filter chip, if any.
+    pub fn filter_protocol(&self) -> Option<&str> {
+        self.filter_protocol.as_deref()
+    }
+
+    /// Sets or clears the single-select protocol quick-filter chip.
+    pub fn set_filter_protocol(&mut self, protocol: Option<String>, cx: &mut Context<Self>) {
+        let normalized = protocol
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        if self.filter_protocol != normalized {
+            self.filter_protocol = normalized;
+            if self.filter_protocol.is_some() {
+                self.search_open = true;
+            }
+            self.highlighted_target = None;
+            self.highlighted_group = None;
+            self.scroll_spy_lock.set(ScrollSpyLock::Unlocked);
+            cx.notify();
+        }
+    }
+
+    /// Toggles a single-select protocol quick-filter chip (clicking the active protocol clears it).
+    pub fn toggle_filter_protocol(&mut self, protocol: &str, cx: &mut Context<Self>) {
+        let same = self
+            .filter_protocol
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(protocol.trim()));
+        if same {
+            self.set_filter_protocol(None, cx);
+        } else {
+            self.set_filter_protocol(Some(protocol.to_owned()), cx);
+        }
+    }
+
+    /// Clears the text search query and all quick-filter chips.
+    pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_reachable = false;
+        self.filter_udp = false;
+        self.filter_protocol = None;
+        self.set_search_query(String::new(), window, cx);
     }
 
     /// Returns the current global search query string.
@@ -501,12 +704,40 @@ impl ProxiesView {
         }
 
         self.collapsed_groups.remove(group_name);
-        if !self.search_query.trim().is_empty() {
-            self.search_query.clear();
-            if let Some(state) = &self.search_state {
-                state.update(cx, |editor, cx| {
-                    editor.set_value(String::new(), window, cx);
-                });
+        if self.has_active_filters() {
+            let filter = self.active_filter();
+            let group_has_match = {
+                let store = self.store.read(cx);
+                let proxies = store.proxies();
+                proxies
+                    .groups
+                    .iter()
+                    .find(|g| g.name == group_name)
+                    .is_some_and(|group| {
+                        !filter_group_members_with_options(
+                            &group.all,
+                            &proxies.groups,
+                            &proxies.nodes,
+                            &filter,
+                        )
+                        .is_empty()
+                    })
+            };
+            // Preserve active search/filter chips whenever the target group already has matching
+            // nodes (such as clicking any chip in the filtered top group strip); only clear
+            // filters when jumping from outside (e.g. Rules page) to an otherwise hidden group.
+            if !group_has_match {
+                self.filter_reachable = false;
+                self.filter_udp = false;
+                self.filter_protocol = None;
+                if !self.search_query.trim().is_empty() {
+                    self.search_query.clear();
+                    if let Some(state) = &self.search_state {
+                        state.update(cx, |editor, cx| {
+                            editor.set_value(String::new(), window, cx);
+                        });
+                    }
+                }
             }
         }
 
@@ -534,15 +765,26 @@ impl ProxiesView {
 
         self.collapsed_groups.remove(group_name);
 
-        if !self.search_query.trim().is_empty() {
+        if self.has_active_filters() {
             let single = [selected.clone()];
-            let visible = filter_group_members(&single, &proxies.nodes, &self.search_query);
+            let filter = self.active_filter();
+            let visible = filter_group_members_with_options(
+                &single,
+                &proxies.groups,
+                &proxies.nodes,
+                &filter,
+            );
             if visible.is_empty() {
-                self.search_query.clear();
-                if let Some(state) = &self.search_state {
-                    state.update(cx, |editor, cx| {
-                        editor.set_value(String::new(), window, cx);
-                    });
+                self.filter_reachable = false;
+                self.filter_udp = false;
+                self.filter_protocol = None;
+                if !self.search_query.trim().is_empty() {
+                    self.search_query.clear();
+                    if let Some(state) = &self.search_state {
+                        state.update(cx, |editor, cx| {
+                            editor.set_value(String::new(), window, cx);
+                        });
+                    }
                 }
             }
         }
@@ -606,21 +848,24 @@ impl ProxiesView {
         };
         let sorts = &self.group_sort_modes;
         let sort_of = |name: &str| sorts.get(name).copied().unwrap_or_default();
-        let key = proxy_layout_key(
+        let filter = self.active_filter();
+        let key = proxy_layout_key_with_filter(
             visible,
+            &proxies.groups,
             &proxies.nodes,
             &proxies.delay_testing,
             topology,
-            &self.search_query,
+            &filter,
             &sort_of,
             &self.collapsed_groups,
             columns,
         );
         let mut rebuilt = false;
         if key != self.layout.key || self.row_sizes.len() != self.layout.rows.len() {
-            let layout = build_proxy_list_layout(
+            let layout = build_proxy_list_layout_with_groups(
                 key,
                 visible,
+                &proxies.groups,
                 &proxies.nodes,
                 &sort_of,
                 &self.collapsed_groups,
@@ -788,14 +1033,14 @@ impl ProxiesView {
     fn sync_active_chip_scroll(
         &mut self,
         active_group_name: Option<&str>,
-        visible_groups: &[(usize, &ProxyGroup)],
+        strip_groups: &[ArrangedGroup],
     ) {
         if self.last_scrolled_chip_group.as_deref() == active_group_name {
             return;
         }
         self.last_scrolled_chip_group = active_group_name.map(str::to_owned);
         if let Some(active) = active_group_name
-            && let Some(chip_ix) = visible_groups.iter().position(|(_, g)| g.name == active)
+            && let Some(chip_ix) = strip_groups.iter().position(|g| g.name == active)
         {
             self.cancel_group_strip_animation();
             self.group_strip_scroll.scroll_to_item(chip_ix);
@@ -890,18 +1135,21 @@ impl ProxiesView {
 
     fn resolved_active_group<'a>(
         &'a self,
-        visible_groups: &[(usize, &'a ProxyGroup)],
+        strip_groups: &'a [ArrangedGroup],
         all_groups: &'a [ProxyGroup],
         proxy_mode: ProxyMode,
     ) -> Option<&'a str> {
         if let Some(active) = self.active_group.as_deref()
-            && visible_groups.iter().any(|(_, g)| g.name == active)
+            && strip_groups.iter().any(|g| g.name == active)
         {
             return Some(active);
         }
-        select_primary_selector_group(all_groups, proxy_mode)
-            .map(|g| g.name.as_str())
-            .or_else(|| visible_groups.first().map(|(_, g)| g.name.as_str()))
+        if let Some(primary) = select_primary_selector_group(all_groups, proxy_mode)
+            && strip_groups.iter().any(|g| g.name == primary.name)
+        {
+            return Some(primary.name.as_str());
+        }
+        strip_groups.first().map(|g| g.name.as_str())
     }
 }
 
@@ -1034,6 +1282,11 @@ impl Render for ProxiesView {
 
         let root = div()
             .id("proxies-page")
+            .key_context(PROXIES_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenProxiesSearch, window, cx| {
+                this.open_and_focus_search(window, cx);
+            }))
             .relative()
             .size_full()
             .flex()
@@ -1092,7 +1345,7 @@ impl Render for ProxiesView {
             );
         }
 
-        let search_active = !self.search_query.trim().is_empty();
+        let filters_active = self.has_active_filters();
         let effective_grid_width =
             f32::from(window.viewport_size().width).min(MAX_EDITORIAL_GRID_WIDTH_PX);
         let cols = compute_grid_columns(effective_grid_width);
@@ -1100,13 +1353,15 @@ impl Render for ProxiesView {
         self.sync_scroll_spy();
         self.sync_dock_scroll(cx);
         let rendered_any_group = !self.layout.groups.is_empty();
+        let strip_groups = Rc::clone(&self.layout);
         let active_group_name = self
-            .resolved_active_group(&visible_groups, &proxies.groups, runtime.proxy_mode)
+            .resolved_active_group(&strip_groups.groups, &proxies.groups, runtime.proxy_mode)
             .map(str::to_owned);
-        self.sync_active_chip_scroll(active_group_name.as_deref(), &visible_groups);
+        self.sync_active_chip_scroll(active_group_name.as_deref(), &strip_groups.groups);
         self.sync_group_strip_animation(window, cx);
 
         // Horizontal scrollable group selector chips respecting subscription GLOBAL.all order.
+        // When search/filters are active, narrow to groups with matching members and show matched counts.
         let mut group_chips = div()
             .id("proxies-group-strip")
             .w_full()
@@ -1116,10 +1371,10 @@ impl Render for ProxiesView {
             .flex_row()
             .items_center()
             .gap(px(8.0));
-        for (idx, (_, group)) in visible_groups.iter().enumerate() {
-            let is_active = active_group_name.as_deref() == Some(group.name.as_str());
+        for (idx, arranged) in strip_groups.groups.iter().enumerate() {
+            let is_active = active_group_name.as_deref() == Some(arranged.name.as_str());
             let jump_view = cx.weak_entity();
-            let jump_name = group.name.clone();
+            let jump_name = arranged.name.clone();
             let count_fg = if is_active {
                 tokens.on_secondary_container
             } else {
@@ -1129,7 +1384,7 @@ impl Render for ProxiesView {
                 div().flex_none().child(
                     Chip::filter(
                         SharedString::from(format!("proxies-group-chip-{idx}")),
-                        group.name.clone(),
+                        arranged.name.clone(),
                     )
                     .tonal(true)
                     .selected(is_active)
@@ -1154,7 +1409,7 @@ impl Render for ProxiesView {
                         ..Default::default()
                     })
                     .trailing(
-                        Text::label_medium(group.all.len().to_string())
+                        Text::label_medium(arranged.members.len().to_string())
                             .emphasized(true)
                             .color_override(count_fg),
                     )
@@ -1309,10 +1564,104 @@ impl Render for ProxiesView {
                 ..Default::default()
             });
 
+            let top_protocols = extract_top_protocols(&visible_groups, &proxies.nodes);
+            let reachable_view = cx.weak_entity();
+            let udp_view = cx.weak_entity();
+            let mut filter_chips = div()
+                .id("proxies-filter-chips")
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    tonal_filter_chip(
+                        "proxies-filter-reachable",
+                        rust_i18n::t!("proxies.filter.reachable").into_owned(),
+                        self.filter_reachable,
+                        &tokens,
+                    )
+                    .on_change(move |selected, _, cx| {
+                        let _ = reachable_view.update(cx, |this, cx| {
+                            this.set_filter_reachable(selected, cx);
+                        });
+                    }),
+                )
+                .child(
+                    tonal_filter_chip(
+                        "proxies-filter-udp",
+                        rust_i18n::t!("proxies.filter.udp").into_owned(),
+                        self.filter_udp,
+                        &tokens,
+                    )
+                    .on_change(move |selected, _, cx| {
+                        let _ = udp_view.update(cx, |this, cx| {
+                            this.set_filter_udp(selected, cx);
+                        });
+                    }),
+                );
+            for (idx, proto) in top_protocols.iter().enumerate() {
+                let proto_selected = self
+                    .filter_protocol
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(proto));
+                let proto_view = cx.weak_entity();
+                let proto_name = proto.clone();
+                filter_chips = filter_chips.child(
+                    tonal_filter_chip(
+                        SharedString::from(format!("proxies-filter-proto-{idx}")),
+                        proto.clone(),
+                        proto_selected,
+                        &tokens,
+                    )
+                    .on_change(move |_, _, cx| {
+                        let _ = proto_view.update(cx, |this, cx| {
+                            this.toggle_filter_protocol(&proto_name, cx);
+                        });
+                    }),
+                );
+            }
+            if filters_active {
+                let matched_count: usize =
+                    strip_groups.groups.iter().map(|g| g.members.len()).sum();
+                let total_count: usize = visible_groups.iter().map(|(_, g)| g.all.len()).sum();
+                let match_pill = div()
+                    .id("proxies-filter-match-count")
+                    .ml_auto()
+                    .flex_none()
+                    .child(
+                        TonalPill::new(
+                            rust_i18n::t!(
+                                "proxies.group_count_filtered",
+                                visible = matched_count,
+                                total = total_count
+                            )
+                            .into_owned(),
+                        )
+                        .tone(TonalPillTone::Secondary),
+                    );
+                #[cfg(any(test, feature = "test-support"))]
+                let match_pill = {
+                    use gpui_base::TestSupportExt as _;
+                    match_pill.test_support()
+                };
+                filter_chips = filter_chips.child(match_pill);
+            }
+
             let mut collapsible = BaseCollapsible::new()
                 .w_full()
                 .open(search_visible)
-                .content(div().w_full().pt(px(10.0)).child(search_bar));
+                .content(
+                    div()
+                        .w_full()
+                        .pt(px(10.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(search_bar)
+                        .child(filter_chips),
+                );
             if search_motion.is_running() {
                 collapsible = collapsible.reveal("proxies-search-reveal", search_motion.value);
             }
@@ -1452,7 +1801,7 @@ impl Render for ProxiesView {
             .child(refresh_btn)
             .child(providers_btn);
 
-        let body: AnyElement = if search_active && !rendered_any_group {
+        let body: AnyElement = if filters_active && !rendered_any_group {
             let clear_view = cx.weak_entity();
             div()
                 .flex_1()
@@ -1471,7 +1820,7 @@ impl Render for ProxiesView {
                                 .leading_icon(symbol_icon(Symbol::CLOSE))
                                 .on_activate(move |window, cx| {
                                     let _ = clear_view.update(cx, |this, cx| {
-                                        this.clear_search(window, cx);
+                                        this.clear_all_filters(window, cx);
                                     });
                                 }),
                             ),

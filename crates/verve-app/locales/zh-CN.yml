@@ -312,6 +312,18 @@ proxies:
   hide_hidden_groups: "隐藏隐藏代理组"
   group_hidden_by_mode_toast: "代理组「%{group}」在%{mode}模式下不可见"
   group_count_filtered: "%{visible} / %{total}"
+  dialer_proxy_tooltip: "经由 %{dialer} 中转"
+  filter:
+    reachable: "仅可达"
+    udp: "UDP"
+  delay:
+    timeout: "超时"
+    error: "错误"
+    just_now: "刚刚"
+    mins_ago: "%{mins} 分钟前"
+    hours_ago: "%{hours} 小时前"
+    days_ago: "%{days} 天前"
+    tooltip_with_age: "%{status} · %{age} · 点击重测"
   sort:
     default: "默认"
     latency: "延迟"

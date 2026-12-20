@@ -70,6 +70,9 @@ impl MultiGroupTestKernel {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(42),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -80,6 +83,9 @@ impl MultiGroupTestKernel {
                 protocol: "Shadowsocks".into(),
                 udp: true,
                 latest_delay_ms: Some(26),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -90,6 +96,9 @@ impl MultiGroupTestKernel {
                 protocol: "trojan".into(),
                 udp: false,
                 latest_delay_ms: Some(185),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -100,6 +109,9 @@ impl MultiGroupTestKernel {
                 protocol: "vmess".into(),
                 udp: false,
                 latest_delay_ms: None,
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -1127,6 +1139,332 @@ fn proxies_providers_sheet_renders_empty_populated_quota_and_dispatches_commands
     // Restore default locale and shut down cleanly.
     verve_app::i18n::apply_locale("zh-CN");
     cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn proxies_view_quick_filters_ctrl_f_delay_states_and_dialer_proxy(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    use verve_app::features::proxies::OpenProxiesSearch;
+    use verve_core::kernel::ProxyDelayState;
+
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel = Arc::new(MultiGroupTestKernel::default());
+    let mut handle = rt.block_on(async {
+        let cfg = ConfigManager::open(dir.path()).expect("open config manager");
+        AppCoordinator::spawn(
+            cfg,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("b2-proxies-ui"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+
+    snapshots.publish_runtime(|r| {
+        r.kernel_running = true;
+        r.proxy_mode = ProxyMode::Rule;
+    });
+    snapshots.publish_proxies(|p| {
+        p.groups = vec![
+            ProxyGroup {
+                name: "Proxy".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("hk-relay".into()),
+                fixed: None,
+                all: vec![
+                    "hk-relay".into(),
+                    "jp-timeout".into(),
+                    "sg-error".into(),
+                    "us-untested".into(),
+                ],
+                hidden: false,
+                test_url: None,
+            },
+            ProxyGroup {
+                name: "Streaming".into(),
+                kind: ProxyGroupKind::Select,
+                now: Some("us-untested".into()),
+                fixed: None,
+                all: vec!["us-untested".into()],
+                hidden: false,
+                test_url: None,
+            },
+        ];
+        p.nodes.insert(
+            "hk-relay".into(),
+            ProxyNode {
+                name: "hk-relay".into(),
+                protocol: "vless".into(),
+                udp: true,
+                latest_delay_ms: Some(42),
+                delay_state: ProxyDelayState::Measured { delay_ms: 42 },
+                delay_tested_at_unix_secs: Some(1_000),
+                dialer_proxy: Some("Entry-CN".into()),
+                alive: true,
+            },
+        );
+        p.nodes.insert(
+            "jp-timeout".into(),
+            ProxyNode {
+                name: "jp-timeout".into(),
+                protocol: "trojan".into(),
+                udp: false,
+                latest_delay_ms: None,
+                delay_state: ProxyDelayState::Timeout,
+                delay_tested_at_unix_secs: Some(1_700_000_000),
+                dialer_proxy: None,
+                alive: true,
+            },
+        );
+        p.nodes.insert(
+            "sg-error".into(),
+            ProxyNode {
+                name: "sg-error".into(),
+                protocol: "ss".into(),
+                udp: true,
+                latest_delay_ms: None,
+                delay_state: ProxyDelayState::Error,
+                delay_tested_at_unix_secs: Some(1_700_000_000),
+                dialer_proxy: None,
+                alive: true,
+            },
+        );
+        p.nodes.insert(
+            "us-untested".into(),
+            ProxyNode {
+                name: "us-untested".into(),
+                protocol: "vmess".into(),
+                udp: false,
+                latest_delay_ms: None,
+                delay_state: ProxyDelayState::Untested,
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
+                alive: true,
+            },
+        );
+    });
+
+    cx.update(|cx| {
+        let dark = build_material_theme(AppearanceMode::Dark, Some(DEFAULT_SEED_ARGB), true);
+        init_ui_kit(dark, cx);
+        cx.set_reduce_motion(true);
+    });
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore loaded B2 proxies topology",
+        |cx| cx.read(|cx| store.read(cx).proxies().groups.len() == 2),
+    );
+
+    use gpui_material::test::TestAppContextExt as _;
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, view) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        cx.new(|cx| ProxiesView::new(store_c, cmds_c, shell_handle, cx))
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"proxy-dialer-0-0".into()).is_some(),
+            "hk-relay node card must render read-only dialer-proxy pill"
+        );
+        assert!(!view.read(cx).is_search_open());
+        let focus_handle = view.read(cx).focus_handle().clone();
+        focus_handle.focus(window, cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    // Real scoped Ctrl+F keystroke opens & focuses collapsible search cleanly.
+    {
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                view.read(cx).is_search_open(),
+                "Ctrl+F must open Proxies search bar"
+            );
+            assert!(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from((
+                        gpui::ElementId::from("proxies-filter-reachable"),
+                        "activate",
+                    )),
+                )
+                .is_some(),
+                "Reachable quick-filter chip must render when search bar is open"
+            );
+            assert!(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from((
+                        gpui::ElementId::from("proxies-filter-udp"),
+                        "activate",
+                    )),
+                )
+                .is_some(),
+                "UDP quick-filter chip must render when search bar is open"
+            );
+            assert!(
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &gpui::ElementId::from((
+                        gpui::ElementId::from("proxies-filter-proto-0"),
+                        "activate",
+                    )),
+                )
+                .is_some(),
+                "Dynamic protocol filter chips must render when >= 2 protocols exist"
+            );
+            let _ = OpenProxiesSearch;
+        });
+    }
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_filter_reachable(true, cx);
+            v.set_filter_udp(true, cx);
+            v.set_search_query("entry-cn", window, cx);
+        });
+        let _ = window.draw(cx);
+        assert_eq!(view.read(cx).list_layout().groups.len(), 1);
+        assert_eq!(view.read(cx).list_layout().groups[0].name, "Proxy");
+        assert_eq!(
+            view.read(cx).list_layout().groups[0].members,
+            vec!["hk-relay"]
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &"proxies-filter-match-count".into())
+                .is_some(),
+            "Match-count pill must render while filters are active"
+        );
+        assert!(view.update(cx, |v, cx| v.focus_group("Proxy", window, cx)));
+        assert!(view.read(cx).filter_reachable());
+        assert!(view.read(cx).filter_udp());
+        assert_eq!(view.read(cx).search_query(), "entry-cn");
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_filter_udp(false, cx);
+            v.set_search_query("", window, cx);
+            v.set_filter_reachable(true, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    snapshots.publish_proxies(|p| {
+        p.delay_testing.insert("us-untested".into());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore marks us-untested in delay_testing",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .proxies()
+                    .delay_testing
+                    .contains("us-untested")
+            })
+        },
+    );
+    let builds_while_testing = cx
+        .update_window(window, |_, window, cx| {
+            let _ = window.draw(cx);
+            view.read(cx).layout_build_count()
+        })
+        .unwrap();
+    snapshots.publish_proxies(|p| {
+        if let Some(n) = p.nodes.get_mut("us-untested") {
+            n.set_delay_state(
+                ProxyDelayState::Measured { delay_ms: 88 },
+                Some(1_700_000_001),
+            );
+        }
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives mid-batch delay for us-untested",
+        |cx| {
+            cx.read(|cx| store.read(cx).proxies().nodes["us-untested"].latest_delay_ms == Some(88))
+        },
+    );
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            view.read(cx).layout_build_count(),
+            builds_while_testing,
+            "layout must stay locked while delay_testing is active under filter_reachable"
+        );
+    })
+    .unwrap();
+
+    snapshots.publish_proxies(|p| {
+        p.delay_testing.clear();
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore clears delay_testing",
+        |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.is_empty()),
+    );
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(view.read(cx).layout_build_count(), builds_while_testing + 1);
+        assert_eq!(view.read(cx).list_layout().groups.len(), 2);
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_filter_reachable(false, cx);
+            v.set_filter_protocol(Some("trojan".into()), cx);
+        });
+        assert_eq!(view.read(cx).filter_protocol(), Some("trojan"));
+        let located = view.update(cx, |v, cx| v.locate_selected_node("Proxy", window, cx));
+        assert_eq!(located.as_deref(), Some("hk-relay"));
+        assert_eq!(view.read(cx).filter_protocol(), None);
+        let _ = window.draw(cx);
         window.remove_window();
     })
     .unwrap();

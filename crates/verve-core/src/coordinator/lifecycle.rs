@@ -1078,6 +1078,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         committed: &CommittedConfig,
         post_reload_secret: Option<Option<String>>,
     ) -> Result<(), CoreError> {
+        // Refresh read-only `dialer-proxy` relay metadata from the committed runtime config.
+        self.compiled_dialer_proxies =
+            super::apply::extract_dialer_proxies_from_yaml(&committed.yaml);
         // A configuration change gives a crashing kernel a fresh automatic-restart budget.
         self.crash_tracker.reset();
         if self.supervisor.is_running() {

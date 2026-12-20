@@ -1,11 +1,11 @@
 //! Pure domain helpers for proxy group filtering, sorting, grid column calculation,
 //! and delay-probe configuration resolution.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use verve_core::config::{DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL};
-use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyNode};
+use verve_core::kernel::{ProxyDelayState, ProxyGroup, ProxyGroupKind, ProxyNode};
 
 pub use crate::bridge::proxy_groups::{
     GLOBAL_PROXY_GROUP, GlobalModeSafetyIssue, global_mode_safety_issue, is_builtin_proxy,
@@ -108,34 +108,192 @@ pub fn is_group_fixed(group: &ProxyGroup) -> bool {
             .is_some_and(|node| !node.trim().is_empty())
 }
 
+/// Threshold in seconds (`30m`) after which a measured latency badge is visually dimmed as stale.
+pub const DELAY_STALE_THRESHOLD_SECS: i64 = 30 * 60;
+
+/// Maximum number of dynamic protocol quick-filter chips surfaced below the search bar.
+pub const MAX_PROTOCOL_FILTER_CHIPS: usize = 6;
+
+/// Combined search query and quick-filter chip criteria applied across visible proxy groups.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProxyMemberFilter {
+    /// Free-text query (multi-word AND across name, protocol, `udp`, and `dialer_proxy`).
+    pub query: String,
+    /// When `true`, keeps only nodes whose resolved [`ProxyDelayState`] is [`ProxyDelayState::Measured`].
+    pub reachable_only: bool,
+    /// When `true`, keeps only nodes with UDP relay enabled.
+    pub udp_only: bool,
+    /// When `Some`, keeps only nodes whose protocol matches (case-insensitive).
+    pub protocol: Option<String>,
+}
+
+impl ProxyMemberFilter {
+    /// Returns `true` when any text query or quick-filter chip is active.
+    pub fn is_active(&self) -> bool {
+        !self.query.trim().is_empty()
+            || self.reachable_only
+            || self.udp_only
+            || self
+                .protocol
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+    }
+}
+
+/// Extracts up to [`MAX_PROTOCOL_FILTER_CHIPS`] protocols sorted by descending frequency across
+/// unique leaf nodes referenced by `visible_groups`. Returns an empty `Vec` when fewer than 2
+/// distinct protocols exist so single-protocol subscriptions avoid redundant filter chips.
+pub fn extract_top_protocols(
+    visible_groups: &[(usize, &ProxyGroup)],
+    nodes: &BTreeMap<String, ProxyNode>,
+) -> Vec<String> {
+    let mut seen_nodes: HashSet<&str> = HashSet::new();
+    let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+    for (_, group) in visible_groups {
+        for member in &group.all {
+            if !seen_nodes.insert(member.as_str()) {
+                continue;
+            }
+            let Some(node) = nodes.get(member.as_str()) else {
+                continue;
+            };
+            let trimmed = node.protocol.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            counts
+                .entry(key)
+                .and_modify(|(count, _)| *count += 1)
+                .or_insert_with(|| (1, trimmed.to_owned()));
+        }
+    }
+    if counts.len() < 2 {
+        return Vec::new();
+    }
+    let mut entries: Vec<(usize, String, String)> = counts
+        .into_iter()
+        .map(|(key, (count, display))| (count, key, display))
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+        .into_iter()
+        .take(MAX_PROTOCOL_FILTER_CHIPS)
+        .map(|(_, _, display)| display)
+        .collect()
+}
+
+/// Returns `true` when `tested_at_unix_secs` is older than [`DELAY_STALE_THRESHOLD_SECS`] relative
+/// to `now_unix_secs`.
+#[must_use]
+pub const fn is_delay_stale(tested_at_unix_secs: Option<i64>, now_unix_secs: i64) -> bool {
+    match tested_at_unix_secs {
+        Some(ts) if ts > 0 && now_unix_secs > ts => {
+            now_unix_secs.saturating_sub(ts) > DELAY_STALE_THRESHOLD_SECS
+        }
+        _ => false,
+    }
+}
+
+/// Formats a relative age string (e.g. `"刚刚"`, `"5 分钟前"`, `"2h ago"`) for a latency probe
+/// timestamp without scheduling any background timers.
+pub fn format_delay_age(tested_at_unix_secs: i64, now_unix_secs: i64) -> String {
+    let elapsed = now_unix_secs.saturating_sub(tested_at_unix_secs).max(0);
+    if elapsed < 60 {
+        rust_i18n::t!("proxies.delay.just_now").into_owned()
+    } else if elapsed < 3600 {
+        rust_i18n::t!("proxies.delay.mins_ago", mins = elapsed / 60).into_owned()
+    } else if elapsed < 86_400 {
+        rust_i18n::t!("proxies.delay.hours_ago", hours = elapsed / 3600).into_owned()
+    } else {
+        rust_i18n::t!("proxies.delay.days_ago", days = elapsed / 86_400).into_owned()
+    }
+}
+
 /// Filters `members` using case-insensitive substring/fuzzy matching against
-/// node name, protocol label, and UDP capability.
+/// node name, protocol label, `dialer-proxy`, and UDP capability.
 pub fn filter_group_members<'a>(
     members: &'a [String],
     nodes: &BTreeMap<String, ProxyNode>,
     query: &str,
 ) -> Vec<&'a String> {
-    let tokens: Vec<String> = query
+    let filter = ProxyMemberFilter {
+        query: query.to_owned(),
+        ..Default::default()
+    };
+    filter_group_members_with_options(members, &[], nodes, &filter)
+}
+
+/// Filters `members` using combined text query and quick-filter chip criteria (`reachable_only`,
+/// `udp_only`, `protocol`), resolving nested group members via `all_groups`.
+pub fn filter_group_members_with_options<'a>(
+    members: &'a [String],
+    all_groups: &[ProxyGroup],
+    nodes: &BTreeMap<String, ProxyNode>,
+    filter: &ProxyMemberFilter,
+) -> Vec<&'a String> {
+    let tokens: Vec<String> = filter
+        .query
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
         .collect();
+    let proto_filter = filter
+        .protocol
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty());
 
-    if tokens.is_empty() {
+    if tokens.is_empty() && !filter.reachable_only && !filter.udp_only && proto_filter.is_none() {
         return members.iter().collect();
     }
 
     members
         .iter()
         .filter(|member| {
+            let resolved_leaf = if !all_groups.is_empty() && !nodes.contains_key(member.as_str()) {
+                resolve_group_leaf(member.as_str(), all_groups)
+            } else {
+                None
+            };
+            let node = nodes
+                .get(member.as_str())
+                .or_else(|| resolved_leaf.and_then(|leaf| nodes.get(leaf)));
+
+            if filter.reachable_only
+                && !node.is_some_and(|n| n.effective_delay_state().is_measured())
+            {
+                return false;
+            }
+            if filter.udp_only && !node.is_some_and(|n| n.udp) {
+                return false;
+            }
+            if let Some(ref wanted_proto) = proto_filter {
+                let matches_proto = node.is_some_and(|n| {
+                    n.protocol
+                        .trim()
+                        .eq_ignore_ascii_case(wanted_proto.as_str())
+                });
+                if !matches_proto {
+                    return false;
+                }
+            }
+            if tokens.is_empty() {
+                return true;
+            }
+
             let name_lower = member.to_lowercase();
-            let node = nodes.get(member.as_str());
             let protocol_lower = node.map(|n| n.protocol.to_lowercase()).unwrap_or_default();
+            let dialer_lower = node
+                .and_then(|n| n.dialer_proxy.as_deref())
+                .map(str::to_lowercase)
+                .unwrap_or_default();
             let supports_udp = node.is_some_and(|n| n.udp);
 
             tokens.iter().all(|tok| {
                 fuzzy_subsequence_match(&name_lower, tok)
                     || (!protocol_lower.is_empty() && protocol_lower.contains(tok.as_str()))
+                    || (!dialer_lower.is_empty() && dialer_lower.contains(tok.as_str()))
                     || (supports_udp && tok == "udp")
             })
         })
@@ -169,16 +327,18 @@ pub fn sort_group_members<'a>(
         ProxySortMode::Default => members,
         ProxySortMode::Latency => {
             members.sort_by(|a, b| {
-                let delay_a = nodes.get(a.as_str()).and_then(|n| n.latest_delay_ms);
-                let delay_b = nodes.get(b.as_str()).and_then(|n| n.latest_delay_ms);
-                delay_a
-                    .is_none()
-                    .cmp(&delay_b.is_none())
-                    .then_with(|| {
-                        delay_a
-                            .unwrap_or(u16::MAX)
-                            .cmp(&delay_b.unwrap_or(u16::MAX))
-                    })
+                let rank = |name: &str| -> (u8, u16) {
+                    match nodes
+                        .get(name)
+                        .map_or(ProxyDelayState::Untested, ProxyNode::effective_delay_state)
+                    {
+                        ProxyDelayState::Measured { delay_ms } => (0, delay_ms),
+                        ProxyDelayState::Untested => (1, u16::MAX),
+                        ProxyDelayState::Timeout | ProxyDelayState::Error => (2, u16::MAX),
+                    }
+                };
+                rank(a.as_str())
+                    .cmp(&rank(b.as_str()))
                     .then_with(|| cmp_ignore_case(a, b))
                     .then_with(|| a.cmp(b))
             });
@@ -301,12 +461,19 @@ pub struct ArrangedGroup {
 /// live values (selected node, pinned node, latency badges) are re-read at render time.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProxyLayoutKey {
-    /// Fingerprint of the visible groups' names, members, and member protocol / UDP flags.
+    /// Fingerprint of the visible groups' names, members, and member protocol / UDP / dialer-proxy metadata.
     pub topology: u64,
-    /// Fingerprint of member latencies, only for groups sorted by latency (`0` otherwise).
+    /// Fingerprint of member delay states, only for groups sorted by latency or when
+    /// `filter_reachable` is active (`0` otherwise); locked while a group has probes in flight.
     pub latency: u64,
     /// Trimmed search query.
     pub query: String,
+    /// Whether the `Reachable` quick-filter chip is active.
+    pub filter_reachable: bool,
+    /// Whether the `UDP` quick-filter chip is active.
+    pub filter_udp: bool,
+    /// Selected protocol quick-filter chip (canonical lowercase), if any.
+    pub filter_protocol: Option<String>,
     /// Fingerprint of per-group sort modes.
     pub sorts: u64,
     /// Fingerprint of collapsed group names.
@@ -487,13 +654,14 @@ pub fn proxy_topology_fingerprint(
             if let Some(node) = nodes.get(member) {
                 node.protocol.hash(&mut hasher);
                 node.udp.hash(&mut hasher);
+                node.dialer_proxy.hash(&mut hasher);
             }
         }
     }
     hasher.finish()
 }
 
-/// Builds the layout key for the current inputs.
+/// Builds the layout key for the current inputs (with empty quick-filter chips).
 ///
 /// A group sorted by latency keeps its order while any of its members is in `testing`: its
 /// latencies stay out of the key until the test finishes, so streamed results do not reshuffle
@@ -509,11 +677,45 @@ pub fn proxy_layout_key(
     collapsed: &HashSet<String>,
     columns: usize,
 ) -> ProxyLayoutKey {
+    let filter = ProxyMemberFilter {
+        query: query.to_owned(),
+        ..Default::default()
+    };
+    proxy_layout_key_with_filter(
+        groups,
+        &[],
+        nodes,
+        testing,
+        topology,
+        &filter,
+        sort_of,
+        collapsed,
+        columns,
+    )
+}
+
+/// Builds the layout key for the current inputs including quick-filter chips (`filter_reachable`,
+/// `filter_udp`, `filter_protocol`).
+///
+/// Both latency-sorted groups and `filter_reachable` lock their layout while any member of a group
+/// is in `testing`, preventing cards from reshuffling or vanishing mid-batch.
+#[allow(clippy::too_many_arguments)]
+pub fn proxy_layout_key_with_filter(
+    groups: &[(usize, &ProxyGroup)],
+    all_groups: &[ProxyGroup],
+    nodes: &BTreeMap<String, ProxyNode>,
+    testing: &BTreeSet<String>,
+    topology: u64,
+    filter: &ProxyMemberFilter,
+    sort_of: &dyn Fn(&str) -> ProxySortMode,
+    collapsed: &HashSet<String>,
+    columns: usize,
+) -> ProxyLayoutKey {
     use std::hash::{Hash, Hasher};
 
     let mut sorts_hasher = std::hash::DefaultHasher::new();
     let mut latency_hasher = std::hash::DefaultHasher::new();
-    let mut any_latency_sorted = false;
+    let mut tracks_latency = false;
     let any_testing = !testing.is_empty();
 
     groups.len().hash(&mut sorts_hasher);
@@ -522,17 +724,27 @@ pub fn proxy_layout_key(
         g.name.hash(&mut sorts_hasher);
         mode.id_str().hash(&mut sorts_hasher);
 
-        if mode == ProxySortMode::Latency {
-            any_latency_sorted = true;
+        if mode == ProxySortMode::Latency || filter.reachable_only {
+            tracks_latency = true;
             g.name.hash(&mut latency_hasher);
-            let under_test = any_testing && g.all.iter().any(|m| testing.contains(m));
+            let under_test = any_testing
+                && g.all.iter().any(|m| {
+                    testing.contains(m)
+                        || (!all_groups.is_empty()
+                            && resolve_group_leaf(m, all_groups)
+                                .is_some_and(|leaf| testing.contains(leaf)))
+                });
             under_test.hash(&mut latency_hasher);
             if !under_test {
                 g.all.len().hash(&mut latency_hasher);
                 for m in &g.all {
-                    nodes
-                        .get(m)
-                        .and_then(|n| n.latest_delay_ms)
+                    let node = nodes.get(m).or_else(|| {
+                        (!all_groups.is_empty())
+                            .then(|| resolve_group_leaf(m, all_groups))
+                            .flatten()
+                            .and_then(|leaf| nodes.get(leaf))
+                    });
+                    node.map(ProxyNode::effective_delay_state)
                         .hash(&mut latency_hasher);
                 }
             }
@@ -547,14 +759,23 @@ pub fn proxy_layout_key(
         hash_of(&collapsed_names)
     };
 
+    let filter_protocol = filter
+        .protocol
+        .as_deref()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty());
+
     ProxyLayoutKey {
         topology,
-        latency: if any_latency_sorted {
+        latency: if tracks_latency {
             latency_hasher.finish()
         } else {
             0
         },
-        query: query.trim().to_owned(),
+        query: filter.query.trim().to_owned(),
+        filter_reachable: filter.reachable_only,
+        filter_udp: filter.udp_only,
+        filter_protocol,
         sorts: sorts_hasher.finish(),
         collapsed: collapsed_hash,
         columns: columns.max(1),
@@ -563,7 +784,7 @@ pub fn proxy_layout_key(
 
 /// Flattens visible groups into gap / header / node rows of `key.columns` cards.
 ///
-/// While a search is active, groups without matching members are left out.
+/// While a search or quick filter is active, groups without matching members are left out.
 pub fn build_proxy_list_layout(
     key: ProxyLayoutKey,
     groups: &[(usize, &ProxyGroup)],
@@ -571,8 +792,27 @@ pub fn build_proxy_list_layout(
     sort_of: &dyn Fn(&str) -> ProxySortMode,
     collapsed: &HashSet<String>,
 ) -> ProxyListLayout {
+    build_proxy_list_layout_with_groups(key, groups, &[], nodes, sort_of, collapsed)
+}
+
+/// Flattens visible groups into gap / header / node rows, resolving nested group members against
+/// `all_groups` when quick-filter chips are active.
+pub fn build_proxy_list_layout_with_groups(
+    key: ProxyLayoutKey,
+    groups: &[(usize, &ProxyGroup)],
+    all_groups: &[ProxyGroup],
+    nodes: &BTreeMap<String, ProxyNode>,
+    sort_of: &dyn Fn(&str) -> ProxySortMode,
+    collapsed: &HashSet<String>,
+) -> ProxyListLayout {
     let columns = key.columns.max(1);
-    let searching = !key.query.is_empty();
+    let filter = ProxyMemberFilter {
+        query: key.query.clone(),
+        reachable_only: key.filter_reachable,
+        udp_only: key.filter_udp,
+        protocol: key.filter_protocol.clone(),
+    };
+    let filtering = filter.is_active();
     let mut arranged = Vec::with_capacity(groups.len());
     let mut rows = Vec::new();
     let mut row_offsets_bits = Vec::new();
@@ -589,8 +829,8 @@ pub fn build_proxy_list_layout(
     };
 
     for (display_index, (source_index, group)) in groups.iter().enumerate() {
-        let filtered = filter_group_members(&group.all, nodes, &key.query);
-        if searching && filtered.is_empty() {
+        let filtered = filter_group_members_with_options(&group.all, all_groups, nodes, &filter);
+        if filtering && filtered.is_empty() {
             continue;
         }
         let members: Vec<String> = sort_group_members(filtered, nodes, sort_of(&group.name))
@@ -682,6 +922,9 @@ mod tests {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(45),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -692,6 +935,9 @@ mod tests {
                 protocol: "trojan".into(),
                 udp: false,
                 latest_delay_ms: Some(180),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -702,6 +948,9 @@ mod tests {
                 protocol: "Shadowsocks".into(),
                 udp: true,
                 latest_delay_ms: Some(28),
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -712,6 +961,9 @@ mod tests {
                 protocol: "vmess".into(),
                 udp: false,
                 latest_delay_ms: None,
+                delay_state: Default::default(),
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
                 alive: true,
             },
         );
@@ -1263,5 +1515,173 @@ mod tests {
             resolve_delay_test_url("  https://example.com/204  "),
             "https://example.com/204"
         );
+    }
+
+    #[test]
+    fn four_state_sorting_quick_filters_top_protocols_and_staleness_work() {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "n-fast".into(),
+            ProxyNode {
+                name: "n-fast".into(),
+                protocol: "VLESS".into(),
+                udp: true,
+                latest_delay_ms: Some(32),
+                delay_state: ProxyDelayState::Measured { delay_ms: 32 },
+                delay_tested_at_unix_secs: Some(1_000),
+                dialer_proxy: Some("Entry-HK".into()),
+                alive: true,
+            },
+        );
+        nodes.insert(
+            "n-untested".into(),
+            ProxyNode {
+                name: "n-untested".into(),
+                protocol: "Trojan".into(),
+                udp: false,
+                latest_delay_ms: None,
+                delay_state: ProxyDelayState::Untested,
+                delay_tested_at_unix_secs: None,
+                dialer_proxy: None,
+                alive: true,
+            },
+        );
+        nodes.insert(
+            "n-timeout".into(),
+            ProxyNode {
+                name: "n-timeout".into(),
+                protocol: "Shadowsocks".into(),
+                udp: true,
+                latest_delay_ms: None,
+                delay_state: ProxyDelayState::Timeout,
+                delay_tested_at_unix_secs: Some(2_000),
+                dialer_proxy: None,
+                alive: true,
+            },
+        );
+        nodes.insert(
+            "n-error".into(),
+            ProxyNode {
+                name: "n-error".into(),
+                protocol: "VLESS".into(),
+                udp: false,
+                latest_delay_ms: None,
+                delay_state: ProxyDelayState::Error,
+                delay_tested_at_unix_secs: Some(2_000),
+                dialer_proxy: None,
+                alive: true,
+            },
+        );
+
+        let members = vec![
+            "n-timeout".to_owned(),
+            "n-error".to_owned(),
+            "n-untested".to_owned(),
+            "n-fast".to_owned(),
+        ];
+        let sorted: Vec<&str> =
+            sort_group_members(members.iter().collect(), &nodes, ProxySortMode::Latency)
+                .into_iter()
+                .map(String::as_str)
+                .collect();
+        assert_eq!(sorted, vec!["n-fast", "n-untested", "n-error", "n-timeout"]);
+
+        let by_dialer = filter_group_members(&members, &nodes, "entry-hk");
+        assert_eq!(by_dialer, vec![&"n-fast".to_owned()]);
+
+        let reachable_udp = filter_group_members_with_options(
+            &members,
+            &[],
+            &nodes,
+            &ProxyMemberFilter {
+                query: String::new(),
+                reachable_only: true,
+                udp_only: true,
+                protocol: Some("vless".into()),
+            },
+        );
+        assert_eq!(reachable_udp, vec![&"n-fast".to_owned()]);
+
+        let group = ProxyGroup {
+            name: "Proxy".into(),
+            kind: ProxyGroupKind::Select,
+            now: Some("n-fast".into()),
+            fixed: None,
+            all: members.clone(),
+            hidden: false,
+            test_url: None,
+        };
+        let top = extract_top_protocols(&[(0, &group)], &nodes);
+        assert_eq!(top, vec!["VLESS", "Shadowsocks", "Trojan"]);
+
+        let single_proto_group = ProxyGroup {
+            name: "Single".into(),
+            kind: ProxyGroupKind::Select,
+            now: None,
+            fixed: None,
+            all: vec!["n-fast".into(), "n-error".into()],
+            hidden: false,
+            test_url: None,
+        };
+        assert!(extract_top_protocols(&[(0, &single_proto_group)], &nodes).is_empty());
+
+        assert!(!is_delay_stale(
+            Some(1_000),
+            1_000 + DELAY_STALE_THRESHOLD_SECS
+        ));
+        assert!(is_delay_stale(
+            Some(1_000),
+            1_000 + DELAY_STALE_THRESHOLD_SECS + 1
+        ));
+        assert!(!is_delay_stale(None, 5_000));
+
+        let filter = ProxyMemberFilter {
+            reachable_only: true,
+            ..Default::default()
+        };
+        let visible = [(0usize, &group)];
+        let testing = BTreeSet::from(["n-untested".to_owned()]);
+        let topo = proxy_topology_fingerprint(&visible, &nodes);
+        let sort_of = |_: &str| ProxySortMode::Default;
+        let collapsed = HashSet::new();
+        let key_before = proxy_layout_key_with_filter(
+            &visible,
+            std::slice::from_ref(&group),
+            &nodes,
+            &testing,
+            topo,
+            &filter,
+            &sort_of,
+            &collapsed,
+            2,
+        );
+        nodes
+            .get_mut("n-untested")
+            .unwrap()
+            .set_delay_state(ProxyDelayState::Measured { delay_ms: 48 }, Some(3_000));
+        let key_mid = proxy_layout_key_with_filter(
+            &visible,
+            std::slice::from_ref(&group),
+            &nodes,
+            &testing,
+            topo,
+            &filter,
+            &sort_of,
+            &collapsed,
+            2,
+        );
+        assert_eq!(key_before, key_mid);
+        let key_after = proxy_layout_key_with_filter(
+            &visible,
+            std::slice::from_ref(&group),
+            &nodes,
+            &BTreeSet::new(),
+            topo,
+            &filter,
+            &sort_of,
+            &collapsed,
+            2,
+        );
+        assert_ne!(key_mid, key_after);
     }
 }

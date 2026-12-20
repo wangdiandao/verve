@@ -8,8 +8,8 @@ use futures_util::stream::{self, StreamExt};
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use verve_kernel::{
-    ConnectionInfo, KernelError, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyKernel,
-    ProxyProviderInfo, ProxyTopology, TelemetryEvent, TelemetryKind,
+    ConnectionInfo, KernelError, ProviderKind, ProxyDelayState, ProxyGroup, ProxyGroupKind,
+    ProxyKernel, ProxyProviderInfo, ProxyTopology, TelemetryEvent, TelemetryKind,
 };
 
 use crate::commands::{BatchDelayResults, ProxyCommand};
@@ -118,9 +118,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
     pub(super) async fn refresh_proxies_internal(&mut self) -> Result<ProxyTopology, CoreError> {
         let mut topology = self.kernel.fetch_proxies().await?;
-        let delay_cache = self.state_store.get_delay_cache()?;
-        overlay_cached_delays(&mut topology, &delay_cache);
+        let delay_cache = self.state_store.get_delay_cache_entries()?;
+        overlay_cached_delays(&mut topology, &delay_cache, &self.session_delay_states);
         let providers = self.kernel.fetch_proxy_providers().await.ok();
+        let existing_providers = self.snapshots.snapshot().proxies.providers.clone();
+        let provider_slice = providers
+            .as_deref()
+            .unwrap_or(existing_providers.as_slice());
+        backfill_dialer_proxies(
+            &mut topology,
+            Some(provider_slice),
+            &self.compiled_dialer_proxies,
+        );
 
         self.snapshots.publish_proxies(|proxies| {
             proxies.groups = topology.groups.clone();
@@ -140,6 +149,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     /// stopped kernel never overwrite cached latencies.
     pub(super) fn clear_proxies_slice(&mut self) {
         self.delay_tests.discard_all();
+        self.session_delay_states.clear();
         let current = self.snapshots.snapshot();
         if current.proxies.groups.is_empty()
             && current.proxies.nodes.is_empty()
@@ -404,29 +414,51 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) fn apply_delay_results(
         &mut self,
         batch: DelayBatchId,
-        measured: Vec<(String, Option<u16>)>,
+        measured: Vec<(String, ProxyDelayState)>,
     ) {
         if measured.is_empty() || !self.delay_tests.complete(batch, &measured) {
             return;
         }
-        let accepted: Vec<(String, Option<u16>)> = measured
+        let accepted: Vec<(String, ProxyDelayState)> = measured
             .into_iter()
             .filter(|(node, _)| self.delay_tests.accepts_result(batch, node))
             .collect();
         let now = now_unix_secs();
-        for (node, delay) in &accepted {
-            // A failed probe stores the sentinel so a stale latency is never resurrected;
-            // alive 0ms readings are clamped to 1ms so they remain distinguishable from timeouts.
-            let stored = delay.map_or(CLEARED_DELAY_SENTINEL, |ms| ms.max(1));
+        for (node, state) in &accepted {
+            // Persist only valid `Measured` delays (`>= 1`); failed/timed-out probes write the
+            // `0` cleared sentinel so a stale latency is never resurrected across refreshes or
+            // restarts, while `Timeout` / `Error` remain strictly in memory.
+            let normalized = match *state {
+                ProxyDelayState::Measured { delay_ms } => ProxyDelayState::Measured {
+                    delay_ms: delay_ms.max(1),
+                },
+                other => other,
+            };
+            let stored = normalized.measured_ms().unwrap_or(CLEARED_DELAY_SENTINEL);
             if let Err(err) = self.state_store.set_delay_ms(node, stored, now) {
                 tracing::warn!(node = %node, error = %err, "failed to cache latency result");
+            }
+            match normalized {
+                ProxyDelayState::Timeout | ProxyDelayState::Error => {
+                    self.session_delay_states
+                        .insert(node.clone(), (normalized, now));
+                }
+                ProxyDelayState::Measured { .. } | ProxyDelayState::Untested => {
+                    self.session_delay_states.remove(node);
+                }
             }
         }
         let testing = self.delay_tests.in_flight();
         self.snapshots.publish_proxies(|proxies| {
-            for (node, delay) in &accepted {
+            for (node, state) in &accepted {
                 if let Some(entry) = proxies.nodes.get_mut(node) {
-                    entry.latest_delay_ms = delay.map(|ms| ms.max(1));
+                    let normalized = match *state {
+                        ProxyDelayState::Measured { delay_ms } => ProxyDelayState::Measured {
+                            delay_ms: delay_ms.max(1),
+                        },
+                        other => other,
+                    };
+                    entry.set_delay_state(normalized, Some(now));
                 }
             }
             proxies.delay_testing = testing;
@@ -445,24 +477,37 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         } = finished;
         if self.delay_tests.is_live(batch) {
             self.apply_delay_results(batch, unsent);
-            let accepted_outcomes: Vec<(String, Option<u16>)> = outcomes
+            let now = now_unix_secs();
+            let accepted_outcomes: Vec<(String, ProxyDelayState)> = outcomes
                 .iter()
                 .filter(|(node, _)| self.delay_tests.accepts_result(batch, node))
-                .map(|(node, outcome)| (node.clone(), probe_delay(outcome)))
+                .map(|(node, outcome)| (node.clone(), probe_delay_state(outcome)))
                 .collect();
             self.delay_tests.finish(batch);
             let testing = self.delay_tests.in_flight();
             match topology {
                 Some(mut topology) => {
-                    match self.state_store.get_delay_cache() {
-                        Ok(cache) => overlay_cached_delays(&mut topology, &cache),
+                    match self.state_store.get_delay_cache_entries() {
+                        Ok(cache) => {
+                            overlay_cached_delays(
+                                &mut topology,
+                                &cache,
+                                &self.session_delay_states,
+                            );
+                        }
                         Err(err) => {
                             tracing::warn!(error = %err, "failed to read cached latencies");
                         }
                     }
-                    for (node, delay) in &accepted_outcomes {
+                    let providers = self.snapshots.snapshot().proxies.providers.clone();
+                    backfill_dialer_proxies(
+                        &mut topology,
+                        Some(&providers),
+                        &self.compiled_dialer_proxies,
+                    );
+                    for (node, state) in &accepted_outcomes {
                         if let Some(entry) = topology.nodes.get_mut(node) {
-                            entry.latest_delay_ms = *delay;
+                            entry.set_delay_state(*state, Some(now));
                         }
                     }
                     self.snapshots.publish_proxies(|proxies| {
@@ -734,7 +779,7 @@ impl DelayTests {
     }
 
     /// Removes measured nodes from the batch's pending set; returns `false` for a stale batch.
-    fn complete(&mut self, batch: DelayBatchId, measured: &[(String, Option<u16>)]) -> bool {
+    fn complete(&mut self, batch: DelayBatchId, measured: &[(String, ProxyDelayState)]) -> bool {
         if !self.is_live(batch) {
             return false;
         }
@@ -924,7 +969,7 @@ pub(crate) struct DelayFinished {
     /// Topology fetched after the probes, so automatic groups show the node they picked.
     topology: Option<ProxyTopology>,
     /// Results not yet sent in a progress event.
-    unsent: Vec<(String, Option<u16>)>,
+    unsent: Vec<(String, ProxyDelayState)>,
     /// Every probe outcome of the batch.
     outcomes: Vec<(String, Result<u16, KernelError>)>,
     reply: DelayReply,
@@ -977,6 +1022,17 @@ fn probe_delay(outcome: &Result<u16, KernelError>) -> Option<u16> {
     match outcome {
         Ok(delay) => Some((*delay).max(1)),
         Err(_) => None,
+    }
+}
+
+/// Structured four-state latency outcome derived from a kernel probe result.
+fn probe_delay_state(outcome: &Result<u16, KernelError>) -> ProxyDelayState {
+    match outcome {
+        Ok(delay) => ProxyDelayState::Measured {
+            delay_ms: (*delay).max(1),
+        },
+        Err(err) if is_timeout_delay_error(err) => ProxyDelayState::Timeout,
+        Err(_) => ProxyDelayState::Error,
     }
 }
 
@@ -1163,7 +1219,7 @@ async fn run_delay_test<K: ProxyKernel>(
     for (node, url) in targets {
         if let Some(outcome) = covered.remove(&node) {
             emitted_nodes.insert(node.clone());
-            unsent.push((node.clone(), probe_delay(&outcome)));
+            unsent.push((node.clone(), probe_delay_state(&outcome)));
             outcomes.push((node, outcome));
         } else {
             remaining_targets.push((node, url));
@@ -1171,7 +1227,7 @@ async fn run_delay_test<K: ProxyKernel>(
     }
     for (node, outcome) in covered {
         if !is_builtin_proxy_name(&node) && emitted_nodes.insert(node.clone()) {
-            unsent.push((node.clone(), probe_delay(&outcome)));
+            unsent.push((node.clone(), probe_delay_state(&outcome)));
             outcomes.push((node, outcome));
         }
     }
@@ -1218,7 +1274,7 @@ async fn run_delay_test<K: ProxyKernel>(
                 }
                 next = probes.next() => match next {
                     Some((node, outcome)) => {
-                        unsent.push((node.clone(), probe_delay(&outcome)));
+                        unsent.push((node.clone(), probe_delay_state(&outcome)));
                         outcomes.push((node, outcome));
                     }
                     None => break,
@@ -1246,14 +1302,76 @@ async fn run_delay_test<K: ProxyKernel>(
 
 pub(super) fn overlay_cached_delays(
     topology: &mut ProxyTopology,
-    delay_cache: &BTreeMap<String, u16>,
+    delay_cache: &BTreeMap<String, (u16, i64)>,
+    session_delay_states: &HashMap<String, (ProxyDelayState, i64)>,
 ) {
     for (name, node) in &mut topology.nodes {
-        if node.latest_delay_ms.is_none()
-            && let Some(&cached) = delay_cache.get(name)
-            && cached > CLEARED_DELAY_SENTINEL
+        let effective = node.effective_delay_state();
+        if node.delay_state != effective {
+            node.delay_state = effective;
+        }
+        let kernel_ts = node.delay_tested_at_unix_secs;
+
+        if let Some(&(cached_ms, cached_ts)) = delay_cache.get(name)
+            && cached_ms > CLEARED_DELAY_SENTINEL
         {
-            node.latest_delay_ms = Some(cached);
+            let use_cache = match (node.delay_state, kernel_ts) {
+                (ProxyDelayState::Untested, _) => true,
+                (_, Some(live_ts)) => cached_ts >= live_ts,
+                (_, None) => false,
+            };
+            if use_cache {
+                node.set_delay_state(
+                    ProxyDelayState::Measured {
+                        delay_ms: cached_ms,
+                    },
+                    (cached_ts > 0).then_some(cached_ts),
+                );
+            }
+        }
+
+        if let Some(&(session_state, session_ts)) = session_delay_states.get(name) {
+            let apply_session = match (node.delay_state, node.delay_tested_at_unix_secs) {
+                (ProxyDelayState::Untested, _) => true,
+                (_, Some(ts)) => session_ts >= ts,
+                (ProxyDelayState::Timeout | ProxyDelayState::Error, None) => true,
+                (ProxyDelayState::Measured { .. }, None) => false,
+            };
+            if apply_session {
+                node.set_delay_state(session_state, (session_ts > 0).then_some(session_ts));
+            }
+        }
+    }
+}
+
+pub(super) fn backfill_dialer_proxies(
+    topology: &mut ProxyTopology,
+    providers: Option<&[ProxyProviderInfo]>,
+    compiled: &super::apply::CompiledDialerProxyMap,
+) {
+    if compiled.by_node.is_empty() && compiled.by_provider.is_empty() {
+        return;
+    }
+    for (name, node) in &mut topology.nodes {
+        if node.dialer_proxy.is_none()
+            && let Some(dialer) = compiled.by_node.get(name)
+        {
+            node.dialer_proxy = Some(dialer.clone());
+        }
+    }
+    if let Some(providers) = providers
+        && !compiled.by_provider.is_empty()
+    {
+        for provider in providers {
+            if let Some(dialer) = compiled.by_provider.get(&provider.name) {
+                for proxy_name in &provider.proxies {
+                    if let Some(node) = topology.nodes.get_mut(proxy_name)
+                        && node.dialer_proxy.is_none()
+                    {
+                        node.dialer_proxy = Some(dialer.clone());
+                    }
+                }
+            }
         }
     }
 }
@@ -1296,6 +1414,153 @@ mod tests {
         assert!(
             tok2.is_cancelled(),
             "shutdown token cancellation must cascade to active generation token"
+        );
+    }
+
+    #[test]
+    fn overlay_cached_delays_respects_timestamps_v1_sentinel_and_session_failures() {
+        use verve_kernel::ProxyNode;
+
+        let make_node = |name: &str, state: ProxyDelayState, ts: Option<i64>| ProxyNode {
+            name: name.into(),
+            protocol: "vless".into(),
+            udp: true,
+            latest_delay_ms: state.measured_ms(),
+            delay_state: state,
+            delay_tested_at_unix_secs: ts,
+            dialer_proxy: None,
+            alive: true,
+        };
+
+        let mut topology = ProxyTopology {
+            groups: Vec::new(),
+            nodes: BTreeMap::from([
+                // Newer kernel measurement (t=200) must NOT be clobbered by older SQLite cache (t=100).
+                (
+                    "fresh-kernel".into(),
+                    make_node(
+                        "fresh-kernel",
+                        ProxyDelayState::Measured { delay_ms: 40 },
+                        Some(200),
+                    ),
+                ),
+                // Untested node after restart overlays valid SQLite cache + timestamp.
+                (
+                    "cached-after-restart".into(),
+                    make_node("cached-after-restart", ProxyDelayState::Untested, None),
+                ),
+                // Cleared sentinel (0) in SQLite reads back as Untested after restart.
+                (
+                    "cleared-sentinel".into(),
+                    make_node("cleared-sentinel", ProxyDelayState::Untested, None),
+                ),
+                // Session-local Error state preserved across topology refreshes.
+                (
+                    "session-error".into(),
+                    make_node("session-error", ProxyDelayState::Timeout, Some(150)),
+                ),
+            ]),
+        };
+
+        let sqlite_cache = BTreeMap::from([
+            ("fresh-kernel".into(), (999u16, 100i64)),
+            ("cached-after-restart".into(), (55u16, 180i64)),
+            ("cleared-sentinel".into(), (CLEARED_DELAY_SENTINEL, 190i64)),
+            ("session-error".into(), (CLEARED_DELAY_SENTINEL, 210i64)),
+        ]);
+        let session_failures =
+            HashMap::from([("session-error".into(), (ProxyDelayState::Error, 210i64))]);
+
+        overlay_cached_delays(&mut topology, &sqlite_cache, &session_failures);
+
+        assert_eq!(
+            topology.nodes["fresh-kernel"].delay_state,
+            ProxyDelayState::Measured { delay_ms: 40 }
+        );
+        assert_eq!(
+            topology.nodes["fresh-kernel"].delay_tested_at_unix_secs,
+            Some(200)
+        );
+
+        assert_eq!(
+            topology.nodes["cached-after-restart"].delay_state,
+            ProxyDelayState::Measured { delay_ms: 55 }
+        );
+        assert_eq!(
+            topology.nodes["cached-after-restart"].delay_tested_at_unix_secs,
+            Some(180)
+        );
+
+        assert_eq!(
+            topology.nodes["cleared-sentinel"].delay_state,
+            ProxyDelayState::Untested
+        );
+        assert_eq!(topology.nodes["cleared-sentinel"].latest_delay_ms, None);
+
+        assert_eq!(
+            topology.nodes["session-error"].delay_state,
+            ProxyDelayState::Error
+        );
+        assert_eq!(
+            topology.nodes["session-error"].delay_tested_at_unix_secs,
+            Some(210)
+        );
+    }
+
+    #[test]
+    fn backfill_dialer_proxies_prefers_live_kernel_and_fills_from_compiled_yaml() {
+        use verve_kernel::ProxyNode;
+
+        let make_node = |name: &str, dialer: Option<&str>| ProxyNode {
+            name: name.into(),
+            protocol: "vless".into(),
+            udp: true,
+            latest_delay_ms: None,
+            delay_state: ProxyDelayState::Untested,
+            delay_tested_at_unix_secs: None,
+            dialer_proxy: dialer.map(str::to_owned),
+            alive: true,
+        };
+
+        let mut topology = ProxyTopology {
+            groups: Vec::new(),
+            nodes: BTreeMap::from([
+                ("live-set".into(), make_node("live-set", Some("Live-Relay"))),
+                ("yaml-node".into(), make_node("yaml-node", None)),
+                ("provider-node".into(), make_node("provider-node", None)),
+            ]),
+        };
+        let providers = vec![ProxyProviderInfo {
+            name: "p-chain".into(),
+            vehicle_type: "HTTP".into(),
+            proxies: vec!["provider-node".into()],
+            updated_at: None,
+            subscription_upload: None,
+            subscription_download: None,
+            subscription_total: None,
+            subscription_expire: None,
+        }];
+        let compiled = super::super::apply::CompiledDialerProxyMap {
+            by_node: BTreeMap::from([
+                ("live-set".into(), "Yaml-Relay".into()),
+                ("yaml-node".into(), "HK-Entry".into()),
+            ]),
+            by_provider: BTreeMap::from([("p-chain".into(), "SG-Entry".into())]),
+        };
+
+        backfill_dialer_proxies(&mut topology, Some(&providers), &compiled);
+
+        assert_eq!(
+            topology.nodes["live-set"].dialer_proxy.as_deref(),
+            Some("Live-Relay")
+        );
+        assert_eq!(
+            topology.nodes["yaml-node"].dialer_proxy.as_deref(),
+            Some("HK-Entry")
+        );
+        assert_eq!(
+            topology.nodes["provider-node"].dialer_proxy.as_deref(),
+            Some("SG-Entry")
         );
     }
 }

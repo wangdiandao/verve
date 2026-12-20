@@ -11,7 +11,7 @@ use std::time::Duration;
 pub use model::{
     ClosedConnectionInfo, ConfigDiagnostic, ConnectionInfo, ControlEndpoint, DnsAnswer,
     DnsQueryResult, KernelCapabilities, KernelConfigReadback, KernelError, LogEntry, LogLevel,
-    MemorySample, ProviderKind, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode,
+    MemorySample, ProviderKind, ProxyDelayState, ProxyGroup, ProxyGroupKind, ProxyMode, ProxyNode,
     ProxyProviderInfo, ProxyTopology, RuleEntry, RuleProviderInfo, RuleSnapshot, ServiceErrorKind,
     TelemetryEvent, TelemetryKind, TelemetryStream, TrafficSample,
 };
@@ -229,6 +229,9 @@ mod tests {
                 protocol: "vless".into(),
                 udp: true,
                 latest_delay_ms: Some(42),
+                delay_state: ProxyDelayState::Measured { delay_ms: 42 },
+                delay_tested_at_unix_secs: Some(1_700_000_000),
+                dialer_proxy: Some("Relay-HK".into()),
                 alive: true,
             },
         );
