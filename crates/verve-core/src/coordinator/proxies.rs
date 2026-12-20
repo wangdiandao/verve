@@ -12,9 +12,13 @@ use verve_kernel::{
     ProxyKernel, ProxyProviderInfo, ProxyTopology, TelemetryEvent, TelemetryKind,
 };
 
-use crate::commands::{BatchDelayResults, ProxyCommand};
+use crate::commands::{BatchDelayResults, ProviderBatchUpdateReport, ProxyCommand};
 use crate::coordinator::{AppCoordinator, InternalEvent, now_unix_secs, send_reply};
 use crate::error::CoreError;
+use crate::snapshot::{RuleProviderBatchProgress, RuleProviderUpdateState};
+
+/// Maximum number of concurrent `update_provider` calls during `UpdateAllProviders`.
+pub(crate) const MAX_PROVIDER_UPDATE_CONCURRENCY: usize = 4;
 
 /// Latency probes in flight per test batch.
 ///
@@ -151,19 +155,26 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.delay_tests.discard_all();
         self.session_delay_states.clear();
         let current = self.snapshots.snapshot();
-        if current.proxies.groups.is_empty()
+        if !(current.proxies.groups.is_empty()
             && current.proxies.nodes.is_empty()
             && current.proxies.providers.is_empty()
-            && current.proxies.delay_testing.is_empty()
+            && current.proxies.delay_testing.is_empty())
         {
-            return;
+            self.snapshots.publish_proxies(|proxies| {
+                proxies.groups.clear();
+                proxies.nodes.clear();
+                proxies.providers.clear();
+                proxies.delay_testing.clear();
+            });
         }
-        self.snapshots.publish_proxies(|proxies| {
-            proxies.groups.clear();
-            proxies.nodes.clear();
-            proxies.providers.clear();
-            proxies.delay_testing.clear();
-        });
+        if !current.activity.rule_provider_updates.is_empty()
+            || current.activity.rule_provider_batch.is_some()
+        {
+            self.snapshots.publish_activity(|activity| {
+                activity.rule_provider_updates.clear();
+                activity.rule_provider_batch = None;
+            });
+        }
     }
 
     pub(super) async fn apply_saved_selections(&mut self, profile_id: &str) {
@@ -544,6 +555,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         name: String,
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     ) {
+        if kind == ProviderKind::Rule {
+            let provider_name = name.clone();
+            self.snapshots.publish_activity(|activity| {
+                activity
+                    .rule_provider_updates
+                    .insert(provider_name, RuleProviderUpdateState::Updating);
+            });
+        }
         let kernel = Arc::clone(&self.kernel);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
@@ -556,6 +575,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let _ = tx.send(InternalEvent::ProviderOperationCompleted {
                 kind,
                 action: "update_provider",
+                provider_name: Some(name),
                 result,
                 reply,
             });
@@ -565,53 +585,85 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     fn spawn_update_all_providers(
         &self,
         kind: ProviderKind,
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+        reply: Option<oneshot::Sender<Result<ProviderBatchUpdateReport, CoreError>>>,
     ) {
         let kernel = Arc::clone(&self.kernel);
         let tx = self.internal_tx.clone();
         let cancel = self.shutdown_token.child_token();
         tokio::spawn(async move {
+            let progress_tx = tx.clone();
             let work = async move {
-                let mut first_error: Option<CoreError> = None;
-                match kind {
-                    ProviderKind::Rule => {
-                        let snapshot = kernel.fetch_rules().await?;
-                        for provider in &snapshot.providers {
-                            if let Err(err) = kernel
-                                .update_provider(ProviderKind::Rule, &provider.name)
-                                .await
-                                && first_error.is_none()
-                            {
-                                first_error = Some(CoreError::Kernel(err));
-                            }
-                        }
+                let names: Vec<String> = match kind {
+                    ProviderKind::Rule => kernel
+                        .fetch_rules()
+                        .await?
+                        .providers
+                        .into_iter()
+                        .map(|p| p.name)
+                        .collect(),
+                    ProviderKind::Proxy => kernel
+                        .fetch_proxy_providers()
+                        .await?
+                        .into_iter()
+                        .map(|p| p.name)
+                        .collect(),
+                };
+                let total = names.len();
+                if kind == ProviderKind::Rule && total > 0 {
+                    let _ = progress_tx.send(InternalEvent::RuleProviderBatchStarted {
+                        names: names.clone(),
+                    });
+                }
+
+                let mut updated = 0usize;
+                let mut failed: Vec<(String, String)> = Vec::new();
+                let mut completed = 0usize;
+
+                let mut tasks = stream::iter(names.into_iter().map(|name| {
+                    let kernel = Arc::clone(&kernel);
+                    async move {
+                        let res = kernel.update_provider(kind, &name).await;
+                        (name, res)
                     }
-                    ProviderKind::Proxy => {
-                        let providers = kernel.fetch_proxy_providers().await?;
-                        for provider in &providers {
-                            if let Err(err) = kernel
-                                .update_provider(ProviderKind::Proxy, &provider.name)
-                                .await
-                                && first_error.is_none()
-                            {
-                                first_error = Some(CoreError::Kernel(err));
-                            }
+                }))
+                .buffer_unordered(MAX_PROVIDER_UPDATE_CONCURRENCY);
+
+                while let Some((name, res)) = tasks.next().await {
+                    completed += 1;
+                    let error = match res {
+                        Ok(()) => {
+                            updated += 1;
+                            None
                         }
+                        Err(err) => {
+                            let message = err.to_string();
+                            failed.push((name.clone(), message.clone()));
+                            Some(message)
+                        }
+                    };
+                    if kind == ProviderKind::Rule {
+                        let _ = progress_tx.send(InternalEvent::RuleProviderBatchProgress {
+                            name,
+                            error,
+                            completed,
+                            total,
+                        });
                     }
                 }
-                if let Some(err) = first_error {
-                    return Err(err);
-                }
-                Ok(())
+
+                failed.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Ok::<ProviderBatchUpdateReport, CoreError>(ProviderBatchUpdateReport {
+                    updated,
+                    failed,
+                })
             };
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
                 res = work => res,
             };
-            let _ = tx.send(InternalEvent::ProviderOperationCompleted {
+            let _ = tx.send(InternalEvent::ProviderBatchOperationCompleted {
                 kind,
-                action: "update_all_providers",
                 result,
                 reply,
             });
@@ -639,9 +691,49 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let _ = tx.send(InternalEvent::ProviderOperationCompleted {
                 kind: ProviderKind::Proxy,
                 action: "health_check_proxy_provider",
+                provider_name: None,
                 result,
                 reply,
             });
+        });
+    }
+
+    pub(super) fn apply_rule_provider_batch_started(&self, names: Vec<String>) {
+        let total = names.len();
+        self.snapshots.publish_activity(|activity| {
+            for name in names {
+                activity
+                    .rule_provider_updates
+                    .insert(name, RuleProviderUpdateState::Updating);
+            }
+            activity.rule_provider_batch = Some(RuleProviderBatchProgress {
+                completed: 0,
+                total,
+            });
+        });
+    }
+
+    pub(super) fn apply_rule_provider_batch_progress(
+        &self,
+        name: String,
+        error: Option<String>,
+        completed: usize,
+        total: usize,
+    ) {
+        self.snapshots.publish_activity(|activity| {
+            match error {
+                Some(message) => {
+                    activity
+                        .rule_provider_updates
+                        .insert(name, RuleProviderUpdateState::Failed { message });
+                }
+                None => {
+                    activity.rule_provider_updates.remove(&name);
+                }
+            }
+            if activity.rule_provider_batch.is_some() {
+                activity.rule_provider_batch = Some(RuleProviderBatchProgress { completed, total });
+            }
         });
     }
 
@@ -649,26 +741,77 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         &mut self,
         kind: ProviderKind,
         action: &'static str,
+        provider_name: Option<String>,
         result: Result<(), CoreError>,
     ) -> Result<(), CoreError> {
-        let should_refresh = result.is_ok() || action == "update_all_providers";
-        if should_refresh {
+        if kind == ProviderKind::Rule
+            && let Some(name) = provider_name
+        {
+            self.snapshots.publish_activity(|activity| match &result {
+                Ok(()) => {
+                    activity.rule_provider_updates.remove(&name);
+                }
+                Err(err) => {
+                    activity.rule_provider_updates.insert(
+                        name,
+                        RuleProviderUpdateState::Failed {
+                            message: err.to_string(),
+                        },
+                    );
+                }
+            });
+        }
+        if result.is_ok() {
             match kind {
                 ProviderKind::Rule => {
                     if let Err(err) = self.handle_refresh_rules().await {
                         tracing::warn!(action, error = %err, "rule snapshot refresh after provider update failed");
-                        if result.is_ok() {
-                            return Err(err);
-                        }
+                        return Err(err);
                     }
                 }
                 ProviderKind::Proxy => {
-                    if matches!(action, "update_provider" | "update_all_providers")
+                    if action == "update_provider"
                         && let Some(active_id) = self.syncable.active_profile_id.clone()
                     {
                         self.apply_saved_selections(&active_id).await;
                     }
                     self.refresh_proxies_after_mutation(action).await;
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) async fn finish_provider_batch_operation(
+        &mut self,
+        kind: ProviderKind,
+        result: Result<ProviderBatchUpdateReport, CoreError>,
+    ) -> Result<ProviderBatchUpdateReport, CoreError> {
+        if kind == ProviderKind::Rule {
+            self.snapshots.publish_activity(|activity| {
+                activity.rule_provider_batch = None;
+                activity
+                    .rule_provider_updates
+                    .retain(|_, state| !matches!(state, RuleProviderUpdateState::Updating));
+            });
+        }
+        if result.is_ok() {
+            match kind {
+                ProviderKind::Rule => {
+                    if let Err(err) = self.handle_refresh_rules().await {
+                        tracing::warn!(
+                            action = "update_all_providers",
+                            error = %err,
+                            "rule snapshot refresh after batch provider update failed"
+                        );
+                    }
+                }
+                ProviderKind::Proxy => {
+                    if let Some(active_id) = self.syncable.active_profile_id.clone() {
+                        self.apply_saved_selections(&active_id).await;
+                    }
+                    self.refresh_proxies_after_mutation("update_all_providers")
+                        .await;
                 }
             }
         }

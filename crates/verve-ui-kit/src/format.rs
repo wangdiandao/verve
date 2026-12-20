@@ -204,6 +204,160 @@ pub fn format_unix_datetime(unix_secs: i64) -> String {
     format_civil_datetime(local_civil_from_unix_secs(unix_secs))
 }
 
+/// Localized templates used by [`format_relative_time`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelativeTimeLabels<'a> {
+    /// Label returned when the elapsed time is under 60 seconds (including slight clock skew).
+    pub just_now: &'a str,
+    /// Template for minute-scale elapsed durations (`{n}` is replaced with the minute count).
+    pub minutes_ago: &'a str,
+    /// Template for hour-scale elapsed durations (`{n}` is replaced with the hour count).
+    pub hours_ago: &'a str,
+    /// Template for day-scale elapsed durations (`{n}` is replaced with the day count).
+    pub days_ago: &'a str,
+}
+
+impl RelativeTimeLabels<'static> {
+    /// Default English compact relative-time templates.
+    pub const EN: Self = Self {
+        just_now: "just now",
+        minutes_ago: "{n}m ago",
+        hours_ago: "{n}h ago",
+        days_ago: "{n}d ago",
+    };
+
+    /// Default Simplified Chinese relative-time templates.
+    pub const ZH: Self = Self {
+        just_now: "刚刚",
+        minutes_ago: "{n} 分钟前",
+        hours_ago: "{n} 小时前",
+        days_ago: "{n} 天前",
+    };
+}
+
+/// Formats `unix_secs` relative to `now_unix_secs` using `labels`.
+///
+/// Elapsed spans below 60 seconds (or timestamps slightly ahead of `now_unix_secs` due to clock
+/// skew) resolve to `labels.just_now`.
+#[must_use]
+pub fn format_relative_time(
+    unix_secs: i64,
+    now_unix_secs: i64,
+    labels: RelativeTimeLabels<'_>,
+) -> String {
+    let elapsed = now_unix_secs.saturating_sub(unix_secs);
+    if elapsed < 60 {
+        return labels.just_now.to_owned();
+    }
+    if elapsed < 3_600 {
+        return labels
+            .minutes_ago
+            .replace("{n}", &(elapsed / 60).to_string());
+    }
+    if elapsed < 86_400 {
+        return labels
+            .hours_ago
+            .replace("{n}", &(elapsed / 3_600).to_string());
+    }
+    labels
+        .days_ago
+        .replace("{n}", &(elapsed / 86_400).to_string())
+}
+
+/// Parses an RFC 3339 timestamp string (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`) into Unix
+/// epoch seconds without panicking on invalid or non-ASCII input.
+#[must_use]
+pub fn parse_rfc3339_unix_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if !trimmed.is_ascii() || trimmed.len() < 20 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = trimmed[0..4].parse().ok()?;
+    let month: u32 = trimmed[5..7].parse().ok()?;
+    let day: u32 = trimmed[8..10].parse().ok()?;
+    let hour: u32 = trimmed[11..13].parse().ok()?;
+    let minute: u32 = trimmed[14..16].parse().ok()?;
+    let second: u32 = trimmed[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day > max_day {
+        return None;
+    }
+
+    let mut pos = 19;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+
+    let tz = &trimmed[pos..];
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("Z") {
+        0
+    } else if tz.len() == 6 && matches!(tz.as_bytes()[0], b'+' | b'-') && tz.as_bytes()[3] == b':' {
+        let sign: i64 = if tz.as_bytes()[0] == b'+' { 1 } else { -1 };
+        let tz_h: i64 = tz[1..3].parse().ok()?;
+        let tz_m: i64 = tz[4..6].parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3_600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs_of_day = i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second.min(59));
+    days.checked_mul(86_400)?
+        .checked_add(secs_of_day)?
+        .checked_sub(offset_secs)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (inverse of [`civil_from_days`]).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
 fn format_civil_time_hms_ms(civil: CivilDateTime, millis: u32) -> String {
     let millis = millis.min(999);
     let buf = [
@@ -609,5 +763,66 @@ mod tests {
             "http://127.0.0.1:8080/sub"
         );
         assert_eq!(redact_url(""), "***");
+    }
+
+    #[test]
+    fn format_relative_time_handles_scales_clock_skew_and_locales() {
+        let now = 1_750_000_000_i64;
+        assert_eq!(
+            format_relative_time(now + 120, now, RelativeTimeLabels::EN),
+            "just now"
+        );
+        assert_eq!(
+            format_relative_time(now - 59, now, RelativeTimeLabels::EN),
+            "just now"
+        );
+        assert_eq!(
+            format_relative_time(now - 60, now, RelativeTimeLabels::EN),
+            "1m ago"
+        );
+        assert_eq!(
+            format_relative_time(now - 3_599, now, RelativeTimeLabels::EN),
+            "59m ago"
+        );
+        assert_eq!(
+            format_relative_time(now - 3_600, now, RelativeTimeLabels::EN),
+            "1h ago"
+        );
+        assert_eq!(
+            format_relative_time(now - 86_400 * 3, now, RelativeTimeLabels::EN),
+            "3d ago"
+        );
+        assert_eq!(
+            format_relative_time(now - 10, now, RelativeTimeLabels::ZH),
+            "刚刚"
+        );
+        assert_eq!(
+            format_relative_time(now - 300, now, RelativeTimeLabels::ZH),
+            "5 分钟前"
+        );
+        assert_eq!(
+            format_relative_time(now - 7_200, now, RelativeTimeLabels::ZH),
+            "2 小时前"
+        );
+        assert_eq!(
+            format_relative_time(now - 86_400 * 2, now, RelativeTimeLabels::ZH),
+            "2 天前"
+        );
+    }
+
+    #[test]
+    fn parse_rfc3339_unix_secs_handles_offsets_fractional_and_invalid_inputs() {
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-04-15T12:30:00+08:00"),
+            parse_rfc3339_unix_secs("2026-04-15T04:30:00.123456Z")
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2024-02-29T23:59:59-04:00"),
+            parse_rfc3339_unix_secs("2024-03-01T03:59:59Z")
+        );
+        assert_eq!(parse_rfc3339_unix_secs("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
+        assert_eq!(parse_rfc3339_unix_secs("2026-04-15T12:00:00中"), None);
     }
 }

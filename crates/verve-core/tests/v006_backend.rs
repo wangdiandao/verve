@@ -1258,6 +1258,23 @@ rules:
     assert!(!logs_txt.contains("TopSecretCtrl#9999"));
     assert!(!logs_txt.contains("VaultMasterPassphrase77"));
 
+    // 3b. Filtered WYSIWYG ExportLogsText -> only >= Error lines matching query are written & sanitized.
+    let filtered_txt_path = dir.path().join("exported-logs-filtered.txt");
+    let filtered_count = handle
+        .bus()
+        .export_logs_text_filtered(
+            &filtered_txt_path,
+            Some(LogLevel::Error),
+            Some("upstream".into()),
+        )
+        .await
+        .expect("export filtered logs text");
+    assert_eq!(filtered_count, 1);
+    let filtered_txt = std::fs::read_to_string(&filtered_txt_path).expect("read filtered logs");
+    assert!(!filtered_txt.contains("[INFO]"));
+    assert!(filtered_txt.contains("[01:02:04.000] [ERROR] upstream failed for <REDACTED>\n"));
+    assert!(!filtered_txt.contains("VaultMasterPassphrase77"));
+
     handle.shutdown().await.expect("shutdown");
 }
 
@@ -1388,4 +1405,166 @@ async fn stress_10k_rules_and_10k_connections_zero_clone_and_log_batching() {
     );
 
     hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_all_rule_providers_caps_concurrency_at_4_and_summarizes_partial_failures() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use verve_core::RuleProviderUpdateState;
+    use verve_core::kernel::{ControlEndpoint, ProxyTopology, RuleProviderInfo, RuleSnapshot};
+
+    struct ConcurrencyProviderKernel {
+        providers: Vec<RuleProviderInfo>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        updated_calls: Mutex<Vec<String>>,
+    }
+
+    impl ProxyKernel for ConcurrencyProviderKernel {
+        fn capabilities(&self) -> KernelCapabilities {
+            KernelCapabilities {
+                supports_tun: true,
+                supports_traffic_stream: true,
+                supports_memory_stream: true,
+                supports_connections_stream: true,
+                supports_logs_stream: true,
+                supports_delay_test: true,
+                supports_providers: true,
+            }
+        }
+        async fn fetch_version(&self) -> Result<Option<String>, KernelError> {
+            Ok(Some("mihomo-test".into()))
+        }
+        async fn validate_config(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<(), Vec<ConfigDiagnostic>> {
+            Ok(())
+        }
+        async fn reload_config(&self, _path: &std::path::Path) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn set_mode(&self, _mode: ProxyMode) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+            Ok(ProxyTopology::default())
+        }
+        async fn select_proxy(&self, _group: &str, _node: &str) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn test_delay(
+            &self,
+            _node: &str,
+            _url: &str,
+            _timeout: Duration,
+        ) -> Result<u16, KernelError> {
+            Ok(25)
+        }
+        async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+            Ok(RuleSnapshot {
+                rules: Vec::new(),
+                providers: self.providers.clone(),
+            })
+        }
+        async fn fetch_proxy_providers(
+            &self,
+        ) -> Result<Vec<verve_core::kernel::ProxyProviderInfo>, KernelError> {
+            Ok(Vec::new())
+        }
+        async fn update_provider(&self, kind: ProviderKind, name: &str) -> Result<(), KernelError> {
+            assert_eq!(kind, ProviderKind::Rule);
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.updated_calls.lock().unwrap().push(name.to_owned());
+            if name.starts_with("fail-") {
+                return Err(KernelError::Protocol(format!(
+                    "HTTP 502 upstream failure for {name}"
+                )));
+            }
+            Ok(())
+        }
+        async fn close_connection(&self, _id: Option<&str>) -> Result<(), KernelError> {
+            Ok(())
+        }
+        async fn open_telemetry(
+            &self,
+            _kind: TelemetryKind,
+        ) -> Result<TelemetryStream, KernelError> {
+            Ok(Box::pin(futures_util::stream::pending()))
+        }
+    }
+
+    let providers: Vec<RuleProviderInfo> = [
+        "ok-1", "fail-a", "ok-2", "ok-3", "fail-b", "ok-4", "ok-5", "ok-6",
+    ]
+    .into_iter()
+    .map(|name| RuleProviderInfo {
+        name: name.into(),
+        behavior: "domain".into(),
+        vehicle_type: "HTTP".into(),
+        rule_count: 100,
+        updated_at: Some("2026-04-15T12:00:00Z".into()),
+    })
+    .collect();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = ConfigManager::open(dir.path()).expect("open config");
+    let kernel = Arc::new(ConcurrencyProviderKernel {
+        providers,
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        updated_calls: Mutex::new(Vec::new()),
+    });
+    let mut handle = AppCoordinator::spawn(
+        cfg,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("b14-provider-batch"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    let report = handle
+        .bus()
+        .update_all_providers(ProviderKind::Rule)
+        .await
+        .expect("batch provider update must return structured report");
+    assert_eq!(report.updated, 6);
+    assert_eq!(report.failed.len(), 2);
+    assert_eq!(report.failed[0].0, "fail-a");
+    assert_eq!(report.failed[1].0, "fail-b");
+    assert!(report.failed[0].1.contains("fail-a"));
+    assert!(report.failed[1].1.contains("fail-b"));
+
+    let peak = kernel.max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded concurrency in 2..=4 for 8 providers, observed peak={peak}"
+    );
+    assert_eq!(kernel.updated_calls.lock().unwrap().len(), 8);
+
+    let activity = handle.snapshots().snapshot().activity.clone();
+    assert!(
+        activity.rule_provider_batch.is_none(),
+        "batch progress must clear after completion"
+    );
+    assert_eq!(activity.rule_provider_updates.len(), 2);
+    assert!(matches!(
+        activity.rule_provider_updates.get("fail-a"),
+        Some(RuleProviderUpdateState::Failed { .. })
+    ));
+    assert!(matches!(
+        activity.rule_provider_updates.get("fail-b"),
+        Some(RuleProviderUpdateState::Failed { .. })
+    ));
+    assert!(!activity.rule_provider_updates.contains_key("ok-1"));
+
+    handle.shutdown().await.expect("shutdown");
 }

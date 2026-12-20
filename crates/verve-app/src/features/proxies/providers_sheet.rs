@@ -209,7 +209,18 @@ impl ProxyProvidersSheet {
             .spawn(async move { bus.update_all_providers(ProviderKind::Proxy).await });
         cx.spawn(async move |this, cx| {
             match join.await {
-                Ok(Ok(())) => {}
+                Ok(Ok(report)) => {
+                    if let Some((name, err)) = report.failed.first() {
+                        tracing::warn!(
+                            command = "update_all_providers",
+                            provider = %name,
+                            failed = report.failed.len(),
+                            error = %err,
+                            "one or more proxy providers failed to update"
+                        );
+                        commands.notify_error(format!("{name}: {err}"));
+                    }
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(
                         command = "update_all_providers",

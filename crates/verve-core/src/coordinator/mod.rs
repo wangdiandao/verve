@@ -33,7 +33,9 @@ use verve_sys::{
     SystemProxyManager,
 };
 
-use crate::commands::{AppCommand, BatchRefreshResult, CommandBus, ServiceControlAction};
+use crate::commands::{
+    AppCommand, BatchRefreshResult, CommandBus, ProviderBatchUpdateReport, ServiceControlAction,
+};
 use crate::error::CoreError;
 use crate::exit_ip::{ExitIpInfo, ExitIpLookup, ReqwestExitIpLookup};
 use crate::geo::{GeoDataDownloader, GeoDataState};
@@ -128,11 +130,26 @@ pub(super) enum InternalEvent {
         measured: Vec<(String, verve_kernel::ProxyDelayState)>,
     },
     DelayFinished(Box<proxies::DelayFinished>),
+    RuleProviderBatchStarted {
+        names: Vec<String>,
+    },
+    RuleProviderBatchProgress {
+        name: String,
+        error: Option<String>,
+        completed: usize,
+        total: usize,
+    },
     ProviderOperationCompleted {
         kind: ProviderKind,
         action: &'static str,
+        provider_name: Option<String>,
         result: Result<(), CoreError>,
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    ProviderBatchOperationCompleted {
+        kind: ProviderKind,
+        result: Result<ProviderBatchUpdateReport, CoreError>,
+        reply: Option<oneshot::Sender<Result<ProviderBatchUpdateReport, CoreError>>>,
     },
     ServiceProbe {
         epoch: u64,
@@ -931,14 +948,36 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             InternalEvent::DelayFinished(finished) => {
                 self.finish_delay_batch(*finished);
             }
+            InternalEvent::RuleProviderBatchStarted { names } => {
+                self.apply_rule_provider_batch_started(names);
+            }
+            InternalEvent::RuleProviderBatchProgress {
+                name,
+                error,
+                completed,
+                total,
+            } => {
+                self.apply_rule_provider_batch_progress(name, error, completed, total);
+            }
             InternalEvent::ProviderOperationCompleted {
                 kind,
                 action,
+                provider_name,
                 result,
                 reply,
             } => {
-                let final_res = self.finish_provider_operation(kind, action, result).await;
+                let final_res = self
+                    .finish_provider_operation(kind, action, provider_name, result)
+                    .await;
                 send_reply(action, reply, final_res);
+            }
+            InternalEvent::ProviderBatchOperationCompleted {
+                kind,
+                result,
+                reply,
+            } => {
+                let final_res = self.finish_provider_batch_operation(kind, result).await;
+                send_reply("update_all_providers", reply, final_res);
             }
             InternalEvent::ServiceProbe { epoch, probe } => {
                 if epoch != self.service_probe_epoch {

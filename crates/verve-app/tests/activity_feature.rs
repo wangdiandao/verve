@@ -973,13 +973,14 @@ fn activity_connections_rules_logs_full_workflow_and_bilingual_themes(cx: &mut T
             Some("[ERROR] dial tcp github.com:443 i/o timeout".to_owned())
         );
 
-        // Level filter Warning
+        // Level filter Warning (`>= Warning` includes Error + Warning)
         view.update(cx, |v, cx| {
             v.set_log_level_filter(LogLevelFilter::Warning, cx)
         });
         let warns = view.read(cx).visible_logs(cx);
-        assert_eq!(warns.len(), 1);
-        assert_eq!(warns[0].level, LogLevel::Warning);
+        assert_eq!(warns.len(), 2);
+        assert_eq!(warns[0].level, LogLevel::Error);
+        assert_eq!(warns[1].level, LogLevel::Warning);
         let _ = window.draw(cx);
 
         // Reset level to All, search "github" -> 2 entries (Error + Info)
@@ -1403,6 +1404,326 @@ fn rules_quick_rules_manager_target_filter_and_proxy_group_jump(cx: &mut TestApp
     .unwrap();
     cx.run_until_parked();
 
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn activity_b14_rule_providers_locate_progress_logs_threshold_soft_pause_export_and_session(
+    cx: &mut TestAppContext,
+) {
+    use verve_core::{RuleProviderBatchProgress, RuleProviderUpdateState};
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(ActivityTestKernel::default());
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-activity-b14"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_hub = handle.telemetry().clone();
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(telemetry_hub.clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+
+    snapshots.publish_runtime(|r| {
+        r.kernel_running = true;
+    });
+    snapshots.publish_settings(|s| {
+        s.syncable.log_level = "warning".into();
+    });
+    snapshots.publish_activity(|a| {
+        a.rules = Arc::new(vec![
+            RuleEntry {
+                kind: "RULE-SET".into(),
+                payload: "reject".into(),
+                proxy: "REJECT".into(),
+            },
+            RuleEntry {
+                kind: "DOMAIN-SUFFIX".into(),
+                payload: "github.com".into(),
+                proxy: "Proxy".into(),
+            },
+        ]);
+        a.rule_providers = Arc::new(vec![
+            RuleProviderInfo {
+                name: "reject".into(),
+                behavior: "domain".into(),
+                vehicle_type: "HTTP".into(),
+                rule_count: 15_000,
+                updated_at: Some("2026-04-15T12:00:00Z".into()),
+            },
+            RuleProviderInfo {
+                name: "direct".into(),
+                behavior: "ipcidr".into(),
+                vehicle_type: "HTTP".into(),
+                rule_count: 3_200,
+                updated_at: Some("2026-04-15T11:30:00+08:00".into()),
+            },
+        ]);
+        a.rule_provider_batch = Some(RuleProviderBatchProgress {
+            completed: 1,
+            total: 2,
+        });
+        a.rule_provider_updates
+            .insert("reject".into(), RuleProviderUpdateState::Updating);
+        a.rule_provider_updates.insert(
+            "direct".into(),
+            RuleProviderUpdateState::Failed {
+                message: "HTTP 502 upstream error".into(),
+            },
+        );
+        let mut seeded_logs = VecDeque::from([
+            LogEntry {
+                level: LogLevel::Debug,
+                payload: "debug github noise".into(),
+                timestamp_unix_ms: 1_730_000_001_000,
+            },
+            LogEntry {
+                level: LogLevel::Info,
+                payload: "info github Bearer Secret999".into(),
+                timestamp_unix_ms: 1_730_000_002_000,
+            },
+            LogEntry {
+                level: LogLevel::Warning,
+                payload: "warn github Bearer Secret999".into(),
+                timestamp_unix_ms: 1_730_000_003_000,
+            },
+            LogEntry {
+                level: LogLevel::Error,
+                payload: "error github timeout".into(),
+                timestamp_unix_ms: 1_730_000_004_000,
+            },
+        ]);
+        for i in 0..20_u64 {
+            seeded_logs.push_back(LogEntry {
+                level: LogLevel::Warning,
+                payload: format!("warn github historical entry #{i}"),
+                timestamp_unix_ms: 1_730_000_004_100 + i,
+            });
+        }
+        a.logs = Arc::new(seeded_logs);
+    });
+
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore loads B14 activity state",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).activity().rule_providers.len() == 2
+                    && store.read(cx).settings().syncable.log_level == "warning"
+            })
+        },
+    );
+
+    use gpui_material::test::TestAppContextExt as _;
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window, shell_entity) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+
+    // 1. Navigate to Activity -> Rules: verify RULE-SET locate button + RuleProvidersSheet
+    //    highlighted row, relative updated_at, batch progress pill, and failure pill.
+    let mut located_sheet = None;
+    cx.update_window(window, |_, window, cx| {
+        shell_entity.update(cx, |s, cx| s.navigate(RouteId::Activity, window, cx));
+        let activity_view = shell_entity
+            .read(cx)
+            .active_activity_view()
+            .expect("ActivityView mounted");
+        activity_view.update(cx, |v, cx| {
+            v.switch_tab(ActivityTab::Rules, cx);
+            v.set_rules_target_filter(Some("REJECT".into()), cx);
+            v.set_rules_query("reject", window, cx);
+        });
+        let _ = window.draw(cx);
+        let sheet = activity_view
+            .update(cx, |v, cx| v.locate_rule_provider("reject", window, cx))
+            .expect("known RULE-SET provider must open RuleProvidersSheet");
+        assert_eq!(sheet.read(cx).highlighted_provider(), Some("reject"));
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"rule-provider-highlighted".into())
+                .is_some(),
+            "located rule provider row must render highlight marker"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &"rule-providers-batch-progress".into())
+                .is_some(),
+            "batch progress pill must render while rule_provider_batch is active"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &"rule-provider-error-1".into()).is_some(),
+            "failed rule provider row must render error pill"
+        );
+        located_sheet = Some(sheet);
+    })
+    .expect("rules locate + provider progress draw");
+    drop(located_sheet);
+
+    // 2. Switch to Logs: verify >= Warning threshold, scroll-away soft-pause + "N new logs" pill,
+    //    jump-to-top resume, and WYSIWYG filtered sanitized export.
+    let export_path = dir.path().join("b14-wysiwyg-logs.txt");
+    cx.update_window(window, |_, window, cx| {
+        let sheet_host = shell_entity.read(cx).sheet_host().clone();
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+        let activity_view = shell_entity
+            .read(cx)
+            .active_activity_view()
+            .expect("ActivityView mounted");
+        activity_view.update(cx, |v, cx| {
+            v.switch_tab(ActivityTab::Logs, cx);
+            v.set_log_level_filter(LogLevelFilter::Warning, cx);
+            v.set_logs_query("github", window, cx);
+        });
+        let _ = window.draw(cx);
+        assert_eq!(activity_view.read(cx).visible_logs(cx).len(), 22);
+
+        // Engage scroll-away auto soft-pause.
+        assert!(activity_view.update(cx, |v, cx| v.sync_logs_scroll_pause(64.0, cx)));
+        assert!(activity_view.read(cx).is_logs_paused());
+        assert!(activity_view.read(cx).is_logs_auto_paused());
+        let _ = window.draw(cx);
+    })
+    .expect("logs threshold + soft-pause draw");
+
+    // Push 1 matching Warning + 1 non-matching Debug while soft-paused.
+    snapshots.publish_activity(|a| {
+        let logs = Arc::make_mut(&mut a.logs);
+        logs.push_back(LogEntry {
+            level: LogLevel::Debug,
+            payload: "debug github ignored by warning filter".into(),
+            timestamp_unix_ms: 1_730_000_005_000,
+        });
+        logs.push_back(LogEntry {
+            level: LogLevel::Warning,
+            payload: "warn github fresh packet".into(),
+            timestamp_unix_ms: 1_730_000_006_000,
+        });
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives 2 new logs while soft-paused",
+        |cx| cx.read(|cx| store.read(cx).activity().logs.len() == 26),
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        let activity_view = shell_entity
+            .read(cx)
+            .active_activity_view()
+            .expect("ActivityView mounted");
+        assert_eq!(activity_view.read(cx).visible_logs(cx).len(), 22);
+        assert_eq!(activity_view.read(cx).pending_new_logs_count(cx), 1);
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"activity-logs-new-banner".into())
+                .is_some(),
+            "floating 'N new logs' pill must render when new matching logs arrive while paused"
+        );
+
+        // Click-to-top resume restores live tailing and hides the banner.
+        activity_view.update(cx, |v, cx| v.jump_logs_to_top_and_resume(cx));
+        assert!(!activity_view.read(cx).is_logs_paused());
+        assert_eq!(activity_view.read(cx).visible_logs(cx).len(), 23);
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &"activity-logs-new-banner".into())
+                .is_none(),
+            "floating banner must hide once resumed at top"
+        );
+
+        // Export WYSIWYG filtered logs.
+        activity_view.update(cx, |v, cx| {
+            v.export_logs_text_to(export_path.clone(), window, cx);
+        });
+    })
+    .expect("logs new-banner + resume + export draw");
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "WYSIWYG filtered log export written",
+        |_| export_path.exists(),
+    );
+    let exported = std::fs::read_to_string(&export_path).expect("read exported filtered logs");
+    assert_eq!(exported.lines().count(), 23);
+    assert!(exported.contains("[WARN] warn github Bearer <REDACTED>"));
+    assert!(exported.contains("[ERROR] error github timeout"));
+    assert!(exported.contains("[WARN] warn github fresh packet"));
+    assert!(!exported.contains("Secret999"));
+    assert!(!exported.contains("[DEBUG]"));
+    assert!(!exported.contains("[INFO]"));
+
+    // 3. Navigate away from Activity -> TelemetryKind::Logs lease refcount drops to 0!
+    //    Navigate back -> feature-local RulesSession / LogsSession preserve filter state cleanly.
+    cx.update_window(window, |_, window, cx| {
+        assert!(telemetry_hub.ref_count(TelemetryKind::Logs) >= 1);
+        shell_entity.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
+        let _ = window.draw(cx);
+    })
+    .expect("navigate away from Activity");
+    cx.run_until_parked();
+    assert_eq!(
+        telemetry_hub.ref_count(TelemetryKind::Logs),
+        0,
+        "leaving Activity must drop Logs TelemetryLease back to 0"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        shell_entity.update(cx, |s, cx| s.navigate(RouteId::Activity, window, cx));
+        let remounted = shell_entity
+            .read(cx)
+            .active_activity_view()
+            .expect("ActivityView remounted");
+        assert_eq!(remounted.read(cx).rules_target_filter(), Some("REJECT"));
+        assert_eq!(remounted.read(cx).rules_query(), "reject");
+        assert_eq!(
+            remounted.read(cx).log_level_filter(),
+            LogLevelFilter::Warning
+        );
+        assert_eq!(remounted.read(cx).logs_query(), "github");
+        assert!(!remounted.read(cx).is_logs_paused());
+        let _ = window.draw(cx);
+        window.remove_window();
+    })
+    .expect("remounted Activity preserves feature-local filter state");
+    cx.run_until_parked();
+
+    verve_app::i18n::apply_locale("zh-CN");
     rt.block_on(async {
         handle.shutdown().await.unwrap();
     });

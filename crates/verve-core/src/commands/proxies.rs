@@ -3,11 +3,36 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use verve_kernel::{ProviderKind, ProxyProviderInfo, ProxyTopology};
 
 use crate::commands::{AppCommand, BatchDelayResults, CommandBus};
 use crate::error::CoreError;
+
+/// Summary returned by [`CommandBus::update_all_providers`] after updating all external providers
+/// of a [`ProviderKind`] with bounded concurrency.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProviderBatchUpdateReport {
+    /// Number of providers that refreshed successfully.
+    pub updated: usize,
+    /// `(provider_name, error_message)` pairs for providers that failed to refresh.
+    pub failed: Vec<(String, String)>,
+}
+
+impl ProviderBatchUpdateReport {
+    /// Total number of providers attempted in this batch.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.updated + self.failed.len()
+    }
+
+    /// Returns `true` when every attempted provider succeeded.
+    #[must_use]
+    pub fn all_succeeded(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
 
 /// Proxy selection, delay probing, and provider commands processed by [`crate::AppCoordinator`].
 #[derive(Debug)]
@@ -73,12 +98,12 @@ pub enum ProxyCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
-    /// Updates all external providers of `kind` and refreshes their snapshot slice.
+    /// Updates all external providers of `kind` with bounded concurrency and refreshes their snapshot slice.
     UpdateAllProviders {
         /// Whether to update all proxy providers or all rule providers.
         kind: ProviderKind,
-        /// Optional reply channel receiving completion status.
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+        /// Optional reply channel receiving the structured [`ProviderBatchUpdateReport`].
+        reply: Option<oneshot::Sender<Result<ProviderBatchUpdateReport, CoreError>>>,
     },
     /// Fetches external proxy providers from the kernel and updates `ProxiesSlice::providers`.
     RefreshProxyProviders {
@@ -200,8 +225,11 @@ impl CommandBus {
         .await
     }
 
-    /// Updates all external providers of `kind` and refreshes their snapshot slice.
-    pub async fn update_all_providers(&self, kind: ProviderKind) -> Result<(), CoreError> {
+    /// Updates all external providers of `kind` with bounded concurrency and refreshes their snapshot slice.
+    pub async fn update_all_providers(
+        &self,
+        kind: ProviderKind,
+    ) -> Result<ProviderBatchUpdateReport, CoreError> {
         self.call(|reply| {
             AppCommand::Proxy(ProxyCommand::UpdateAllProviders {
                 kind,

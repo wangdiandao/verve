@@ -204,12 +204,12 @@ crates/verve-app/src/
    - `telemetry: Arc<TelemetrySlice>` (live up/down throughput, history ring buffer, memory usage)
    - `proxies: Arc<ProxiesSlice>` (proxy groups, node delays, Proxy Providers)
    - `profiles: Arc<ProfilesSlice>` (profiles list, refresh states, global override metadata)
-   - `activity: Arc<ActivitySlice>` (filtered/sorted connection slice, rules, Rule Providers, log ring buffer)
+   - `activity: Arc<ActivitySlice>` (filtered/sorted connection slice, rules, Rule Providers + live per-provider/batch update progress, log ring buffer)
    - `settings: Arc<SettingsSlice>` (`SyncableConfig` + `LocalMachineConfig` projection)
 
    High-frequency pushes (`telemetry`, `activity`) repaint only views subscribed to those slices.
 
-2. **Private local state**: Every `TextFieldState`, dropdown, search query, expand/collapse map, editor state, and form draft lives privately inside its owning feature `Entity`, automatically cleaned up when unmounted.
+2. **Private local state**: Every `TextFieldState`, dropdown, search query, expand/collapse map, editor state, and form draft lives privately inside its owning feature `Entity`, automatically cleaned up when unmounted. When lightweight filter preferences should survive route switches (for example Activity Rules and Logs filters), each feature owns a private pure-data GPUI `Global` inside its own module—never a shared shell `UiSessionState`, and never holding an `Entity` or `TelemetryLease` so stream leases still drop to zero on unmount.
 3. **Hosted overlays (no `ActiveModal` enum)**: `AppShell` exposes two generic slots—`SideSheetHost` (details, forms, code editor) and `ConfirmDialogHost` (destructive confirmations). Features submit self-contained views via `ShellHandle::open_sheet(...)` without modifying any central enum.
 4. **RAII `TelemetryLease`**: Mounting a live view acquires a lease for its stream (`Traffic`, `Memory`, `Connections`, `Logs`); unmounting or closing the main window drops the lease and immediately stops the background WebSocket stream when refcount reaches zero.
 

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use tokio::sync::oneshot;
-use verve_kernel::RuleSnapshot;
+use verve_kernel::{LogLevel, RuleSnapshot};
 
 use crate::commands::{AppCommand, CommandBus};
 use crate::error::CoreError;
@@ -34,10 +34,15 @@ pub enum ActivityCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
-    /// Atomically exports the in-memory `ActivitySlice::logs` buffer as plain text to `output_path`.
+    /// Atomically exports sanitized entries from the in-memory `ActivitySlice::logs` buffer
+    /// as plain text to `output_path`, optionally filtered by minimum severity level and query.
     ExportLogsText {
         /// Destination `.txt` file path.
         output_path: PathBuf,
+        /// Optional minimum severity threshold (`>= min_level`).
+        min_level: Option<LogLevel>,
+        /// Optional case-insensitive substring query against log payloads.
+        query: Option<String>,
         /// Optional reply channel receiving the number of exported log lines.
         reply: Option<oneshot::Sender<Result<usize, CoreError>>>,
     },
@@ -87,9 +92,23 @@ impl CommandBus {
         &self,
         output_path: impl Into<PathBuf>,
     ) -> Result<usize, CoreError> {
+        self.export_logs_text_filtered(output_path, None, None)
+            .await
+    }
+
+    /// Atomically exports sanitized in-memory kernel logs matching optional `min_level` (`>=`)
+    /// and case-insensitive substring `query` as plain text (`[HH:MM:SS.mmm] [LEVEL] payload`).
+    pub async fn export_logs_text_filtered(
+        &self,
+        output_path: impl Into<PathBuf>,
+        min_level: Option<LogLevel>,
+        query: Option<String>,
+    ) -> Result<usize, CoreError> {
         self.call(|reply| {
             AppCommand::Activity(ActivityCommand::ExportLogsText {
                 output_path: output_path.into(),
+                min_level,
+                query,
                 reply: Some(reply),
             })
         })

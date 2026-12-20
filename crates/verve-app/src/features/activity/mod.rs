@@ -642,7 +642,7 @@ impl ActivityView {
 
     /// Updates the Rules target-policy filter (`None` shows all rules).
     pub fn set_rules_target_filter(&mut self, target: Option<String>, cx: &mut Context<Self>) {
-        if self.rules_state.set_target_filter(target) {
+        if self.rules_state.set_target_filter(target, cx) {
             cx.notify();
         }
     }
@@ -716,6 +716,34 @@ impl ActivityView {
         )
     }
 
+    /// Opens the `460px` [`RuleProvidersSheet`] highlighting `provider_name` when present.
+    pub fn locate_rule_provider(
+        &self,
+        provider_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<RuleProvidersSheet>> {
+        let trimmed = provider_name.trim();
+        let exists = self
+            .store
+            .read(cx)
+            .activity()
+            .rule_providers
+            .iter()
+            .any(|p| p.name == trimmed);
+        if !exists {
+            return None;
+        }
+        Some(rules::open_rule_providers_sheet_focused(
+            self.store.clone(),
+            self.commands.clone(),
+            &self.shell,
+            Some(trimmed.to_owned()),
+            window,
+            cx,
+        ))
+    }
+
     // -------------------------------------------------------------------------
     // Logs tab controls
     // -------------------------------------------------------------------------
@@ -744,7 +772,7 @@ impl ActivityView {
     /// Updates the [`LogLevelFilter`] on the Logs tab.
     pub fn set_log_level_filter(&mut self, filter: LogLevelFilter, cx: &mut Context<Self>) {
         if self.logs_state.level_filter() != filter {
-            self.logs_state.set_level_filter(filter);
+            self.logs_state.set_level_filter(filter, cx);
             cx.notify();
         }
     }
@@ -752,6 +780,35 @@ impl ActivityView {
     /// Returns `true` when the live log stream display is currently paused.
     pub fn is_logs_paused(&self) -> bool {
         self.logs_state.is_paused()
+    }
+
+    /// Returns `true` when the live log stream display is auto soft-paused due to scrolling down.
+    pub fn is_logs_auto_paused(&self) -> bool {
+        self.logs_state.is_auto_paused()
+    }
+
+    /// Returns how many new matching log lines have arrived since the log stream was paused.
+    pub fn pending_new_logs_count(&self, cx: &App) -> usize {
+        self.logs_state
+            .pending_new_count(&self.store.read(cx).activity().logs)
+    }
+
+    /// Scrolls the log stream back to the newest top row and resumes live tailing.
+    pub fn jump_logs_to_top_and_resume(&mut self, cx: &mut Context<Self>) {
+        self.logs_state.jump_to_top_and_resume();
+        cx.notify();
+    }
+
+    /// Synchronizes auto soft-pause against an explicit vertical scroll-top offset in pixels.
+    pub fn sync_logs_scroll_pause(&mut self, scroll_top_px: f32, cx: &mut Context<Self>) -> bool {
+        let live = self.store.read(cx).activity().logs.clone();
+        let changed = self
+            .logs_state
+            .set_scroll_top_and_sync(scroll_top_px, &live);
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     /// Toggles the Logs pause freeze, snapshotting current entries in O(1) via `Arc::clone`.
@@ -768,9 +825,13 @@ impl ActivityView {
         cx.notify();
     }
 
-    /// Exports in-memory kernel logs to a timestamped `.txt` file inside the managed logs directory.
+    /// Exports filtered & sanitized in-memory kernel logs (WYSIWYG) to a timestamped `.txt` file
+    /// inside the managed logs directory.
     pub fn export_logs_text(&self, window: &mut Window, cx: &mut Context<Self>) {
         let commands = self.commands.clone();
+        let min_level = self.logs_state.level_filter().min_level();
+        let query = (!self.logs_state.query().trim().is_empty())
+            .then(|| self.logs_state.query().trim().to_owned());
         window
             .spawn(cx, async move |cx| {
                 let result = async {
@@ -779,7 +840,9 @@ impl ActivityView {
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
                     let dest = dirs.logs_dir.join(format!("verve-logs-{ts}.txt"));
-                    let count = commands.export_logs_text(dest.clone()).await?;
+                    let count = commands
+                        .export_logs_text_filtered(dest.clone(), min_level, query)
+                        .await?;
                     Ok::<(usize, PathBuf), verve_core::CoreError>((count, dest))
                 }
                 .await;
@@ -804,7 +867,8 @@ impl ActivityView {
             .detach();
     }
 
-    /// Exports in-memory kernel logs to an explicit destination file path and emits a toast.
+    /// Exports filtered & sanitized in-memory kernel logs (WYSIWYG) to an explicit destination file
+    /// path and emits a toast.
     pub fn export_logs_text_to(
         &self,
         dest_path: PathBuf,
@@ -812,9 +876,14 @@ impl ActivityView {
         cx: &mut Context<Self>,
     ) {
         let commands = self.commands.clone();
+        let min_level = self.logs_state.level_filter().min_level();
+        let query = (!self.logs_state.query().trim().is_empty())
+            .then(|| self.logs_state.query().trim().to_owned());
         window
             .spawn(cx, async move |cx| {
-                let result = commands.export_logs_text(dest_path.clone()).await;
+                let result = commands
+                    .export_logs_text_filtered(dest_path.clone(), min_level, query)
+                    .await;
                 let _ = cx.update(|_, _| match result {
                     Ok(count) => {
                         let path_display = dest_path.display().to_string();

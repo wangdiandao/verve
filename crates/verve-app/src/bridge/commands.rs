@@ -803,10 +803,10 @@ impl CommandDispatcher {
         });
     }
 
-    /// Updates all external providers of `kind` and refreshes their snapshot slice.
+    /// Updates all external providers of `kind` with bounded concurrency and refreshes their snapshot slice.
     pub fn update_all_providers(&self, kind: ProviderKind) {
         let bus = self.bus.clone();
-        self.spawn_unit("update_all_providers", async move {
+        self.spawn_result("update_all_providers", async move {
             bus.update_all_providers(kind).await
         });
     }
@@ -1348,10 +1348,25 @@ impl CommandDispatcher {
         &self,
         output_path: impl Into<PathBuf>,
     ) -> Result<usize, CoreError> {
+        self.export_logs_text_filtered(output_path, None, None)
+            .await
+    }
+
+    /// Atomically exports sanitized in-memory kernel logs filtered by optional `min_level` (`>=`)
+    /// and case-insensitive substring `query`.
+    pub async fn export_logs_text_filtered(
+        &self,
+        output_path: impl Into<PathBuf>,
+        min_level: Option<verve_core::kernel::LogLevel>,
+        query: Option<String>,
+    ) -> Result<usize, CoreError> {
         let bus = self.bus.clone();
         let output_path = output_path.into();
-        self.call_on_tokio(async move { bus.export_logs_text(output_path).await })
-            .await
+        self.call_on_tokio(async move {
+            bus.export_logs_text_filtered(output_path, min_level, query)
+                .await
+        })
+        .await
     }
 
     /// Validates, persists, and applies opt-in Mihomo external TCP controller settings.

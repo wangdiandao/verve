@@ -5,11 +5,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, App, AppContext, ClipboardItem, Context, Entity, Global, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
+    uniform_list,
 };
 use gpui_material::theme::ColorRole;
 use gpui_material::{
@@ -18,14 +20,16 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProviderKind, ProxyGroup, RuleEntry, RuleProviderInfo};
-use verve_core::{CoreError, DomainKind, Revision};
+use verve_core::{CoreError, DomainKind, Revision, RuleProviderUpdateState};
 use verve_ui_kit::{
-    DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, SegmentedGroup, SegmentedRow,
-    SheetBody, ThemeTokens, TonalPill, TonalPillTone, ToolbarScrollState, mono_font_family,
+    DockDivider, EmptyCanvas, FloatingActionDock, MorphLoader, RelativeTimeLabels, SegmentedGroup,
+    SegmentedRow, SheetBody, ThemeTokens, TonalPill, TonalPillTone, ToolbarScrollState,
+    format_relative_time, format_unix_datetime, mono_font_family, parse_rfc3339_unix_secs,
     theme_tokens,
 };
 
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
+use crate::i18n::{AppLocale, current_locale};
 use crate::shell::nav::symbol_icon;
 use crate::shell::{ShellHandle, SideSheetSpec};
 
@@ -175,6 +179,19 @@ struct RulesFilterCache {
 
 type RuleTargetBuckets = Arc<Vec<(String, usize)>>;
 
+/// Private pure-data session state for the Rules tab.
+///
+/// Stored as a module-local GPUI [`Global`] so filter preferences survive route switches without
+/// retaining any `Entity` or `TelemetryLease` across unmounts.
+#[derive(Debug, Clone, Default)]
+struct RulesSession {
+    search_query: String,
+    search_open: bool,
+    target_filter: Option<String>,
+}
+
+impl Global for RulesSession {}
+
 /// Scoped UI state owned by [`ActivityView`] for the Rules tab.
 pub(crate) struct RulesTabState {
     search_state: Option<Entity<TextFieldState>>,
@@ -186,25 +203,36 @@ pub(crate) struct RulesTabState {
     cache_rebuilds: usize,
     target_buckets_cache: Option<(Revision, RuleTargetBuckets)>,
     jumpable_groups_cache: Option<(Revision, Arc<HashSet<String>>)>,
+    known_providers_cache: Option<(Revision, Arc<HashSet<String>>)>,
     list_scroll: UniformListScrollHandle,
     dock_scroll_state: Entity<ToolbarScrollState>,
 }
 
 impl RulesTabState {
     pub(crate) fn new(cx: &mut Context<ActivityView>) -> Self {
+        let session = cx.try_global::<RulesSession>().cloned().unwrap_or_default();
         Self {
             search_state: None,
             _search_sub: None,
-            search_query: String::new(),
-            search_open: false,
-            target_filter: None,
+            search_query: session.search_query,
+            search_open: session.search_open,
+            target_filter: session.target_filter,
             cache: None,
             cache_rebuilds: 0,
             target_buckets_cache: None,
             jumpable_groups_cache: None,
+            known_providers_cache: None,
             list_scroll: UniformListScrollHandle::new(),
             dock_scroll_state: cx.new(|_| ToolbarScrollState::new()),
         }
+    }
+
+    fn persist_session(&self, cx: &mut App) {
+        cx.set_global(RulesSession {
+            search_query: self.search_query.clone(),
+            search_open: self.search_open,
+            target_filter: self.target_filter.clone(),
+        });
     }
 
     pub(crate) fn is_search_open(&self) -> bool {
@@ -213,6 +241,7 @@ impl RulesTabState {
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<ActivityView>) {
         self.search_open = true;
+        self.persist_session(cx);
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
             editor.focus(window, cx);
@@ -224,10 +253,34 @@ impl RulesTabState {
             self.search_open = false;
             if !self.search_query.is_empty() {
                 self.set_query("", window, cx);
+            } else {
+                self.persist_session(cx);
             }
         } else {
             self.open_search(window, cx);
         }
+    }
+
+    /// Returns cached known rule provider names keyed by `rules_rev` for O(1) `RULE-SET` lookups.
+    pub(crate) fn cached_known_providers(
+        &mut self,
+        providers: &[RuleProviderInfo],
+        rules_rev: Revision,
+    ) -> Arc<HashSet<String>> {
+        if let Some((rev, set)) = &self.known_providers_cache
+            && *rev == rules_rev
+        {
+            return Arc::clone(set);
+        }
+        let set: Arc<HashSet<String>> = Arc::new(
+            providers
+                .iter()
+                .map(|p| p.name.trim().to_owned())
+                .filter(|n| !n.is_empty())
+                .collect(),
+        );
+        self.known_providers_cache = Some((rules_rev, Arc::clone(&set)));
+        set
     }
 
     /// Returns cached target-policy filter buckets keyed by `rules_rev`, avoiding O(R) full-table
@@ -277,12 +330,13 @@ impl RulesTabState {
         self.target_filter.as_deref()
     }
 
-    pub(crate) fn set_target_filter(&mut self, target: Option<String>) -> bool {
+    pub(crate) fn set_target_filter(&mut self, target: Option<String>, cx: &mut App) -> bool {
         let normalized = target
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty());
         if self.target_filter != normalized {
             self.target_filter = normalized;
+            self.persist_session(cx);
             true
         } else {
             false
@@ -352,6 +406,7 @@ impl RulesTabState {
             self.search_open = true;
         }
         self.search_query = next.clone();
+        self.persist_session(cx);
         let state = self.ensure_search_state(window, cx);
         state.update(cx, |editor, cx| {
             editor.set_value(next, window, cx);
@@ -389,6 +444,7 @@ impl RulesTabState {
                 let next = state.read(cx).value().to_string();
                 if this.rules_state.search_query != next {
                     this.rules_state.search_query = next;
+                    this.rules_state.persist_session(cx);
                     cx.notify();
                 }
             }
@@ -399,6 +455,25 @@ impl RulesTabState {
     }
 }
 
+/// Opens the scoped [`RuleProvidersSheet`] (`460px`) in `shell`, optionally highlighting `highlight`.
+pub(crate) fn open_rule_providers_sheet_focused(
+    store: Entity<UiStore>,
+    commands: CommandDispatcher,
+    shell: &ShellHandle,
+    highlight: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<RuleProvidersSheet> {
+    let title = rust_i18n::t!("activity.rules.providers_title").into_owned();
+    let sheet = cx.new(|cx| RuleProvidersSheet::new_with_highlight(store, commands, highlight, cx));
+    shell.open_sheet(
+        SideSheetSpec::new(title, sheet.clone().into()).width(px(RULE_PROVIDERS_SHEET_WIDTH_PX)),
+        window,
+        cx,
+    );
+    sheet
+}
+
 /// Opens the scoped [`RuleProvidersSheet`] (`460px`) in `shell`.
 pub(crate) fn open_rule_providers_sheet(
     store: Entity<UiStore>,
@@ -407,14 +482,7 @@ pub(crate) fn open_rule_providers_sheet(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<RuleProvidersSheet> {
-    let title = rust_i18n::t!("activity.rules.providers_title").into_owned();
-    let sheet = cx.new(|cx| RuleProvidersSheet::new(store, commands, cx));
-    shell.open_sheet(
-        SideSheetSpec::new(title, sheet.clone().into()).width(px(RULE_PROVIDERS_SHEET_WIDTH_PX)),
-        window,
-        cx,
-    );
-    sheet
+    open_rule_providers_sheet_focused(store, commands, shell, None, window, cx)
 }
 
 /// Renders the Rules tab body (target-policy chips + count pill + borderless `24px` tonal
@@ -439,6 +507,9 @@ pub(crate) fn render_rules_tab(
     let jumpable_groups = view
         .rules_state
         .cached_jumpable_groups(&proxies.groups, proxies.revision);
+    let known_providers = view
+        .rules_state
+        .cached_known_providers(&activity.rule_providers, activity.rules_rev);
     let total_count = activity.rules.len();
     let provider_count = activity.rule_providers.len();
     let active_target = view.rules_state.target_filter().map(str::to_owned);
@@ -614,7 +685,9 @@ pub(crate) fn render_rules_tab(
         let row_mono = mono_font;
         let row_commands = view.commands.clone();
         let row_shell = view.shell.clone();
+        let row_store = view.store.clone();
         let row_groups = jumpable_groups;
+        let row_providers = known_providers;
         let copy_tooltip: SharedString = rust_i18n::t!("activity.rules.copy_tooltip")
             .into_owned()
             .into();
@@ -635,8 +708,10 @@ pub(crate) fn render_rules_tab(
                                 src_idx,
                                 &rules,
                                 &row_groups,
+                                &row_providers,
                                 &row_tokens,
                                 &row_mono,
+                                &row_store,
                                 &row_commands,
                                 &row_shell,
                                 &copy_tooltip,
@@ -764,8 +839,10 @@ fn render_rule_row(
     src_idx: usize,
     rules: &Arc<Vec<RuleEntry>>,
     jumpable_groups: &Arc<HashSet<String>>,
+    known_providers: &Arc<HashSet<String>>,
     tokens: &ThemeTokens,
     mono_font: &SharedString,
+    store: &Entity<UiStore>,
     commands: &CommandDispatcher,
     shell: &ShellHandle,
     copy_tooltip: &SharedString,
@@ -773,6 +850,36 @@ fn render_rule_row(
     let rule = &rules[src_idx];
     let rule_num = src_idx + 1;
     let target_group = rule.proxy.trim();
+    let payload_trimmed = rule.payload.trim();
+    let locate_provider_btn = (rule.kind.trim().eq_ignore_ascii_case("RULE-SET")
+        && known_providers.contains(payload_trimmed))
+    .then(|| {
+        let locate_store = store.clone();
+        let locate_cmd = commands.clone();
+        let locate_shell = shell.clone();
+        let provider_name = payload_trimmed.to_owned();
+        render_row_icon_button(
+            format!("activity-rule-locate-provider-{ix}"),
+            format!("activity-rule-locate-provider-{ix}-tip"),
+            rust_i18n::t!(
+                "activity.rules.locate_provider_tooltip",
+                name = payload_trimmed
+            )
+            .into_owned(),
+            Symbol::MY_LOCATION,
+            false,
+            move |window, cx| {
+                open_rule_providers_sheet_focused(
+                    locate_store.clone(),
+                    locate_cmd.clone(),
+                    &locate_shell,
+                    Some(provider_name.clone()),
+                    window,
+                    cx,
+                );
+            },
+        )
+    });
     let jump_btn = jumpable_groups.contains(target_group).then(|| {
         let jump_shell = shell.clone();
         let group_name = target_group.to_owned();
@@ -870,6 +977,7 @@ fn render_rule_row(
                         .items_center()
                         .gap(px(2.0))
                         .on_click(|_, _, cx| cx.stop_propagation())
+                        .when_some(locate_provider_btn, |el, btn| el.child(btn))
                         .when_some(jump_btn, |el, btn| el.child(btn))
                         .child(copy_btn),
                 ),
@@ -886,6 +994,7 @@ pub struct RuleProvidersSheet {
     scroll: ScrollHandle,
     updating_all: bool,
     updating_providers: HashSet<String>,
+    highlighted_provider: Option<String>,
     _store_sub: Subscription,
 }
 
@@ -896,6 +1005,16 @@ impl RuleProvidersSheet {
         commands: CommandDispatcher,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_highlight(store, commands, None, cx)
+    }
+
+    /// Creates a new [`RuleProvidersSheet`] optionally highlighting `highlighted_provider`.
+    pub fn new_with_highlight(
+        store: Entity<UiStore>,
+        commands: CommandDispatcher,
+        highlighted_provider: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(
                 ev.0,
@@ -904,14 +1023,23 @@ impl RuleProvidersSheet {
                 cx.notify();
             }
         });
+        let highlighted_provider = highlighted_provider
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
         Self {
             store,
             commands,
             scroll: ScrollHandle::new(),
             updating_all: false,
             updating_providers: HashSet::new(),
+            highlighted_provider,
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns the rule provider name currently highlighted in this sheet, if any.
+    pub fn highlighted_provider(&self) -> Option<&str> {
+        self.highlighted_provider.as_deref()
     }
 
     /// Dispatches an update for all external rule providers and emits an info toast.
@@ -941,7 +1069,26 @@ impl RuleProvidersSheet {
             .spawn(async move { bus.update_all_providers(ProviderKind::Rule).await });
         cx.spawn(async move |this, cx| {
             match join.await {
-                Ok(Ok(())) => {}
+                Ok(Ok(report)) => {
+                    if report.failed.is_empty() {
+                        commands.notify_info(
+                            rust_i18n::t!(
+                                "activity.rules.providers_updated_all_toast",
+                                updated = report.updated
+                            )
+                            .into_owned(),
+                        );
+                    } else {
+                        commands.notify_error(
+                            rust_i18n::t!(
+                                "activity.rules.providers_updated_partial_toast",
+                                updated = report.updated,
+                                failed = report.failed.len()
+                            )
+                            .into_owned(),
+                        );
+                    }
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(
                         command = "update_all_providers",
@@ -1017,16 +1164,30 @@ impl RuleProvidersSheet {
         .detach();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_provider_row(
         &self,
         idx: usize,
         provider: &RuleProviderInfo,
+        update_state: Option<&RuleProviderUpdateState>,
+        batch_active: bool,
+        now_unix_secs: i64,
         kernel_running: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> SegmentedRow {
         let name = provider.name.clone();
-        let is_updating = self.updating_all || self.updating_providers.contains(&name);
+        let is_highlighted = self
+            .highlighted_provider
+            .as_deref()
+            .is_some_and(|target| target == name);
+        let is_updating = matches!(update_state, Some(RuleProviderUpdateState::Updating))
+            || self.updating_providers.contains(&name)
+            || (self.updating_all && !batch_active && update_state.is_none());
+        let failed_message = match update_state {
+            Some(RuleProviderUpdateState::Failed { message }) => Some(message.as_str()),
+            _ => None,
+        };
         let update_tooltip = rust_i18n::t!(
             "activity.rules.providers_update_tooltip",
             name = name.as_str()
@@ -1073,6 +1234,21 @@ impl RuleProvidersSheet {
             .into_any_element()
         };
 
+        let mut name_wrap = div().flex_1().min_w_0().child(
+            Text::title_small(name)
+                .emphasized(true)
+                .color(ColorRole::OnSurface),
+        );
+        if is_highlighted {
+            let marker = div().id("rule-provider-highlighted").child(name_wrap);
+            #[cfg(any(test, feature = "test-support"))]
+            let marker = {
+                use gpui_base::TestSupportExt as _;
+                marker.test_support()
+            };
+            name_wrap = div().flex_1().min_w_0().child(marker);
+        }
+
         let top_row = div()
             .w_full()
             .flex()
@@ -1080,16 +1256,10 @@ impl RuleProvidersSheet {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .child(
-                div().flex_1().min_w_0().child(
-                    Text::title_small(name)
-                        .emphasized(true)
-                        .color(ColorRole::OnSurface),
-                ),
-            )
+            .child(name_wrap)
             .child(trailing_control);
 
-        let pills_row = div()
+        let mut pills_row = div()
             .w_full()
             .flex()
             .flex_row()
@@ -1108,16 +1278,66 @@ impl RuleProvidersSheet {
                 )
                 .tone(TonalPillTone::Neutral),
             );
+        if let Some(error_msg) = failed_message {
+            let err_pill = div()
+                .id(SharedString::from(format!("rule-provider-error-{idx}")))
+                .child(
+                    TonalPill::new(
+                        rust_i18n::t!("activity.rules.providers_failed_badge").into_owned(),
+                    )
+                    .tone(TonalPillTone::Error),
+                );
+            #[cfg(any(test, feature = "test-support"))]
+            let err_pill = {
+                use gpui_base::TestSupportExt as _;
+                err_pill.test_support()
+            };
+            pills_row = pills_row.child(Tooltip::plain(
+                SharedString::from(format!("rule-provider-error-{idx}-tip")),
+                err_pill,
+                error_msg.to_owned(),
+            ));
+        }
 
-        let updated_at = provider
+        let updated_at_el: Option<AnyElement> = provider
             .updated_at
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|ts| rust_i18n::t!("activity.rules.providers_updated_at", time = ts).into_owned());
+            .map(|raw| {
+                if let Some(unix_secs) = parse_rfc3339_unix_secs(raw) {
+                    let labels = match current_locale() {
+                        AppLocale::ZhCn => RelativeTimeLabels::ZH,
+                        AppLocale::EnUs => RelativeTimeLabels::EN,
+                    };
+                    let relative = format_relative_time(unix_secs, now_unix_secs, labels);
+                    let display = rust_i18n::t!(
+                        "activity.rules.providers_updated_at",
+                        time = relative.as_str()
+                    )
+                    .into_owned();
+                    let full_time = format_unix_datetime(unix_secs);
+                    Tooltip::plain(
+                        SharedString::from(format!("rule-provider-updated-{idx}-tip")),
+                        div()
+                            .id(SharedString::from(format!("rule-provider-updated-{idx}")))
+                            .child(Text::label_medium(display).color(ColorRole::OnSurfaceVariant)),
+                        full_time,
+                    )
+                    .into_any_element()
+                } else {
+                    Text::label_medium(
+                        rust_i18n::t!("activity.rules.providers_updated_at", time = raw)
+                            .into_owned(),
+                    )
+                    .color(ColorRole::OnSurfaceVariant)
+                    .into_any_element()
+                }
+            });
 
         SegmentedRow::new()
             .id(SharedString::from(format!("rule-provider-card-{idx}")))
+            .selected(is_highlighted)
             .padding_x(px(18.0))
             .padding_y(px(14.0))
             .child(
@@ -1128,9 +1348,7 @@ impl RuleProvidersSheet {
                     .gap(px(8.0))
                     .child(top_row)
                     .child(pills_row)
-                    .when_some(updated_at, |col, ts| {
-                        col.child(Text::label_medium(ts).color(ColorRole::OnSurfaceVariant))
-                    }),
+                    .when_some(updated_at_el, |col, el| col.child(el)),
             )
     }
 }
@@ -1138,9 +1356,16 @@ impl RuleProvidersSheet {
 impl Render for RuleProvidersSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let store = self.store.read(cx);
-        let kernel_running = store.runtime().kernel_running;
-        let providers = store.activity().rule_providers.clone();
+        let (kernel_running, activity) = {
+            let store = self.store.read(cx);
+            (store.runtime().kernel_running, store.activity().clone())
+        };
+        let providers = &activity.rule_providers;
+        let batch_progress = activity.rule_provider_batch;
+        let is_updating_all = self.updating_all || batch_progress.is_some();
+        let now_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
 
         let weak_all = cx.weak_entity();
         let update_all_btn = Button::new(
@@ -1149,7 +1374,7 @@ impl Render for RuleProvidersSheet {
         )
         .size(ControlSize::Small)
         .variant(ButtonVariant::FilledTonal)
-        .leading_icon(if self.updating_all {
+        .leading_icon(if is_updating_all {
             MorphLoader::new(
                 "rule-providers-updating-all-loader",
                 rust_i18n::t!("activity.rules.providers_update_all").into_owned(),
@@ -1160,12 +1385,45 @@ impl Render for RuleProvidersSheet {
         } else {
             symbol_icon(Symbol::REFRESH).into_any_element()
         })
-        .disabled(providers.is_empty() || !kernel_running || self.updating_all)
+        .disabled(providers.is_empty() || !kernel_running || is_updating_all)
         .on_activate(move |_, cx| {
             let _ = weak_all.update(cx, |this, cx| {
                 this.trigger_update_all(cx);
             });
         });
+
+        let mut header_left = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                TonalPill::new(
+                    rust_i18n::t!("activity.rules.providers_count", count = providers.len())
+                        .into_owned(),
+                )
+                .tone(TonalPillTone::Secondary),
+            );
+        if let Some(progress) = batch_progress {
+            let progress_pill = div().id("rule-providers-batch-progress").child(
+                TonalPill::new(
+                    rust_i18n::t!(
+                        "activity.rules.providers_progress",
+                        completed = progress.completed,
+                        total = progress.total
+                    )
+                    .into_owned(),
+                )
+                .tone(TonalPillTone::Primary),
+            );
+            #[cfg(any(test, feature = "test-support"))]
+            let progress_pill = {
+                use gpui_base::TestSupportExt as _;
+                progress_pill.test_support()
+            };
+            header_left = header_left.child(progress_pill);
+        }
 
         let header = div()
             .w_full()
@@ -1174,13 +1432,7 @@ impl Render for RuleProvidersSheet {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                TonalPill::new(
-                    rust_i18n::t!("activity.rules.providers_count", count = providers.len())
-                        .into_owned(),
-                )
-                .tone(TonalPillTone::Secondary),
-            )
+            .child(header_left)
             .child(update_all_btn);
 
         let mut body = SheetBody::new();
@@ -1193,8 +1445,16 @@ impl Render for RuleProvidersSheet {
         } else {
             let mut group = SegmentedGroup::new();
             for (idx, provider) in providers.iter().enumerate() {
-                group =
-                    group.row(self.render_provider_row(idx, provider, kernel_running, &tokens, cx));
+                group = group.row(self.render_provider_row(
+                    idx,
+                    provider,
+                    activity.rule_provider_updates.get(&provider.name),
+                    batch_progress.is_some(),
+                    now_unix_secs,
+                    kernel_running,
+                    &tokens,
+                    cx,
+                ));
             }
             body = body.child(group);
         }
