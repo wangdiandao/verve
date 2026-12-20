@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::CompileDiagnostic;
 
 const QUICKJS_MAX_STACK_SIZE: usize = 1024 * 1024;
+const MAX_CONSOLE_GROUP_DEPTH: usize = 16;
+const MAX_CONSOLE_TIMERS: usize = 128;
 
 /// Maximum total UTF-8 bytes captured across all `console.*` log lines in a single script run.
 pub const MAX_SCRIPT_LOG_TOTAL_BYTES: usize = 256 * 1024;
@@ -64,36 +68,21 @@ const SANDBOX_PRELUDE_JS: &str = r#"
     return out;
   }
 
-  function sanitizeTree(val, seen) {
-    if (typeof val === 'string') return sanitizeLoneSurrogates(val);
-    if (val === null || typeof val !== 'object') return val;
-    if (seen.has(val)) return val;
-    seen.add(val);
-    if (Array.isArray(val)) {
-      var arr = new Array(val.length);
-      for (var i = 0; i < val.length; i++) {
-        arr[i] = sanitizeTree(val[i], seen);
-      }
-      return arr;
-    }
-    var out = {};
-    var keys = Object.keys(val);
-    for (var k = 0; k < keys.length; k++) {
-      var rawKey = keys[k];
-      var safeKey = sanitizeLoneSurrogates(rawKey);
-      out[safeKey] = sanitizeTree(val[rawKey], seen);
-    }
-    return out;
-  }
-
   global.__verve_is_plain_object = function(v) {
     return v !== null && typeof v === 'object' && Object.prototype.toString.call(v) === '[object Object]';
   };
 
-  global.__verve_stringify_safe = function(v) {
-    var sanitized = sanitizeTree(v, new WeakSet());
-    return JSON.stringify(sanitized);
+  global.__verve_to_bool = function(v) {
+    return Boolean(v);
   };
+
+  // CommonJS-style export container for community scripts (`module.exports = fn` / `exports.main = fn`).
+  if (typeof global.module === 'undefined') {
+    global.module = { exports: {} };
+  }
+  if (typeof global.exports === 'undefined') {
+    global.exports = global.module.exports;
+  }
 
   global.__verve_format_arg = function(v, maxLen) {
     var text;
@@ -137,6 +126,94 @@ const SANDBOX_PRELUDE_JS: &str = r#"
       text = text.slice(0, maxLen) + '... [truncated]';
     }
     return sanitizeLoneSurrogates(text);
+  };
+
+  global.__verve_format_table = function(data, columns, maxLen) {
+    if (data === null || typeof data !== 'object') {
+      return global.__verve_format_arg(data, maxLen);
+    }
+    var entries = [];
+    var isArray = Array.isArray(data);
+    var maxRows = 64;
+    if (isArray) {
+      if (data.length === 0) return '[]';
+      var rowLimit = Math.min(data.length, maxRows);
+      for (var i = 0; i < rowLimit; i++) {
+        entries.push([String(i), data[i]]);
+      }
+    } else {
+      var keys = Object.keys(data);
+      if (keys.length === 0) return '{}';
+      var keyLimit = Math.min(keys.length, maxRows);
+      for (var k = 0; k < keyLimit; k++) {
+        entries.push([keys[k], data[keys[k]]]);
+      }
+    }
+
+    var cols = [];
+    var hasObjectRow = false;
+    for (var r = 0; r < entries.length; r++) {
+      var rowVal = entries[r][1];
+      if (rowVal !== null && typeof rowVal === 'object') {
+        hasObjectRow = true;
+        break;
+      }
+    }
+    if (Array.isArray(columns) && columns.length > 0) {
+      for (var c = 0; c < columns.length && cols.length < 32; c++) {
+        var cname = String(columns[c]);
+        if (cols.indexOf(cname) === -1) cols.push(cname);
+      }
+    } else if (hasObjectRow) {
+      for (var r2 = 0; r2 < entries.length && cols.length < 32; r2++) {
+        var rv = entries[r2][1];
+        if (rv !== null && typeof rv === 'object') {
+          var rkeys = Object.keys(rv);
+          for (var rk = 0; rk < rkeys.length && cols.length < 32; rk++) {
+            if (cols.indexOf(rkeys[rk]) === -1) cols.push(rkeys[rk]);
+          }
+        }
+      }
+    }
+
+    var lines = [];
+    var totalLen = 0;
+    var header = hasObjectRow && cols.length > 0
+      ? ('(index) | ' + cols.join(' | '))
+      : '(index) | Values';
+    lines.push(header);
+    totalLen += header.length + 1;
+
+    for (var idx = 0; idx < entries.length; idx++) {
+      var label = entries[idx][0];
+      var val = entries[idx][1];
+      var line;
+      if (hasObjectRow && cols.length > 0) {
+        var cells = [];
+        for (var ci = 0; ci < cols.length; ci++) {
+          var cell = (val !== null && typeof val === 'object' && Object.prototype.hasOwnProperty.call(val, cols[ci]))
+            ? global.__verve_format_arg(val[cols[ci]], 128)
+            : '';
+          cells.push(cell);
+        }
+        line = label + ' | ' + cells.join(' | ');
+      } else {
+        line = label + ' | ' + global.__verve_format_arg(val, 256);
+      }
+      lines.push(line);
+      totalLen += line.length + 1;
+      if (totalLen >= maxLen) break;
+    }
+
+    var totalRows = isArray ? data.length : Object.keys(data).length;
+    if (totalRows > entries.length && totalLen < maxLen) {
+      lines.push('... (' + (totalRows - entries.length) + ' more rows)');
+    }
+    var joined = lines.join('\n');
+    if (joined.length > maxLen) {
+      joined = joined.slice(0, maxLen) + '... [truncated]';
+    }
+    return sanitizeLoneSurrogates(joined);
   };
 
   // Base64 atob / btoa
@@ -246,20 +323,48 @@ const SANDBOX_PRELUDE_JS: &str = r#"
         var b0 = bytes[i++];
         if (b0 < 0x80) {
           out += String.fromCharCode(b0);
-        } else if ((b0 & 0xE0) === 0xC0 && i < bytes.length) {
-          var b1 = bytes[i++];
-          out += String.fromCharCode(((b0 & 0x1F) << 6) | (b1 & 0x3F));
-        } else if ((b0 & 0xF0) === 0xE0 && i + 1 < bytes.length) {
-          var b1e = bytes[i++];
-          var b2e = bytes[i++];
-          out += String.fromCharCode(((b0 & 0x0F) << 12) | ((b1e & 0x3F) << 6) | (b2e & 0x3F));
-        } else if ((b0 & 0xF8) === 0xF0 && i + 2 < bytes.length) {
-          var b1f = bytes[i++];
-          var b2f = bytes[i++];
-          var b3f = bytes[i++];
-          var cp = ((b0 & 0x07) << 18) | ((b1f & 0x3F) << 12) | ((b2f & 0x3F) << 6) | (b3f & 0x3F);
-          cp -= 0x10000;
-          out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+          if (i < bytes.length && (bytes[i] & 0xC0) === 0x80) {
+            var b1 = bytes[i++];
+            out += String.fromCharCode(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+          } else {
+            out += '\uFFFD';
+          }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+          var b1Min3 = b0 === 0xE0 ? 0xA0 : 0x80;
+          var b1Max3 = b0 === 0xED ? 0x9F : 0xBF;
+          if (i < bytes.length && bytes[i] >= b1Min3 && bytes[i] <= b1Max3) {
+            var b1e = bytes[i++];
+            if (i < bytes.length && (bytes[i] & 0xC0) === 0x80) {
+              var b2e = bytes[i++];
+              out += String.fromCharCode(((b0 & 0x0F) << 12) | ((b1e & 0x3F) << 6) | (b2e & 0x3F));
+            } else {
+              out += '\uFFFD';
+            }
+          } else {
+            out += '\uFFFD';
+          }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+          var b1Min4 = b0 === 0xF0 ? 0x90 : 0x80;
+          var b1Max4 = b0 === 0xF4 ? 0x8F : 0xBF;
+          if (i < bytes.length && bytes[i] >= b1Min4 && bytes[i] <= b1Max4) {
+            var b1f = bytes[i++];
+            if (i < bytes.length && (bytes[i] & 0xC0) === 0x80) {
+              var b2f = bytes[i++];
+              if (i < bytes.length && (bytes[i] & 0xC0) === 0x80) {
+                var b3f = bytes[i++];
+                var cp = ((b0 & 0x07) << 18) | ((b1f & 0x3F) << 12) | ((b2f & 0x3F) << 6) | (b3f & 0x3F);
+                cp -= 0x10000;
+                out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+              } else {
+                out += '\uFFFD';
+              }
+            } else {
+              out += '\uFFFD';
+            }
+          } else {
+            out += '\uFFFD';
+          }
         } else {
           out += '\uFFFD';
         }
@@ -474,6 +579,14 @@ const SANDBOX_PRELUDE_JS: &str = r#"
     });
     URL.prototype.toString = function() { return this.href; };
     URL.prototype.toJSON = function() { return this.href; };
+    URL.canParse = function canParse(input, base) {
+      try {
+        new URL(input, base);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
     global.URL = URL;
   }
 
@@ -537,7 +650,7 @@ pub struct SandboxLimits {
 impl Default for SandboxLimits {
     fn default() -> Self {
         Self {
-            memory_limit_bytes: 32 * 1024 * 1024,
+            memory_limit_bytes: 64 * 1024 * 1024,
             timeout: Duration::from_secs(2),
             max_log_entries: 256,
         }
@@ -600,6 +713,8 @@ impl ScriptEngine for NoopScriptEngine {
 struct LogBuffer {
     lines: Vec<String>,
     total_bytes: usize,
+    group_depth: usize,
+    timers: HashMap<String, Instant>,
 }
 
 /// Sandboxed QuickJS-NG [`ScriptEngine`] executing `main(config, profileName)` in a fresh
@@ -633,7 +748,8 @@ impl QuickJsScriptEngine {
         rt.set_memory_limit(limits.memory_limit_bytes);
         rt.set_max_stack_size(QUICKJS_MAX_STACK_SIZE);
 
-        let deadline = Instant::now() + limits.timeout;
+        let exec_start = Instant::now();
+        let deadline = exec_start + limits.timeout;
         let timed_out = Arc::new(AtomicBool::new(false));
         let timed_out_flag = Arc::clone(&timed_out);
         rt.set_interrupt_handler(Some(Box::new(move || {
@@ -670,6 +786,10 @@ impl QuickJsScriptEngine {
                 extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
             })?;
 
+            install_performance(&ctx, exec_start).map_err(|err| {
+                extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
+            })?;
+
             if let Err(err) = ctx.eval::<(), _>(script) {
                 return Err(extract_js_error(
                     &ctx,
@@ -680,19 +800,12 @@ impl QuickJsScriptEngine {
             }
 
             let globals = ctx.globals();
-            let main_val: Value<'_> = globals.get("main").map_err(|err| {
-                extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
-            })?;
-
-            let Some(main_fn) = main_val.into_function() else {
-                return Err(CompileDiagnostic {
-                    stage: String::new(),
-                    line: None,
-                    column: None,
-                    message: "script must define a global function `main(config, profileName)`"
-                        .into(),
-                });
-            };
+            let main_fn = resolve_main_function(
+                &ctx,
+                &globals,
+                timed_out.load(Ordering::Relaxed),
+                limits.timeout,
+            )?;
 
             let config_json = serde_json::to_string(&config).map_err(|err| CompileDiagnostic {
                 stage: String::new(),
@@ -766,13 +879,16 @@ impl QuickJsScriptEngine {
                 });
             }
 
-            let stringify_fn: Function<'_> =
-                globals.get("__verve_stringify_safe").map_err(|err| {
+            let serialized = ctx
+                .json_stringify(result_val)
+                .map_err(|err| {
+                    extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
+                })?
+                .map(|raw| raw.to_string())
+                .transpose()
+                .map_err(|err| {
                     extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
                 })?;
-            let serialized: Option<String> = stringify_fn.call((result_val,)).map_err(|err| {
-                extract_js_error(&ctx, err, timed_out.load(Ordering::Relaxed), limits.timeout)
-            })?;
 
             let Some(json_str) = serialized else {
                 return Err(CompileDiagnostic {
@@ -784,8 +900,9 @@ impl QuickJsScriptEngine {
                 });
             };
 
+            let sanitized_json = sanitize_json_lone_surrogates(&json_str);
             let parsed: serde_json::Value =
-                serde_json::from_str(&json_str).map_err(|err| CompileDiagnostic {
+                serde_json::from_str(sanitized_json.as_ref()).map_err(|err| CompileDiagnostic {
                     stage: String::new(),
                     line: None,
                     column: None,
@@ -842,6 +959,178 @@ impl ScriptEngine for QuickJsScriptEngine {
     }
 }
 
+fn resolve_main_function<'js>(
+    ctx: &Ctx<'js>,
+    globals: &Object<'js>,
+    timed_out: bool,
+    timeout: Duration,
+) -> Result<Function<'js>, CompileDiagnostic> {
+    let global_main: Value<'js> = globals
+        .get("main")
+        .map_err(|err| extract_js_error(ctx, err, timed_out, timeout))?;
+    if let Some(main_fn) = global_main.into_function() {
+        return Ok(main_fn);
+    }
+
+    let module_val: Value<'js> = globals
+        .get("module")
+        .map_err(|err| extract_js_error(ctx, err, timed_out, timeout))?;
+    if let Some(module_obj) = module_val.as_object() {
+        let exports_val: Value<'js> = module_obj
+            .get("exports")
+            .map_err(|err| extract_js_error(ctx, err, timed_out, timeout))?;
+        if let Some(exports_fn) = exports_val.clone().into_function() {
+            return Ok(exports_fn);
+        }
+        if let Some(exports_obj) = exports_val.as_object() {
+            let exported_main: Value<'js> = exports_obj
+                .get("main")
+                .map_err(|err| extract_js_error(ctx, err, timed_out, timeout))?;
+            if let Some(main_fn) = exported_main.into_function() {
+                return Ok(main_fn);
+            }
+
+            let exported_parse: Value<'js> = exports_obj
+                .get("parse")
+                .map_err(|err| extract_js_error(ctx, err, timed_out, timeout))?;
+            if exported_parse.into_function().is_some() {
+                return Err(CompileDiagnostic {
+                    stage: String::new(),
+                    line: None,
+                    column: None,
+                    message:
+                        "Clash for Windows `module.exports.parse(raw, { yaml, axios, notify })` \
+                              scripts are not compatible with Verve; migrate to \
+                              `function main(config, profileName) { ... return config; }` \
+                              (or `module.exports = function(config, profileName) { ... }`)"
+                            .into(),
+                });
+            }
+        }
+    }
+
+    Err(CompileDiagnostic {
+        stage: String::new(),
+        line: None,
+        column: None,
+        message: "script must define a function `main(config, profileName)` \
+                  (globally or via `module.exports`)"
+            .into(),
+    })
+}
+
+/// Replaces any unpaired UTF-16 surrogate JSON escape sequences (`\ud800`–`\udfff`) inside JSON
+/// string literals with `\ufffd` in a single pass while preserving valid surrogate pairs and
+/// escaped backslashes (`\\ud800`). Returns `Cow::Borrowed` without allocating when no lone
+/// surrogate escape is present.
+fn sanitize_json_lone_surrogates(json: &str) -> Cow<'_, str> {
+    if !json.contains("\\u") {
+        return Cow::Borrowed(json);
+    }
+
+    let bytes = json.as_bytes();
+    let mut in_string = false;
+    let mut i = 0;
+    let mut last_copied = 0;
+    let mut out: Option<String> = None;
+
+    while i < bytes.len() {
+        if !in_string {
+            if bytes[i] == b'"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        match bytes[i] {
+            b'"' => {
+                in_string = false;
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    i += 1;
+                    continue;
+                }
+                if bytes[i + 1] == b'u'
+                    && i + 6 <= bytes.len()
+                    && let Some(code) = parse_hex4(&bytes[i + 2..i + 6])
+                {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if i + 12 <= bytes.len()
+                            && bytes[i + 6] == b'\\'
+                            && bytes[i + 7] == b'u'
+                            && let Some(low) = parse_hex4(&bytes[i + 8..i + 12])
+                            && (0xDC00..=0xDFFF).contains(&low)
+                        {
+                            i += 12;
+                            continue;
+                        }
+                        let buf = out.get_or_insert_with(|| String::with_capacity(json.len()));
+                        buf.push_str(&json[last_copied..i]);
+                        buf.push_str("\\ufffd");
+                        i += 6;
+                        last_copied = i;
+                        continue;
+                    }
+                    if (0xDC00..=0xDFFF).contains(&code) {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(json.len()));
+                        buf.push_str(&json[last_copied..i]);
+                        buf.push_str("\\ufffd");
+                        i += 6;
+                        last_copied = i;
+                        continue;
+                    }
+                    i += 6;
+                } else {
+                    // Skip any other escape pair (including `\\`, `\"`, `\n`, etc.) so `\\ud800`
+                    // is never mistaken for a unicode escape.
+                    i += 2;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&json[last_copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(json),
+    }
+}
+
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() != 4 {
+        return None;
+    }
+    let mut value = 0u16;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        value = (value << 4) | u16::from(digit);
+    }
+    Some(value)
+}
+
+fn install_performance<'js>(ctx: &Ctx<'js>, exec_start: Instant) -> rquickjs::Result<()> {
+    let performance = Object::new(ctx.clone())?;
+    let now_fn = Function::new(ctx.clone(), move || -> f64 {
+        exec_start.elapsed().as_secs_f64() * 1000.0
+    })?;
+    performance.set("now", now_fn)?;
+    ctx.globals().set("performance", performance)?;
+    Ok(())
+}
+
 fn describe_non_plain_type<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> String {
     if val.is_null() {
         return "null".to_owned();
@@ -853,6 +1142,85 @@ fn describe_non_plain_type<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> String {
         return tag;
     }
     val.type_name().to_owned()
+}
+
+fn has_log_budget(logs: &Arc<Mutex<LogBuffer>>, max_logs: usize) -> bool {
+    if max_logs == 0 {
+        return false;
+    }
+    let Ok(guard) = logs.lock() else {
+        return false;
+    };
+    guard.lines.len() < max_logs && guard.total_bytes < MAX_SCRIPT_LOG_TOTAL_BYTES
+}
+
+fn push_console_line(logs: &Arc<Mutex<LogBuffer>>, max_logs: usize, prefix: &str, body: &str) {
+    if max_logs == 0 {
+        return;
+    }
+    let Ok(mut guard) = logs.lock() else {
+        return;
+    };
+    if guard.lines.len() >= max_logs || guard.total_bytes >= MAX_SCRIPT_LOG_TOTAL_BYTES {
+        return;
+    }
+
+    let indent_len = guard.group_depth.saturating_mul(2);
+    let mut line = String::with_capacity(
+        (prefix.len() + indent_len + body.len()).min(MAX_SCRIPT_LOG_LINE_BYTES),
+    );
+    line.push_str(prefix);
+    for _ in 0..guard.group_depth {
+        line.push_str("  ");
+    }
+    line.push_str(body);
+    truncate_utf8_in_place(&mut line, MAX_SCRIPT_LOG_LINE_BYTES);
+
+    let budget = MAX_SCRIPT_LOG_TOTAL_BYTES.saturating_sub(guard.total_bytes);
+    if line.len() > budget {
+        truncate_utf8_in_place(&mut line, budget);
+    }
+    guard.total_bytes = guard.total_bytes.saturating_add(line.len());
+    guard.lines.push(line);
+}
+
+fn format_console_args<'js>(ctx: &Ctx<'js>, args: Vec<Value<'js>>, max_bytes: usize) -> String {
+    let mut body = String::new();
+    for (idx, arg) in args.into_iter().enumerate() {
+        if body.len() >= max_bytes {
+            break;
+        }
+        if idx > 0 {
+            body.push(' ');
+        }
+        let remaining = max_bytes.saturating_sub(body.len());
+        let piece = format_js_value(ctx, arg, remaining);
+        body.push_str(&piece);
+    }
+    body
+}
+
+fn is_js_truthy<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> bool {
+    if let Some(b) = val.as_bool() {
+        return b;
+    }
+    if val.is_undefined() || val.is_null() {
+        return false;
+    }
+    if let Ok(to_bool) = ctx.globals().get::<_, Function<'js>>("__verve_to_bool")
+        && let Ok(result) = to_bool.call::<_, bool>((val.clone(),))
+    {
+        return result;
+    }
+    true
+}
+
+fn console_timer_label<'js>(ctx: &Ctx<'js>, args: &[Value<'js>]) -> String {
+    match args.first() {
+        None => "default".to_owned(),
+        Some(v) if v.is_undefined() => "default".to_owned(),
+        Some(v) => format_js_value(ctx, v.clone(), 256),
+    }
 }
 
 fn install_console<'js>(
@@ -872,49 +1240,204 @@ fn install_console<'js>(
         let func = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
-                if max_logs == 0 {
+                if !has_log_budget(&logs_slot, max_logs) {
                     return Ok(());
                 }
-                {
-                    let Ok(guard) = logs_slot.lock() else {
-                        return Ok(());
-                    };
-                    if guard.lines.len() >= max_logs
-                        || guard.total_bytes >= MAX_SCRIPT_LOG_TOTAL_BYTES
-                    {
-                        return Ok(());
-                    }
-                }
-
-                let mut line = String::from(prefix);
-                for (idx, arg) in args.0.into_iter().enumerate() {
-                    if line.len() >= MAX_SCRIPT_LOG_LINE_BYTES {
-                        break;
-                    }
-                    if idx > 0 {
-                        line.push(' ');
-                    }
-                    let remaining = MAX_SCRIPT_LOG_LINE_BYTES.saturating_sub(line.len());
-                    let piece = format_js_value(&ctx, arg, remaining);
-                    line.push_str(&piece);
-                }
-                truncate_utf8_in_place(&mut line, MAX_SCRIPT_LOG_LINE_BYTES);
-
-                if let Ok(mut guard) = logs_slot.lock()
-                    && guard.lines.len() < max_logs
-                    && guard.total_bytes < MAX_SCRIPT_LOG_TOTAL_BYTES
-                {
-                    let budget = MAX_SCRIPT_LOG_TOTAL_BYTES.saturating_sub(guard.total_bytes);
-                    if line.len() > budget {
-                        truncate_utf8_in_place(&mut line, budget);
-                    }
-                    guard.total_bytes = guard.total_bytes.saturating_add(line.len());
-                    guard.lines.push(line);
-                }
+                let body = format_console_args(
+                    &ctx,
+                    args.0,
+                    MAX_SCRIPT_LOG_LINE_BYTES.saturating_sub(prefix.len()),
+                );
+                push_console_line(&logs_slot, max_logs, prefix, &body);
                 Ok(())
             },
         )?;
         console.set(method_name, func)?;
+    }
+
+    // `console.dir(obj, options?)`
+    {
+        let logs_slot = Arc::clone(&logs);
+        let dir_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                if !has_log_budget(&logs_slot, max_logs) {
+                    return Ok(());
+                }
+                let body = match args.0.into_iter().next() {
+                    Some(first) => format_js_value(&ctx, first, MAX_SCRIPT_LOG_LINE_BYTES),
+                    None => "undefined".to_owned(),
+                };
+                push_console_line(&logs_slot, max_logs, "", &body);
+                Ok(())
+            },
+        )?;
+        console.set("dir", dir_fn)?;
+    }
+
+    // `console.table(data, columns?)`
+    {
+        let logs_slot = Arc::clone(&logs);
+        let table_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                if !has_log_budget(&logs_slot, max_logs) {
+                    return Ok(());
+                }
+                let mut iter = args.0.into_iter();
+                let data = match iter.next() {
+                    Some(val) => val,
+                    None => return Ok(()),
+                };
+                let columns = iter
+                    .next()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let rendered = if let Ok(format_table) = ctx
+                    .globals()
+                    .get::<_, Function<'js>>("__verve_format_table")
+                    && let Ok(text) = format_table.call::<_, String>((
+                        data.clone(),
+                        columns,
+                        MAX_SCRIPT_LOG_LINE_BYTES as u32,
+                    )) {
+                    text
+                } else {
+                    format_js_value(&ctx, data, MAX_SCRIPT_LOG_LINE_BYTES)
+                };
+                push_console_line(&logs_slot, max_logs, "", &rendered);
+                Ok(())
+            },
+        )?;
+        console.set("table", table_fn)?;
+    }
+
+    // `console.assert(condition, ...args)`
+    {
+        let logs_slot = Arc::clone(&logs);
+        let assert_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                let mut iter = args.0.into_iter();
+                let passed = match iter.next() {
+                    Some(cond) => is_js_truthy(&ctx, &cond),
+                    None => false,
+                };
+                if passed || !has_log_budget(&logs_slot, max_logs) {
+                    return Ok(());
+                }
+                let rest: Vec<Value<'js>> = iter.collect();
+                let body = if rest.is_empty() {
+                    "Assertion failed".to_owned()
+                } else {
+                    let detail = format_console_args(
+                        &ctx,
+                        rest,
+                        MAX_SCRIPT_LOG_LINE_BYTES
+                            .saturating_sub("[error] Assertion failed: ".len()),
+                    );
+                    format!("Assertion failed: {detail}")
+                };
+                push_console_line(&logs_slot, max_logs, "[error] ", &body);
+                Ok(())
+            },
+        )?;
+        console.set("assert", assert_fn)?;
+    }
+
+    // `console.group(...args)` and `console.groupCollapsed(...args)`
+    for group_method in ["group", "groupCollapsed"] {
+        let logs_slot = Arc::clone(&logs);
+        let group_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                if !args.0.is_empty() && has_log_budget(&logs_slot, max_logs) {
+                    let body = format_console_args(&ctx, args.0, MAX_SCRIPT_LOG_LINE_BYTES);
+                    push_console_line(&logs_slot, max_logs, "", &body);
+                }
+                if let Ok(mut guard) = logs_slot.lock() {
+                    guard.group_depth = (guard.group_depth + 1).min(MAX_CONSOLE_GROUP_DEPTH);
+                }
+                Ok(())
+            },
+        )?;
+        console.set(group_method, group_fn)?;
+    }
+
+    // `console.groupEnd()`
+    {
+        let logs_slot = Arc::clone(&logs);
+        let group_end_fn = Function::new(ctx.clone(), move || -> rquickjs::Result<()> {
+            if let Ok(mut guard) = logs_slot.lock() {
+                guard.group_depth = guard.group_depth.saturating_sub(1);
+            }
+            Ok(())
+        })?;
+        console.set("groupEnd", group_end_fn)?;
+    }
+
+    // `console.time(label?)`
+    {
+        let logs_slot = Arc::clone(&logs);
+        let time_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                let label = console_timer_label(&ctx, &args.0);
+                let already_exists = if let Ok(mut guard) = logs_slot.lock() {
+                    if guard.timers.contains_key(&label) {
+                        true
+                    } else {
+                        if guard.timers.len() < MAX_CONSOLE_TIMERS {
+                            guard.timers.insert(label.clone(), Instant::now());
+                        }
+                        false
+                    }
+                } else {
+                    false
+                };
+                if already_exists {
+                    push_console_line(
+                        &logs_slot,
+                        max_logs,
+                        "[warn] ",
+                        &format!("Timer '{label}' already exists"),
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        console.set("time", time_fn)?;
+    }
+
+    // `console.timeEnd(label?)`
+    {
+        let logs_slot = Arc::clone(&logs);
+        let time_end_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                let label = console_timer_label(&ctx, &args.0);
+                let elapsed = logs_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.timers.remove(&label))
+                    .map(|started| started.elapsed());
+                match elapsed {
+                    Some(dur) => {
+                        let ms = dur.as_secs_f64() * 1000.0;
+                        push_console_line(&logs_slot, max_logs, "", &format!("{label}: {ms:.3}ms"));
+                    }
+                    None => {
+                        push_console_line(
+                            &logs_slot,
+                            max_logs,
+                            "[warn] ",
+                            &format!("Timer '{label}' does not exist"),
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        console.set("timeEnd", time_end_fn)?;
     }
 
     ctx.globals().set("console", console)?;
@@ -1053,12 +1576,20 @@ fn extract_js_error(
                 };
             }
 
-            let message = match (name.trim(), raw_message.trim()) {
+            let mut message = match (name.trim(), raw_message.trim()) {
                 ("", "") => "JavaScript exception".to_owned(),
                 (n, "") => n.to_owned(),
                 ("", m) => m.to_owned(),
                 (n, m) => format!("{n}: {m}"),
             };
+
+            if name.trim() == "ReferenceError"
+                && let Some(hint) = sandbox_reference_error_hint(&raw_message)
+            {
+                message.push_str(" (");
+                message.push_str(hint);
+                message.push(')');
+            }
 
             return CompileDiagnostic {
                 stage: String::new(),
@@ -1094,6 +1625,25 @@ fn extract_js_error(
     }
 }
 
+fn sandbox_reference_error_hint(raw_message: &str) -> Option<&'static str> {
+    let prefix = raw_message.trim().strip_suffix(" is not defined")?;
+    let ident = prefix
+        .trim()
+        .trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+    match ident {
+        "fetch" | "XMLHttpRequest" | "WebSocket" => {
+            Some("network APIs are unavailable in the offline script sandbox")
+        }
+        "require" => Some(
+            "module imports (`require`) and filesystem access are unavailable in the script sandbox",
+        ),
+        "setTimeout" | "setInterval" | "setImmediate" => {
+            Some("timers are unavailable in the synchronous script sandbox")
+        }
+        _ => None,
+    }
+}
+
 fn parse_location_from_stack(stack: &str) -> (Option<usize>, Option<usize>) {
     for line_str in stack.lines() {
         let trimmed = line_str.trim().trim_end_matches(')');
@@ -1115,4 +1665,39 @@ fn parse_location_from_stack(stack: &str) -> (Option<usize>, Option<usize>) {
         return ((last_num > 0).then_some(last_num), None);
     }
     (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_json_lone_surrogates_is_zero_copy_when_clean_and_preserves_valid_pairs() {
+        let plain = r#"{"rules":["DOMAIN,example.com,DIRECT"]}"#;
+        assert!(matches!(
+            sanitize_json_lone_surrogates(plain),
+            Cow::Borrowed(_)
+        ));
+
+        let valid_pair = r#"{"emoji":"\ud83d\ude80","escaped":"\\ud800","bmp":"\u4e2d"}"#;
+        assert!(matches!(
+            sanitize_json_lone_surrogates(valid_pair),
+            Cow::Borrowed(_)
+        ));
+        let parsed: serde_json::Value =
+            serde_json::from_str(sanitize_json_lone_surrogates(valid_pair).as_ref()).unwrap();
+        assert_eq!(parsed["emoji"], "🚀");
+        assert_eq!(parsed["escaped"], "\\ud800");
+        assert_eq!(parsed["bmp"], "中");
+
+        let lone = r#"{"hi":"\ud83d","lo":"\ude80","hi_then_escaped_lo":"\ud83d\\ude80","esc_then_hi":"\\\ud83d","pair_then_hi":"\ud83d\ude80\ud83d"}"#;
+        let repaired = sanitize_json_lone_surrogates(lone);
+        assert!(matches!(repaired, Cow::Owned(_)));
+        let parsed_lone: serde_json::Value = serde_json::from_str(repaired.as_ref()).unwrap();
+        assert_eq!(parsed_lone["hi"], "\u{FFFD}");
+        assert_eq!(parsed_lone["lo"], "\u{FFFD}");
+        assert_eq!(parsed_lone["hi_then_escaped_lo"], "\u{FFFD}\\ude80");
+        assert_eq!(parsed_lone["esc_then_hi"], "\\\u{FFFD}");
+        assert_eq!(parsed_lone["pair_then_hi"], "🚀\u{FFFD}");
+    }
 }
