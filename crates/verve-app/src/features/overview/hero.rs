@@ -15,7 +15,8 @@ use gpui::{
 use gpui_base::TestSupportExt as _;
 use gpui_material::theme::{ColorRole, CornerShape, TypeRole};
 use gpui_material::{
-    Chip, ChipColors, ChipStateColors, ControlBorder, ControlShapes, SemanticTone, Text, Tooltip,
+    Chip, ChipColors, ChipStateColors, ControlBorder, ControlShapes, ControlSize, IconButton,
+    SemanticTone, Text, Tooltip,
 };
 use gpui_material_symbols::Symbol;
 use verve_core::ServiceStatus;
@@ -29,15 +30,16 @@ use crate::shell::nav::symbol_icon;
 use crate::shell::window::resolve_health_indicator_for_mode;
 
 use super::{
-    OverviewSnapshot, OverviewView, format_exit_ip_compact, format_exit_ip_details,
-    format_exit_ip_summary, format_kernel_uptime, style_editorial_chip,
+    OverviewSnapshot, OverviewView, exit_ip_family_label, format_exit_ip_compact,
+    format_exit_ip_details, format_exit_ip_route_label, format_exit_ip_summary,
+    format_kernel_uptime, style_editorial_chip,
 };
 
 const OVERVIEW_CANVAS_MAX_WIDTH_PX: f32 = 840.0;
 const OVERVIEW_CANVAS_HORIZONTAL_PADDING_PX: f32 = 56.0;
 const EXIT_IP_DEFAULT_LEADING_WIDTH_PX: f32 = 456.0;
 const EXIT_IP_ROW_GAP_PX: f32 = 12.0;
-const EXIT_IP_CHIP_FIXED_OVERHEAD_PX: f32 = 132.0;
+const EXIT_IP_CHIP_FIXED_OVERHEAD_PX: f32 = 204.0;
 const EXIT_IP_PRIMARY_MIN_WIDTH_PX: f32 = 64.0;
 const EXIT_IP_PRIMARY_MAX_WIDTH_PX: f32 = 280.0;
 const STATUS_LEADING_WIDTH_BUCKET_PX: f32 = 8.0;
@@ -160,7 +162,7 @@ impl OverviewView {
             .read(cx)
             .clone();
         let leading_measure_ref = Rc::clone(&measured_leading_width);
-        let leading_has_exit_ip = self.exit_ip.is_some();
+        let leading_has_exit_ip = self.exit_ip_state.is_some();
         let leading_measure = canvas(
             move |bounds, window, _| {
                 let raw_width = f32::from(bounds.size.width);
@@ -360,7 +362,8 @@ impl OverviewView {
         primary_max_width: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let exit_view = cx.weak_entity();
+        let exit_view_chip = cx.weak_entity();
+        let exit_view_refresh = cx.weak_entity();
         let refresh_tip = rust_i18n::t!("overview.status_bar.exit_ip_refresh").into_owned();
 
         enum ExitIpTooltip {
@@ -369,11 +372,16 @@ impl OverviewView {
         }
 
         let mut custom_content = None;
+        let has_populated_result =
+            !self.exit_ip_loading && self.exit_ip_error.is_none() && self.exit_ip_state.is_some();
+        let is_stale =
+            has_populated_result && self.exit_ip_state.as_ref().is_some_and(|state| state.stale);
+
         let (label, tone, tooltip) = if self.exit_ip_loading {
             (
                 rust_i18n::t!("overview.status_bar.exit_ip_checking").into_owned(),
                 SemanticTone::Default,
-                ExitIpTooltip::Plain(refresh_tip),
+                ExitIpTooltip::Plain(refresh_tip.clone()),
             )
         } else if let Some(err) = self.exit_ip_error.as_deref() {
             (
@@ -381,19 +389,24 @@ impl OverviewView {
                 SemanticTone::Danger,
                 ExitIpTooltip::Plain(err.to_owned()),
             )
-        } else if let Some(info) = &self.exit_ip {
-            let route = if info.via_proxy {
-                rust_i18n::t!("overview.status_bar.exit_ip_proxy").into_owned()
-            } else {
-                rust_i18n::t!("overview.status_bar.exit_ip_direct").into_owned()
-            };
+        } else if let Some(state) = &self.exit_ip_state {
+            let info = &state.info;
+            let route = format_exit_ip_route_label(info);
+            let family = exit_ip_family_label(&info.ip);
             let compact = format_exit_ip_compact(info);
             let accessible_label = format!("{} · {route}", format_exit_ip_summary(info));
-            let title = format!("{} · {route}", info.ip.trim());
-            let body = match format_exit_ip_details(info) {
-                Some(details) => format!("{details}\n{refresh_tip}"),
-                None => refresh_tip,
-            };
+            let title = format!("{} ({family}) · {route}", info.ip.trim());
+            let copy_hint = rust_i18n::t!("overview.status_bar.exit_ip_copy_hint").into_owned();
+            let mut body_lines: Vec<String> = Vec::with_capacity(3);
+            if let Some(details) = format_exit_ip_details(info) {
+                body_lines.push(details);
+            }
+            if state.stale {
+                body_lines
+                    .push(rust_i18n::t!("overview.status_bar.exit_ip_stale_hint").into_owned());
+            }
+            body_lines.push(copy_hint);
+            let body = body_lines.join("\n");
             custom_content = Some(
                 div()
                     .flex()
@@ -416,12 +429,18 @@ impl OverviewView {
             (
                 rust_i18n::t!("overview.status_bar.exit_ip").into_owned(),
                 SemanticTone::Default,
-                ExitIpTooltip::Plain(refresh_tip),
+                ExitIpTooltip::Plain(refresh_tip.clone()),
             )
         };
 
+        let chip_id = if has_populated_result {
+            "overview-exit-ip-copy"
+        } else {
+            "overview-exit-ip-refresh"
+        };
+
         let mut chip = if tone == SemanticTone::Danger {
-            Chip::assist("overview-exit-ip-refresh", label)
+            Chip::assist(chip_id, label)
                 .tonal(true)
                 .tone(tone)
                 .border(ControlBorder {
@@ -443,17 +462,43 @@ impl OverviewView {
                     },
                     ..Default::default()
                 })
+        } else if is_stale {
+            Chip::assist(chip_id, label)
+                .tonal(true)
+                .border(ControlBorder {
+                    width: px(0.0),
+                    color: gpui::transparent_black(),
+                })
+                .shapes(ControlShapes {
+                    resting: Some(CornerShape::Full),
+                    pressed: Some(CornerShape::uniform(14.0)),
+                    checked: Some(CornerShape::uniform(14.0)),
+                })
+                .colors(ChipColors {
+                    enabled: ChipStateColors {
+                        container: Some(tokens.surface_container_high),
+                        label: Some(tokens.on_surface_variant),
+                        leading: Some(tokens.on_surface_variant),
+                        trailing: Some(tokens.on_surface_variant),
+                        border: Some(gpui::transparent_black()),
+                    },
+                    ..Default::default()
+                })
         } else {
             style_editorial_chip(
-                Chip::assist("overview-exit-ip-refresh", label),
+                Chip::assist(chip_id, label),
                 tokens,
                 tokens.surface_container_high,
             )
         }
         .disabled(self.exit_ip_loading)
         .on_activate(move |window, cx| {
-            let _ = exit_view.update(cx, |this, cx| {
-                this.refresh_exit_ip(window, cx);
+            let _ = exit_view_chip.update(cx, |this, cx| {
+                if has_populated_result {
+                    this.copy_exit_ip(cx);
+                } else {
+                    this.refresh_exit_ip(window, cx);
+                }
             });
         });
 
@@ -482,10 +527,48 @@ impl OverviewView {
             }
         };
 
-        let section = div()
+        let tooltip_slot = {
+            let wrap = div()
+                .id(if has_populated_result {
+                    "overview-exit-ip-copy-slot"
+                } else {
+                    "overview-exit-ip-idle-slot"
+                })
+                .child(tooltip_el);
+            #[cfg(any(test, feature = "test-support"))]
+            let wrap = wrap.test_support();
+            wrap
+        };
+
+        let mut section = div()
             .id("overview-exit-ip-section")
             .flex_none()
-            .child(tooltip_el);
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(tooltip_slot);
+
+        if has_populated_result {
+            let refresh_btn = IconButton::standard(
+                "overview-exit-ip-refresh",
+                refresh_tip.clone(),
+                symbol_icon(Symbol::REFRESH),
+            )
+            .size(ControlSize::ExtraSmall)
+            .disabled(self.exit_ip_loading)
+            .on_activate(move |window, cx| {
+                let _ = exit_view_refresh.update(cx, |this, cx| {
+                    this.refresh_exit_ip(window, cx);
+                });
+            });
+            section = section.child(Tooltip::plain(
+                "overview-exit-ip-refresh-tooltip",
+                refresh_btn,
+                refresh_tip,
+            ));
+        }
+
         #[cfg(any(test, feature = "test-support"))]
         let section = section.test_support();
         section
@@ -500,22 +583,22 @@ mod tests {
     fn exit_ip_primary_max_width_scales_within_bounds() {
         assert_eq!(
             exit_ip_primary_max_width(px(1080.0), Some(384.0)),
-            px(256.0)
+            px(184.0)
         );
         assert_eq!(
             exit_ip_primary_max_width(px(1920.0), Some(384.0)),
-            px(256.0)
+            px(184.0)
         );
         assert_eq!(
             exit_ip_primary_max_width(px(1080.0), Some(320.0)),
-            px(280.0)
+            px(248.0)
         );
         assert_eq!(
             exit_ip_primary_max_width(px(1080.0), Some(456.0)),
-            px(184.0)
+            px(112.0)
         );
-        assert_eq!(exit_ip_primary_max_width(px(760.0), Some(456.0)), px(104.0));
+        assert_eq!(exit_ip_primary_max_width(px(760.0), Some(456.0)), px(64.0));
         assert_eq!(exit_ip_primary_max_width(px(500.0), Some(456.0)), px(64.0));
-        assert_eq!(exit_ip_primary_max_width(px(1080.0), None), px(184.0));
+        assert_eq!(exit_ip_primary_max_width(px(1080.0), None), px(112.0));
     }
 }

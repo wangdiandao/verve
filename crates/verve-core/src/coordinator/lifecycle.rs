@@ -808,6 +808,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.clear_running_previous_revision();
         self.bump_service_probe_epoch();
         self.publish_kernel_running_and_sync(pid).await;
+        self.mark_exit_ip_stale();
         Ok(pid)
     }
 
@@ -868,6 +869,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         if was_tun_active {
             flush_dns_cache_best_effort("stop_kernel").await;
         }
+        self.mark_exit_ip_stale();
 
         stop_res
     }
@@ -986,6 +988,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.remove_stale_unix_socket();
         self.clear_proxies_slice();
         self.clear_live_telemetry_rates();
+        self.mark_exit_ip_stale();
 
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_running = false;

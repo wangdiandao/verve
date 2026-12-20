@@ -15,6 +15,7 @@ use verve_kernel::{
 use verve_kernel_mihomo::MihomoBinaryResolution;
 
 use crate::error::{CoreError, TunUnavailableReason};
+use crate::exit_ip::ExitIpInfo;
 use crate::geo::GeoDataState;
 use crate::service_ipc::ServiceErrorKind;
 use crate::updater::UpdateRuntimeState;
@@ -426,6 +427,18 @@ pub enum ServiceBusyAction {
     Uninstalling,
 }
 
+/// Shared in-memory egress IP probe state published on [`RuntimeSlice`].
+///
+/// Never persisted to disk; marked `stale = true` by the coordinator whenever routing state
+/// (node selection, proxy mode, System Proxy/TUN, kernel lifecycle, or active profile) changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitIpState {
+    /// Most recent successful egress IP lookup result.
+    pub info: ExitIpInfo,
+    /// `true` when routing state changed since [`Self::info`] was probed.
+    pub stale: bool,
+}
+
 /// Runtime kernel status, routing mode, and active endpoint summary slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeSlice {
@@ -516,6 +529,15 @@ pub struct RuntimeSlice {
     /// `true` while an encrypted WebDAV snapshot upload is in flight.
     #[serde(default)]
     pub webdav_backing_up: bool,
+    /// Most recent on-demand egress IP lookup result and staleness flag (in-memory only).
+    #[serde(default)]
+    pub exit_ip: Option<ExitIpState>,
+    /// `true` while an on-demand egress IP lookup is in flight.
+    #[serde(default)]
+    pub exit_ip_loading: bool,
+    /// Latest egress IP lookup error message, if the most recent probe failed (in-memory only).
+    #[serde(default)]
+    pub exit_ip_error: Option<String>,
     /// Non-`None` when live reload or compilation failed while the kernel was running, so the
     /// kernel fell back to (or kept) the previous valid configuration (`last_known_good.yaml`).
     /// Cleared on the next successful config apply, kernel start/restart, or stop.
@@ -801,6 +823,9 @@ impl Default for RuntimeSlice {
             sysproxy_guard_paused: false,
             geo_data: GeoDataState::Idle,
             webdav_backing_up: false,
+            exit_ip: None,
+            exit_ip_loading: false,
+            exit_ip_error: None,
             running_previous_revision: None,
             kernel_fault: None,
             tun_fault: None,

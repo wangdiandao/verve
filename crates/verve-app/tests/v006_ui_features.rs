@@ -254,6 +254,11 @@ impl ExitIpLookup for CountingExitIpLookup {
                 isp: Some("Cloudflare".into()),
                 asn: Some("AS13335".into()),
                 via_proxy: proxy_port.is_some(),
+                route: if proxy_port.is_some() {
+                    verve_core::ExitIpRoute::Proxy
+                } else {
+                    verve_core::ExitIpRoute::Direct
+                },
                 checked_at_unix_secs: 1_760_000_000,
             })
         })
@@ -435,6 +440,7 @@ fn overview_exit_ip_preserves_single_row_status_bar_for_long_results(cx: &mut Te
                 isp: Some("IKUUU NETWORK LTD".into()),
                 asn: Some("AS13335".into()),
                 via_proxy: true,
+                route: verve_core::ExitIpRoute::Proxy,
                 checked_at_unix_secs: 1_760_000_000,
             },
         ),
@@ -449,6 +455,7 @@ fn overview_exit_ip_preserves_single_row_status_bar_for_long_results(cx: &mut Te
                 isp: Some("Cloudflare Enterprise Transit Network Corporation".into()),
                 asn: Some("AS13335".into()),
                 via_proxy: true,
+                route: verve_core::ExitIpRoute::Proxy,
                 checked_at_unix_secs: 1_760_000_000,
             },
         ),
@@ -463,6 +470,7 @@ fn overview_exit_ip_preserves_single_row_status_bar_for_long_results(cx: &mut Te
                 isp: Some("Cloudflare Enterprise Transit Network Corporation".into()),
                 asn: Some("AS13335".into()),
                 via_proxy: false,
+                route: verve_core::ExitIpRoute::Direct,
                 checked_at_unix_secs: 1_760_000_000,
             },
         ),
@@ -1052,6 +1060,7 @@ fn settings_ext_ctrl_hotkeys_diagnostics_and_tray_confirm_on_exit(cx: &mut TestA
                         isp: None,
                         asn: None,
                         via_proxy: false,
+                        route: verve_core::ExitIpRoute::Direct,
                         checked_at_unix_secs: 0,
                     }))),
                     ..Default::default()

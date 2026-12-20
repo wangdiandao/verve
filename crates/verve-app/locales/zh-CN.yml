@@ -263,8 +263,12 @@ overview:
     exit_ip_checking: "检测中…"
     exit_ip_refresh: "检测出口 IP"
     exit_ip_proxy: "代理"
+    exit_ip_port_only: "仅端口"
     exit_ip_direct: "直连"
     exit_ip_failed: "检测失败"
+    exit_ip_copied: "已复制出口 IP：%{ip}"
+    exit_ip_copy_hint: "点击复制 IP"
+    exit_ip_stale_hint: "路由已变更，点击刷新重新检测"
 
 proxies:
   title: "代理"

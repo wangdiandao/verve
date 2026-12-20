@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render, Role,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    ClipboardItem, Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
     prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape};
@@ -25,8 +25,8 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
-    DomainKind, ExitIpInfo, ProfilesSlice, ProxiesSlice, Revision, RuntimeSlice, SettingsSlice,
-    TelemetrySlice,
+    DomainKind, ExitIpInfo, ExitIpRoute, ExitIpState, ProfilesSlice, ProxiesSlice, Revision,
+    RuntimeSlice, SettingsSlice, TelemetrySlice,
 };
 use verve_ui_kit::{
     ChartWindow, NormalizedTrafficSeries, PageCanvas, ThemeTokens, TrafficDataPoint,
@@ -188,12 +188,59 @@ pub fn format_exit_ip_summary(info: &ExitIpInfo) -> String {
     }
 }
 
+/// Debounce delay before re-probing a stale exit IP result while Overview is mounted and visible.
+const EXIT_IP_STALE_REPROBE_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// Returns `"IPv6"` or `"IPv4"` for an egress IP string.
+#[must_use]
+pub fn exit_ip_family_label(ip: &str) -> &'static str {
+    let trimmed = ip.trim();
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(_)) => "IPv6",
+        Ok(std::net::IpAddr::V4(_)) => "IPv4",
+        Err(_) if trimmed.contains(':') => "IPv6",
+        Err(_) => "IPv4",
+    }
+}
+
+/// Formats an IP address for compact inline display, applying middle ellipsis to long IPv6
+/// addresses (`> 20` chars) so both prefix and suffix remain readable on a single row.
+#[must_use]
+pub fn format_exit_ip_display(ip: &str) -> String {
+    let trimmed = ip.trim();
+    if exit_ip_family_label(trimmed) == "IPv6" && trimmed.len() > 20 {
+        let prefix = &trimmed[..10];
+        let suffix = &trimmed[trimmed.len() - 8..];
+        format!("{prefix}…{suffix}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Returns the localized route label (`Proxy` / `Port Only` / `Direct`) for an [`ExitIpInfo`].
+#[must_use]
+pub fn format_exit_ip_route_label(info: &ExitIpInfo) -> String {
+    let effective = match info.route {
+        ExitIpRoute::Proxy => ExitIpRoute::Proxy,
+        ExitIpRoute::PortOnly => ExitIpRoute::PortOnly,
+        ExitIpRoute::Direct if info.via_proxy => ExitIpRoute::Proxy,
+        ExitIpRoute::Direct => ExitIpRoute::Direct,
+    };
+    match effective {
+        ExitIpRoute::Proxy => rust_i18n::t!("overview.status_bar.exit_ip_proxy").into_owned(),
+        ExitIpRoute::PortOnly => {
+            rust_i18n::t!("overview.status_bar.exit_ip_port_only").into_owned()
+        }
+        ExitIpRoute::Direct => rust_i18n::t!("overview.status_bar.exit_ip_direct").into_owned(),
+    }
+}
+
 /// Formats a compact inline exit IP label (`IP · Country · City`, omitting verbose ISP/ASN)
-/// so the Overview top status bar stays on a single row.
+/// with middle ellipsis for long IPv6 addresses so the Overview top status bar stays on a single row.
 #[must_use]
 pub fn format_exit_ip_compact(info: &ExitIpInfo) -> String {
-    let mut parts: Vec<&str> = Vec::with_capacity(3);
-    let ip = info.ip.trim();
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    let ip = format_exit_ip_display(&info.ip);
     if !ip.is_empty() {
         parts.push(ip);
     }
@@ -203,7 +250,7 @@ pub fn format_exit_ip_compact(info: &ExitIpInfo) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        parts.push(country);
+        parts.push(country.to_owned());
     }
     if let Some(city) = info
         .city
@@ -214,7 +261,7 @@ pub fn format_exit_ip_compact(info: &ExitIpInfo) -> String {
             .last()
             .is_none_or(|prev| !prev.eq_ignore_ascii_case(city))
     {
-        parts.push(city);
+        parts.push(city.to_owned());
     }
     parts.join(" · ")
 }
@@ -265,12 +312,20 @@ pub struct OverviewView {
     pub(super) kernel_restart_busy: bool,
     pub(super) sysproxy_toggling: bool,
     pub(super) tun_toggling: bool,
-    pub(super) exit_ip: Option<ExitIpInfo>,
+    pub(super) exit_ip_state: Option<ExitIpState>,
     pub(super) exit_ip_loading: bool,
     pub(super) exit_ip_error: Option<String>,
+    exit_ip_reprobe_task: Option<Task<()>>,
+    exit_ip_stale_reprobe_attempted: bool,
     _traffic_lease: UiTelemetryLease,
     _memory_lease: UiTelemetryLease,
     _store_sub: Subscription,
+}
+
+fn localize_runtime_exit_ip_error(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|detail| rust_i18n::t!("errors.core.exit_ip", detail = detail).into_owned())
 }
 
 impl OverviewView {
@@ -281,14 +336,21 @@ impl OverviewView {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (traffic_lease, memory_lease) = {
+        let (traffic_lease, memory_lease, exit_ip_state, exit_ip_loading, exit_ip_error) = {
             let store_ref = store.read(cx);
+            let runtime = store_ref.runtime();
             (
                 store_ref.acquire_telemetry(TelemetryKind::Traffic),
                 store_ref.acquire_telemetry(TelemetryKind::Memory),
+                runtime.exit_ip.clone(),
+                runtime.exit_ip_loading,
+                localize_runtime_exit_ip_error(runtime.exit_ip_error.as_deref()),
             )
         };
-        let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
+        let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
+            if ev.0 == DomainKind::Runtime {
+                this.sync_exit_ip_from_runtime(cx);
+            }
             if matches!(
                 ev.0,
                 DomainKind::Runtime
@@ -317,13 +379,81 @@ impl OverviewView {
             kernel_restart_busy: false,
             sysproxy_toggling: false,
             tun_toggling: false,
-            exit_ip: None,
-            exit_ip_loading: false,
-            exit_ip_error: None,
+            exit_ip_state,
+            exit_ip_loading,
+            exit_ip_error,
+            exit_ip_reprobe_task: None,
+            exit_ip_stale_reprobe_attempted: false,
             _traffic_lease: traffic_lease,
             _memory_lease: memory_lease,
             _store_sub: store_sub,
         }
+    }
+
+    fn sync_exit_ip_from_runtime(&mut self, cx: &gpui::App) {
+        let runtime = self.store.read(cx).runtime();
+        let prev_stale = self.exit_ip_state.as_ref().is_some_and(|s| s.stale);
+        let prev_checked = self
+            .exit_ip_state
+            .as_ref()
+            .map(|s| s.info.checked_at_unix_secs);
+        self.exit_ip_state = runtime.exit_ip.clone();
+        self.exit_ip_loading = runtime.exit_ip_loading;
+        self.exit_ip_error = localize_runtime_exit_ip_error(runtime.exit_ip_error.as_deref());
+
+        let now_stale = self.exit_ip_state.as_ref().is_some_and(|s| s.stale);
+        let now_checked = self
+            .exit_ip_state
+            .as_ref()
+            .map(|s| s.info.checked_at_unix_secs);
+        if !now_stale {
+            self.exit_ip_reprobe_task = None;
+            self.exit_ip_stale_reprobe_attempted = false;
+        } else if !prev_stale || now_checked != prev_checked {
+            self.exit_ip_stale_reprobe_attempted = false;
+        }
+    }
+
+    fn maybe_schedule_stale_exit_ip_reprobe(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_visible() {
+            self.exit_ip_reprobe_task = None;
+            return;
+        }
+        let is_stale = self.exit_ip_state.as_ref().is_some_and(|s| s.stale);
+        if !is_stale
+            || self.exit_ip_loading
+            || self.exit_ip_error.is_some()
+            || self.exit_ip_stale_reprobe_attempted
+            || self.exit_ip_reprobe_task.is_some()
+        {
+            return;
+        }
+
+        let weak = cx.weak_entity();
+        self.exit_ip_reprobe_task = Some(window.spawn(cx, async move |cx| {
+            cx.background_executor()
+                .timer(EXIT_IP_STALE_REPROBE_DEBOUNCE)
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.exit_ip_reprobe_task = None;
+                    this.sync_exit_ip_from_runtime(cx);
+                    if !window.is_visible()
+                        || this.exit_ip_loading
+                        || this.exit_ip_error.is_some()
+                        || !this.exit_ip_state.as_ref().is_some_and(|s| s.stale)
+                    {
+                        return;
+                    }
+                    this.exit_ip_stale_reprobe_attempted = true;
+                    this.refresh_exit_ip(window, cx);
+                });
+            });
+        }));
     }
 
     /// Returns `true` while `profile_id` has an in-flight subscription refresh.
@@ -532,7 +662,13 @@ impl OverviewView {
     /// Returns the most recent on-demand egress IP lookup result, if checked.
     #[must_use]
     pub fn exit_ip(&self) -> Option<&ExitIpInfo> {
-        self.exit_ip.as_ref()
+        self.exit_ip_state.as_ref().map(|state| &state.info)
+    }
+
+    /// Returns `true` when the cached egress IP result has been marked stale by a routing change.
+    #[must_use]
+    pub fn is_exit_ip_stale(&self) -> bool {
+        self.exit_ip_state.as_ref().is_some_and(|state| state.stale)
     }
 
     /// Returns `true` while an on-demand egress IP lookup is in flight.
@@ -547,13 +683,29 @@ impl OverviewView {
         self.exit_ip_error.as_deref()
     }
 
+    /// Copies the cached public egress IP to the clipboard and surfaces an info toast.
+    pub fn copy_exit_ip(&self, cx: &mut Context<Self>) -> bool {
+        let Some(state) = &self.exit_ip_state else {
+            return false;
+        };
+        let ip = state.info.ip.trim();
+        if ip.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(ip.to_owned()));
+        self.commands
+            .notify_info(rust_i18n::t!("overview.status_bar.exit_ip_copied", ip = ip).into_owned());
+        true
+    }
+
     /// Triggers an on-demand egress IP probe without any background polling.
     ///
     /// Returns `false` if a lookup is already in flight.
     pub fn refresh_exit_ip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.exit_ip_loading {
+        if self.exit_ip_loading || self.store.read(cx).runtime().exit_ip_loading {
             return false;
         }
+        self.exit_ip_reprobe_task = None;
         self.exit_ip_loading = true;
         self.exit_ip_error = None;
         cx.notify();
@@ -568,13 +720,22 @@ impl OverviewView {
                         this.exit_ip_loading = false;
                         match result {
                             Ok(info) => {
-                                this.exit_ip = Some(info);
+                                let stale = this
+                                    .store
+                                    .read(cx)
+                                    .runtime()
+                                    .exit_ip
+                                    .as_ref()
+                                    .is_some_and(|s| s.stale);
+                                this.exit_ip_state = Some(ExitIpState { info, stale });
                                 this.exit_ip_error = None;
+                                if !stale {
+                                    this.exit_ip_stale_reprobe_attempted = false;
+                                }
                             }
                             Err(err) => {
-                                let msg = crate::i18n::localize_core_error(&err);
-                                this.exit_ip_error = Some(msg.clone());
-                                commands.notify_error(msg);
+                                // Keep failure strictly inline on the chip (no duplicate toast).
+                                this.exit_ip_error = Some(crate::i18n::localize_core_error(&err));
                             }
                         }
                         cx.notify();
@@ -680,6 +841,7 @@ impl OverviewView {
 
 impl Render for OverviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.maybe_schedule_stale_exit_ip_reprobe(window, cx);
         let tokens = theme_tokens(cx);
         let (runtime, profiles, proxies, telemetry, settings) = {
             let store = self.store.read(cx);
@@ -986,12 +1148,14 @@ mod tests {
             isp: Some("IKUUU NETWORK LTD".into()),
             asn: Some("AS13335".into()),
             via_proxy: true,
+            route: ExitIpRoute::Proxy,
             checked_at_unix_secs: 1_760_000_000,
         };
         assert_eq!(
             format_exit_ip_compact(&info),
             "103.151.173.219 · Japan · Tokyo"
         );
+        assert_eq!(exit_ip_family_label(&info.ip), "IPv4");
         assert_eq!(
             format_exit_ip_details(&info).as_deref(),
             Some("Japan · Tokyo · IKUUU NETWORK LTD · AS13335")
@@ -1005,6 +1169,7 @@ mod tests {
             isp: None,
             asn: None,
             via_proxy: false,
+            route: ExitIpRoute::Direct,
             checked_at_unix_secs: 1_760_000_000,
         };
         assert_eq!(format_exit_ip_compact(&ip_only), "203.0.113.42");
@@ -1018,12 +1183,31 @@ mod tests {
             isp: Some("AS13335 Cloudflare, Inc.".into()),
             asn: Some("AS13335".into()),
             via_proxy: true,
+            route: ExitIpRoute::PortOnly,
             checked_at_unix_secs: 1_760_000_000,
         };
         assert_eq!(format_exit_ip_compact(&embedded_asn), "1.1.1.1 · Singapore");
         assert_eq!(
             format_exit_ip_details(&embedded_asn).as_deref(),
             Some("Singapore · AS13335 Cloudflare, Inc.")
+        );
+
+        let ipv6 = ExitIpInfo {
+            ip: "2001:0db8:85a3:0000:0000:8a2e:0370:7334".into(),
+            country: Some("Germany".into()),
+            region: None,
+            city: Some("Frankfurt".into()),
+            isp: None,
+            asn: None,
+            via_proxy: true,
+            route: ExitIpRoute::Proxy,
+            checked_at_unix_secs: 1_760_000_000,
+        };
+        assert_eq!(exit_ip_family_label(&ipv6.ip), "IPv6");
+        assert_eq!(format_exit_ip_display(&ipv6.ip), "2001:0db8:…370:7334");
+        assert_eq!(
+            format_exit_ip_compact(&ipv6),
+            "2001:0db8:…370:7334 · Germany · Frankfurt"
         );
     }
 }

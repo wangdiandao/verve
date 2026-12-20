@@ -36,8 +36,8 @@ pub use diagnostics::{
 pub use dynamic_kernel::DynamicMihomoKernel;
 pub use error::{CoreError, TUN_UNAVAILABLE_PREFIX, TunUnavailableReason};
 pub use exit_ip::{
-    DEFAULT_EXIT_IP_ENDPOINTS, ExitIpInfo, ExitIpLookup, ReqwestExitIpLookup, StaticExitIpLookup,
-    parse_exit_ip_json,
+    DEFAULT_EXIT_IP_ENDPOINTS, ExitIpInfo, ExitIpLookup, ExitIpRoute, ReqwestExitIpLookup,
+    StaticExitIpLookup, parse_exit_ip_json,
 };
 pub use geo::{
     ALL_GEO_FILES, BUNDLED_GEO_DATA_DIR_NAME, DEFAULT_GEO_DATA_SOURCES, GEO_ASN_MMDB,
@@ -52,10 +52,10 @@ pub use service_ipc::{
     service_error_kind_from_protocol_code,
 };
 pub use snapshot::{
-    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, KernelExitKind, KernelRecoveryState,
-    KernelTransitionState, ProfileRefreshFailure, ProfilesSlice, ProxiesSlice, RecoveryAction,
-    Revision, RuntimeFault, RuntimeFaultCode, RuntimeSlice, ServiceBusyAction, ServiceStatus,
-    SettingsSlice, SnapshotStore, TelemetrySlice,
+    ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ExitIpState, KernelExitKind,
+    KernelRecoveryState, KernelTransitionState, ProfileRefreshFailure, ProfilesSlice, ProxiesSlice,
+    RecoveryAction, Revision, RuntimeFault, RuntimeFaultCode, RuntimeSlice, ServiceBusyAction,
+    ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, DirectBypass, DirectDnsLookup,

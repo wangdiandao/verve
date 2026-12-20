@@ -1245,3 +1245,166 @@ fn overview_default_1080x720_fits_viewport_without_dock_and_deduplicates_switche
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn overview_exit_ip_persists_across_navigation_and_renders_stale_state(cx: &mut TestAppContext) {
+    use gpui_material::test::TestAppContextExt as _;
+
+    let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), true);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio");
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("cfg");
+    let lookup_info = verve_core::ExitIpInfo {
+        ip: "203.0.113.77".into(),
+        country: Some("Japan".into()),
+        region: Some("Tokyo".into()),
+        city: Some("Tokyo".into()),
+        isp: Some("ExampleNet".into()),
+        asn: Some("AS64512".into()),
+        via_proxy: false,
+        route: verve_core::ExitIpRoute::Direct,
+        checked_at_unix_secs: 1_760_000_000,
+    };
+
+    let mut handle = rt
+        .block_on(async {
+            AppCoordinator::spawn(
+                cfg_mgr,
+                CompilerPipeline::default(),
+                KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+                Arc::new(OverviewTestKernel),
+                CoordinatorConfig {
+                    control_endpoint: ControlEndpoint::default_for_session("overview-exit-ip-nav"),
+                    system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                    exit_ip_lookup: Some(Arc::new(verve_core::StaticExitIpLookup::new(
+                        lookup_info,
+                    ))),
+                    ..Default::default()
+                },
+            )
+        })
+        .expect("spawn coordinator");
+    let snapshots = Arc::clone(handle.snapshots());
+
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let store = cx.new(|cx| {
+        UiStore::new(
+            Arc::clone(&snapshots),
+            telemetry_source,
+            rt.handle().clone(),
+            cx,
+        )
+    });
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+
+    let opts = cx.read(|cx| sized_window_options(1080.0, 720.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window_handle, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+    let mut visual_cx = VisualTestContext::from_window(window_handle, cx);
+
+    // 1. Trigger Exit IP lookup from the top-bar kernel menu while on Overview.
+    visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        assert!(shell.update(cx, |s, cx| s.trigger_topbar_exit_ip_lookup(window, cx)));
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        visual_cx.run_until_parked();
+        if visual_cx.read(|cx| {
+            let rt = store.read(cx).runtime();
+            rt.exit_ip.is_some() && !rt.exit_ip_loading
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for exit_ip");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. Navigate away to Settings, mark exit_ip stale via routing change, and navigate back.
+    visual_cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.navigate(RouteId::Settings, window, cx));
+        let _ = window.draw(cx);
+    });
+    rt.block_on(async {
+        handle
+            .bus()
+            .set_proxy_mode(ProxyMode::Global)
+            .await
+            .expect("switch mode to Global");
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        visual_cx.run_until_parked();
+        if visual_cx.read(|cx| {
+            store
+                .read(cx)
+                .runtime()
+                .exit_ip
+                .as_ref()
+                .is_some_and(|s| s.stale)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for exit_ip stale"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 3. Return to Overview: cached IP survives navigation and renders copy + trailing refresh button.
+    visual_cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.navigate(RouteId::Overview, window, cx));
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+        let copy_slot = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("overview-exit-ip-copy-slot"),
+        );
+        assert!(
+            copy_slot.is_some(),
+            "populated Exit IP chip must persist across route navigation"
+        );
+        let refresh_btn = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("overview-exit-ip-refresh"),
+        );
+        assert!(
+            refresh_btn.is_some(),
+            "trailing refresh icon button must render beside populated Exit IP chip"
+        );
+        assert!(
+            store
+                .read(cx)
+                .runtime()
+                .exit_ip
+                .as_ref()
+                .is_some_and(|s| s.info.ip == "203.0.113.77" && s.stale),
+            "cached IP and stale flag must survive returning to Overview"
+        );
+    });
+
+    drop(shell);
+    visual_cx.update(|window, _| {
+        window.remove_window();
+    });
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

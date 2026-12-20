@@ -662,6 +662,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_runtime(|runtime| {
             runtime.proxy_mode = mode;
         });
+        if mode_changed {
+            self.mark_exit_ip_stale();
+        }
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
@@ -714,6 +717,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         self.syncable.system_proxy_enabled = enabled;
         self.config_manager.save_syncable(&self.syncable)?;
+        self.mark_exit_ip_stale();
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
         });
@@ -1021,6 +1025,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             "tun_disabled"
         })
         .await;
+        self.mark_exit_ip_stale();
 
         Ok(())
     }

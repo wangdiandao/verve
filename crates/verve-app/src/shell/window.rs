@@ -838,6 +838,50 @@ impl AppShell {
         true
     }
 
+    /// Triggers an on-demand egress IP lookup from the top-bar kernel menu.
+    ///
+    /// Shares the in-memory `RuntimeSlice::exit_ip` state with Overview; when triggered from a
+    /// non-Overview route, surfaces the result or error in a toast.
+    pub fn trigger_topbar_exit_ip_lookup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.store.read(cx).runtime().exit_ip_loading {
+            return false;
+        }
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.lookup_exit_ip().await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let on_overview = this.active_route == RouteId::Overview;
+                        if !on_overview {
+                            match res {
+                                Ok(info) => {
+                                    let route =
+                                        crate::features::overview::format_exit_ip_route_label(
+                                            &info,
+                                        );
+                                    let summary =
+                                        crate::features::overview::format_exit_ip_summary(&info);
+                                    this.commands.notify_info(format!("{summary} · {route}"));
+                                }
+                                Err(err) => {
+                                    this.commands.notify_core_error(&err);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
     /// Triggers kernel restart from the runtime alert banner with an in-flight guard.
     pub fn trigger_alert_restart_kernel(
         &mut self,
@@ -1259,6 +1303,7 @@ impl AppShell {
         let weak_primary = cx.weak_entity();
         let weak_toggle = cx.weak_entity();
         let weak_restart = cx.weak_entity();
+        let weak_exit_ip = cx.weak_entity();
         let cmds_copy = self.commands.clone();
         let cmds_theme = self.commands.clone();
         let next_theme_mode = if tokens.is_dark { "light" } else { "dark" };
@@ -1305,6 +1350,16 @@ impl AppShell {
             .on_activate(move |window, cx| {
                 let _ = weak_restart.update(cx, |shell, cx| {
                     shell.trigger_topbar_kernel_action(TopbarKernelAction::Restart, window, cx);
+                });
+            }),
+            MenuItem::new(
+                "kernel-menu-exit-ip",
+                rust_i18n::t!("overview.status_bar.exit_ip_refresh").into_owned(),
+            )
+            .leading(|| symbol_icon(Symbol::MY_LOCATION).size(px(18.0)))
+            .on_activate(move |window, cx| {
+                let _ = weak_exit_ip.update(cx, |shell, cx| {
+                    shell.trigger_topbar_exit_ip_lookup(window, cx);
                 });
             }),
             MenuItem::new(
