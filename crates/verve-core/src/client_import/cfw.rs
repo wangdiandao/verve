@@ -15,8 +15,9 @@ use crate::subscription::MAX_SUBSCRIPTION_BODY_BYTES;
 use super::common::{
     HotkeyTarget, ReadContext, SourceReader, apply_hotkey_bindings, compile_regex,
     deep_merge_mappings, extract_dns_yaml, extract_hotkey_shortcut, extract_mixed_port_checked,
-    extract_tun_config, get, get_bool, get_i64, get_str, get_string_or_number, get_u64,
-    is_http_url, is_safe_file_name, meaningful_merge, normalize_locale_tag, normalize_log_level,
+    extract_sniffer_mode, extract_tun_config, get, get_bool, get_i64, get_str,
+    get_string_or_number, get_u64, is_http_url, is_safe_file_name, meaningful_merge,
+    normalize_find_process_mode_opt, normalize_locale_tag, normalize_log_level,
     normalize_theme_mode, parse_bypass_list, parse_mapping, string_list, to_yaml,
 };
 use super::{
@@ -1174,7 +1175,19 @@ fn plan_preferences(
     let test_url = get_str(cfw_settings, "latencyUrl").filter(|url| is_http_url(url));
     let timeout = get_u64(cfw_settings, "latencyTimeout").filter(|ms| *ms > 0);
 
-    if log_level.is_some() || unified_delay.is_some() || test_url.is_some() || timeout.is_some() {
+    let sniffer_mode =
+        extract_sniffer_mode(core_config).or_else(|| mixin_map.and_then(extract_sniffer_mode));
+    let find_process_mode = get_str(core_config, "find-process-mode")
+        .or_else(|| mixin_map.and_then(|m| get_str(m, "find-process-mode")))
+        .and_then(normalize_find_process_mode_opt);
+
+    if log_level.is_some()
+        || unified_delay.is_some()
+        || test_url.is_some()
+        || timeout.is_some()
+        || sniffer_mode.is_some()
+        || find_process_mode.is_some()
+    {
         prefs.kernel = Some(ClientKernelPlan {
             log_level: log_level.map_or_else(|| current.log_level.clone(), str::to_owned),
             unified_delay: unified_delay.unwrap_or(current.unified_delay),
@@ -1185,6 +1198,8 @@ fn plan_preferences(
                 .map_or(current.default_delay_test_timeout_ms, |ms| {
                     ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
                 }),
+            sniffer_mode,
+            find_process_mode: find_process_mode.map(str::to_owned),
         });
     }
 

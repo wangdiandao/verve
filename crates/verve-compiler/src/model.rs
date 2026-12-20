@@ -165,6 +165,10 @@ const fn default_true() -> bool {
     true
 }
 
+fn default_find_process_mode() -> String {
+    verve_config::DEFAULT_FIND_PROCESS_MODE.to_owned()
+}
+
 /// Runtime network and control-plane settings injected by [`crate::RuntimeInjectionStage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInjectionConfig {
@@ -191,12 +195,34 @@ pub struct RuntimeInjectionConfig {
     /// Whether Mihomo concurrent TCP dialing (`tcp-concurrent`) is enabled.
     #[serde(default = "default_true")]
     pub tcp_concurrent: bool,
+    /// Three-state domain sniffer policy (`auto`, `on`, or `off`).
+    ///
+    /// When `None`, [`Self::effective_sniffer_mode`] derives `On` if `dns.sniffer_enabled` is
+    /// `true` and `Auto` otherwise.
+    #[serde(default)]
+    pub sniffer_mode: Option<verve_config::SnifferMode>,
+    /// Mihomo `find-process-mode` (`"strict"` by default, `"always"`, or `"off"`).
+    #[serde(default = "default_find_process_mode")]
+    pub find_process_mode: String,
     /// Optional DNS override configuration (curated form or raw YAML dual-mode).
     #[serde(default)]
     pub dns: verve_config::DnsConfig,
     /// Opt-in Mihomo external TCP controller configuration (disabled by default).
     #[serde(default)]
     pub external_controller: verve_config::ExternalControllerConfig,
+}
+
+impl RuntimeInjectionConfig {
+    /// Returns the effective domain sniffer policy (`sniffer_mode`, falling back to
+    /// `dns.sniffer_enabled`: `true => On`, `false => Auto`).
+    #[must_use]
+    pub const fn effective_sniffer_mode(&self) -> verve_config::SnifferMode {
+        match self.sniffer_mode {
+            Some(mode) => mode,
+            None if self.dns.sniffer_enabled => verve_config::SnifferMode::On,
+            None => verve_config::SnifferMode::Auto,
+        }
+    }
 }
 
 /// Immutable inputs consumed across all stages of [`crate::CompilerPipeline`].

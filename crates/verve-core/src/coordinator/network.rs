@@ -171,6 +171,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_set_tcp_concurrent(enabled).await;
                 send_reply("set_tcp_concurrent", reply, res);
             }
+            KernelCommand::SetSnifferMode { mode, reply } => {
+                let res = self.handle_set_sniffer_mode(mode).await;
+                send_reply("set_sniffer_mode", reply, res);
+            }
+            KernelCommand::SetFindProcessMode { mode, reply } => {
+                let res = self.handle_set_find_process_mode(mode).await;
+                send_reply("set_find_process_mode", reply, res);
+            }
             KernelCommand::SetMihomoBinaryPath { binary_path, reply } => {
                 let res = self.handle_set_mihomo_binary_path(binary_path);
                 send_reply("set_mihomo_binary_path", reply, res);
@@ -1194,6 +1202,72 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         candidate.normalize_and_validate()?;
 
         let changed = candidate.tcp_concurrent != self.syncable.tcp_concurrent;
+        let prev_syncable = std::mem::replace(&mut self.syncable, candidate);
+
+        if changed
+            && self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+            && let Err(err) = self
+                .compile_reload_and_refresh_active(&active_id, None)
+                .await
+        {
+            self.syncable = prev_syncable;
+            return Err(err);
+        }
+
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        Ok(())
+    }
+
+    /// Transactional domain sniffer mode update (`auto` / `on` / `off`); persists `sniffer_mode`
+    /// while mirroring `dns.sniffer_enabled` for downgrade compatibility, and reloads the running
+    /// kernel via `ApplyPlan::Reload`.
+    pub(super) async fn handle_set_sniffer_mode(
+        &mut self,
+        mode: verve_config::SnifferMode,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.set_sniffer_mode(mode);
+        candidate.normalize_and_validate()?;
+
+        let effective_changed =
+            candidate.effective_sniffer_mode() != self.syncable.effective_sniffer_mode();
+        let prev_syncable = std::mem::replace(&mut self.syncable, candidate);
+
+        if effective_changed
+            && self.supervisor.is_running()
+            && let Some(active_id) = self.syncable.active_profile_id.clone()
+            && let Err(err) = self
+                .compile_reload_and_refresh_active(&active_id, None)
+                .await
+        {
+            self.syncable = prev_syncable;
+            return Err(err);
+        }
+
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
+        });
+
+        Ok(())
+    }
+
+    /// Transactional `find-process-mode` update (`strict` / `always` / `off`); reloads the running
+    /// kernel via `ApplyPlan::Reload` when changed.
+    pub(super) async fn handle_set_find_process_mode(
+        &mut self,
+        mode: String,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.syncable.clone();
+        candidate.find_process_mode = mode;
+        candidate.normalize_and_validate()?;
+
+        let changed = candidate.find_process_mode != self.syncable.find_process_mode;
         let prev_syncable = std::mem::replace(&mut self.syncable, candidate);
 
         if changed

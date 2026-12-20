@@ -206,6 +206,8 @@ fn syncable_and_local_configs_round_trip() {
         default_delay_test_timeout_ms: 4_500,
         unified_delay: true,
         tcp_concurrent: true,
+        sniffer_mode: Some(verve_config::SnifferMode::On),
+        find_process_mode: "always".into(),
         auto_close_connections: true,
         dns: DnsConfig {
             enabled: true,
@@ -1622,4 +1624,78 @@ dns:
     assert!(scrubbed.contains("dns.nextdns.io/<REDACTED>"));
     assert!(scrubbed.contains("sub.example.com/link/<REDACTED>"));
     assert!(scrubbed.contains("sub.example.com/api/v1/<REDACTED>/clash.yaml"));
+}
+
+#[test]
+fn sniffer_mode_and_find_process_mode_v1_compat_and_downgrade() {
+    use verve_config::{
+        CURRENT_SYNCABLE_SCHEMA_VERSION, DEFAULT_FIND_PROCESS_MODE, DEFAULT_SNIFFER_SKIP_DOMAINS,
+        SnifferMode,
+    };
+
+    assert_eq!(CURRENT_SYNCABLE_SCHEMA_VERSION, 1);
+    assert_eq!(DEFAULT_FIND_PROCESS_MODE, "strict");
+    assert_eq!(
+        DEFAULT_SNIFFER_SKIP_DOMAINS,
+        [
+            "Mijia Cloud",
+            "dlg.io.mi.com",
+            "+.push.apple.com",
+            "+.oray.com",
+            "+.sunlogin.net",
+        ]
+    );
+
+    // 1. Legacy v1 settings.toml without `sniffer_mode` or `find_process_mode`:
+    //    `dns.sniffer_enabled = true` -> effective `On`, `false` -> effective `Auto`.
+    let legacy_on =
+        SyncableConfig::from_toml_str("schema_version = 1\n[dns]\nsniffer_enabled = true\n")
+            .expect("legacy sniffer on parses");
+    assert_eq!(legacy_on.sniffer_mode, None);
+    assert_eq!(legacy_on.effective_sniffer_mode(), SnifferMode::On);
+    assert_eq!(legacy_on.find_process_mode, "strict");
+
+    let legacy_off =
+        SyncableConfig::from_toml_str("schema_version = 1\n[dns]\nsniffer_enabled = false\n")
+            .expect("legacy sniffer off parses");
+    assert_eq!(legacy_off.sniffer_mode, None);
+    assert_eq!(legacy_off.effective_sniffer_mode(), SnifferMode::Auto);
+
+    // 2. Setting `sniffer_mode` mirrors `dns.sniffer_enabled` on save for downgrade safety.
+    let mut cfg = SyncableConfig::default();
+    cfg.set_sniffer_mode(SnifferMode::On);
+    cfg.find_process_mode = " ALWAYS ".into();
+    let toml_on = cfg.to_toml_string().expect("serialize on");
+    let reloaded_on = SyncableConfig::from_toml_str(&toml_on).expect("reload on");
+    assert_eq!(reloaded_on.sniffer_mode, Some(SnifferMode::On));
+    assert!(reloaded_on.dns.sniffer_enabled);
+    assert_eq!(reloaded_on.effective_sniffer_mode(), SnifferMode::On);
+    assert_eq!(reloaded_on.find_process_mode, "always");
+
+    cfg.set_sniffer_mode(SnifferMode::Off);
+    cfg.find_process_mode = "Off".into();
+    let toml_off = cfg.to_toml_string().expect("serialize off");
+    let reloaded_off = SyncableConfig::from_toml_str(&toml_off).expect("reload off");
+    assert_eq!(reloaded_off.sniffer_mode, Some(SnifferMode::Off));
+    assert!(!reloaded_off.dns.sniffer_enabled);
+    assert_eq!(reloaded_off.effective_sniffer_mode(), SnifferMode::Off);
+    assert_eq!(reloaded_off.find_process_mode, "off");
+
+    cfg.set_sniffer_mode(SnifferMode::Auto);
+    let toml_auto = cfg.to_toml_string().expect("serialize auto");
+    let reloaded_auto = SyncableConfig::from_toml_str(&toml_auto).expect("reload auto");
+    assert_eq!(reloaded_auto.sniffer_mode, Some(SnifferMode::Auto));
+    assert!(!reloaded_auto.dns.sniffer_enabled);
+    assert_eq!(reloaded_auto.effective_sniffer_mode(), SnifferMode::Auto);
+
+    // 3. Invalid `find_process_mode` is rejected.
+    let bad =
+        SyncableConfig::from_toml_str("schema_version = 1\nfind_process_mode = \"invalid\"\n");
+    assert!(matches!(
+        bad,
+        Err(ConfigError::InvalidField {
+            field: "find_process_mode",
+            ..
+        })
+    ));
 }

@@ -317,6 +317,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 kernel.default_delay_test_timeout_ms,
             )
             .await?;
+            if let Some(sniffer_mode) = kernel.sniffer_mode {
+                self.handle_set_sniffer_mode(sniffer_mode).await?;
+            }
+            if let Some(ref find_process_mode) = kernel.find_process_mode {
+                self.handle_set_find_process_mode(find_process_mode.clone())
+                    .await?;
+            }
         }
         if let Some(hotkeys) = &prefs.hotkeys {
             let sync = self.handle_update_hotkeys(hotkeys.clone())?;

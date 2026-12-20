@@ -16,7 +16,7 @@ use crate::schema::{
 
 pub use dns::{
     DEFAULT_DNS_RAW_YAML, DEFAULT_FAKE_IP_FILTERS, DEFAULT_FAKE_IP_RANGE, DEFAULT_FAKE_IP_RANGE6,
-    DEFAULT_PROXY_SERVER_NAMESERVERS, DnsConfig,
+    DEFAULT_PROXY_SERVER_NAMESERVERS, DEFAULT_SNIFFER_SKIP_DOMAINS, DnsConfig, SnifferMode,
 };
 pub use external_controller::{
     DEFAULT_EXTERNAL_CONTROLLER_ADDR, ExternalControllerConfig, GENERATED_CONTROLLER_SECRET_LEN,
@@ -107,6 +107,13 @@ pub const MIN_SUBSCRIPTION_TIMEOUT_SECS: u64 = 1;
 /// Maximum permitted remote subscription HTTP timeout in seconds.
 pub const MAX_SUBSCRIPTION_TIMEOUT_SECS: u64 = 300;
 
+/// Default Mihomo `find-process-mode` (`"strict"`).
+pub const DEFAULT_FIND_PROCESS_MODE: &str = "strict";
+
+fn default_find_process_mode() -> String {
+    DEFAULT_FIND_PROCESS_MODE.to_owned()
+}
+
 pub(crate) fn clean_string_list(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -173,6 +180,16 @@ pub struct SyncableConfig {
     pub unified_delay: bool,
     /// Whether Mihomo concurrent TCP dialing (`tcp-concurrent`) is enabled.
     pub tcp_concurrent: bool,
+    /// Three-state domain sniffing policy (`auto`, `on`, or `off`).
+    ///
+    /// When `None` (legacy `v1` `settings.toml` without `sniffer_mode`), [`Self::effective_sniffer_mode`]
+    /// derives `On` if `dns.sniffer_enabled` is `true` and `Auto` otherwise. Saving an explicit
+    /// `sniffer_mode` mirrors `dns.sniffer_enabled = (mode == SnifferMode::On)` for safe downgrades.
+    #[serde(default)]
+    pub sniffer_mode: Option<SnifferMode>,
+    /// Mihomo `find-process-mode` (`"strict"` by default, `"always"`, or `"off"`).
+    #[serde(default = "default_find_process_mode")]
+    pub find_process_mode: String,
     /// Whether active connections are automatically closed when switching proxy nodes.
     pub auto_close_connections: bool,
     /// DNS override configuration (curated form or raw YAML dual-mode).
@@ -217,6 +234,8 @@ impl Default for SyncableConfig {
             default_delay_test_timeout_ms: DEFAULT_DELAY_TEST_TIMEOUT_MS,
             unified_delay: true,
             tcp_concurrent: true,
+            sniffer_mode: None,
+            find_process_mode: default_find_process_mode(),
             auto_close_connections: true,
             dns: DnsConfig::default(),
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
@@ -252,6 +271,27 @@ impl SyncableConfig {
         let mut normalized = self.clone();
         normalized.normalize_and_validate()?;
         Ok(toml::to_string_pretty(&normalized)?)
+    }
+
+    /// Returns the effective domain sniffer policy (`auto`, `on`, or `off`).
+    ///
+    /// When `sniffer_mode` is unset (for example on a legacy `v1` `settings.toml` written before
+    /// `sniffer_mode` existed), maps `dns.sniffer_enabled == true` to [`SnifferMode::On`] and
+    /// `false` to [`SnifferMode::Auto`].
+    #[must_use]
+    pub const fn effective_sniffer_mode(&self) -> SnifferMode {
+        match self.sniffer_mode {
+            Some(mode) => mode,
+            None if self.dns.sniffer_enabled => SnifferMode::On,
+            None => SnifferMode::Auto,
+        }
+    }
+
+    /// Sets `sniffer_mode` and mirrors `dns.sniffer_enabled = (mode == SnifferMode::On)` so
+    /// downgrading to an older Verve version preserves explicit `on` vs non-forced intent.
+    pub fn set_sniffer_mode(&mut self, mode: SnifferMode) {
+        self.sniffer_mode = Some(mode);
+        self.dns.sniffer_enabled = mode == SnifferMode::On;
     }
 
     /// Returns the provider homepage URL associated with `profile_id`, if recorded.
@@ -398,6 +438,10 @@ impl SyncableConfig {
             });
         }
         self.dns.normalize_and_validate()?;
+        if let Some(mode) = self.sniffer_mode {
+            self.dns.sniffer_enabled = mode == SnifferMode::On;
+        }
+        self.find_process_mode = normalize_find_process_mode(&self.find_process_mode)?;
         if self.log_retention_days > MAX_LOG_RETENTION_DAYS {
             return Err(ConfigError::InvalidField {
                 field: "log_retention_days",
@@ -611,6 +655,19 @@ fn normalize_theme_mode(raw: &str) -> Result<String, ConfigError> {
             field: "theme_mode",
             value: raw.to_owned(),
             reason: "expected one of \"system\", \"light\", or \"dark\"".into(),
+        }),
+    }
+}
+
+/// Normalizes and validates Mihomo `find-process-mode` (`"strict"`, `"always"`, or `"off"`).
+pub fn normalize_find_process_mode(raw: &str) -> Result<String, ConfigError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "strict" | "always" | "off" => Ok(normalized),
+        _ => Err(ConfigError::InvalidField {
+            field: "find_process_mode",
+            value: raw.to_owned(),
+            reason: "expected one of \"strict\", \"always\", or \"off\"".into(),
         }),
     }
 }

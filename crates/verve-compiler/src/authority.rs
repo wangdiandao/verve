@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use crate::RuntimeInjectionConfig;
 
 /// Top-level keys always owned by runtime injection.
-const ALWAYS_PROTECTED: [&str; 16] = [
+const ALWAYS_PROTECTED: [&str; 17] = [
     "mixed-port",
     "port",
     "socks-port",
@@ -22,6 +22,7 @@ const ALWAYS_PROTECTED: [&str; 16] = [
     "ipv6",
     "unified-delay",
     "tcp-concurrent",
+    "find-process-mode",
     "mode",
     "log-level",
     "external-controller",
@@ -132,7 +133,10 @@ impl ProtectedFields {
             fields.push(Field::Path(vec!["dns", "ipv6"]));
         }
 
-        if runtime.dns.sniffer_enabled {
+        if matches!(
+            runtime.effective_sniffer_mode(),
+            verve_config::SnifferMode::On | verve_config::SnifferMode::Off
+        ) {
             fields.push(Field::Path(vec!["sniffer", "enable"]));
         }
 
@@ -235,6 +239,8 @@ mod tests {
             tun: crate::TunInjectionConfig::default(),
             unified_delay: false,
             tcp_concurrent: true,
+            sniffer_mode: None,
+            find_process_mode: verve_config::DEFAULT_FIND_PROCESS_MODE.to_owned(),
             dns: dns_config,
             external_controller: verve_config::ExternalControllerConfig::default(),
         }

@@ -13,10 +13,11 @@ use crate::error::CoreError;
 
 use super::common::{
     HotkeyTarget, ReadContext, apply_hotkey_bindings, build_profile_merge, deep_merge_mappings,
-    extract_dns_yaml, extract_hotkey_shortcut, extract_mixed_port_checked, extract_tun_config, get,
-    get_bool, get_str, get_string_or_number, get_u64, is_http_url, meaningful_merge,
-    meaningful_script, normalize_locale_tag, normalize_log_level, normalize_theme_mode,
-    parse_bypass_list, parse_css_color_argb, parse_hex_rgb, parse_mapping, string_list, to_yaml,
+    extract_dns_yaml, extract_hotkey_shortcut, extract_mixed_port_checked, extract_sniffer_mode,
+    extract_tun_config, get, get_bool, get_str, get_string_or_number, get_u64, is_http_url,
+    meaningful_merge, meaningful_script, normalize_find_process_mode_opt, normalize_locale_tag,
+    normalize_log_level, normalize_theme_mode, parse_bypass_list, parse_css_color_argb,
+    parse_hex_rgb, parse_mapping, string_list, to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -465,11 +466,16 @@ fn plan_cvr_preferences(
     let auto_close = get_bool(verge, "auto_close_connection");
     let test_url = get_str(verge, "default_latency_test").filter(|url| is_http_url(url));
     let timeout = get_u64(verge, "default_latency_timeout").filter(|ms| *ms > 0);
+    let sniffer_mode = extract_sniffer_mode(config);
+    let find_process_mode =
+        get_str(config, "find-process-mode").and_then(normalize_find_process_mode_opt);
     if log_level.is_some()
         || unified_delay.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
+        || sniffer_mode.is_some()
+        || find_process_mode.is_some()
     {
         prefs.kernel = Some(ClientKernelPlan {
             log_level: log_level.map_or_else(|| current.log_level.clone(), str::to_owned),
@@ -481,6 +487,8 @@ fn plan_cvr_preferences(
                 .map_or(current.default_delay_test_timeout_ms, |ms| {
                     ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
                 }),
+            sniffer_mode,
+            find_process_mode: find_process_mode.map(str::to_owned),
         });
     }
     prefs
@@ -782,7 +790,15 @@ fn plan_clash_verge_preferences(
     let unified_delay = get_bool(config, "unified-delay");
     let auto_close = get_bool(verge, "auto_close_connection");
     let test_url = get_str(verge, "default_latency_test").filter(|url| is_http_url(url));
-    if log_level.is_some() || unified_delay.is_some() || auto_close.is_some() || test_url.is_some()
+    let sniffer_mode = extract_sniffer_mode(config);
+    let find_process_mode =
+        get_str(config, "find-process-mode").and_then(normalize_find_process_mode_opt);
+    if log_level.is_some()
+        || unified_delay.is_some()
+        || auto_close.is_some()
+        || test_url.is_some()
+        || sniffer_mode.is_some()
+        || find_process_mode.is_some()
     {
         prefs.kernel = Some(ClientKernelPlan {
             log_level: log_level.map_or_else(|| current.log_level.clone(), str::to_owned),
@@ -792,6 +808,8 @@ fn plan_clash_verge_preferences(
                 .map_or_else(|| current.default_delay_test_url.clone(), str::to_owned),
             // Original Clash Verge does not have `default_latency_timeout`.
             default_delay_test_timeout_ms: current.default_delay_test_timeout_ms,
+            sniffer_mode,
+            find_process_mode: find_process_mode.map(str::to_owned),
         });
     }
     prefs
@@ -1633,12 +1651,21 @@ fn plan_nyanpasu_preferences(
     let timeout = get_u64(app_cfg, "default_latency_timeout_ms")
         .or_else(|| get_u64(app_cfg, "default_latency_timeout"))
         .filter(|ms| *ms > 0);
+    let sniffer_mode = overrides
+        .and_then(extract_sniffer_mode)
+        .or_else(|| extract_sniffer_mode(clash_cfg));
+    let find_process_mode = overrides
+        .and_then(|m| get_str(m, "find-process-mode"))
+        .or_else(|| get_str(clash_cfg, "find-process-mode"))
+        .and_then(normalize_find_process_mode_opt);
 
     if log_level.is_some()
         || unified_delay.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
+        || sniffer_mode.is_some()
+        || find_process_mode.is_some()
     {
         prefs.kernel = Some(ClientKernelPlan {
             log_level: log_level.map_or_else(|| current.log_level.clone(), str::to_owned),
@@ -1650,6 +1677,8 @@ fn plan_nyanpasu_preferences(
                 .map_or(current.default_delay_test_timeout_ms, |ms| {
                     ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
                 }),
+            sniffer_mode,
+            find_process_mode: find_process_mode.map(str::to_owned),
         });
     }
     prefs

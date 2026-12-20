@@ -46,6 +46,8 @@ fn base_context() -> CompileContext {
             tun: TunInjectionConfig::default(),
             unified_delay: false,
             tcp_concurrent: true,
+            sniffer_mode: None,
+            find_process_mode: verve_config::DEFAULT_FIND_PROCESS_MODE.to_owned(),
             dns: verve_config::DnsConfig::default(),
             external_controller: verve_config::ExternalControllerConfig::default(),
         },
@@ -246,6 +248,8 @@ rules:
         },
         unified_delay: true,
         tcp_concurrent: true,
+        sniffer_mode: None,
+        find_process_mode: verve_config::DEFAULT_FIND_PROCESS_MODE.to_owned(),
         dns: verve_config::DnsConfig::default(),
         external_controller: verve_config::ExternalControllerConfig::default(),
     };
@@ -2211,4 +2215,107 @@ fn quickjs_blocked_globals_enrich_reference_errors_without_breaking_typeof() {
             err.message
         );
     }
+}
+
+#[test]
+fn sniffer_three_state_and_find_process_mode_authority_rules() {
+    use verve_config::{DEFAULT_SNIFFER_SKIP_DOMAINS, SnifferMode};
+
+    let pipeline = CompilerPipeline::default();
+    let plain_profile = "proxies: []\nrules:\n  - MATCH,DIRECT\n";
+
+    // 1. Default `Auto` injects safe sniffer defaults when absent, plus `find-process-mode: strict`.
+    let ctx_auto = base_context();
+    let compiled_auto = pipeline
+        .compile_to_yaml(plain_profile, &ctx_auto)
+        .expect("auto compiles");
+    let doc = &compiled_auto.document;
+    assert_eq!(doc["find-process-mode"], json!("strict"));
+    assert_eq!(doc["sniffer"]["enable"], json!(true));
+    assert_eq!(doc["sniffer"]["force-dns-mapping"], json!(true));
+    assert_eq!(doc["sniffer"]["parse-pure-ip"], json!(true));
+    assert_eq!(doc["sniffer"]["override-destination"], json!(true));
+    assert_eq!(
+        doc["sniffer"]["skip-domain"],
+        json!(DEFAULT_SNIFFER_SKIP_DOMAINS)
+    );
+
+    // 2. Under `Auto`, an override declaring `sniffer` (even `enable: false`) is respected without
+    //    emitting an ignored-change warning for `sniffer.enable`.
+    let mut ctx_auto_override = base_context();
+    ctx_auto_override.runtime.sniffer_mode = Some(SnifferMode::Auto);
+    ctx_auto_override.profile_merge_yaml = Some(
+        "sniffer:\n  enable: false\n  skip-domain:\n    - custom.lan\nfind-process-mode: off\n"
+            .into(),
+    );
+    let report_auto = pipeline.compile_report(plain_profile, &ctx_auto_override);
+    assert!(report_auto.diagnostics.is_empty());
+    assert!(
+        !report_auto
+            .logs
+            .iter()
+            .any(|l| l.message.contains("sniffer.enable")),
+        "auto mode must not lock sniffer.enable: {:?}",
+        report_auto.logs
+    );
+    assert!(
+        report_auto
+            .logs
+            .iter()
+            .any(|l| l.message.contains("ignored change to `find-process-mode`")),
+        "find-process-mode must be in ALWAYS_PROTECTED: {:?}",
+        report_auto.logs
+    );
+    let yaml_auto: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(report_auto.yaml.as_deref().unwrap()).unwrap();
+    assert_eq!(yaml_auto["sniffer"]["enable"].as_bool(), Some(false));
+    assert_eq!(yaml_auto["find-process-mode"].as_str(), Some("strict"));
+
+    // 3. Under `On`, forces `sniffer.enable = true`, preserves custom sub-keys, fills missing
+    //    sub-keys, and warns when an override tries to change `sniffer.enable`.
+    let mut ctx_on = base_context();
+    ctx_on.runtime.sniffer_mode = Some(SnifferMode::On);
+    ctx_on.runtime.find_process_mode = "always".into();
+    ctx_on.profile_merge_yaml =
+        Some("sniffer:\n  enable: false\n  skip-domain:\n    - custom.lan\n".into());
+    let report_on = pipeline.compile_report(plain_profile, &ctx_on);
+    assert!(
+        report_on
+            .logs
+            .iter()
+            .any(|l| l.message.contains("ignored change to `sniffer.enable`")),
+        "on mode must lock sniffer.enable: {:?}",
+        report_on.logs
+    );
+    let yaml_on: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(report_on.yaml.as_deref().unwrap()).unwrap();
+    assert_eq!(yaml_on["sniffer"]["enable"].as_bool(), Some(true));
+    assert_eq!(
+        yaml_on["sniffer"]["force-dns-mapping"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        yaml_on["sniffer"]["skip-domain"][0].as_str(),
+        Some("custom.lan")
+    );
+    assert_eq!(yaml_on["find-process-mode"].as_str(), Some("always"));
+
+    // 4. Under `Off`, forces `sniffer.enable = false` and warns when an override enables it.
+    let mut ctx_off = base_context();
+    ctx_off.runtime.sniffer_mode = Some(SnifferMode::Off);
+    ctx_off.runtime.find_process_mode = "off".into();
+    ctx_off.profile_merge_yaml = Some("sniffer:\n  enable: true\n".into());
+    let report_off = pipeline.compile_report(plain_profile, &ctx_off);
+    assert!(
+        report_off
+            .logs
+            .iter()
+            .any(|l| l.message.contains("ignored change to `sniffer.enable`")),
+        "off mode must lock sniffer.enable: {:?}",
+        report_off.logs
+    );
+    let yaml_off: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(report_off.yaml.as_deref().unwrap()).unwrap();
+    assert_eq!(yaml_off["sniffer"]["enable"].as_bool(), Some(false));
+    assert_eq!(yaml_off["find-process-mode"].as_str(), Some("off"));
 }

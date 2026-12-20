@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 use verve_config::{
-    DnsConfig, HotkeysConfig, ProfileEntry, ProfileSource, SyncableConfig, TunConfig,
+    DnsConfig, HotkeysConfig, ProfileEntry, ProfileSource, SnifferMode, SyncableConfig, TunConfig,
 };
 
 use crate::error::CoreError;
@@ -483,6 +483,12 @@ pub struct ClientKernelPlan {
     pub default_delay_test_url: String,
     /// Latency test timeout in milliseconds.
     pub default_delay_test_timeout_ms: u64,
+    /// Optional domain sniffing policy (`auto`, `on`, or `off`); `None` preserves Verve's current setting.
+    #[serde(default)]
+    pub sniffer_mode: Option<SnifferMode>,
+    /// Optional Mihomo `find-process-mode` (`strict`, `always`, or `off`); `None` preserves Verve's current setting.
+    #[serde(default)]
+    pub find_process_mode: Option<String>,
 }
 
 /// Appearance, hotkey, and kernel defaults to apply; `None` fields are left unchanged.

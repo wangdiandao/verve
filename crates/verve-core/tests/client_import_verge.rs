@@ -1752,3 +1752,73 @@ items:
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cvr_imports_sniffer_mode_and_find_process_mode_and_applies_via_coordinator() {
+    use verve_config::SnifferMode;
+
+    let src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        src.path().join("verge.yaml"),
+        "language: en\nauto_close_connection: true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.path().join("config.yaml"),
+        "log-level: warning\nunified-delay: true\nfind-process-mode: always\nsniffer:\n  enable: false\n",
+    )
+    .unwrap();
+    std::fs::write(src.path().join("profiles.yaml"), "items: []\n").unwrap();
+
+    let data = tempfile::tempdir().unwrap();
+    let mut handle = spawn(data.path(), false);
+    let plan = handle
+        .bus()
+        .plan_client_import(ImportClient::ClashVergeRev, Some(src.path().to_path_buf()))
+        .await
+        .expect("plan CVR sniffer + find-process-mode");
+    let kernel = plan
+        .preferences
+        .as_ref()
+        .and_then(|prefs| prefs.kernel.as_ref())
+        .expect("kernel preferences plan");
+    assert_eq!(kernel.sniffer_mode, Some(SnifferMode::Off));
+    assert_eq!(kernel.find_process_mode.as_deref(), Some("always"));
+
+    handle
+        .bus()
+        .apply_client_import(plan, BTreeSet::from([ClientImportPart::Preferences]))
+        .await
+        .expect("apply CVR preferences");
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.settings.syncable.sniffer_mode, Some(SnifferMode::Off));
+    assert_eq!(
+        snap.settings.syncable.effective_sniffer_mode(),
+        SnifferMode::Off
+    );
+    assert!(!snap.settings.syncable.dns.sniffer_enabled);
+    assert_eq!(snap.settings.syncable.find_process_mode, "always");
+
+    // Verify direct commands update and mirror downgrade fields cleanly.
+    handle
+        .bus()
+        .set_sniffer_mode(SnifferMode::On)
+        .await
+        .expect("set sniffer on");
+    handle
+        .bus()
+        .set_find_process_mode("off")
+        .await
+        .expect("set find-process-mode off");
+
+    let persisted = ConfigManager::open(data.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    assert_eq!(persisted.sniffer_mode, Some(SnifferMode::On));
+    assert!(persisted.dns.sniffer_enabled);
+    assert_eq!(persisted.find_process_mode, "off");
+
+    handle.shutdown().await.unwrap();
+}

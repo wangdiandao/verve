@@ -218,6 +218,14 @@ mod tests {
             ApplyPlan::Reload
         );
         assert_eq!(
+            plan_config_apply(BASE, &format!("{BASE}sniffer: {{ enable: true }}\n")),
+            ApplyPlan::Reload
+        );
+        assert_eq!(
+            plan_config_apply(BASE, &format!("{BASE}find-process-mode: always\n")),
+            ApplyPlan::Reload
+        );
+        assert_eq!(
             plan_config_apply(BASE, &BASE.replace("mode: rule\n", "")),
             ApplyPlan::Reload
         );

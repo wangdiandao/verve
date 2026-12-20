@@ -981,6 +981,25 @@ pub(super) fn normalize_log_level(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Maps Mihomo `find-process-mode` strings (`strict`, `always`, `off`).
+pub(super) fn normalize_find_process_mode_opt(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strict" => Some("strict"),
+        "always" => Some("always"),
+        "off" => Some("off"),
+        _ => None,
+    }
+}
+
+/// Extracts an explicit `SnifferMode` (`On` / `Off`) from a YAML mapping's `sniffer.enable` bool.
+pub(super) fn extract_sniffer_mode(map: &Mapping) -> Option<verve_config::SnifferMode> {
+    let sniffer = get(map, "sniffer").and_then(Value::as_mapping)?;
+    match get_bool(sniffer, "enable")? {
+        true => Some(verve_config::SnifferMode::On),
+        false => Some(verve_config::SnifferMode::Off),
+    }
+}
+
 /// Maps theme mode strings (`"system"`, `"auto"`, `"light"`, `"dark"`) to Verve's theme mode.
 pub(super) fn normalize_theme_mode(raw: &str) -> Option<String> {
     match raw.trim().to_ascii_lowercase().as_str() {

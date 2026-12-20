@@ -18,6 +18,62 @@ pub const DEFAULT_FAKE_IP_RANGE6: &str = "2001:2::0/64";
 pub const DEFAULT_PROXY_SERVER_NAMESERVERS: &[&str] =
     &["tls://223.5.5.5:853", "https://doh.pub/dns-query"];
 
+/// Default domain exemptions for Mihomo `sniffer.skip-domain` (Mijia IoT, Apple Push, Oray/Sunlogin).
+pub const DEFAULT_SNIFFER_SKIP_DOMAINS: &[&str] = &[
+    "Mijia Cloud",
+    "dlg.io.mi.com",
+    "+.push.apple.com",
+    "+.oray.com",
+    "+.sunlogin.net",
+];
+
+/// Domain sniffing injection policy (`auto`, `on`, or `off`).
+///
+/// - `Auto` (default): injects a safe default `sniffer` block only when neither the profile nor
+///   overrides declare a `sniffer` mapping, leaving `sniffer.enable` unlocked for overrides.
+/// - `On`: forces `sniffer.enable = true`, fills missing default sub-keys, and locks `sniffer.enable`.
+/// - `Off`: forces `sniffer.enable = false` and locks `sniffer.enable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnifferMode {
+    /// Fill safe default `sniffer` only when absent from profile/overrides.
+    #[default]
+    Auto,
+    /// Force `sniffer.enable = true` and fill missing default sub-keys.
+    On,
+    /// Force `sniffer.enable = false`.
+    Off,
+}
+
+impl SnifferMode {
+    /// Returns the canonical lowercase string representation (`"auto"`, `"on"`, or `"off"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// Parses a case-insensitive sniffer mode token (`"auto"`, `"on"`, or `"off"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SnifferMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Default Fake-IP filter list preserving LAN/mDNS, Windows NCSI connectivity probes, NTP, and STUN.
 pub const DEFAULT_FAKE_IP_FILTERS: &[&str] = &[
     "*.lan",

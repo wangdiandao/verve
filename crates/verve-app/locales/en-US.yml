@@ -825,6 +825,16 @@ settings:
       silent: "Silent"
     unified_delay: "Unified Delay"
     tcp_concurrent: "TCP Concurrent"
+    sniffer_mode_label: "Domain Sniffing"
+    sniffer_mode:
+      auto: "Auto"
+      on: "On"
+      off: "Off"
+    find_process_mode_label: "Process Matching"
+    find_process_mode:
+      strict: "Strict"
+      always: "Always"
+      off: "Off"
     auto_close_connections: "Auto-Close Connections on Proxy Switch"
     delay_url_label: "Default Delay Test URL"
     delay_url_placeholder: "http://cp.cloudflare.com/generate_204"

@@ -1755,6 +1755,62 @@ impl SettingsView {
             },
         );
 
+        let sniffer_cmd = self.commands.clone();
+        let sniffer_mode_tile = setting_choice_tile(
+            "settings-sniffer-mode",
+            rust_i18n::t!("settings.kernel.sniffer_mode_label").into_owned(),
+            [
+                ChoiceOption::new(
+                    "auto",
+                    rust_i18n::t!("settings.kernel.sniffer_mode.auto").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "on",
+                    rust_i18n::t!("settings.kernel.sniffer_mode.on").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "off",
+                    rust_i18n::t!("settings.kernel.sniffer_mode.off").into_owned(),
+                ),
+            ],
+            syncable.effective_sniffer_mode().as_str(),
+            &tokens,
+            move |selected, _, _| {
+                let mode =
+                    verve_core::config::SnifferMode::parse(selected.as_ref()).unwrap_or_default();
+                sniffer_cmd.set_sniffer_mode(mode);
+            },
+        );
+
+        let current_fpm = match syncable.find_process_mode.as_str() {
+            "always" | "off" => syncable.find_process_mode.as_str(),
+            _ => "strict",
+        };
+        let fpm_cmd = self.commands.clone();
+        let find_process_mode_tile = setting_choice_tile(
+            "settings-find-process-mode",
+            rust_i18n::t!("settings.kernel.find_process_mode_label").into_owned(),
+            [
+                ChoiceOption::new(
+                    "strict",
+                    rust_i18n::t!("settings.kernel.find_process_mode.strict").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "always",
+                    rust_i18n::t!("settings.kernel.find_process_mode.always").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "off",
+                    rust_i18n::t!("settings.kernel.find_process_mode.off").into_owned(),
+                ),
+            ],
+            current_fpm,
+            &tokens,
+            move |selected, _, _| {
+                fpm_cmd.set_find_process_mode(selected.as_ref());
+            },
+        );
+
         let ac_cmd = self.commands.clone();
         let ac_syncable = syncable.clone();
         let auto_close_row = setting_switch_tile(
@@ -1891,6 +1947,8 @@ impl SettingsView {
             .item(log_level_tile)
             .item(unified_delay_row)
             .item(tcp_concurrent_row)
+            .item(sniffer_mode_tile)
+            .item(find_process_mode_tile)
             .item(auto_close_row)
             .item(probe_row)
             .item(action_row);
@@ -1992,21 +2050,6 @@ impl SettingsView {
             mode_cmd.update_dns_settings(next);
         });
 
-        let sniffer_cmd = self.commands.clone();
-        let sniffer_dns = dns.clone();
-        let sniffer_row = setting_switch_tile(
-            "settings-dns-sniffer-enabled",
-            rust_i18n::t!("settings.dns.sniffer_enabled").into_owned(),
-            dns.sniffer_enabled,
-            false,
-            &tokens,
-            move |enabled, _, _| {
-                let mut next = sniffer_dns.clone();
-                next.sniffer_enabled = enabled;
-                sniffer_cmd.update_dns_settings(next);
-            },
-        );
-
         let active_profile_has_dns_policy =
             self.store.read(cx).runtime().active_profile_has_dns_policy;
         let mut revealed_list = ListSection::segmented("settings-dns-form-list");
@@ -2023,14 +2066,12 @@ impl SettingsView {
                 &tokens,
             ));
         }
-        revealed_list = revealed_list
-            .item(setting_control_item(
-                "settings-dns-mode-row",
-                rust_i18n::t!("settings.dns.mode_label").into_owned(),
-                mode_selector,
-                &tokens,
-            ))
-            .item(sniffer_row);
+        revealed_list = revealed_list.item(setting_control_item(
+            "settings-dns-mode-row",
+            rust_i18n::t!("settings.dns.mode_label").into_owned(),
+            mode_selector,
+            &tokens,
+        ));
 
         if current_mode == "form" {
             let current_enhanced = if dns.enhanced_mode.eq_ignore_ascii_case("redir-host") {

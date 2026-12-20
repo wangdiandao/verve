@@ -2939,3 +2939,145 @@ fn update_dialog_renders_localized_error_collapsible_and_download_speed_eta(
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn kernel_behavior_sniffer_mode_and_find_process_mode_choice_tiles(cx: &mut TestAppContext) {
+    use verve_core::config::SnifferMode;
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-sniffer-fpm"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let (window, host) = {
+        use gpui_material::test::TestAppContextExt as _;
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let opts = cx.update(|cx| window_options_with_size(1100.0, 1080.0, cx));
+        cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let handle: ShellHandle = shell.read(cx).shell_handle().clone();
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let modal_host = shell.read(cx).modal_host().clone();
+            let settings =
+                cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
+            cx.new(|_| SettingsTestHost {
+                settings,
+                sheet_host,
+                confirm_host,
+                modal_host,
+            })
+        })
+    };
+
+    let settings_view = cx.read(|cx| host.read(cx).settings.clone());
+
+    let sniffer_off_btn = ElementId::from((ElementId::from("settings-sniffer-mode"), "off"));
+    let fpm_always_btn = ElementId::from((ElementId::from("settings-find-process-mode"), "always"));
+
+    cx.update_window(window, |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
+        let _ = window.draw(cx);
+
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("settings-sniffer-mode"))
+                .is_some(),
+            "Domain Sniffing ChoiceTile must render in Kernel behavior card"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-find-process-mode"),
+            )
+            .is_some(),
+            "Find Process Mode ChoiceTile must render in Kernel behavior card"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-dns-sniffer-enabled"),
+            )
+            .is_none(),
+            "Legacy sniffer switch must no longer render inside DNS override"
+        );
+
+        // Open Domain Sniffing ChoiceTile menu and choose `off`.
+        click_observed_element(window, "settings-sniffer-mode", cx);
+        let _ = window.draw(cx);
+        click_observed_element(window, sniffer_off_btn, cx);
+        let _ = window.draw(cx);
+
+        // Open Find Process Mode ChoiceTile menu and choose `always`.
+        click_observed_element(window, "settings-find-process-mode", cx);
+        let _ = window.draw(cx);
+        click_observed_element(window, fpm_always_btn, cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "sniffer_mode set to Off and find_process_mode set to always",
+        |cx| {
+            cx.read(|cx| {
+                let s = &store.read(cx).settings().syncable;
+                s.effective_sniffer_mode() == SnifferMode::Off && s.find_process_mode == "always"
+            })
+        },
+    );
+
+    // Verify en-US rendering also draws cleanly.
+    verve_app::i18n::apply_locale("en-US");
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

@@ -825,6 +825,16 @@ settings:
       silent: "Silent"
     unified_delay: "统一延迟"
     tcp_concurrent: "TCP 并发连接"
+    sniffer_mode_label: "域名嗅探"
+    sniffer_mode:
+      auto: "自动"
+      on: "开启"
+      off: "关闭"
+    find_process_mode_label: "进程匹配模式"
+    find_process_mode:
+      strict: "严格"
+      always: "总是"
+      off: "关闭"
     auto_close_connections: "切换节点时自动断开旧连接"
     delay_url_label: "默认测速 URL"
     delay_url_placeholder: "http://cp.cloudflare.com/generate_204"
