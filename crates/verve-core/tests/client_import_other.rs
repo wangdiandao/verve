@@ -1157,3 +1157,113 @@ async fn gui_for_clash_warns_on_unsupported_stack_and_gui_mixin_priority_and_ign
 
     handle.shutdown().await.unwrap();
 }
+
+#[test]
+fn flclash_clash_mi_and_gfc_import_tcp_concurrent_and_normalize_delay_defaults() {
+    use verve_config::{DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, SyncableConfig};
+    use verve_core::read_client_import_plan;
+
+    let current = SyncableConfig::default();
+
+    // 1. FlClash: `patchClashConfig["tcp-concurrent"] = false`, built-in `testUrl` + `5000ms` kept default.
+    let fl_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        fl_dir.path().join("config.json"),
+        r#"{
+  "patchClashConfig": {
+    "tcp-concurrent": false,
+    "test-url": "https://cp.cloudflare.com/generate_204"
+  },
+  "appSettingProps": {
+    "delayTestTimeout": 5000
+  }
+}"#,
+    )
+    .unwrap();
+    let fl_plan = read_client_import_plan(
+        ImportClient::FlClash,
+        fl_dir.path(),
+        &current,
+        &|_| true,
+        &|_| None,
+    )
+    .expect("plan FlClash tcp-concurrent");
+    let fl_kernel = fl_plan
+        .preferences
+        .as_ref()
+        .and_then(|p| p.kernel.as_ref())
+        .expect("FlClash kernel plan");
+    assert_eq!(fl_kernel.tcp_concurrent, Some(false));
+    assert_eq!(fl_kernel.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(
+        fl_kernel.default_delay_test_timeout_ms,
+        DEFAULT_DELAY_TEST_TIMEOUT_MS
+    );
+
+    // 2. Clash Mi: `service_core_setting.json["tcp-concurrent"] = false`, custom URL + timeout imported.
+    let mi_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        mi_dir.path().join("service_core_setting.json"),
+        r#"{ "tcp-concurrent": false }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mi_dir.path().join("setting.json"),
+        r#"{
+  "delay_test_url": "https://mi.probe.test/204",
+  "delay_test_url_timeout": 3800
+}"#,
+    )
+    .unwrap();
+    let mi_plan = read_client_import_plan(
+        ImportClient::ClashMi,
+        mi_dir.path(),
+        &current,
+        &|_| true,
+        &|_| None,
+    )
+    .expect("plan Clash Mi tcp-concurrent");
+    let mi_kernel = mi_plan
+        .preferences
+        .as_ref()
+        .and_then(|p| p.kernel.as_ref())
+        .expect("Clash Mi kernel plan");
+    assert_eq!(mi_kernel.tcp_concurrent, Some(false));
+    assert_eq!(
+        mi_kernel.default_delay_test_url,
+        "https://mi.probe.test/204"
+    );
+    assert_eq!(mi_kernel.default_delay_test_timeout_ms, 3800);
+
+    // 3. GUI.for.Clash: `advancedConfig["tcp-concurrent"] = false`, built-in `gstatic` + `5000ms` kept default.
+    let gfc_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        gfc_dir.path().join("user.yaml"),
+        "kernel:\n  profile: p1\n  testUrl: https://www.gstatic.com/generate_204\n  testTimeout: 5000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        gfc_dir.path().join("profiles.yaml"),
+        "- id: p1\n  name: GFC\n  advancedConfig:\n    tcp-concurrent: false\n",
+    )
+    .unwrap();
+    let gfc_plan = read_client_import_plan(
+        ImportClient::GuiForClash,
+        gfc_dir.path(),
+        &current,
+        &|_| true,
+        &|_| None,
+    )
+    .expect("plan GFC tcp-concurrent");
+    let gfc_kernel = gfc_plan
+        .preferences
+        .as_ref()
+        .and_then(|p| p.kernel.as_ref())
+        .expect("GFC kernel plan");
+    assert_eq!(gfc_kernel.tcp_concurrent, Some(false));
+    assert_eq!(gfc_kernel.default_delay_test_url, DEFAULT_DELAY_TEST_URL);
+    assert_eq!(
+        gfc_kernel.default_delay_test_timeout_ms,
+        DEFAULT_DELAY_TEST_TIMEOUT_MS
+    );
+}

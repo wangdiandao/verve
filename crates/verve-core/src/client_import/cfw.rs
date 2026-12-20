@@ -4,10 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::{Mapping, Value};
-use verve_config::{
-    DnsConfig, HotkeysConfig, MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS, ProfileSource,
-    SyncableConfig,
-};
+use verve_config::{DnsConfig, HotkeysConfig, ProfileSource, SyncableConfig};
 
 use crate::error::CoreError;
 use crate::subscription::MAX_SUBSCRIPTION_BODY_BYTES;
@@ -17,8 +14,9 @@ use super::common::{
     deep_merge_mappings, extract_dns_yaml, extract_hotkey_shortcut, extract_mixed_port_checked,
     extract_sniffer_mode, extract_tun_config, get, get_bool, get_i64, get_str,
     get_string_or_number, get_u64, is_http_url, is_safe_file_name, meaningful_merge,
-    normalize_find_process_mode_opt, normalize_locale_tag, normalize_log_level,
-    normalize_theme_mode, parse_bypass_list, parse_mapping, string_list, to_yaml,
+    normalize_delay_test, normalize_find_process_mode_opt, normalize_locale_tag,
+    normalize_log_level, normalize_theme_mode, parse_bypass_list, parse_mapping, string_list,
+    to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -1172,8 +1170,12 @@ fn plan_preferences(
         .and_then(normalize_log_level);
     let unified_delay = get_bool(core_config, "unified-delay")
         .or_else(|| mixin_map.and_then(|m| get_bool(m, "unified-delay")));
-    let test_url = get_str(cfw_settings, "latencyUrl").filter(|url| is_http_url(url));
-    let timeout = get_u64(cfw_settings, "latencyTimeout").filter(|ms| *ms > 0);
+    let tcp_concurrent = get_bool(core_config, "tcp-concurrent")
+        .or_else(|| mixin_map.and_then(|m| get_bool(m, "tcp-concurrent")));
+    let (test_url, timeout) = normalize_delay_test(
+        get_str(cfw_settings, "latencyUrl"),
+        get_u64(cfw_settings, "latencyTimeout"),
+    );
 
     let sniffer_mode =
         extract_sniffer_mode(core_config).or_else(|| mixin_map.and_then(extract_sniffer_mode));
@@ -1183,6 +1185,7 @@ fn plan_preferences(
 
     if log_level.is_some()
         || unified_delay.is_some()
+        || tcp_concurrent.is_some()
         || test_url.is_some()
         || timeout.is_some()
         || sniffer_mode.is_some()
@@ -1194,10 +1197,8 @@ fn plan_preferences(
             auto_close_connections: current.auto_close_connections,
             default_delay_test_url: test_url
                 .map_or_else(|| current.default_delay_test_url.clone(), str::to_owned),
-            default_delay_test_timeout_ms: timeout
-                .map_or(current.default_delay_test_timeout_ms, |ms| {
-                    ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
-                }),
+            default_delay_test_timeout_ms: timeout.unwrap_or(current.default_delay_test_timeout_ms),
+            tcp_concurrent,
             sniffer_mode,
             find_process_mode: find_process_mode.map(str::to_owned),
         });

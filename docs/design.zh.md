@@ -129,7 +129,7 @@
 | **内核与覆写**：DNS 覆写（Fake-IP / Redir-Host、`respect-rules`、默认/代理/直连 Nameserver、Fallback、Hosts + 原始 YAML 切换） | **P1** | 收敛为精简常用项（深度合并保留订阅 DNS 策略与性能调优，并在检测到订阅自带策略时展示提示横幅） + “直接编辑 DNS YAML”双模式，**移除** 20+ 零碎输入框堆叠 |
 | **内核与覆写**：外部控制（TCP 地址 / Secret / CORS） | **P2** | 默认走安全 Named Pipe / UDS，外部 TCP 控制默认关闭并收在高级折叠区 |
 | **数据与维护**：本地加密备份/恢复 + WebDAV 自动/手动备份与历史恢复 + 恢复默认设置 | **P1** | 基于 `verve-sync` 的简洁抽屉，仅备份同步域；恢复默认设置（含破坏性确认）置于数据与维护分组末尾 |
-| **数据与维护**：从其他 Clash/Mihomo 客户端导入（Clash Verge Rev、Clash Party / Mihomo Party、Sparkle、Clash Nyanpasu v1/v2、Clash Verge、FlClash、Clash for Windows、Clash Mi、GUI.for.Clash） | **P1** | 维护页右侧客户端下拉菜单（自动标记已检测到的客户端）打开只读扫描抽屉，支持目录及 FlClash / Clash Mi 的 `.zip` 备份，生成可勾选部分与兼容性提示；应用前先备份 Verve 数据，各部分独立成功或失败 |
+| **数据与维护**：从其他 Clash/Mihomo 客户端导入（Clash Verge Rev、Clash Party / Mihomo Party、Sparkle、Clash Nyanpasu v1/v2、Clash Verge、FlClash、Clash for Windows、Clash Mi、GUI.for.Clash） | **P1** | 维护页右侧客户端下拉菜单（自动标记已检测到的客户端）打开只读扫描抽屉，支持目录及 FlClash / Clash Mi 的 `.zip` 备份，生成可勾选部分与兼容性提示（支持可选导入 `tcp-concurrent`［源端缺省时保留 Verve 默认值］，且自动忽略源端未修改的内置测速默认值，仅导入用户自定义测速 URL/超时）；应用前先备份 Verve 数据，各部分独立成功或失败 |
 | **数据与维护**：打开配置/日志目录、导出脱敏诊断包、关于栏（项目名、图标、版本号、更新状态、自动检查更新开关、应用内检查/下载/安装更新与 GitHub 仓库） | **P1** | 实用维护工具保留，底部保留极简「关于」分组（品牌与版本/更新主行、自动检查更新开关、GitHub 仓库独立行，不常驻展示「已跳过」版本徽标并在升级后自动清理过期的 `skipped_update_version`）；启动自动检测与手动检查命中新版本时弹出 CHANGELOG 更新对话框（含自动检查更新复选框、跳过该版本、稍后提醒我、实时下载速率与预计剩余时间、本地化分类错误横幅与默认折叠的原始错误详情、以及下载更新/立即安装）。 |
 | **杂项**：切节点自动断开旧连接、自动日志清理周期、默认测速 URL/超时 | **P1** | 并入对应域（内核/维护），取消“杂项设置”垃圾桶分组 |
 | 独立多内核切换（Mihomo / Mihomo Alpha 二进制管理弹窗） | **Drop** | 随应用内置单一稳定 Mihomo 内核，高级用户可在 `local.toml` 指定自定义内核路径 |

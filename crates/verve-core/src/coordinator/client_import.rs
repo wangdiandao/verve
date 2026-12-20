@@ -318,6 +318,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 kernel.default_delay_test_timeout_ms,
             )
             .await?;
+            if let Some(tcp_concurrent) = kernel.tcp_concurrent {
+                self.handle_set_tcp_concurrent(tcp_concurrent).await?;
+            }
             if let Some(sniffer_mode) = kernel.sniffer_mode {
                 self.handle_set_sniffer_mode(sniffer_mode).await?;
             }

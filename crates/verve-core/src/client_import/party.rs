@@ -3,10 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_yaml_ng::{Mapping, Value};
-use verve_config::{
-    DnsConfig, HotkeysConfig, MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS, ProfileSource,
-    SyncableConfig,
-};
+use verve_config::{DnsConfig, HotkeysConfig, ProfileSource, SyncableConfig};
 
 use crate::error::CoreError;
 
@@ -14,9 +11,9 @@ use super::common::{
     HotkeyTarget, ReadContext, apply_hotkey_bindings, deep_merge_mappings, extract_dns_yaml,
     extract_hotkey_shortcut, extract_mixed_port_checked, extract_sniffer_mode, extract_tun_config,
     get, get_bool, get_str, get_string_or_number, get_u64, is_age_encrypted, is_http_url,
-    meaningful_merge, meaningful_script, normalize_find_process_mode_opt, normalize_locale_tag,
-    normalize_log_level, normalize_theme_mode, parse_bypass_list, parse_mapping, string_list,
-    to_yaml,
+    meaningful_merge, meaningful_script, normalize_delay_test, normalize_find_process_mode_opt,
+    normalize_locale_tag, normalize_log_level, normalize_theme_mode, parse_bypass_list,
+    parse_mapping, string_list, to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -1067,9 +1064,13 @@ fn plan_preferences(
 
     let log_level = get_str(mihomo, "log-level").and_then(normalize_log_level);
     let unified_delay = get_bool(mihomo, "unified-delay");
-    let auto_close = get_bool(config, "autoCloseConnection");
-    let test_url = get_str(config, "delayTestUrl").filter(|url| is_http_url(url));
-    let timeout = get_u64(config, "delayTestTimeout").filter(|ms| *ms > 0);
+    let tcp_concurrent = get_bool(mihomo, "tcp-concurrent");
+    let auto_close = get_bool(config, "autoCloseConnection")
+        .or_else(|| get_bool(config, "autoCloseConnections"));
+    let (test_url, timeout) = normalize_delay_test(
+        get_str(config, "delayTestUrl"),
+        get_u64(config, "delayTestTimeout"),
+    );
     let sniffer_mode = if get_bool(config, "controlSniff") == Some(true) {
         extract_sniffer_mode(mihomo)
     } else {
@@ -1080,6 +1081,7 @@ fn plan_preferences(
 
     if log_level.is_some()
         || unified_delay.is_some()
+        || tcp_concurrent.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
@@ -1092,10 +1094,8 @@ fn plan_preferences(
             auto_close_connections: auto_close.unwrap_or(current.auto_close_connections),
             default_delay_test_url: test_url
                 .map_or_else(|| current.default_delay_test_url.clone(), str::to_owned),
-            default_delay_test_timeout_ms: timeout
-                .map_or(current.default_delay_test_timeout_ms, |ms| {
-                    ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
-                }),
+            default_delay_test_timeout_ms: timeout.unwrap_or(current.default_delay_test_timeout_ms),
+            tcp_concurrent,
             sniffer_mode,
             find_process_mode: find_process_mode.map(str::to_owned),
         });
@@ -1137,14 +1137,13 @@ fn plan_hotkeys(
 }
 
 fn ignored_config_keys(config: &Mapping, mihomo: &Mapping) -> Vec<String> {
-    const IGNORED_CONFIG: [&str; 9] = [
+    const IGNORED_CONFIG: [&str; 8] = [
         "webdavUrl",
         "gistToken",
         "useSubStore",
         "enableMcp",
         "mcpServer",
         "diffWorkDir",
-        "controlSniff",
         "customThemes",
         "subStoreHost",
     ];

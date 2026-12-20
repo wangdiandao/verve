@@ -11,7 +11,8 @@ use std::time::UNIX_EPOCH;
 use serde_yaml_ng::{Mapping, Value};
 use tempfile::TempDir;
 use verve_config::{
-    DnsConfig, HotkeysConfig, ProfileEntry, ProfileSource, SyncableConfig, TunConfig,
+    DEFAULT_DELAY_TEST_TIMEOUT_MS, DnsConfig, HotkeysConfig, MAX_DELAY_TEST_TIMEOUT_MS,
+    MIN_DELAY_TEST_TIMEOUT_MS, ProfileEntry, ProfileSource, SyncableConfig, TunConfig,
     normalize_hotkey_shortcut,
 };
 use zip::ZipArchive;
@@ -991,6 +992,52 @@ pub(super) fn normalize_find_process_mode_opt(raw: &str) -> Option<&'static str>
     }
 }
 
+/// Known built-in latency probe URLs shipped as defaults by Mihomo and external Clash/Mihomo
+/// clients (lowercased, without trailing slash).
+const KNOWN_SOURCE_DEFAULT_DELAY_TEST_URLS: [&str; 12] = [
+    "http://www.gstatic.com/generate_204",
+    "https://www.gstatic.com/generate_204",
+    "http://gstatic.com/generate_204",
+    "https://gstatic.com/generate_204",
+    "http://connectivitycheck.gstatic.com/generate_204",
+    "https://connectivitycheck.gstatic.com/generate_204",
+    "http://cp.cloudflare.com/generate_204",
+    "https://cp.cloudflare.com/generate_204",
+    "http://cp.cloudflare.com",
+    "https://cp.cloudflare.com",
+    "http://www.google.com/generate_204",
+    "https://www.google.com/generate_204",
+];
+
+/// Known built-in latency probe timeouts (ms) shipped as defaults by external Clash/Mihomo clients
+/// (`5000 ms` legacy default and Verve/CVR's `10000 ms` default).
+const KNOWN_SOURCE_DEFAULT_DELAY_TEST_TIMEOUTS_MS: [u64; 2] =
+    [5_000, DEFAULT_DELAY_TEST_TIMEOUT_MS];
+
+/// Normalizes a source client's latency probe URL and timeout.
+///
+/// Values that are missing, invalid, or equal to a known untouched source-client built-in default
+/// (such as `gstatic.com/generate_204`, `cp.cloudflare.com/generate_204` HTTP/HTTPS variants, or
+/// `5000 ms` / `10000 ms`) resolve to `None` so Verve preserves its current/default latency probe
+/// configuration (`http://cp.cloudflare.com/generate_204`, `10000 ms`). Only explicitly customized
+/// URLs and timeouts are returned (with timeouts clamped to Verve's valid range).
+pub(super) fn normalize_delay_test(
+    raw_url: Option<&str>,
+    raw_timeout_ms: Option<u64>,
+) -> (Option<&str>, Option<u64>) {
+    let url = raw_url.map(str::trim).filter(|url| {
+        if !is_http_url(url) {
+            return false;
+        }
+        let normalized = url.trim_end_matches('/').to_ascii_lowercase();
+        !KNOWN_SOURCE_DEFAULT_DELAY_TEST_URLS.contains(&normalized.as_str())
+    });
+    let timeout = raw_timeout_ms
+        .filter(|ms| *ms > 0 && !KNOWN_SOURCE_DEFAULT_DELAY_TEST_TIMEOUTS_MS.contains(ms))
+        .map(|ms| ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS));
+    (url, timeout)
+}
+
 /// Extracts an explicit `SnifferMode` (`On` / `Off`) from a YAML mapping's `sniffer.enable` bool.
 pub(super) fn extract_sniffer_mode(map: &Mapping) -> Option<verve_config::SnifferMode> {
     let sniffer = get(map, "sniffer").and_then(Value::as_mapping)?;
@@ -1375,6 +1422,43 @@ mod tests {
         assert_eq!(
             extract_hotkey_shortcut("CommandOrControl+Shift+V").as_deref(),
             Some("Ctrl+Shift+V")
+        );
+
+        // Built-in source defaults (including HTTPS variants, trailing slashes, and 5000/10000 ms)
+        // resolve to `None` so Verve's own defaults are preserved.
+        for default_url in [
+            "http://www.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204",
+            "https://cp.cloudflare.com/generate_204",
+            "http://cp.cloudflare.com/generate_204/",
+            "HTTPS://CONNECTIVITYCHECK.GSTATIC.COM/generate_204",
+            "http://www.google.com/generate_204",
+            "ftp://invalid.example/204",
+        ] {
+            assert_eq!(
+                normalize_delay_test(Some(default_url), Some(5_000)),
+                (None, None),
+                "expected built-in/invalid `{default_url}` to preserve Verve defaults"
+            );
+        }
+        assert_eq!(normalize_delay_test(None, Some(10_000)), (None, None));
+        assert_eq!(normalize_delay_test(None, Some(0)), (None, None));
+
+        // Explicitly customized URLs and timeouts are imported (and timeouts clamped).
+        assert_eq!(
+            normalize_delay_test(Some(" https://probe.example.test/204 "), Some(2_500)),
+            (Some("https://probe.example.test/204"), Some(2_500))
+        );
+        assert_eq!(
+            normalize_delay_test(Some("https://www.gstatic.com/generate_204"), Some(100)),
+            (None, Some(MIN_DELAY_TEST_TIMEOUT_MS))
+        );
+        assert_eq!(
+            normalize_delay_test(Some("http://custom.probe.test/ping"), Some(999_999)),
+            (
+                Some("http://custom.probe.test/ping"),
+                Some(MAX_DELAY_TEST_TIMEOUT_MS)
+            )
         );
 
         let tun_map = parse_mapping("stack: mips\nmtu: 9000\nauto-route: false\n").unwrap();
