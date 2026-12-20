@@ -15,8 +15,8 @@ use crate::error::CoreError;
 use super::common::{
     HotkeyTarget, ReadContext, apply_hotkey_bindings, extract_dns_yaml, extract_hotkey_shortcut,
     extract_mixed_port_checked, extract_tun_config, is_age_encrypted, is_http_url,
-    meaningful_script, normalize_locale_tag, normalize_log_level, normalize_theme_mode,
-    open_readonly_sqlite, parse_bypass_list, to_yaml,
+    meaningful_script, normalize_find_process_mode_opt, normalize_locale_tag, normalize_log_level,
+    normalize_theme_mode, open_readonly_sqlite, parse_bypass_list, to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -1134,11 +1134,29 @@ fn plan_flclash_preferences(
         .and_then(json_u64_val)
         .filter(|ms| *ms > 0);
 
+    let sniffer_mode = patch
+        .and_then(|p| p.get("sniffer"))
+        .and_then(JsonValue::as_object)
+        .and_then(|s| s.get("enable"))
+        .and_then(JsonValue::as_bool)
+        .map(|on| {
+            if on {
+                verve_config::SnifferMode::On
+            } else {
+                verve_config::SnifferMode::Off
+            }
+        });
+    let find_process_mode = patch
+        .and_then(|p| json_str(p, "find-process-mode"))
+        .and_then(normalize_find_process_mode_opt);
+
     if log_level.is_some()
         || unified_delay.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
+        || sniffer_mode.is_some()
+        || find_process_mode.is_some()
     {
         prefs.kernel = Some(ClientKernelPlan {
             log_level: log_level.map_or_else(|| current.log_level.clone(), str::to_owned),
@@ -1150,6 +1168,8 @@ fn plan_flclash_preferences(
                 .map_or(current.default_delay_test_timeout_ms, |ms| {
                     ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
                 }),
+            sniffer_mode,
+            find_process_mode: find_process_mode.map(str::to_owned),
         });
     }
 

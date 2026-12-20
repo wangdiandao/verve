@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use tokio::sync::oneshot;
-use verve_config::{DnsConfig, ExternalControllerConfig, TunConfig};
+use verve_config::{DnsConfig, ExternalControllerConfig, SnifferMode, TunConfig};
 use verve_kernel::{DnsQueryResult, ProxyMode};
 
 use crate::commands::{AppCommand, CommandBus};
@@ -110,6 +110,22 @@ pub enum KernelCommand {
     SetTcpConcurrent {
         /// Target `tcp-concurrent` boolean value.
         enabled: bool,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Updates the three-state domain sniffer policy (`auto`, `on`, or `off`), reloading the
+    /// running kernel when active.
+    SetSnifferMode {
+        /// Target domain sniffer policy.
+        mode: SnifferMode,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Updates Mihomo `find-process-mode` (`"strict"`, `"always"`, or `"off"`), reloading the
+    /// running kernel when active.
+    SetFindProcessMode {
+        /// Target `find-process-mode` value.
+        mode: String,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
@@ -327,6 +343,29 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Kernel(KernelCommand::SetTcpConcurrent {
                 enabled,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Updates domain sniffing mode (`auto` / `on` / `off`) and reloads the running kernel if active.
+    pub async fn set_sniffer_mode(&self, mode: SnifferMode) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Kernel(KernelCommand::SetSnifferMode {
+                mode,
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Updates Mihomo `find-process-mode` (`strict` / `always` / `off`) and reloads the running kernel if active.
+    pub async fn set_find_process_mode(&self, mode: impl Into<String>) -> Result<(), CoreError> {
+        let mode = mode.into();
+        self.call(|reply| {
+            AppCommand::Kernel(KernelCommand::SetFindProcessMode {
+                mode,
                 reply: Some(reply),
             })
         })

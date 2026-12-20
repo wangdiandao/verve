@@ -12,10 +12,11 @@ use crate::error::CoreError;
 
 use super::common::{
     HotkeyTarget, ReadContext, apply_hotkey_bindings, deep_merge_mappings, extract_dns_yaml,
-    extract_hotkey_shortcut, extract_mixed_port_checked, extract_tun_config, get, get_bool,
-    get_str, get_string_or_number, get_u64, is_age_encrypted, is_http_url, meaningful_merge,
-    meaningful_script, normalize_locale_tag, normalize_log_level, normalize_theme_mode,
-    parse_bypass_list, parse_mapping, string_list, to_yaml,
+    extract_hotkey_shortcut, extract_mixed_port_checked, extract_sniffer_mode, extract_tun_config,
+    get, get_bool, get_str, get_string_or_number, get_u64, is_age_encrypted, is_http_url,
+    meaningful_merge, meaningful_script, normalize_find_process_mode_opt, normalize_locale_tag,
+    normalize_log_level, normalize_theme_mode, parse_bypass_list, parse_mapping, string_list,
+    to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -1069,12 +1070,21 @@ fn plan_preferences(
     let auto_close = get_bool(config, "autoCloseConnection");
     let test_url = get_str(config, "delayTestUrl").filter(|url| is_http_url(url));
     let timeout = get_u64(config, "delayTestTimeout").filter(|ms| *ms > 0);
+    let sniffer_mode = if get_bool(config, "controlSniff") == Some(true) {
+        extract_sniffer_mode(mihomo)
+    } else {
+        None
+    };
+    let find_process_mode =
+        get_str(mihomo, "find-process-mode").and_then(normalize_find_process_mode_opt);
 
     if log_level.is_some()
         || unified_delay.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
+        || sniffer_mode.is_some()
+        || find_process_mode.is_some()
     {
         prefs.kernel = Some(ClientKernelPlan {
             log_level: log_level.map_or_else(|| current.log_level.clone(), str::to_owned),
@@ -1086,6 +1096,8 @@ fn plan_preferences(
                 .map_or(current.default_delay_test_timeout_ms, |ms| {
                     ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
                 }),
+            sniffer_mode,
+            find_process_mode: find_process_mode.map(str::to_owned),
         });
     }
 

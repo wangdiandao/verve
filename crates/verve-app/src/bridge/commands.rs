@@ -834,6 +834,23 @@ impl CommandDispatcher {
         });
     }
 
+    /// Updates three-state domain sniffing policy (`auto`, `on`, or `off`).
+    pub fn set_sniffer_mode(&self, mode: verve_core::config::SnifferMode) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_sniffer_mode", async move {
+            bus.set_sniffer_mode(mode).await
+        });
+    }
+
+    /// Updates Mihomo `find-process-mode` (`strict`, `always`, or `off`).
+    pub fn set_find_process_mode(&self, mode: impl Into<String>) {
+        let bus = self.bus.clone();
+        let mode = mode.into();
+        self.spawn_unit("set_find_process_mode", async move {
+            bus.set_find_process_mode(mode).await
+        });
+    }
+
     /// Validates and persists DNS override settings (`form` or `yaml` mode).
     pub fn update_dns_settings(&self, dns: DnsConfig) {
         let bus = self.bus.clone();

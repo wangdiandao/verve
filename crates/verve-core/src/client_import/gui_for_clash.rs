@@ -10,10 +10,10 @@ use verve_config::{
 use crate::error::CoreError;
 
 use super::common::{
-    ReadContext, extract_dns_yaml, extract_mixed_port_checked, extract_tun_config, get, get_bool,
-    get_str, get_string_or_number, get_u64, is_http_url, meaningful_merge, normalize_locale_tag,
-    normalize_log_level, normalize_theme_mode, parse_bypass_list, parse_css_color_argb,
-    parse_mapping, to_yaml,
+    ReadContext, extract_dns_yaml, extract_mixed_port_checked, extract_sniffer_mode,
+    extract_tun_config, get, get_bool, get_str, get_string_or_number, get_u64, is_http_url,
+    meaningful_merge, normalize_find_process_mode_opt, normalize_locale_tag, normalize_log_level,
+    normalize_theme_mode, parse_bypass_list, parse_css_color_argb, parse_mapping, to_yaml,
 };
 use super::{
     ClientImportNote, ClientImportPlan, ClientKernelPlan, ClientNetworkPlan, ClientPreferencesPlan,
@@ -617,11 +617,18 @@ fn plan_gfc_preferences(
         .and_then(|k| get_u64(k, "testTimeout"))
         .filter(|ms| *ms > 0);
 
+    let sniffer_mode = advanced.and_then(extract_sniffer_mode);
+    let find_process_mode = advanced
+        .and_then(|a| get_str(a, "find-process-mode"))
+        .and_then(normalize_find_process_mode_opt);
+
     if log_level.is_some()
         || unified_delay.is_some()
         || auto_close.is_some()
         || test_url.is_some()
         || timeout.is_some()
+        || sniffer_mode.is_some()
+        || find_process_mode.is_some()
     {
         prefs.kernel = Some(ClientKernelPlan {
             log_level: log_level.map_or_else(|| current.log_level.clone(), str::to_owned),
@@ -633,6 +640,8 @@ fn plan_gfc_preferences(
                 .map_or(current.default_delay_test_timeout_ms, |ms| {
                     ms.clamp(MIN_DELAY_TEST_TIMEOUT_MS, MAX_DELAY_TEST_TIMEOUT_MS)
                 }),
+            sniffer_mode,
+            find_process_mode: find_process_mode.map(str::to_owned),
         });
     }
 

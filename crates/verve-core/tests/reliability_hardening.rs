@@ -690,7 +690,15 @@ async fn transactional_reloads_rollback_active_yaml_and_profile_yaml_on_failure(
 
     let good_active_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
     assert!(good_active_yaml.contains("mixed-port: 7897"));
-    assert!(!good_active_yaml.contains("enable: true"));
+    let good_active_doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&good_active_yaml).unwrap();
+    assert_ne!(
+        good_active_doc
+            .get("tun")
+            .and_then(|t| t.get("enable"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "initial active.yaml must not have tun.enable: true"
+    );
 
     // 1. Failing reload during SetTunEnabled(true) rolls back active.yaml and preserves tun_enabled=false.
     kernel.state.fail_next_reload.store(true, Ordering::SeqCst);

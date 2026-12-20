@@ -66,6 +66,8 @@ fn context(dir: &Path) -> CompileContext {
             tun: TunInjectionConfig::default(),
             unified_delay: false,
             tcp_concurrent: true,
+            sniffer_mode: None,
+            find_process_mode: verve_config::DEFAULT_FIND_PROCESS_MODE.to_owned(),
             dns: verve_config::DnsConfig::default(),
             external_controller: verve_config::ExternalControllerConfig::default(),
         },

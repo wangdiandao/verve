@@ -1441,7 +1441,15 @@ async fn tun_supervisor_switch_double_failure_restores_prechange_backup_and_disa
     assert!(sysproxy_backend.snapshot().enable);
 
     let pre_tun_yaml = std::fs::read_to_string(runtime_dir.join("active.yaml")).unwrap();
-    assert!(!pre_tun_yaml.contains("enable: true"));
+    let pre_tun_doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&pre_tun_yaml).unwrap();
+    assert_ne!(
+        pre_tun_doc
+            .get("tun")
+            .and_then(|t| t.get("enable"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "pre-TUN active.yaml must not have tun.enable: true"
+    );
 
     // Switch custom binary path to an unlaunchable file (kept on disk so auto-discovery does NOT
     // fall back to any system Mihomo) BEFORE calling set_tun_enabled(true), so BOTH Service

@@ -381,6 +381,10 @@ impl CompilerStage for RuntimeInjectionStage {
         root_map.insert("ipv6".into(), Value::Bool(runtime.ipv6));
         root_map.insert("unified-delay".into(), Value::Bool(runtime.unified_delay));
         root_map.insert("tcp-concurrent".into(), Value::Bool(runtime.tcp_concurrent));
+        let find_process_mode =
+            verve_config::normalize_find_process_mode(&runtime.find_process_mode)
+                .unwrap_or_else(|_| verve_config::DEFAULT_FIND_PROCESS_MODE.to_owned());
+        root_map.insert("find-process-mode".into(), Value::String(find_process_mode));
         root_map.insert(
             "mode".into(),
             Value::String(proxy_mode_str(runtime.mode).into()),
@@ -400,13 +404,16 @@ impl CompilerStage for RuntimeInjectionStage {
         // Dangling proxy-group references and rule policies are repaired afterwards by
         // [`crate::NormalizeStage`], which also reports every fix.
 
-        // 6. Optional curated / raw YAML DNS override and optional domain sniffer.
+        // 6. Optional curated / raw YAML DNS override and three-state domain sniffer.
         if runtime.dns.enabled {
             apply_dns_override(root_map, &runtime.dns, runtime.ipv6, self.name())?;
         }
-        if runtime.dns.sniffer_enabled {
-            apply_sniffer_injection(root_map);
-        }
+        apply_sniffer_injection(
+            root_map,
+            runtime.effective_sniffer_mode(),
+            self.name(),
+            &mut logs,
+        );
 
         // 7. Authoritative TUN injection + CVR `use_tun` DNS invariant.
         //    Runs after `apply_dns_override` so TUN always receives a working DNS section
@@ -573,41 +580,114 @@ fn check_listeners_port_collisions(
     }
 }
 
-fn apply_sniffer_injection(root_map: &mut Map<String, Value>) {
-    let sniffer_map = match root_map.get_mut("sniffer") {
-        Some(Value::Object(map)) => map,
-        _ => {
-            root_map.insert("sniffer".into(), Value::Object(Map::new()));
-            match root_map.get_mut("sniffer") {
-                Some(Value::Object(map)) => map,
-                _ => unreachable!("inserted sniffer object"),
-            }
+fn default_sniffer_rules_value() -> Value {
+    json!({
+        "HTTP": {
+            "ports": [80, "8080-8880"],
+            "override-destination": true
+        },
+        "TLS": {
+            "ports": [443, 8443]
+        },
+        "QUIC": {
+            "ports": [443, 8443]
         }
-    };
-    sniffer_map.insert("enable".into(), Value::Bool(true));
+    })
+}
+
+fn fill_default_sniffer_fields(sniffer_map: &mut Map<String, Value>) {
+    sniffer_map
+        .entry("force-dns-mapping".to_owned())
+        .or_insert(Value::Bool(true));
     sniffer_map
         .entry("parse-pure-ip".to_owned())
         .or_insert(Value::Bool(true));
     sniffer_map
         .entry("override-destination".to_owned())
         .or_insert(Value::Bool(true));
-    sniffer_map.entry("sniff".to_owned()).or_insert_with(|| {
-        json!({
-            "HTTP": {
-                "ports": [80, "8080-8880"],
-                "override-destination": true
-            },
-            "TLS": {
-                "ports": [443, 8443]
-            },
-            "QUIC": {
-                "ports": [443, 8443]
-            }
-        })
-    });
+    sniffer_map
+        .entry("sniff".to_owned())
+        .or_insert_with(default_sniffer_rules_value);
     sniffer_map
         .entry("skip-domain".to_owned())
-        .or_insert_with(|| json!(["Mijia Cloud", "+.push.apple.com"]));
+        .or_insert_with(|| json!(verve_config::DEFAULT_SNIFFER_SKIP_DOMAINS));
+}
+
+fn apply_sniffer_injection(
+    root_map: &mut Map<String, Value>,
+    mode: verve_config::SnifferMode,
+    stage: &str,
+    logs: &mut Vec<StageLog>,
+) {
+    match mode {
+        verve_config::SnifferMode::Auto => match root_map.get("sniffer") {
+            Some(Value::Object(_)) => {
+                // Respect profile/override-defined `sniffer` mapping untouched.
+            }
+            None | Some(Value::Null) => {
+                let mut sniffer_map = Map::new();
+                sniffer_map.insert("enable".into(), Value::Bool(true));
+                fill_default_sniffer_fields(&mut sniffer_map);
+                root_map.insert("sniffer".into(), Value::Object(sniffer_map));
+            }
+            Some(_) => {
+                let mut sniffer_map = Map::new();
+                sniffer_map.insert("enable".into(), Value::Bool(true));
+                fill_default_sniffer_fields(&mut sniffer_map);
+                root_map.insert("sniffer".into(), Value::Object(sniffer_map));
+                logs.push(StageLog::warning(
+                    stage,
+                    "replaced malformed non-mapping `sniffer` field with default sniffer configuration",
+                ));
+            }
+        },
+        verve_config::SnifferMode::On => {
+            let replaced_malformed = matches!(
+                root_map.get("sniffer"),
+                Some(val) if !val.is_object() && !val.is_null()
+            );
+            let sniffer_map = match root_map.get_mut("sniffer") {
+                Some(Value::Object(map)) => map,
+                _ => {
+                    root_map.insert("sniffer".into(), Value::Object(Map::new()));
+                    match root_map.get_mut("sniffer") {
+                        Some(Value::Object(map)) => map,
+                        _ => unreachable!("inserted sniffer object"),
+                    }
+                }
+            };
+            if replaced_malformed {
+                logs.push(StageLog::warning(
+                    stage,
+                    "replaced malformed non-mapping `sniffer` field while sniffer mode is on",
+                ));
+            }
+            sniffer_map.insert("enable".into(), Value::Bool(true));
+            fill_default_sniffer_fields(sniffer_map);
+        }
+        verve_config::SnifferMode::Off => {
+            let replaced_malformed = matches!(
+                root_map.get("sniffer"),
+                Some(val) if !val.is_object() && !val.is_null()
+            );
+            match root_map.get_mut("sniffer") {
+                Some(Value::Object(map)) => {
+                    map.insert("enable".into(), Value::Bool(false));
+                }
+                _ => {
+                    let mut sniffer_map = Map::new();
+                    sniffer_map.insert("enable".into(), Value::Bool(false));
+                    root_map.insert("sniffer".into(), Value::Object(sniffer_map));
+                    if replaced_malformed {
+                        logs.push(StageLog::warning(
+                            stage,
+                            "replaced malformed non-mapping `sniffer` field while sniffer mode is off",
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn sanitize_bind_address(root_map: &mut Map<String, Value>, allow_lan: bool) {

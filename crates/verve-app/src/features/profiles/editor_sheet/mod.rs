@@ -1252,6 +1252,8 @@ mod tests {
                 tun: verve_core::compiler::TunInjectionConfig::default(),
                 unified_delay: false,
                 tcp_concurrent: true,
+                sniffer_mode: None,
+                find_process_mode: verve_core::config::DEFAULT_FIND_PROCESS_MODE.to_owned(),
                 dns: verve_core::config::DnsConfig::default(),
                 external_controller: verve_core::config::ExternalControllerConfig::default(),
             },
