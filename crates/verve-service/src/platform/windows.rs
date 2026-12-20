@@ -1855,15 +1855,34 @@ pub(crate) fn build_windows_service_launch_arguments(
     launch_arguments
 }
 
+/// Resolves the SCM [`ServiceStartType`] written during `--install`.
+///
+/// Interactive/normal `--install` (`no_start = false`) configures `AutoStart`. When `--no-start`
+/// is passed during an installer upgrade of a stopped service, an existing non-disabled start type
+/// (such as `OnDemand`) is preserved instead of silently flipping a Manual service back to Auto.
+pub(crate) fn resolve_windows_install_start_type(
+    existing_start_type: Option<ServiceStartType>,
+    no_start: bool,
+) -> ServiceStartType {
+    if !no_start {
+        return ServiceStartType::AutoStart;
+    }
+    match existing_start_type {
+        Some(ServiceStartType::OnDemand) => ServiceStartType::OnDemand,
+        _ => ServiceStartType::AutoStart,
+    }
+}
+
 /// Idempotently installs or upgrades `verve-service` in Windows SCM, stages the binary into
 /// `%ProgramData%\Verve\service`, records the owner SID, configures failure recovery & firewall,
-/// starts the service, and verifies IPC readiness.
+/// and (unless `no_start` is `true`) starts the service and verifies IPC readiness.
 pub(crate) fn install_windows_service(
     ipc_endpoint: Option<String>,
     trusted_dirs: Vec<PathBuf>,
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
     owner: Option<String>,
+    no_start: bool,
 ) -> Result<(), CliError> {
     let current_exe = std::env::current_exe()?;
     let manager = WinServiceManager::local_computer(
@@ -1899,10 +1918,11 @@ pub(crate) fn install_windows_service(
     //    SCM command line, otherwise active console session user SID (when queryable, avoiding
     //    standard-user OTS UAC lockout), otherwise fall back to the installing process's user SID.
     let preserve_existing_allowlist = owner.is_none();
-    let existing_command_line = existing
+    let existing_config = existing.as_ref().and_then(|svc| svc.query_config().ok());
+    let existing_command_line = existing_config
         .as_ref()
-        .and_then(|svc| svc.query_config().ok())
         .map(|cfg| cfg.executable_path.to_string_lossy().into_owned());
+    let existing_start_type = existing_config.as_ref().map(|cfg| cfg.start_type);
     let console_user_sid = active_console_user_sid();
     let installer_user_sid = console_user_sid.or_else(|| current_process_user_sid().ok());
     let owner = resolve_windows_install_owner(
@@ -1963,7 +1983,7 @@ pub(crate) fn install_windows_service(
         name: OsString::from(WINDOWS_SERVICE_NAME),
         display_name: OsString::from(WINDOWS_SERVICE_DISPLAY_NAME),
         service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
+        start_type: resolve_windows_install_start_type(existing_start_type, no_start),
         error_control: ServiceErrorControl::Normal,
         executable_path: staged_program,
         launch_arguments,
@@ -2007,6 +2027,15 @@ pub(crate) fn install_windows_service(
     configure_service_recovery(&service);
     if let Err(err) = service.set_preshutdown_timeout(SERVICE_PRESHUTDOWN_TIMEOUT) {
         tracing::warn!(error = %err, "failed to set Windows service preshutdown timeout");
+    }
+
+    if no_start {
+        tracing::info!(
+            service = WINDOWS_SERVICE_NAME,
+            endpoint = %effective_endpoint,
+            "installed/upgraded Windows privileged service without starting (--no-start)"
+        );
+        return Ok(());
     }
 
     // Start the service, retrying if SCM transiently reports `ERROR_SERVICE_MARKED_FOR_DELETE`.
@@ -2405,5 +2434,29 @@ mod tests {
                 .join("verve-portable")
                 .join("mihomo.exe")
         ));
+    }
+
+    #[test]
+    fn windows_install_start_type_respects_no_start_for_on_demand_services() {
+        assert_eq!(
+            resolve_windows_install_start_type(None, false),
+            ServiceStartType::AutoStart
+        );
+        assert_eq!(
+            resolve_windows_install_start_type(Some(ServiceStartType::OnDemand), false),
+            ServiceStartType::AutoStart
+        );
+        assert_eq!(
+            resolve_windows_install_start_type(Some(ServiceStartType::OnDemand), true),
+            ServiceStartType::OnDemand
+        );
+        assert_eq!(
+            resolve_windows_install_start_type(Some(ServiceStartType::AutoStart), true),
+            ServiceStartType::AutoStart
+        );
+        assert_eq!(
+            resolve_windows_install_start_type(None, true),
+            ServiceStartType::AutoStart
+        );
     }
 }
