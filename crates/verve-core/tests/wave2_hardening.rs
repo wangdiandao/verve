@@ -858,6 +858,9 @@ async fn duplicate_remote_url_rejected_and_stale_refresh_dropped_on_url_change()
                     update_interval_mins: None,
                     web_page_url: None,
                     not_modified: false,
+                    etag: None,
+                    last_modified: None,
+                    redirect_hops: 0,
                 })
             })
         }

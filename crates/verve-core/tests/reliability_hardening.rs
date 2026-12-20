@@ -432,6 +432,9 @@ async fn coordinator_is_non_blocking_during_slow_delay_test_and_fetch_and_clears
             update_interval_mins: Some(720),
             web_page_url: Some("https://provider.example.com".into()),
             not_modified: false,
+            etag: None,
+            last_modified: None,
+            redirect_hops: 0,
         })),
     });
 
@@ -649,6 +652,9 @@ async fn transactional_reloads_rollback_active_yaml_and_profile_yaml_on_failure(
             update_interval_mins: None,
             web_page_url: None,
             not_modified: false,
+            etag: None,
+            last_modified: None,
+            redirect_hops: 0,
         })),
     });
 
@@ -742,6 +748,9 @@ async fn transactional_reloads_rollback_active_yaml_and_profile_yaml_on_failure(
         update_interval_mins: None,
         web_page_url: None,
         not_modified: false,
+        etag: None,
+        last_modified: None,
+        redirect_hops: 0,
     });
     kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
     let refresh_err = handle
@@ -1455,6 +1464,9 @@ async fn port_precheck_fast_mode_switch_deep_link_sha256_service_dynamic_binary_
             update_interval_mins: Some(360),
             web_page_url: Some("https://dash.example.com".into()),
             not_modified: false,
+            etag: None,
+            last_modified: None,
+            redirect_hops: 0,
         })),
     });
 
@@ -2016,6 +2028,9 @@ async fn running_previous_revision_tracks_rollback_and_clears_on_apply_or_restar
             update_interval_mins: None,
             web_page_url: None,
             not_modified: false,
+            etag: None,
+            last_modified: None,
+            redirect_hops: 0,
         })),
     });
 
@@ -2059,6 +2074,9 @@ async fn running_previous_revision_tracks_rollback_and_clears_on_apply_or_restar
         update_interval_mins: None,
         web_page_url: None,
         not_modified: false,
+        etag: None,
+        last_modified: None,
+        redirect_hops: 0,
     });
     kernel.state.fail_next_reload.store(true, Ordering::SeqCst);
     let err = handle

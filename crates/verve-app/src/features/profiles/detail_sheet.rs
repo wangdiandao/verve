@@ -9,8 +9,8 @@ use gpui::{
 use gpui_material::theme::ColorRole;
 use gpui_material::{ControlSize, IconButton, Text, Tooltip};
 use gpui_material_symbols::Symbol;
-use verve_core::DomainKind;
 use verve_core::config::{ProfileEntry, ProfileSource};
+use verve_core::{DomainKind, FetchDiagnostics, FetchRoute};
 use verve_ui_kit::{
     SegmentedGroup, SegmentedRow, SheetBody, TonalPill, TonalPillTone, WavyQuotaBar, format_bytes,
     format_unix_date, format_unix_datetime, theme_tokens,
@@ -70,12 +70,69 @@ fn detail_row(label: String, value: impl IntoElement) -> SegmentedRow {
         )
 }
 
+fn fetch_route_label(route: FetchRoute) -> String {
+    match route {
+        FetchRoute::Direct => rust_i18n::t!("profiles.sheet.fetch_route_direct").into_owned(),
+        FetchRoute::KernelProxy => {
+            rust_i18n::t!("profiles.sheet.fetch_route_kernel_proxy").into_owned()
+        }
+        FetchRoute::SystemProxy => {
+            rust_i18n::t!("profiles.sheet.fetch_route_system_proxy").into_owned()
+        }
+    }
+}
+
+fn format_fetch_diagnostics_tooltip(diag: &FetchDiagnostics) -> String {
+    let mut lines: Vec<String> = diag
+        .attempts
+        .iter()
+        .map(|attempt| {
+            let route = fetch_route_label(attempt.route);
+            if attempt.succeeded {
+                rust_i18n::t!(
+                    "profiles.sheet.fetch_attempt_ok",
+                    route = route,
+                    ms = attempt.duration_ms
+                )
+                .into_owned()
+            } else {
+                let err = attempt.error.as_deref().unwrap_or("-");
+                rust_i18n::t!(
+                    "profiles.sheet.fetch_attempt_failed",
+                    route = route,
+                    ms = attempt.duration_ms,
+                    error = err
+                )
+                .into_owned()
+            }
+        })
+        .collect();
+    if diag.redirect_hops > 0 {
+        lines.push(
+            rust_i18n::t!(
+                "profiles.sheet.fetch_redirects_note",
+                hops = diag.redirect_hops
+            )
+            .into_owned(),
+        );
+    }
+    if lines.is_empty() {
+        rust_i18n::t!(
+            "profiles.sheet.fetch_duration_ms",
+            ms = diag.total_duration_ms
+        )
+        .into_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
 impl Render for ProfileDetailSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let now_unix = current_unix_secs();
 
-        let (entry, usage, active) = {
+        let (entry, usage, active, fetch_diag) = {
             let profiles = self.store.read(cx).profiles();
             let entry = profiles
                 .profiles
@@ -85,7 +142,8 @@ impl Render for ProfileDetailSheet {
                 .unwrap_or_else(|| self.fallback_entry.clone());
             let usage = profiles.usages.get(&entry.id).cloned();
             let active = profiles.active_profile_id.as_deref() == Some(entry.id.as_str());
-            (entry, usage, active)
+            let fetch_diag = profiles.last_fetch_diagnostics.get(&entry.id).cloned();
+            (entry, usage, active, fetch_diag)
         };
 
         let (source_label, raw_remote_url, accept_invalid_certs) = match &entry.source {
@@ -235,6 +293,74 @@ impl Render for ProfileDetailSheet {
                     .padding_x(px(16.0))
                     .padding_y(px(12.0))
                     .child(tls_row),
+            );
+        }
+
+        if let Some(diag) = fetch_diag.as_ref() {
+            let fetch_label = rust_i18n::t!("profiles.sheet.last_fetch").into_owned();
+            let duration_label = rust_i18n::t!(
+                "profiles.sheet.fetch_duration_ms",
+                ms = diag.total_duration_ms
+            )
+            .into_owned();
+            let (route_pill_text, route_pill_tone) = match diag.used_route {
+                Some(route) => (
+                    format!("{} · {duration_label}", fetch_route_label(route)),
+                    TonalPillTone::Primary,
+                ),
+                None => (
+                    format!(
+                        "{} · {duration_label}",
+                        rust_i18n::t!("profiles.sheet.fetch_status_failed")
+                    ),
+                    TonalPillTone::Error,
+                ),
+            };
+            let not_modified_label = diag
+                .not_modified
+                .then(|| rust_i18n::t!("profiles.sheet.fetch_status_not_modified").into_owned());
+            let accessible_label = match not_modified_label.as_deref() {
+                Some(badge) => format!("{fetch_label}: {route_pill_text} · {badge}"),
+                None => format!("{fetch_label}: {route_pill_text}"),
+            };
+            let mut pills = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .child(TonalPill::new(route_pill_text).tone(route_pill_tone));
+            if let Some(badge) = not_modified_label {
+                pills = pills.child(TonalPill::new(badge).tone(TonalPillTone::Success));
+            }
+            let tooltip_text = format_fetch_diagnostics_tooltip(diag);
+            let fetch_row = div()
+                .id("profile-detail-fetch-diag")
+                .role(Role::Status)
+                .aria_label(accessible_label)
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(Text::label_medium(fetch_label).color(ColorRole::OnSurfaceVariant))
+                .child(Tooltip::plain(
+                    "profile-detail-fetch-diag-tip",
+                    pills,
+                    tooltip_text,
+                ));
+            #[cfg(any(test, feature = "test-support"))]
+            let fetch_row = {
+                use gpui_base::TestSupportExt as _;
+                fetch_row.test_support()
+            };
+            info_group = info_group.row(
+                SegmentedRow::new()
+                    .padding_x(px(16.0))
+                    .padding_y(px(12.0))
+                    .child(fetch_row),
             );
         }
 

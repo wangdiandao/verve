@@ -18,6 +18,7 @@ use crate::error::{CoreError, TunUnavailableReason};
 use crate::exit_ip::ExitIpInfo;
 use crate::geo::GeoDataState;
 use crate::service_ipc::ServiceErrorKind;
+use crate::subscription::FetchDiagnostics;
 use crate::updater::UpdateRuntimeState;
 
 mod serde_arc {
@@ -977,6 +978,9 @@ pub struct ProfileRefreshFailure {
     pub failed_at_unix_secs: i64,
     /// Number of consecutive failed attempts since the last success (`>= 1`).
     pub consecutive_failures: u32,
+    /// Sanitized route-fallback diagnostics from the failed fetch attempt, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<FetchDiagnostics>,
 }
 
 /// Profile registry, subscription usage metadata, and compile diagnostic slice.
@@ -997,6 +1001,10 @@ pub struct ProfilesSlice {
     /// URL change, or deletion). Drives the scheduler's exponential retry backoff.
     #[serde(default)]
     pub refresh_failures: BTreeMap<String, ProfileRefreshFailure>,
+    /// In-memory sanitized fetch diagnostics for the most recent import or refresh of each
+    /// remote profile (never persisted to `settings.toml`, cleared on URL change or deletion).
+    #[serde(default)]
+    pub last_fetch_diagnostics: BTreeMap<String, FetchDiagnostics>,
     /// Whether global declarative Merge (`overrides/global.merge.yaml`) is enabled.
     pub global_merge_enabled: bool,
     /// Whether global JS script (`overrides/global.script.js`) is enabled.

@@ -118,6 +118,9 @@ pub struct CoordinatorConfig {
     /// Optional override stagger delay before running the startup automatic update check when
     /// [`Self::launched_at_login`] is `true` (defaults to 15 s).
     pub autostart_update_check_delay_override: Option<Duration>,
+    /// Optional override stagger delay before running the initial due remote profile auto-update
+    /// check after `initial_bootstrap_settled` resolves (defaults to 3 s).
+    pub initial_profile_update_delay_override: Option<Duration>,
     /// First automatic restart delay after an unexpected kernel exit; later attempts double it
     /// (1 s, 2 s, 4 s by default) until more than three crashes within 60 s stop the retries.
     pub crash_restart_base_delay: Duration,
@@ -247,6 +250,10 @@ impl fmt::Debug for CoordinatorConfig {
                 "autostart_update_check_delay_override",
                 &self.autostart_update_check_delay_override,
             )
+            .field(
+                "initial_profile_update_delay_override",
+                &self.initial_profile_update_delay_override,
+            )
             .field("crash_restart_base_delay", &self.crash_restart_base_delay)
             .field("geo_data_sources", &self.geo_data_sources)
             .field("bundled_geo_data_dir", &self.bundled_geo_data_dir)
@@ -310,6 +317,7 @@ impl Default for CoordinatorConfig {
             boot_service_retry_max_window_override: None,
             bootstrap_settle_timeout_override: None,
             autostart_update_check_delay_override: None,
+            initial_profile_update_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: Vec::new(),
             bundled_geo_data_dir: None,
@@ -785,6 +793,7 @@ impl MihomoCoordinatorBuilder {
             boot_service_retry_max_window_override: None,
             bootstrap_settle_timeout_override: None,
             autostart_update_check_delay_override: None,
+            initial_profile_update_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
             bundled_geo_data_dir: self.bundled_geo_data_dir,
@@ -881,6 +890,7 @@ impl MihomoCoordinatorBuilder {
             boot_service_retry_max_window_override: None,
             bootstrap_settle_timeout_override: None,
             autostart_update_check_delay_override: None,
+            initial_profile_update_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
             bundled_geo_data_dir: self.bundled_geo_data_dir,

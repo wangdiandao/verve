@@ -60,12 +60,13 @@ pub use snapshot::{
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, DirectBypass, DirectDnsLookup,
-    FetchOptions, FetchRoute, FetchedSubscription, FetchedSubscriptionDetails,
-    MAX_SUBSCRIPTION_BODY_BYTES, NonProfileBody, ProxyCredentials, ReqwestSubscriptionFetcher,
-    SubscriptionFetcher, SubscriptionUserInfo, detect_non_profile_body, generate_profile_id,
-    infer_profile_name, parse_deep_link_import_url, parse_profile_update_interval_mins,
-    parse_profile_web_page_url, parse_subscription_userinfo, validate_profile_yaml,
-    validate_remote_profile_yaml,
+    FetchDiagnostics, FetchOptions, FetchRoute, FetchRouteAttempt, FetchedSubscription,
+    FetchedSubscriptionDetails, MAX_SUBSCRIPTION_BODY_BYTES, NonProfileBody, ProxyCredentials,
+    ReqwestSubscriptionFetcher, SubscriptionFetcher, SubscriptionUserInfo, append_clash_flag_param,
+    count_share_links, detect_non_profile_body, generate_profile_id, infer_profile_name,
+    is_share_links_subscription_error, parse_deep_link_import_url,
+    parse_profile_update_interval_mins, parse_profile_web_page_url, parse_subscription_userinfo,
+    validate_profile_yaml, validate_remote_profile_yaml,
 };
 pub use telemetry::{
     DEFAULT_CLOSED_CONNECTIONS_CAPACITY, DEFAULT_LOG_CAPACITY, DEFAULT_TRAFFIC_HISTORY_CAPACITY,

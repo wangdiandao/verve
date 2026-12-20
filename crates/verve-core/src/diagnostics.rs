@@ -1,6 +1,6 @@
 //! Sanitized diagnostic preview, ZIP bundle export, and formatted log export.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,6 +18,7 @@ use zip::{CompressionMethod, ZipWriter};
 use crate::error::CoreError;
 use crate::http::redact_urls_in_error_text;
 use crate::snapshot::ServiceStatus;
+use crate::subscription::{FetchDiagnostics, FetchRouteAttempt};
 use crate::updater::{UpdateRuntimeState, UpdateStage};
 
 /// Stable installation-mode label recorded in sanitized diagnostics (`installed` vs. `portable`).
@@ -230,6 +231,7 @@ pub(crate) struct DiagnosticBuildInput {
     pub logs: VecDeque<LogEntry>,
     pub install_mode: &'static str,
     pub update_state: UpdateRuntimeState,
+    pub profile_fetch_diagnostics: BTreeMap<String, FetchDiagnostics>,
 }
 
 #[derive(Debug, Serialize)]
@@ -243,6 +245,7 @@ struct SystemInfoDocument {
     update: UpdateDiagnosticInfo,
     counts: CountsDiagnosticInfo,
     connection_quality_checks: Vec<ConnectionQualityCheck>,
+    profile_fetch_diagnostics: BTreeMap<String, FetchDiagnostics>,
     network_interfaces: Vec<NetworkInterfaceSummary>,
 }
 
@@ -345,6 +348,36 @@ pub(crate) fn build_diagnostic_preview(
         last_error: update_last_error,
     };
 
+    let profile_fetch_diagnostics: BTreeMap<String, FetchDiagnostics> = input
+        .profile_fetch_diagnostics
+        .into_iter()
+        .map(|(profile_id, diag)| {
+            let sanitized = FetchDiagnostics {
+                used_route: diag.used_route,
+                total_duration_ms: diag.total_duration_ms,
+                not_modified: diag.not_modified,
+                redirect_hops: diag.redirect_hops,
+                fetched_at_unix_secs: diag.fetched_at_unix_secs,
+                attempts: diag
+                    .attempts
+                    .into_iter()
+                    .map(|attempt| FetchRouteAttempt {
+                        route: attempt.route,
+                        duration_ms: attempt.duration_ms,
+                        succeeded: attempt.succeeded,
+                        error: attempt.error.map(|msg| {
+                            let url_redacted = redact_urls_in_error_text(&msg);
+                            sanitize_log_text(&url_redacted, &literal_secrets)
+                                .trim()
+                                .to_owned()
+                        }),
+                    })
+                    .collect(),
+            };
+            (profile_id, sanitized)
+        })
+        .collect();
+
     let generated_at_unix_secs = now_unix_secs();
     let doc = SystemInfoDocument {
         app_version: env!("CARGO_PKG_VERSION"),
@@ -373,6 +406,7 @@ pub(crate) fn build_diagnostic_preview(
             in_memory_logs: input.logs.len(),
         },
         connection_quality_checks: connection_quality_checks.clone(),
+        profile_fetch_diagnostics,
         network_interfaces: network_interfaces.clone(),
     };
 
@@ -1289,6 +1323,7 @@ proxies:
                 last_checked_unix_secs: Some(1_700_000_000),
                 triggered_automatically: false,
             },
+            profile_fetch_diagnostics: BTreeMap::new(),
         })
         .expect("installed diagnostic preview");
 
@@ -1350,6 +1385,7 @@ proxies:
                 last_checked_unix_secs: Some(1_700_000_123),
                 triggered_automatically: true,
             },
+            profile_fetch_diagnostics: BTreeMap::new(),
         })
         .expect("portable diagnostic preview");
 
