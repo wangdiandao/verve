@@ -137,6 +137,8 @@ Windows installer builds are locked to **NSIS 3.x** ([`packaging/windows/nsis/ve
 ./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
 ```
 
+`verve.nsi` performs two-phase `.new` / `.old` transactional upgrades across all shipped binaries and bundled GeoData databases (rolling back every `.old` file in reverse order, restoring a previously running `verve-service`, and relaunching the previous `verve-app.exe` via `LaunchVerveAsUser` on mid-upgrade failure), and upgrades an already-registered non-disabled `verve-service` after commit via `--install --trusted-dir "$INSTDIR"` (when previously running) or `--install --no-start --trusted-dir "$INSTDIR"` (when previously stopped).
+
 <a id="supply-chain-checks"></a>
 
 ## Supply chain and license notices

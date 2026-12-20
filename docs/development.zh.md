@@ -136,6 +136,8 @@ Windows 安装包锁定为 **NSIS 3.x** 方案（[`packaging/windows/nsis/verve.
 ./scripts/build-nsis-installer.ps1 -SkipBuild -ReleaseDir target/debug -StageOnly
 ```
 
+`verve.nsi` 对全部随附二进制与内置 GeoData 数据库采用两阶段 `.new` / `.old` 事务化升级（中途失败时按逆序回滚全部 `.old` 文件、恢复升级前运行中的 `verve-service`，并经 `LaunchVerveAsUser` 重新拉起旧版 `verve-app.exe`）；全部文件提交后，对已注册且未禁用的 `verve-service` 按原运行态分别执行 `--install --trusted-dir "$INSTDIR"`（原运行中）或 `--install --no-start --trusted-dir "$INSTDIR"`（原已停止）。
+
 <a id="supply-chain-checks"></a>
 
 ## 供应链与第三方许可证声明

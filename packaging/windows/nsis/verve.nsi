@@ -114,7 +114,10 @@ LangString LAUNCH_VERVE ${LANG_ENGLISH} "Launch Verve after installation"
 LangString ERR_64BIT_ONLY ${LANG_SIMPCHINESE} "Verve 仅支持 64 位 Windows 系统。"
 LangString ERR_64BIT_ONLY ${LANG_ENGLISH} "Verve requires a 64-bit version of Windows."
 
+Var ServiceWasInstalled
 Var ServiceWasRunning
+Var ServiceWasDisabled
+Var AppWasRunning
 Var ShouldRelaunchSilent
 Var InstallFailedFile
 
@@ -135,7 +138,10 @@ Function .onInit
     Abort
   ${EndIf}
 
+  StrCpy $ServiceWasInstalled "0"
   StrCpy $ServiceWasRunning "0"
+  StrCpy $ServiceWasDisabled "0"
+  StrCpy $AppWasRunning "0"
   StrCpy $ShouldRelaunchSilent "0"
   StrCpy $InstallFailedFile ""
 
@@ -281,6 +287,15 @@ Function StopRunningInstances
   Push $R1
   DetailPrint "$(MSG_STOPPING_APP)"
 
+  ; Record whether verve-app.exe was running before stopping it so an aborted upgrade can
+  ; relaunch the restored previous application and avoid leaving the user offline.
+  nsExec::ExecToStack 'cmd /C tasklist /FI "IMAGENAME eq ${APP_EXE}" /NH | findstr /I /C:"${APP_EXE}"'
+  Pop $0
+  Pop $1
+  ${If} $0 == 0
+    StrCpy $AppWasRunning "1"
+  ${EndIf}
+
   ; Stop verve-app.exe gracefully first and wait up to 4s (8 x 500ms) so an in-app update's
   ; graceful shutdown (restoring OS system proxy, stopping Mihomo, flushing state.db, and
   ; removing the tray icon) finishes cleanly instead of being force-killed mid-shutdown.
@@ -308,25 +323,32 @@ Function StopRunningInstances
     Call RestoreLoopbackSysProxy
   ${EndIf}
 
-  ; Only mark `$ServiceWasRunning = "1"` when `verve-service` is actually `RUNNING`
-  ; (not when `STOPPED` or `DISABLED`), so upgrading never force-starts a disabled service.
-  nsExec::ExecToStack 'cmd /C sc query "${SERVICE_NAME}" | findstr /C:"RUNNING"'
+  ; Inspect SCM registration, running state, and disabled start type before stopping the service:
+  ; - `$ServiceWasInstalled = "1"` when `verve-service` exists in SCM;
+  ; - `$ServiceWasRunning = "1"` only when actually `RUNNING`;
+  ; - `$ServiceWasDisabled = "1"` when `START_TYPE` is `DISABLED` (never upgraded or force-started).
+  nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
   Pop $0
   Pop $1
   ${If} $0 == 0
-    StrCpy $ServiceWasRunning "1"
-    Push "${SERVICE_NAME}"
-    Call StopServiceWithWait
-  ${Else}
-    ; If the service exists in another transient state (e.g. START_PENDING / PAUSED), stop it
-    ; cleanly before overwriting binaries without marking it to auto-restart.
-    nsExec::ExecToStack 'sc query "${SERVICE_NAME}"'
+    StrCpy $ServiceWasInstalled "1"
+
+    nsExec::ExecToStack 'cmd /C sc query "${SERVICE_NAME}" | findstr /C:"RUNNING"'
     Pop $0
     Pop $1
     ${If} $0 == 0
-      Push "${SERVICE_NAME}"
-      Call StopServiceWithWait
+      StrCpy $ServiceWasRunning "1"
     ${EndIf}
+
+    nsExec::ExecToStack 'cmd /C sc qc "${SERVICE_NAME}" | findstr /C:"DISABLED"'
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+      StrCpy $ServiceWasDisabled "1"
+    ${EndIf}
+
+    Push "${SERVICE_NAME}"
+    Call StopServiceWithWait
   ${EndIf}
 
   nsExec::ExecToStack 'taskkill /F /IM "${SERVICE_EXE}" /T'
@@ -376,39 +398,59 @@ Function un.StopRunningInstances
   !insertmacro KillVerveMihomoBody
 FunctionEnd
 
-; Atomically extract a core binary to `<dest>.new` and only replace `<dest>` after extraction
-; succeeds without error, preserving the existing working binary on disk-full or I/O failures.
-!macro InstallFileAtomic SRC_FILE DEST_NAME
+; Two-phase transactional file upgrade macros (`.new` staging -> `.old` swap -> bulk cleanup):
+;   Phase 1 (`StageFileNew`): extract every file to `<dest>.new` before touching any existing file.
+;   Phase 2 (`CommitFileAtomic`): move existing `<dest>` -> `<dest>.old` and `<dest>.new` -> `<dest>`
+;     WITHOUT deleting `<dest>.old`, so a mid-upgrade failure can roll back the entire set.
+;   Phase 3 (`CleanupFileOld`): remove all `<dest>.old` backups only after every file committed.
+;   Failure (`RollbackFileAtomic`): called in strict reverse order to delete `.new` files and restore
+;     every `.old` backup back to `<dest>`.
+!macro StageFileNew TARGET_DIR SRC_FILE DEST_NAME
+  SetOutPath "${TARGET_DIR}"
   ClearErrors
-  Delete "$INSTDIR\${DEST_NAME}.new"
+  Delete "${TARGET_DIR}\${DEST_NAME}.new"
   ClearErrors
   File "/oname=${DEST_NAME}.new" "${SRC_FILE}"
   ${If} ${Errors}
-    Delete "$INSTDIR\${DEST_NAME}.new"
+    Delete "${TARGET_DIR}\${DEST_NAME}.new"
     StrCpy $InstallFailedFile "${DEST_NAME}"
     Goto install_file_failed
   ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\${DEST_NAME}"
-    Delete "$INSTDIR\${DEST_NAME}.old"
+!macroend
+
+!macro CommitFileAtomic TARGET_DIR DEST_NAME
+  ${If} ${FileExists} "${TARGET_DIR}\${DEST_NAME}"
     ClearErrors
-    Rename "$INSTDIR\${DEST_NAME}" "$INSTDIR\${DEST_NAME}.old"
+    Delete "${TARGET_DIR}\${DEST_NAME}.old"
+    ClearErrors
+    Rename "${TARGET_DIR}\${DEST_NAME}" "${TARGET_DIR}\${DEST_NAME}.old"
     ${If} ${Errors}
-      Delete "$INSTDIR\${DEST_NAME}.new"
       StrCpy $InstallFailedFile "${DEST_NAME}"
       Goto install_file_failed
     ${EndIf}
   ${EndIf}
   ClearErrors
-  Rename "$INSTDIR\${DEST_NAME}.new" "$INSTDIR\${DEST_NAME}"
+  Rename "${TARGET_DIR}\${DEST_NAME}.new" "${TARGET_DIR}\${DEST_NAME}"
   ${If} ${Errors}
-    ${If} ${FileExists} "$INSTDIR\${DEST_NAME}.old"
-      Rename "$INSTDIR\${DEST_NAME}.old" "$INSTDIR\${DEST_NAME}"
-    ${EndIf}
-    Delete "$INSTDIR\${DEST_NAME}.new"
     StrCpy $InstallFailedFile "${DEST_NAME}"
     Goto install_file_failed
   ${EndIf}
-  Delete "$INSTDIR\${DEST_NAME}.old"
+!macroend
+
+!macro RollbackFileAtomic TARGET_DIR DEST_NAME
+  ClearErrors
+  Delete "${TARGET_DIR}\${DEST_NAME}.new"
+  ${If} ${FileExists} "${TARGET_DIR}\${DEST_NAME}.old"
+    ClearErrors
+    Delete "${TARGET_DIR}\${DEST_NAME}"
+    ClearErrors
+    Rename "${TARGET_DIR}\${DEST_NAME}.old" "${TARGET_DIR}\${DEST_NAME}"
+  ${EndIf}
+!macroend
+
+!macro CleanupFileOld TARGET_DIR DEST_NAME
+  ClearErrors
+  Delete "${TARGET_DIR}\${DEST_NAME}.old"
 !macroend
 
 Section "$(SEC_CORE_NAME)" SecCore
@@ -416,20 +458,44 @@ Section "$(SEC_CORE_NAME)" SecCore
 
   Call StopRunningInstances
 
+  ; Phase 1: Stage every shipped binary, asset, and bundled GeoData file to `<dest>.new`.
+  ; Any disk-full or write failure aborts before touching any existing installed file.
+  !insertmacro StageFileNew "$INSTDIR" "${STAGING_DIR}\${APP_EXE}" "${APP_EXE}"
+  !insertmacro StageFileNew "$INSTDIR" "${STAGING_DIR}\${SERVICE_EXE}" "${SERVICE_EXE}"
+  !insertmacro StageFileNew "$INSTDIR" "${STAGING_DIR}\${KERNEL_EXE}" "${KERNEL_EXE}"
+  !insertmacro StageFileNew "$INSTDIR" "${STAGING_DIR}\verve.ico" "verve.ico"
+  !insertmacro StageFileNew "$INSTDIR" "${STAGING_DIR}\LICENSE" "LICENSE"
+  !insertmacro StageFileNew "$INSTDIR" "${STAGING_DIR}\THIRD-PARTY-LICENSES.txt" "THIRD-PARTY-LICENSES.txt"
+  !insertmacro StageFileNew "$INSTDIR\geodata" "${STAGING_DIR}\geodata\Country.mmdb" "Country.mmdb"
+  !insertmacro StageFileNew "$INSTDIR\geodata" "${STAGING_DIR}\geodata\GeoIP.dat" "GeoIP.dat"
+  !insertmacro StageFileNew "$INSTDIR\geodata" "${STAGING_DIR}\geodata\GeoSite.dat" "GeoSite.dat"
+  !insertmacro StageFileNew "$INSTDIR\geodata" "${STAGING_DIR}\geodata\ASN.mmdb" "ASN.mmdb"
   SetOutPath "$INSTDIR"
-  !insertmacro InstallFileAtomic "${STAGING_DIR}\${APP_EXE}" "${APP_EXE}"
-  !insertmacro InstallFileAtomic "${STAGING_DIR}\${SERVICE_EXE}" "${SERVICE_EXE}"
-  !insertmacro InstallFileAtomic "${STAGING_DIR}\${KERNEL_EXE}" "${KERNEL_EXE}"
-  File "${STAGING_DIR}\verve.ico"
-  File "${STAGING_DIR}\LICENSE"
-  File "${STAGING_DIR}\THIRD-PARTY-LICENSES.txt"
 
-  SetOutPath "$INSTDIR\geodata"
-  File "${STAGING_DIR}\geodata\Country.mmdb"
-  File "${STAGING_DIR}\geodata\GeoIP.dat"
-  File "${STAGING_DIR}\geodata\GeoSite.dat"
-  File "${STAGING_DIR}\geodata\ASN.mmdb"
-  SetOutPath "$INSTDIR"
+  ; Phase 2: Move existing files to `<dest>.old` and swap `<dest>.new` into place.
+  ; All `.old` backups stay on disk until the entire set commits cleanly.
+  !insertmacro CommitFileAtomic "$INSTDIR" "${APP_EXE}"
+  !insertmacro CommitFileAtomic "$INSTDIR" "${SERVICE_EXE}"
+  !insertmacro CommitFileAtomic "$INSTDIR" "${KERNEL_EXE}"
+  !insertmacro CommitFileAtomic "$INSTDIR" "verve.ico"
+  !insertmacro CommitFileAtomic "$INSTDIR" "LICENSE"
+  !insertmacro CommitFileAtomic "$INSTDIR" "THIRD-PARTY-LICENSES.txt"
+  !insertmacro CommitFileAtomic "$INSTDIR\geodata" "Country.mmdb"
+  !insertmacro CommitFileAtomic "$INSTDIR\geodata" "GeoIP.dat"
+  !insertmacro CommitFileAtomic "$INSTDIR\geodata" "GeoSite.dat"
+  !insertmacro CommitFileAtomic "$INSTDIR\geodata" "ASN.mmdb"
+
+  ; Phase 3: Entire payload committed — clean up `.old` backups.
+  !insertmacro CleanupFileOld "$INSTDIR" "${APP_EXE}"
+  !insertmacro CleanupFileOld "$INSTDIR" "${SERVICE_EXE}"
+  !insertmacro CleanupFileOld "$INSTDIR" "${KERNEL_EXE}"
+  !insertmacro CleanupFileOld "$INSTDIR" "verve.ico"
+  !insertmacro CleanupFileOld "$INSTDIR" "LICENSE"
+  !insertmacro CleanupFileOld "$INSTDIR" "THIRD-PARTY-LICENSES.txt"
+  !insertmacro CleanupFileOld "$INSTDIR\geodata" "Country.mmdb"
+  !insertmacro CleanupFileOld "$INSTDIR\geodata" "GeoIP.dat"
+  !insertmacro CleanupFileOld "$INSTDIR\geodata" "GeoSite.dat"
+  !insertmacro CleanupFileOld "$INSTDIR\geodata" "ASN.mmdb"
 
   ; Write uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -470,17 +536,26 @@ Section "$(SEC_CORE_NAME)" SecCore
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKLM "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
 
-  ; Idempotently upgrade/reconfigure and restart the privileged service if it was installed before
-  ; upgrade. `--install` keeps the owner SID recorded by the original in-app install.
-
-  ${If} $ServiceWasRunning == "1"
-    nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --install --trusted-dir "$INSTDIR"'
-    Pop $0
-    Pop $1
-    ${If} $0 != 0
-      DetailPrint "Warning: ${SERVICE_EXE} --install failed (exit code $0): $1"
-      ${IfNot} ${Silent}
-        MessageBox MB_OK|MB_ICONEXCLAMATION "$(WARN_SERVICE_UPGRADE_FAILED)"
+  ; After all files have atomically committed, idempotently upgrade an already-registered,
+  ; non-disabled privileged service. `--install` preserves the owner SID and custom allowlists:
+  ; - Running before upgrade -> `--install --trusted-dir "$INSTDIR"` (stages, updates, starts, and
+  ;   verifies IPC readiness in one step);
+  ; - Stopped (and not DISABLED) before upgrade -> `--install --no-start --trusted-dir "$INSTDIR"`
+  ;   (stages the new binary and updates config without force-starting a stopped service).
+  ${If} $ServiceWasInstalled == "1"
+    ${If} $ServiceWasDisabled != "1"
+      ${If} $ServiceWasRunning == "1"
+        nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --install --trusted-dir "$INSTDIR"'
+      ${Else}
+        nsExec::ExecToStack '"$INSTDIR\${SERVICE_EXE}" --install --no-start --trusted-dir "$INSTDIR"'
+      ${EndIf}
+      Pop $0
+      Pop $1
+      ${If} $0 != 0
+        DetailPrint "Warning: ${SERVICE_EXE} --install failed (exit code $0): $1"
+        ${IfNot} ${Silent}
+          MessageBox MB_OK|MB_ICONEXCLAMATION "$(WARN_SERVICE_UPGRADE_FAILED)"
+        ${EndIf}
       ${EndIf}
     ${EndIf}
   ${EndIf}
@@ -494,6 +569,19 @@ Section "$(SEC_CORE_NAME)" SecCore
   Goto sec_core_done
 
 install_file_failed:
+  ; Reverse-order transactional rollback: delete any `.new` files and restore every `.old` backup
+  ; so no partial mix of old and new files is ever left on disk.
+  !insertmacro RollbackFileAtomic "$INSTDIR\geodata" "ASN.mmdb"
+  !insertmacro RollbackFileAtomic "$INSTDIR\geodata" "GeoSite.dat"
+  !insertmacro RollbackFileAtomic "$INSTDIR\geodata" "GeoIP.dat"
+  !insertmacro RollbackFileAtomic "$INSTDIR\geodata" "Country.mmdb"
+  !insertmacro RollbackFileAtomic "$INSTDIR" "THIRD-PARTY-LICENSES.txt"
+  !insertmacro RollbackFileAtomic "$INSTDIR" "LICENSE"
+  !insertmacro RollbackFileAtomic "$INSTDIR" "verve.ico"
+  !insertmacro RollbackFileAtomic "$INSTDIR" "${KERNEL_EXE}"
+  !insertmacro RollbackFileAtomic "$INSTDIR" "${SERVICE_EXE}"
+  !insertmacro RollbackFileAtomic "$INSTDIR" "${APP_EXE}"
+
   ; Restore the previous privileged service if it was running before the aborted upgrade.
   ${If} $ServiceWasRunning == "1"
     nsExec::ExecToStack 'sc start "${SERVICE_NAME}"'
@@ -506,6 +594,14 @@ install_file_failed:
     MessageBox MB_OK|MB_ICONSTOP "$(ERR_INSTALL_FILE_FAILED)"
   ${ElseIf} $ShouldRelaunchSilent == "1"
     MessageBox MB_OK|MB_ICONSTOP "$(ERR_INSTALL_FILE_FAILED)"
+  ${EndIf}
+  ; Relaunch the restored previous application if Verve was running (or invoked by the in-app
+  ; updater) so the user is never stranded offline after an aborted upgrade.
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+    ${If} $ShouldRelaunchSilent == "1"
+    ${OrIf} $AppWasRunning == "1"
+      Call LaunchVerveAsUser
+    ${EndIf}
   ${EndIf}
   Abort
 

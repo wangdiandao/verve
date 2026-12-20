@@ -76,6 +76,8 @@ pub enum ServiceCommand {
         owner: Option<String>,
         /// Optional persistent diagnostic log file path.
         log_file: Option<PathBuf>,
+        /// Stage binary and update OS service configuration without starting the service.
+        no_start: bool,
     },
     /// Uninstall `verve-service` from the native OS service manager.
     Uninstall {
@@ -127,6 +129,7 @@ where
     let mut runtime_dir: Option<PathBuf> = None;
     let mut owner: Option<String> = None;
     let mut log_file: Option<PathBuf> = None;
+    let mut no_start = false;
 
     while let Some(arg) = iter.next() {
         let s = arg.to_string_lossy();
@@ -136,6 +139,7 @@ where
             "--install" => set_mode(&mut mode, "install")?,
             "--uninstall" => set_mode(&mut mode, "uninstall")?,
             "--windows-service" => set_mode(&mut mode, "windows-service")?,
+            "--no-start" => no_start = true,
             "--ipc-endpoint" => {
                 let val = iter.next().ok_or_else(|| {
                     CliError::InvalidArgs("--ipc-endpoint requires a value".into())
@@ -180,6 +184,12 @@ where
         }
     }
 
+    if no_start && mode != Some("install") {
+        return Err(CliError::InvalidArgs(
+            "--no-start is only valid with --install".into(),
+        ));
+    }
+
     match mode {
         Some("daemon") => {
             let endpoint = ipc_endpoint.unwrap_or_else(default_service_endpoint);
@@ -199,6 +209,7 @@ where
             runtime_dir,
             owner,
             log_file,
+            no_start,
         }),
         Some("uninstall") => Ok(ServiceCommand::Uninstall { log_file }),
         #[cfg(windows)]
@@ -258,7 +269,7 @@ pub fn print_usage() {
         "verve-service - minimal privileged kernel supervisor\n\n\
          USAGE:\n  \
            verve-service --daemon [--ipc-endpoint <PIPE_OR_SOCK>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--owner <SID_OR_UID>] [--log-file <PATH>]\n  \
-           verve-service --install [--ipc-endpoint <PIPE_OR_SOCK>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--owner <SID_OR_UID>] [--log-file <PATH>]\n  \
+           verve-service --install [--no-start] [--ipc-endpoint <PIPE_OR_SOCK>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--owner <SID_OR_UID>] [--log-file <PATH>]\n  \
            verve-service --uninstall [--log-file <PATH>]\n  \
            verve-service --windows-service [--ipc-endpoint <PIPE>] [--trusted-dir <DIR> ...] [--allow-sha256 <HEX> ...] [--runtime-dir <DIR>] [--owner <SID>] [--log-file <PATH>]"
     );
@@ -294,12 +305,14 @@ pub fn execute_command(cmd: ServiceCommand) -> Result<(), CliError> {
             runtime_dir,
             owner,
             log_file: _,
+            no_start,
         } => install_service(
             ipc_endpoint,
             trusted_dirs,
             allowed_sha256_hex,
             runtime_dir,
             owner,
+            no_start,
         ),
         ServiceCommand::Uninstall { log_file: _ } => uninstall_service(),
         #[cfg(windows)]
@@ -365,6 +378,7 @@ fn install_service(
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
     owner: Option<String>,
+    no_start: bool,
 ) -> Result<(), CliError> {
     crate::platform::install_windows_service(
         ipc_endpoint,
@@ -372,6 +386,7 @@ fn install_service(
         allowed_sha256_hex,
         runtime_dir,
         owner,
+        no_start,
     )
 }
 
@@ -479,6 +494,7 @@ fn install_service(
     allowed_sha256_hex: Vec<String>,
     runtime_dir: Option<PathBuf>,
     owner: Option<String>,
+    no_start: bool,
 ) -> Result<(), CliError> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -578,6 +594,13 @@ fn install_service(
         autostart: true,
         restart_policy: RestartPolicy::default(),
     })?;
+    if no_start {
+        tracing::info!(
+            service = SERVICE_LABEL,
+            "installed/upgraded Unix privileged service without starting (--no-start)"
+        );
+        return Ok(());
+    }
     manager.start(ServiceStartCtx { label })?;
 
     let probe_endpoint = effective_endpoint.unwrap_or_else(default_service_endpoint);
@@ -685,6 +708,84 @@ mod tests {
             assert!(
                 parse_args(args).is_err(),
                 "owner '{bad_owner}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn install_supports_no_start_and_other_modes_reject_it() {
+        let default_install = parse_args(
+            [
+                "verve-service",
+                "--install",
+                "--trusted-dir",
+                r"C:\Program Files\Verve",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!(
+            default_install,
+            ServiceCommand::Install {
+                ipc_endpoint: None,
+                trusted_dirs: vec![PathBuf::from(r"C:\Program Files\Verve")],
+                allowed_sha256_hex: Vec::new(),
+                runtime_dir: None,
+                owner: None,
+                log_file: None,
+                no_start: false,
+            }
+        );
+
+        let no_start_install = parse_args(
+            [
+                "verve-service",
+                "--install",
+                "--no-start",
+                "--trusted-dir",
+                r"C:\Program Files\Verve",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert_eq!(
+            no_start_install,
+            ServiceCommand::Install {
+                ipc_endpoint: None,
+                trusted_dirs: vec![PathBuf::from(r"C:\Program Files\Verve")],
+                allowed_sha256_hex: Vec::new(),
+                runtime_dir: None,
+                owner: None,
+                log_file: None,
+                no_start: true,
+            }
+        );
+
+        // Order independence: `--no-start` before `--install` also works.
+        let reversed = parse_args(
+            ["verve-service", "--no-start", "--install"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
+        assert!(matches!(
+            reversed,
+            ServiceCommand::Install { no_start: true, .. }
+        ));
+
+        // Non-install modes must reject `--no-start`.
+        for mode_flag in ["--daemon", "--uninstall", "--windows-service"] {
+            let err = parse_args(
+                ["verve-service", mode_flag, "--no-start"]
+                    .into_iter()
+                    .map(OsString::from),
+            )
+            .expect_err("non-install mode must reject --no-start");
+            assert!(
+                err.to_string().contains("--no-start"),
+                "unexpected error for {mode_flag}: {err}"
             );
         }
     }
