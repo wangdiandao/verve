@@ -60,8 +60,9 @@ pub use sysproxy::{
     InMemorySystemProxyBackend, OsSystemProxyBackend, ParsedProxyServer, ResolvedBypass,
     SystemProxyBackend, SystemProxyConnectionState, SystemProxyManager, SystemProxySnapshot,
     SystemProxyState, TakeoverMarker, WINDOWS_MAX_BYPASS_CHARS, default_sysproxy_bypass,
-    effective_sysproxy_bypass, format_proxy_server, join_bypass_list, normalize_bypass_entries,
-    parse_proxy_server, resolve_sysproxy_bypass,
+    default_sysproxy_bypass_core, default_sysproxy_bypass_extended, effective_sysproxy_bypass,
+    format_proxy_server, join_bypass_list, normalize_bypass_entries, parse_proxy_server,
+    resolve_sysproxy_bypass,
 };
 #[cfg(target_os = "linux")]
 pub use tray::LinuxKsniTray;

@@ -31,22 +31,38 @@ pub(crate) fn trim_process_working_set() -> bool {
     false
 }
 
-/// Battle-tested default macOS system proxy bypass patterns (CIDR + local domains).
-pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
+/// Core default macOS system proxy bypass patterns (CIDR + local domains).
+pub(crate) fn default_sysproxy_bypass_core() -> Vec<String> {
     [
         "127.0.0.1",
         "192.168.0.0/16",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "100.64.0.0/10",
+        "169.254.0.0/16",
         "localhost",
         "*.local",
+        "*.lan",
+        "*.internal",
+        "*.home.arpa",
+        "*.localdomain",
         "::1",
         "<local>",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect()
+}
+
+/// Extended default macOS bypass patterns (empty: macOS natively accepts CIDR `100.64.0.0/10`
+/// inside [`default_sysproxy_bypass_core`]).
+pub(crate) fn default_sysproxy_bypass_extended() -> Vec<String> {
+    Vec::new()
+}
+
+/// Battle-tested default macOS system proxy bypass patterns (CIDR + local domains).
+pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
+    default_sysproxy_bypass_core()
 }
 
 /// Separator used when joining macOS proxy bypass entries.

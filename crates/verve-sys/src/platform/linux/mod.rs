@@ -33,20 +33,37 @@ pub(crate) fn trim_process_working_set() -> bool {
     false
 }
 
-/// Battle-tested default Linux system proxy bypass patterns (CIDR + local domains).
-pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
+/// Core default Linux system proxy bypass patterns (CIDR + local domains).
+pub(crate) fn default_sysproxy_bypass_core() -> Vec<String> {
     [
         "localhost",
         "127.0.0.1",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
         "::1",
         "*.local",
+        "*.lan",
+        "*.internal",
+        "*.home.arpa",
+        "*.localdomain",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect()
+}
+
+/// Extended default Linux bypass patterns (empty: Linux natively accepts CIDR `100.64.0.0/10`
+/// inside [`default_sysproxy_bypass_core`]).
+pub(crate) fn default_sysproxy_bypass_extended() -> Vec<String> {
+    Vec::new()
+}
+
+/// Battle-tested default Linux system proxy bypass patterns (CIDR + local domains).
+pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
+    default_sysproxy_bypass_core()
 }
 
 /// Separator used when joining Linux proxy bypass entries.

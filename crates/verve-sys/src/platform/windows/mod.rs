@@ -37,12 +37,15 @@ pub(crate) fn trim_process_working_set() -> bool {
     unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) != 0 }
 }
 
-/// Battle-tested default Windows system proxy bypass patterns (WinINET wildcard syntax).
+/// Core default Windows system proxy bypass patterns (WinINET wildcard syntax, 249 UTF-16 code
+/// units when `;`-joined): loopback, RFC1918 private ranges, IPv4 link-local (`169.254.*`), common
+/// LAN domain suffixes, and `<local>`.
 ///
 /// Note: WinINET `InternetSetOptionW(INTERNET_OPTION_PER_CONNECTION_OPTION)` interprets `:` as a
 /// `host:port` separator and rejects bare IPv6 literals like `::1` with `ERROR_INVALID_PARAMETER`
-/// (os error 87), so IPv6 entries must use bracketed form (`[::1]`).
-pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
+/// (os error 87), so IPv6 entries must use bracketed form (`[::1]`). Wildcard IPv6 (`[fe80::*]`)
+/// is intentionally omitted for WinINET/Chromium compatibility.
+pub(crate) fn default_sysproxy_bypass_core() -> Vec<String> {
     [
         "localhost",
         "127.*",
@@ -67,11 +70,38 @@ pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
         "192.168.*",
         "169.254.*",
         "*.local",
+        "*.lan",
+        "*.internal",
+        "*.home.arpa",
+        "*.localdomain",
         "<local>",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect()
+}
+
+/// Extended default Windows system proxy bypass patterns (`100.64.0.0/10` CGNAT / Tailscale
+/// expanded into 64 WinINET octet wildcards, 604 UTF-16 code units when appended with `;`).
+///
+/// Allocated after user custom bypass entries within the 2000 UTF-16 code unit WinINET budget so
+/// long custom bypass lists are never truncated by defaults.
+pub(crate) fn default_sysproxy_bypass_extended() -> Vec<String> {
+    (64u8..=127u8)
+        .map(|octet| format!("100.{octet}.*"))
+        .collect()
+}
+
+/// Complete default Windows system proxy bypass patterns (core + extended with `<local>` last,
+/// totaling 853 / 2000 UTF-16 code units when `;`-joined).
+pub(crate) fn default_sysproxy_bypass() -> Vec<String> {
+    let mut core = default_sysproxy_bypass_core();
+    let local = core.pop();
+    core.extend(default_sysproxy_bypass_extended());
+    if let Some(local) = local {
+        core.push(local);
+    }
+    core
 }
 
 /// Separator used when joining Windows WinINET proxy bypass entries.
