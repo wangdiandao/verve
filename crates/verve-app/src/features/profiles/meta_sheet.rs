@@ -9,9 +9,10 @@ use gpui::{
 use gpui_material::theme::{ColorRole, CornerShape, LogicalEdges};
 use gpui_material::{
     Button, ButtonVariant, ControlSize, Switch, Text, TextField, TextFieldColorOverrides,
-    TextFieldColors, TextFieldEvent, TextFieldState,
+    TextFieldColors, TextFieldEvent, TextFieldState, Tooltip,
 };
 use gpui_material_symbols::Symbol;
+pub use verve_core::config::{MAX_SUBSCRIPTION_TIMEOUT_SECS, MIN_SUBSCRIPTION_TIMEOUT_SECS};
 use verve_core::config::{ProfileEntry, ProfileSource};
 use verve_ui_kit::{
     CollapsibleColors, SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, ThemeTokens,
@@ -22,12 +23,6 @@ use super::is_valid_subscription_url;
 use crate::bridge::CommandDispatcher;
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::ShellHandle;
-
-/// Minimum allowed remote subscription HTTP request timeout in seconds.
-pub const MIN_SUBSCRIPTION_TIMEOUT_SECS: u64 = 1;
-
-/// Maximum allowed remote subscription HTTP request timeout in seconds.
-pub const MAX_SUBSCRIPTION_TIMEOUT_SECS: u64 = 300;
 
 /// Validated metadata payload returned by [`parse_profile_meta_form`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +39,8 @@ pub struct ParsedProfileMeta {
     pub user_agent: Option<String>,
     /// Optional custom HTTP request timeout in seconds (`1..=300`).
     pub timeout_secs: Option<u64>,
+    /// Whether TLS certificate verification errors should be ignored for remote fetches.
+    pub accept_invalid_certs: bool,
 }
 
 /// Validation error returned by [`parse_profile_meta_form`].
@@ -76,6 +73,7 @@ impl ProfileMetaFormError {
 }
 
 /// Validates and parses profile metadata form inputs into [`ParsedProfileMeta`].
+#[allow(clippy::too_many_arguments)]
 pub fn parse_profile_meta_form(
     is_remote: bool,
     name: &str,
@@ -84,6 +82,7 @@ pub fn parse_profile_meta_form(
     use_proxy: bool,
     user_agent: &str,
     timeout_secs: &str,
+    accept_invalid_certs: bool,
 ) -> Result<ParsedProfileMeta, ProfileMetaFormError> {
     let trimmed_name = name.trim().to_owned();
     if trimmed_name.is_empty() {
@@ -98,6 +97,7 @@ pub fn parse_profile_meta_form(
             use_proxy: false,
             user_agent: None,
             timeout_secs: None,
+            accept_invalid_certs: false,
         });
     }
 
@@ -141,6 +141,7 @@ pub fn parse_profile_meta_form(
         use_proxy,
         user_agent: parsed_ua,
         timeout_secs: parsed_timeout,
+        accept_invalid_certs,
     })
 }
 
@@ -215,6 +216,7 @@ pub struct ProfileMetaSheet {
     url_input: Entity<TextFieldState>,
     interval_input: Entity<TextFieldState>,
     use_proxy: bool,
+    accept_invalid_certs: bool,
     advanced_expanded: bool,
     user_agent_input: Entity<TextFieldState>,
     timeout_input: Entity<TextFieldState>,
@@ -222,6 +224,7 @@ pub struct ProfileMetaSheet {
     initial_url: String,
     initial_interval: String,
     initial_use_proxy: bool,
+    initial_accept_invalid_certs: bool,
     initial_user_agent: String,
     initial_timeout: String,
     saving: bool,
@@ -238,35 +241,44 @@ impl ProfileMetaSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (is_remote, init_url, init_interval, init_use_proxy, init_ua, init_timeout) =
-            match &entry.source {
-                ProfileSource::Local => (
-                    false,
-                    String::new(),
-                    String::new(),
-                    false,
-                    String::new(),
-                    String::new(),
-                ),
-                ProfileSource::Remote {
-                    url,
-                    update_interval_mins,
-                    use_proxy,
-                    user_agent,
-                    timeout_secs,
-                    ..
-                } => (
-                    true,
-                    url.clone(),
-                    update_interval_mins
-                        .filter(|&m| m > 0)
-                        .map(|m| m.to_string())
-                        .unwrap_or_default(),
-                    *use_proxy,
-                    user_agent.clone().unwrap_or_default(),
-                    timeout_secs.map(|s| s.to_string()).unwrap_or_default(),
-                ),
-            };
+        let (
+            is_remote,
+            init_url,
+            init_interval,
+            init_use_proxy,
+            init_accept_invalid_certs,
+            init_ua,
+            init_timeout,
+        ) = match &entry.source {
+            ProfileSource::Local => (
+                false,
+                String::new(),
+                String::new(),
+                false,
+                false,
+                String::new(),
+                String::new(),
+            ),
+            ProfileSource::Remote {
+                url,
+                update_interval_mins,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+                accept_invalid_certs,
+            } => (
+                true,
+                url.clone(),
+                update_interval_mins
+                    .filter(|&m| m > 0)
+                    .map(|m| m.to_string())
+                    .unwrap_or_default(),
+                *use_proxy,
+                *accept_invalid_certs,
+                user_agent.clone().unwrap_or_default(),
+                timeout_secs.map(|s| s.to_string()).unwrap_or_default(),
+            ),
+        };
 
         let name_placeholder = rust_i18n::t!("profiles.meta_sheet.name_placeholder").into_owned();
         let url_placeholder = rust_i18n::t!("profiles.meta_sheet.url_placeholder").into_owned();
@@ -340,6 +352,7 @@ impl ProfileMetaSheet {
             url_input,
             interval_input,
             use_proxy: init_use_proxy,
+            accept_invalid_certs: init_accept_invalid_certs,
             advanced_expanded: false,
             user_agent_input,
             timeout_input,
@@ -347,6 +360,7 @@ impl ProfileMetaSheet {
             initial_url: init_url,
             initial_interval: init_interval,
             initial_use_proxy: init_use_proxy,
+            initial_accept_invalid_certs: init_accept_invalid_certs,
             initial_user_agent: init_ua,
             initial_timeout: init_timeout,
             saving: false,
@@ -376,6 +390,7 @@ impl ProfileMetaSheet {
         self.url_input.read(cx).value().as_ref() != self.initial_url.as_str()
             || self.interval_input.read(cx).value().as_ref() != self.initial_interval.as_str()
             || self.use_proxy != self.initial_use_proxy
+            || self.accept_invalid_certs != self.initial_accept_invalid_certs
             || self.user_agent_input.read(cx).value().as_ref() != self.initial_user_agent.as_str()
             || self.timeout_input.read(cx).value().as_ref() != self.initial_timeout.as_str()
     }
@@ -427,6 +442,18 @@ impl ProfileMetaSheet {
         cx.notify();
     }
 
+    /// Returns whether ignoring TLS certificate verification is currently toggled on.
+    pub const fn accept_invalid_certs(&self) -> bool {
+        self.accept_invalid_certs
+    }
+
+    /// Sets the `accept_invalid_certs` toggle programmatically.
+    pub fn set_accept_invalid_certs(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.accept_invalid_certs = enabled;
+        self.error_message = None;
+        cx.notify();
+    }
+
     /// Sets the custom `User-Agent` input programmatically.
     pub fn set_user_agent(&mut self, ua: &str, window: &mut Window, cx: &mut Context<Self>) {
         let value = ua.to_owned();
@@ -466,6 +493,7 @@ impl ProfileMetaSheet {
             self.use_proxy,
             &ua,
             &timeout,
+            self.accept_invalid_certs,
         ) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -496,6 +524,7 @@ impl ProfileMetaSheet {
                         parsed.use_proxy,
                         parsed.user_agent,
                         parsed.timeout_secs,
+                        parsed.accept_invalid_certs,
                     )
                     .await;
                 let _ = cx.update(|window, cx| match result {
@@ -593,11 +622,16 @@ impl Render for ProfileMetaSheet {
 
         if self.is_remote {
             let weak_proxy = cx.weak_entity();
+            let weak_certs = cx.weak_entity();
             let weak_adv = cx.weak_entity();
             let expanded = self.advanced_expanded;
             let use_proxy_label = rust_i18n::t!("profiles.meta_sheet.use_proxy_label").into_owned();
             let ua_label = rust_i18n::t!("profiles.meta_sheet.user_agent_label").into_owned();
             let timeout_label = rust_i18n::t!("profiles.meta_sheet.timeout_label").into_owned();
+            let accept_invalid_certs_label =
+                rust_i18n::t!("profiles.meta_sheet.accept_invalid_certs_label").into_owned();
+            let accept_invalid_certs_tooltip =
+                rust_i18n::t!("profiles.meta_sheet.accept_invalid_certs_tooltip").into_owned();
 
             let adv_fields = div()
                 .w_full()
@@ -674,6 +708,58 @@ impl Render for ProfileMetaSheet {
                             .colors(field_colors)
                             .clearable(true),
                         ),
+                )
+                .child(
+                    div()
+                        .id("profile-meta-accept-invalid-certs-row")
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(Tooltip::plain(
+                            "profile-meta-accept-invalid-certs-tip",
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(if self.accept_invalid_certs {
+                                            tokens.warning
+                                        } else {
+                                            tokens.on_surface_variant
+                                        })
+                                        .child(symbol_icon_filled(Symbol::WARNING).size(px(16.0))),
+                                )
+                                .child(
+                                    Text::body_medium(accept_invalid_certs_label.clone())
+                                        .color_override(if self.accept_invalid_certs {
+                                            tokens.warning
+                                        } else {
+                                            tokens.on_surface
+                                        }),
+                                ),
+                            accept_invalid_certs_tooltip,
+                        ))
+                        .child(
+                            Switch::new(
+                                "profile-meta-accept-invalid-certs",
+                                accept_invalid_certs_label,
+                                self.accept_invalid_certs,
+                            )
+                            .show_label(false)
+                            .on_change(move |enabled, _, cx| {
+                                let _ = weak_certs.update(cx, |this, cx| {
+                                    this.set_accept_invalid_certs(enabled, cx);
+                                });
+                            }),
+                        ),
                 );
 
             body = body.child(
@@ -749,6 +835,7 @@ mod tests {
             true,
             "CustomUA",
             "9999",
+            true,
         )
         .expect("local profile ignores remote-only fields");
         assert_eq!(parsed.name, "Home Local");
@@ -757,9 +844,10 @@ mod tests {
         assert!(!parsed.use_proxy);
         assert_eq!(parsed.user_agent, None);
         assert_eq!(parsed.timeout_secs, None);
+        assert!(!parsed.accept_invalid_certs);
 
         assert_eq!(
-            parse_profile_meta_form(false, "   ", "", "", false, "", ""),
+            parse_profile_meta_form(false, "   ", "", "", false, "", "", false),
             Err(ProfileMetaFormError::EmptyName)
         );
     }
@@ -774,6 +862,7 @@ mod tests {
             true,
             " VerveAgent/1.0 ",
             "45",
+            true,
         )
         .expect("valid remote meta form");
         assert_eq!(full.name, "Work Sub");
@@ -785,6 +874,7 @@ mod tests {
         assert!(full.use_proxy);
         assert_eq!(full.user_agent.as_deref(), Some("VerveAgent/1.0"));
         assert_eq!(full.timeout_secs, Some(45));
+        assert!(full.accept_invalid_certs);
 
         // Empty or "0" interval disables auto-update (`None`); empty optional fields become `None`.
         let zero_interval = parse_profile_meta_form(
@@ -795,11 +885,13 @@ mod tests {
             false,
             "   ",
             "",
+            false,
         )
         .expect("zero interval disables auto-update");
         assert_eq!(zero_interval.update_interval_mins, None);
         assert_eq!(zero_interval.user_agent, None);
         assert_eq!(zero_interval.timeout_secs, None);
+        assert!(!zero_interval.accept_invalid_certs);
 
         let empty_interval = parse_profile_meta_form(
             true,
@@ -809,34 +901,81 @@ mod tests {
             false,
             "",
             "300",
+            false,
         )
         .expect("boundary timeout 300 succeeds");
         assert_eq!(empty_interval.update_interval_mins, None);
         assert_eq!(empty_interval.timeout_secs, Some(300));
+        assert!(!empty_interval.accept_invalid_certs);
 
         // Invalid cases
         assert_eq!(
-            parse_profile_meta_form(true, "Sub", "ftp://bad.example/x", "", false, "", ""),
+            parse_profile_meta_form(true, "Sub", "ftp://bad.example/x", "", false, "", "", false),
             Err(ProfileMetaFormError::InvalidUrl)
         );
         assert_eq!(
-            parse_profile_meta_form(true, "Sub", "https://example.com/s", "-5", false, "", ""),
+            parse_profile_meta_form(
+                true,
+                "Sub",
+                "https://example.com/s",
+                "-5",
+                false,
+                "",
+                "",
+                false
+            ),
             Err(ProfileMetaFormError::InvalidInterval)
         );
         assert_eq!(
-            parse_profile_meta_form(true, "Sub", "https://example.com/s", "abc", false, "", ""),
+            parse_profile_meta_form(
+                true,
+                "Sub",
+                "https://example.com/s",
+                "abc",
+                false,
+                "",
+                "",
+                false
+            ),
             Err(ProfileMetaFormError::InvalidInterval)
         );
         assert_eq!(
-            parse_profile_meta_form(true, "Sub", "https://example.com/s", "", false, "", "0"),
+            parse_profile_meta_form(
+                true,
+                "Sub",
+                "https://example.com/s",
+                "",
+                false,
+                "",
+                "0",
+                false
+            ),
             Err(ProfileMetaFormError::InvalidTimeout)
         );
         assert_eq!(
-            parse_profile_meta_form(true, "Sub", "https://example.com/s", "", false, "", "301"),
+            parse_profile_meta_form(
+                true,
+                "Sub",
+                "https://example.com/s",
+                "",
+                false,
+                "",
+                "301",
+                false
+            ),
             Err(ProfileMetaFormError::InvalidTimeout)
         );
         assert_eq!(
-            parse_profile_meta_form(true, "Sub", "https://example.com/s", "", false, "", "nope"),
+            parse_profile_meta_form(
+                true,
+                "Sub",
+                "https://example.com/s",
+                "",
+                false,
+                "",
+                "nope",
+                false
+            ),
             Err(ProfileMetaFormError::InvalidTimeout)
         );
     }

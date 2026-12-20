@@ -728,19 +728,37 @@ async fn update_profile_meta_and_refresh_all_profiles_forward_options_and_record
     assert!(
         handle
             .bus()
-            .update_profile_meta(&sub_a.id, "Sub A", None, Some(30), false, None, Some(0))
+            .update_profile_meta(
+                &sub_a.id,
+                "Sub A",
+                None,
+                Some(30),
+                false,
+                None,
+                Some(0),
+                false,
+            )
             .await
             .is_err()
     );
     assert!(
         handle
             .bus()
-            .update_profile_meta(&sub_a.id, "Sub A", None, Some(30), false, None, Some(301))
+            .update_profile_meta(
+                &sub_a.id,
+                "Sub A",
+                None,
+                Some(30),
+                false,
+                None,
+                Some(301),
+                false,
+            )
             .await
             .is_err()
     );
 
-    // Update Sub A metadata with custom proxy, UA, timeout, and URL.
+    // Update Sub A metadata with custom proxy, UA, timeout, accept_invalid_certs, and URL.
     handle
         .bus()
         .update_profile_meta(
@@ -751,6 +769,7 @@ async fn update_profile_meta_and_refresh_all_profiles_forward_options_and_record
             true,
             Some("CustomAgent/2.0".into()),
             Some(45),
+            true,
         )
         .await
         .unwrap();
@@ -772,7 +791,7 @@ async fn update_profile_meta_and_refresh_all_profiles_forward_options_and_record
             use_proxy: true,
             user_agent: Some(ref ua),
             timeout_secs: Some(45),
-            ..
+            accept_invalid_certs: true,
         } if url == "https://sub.example.com/a-v2.yaml" && ua == "CustomAgent/2.0"
     ));
 
@@ -807,7 +826,7 @@ async fn update_profile_meta_and_refresh_all_profiles_forward_options_and_record
     assert_eq!(sub_a_usage.download_bytes, 222);
     assert_eq!(sub_a_usage.total_bytes, Some(9999));
 
-    // Verify FetchOptions forwarded to SubscriptionFetcher for Sub A.
+    // Verify FetchOptions forwarded to SubscriptionFetcher for Sub A (including accept_invalid_certs).
     {
         let calls = fetcher.recorded_calls.lock().unwrap();
         let (_, opts_a) = calls
@@ -815,12 +834,43 @@ async fn update_profile_meta_and_refresh_all_profiles_forward_options_and_record
             .find(|(u, _)| u == "https://sub.example.com/a-v2.yaml")
             .expect("a-v2 fetch recorded");
         // The kernel is stopped, so the dead local proxy port is skipped and `use_proxy`
-        // profiles fall back to a direct fetch; the custom UA and timeout are still forwarded.
+        // profiles fall back to a direct fetch; the custom UA, timeout, and TLS flag are still forwarded.
         assert!(!opts_a.use_proxy);
         assert_eq!(opts_a.proxy_port, 7897);
         assert_eq!(opts_a.user_agent.as_deref(), Some("CustomAgent/2.0"));
         assert_eq!(opts_a.timeout, Duration::from_secs(45));
+        assert!(opts_a.accept_invalid_certs);
     }
+
+    // Verify accept_invalid_certs persisted on disk in settings.toml, and stays strictly false for Sub B.
+    let reloaded = ConfigManager::open(dir.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    assert!(matches!(
+        reloaded
+            .profiles
+            .iter()
+            .find(|p| p.id == sub_a.id)
+            .unwrap()
+            .source,
+        ProfileSource::Remote {
+            accept_invalid_certs: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        reloaded
+            .profiles
+            .iter()
+            .find(|p| p.id == sub_b.id)
+            .unwrap()
+            .source,
+        ProfileSource::Remote {
+            accept_invalid_certs: false,
+            ..
+        }
+    ));
 
     handle.shutdown().await.unwrap();
 }

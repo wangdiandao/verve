@@ -6,6 +6,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### Core & Kernel
 
+- Wired per-profile `accept_invalid_certs` end-to-end through `ProfileCommand::UpdateProfileMeta` and `CommandBus::update_profile_meta` (persisting in `settings.toml` v1, clearing cached `fetch_route_memory` and stale in-flight refreshes when changed), exported `MIN_SUBSCRIPTION_TIMEOUT_SECS` / `MAX_SUBSCRIPTION_TIMEOUT_SECS` (`1..=300`) from `verve-config`, and mapped Clash Verge Rev's `option.danger_accept_invalid_certs` during client import with a localized `ClientImportNote::AcceptInvalidCertsEnabled` security reminder.
 - Upgraded pinned `x86_64` bundled Mihomo sidecar binaries (`windows-x86_64`, `macos-x86_64`, `linux-x86_64`) in `scripts/mihomo-sidecar.json` from `amd64-compatible` (`GOAMD64=v1`) to `amd64-v2` (`v1.19.35`) with verified SHA-256 digests, enabling SSE4.2/POPCNT/AES-NI acceleration matching Clash Verge Rev.
 - Added automated Connection Quality Self-Check evaluation (`ConnectionQualityCheck` / `ConnectionQualityCheckId` / `ConnectionQualitySeverity`) to `DiagnosticPreview` and `system-info.json` inside exported diagnostic bundles, inspecting dual TUN + System Proxy takeover, TUN stack/`strict-route`, `auto_close_connections`, `tcp_concurrent`, and heavy DNS `respect-rules` + `fallback` combinations.
 - Aligned default latency probe settings with Clash Verge Rev (`DEFAULT_DELAY_TEST_URL = "http://cp.cloudflare.com/generate_204"` and `DEFAULT_DELAY_TEST_TIMEOUT_MS = 10_000`) and updated all-groups latency testing (`DelayScope::AllGroups`) to also invoke Mihomo's `GET /group/{group}/delay` on automatic groups (`URLTest`, `Fallback`, `Smart`) so automatic group selections refresh immediately on Test All.
@@ -27,6 +28,7 @@ See [versioning and releases](docs/release.md) for the version policy and releas
 
 ### UI & UX
 
+- Added an **Ignore TLS Certificate Verification** switch (off by default, with a warning tooltip) inside the collapsible Advanced section of the Profile Metadata `SideSheet`, and displayed a warning pill in the Profile Details `SideSheet` whenever a remote profile has TLS certificate verification disabled.
 - Added a **Connection Quality Self-Check** section inside Settings → Maintenance → Sanitized Diagnostic Preview showing pass/attention status pills and actionable hints for each connection tuning check.
 - Added a **Reset to Default** action beside Apply in the Settings → Kernel latency probe form to restore the default test URL (`http://cp.cloudflare.com/generate_204`) and timeout (`10000` ms) in one click, and updated latency placeholders accordingly.
 - Added a **Respect Routing Rules (`respect-rules`)** switch to the Settings → Kernel curated DNS override form, updated DNS placeholders to the new low-latency defaults, and added an informational banner when the active profile defines provider DNS policies while DNS override is enabled.

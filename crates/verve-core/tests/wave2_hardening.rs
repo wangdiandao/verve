@@ -928,6 +928,7 @@ async fn duplicate_remote_url_rejected_and_stale_refresh_dropped_on_url_change()
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1198,4 +1199,161 @@ items:
         assert_eq!(fl_plan.profiles.len(), 1);
         assert_eq!(fl_plan.profiles[0].name, "WalProfile");
     }
+}
+
+#[tokio::test]
+async fn toggling_accept_invalid_certs_clears_route_memory_and_persists() {
+    struct RouteRecordingFetcher {
+        fail_direct: std::sync::atomic::AtomicBool,
+        calls: Mutex<Vec<(Option<String>, bool)>>,
+    }
+
+    impl SubscriptionFetcher for RouteRecordingFetcher {
+        fn fetch<'a>(
+            &'a self,
+            url: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let default_opts = FetchOptions::default();
+                self.fetch_with_options(url, &default_opts).await
+            })
+        }
+
+        fn fetch_with_options<'a>(
+            &'a self,
+            _url: &'a str,
+            options: &'a FetchOptions,
+        ) -> Pin<Box<dyn Future<Output = Result<FetchedSubscription, CoreError>> + Send + 'a>>
+        {
+            let proxy = options.system_proxy.clone();
+            let accept_invalid = options.accept_invalid_certs;
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((proxy.clone(), accept_invalid));
+                if proxy.is_none() && self.fail_direct.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(CoreError::Subscription(
+                        "simulated direct TLS failure".into(),
+                    ));
+                }
+                Ok(FetchedSubscription {
+                    raw_yaml:
+                        "proxies:\n  - { name: ok, type: direct }\nrules:\n  - MATCH,DIRECT\n"
+                            .into(),
+                    suggested_name: Some("CertSub".into()),
+                    usage: None,
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::open(dir.path()).unwrap();
+    let fetcher = Arc::new(RouteRecordingFetcher {
+        fail_direct: std::sync::atomic::AtomicBool::new(true),
+        calls: Mutex::new(Vec::new()),
+    });
+    // Provide an external OS system proxy so fallback from Direct -> SystemProxy succeeds and is
+    // remembered in `fetch_route_memory`.
+    let sysproxy = Arc::new(InMemorySystemProxyBackend::new(
+        verve_sys::SystemProxySnapshot {
+            enable: true,
+            host: "127.0.0.1".into(),
+            port: 18080,
+            bypass: String::new(),
+        },
+    ));
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::new(Wave2MockKernel::new()),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("a3-cert-route-mem"),
+            system_proxy_backend: Some(sysproxy),
+            subscription_fetcher: Some(Arc::clone(&fetcher) as Arc<dyn SubscriptionFetcher>),
+            precheck_mixed_port: false,
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    // Initial import fails Direct and falls back to SystemProxy, caching SystemProxy in route memory.
+    let sub_url = "https://selfsigned.example.com/sub.yaml";
+    let entry = handle
+        .bus()
+        .import_remote_profile(sub_url, Some("CertSub".into()))
+        .await
+        .expect("import succeeds via system proxy fallback");
+    {
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (None, false));
+        assert_eq!(calls[1], (Some("http://127.0.0.1:18080".into()), false));
+    }
+
+    // Subsequent refresh tries remembered SystemProxy route first (single call).
+    fetcher.calls.lock().unwrap().clear();
+    fetcher
+        .fail_direct
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    handle
+        .bus()
+        .refresh_profile(&entry.id)
+        .await
+        .expect("cached route refresh succeeds");
+    {
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], (Some("http://127.0.0.1:18080".into()), false));
+    }
+
+    // Enabling `accept_invalid_certs` on the same URL persists and clears `fetch_route_memory`.
+    handle
+        .bus()
+        .update_profile_meta(&entry.id, "CertSub", None, None, false, None, None, true)
+        .await
+        .expect("update accept_invalid_certs");
+
+    // Next refresh must NOT reuse the remembered SystemProxy route: it starts with Direct and
+    // forwards `accept_invalid_certs: true`.
+    fetcher.calls.lock().unwrap().clear();
+    handle
+        .bus()
+        .refresh_profile(&entry.id)
+        .await
+        .expect("refresh after cert toggle succeeds on preferred direct route");
+    {
+        let calls = fetcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], (None, true));
+    }
+
+    // Toggling back to false also clears route memory and persists false on disk.
+    handle
+        .bus()
+        .update_profile_meta(&entry.id, "CertSub", None, None, false, None, None, false)
+        .await
+        .expect("disable accept_invalid_certs");
+    let reloaded = ConfigManager::open(dir.path())
+        .unwrap()
+        .load_syncable()
+        .unwrap();
+    assert!(matches!(
+        reloaded
+            .profiles
+            .iter()
+            .find(|p| p.id == entry.id)
+            .unwrap()
+            .source,
+        verve_config::ProfileSource::Remote {
+            accept_invalid_certs: false,
+            ..
+        }
+    ));
+
+    handle.shutdown().await.unwrap();
 }

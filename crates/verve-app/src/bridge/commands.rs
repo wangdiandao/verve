@@ -557,6 +557,7 @@ impl CommandDispatcher {
         use_proxy: bool,
         user_agent: Option<String>,
         timeout_secs: Option<u64>,
+        accept_invalid_certs: bool,
     ) {
         let bus = self.bus.clone();
         let profile_id = profile_id.into();
@@ -570,6 +571,7 @@ impl CommandDispatcher {
                 use_proxy,
                 user_agent,
                 timeout_secs,
+                accept_invalid_certs,
             )
             .await
         });
@@ -741,6 +743,7 @@ impl CommandDispatcher {
         use_proxy: bool,
         user_agent: Option<String>,
         timeout_secs: Option<u64>,
+        accept_invalid_certs: bool,
     ) -> Result<(), CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move {
@@ -752,6 +755,7 @@ impl CommandDispatcher {
                 use_proxy,
                 user_agent,
                 timeout_secs,
+                accept_invalid_certs,
             )
             .await
         })

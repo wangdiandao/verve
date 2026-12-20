@@ -101,6 +101,12 @@ pub const MIN_SYSPROXY_GUARD_INTERVAL_SECS: u64 = 5;
 /// Maximum permitted system proxy guard interval in seconds.
 pub const MAX_SYSPROXY_GUARD_INTERVAL_SECS: u64 = 3_600;
 
+/// Minimum permitted remote subscription HTTP timeout in seconds.
+pub const MIN_SUBSCRIPTION_TIMEOUT_SECS: u64 = 1;
+
+/// Maximum permitted remote subscription HTTP timeout in seconds.
+pub const MAX_SUBSCRIPTION_TIMEOUT_SECS: u64 = 300;
+
 pub(crate) fn clean_string_list(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -539,12 +545,15 @@ impl SyncableConfig {
                     }
                 }
                 if let Some(timeout) = *timeout_secs
-                    && !(1..=300).contains(&timeout)
+                    && !(MIN_SUBSCRIPTION_TIMEOUT_SECS..=MAX_SUBSCRIPTION_TIMEOUT_SECS)
+                        .contains(&timeout)
                 {
                     return Err(ConfigError::InvalidField {
                         field: "profiles.source.timeout_secs",
                         value: timeout.to_string(),
-                        reason: "timeout_secs must be between 1 and 300 seconds".into(),
+                        reason: format!(
+                            "timeout_secs must be between {MIN_SUBSCRIPTION_TIMEOUT_SECS} and {MAX_SUBSCRIPTION_TIMEOUT_SECS} seconds"
+                        ),
                     });
                 }
             }

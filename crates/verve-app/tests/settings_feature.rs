@@ -1822,7 +1822,7 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
     })
     .unwrap();
 
-    // 4. All 15 ClientImportNote variants format cleanly in both zh-CN and en-US.
+    // 4. All 16 ClientImportNote variants format cleanly in both zh-CN and en-US.
     let all_notes = vec![
         ClientImportNote::UnreadableFile {
             file: "verge.yaml".into(),
@@ -1864,6 +1864,9 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
         ClientImportNote::PartialMapping {
             detail: "Composite profile expanded into single YAML".into(),
         },
+        ClientImportNote::AcceptInvalidCertsEnabled {
+            name: "Self-Signed Sub".into(),
+        },
     ];
 
     for locale in ["zh-CN", "en-US"] {
@@ -1894,6 +1897,11 @@ fn client_import_sheet_adapts_zip_chooser_and_formats_all_notes(cx: &mut TestApp
             detail: "GUI.for.Clash composite ruleset".into(),
         });
         assert!(partial.contains("GUI.for.Clash composite ruleset"));
+
+        let invalid_certs = client_import_note_text(&ClientImportNote::AcceptInvalidCertsEnabled {
+            name: "Self-Signed Sub".into(),
+        });
+        assert!(invalid_certs.contains("Self-Signed Sub"));
     }
 
     cx.update_window(window, |_, window, _| {

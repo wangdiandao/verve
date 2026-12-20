@@ -345,6 +345,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 use_proxy,
                 user_agent,
                 timeout_secs,
+                accept_invalid_certs,
                 reply,
             } => {
                 let res = self.handle_update_profile_meta(
@@ -355,6 +356,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     use_proxy,
                     user_agent,
                     timeout_secs,
+                    accept_invalid_certs,
                 );
                 send_reply("update_profile_meta", reply, res);
             }
@@ -1172,6 +1174,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         use_proxy: bool,
         user_agent: Option<String>,
         timeout_secs: Option<u64>,
+        accept_invalid_certs: bool,
     ) -> Result<(), CoreError> {
         let trimmed_name = name.trim().to_owned();
         if trimmed_name.is_empty() {
@@ -1189,6 +1192,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         entry.name = trimmed_name.clone();
         let mut url_changed = false;
+        let mut certs_changed = false;
         let mut invalidated_urls: Vec<String> = Vec::new();
         if let ProfileSource::Remote {
             url: cur_url,
@@ -1196,7 +1200,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             use_proxy: cur_use_proxy,
             user_agent: cur_ua,
             timeout_secs: cur_timeout,
-            ..
+            accept_invalid_certs: cur_accept_invalid_certs,
         } = &mut entry.source
         {
             invalidated_urls.push(cur_url.clone());
@@ -1221,20 +1225,26 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .map(|ua| ua.trim().to_owned())
                 .filter(|ua| !ua.is_empty());
             *cur_timeout = timeout_secs;
+            if *cur_accept_invalid_certs != accept_invalid_certs {
+                certs_changed = true;
+            }
+            *cur_accept_invalid_certs = accept_invalid_certs;
         }
 
         candidate.normalize_and_validate()?;
         self.syncable = candidate;
         self.config_manager.save_syncable(&self.syncable)?;
 
-        // If the remote URL changed while a refresh was in flight, invalidate the old generation
-        // so its stale response will be dropped when it arrives.
-        if url_changed {
+        // If the remote URL or TLS certificate verification policy changed while a refresh was in
+        // flight, invalidate the old generation so its stale response will be dropped when it arrives.
+        let invalidate_in_flight = url_changed || certs_changed;
+        if invalidate_in_flight {
             self.in_flight_profile_refreshes.remove(profile_id);
         }
 
-        // Editing fetch settings (URL, use_proxy, UA, timeout) invalidates both the failure
-        // backoff and any remembered route so the newly chosen preferred route is honored at once.
+        // Editing fetch settings (URL, use_proxy, UA, timeout, accept_invalid_certs) invalidates
+        // both the failure backoff and any remembered route so the newly chosen settings are
+        // honored at once.
         if !invalidated_urls.is_empty()
             && let Ok(mut memory) = self.fetch_route_memory.lock()
         {
@@ -1245,7 +1255,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
             profiles.refresh_failures.remove(profile_id);
-            if url_changed {
+            if invalidate_in_flight {
                 profiles.refreshing_profile_ids.remove(profile_id);
             }
         });
