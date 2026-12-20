@@ -100,6 +100,7 @@ fn nsis_script_macros_and_control_blocks_are_balanced() {
 
     for required_macro in [
         "StageFileNew",
+        "PrepareCleanOld",
         "CommitFileAtomic",
         "RollbackFileAtomic",
         "CleanupFileOld",
@@ -120,6 +121,7 @@ fn nsis_script_two_phase_file_lists_and_reverse_rollback_match_exactly() {
     let script = load_nsis_script();
 
     let mut staged: Vec<(String, String)> = Vec::new();
+    let mut prepared_old: Vec<(String, String)> = Vec::new();
     let mut committed: Vec<(String, String)> = Vec::new();
     let mut cleaned: Vec<(String, String)> = Vec::new();
     let mut rolled_back: Vec<(String, String)> = Vec::new();
@@ -137,6 +139,10 @@ fn nsis_script_two_phase_file_lists_and_reverse_rollback_match_exactly() {
             Some("StageFileNew") => {
                 assert_eq!(tokens.len(), 5, "StageFileNew expects 3 args: {line}");
                 staged.push((tokens[2].clone(), tokens[4].clone()));
+            }
+            Some("PrepareCleanOld") => {
+                assert_eq!(tokens.len(), 4, "PrepareCleanOld expects 2 args: {line}");
+                prepared_old.push((tokens[2].clone(), tokens[3].clone()));
             }
             Some("CommitFileAtomic") => {
                 assert_eq!(tokens.len(), 4, "CommitFileAtomic expects 2 args: {line}");
@@ -160,6 +166,10 @@ fn nsis_script_two_phase_file_lists_and_reverse_rollback_match_exactly() {
         staged.len()
     );
     assert_eq!(
+        staged, prepared_old,
+        "Pre-commit PrepareCleanOld must cover every staged file to eliminate stale .old backups"
+    );
+    assert_eq!(
         staged, committed,
         "Phase 1 StageFileNew and Phase 2 CommitFileAtomic file lists must match exactly"
     );
@@ -172,6 +182,46 @@ fn nsis_script_two_phase_file_lists_and_reverse_rollback_match_exactly() {
     assert_eq!(
         rolled_back, expected_rollback,
         "RollbackFileAtomic must roll back every committed file in strict reverse order"
+    );
+
+    // Ensure PrepareCleanOld finishes BEFORE `$CommitPhaseStarted = "1"`, which precedes Phase 2.
+    let sec_core = script
+        .split("Section \"$(SEC_CORE_NAME)\" SecCore")
+        .nth(1)
+        .and_then(|s| s.split("SectionEnd").next())
+        .expect("SecCore section");
+    let last_prepare_pos = sec_core
+        .rfind("!insertmacro PrepareCleanOld")
+        .expect("PrepareCleanOld invocations in SecCore");
+    let commit_flag_pos = sec_core
+        .find("StrCpy $CommitPhaseStarted \"1\"")
+        .expect("StrCpy $CommitPhaseStarted \"1\" in SecCore");
+    let first_commit_pos = sec_core
+        .find("!insertmacro CommitFileAtomic")
+        .expect("CommitFileAtomic invocations in SecCore");
+    assert!(
+        last_prepare_pos < commit_flag_pos && commit_flag_pos < first_commit_pos,
+        "PrepareCleanOld must complete before CommitPhaseStarted=1 and CommitFileAtomic"
+    );
+
+    // Ensure RollbackFileAtomic unconditionally cleans `.new` and gates `.old` restore on CommitPhaseStarted.
+    let rollback_body = script
+        .split("!macro RollbackFileAtomic")
+        .nth(1)
+        .and_then(|s| s.split("!macroend").next())
+        .expect("RollbackFileAtomic macro body");
+    let delete_new_pos = rollback_body
+        .find("Delete \"${TARGET_DIR}\\${DEST_NAME}.new\"")
+        .expect("RollbackFileAtomic deletes .new");
+    let commit_guard_pos = rollback_body
+        .find("${If} $CommitPhaseStarted == \"1\"")
+        .expect("RollbackFileAtomic gates .old restore on CommitPhaseStarted");
+    let restore_old_pos = rollback_body
+        .find("Rename \"${TARGET_DIR}\\${DEST_NAME}.old\"")
+        .expect("RollbackFileAtomic restores .old");
+    assert!(
+        delete_new_pos < commit_guard_pos && commit_guard_pos < restore_old_pos,
+        "RollbackFileAtomic must always delete .new and only restore .old when CommitPhaseStarted==1"
     );
 
     // Ensure CommitFileAtomic NEVER deletes `.old` after renaming `.new` into place.

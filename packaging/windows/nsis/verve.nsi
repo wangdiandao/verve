@@ -119,6 +119,7 @@ Var ServiceWasRunning
 Var ServiceWasDisabled
 Var AppWasRunning
 Var ShouldRelaunchSilent
+Var CommitPhaseStarted
 Var InstallFailedFile
 
 LangString MSG_STOPPING_APP ${LANG_SIMPCHINESE} "正在停止正在运行的 Verve 进程…"
@@ -143,6 +144,7 @@ Function .onInit
   StrCpy $ServiceWasDisabled "0"
   StrCpy $AppWasRunning "0"
   StrCpy $ShouldRelaunchSilent "0"
+  StrCpy $CommitPhaseStarted "0"
   StrCpy $InstallFailedFile ""
 
   ; Restore the previous 64-bit installation directory unless `/D=` was explicitly passed.
@@ -400,11 +402,13 @@ FunctionEnd
 
 ; Two-phase transactional file upgrade macros (`.new` staging -> `.old` swap -> bulk cleanup):
 ;   Phase 1 (`StageFileNew`): extract every file to `<dest>.new` before touching any existing file.
-;   Phase 2 (`CommitFileAtomic`): move existing `<dest>` -> `<dest>.old` and `<dest>.new` -> `<dest>`
-;     WITHOUT deleting `<dest>.old`, so a mid-upgrade failure can roll back the entire set.
+;   Pre-commit (`PrepareCleanOld`): purge any stale `<dest>.old` left by a prior power-lost install
+;     while `$CommitPhaseStarted == "0"` so rollback can never restore an older generation's `.old`.
+;   Phase 2 (`CommitFileAtomic`): with `$CommitPhaseStarted == "1"`, move existing `<dest>` ->
+;     `<dest>.old` and `<dest>.new` -> `<dest>` WITHOUT deleting `<dest>.old`.
 ;   Phase 3 (`CleanupFileOld`): remove all `<dest>.old` backups only after every file committed.
-;   Failure (`RollbackFileAtomic`): called in strict reverse order to delete `.new` files and restore
-;     every `.old` backup back to `<dest>`.
+;   Failure (`RollbackFileAtomic`): called in strict reverse order to delete `.new` files and,
+;     only when `$CommitPhaseStarted == "1"`, restore every `.old` backup back to `<dest>`.
 !macro StageFileNew TARGET_DIR SRC_FILE DEST_NAME
   SetOutPath "${TARGET_DIR}"
   ClearErrors
@@ -418,10 +422,19 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-!macro CommitFileAtomic TARGET_DIR DEST_NAME
-  ${If} ${FileExists} "${TARGET_DIR}\${DEST_NAME}"
+!macro PrepareCleanOld TARGET_DIR DEST_NAME
+  ${If} ${FileExists} "${TARGET_DIR}\${DEST_NAME}.old"
     ClearErrors
     Delete "${TARGET_DIR}\${DEST_NAME}.old"
+    ${If} ${Errors}
+      StrCpy $InstallFailedFile "${DEST_NAME}.old"
+      Goto install_file_failed
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro CommitFileAtomic TARGET_DIR DEST_NAME
+  ${If} ${FileExists} "${TARGET_DIR}\${DEST_NAME}"
     ClearErrors
     Rename "${TARGET_DIR}\${DEST_NAME}" "${TARGET_DIR}\${DEST_NAME}.old"
     ${If} ${Errors}
@@ -440,11 +453,13 @@ FunctionEnd
 !macro RollbackFileAtomic TARGET_DIR DEST_NAME
   ClearErrors
   Delete "${TARGET_DIR}\${DEST_NAME}.new"
-  ${If} ${FileExists} "${TARGET_DIR}\${DEST_NAME}.old"
-    ClearErrors
-    Delete "${TARGET_DIR}\${DEST_NAME}"
-    ClearErrors
-    Rename "${TARGET_DIR}\${DEST_NAME}.old" "${TARGET_DIR}\${DEST_NAME}"
+  ${If} $CommitPhaseStarted == "1"
+    ${If} ${FileExists} "${TARGET_DIR}\${DEST_NAME}.old"
+      ClearErrors
+      Delete "${TARGET_DIR}\${DEST_NAME}"
+      ClearErrors
+      Rename "${TARGET_DIR}\${DEST_NAME}.old" "${TARGET_DIR}\${DEST_NAME}"
+    ${EndIf}
   ${EndIf}
 !macroend
 
@@ -472,8 +487,22 @@ Section "$(SEC_CORE_NAME)" SecCore
   !insertmacro StageFileNew "$INSTDIR\geodata" "${STAGING_DIR}\geodata\ASN.mmdb" "ASN.mmdb"
   SetOutPath "$INSTDIR"
 
+  ; Pre-commit: Purge any stale `.old` files left behind by an interrupted earlier install while
+  ; `$CommitPhaseStarted == "0"` so a failed rollback can never overwrite live files with older `.old`.
+  !insertmacro PrepareCleanOld "$INSTDIR" "${APP_EXE}"
+  !insertmacro PrepareCleanOld "$INSTDIR" "${SERVICE_EXE}"
+  !insertmacro PrepareCleanOld "$INSTDIR" "${KERNEL_EXE}"
+  !insertmacro PrepareCleanOld "$INSTDIR" "verve.ico"
+  !insertmacro PrepareCleanOld "$INSTDIR" "LICENSE"
+  !insertmacro PrepareCleanOld "$INSTDIR" "THIRD-PARTY-LICENSES.txt"
+  !insertmacro PrepareCleanOld "$INSTDIR\geodata" "Country.mmdb"
+  !insertmacro PrepareCleanOld "$INSTDIR\geodata" "GeoIP.dat"
+  !insertmacro PrepareCleanOld "$INSTDIR\geodata" "GeoSite.dat"
+  !insertmacro PrepareCleanOld "$INSTDIR\geodata" "ASN.mmdb"
+
   ; Phase 2: Move existing files to `<dest>.old` and swap `<dest>.new` into place.
   ; All `.old` backups stay on disk until the entire set commits cleanly.
+  StrCpy $CommitPhaseStarted "1"
   !insertmacro CommitFileAtomic "$INSTDIR" "${APP_EXE}"
   !insertmacro CommitFileAtomic "$INSTDIR" "${SERVICE_EXE}"
   !insertmacro CommitFileAtomic "$INSTDIR" "${KERNEL_EXE}"
