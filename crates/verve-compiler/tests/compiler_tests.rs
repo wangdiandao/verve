@@ -1956,3 +1956,259 @@ rules:
         compiled.logs
     );
 }
+
+#[test]
+fn quickjs_handles_20k_rules_subscription_without_oom_under_default_limits() {
+    let engine = QuickJsScriptEngine;
+    assert_eq!(
+        SandboxLimits::default().memory_limit_bytes,
+        64 * 1024 * 1024
+    );
+
+    let rules: Vec<serde_json::Value> = (0..20_000)
+        .map(|i| json!(format!("DOMAIN-SUFFIX,service-{i:05}.example.com,Proxy")))
+        .collect();
+    let config = json!({
+        "proxies": [
+            {"name": "node-1", "type": "ss", "server": "1.2.3.4", "port": 443}
+        ],
+        "proxy-groups": [
+            {"name": "Proxy", "type": "select", "proxies": ["node-1", "DIRECT"]}
+        ],
+        "rules": rules,
+    });
+
+    let script = r#"
+        function main(config) {
+            config.rules.unshift("DOMAIN,first.example.com,DIRECT");
+            config.rules.push("MATCH,Proxy");
+            return config;
+        }
+    "#;
+    let out = engine
+        .eval_override(script, config, "large-20k", SandboxLimits::default())
+        .expect("20k-rule subscription must evaluate without hitting memory limit");
+    let out_rules = out.config["rules"].as_array().expect("rules array");
+    assert_eq!(out_rules.len(), 20_002);
+    assert_eq!(out_rules[0], json!("DOMAIN,first.example.com,DIRECT"));
+    assert_eq!(out_rules[20_001], json!("MATCH,Proxy"));
+}
+
+#[test]
+fn quickjs_supports_commonjs_exports_and_guides_cfw_parse_migration() {
+    let engine = QuickJsScriptEngine;
+
+    // 1. `module.exports = function(config, profileName) { ... }`
+    let out_fn = engine
+        .eval_override(
+            "module.exports = function(config, name) { config.via = 'fn:' + name; return config; };",
+            json!({}),
+            "sub-a",
+            SandboxLimits::default(),
+        )
+        .expect("module.exports function must execute");
+    assert_eq!(out_fn.config["via"], json!("fn:sub-a"));
+
+    // 2. `module.exports = { main }`
+    let out_obj = engine
+        .eval_override(
+            "module.exports = { main(config, name) { config.via = 'obj:' + name; return config; } };",
+            json!({}),
+            "sub-b",
+            SandboxLimits::default(),
+        )
+        .expect("module.exports.main must execute");
+    assert_eq!(out_obj.config["via"], json!("obj:sub-b"));
+
+    // 3. `exports.main = ...`
+    let out_exports = engine
+        .eval_override(
+            "exports.main = (config, name) => { config.via = 'exports:' + name; return config; };",
+            json!({}),
+            "sub-c",
+            SandboxLimits::default(),
+        )
+        .expect("exports.main must execute");
+    assert_eq!(out_exports.config["via"], json!("exports:sub-c"));
+
+    // 4. Priority: `globalThis.main` > `module.exports` (fn) > `module.exports.main`
+    let out_priority = engine
+        .eval_override(
+            "module.exports = (c) => { c.src = 'module'; return c; }; function main(c) { c.src = 'global'; return c; }",
+            json!({}),
+            "sub-d",
+            SandboxLimits::default(),
+        )
+        .expect("global main must take precedence");
+    assert_eq!(out_priority.config["src"], json!("global"));
+
+    // 5. Clash for Windows `module.exports.parse` returns an explicit migration hint.
+    let err_cfw = engine
+        .eval_override(
+            "module.exports.parse = (raw, { yaml }) => raw;",
+            json!({}),
+            "cfw",
+            SandboxLimits::default(),
+        )
+        .expect_err("CFW module.exports.parse must return migration error");
+    assert!(
+        err_cfw.message.contains("module.exports.parse")
+            && err_cfw.message.contains("main(config, profileName)"),
+        "expected CFW migration guidance, got: {}",
+        err_cfw.message
+    );
+}
+
+#[test]
+fn quickjs_console_extended_methods_performance_url_can_parse_text_decoder_and_surrogates() {
+    let engine = QuickJsScriptEngine;
+
+    let script = r#"
+        function main(config) {
+            const t0 = performance.now();
+            console.dir({ a: 1, b: [2, 3] });
+            console.table([
+                { name: "hk-01", type: "ss", latency: 42 },
+                { name: "jp-01", type: "vless", latency: 68 }
+            ], ["name", "latency"]);
+            console.assert(true, "must-not-appear");
+            console.assert(1, "truthy-must-not-appear");
+            console.assert(false, "check-failed", 404);
+            console.group("outer");
+            console.log("inside-outer");
+            console.groupCollapsed("inner");
+            console.log("inside-inner");
+            console.groupEnd();
+            console.groupEnd();
+            console.log("after-groups");
+            console.time("step");
+            let acc = 0;
+            for (let i = 0; i < 1000; i++) acc += i;
+            console.timeEnd("step");
+            console.timeEnd("missing-timer");
+            const t1 = performance.now();
+
+            config.perf_ok = typeof t0 === "number" && t0 >= 0 && t1 >= t0;
+            config.can_parse_valid = URL.canParse("https://example.com/path?a=1");
+            config.can_parse_rel = URL.canParse("/rel", "https://example.com/dir/");
+            config.can_parse_invalid = URL.canParse("not a url");
+            config.can_parse_bad_base = URL.canParse("/rel", "bad-base");
+
+            const td = new TextDecoder();
+            config.td_valid = td.decode(new TextEncoder().encode("你好🚀"));
+            config.td_bad_cont = td.decode(new Uint8Array([0xC2, 0x41]));
+            config.td_overlong = td.decode(new Uint8Array([0xC0, 0xAF]));
+            config.td_surrogate = td.decode(new Uint8Array([0xED, 0xA0, 0x80]));
+            config.td_3byte_cut = td.decode(new Uint8Array([0xE2, 0x82, 0x41]));
+            config.td_out_of_range = td.decode(new Uint8Array([0xF4, 0x90, 0x80, 0x80]));
+
+            // Valid surrogate pair survives intact; lone high/low surrogates become U+FFFD;
+            // literal `\\ud800` stays untouched.
+            config.emoji = "🚀";
+            config.lone_hi = "🚀".slice(0, 1);
+            config.lone_lo = "🚀".slice(1, 2);
+            config.literal_escape = "\\ud800";
+            config["k_" + "🚀".slice(0, 1)] = "ok";
+
+            // Blocked sandbox globals must remain genuinely `undefined`.
+            config.typeof_fetch = typeof fetch;
+            config.typeof_require = typeof require;
+            config.typeof_set_timeout = typeof setTimeout;
+            config.typeof_xhr = typeof XMLHttpRequest;
+            config.acc = acc;
+            return config;
+        }
+    "#;
+
+    let out = engine
+        .eval_override(script, json!({}), "compat", SandboxLimits::default())
+        .expect("extended sandbox compat script must succeed");
+
+    assert_eq!(out.config["perf_ok"], json!(true));
+    assert_eq!(out.config["can_parse_valid"], json!(true));
+    assert_eq!(out.config["can_parse_rel"], json!(true));
+    assert_eq!(out.config["can_parse_invalid"], json!(false));
+    assert_eq!(out.config["can_parse_bad_base"], json!(false));
+
+    assert_eq!(out.config["td_valid"], json!("你好🚀"));
+    assert_eq!(out.config["td_bad_cont"], json!("\u{FFFD}A"));
+    assert_eq!(out.config["td_overlong"], json!("\u{FFFD}\u{FFFD}"));
+    assert_eq!(
+        out.config["td_surrogate"],
+        json!("\u{FFFD}\u{FFFD}\u{FFFD}")
+    );
+    assert_eq!(out.config["td_3byte_cut"], json!("\u{FFFD}A"));
+    assert_eq!(
+        out.config["td_out_of_range"],
+        json!("\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+    );
+
+    assert_eq!(out.config["emoji"], json!("🚀"));
+    assert_eq!(out.config["lone_hi"], json!("\u{FFFD}"));
+    assert_eq!(out.config["lone_lo"], json!("\u{FFFD}"));
+    assert_eq!(out.config["literal_escape"], json!("\\ud800"));
+    assert_eq!(out.config["k_\u{FFFD}"], json!("ok"));
+
+    assert_eq!(out.config["typeof_fetch"], json!("undefined"));
+    assert_eq!(out.config["typeof_require"], json!("undefined"));
+    assert_eq!(out.config["typeof_set_timeout"], json!("undefined"));
+    assert_eq!(out.config["typeof_xhr"], json!("undefined"));
+
+    assert!(
+        out.console_logs
+            .iter()
+            .any(|l| l.contains(r#"{"a":1,"b":[2,3]}"#))
+    );
+    assert!(
+        out.console_logs
+            .iter()
+            .any(|l| l.contains("(index) | name | latency") && l.contains("hk-01 | 42"))
+    );
+    assert!(
+        !out.console_logs
+            .iter()
+            .any(|l| l.contains("must-not-appear") || l.contains("truthy-must-not-appear"))
+    );
+    assert!(
+        out.console_logs
+            .iter()
+            .any(|l| l == "[error] Assertion failed: check-failed 404")
+    );
+    assert!(out.console_logs.iter().any(|l| l == "outer"));
+    assert!(out.console_logs.iter().any(|l| l == "  inside-outer"));
+    assert!(out.console_logs.iter().any(|l| l == "  inner"));
+    assert!(out.console_logs.iter().any(|l| l == "    inside-inner"));
+    assert!(out.console_logs.iter().any(|l| l == "after-groups"));
+    assert!(
+        out.console_logs
+            .iter()
+            .any(|l| l.starts_with("step: ") && l.ends_with("ms"))
+    );
+    assert!(
+        out.console_logs
+            .iter()
+            .any(|l| l == "[warn] Timer 'missing-timer' does not exist")
+    );
+}
+
+#[test]
+fn quickjs_blocked_globals_enrich_reference_errors_without_breaking_typeof() {
+    let engine = QuickJsScriptEngine;
+
+    for (call, expected_hint) in [
+        ("fetch('https://example.com')", "network APIs"),
+        ("new XMLHttpRequest()", "network APIs"),
+        ("require('fs')", "module imports"),
+        ("setTimeout(() => {}, 10)", "timers"),
+    ] {
+        let script = format!("function main(c) {{ {call}; return c; }}");
+        let err = engine
+            .eval_override(&script, json!({}), "p", SandboxLimits::default())
+            .expect_err("blocked global must throw ReferenceError");
+        assert!(
+            err.message.contains("ReferenceError") && err.message.contains(expected_hint),
+            "expected ReferenceError with `{expected_hint}` hint for `{call}`, got: {}",
+            err.message
+        );
+    }
+}
