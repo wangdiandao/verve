@@ -211,12 +211,26 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         };
 
         let queued = std::mem::take(&mut self.deferred_starts);
+        let had_bootstrap = queued
+            .iter()
+            .any(|item| matches!(item, DeferredStart::Bootstrap(_)));
         self.run_coalesced_deferred_starts(queued).await;
 
         if failed && self.kernel_expected_running {
             // The kernel came up regardless (it fetched the data itself); drop the stale failure.
             self.snapshots
                 .publish_runtime(|runtime| runtime.geo_data = GeoDataState::Idle);
+        } else if failed
+            && had_bootstrap
+            && !self.kernel_expected_running
+            && !self.supervisor.is_running()
+            && self.boot_service_retry.is_none()
+        {
+            // Offline cold boot failed after a GeoData download failure; retry once when network returns.
+            self.pending_network_boot_retry = true;
+        }
+        if had_bootstrap && self.boot_service_retry.is_none() {
+            self.mark_initial_bootstrap_settled("geo_bootstrap_finished");
         }
     }
 

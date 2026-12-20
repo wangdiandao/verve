@@ -1,7 +1,30 @@
-//! Current account identity and local IPC peer verification helpers.
+//! Current account identity, local IPC peer verification, and read-only Windows SCM helpers.
 //!
-//! Used by `verve-core` to record the installing owner of the privileged `verve-service` and to
-//! verify that a connected service Named Pipe really belongs to the registered service.
+//! Used by `verve-core` to record the installing owner of the privileged `verve-service`, to
+//! verify that a connected service Named Pipe really belongs to the registered service, and to
+//! distinguish cold-boot service startup from uninstalled or disabled services without elevation.
+
+/// Read-only Windows Service Control Manager (SCM) state for a registered service.
+///
+/// Queried with standard unprivileged `SERVICE_QUERY_STATUS` / `SERVICE_QUERY_CONFIG` access
+/// so `verve-app` can tell whether `verve-service` is still starting during Windows cold boot
+/// versus uninstalled or explicitly disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsServiceScmState {
+    /// Service is not registered in SCM (`ERROR_SERVICE_DOES_NOT_EXIST`).
+    NotInstalled,
+    /// Service is registered with `SERVICE_DISABLED` start type.
+    Disabled,
+    /// Service is currently stopped (`SERVICE_STOPPED` / `SERVICE_STOP_PENDING`).
+    Stopped {
+        /// `true` when the service start type is `SERVICE_AUTO_START`.
+        auto_start: bool,
+    },
+    /// Service is starting (`SERVICE_START_PENDING`).
+    StartPending,
+    /// Service is running (`SERVICE_RUNNING`) or in another active state.
+    Running,
+}
 
 /// Returns an opaque identifier of the account running the current process.
 ///
@@ -37,6 +60,19 @@ pub fn verify_named_pipe_server(
     service_name: &str,
 ) -> std::io::Result<()> {
     crate::platform::identity::verify_pipe_server(pipe, service_name)
+}
+
+/// Queries the read-only SCM state of `service_name` using unprivileged `SERVICE_QUERY_STATUS`
+/// (and `SERVICE_QUERY_CONFIG` when permitted) without requiring administrator privileges.
+#[cfg(windows)]
+pub fn query_windows_service_state(service_name: &str) -> std::io::Result<WindowsServiceScmState> {
+    crate::platform::identity::query_windows_service_state(service_name)
+}
+
+/// Returns the elapsed time since Windows booted via `GetTickCount64`.
+#[cfg(windows)]
+pub fn windows_system_uptime() -> std::time::Duration {
+    crate::platform::identity::windows_system_uptime()
 }
 
 #[cfg(test)]
@@ -79,5 +115,14 @@ mod tests {
 
         verify_named_pipe_server(client.as_raw_handle(), "verve-service-does-not-exist")
             .expect("same-user pipe server must be trusted");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn query_windows_service_state_reports_not_installed_for_missing_service() {
+        let state = query_windows_service_state("verve-service-does-not-exist-test")
+            .expect("unprivileged SCM query must succeed");
+        assert_eq!(state, WindowsServiceScmState::NotInstalled);
+        assert!(windows_system_uptime() > std::time::Duration::ZERO);
     }
 }

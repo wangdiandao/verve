@@ -25,6 +25,55 @@ const WM_APP_UPDATE: u32 = WM_APP + 1;
 const WM_APP_QUIT: u32 = WM_APP + 2;
 const TRAY_WINDOW_CLASS: &str = "VerveTrayControlWindow";
 const DROP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Backoff delays between transient Windows tray creation retries while Explorer's taskbar
+/// notification area finishes initializing during cold boot (`5` retries, `5.75 s` total).
+const TRAY_CREATE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(2),
+];
+
+fn build_tray_with_retries<T, F, S>(
+    delays: &[Duration],
+    mut build: F,
+    mut sleep: S,
+) -> Result<T, SysError>
+where
+    F: FnMut() -> Result<T, SysError>,
+    S: FnMut(Duration),
+{
+    let mut attempt = 0usize;
+    loop {
+        match build() {
+            Ok(objects) => {
+                if attempt > 0 {
+                    tracing::info!(
+                        attempts = attempt + 1,
+                        "Windows system tray icon registered after transient retry"
+                    );
+                }
+                return Ok(objects);
+            }
+            Err(err) => {
+                if let Some(&delay) = delays.get(attempt) {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        max_attempts = delays.len() + 1,
+                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                        error = %err,
+                        "Windows tray icon creation failed transiently; retrying"
+                    );
+                    sleep(delay);
+                    attempt += 1;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
 
 static REGISTER_TRAY_CLASS: Once = Once::new();
 
@@ -153,7 +202,11 @@ impl NativeTray {
                     return;
                 }
 
-                let mut objects = match build_tray_objects() {
+                let mut objects = match build_tray_with_retries(
+                    TRAY_CREATE_RETRY_DELAYS,
+                    build_tray_objects,
+                    std::thread::sleep,
+                ) {
                     Ok(obj) => {
                         let _ = init_tx.send(Ok(hwnd as isize));
                         obj
@@ -294,5 +347,56 @@ impl Drop for NativeTray {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_creation_retries_recover_from_transient_explorer_not_ready() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let value = build_tray_with_retries(
+            TRAY_CREATE_RETRY_DELAYS,
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(SysError::Tray("Shell_NotifyIconW failed".into()))
+                } else {
+                    Ok(42usize)
+                }
+            },
+            |d| sleeps.push(d),
+        )
+        .expect("should recover on 4th attempt");
+
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 4);
+        assert_eq!(sleeps, TRAY_CREATE_RETRY_DELAYS[..3]);
+    }
+
+    #[test]
+    fn tray_creation_retries_bound_backoff_and_return_final_error() {
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        let err = build_tray_with_retries::<(), _, _>(
+            TRAY_CREATE_RETRY_DELAYS,
+            || {
+                attempts += 1;
+                Err(SysError::Tray(format!("attempt {attempts} failed")))
+            },
+            |d| sleeps.push(d),
+        )
+        .expect_err("should fail after all retries");
+
+        assert_eq!(attempts, TRAY_CREATE_RETRY_DELAYS.len() + 1);
+        assert_eq!(sleeps, TRAY_CREATE_RETRY_DELAYS);
+        assert_eq!(
+            sleeps.iter().copied().sum::<Duration>(),
+            Duration::from_millis(5_750)
+        );
+        assert!(err.to_string().contains("attempt 6 failed"));
     }
 }

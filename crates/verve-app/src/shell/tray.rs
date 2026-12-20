@@ -203,6 +203,11 @@ impl TrayController {
         &self.tooltip_detail
     }
 
+    /// Returns `true` when backed by a real OS tray icon rather than a headless fallback.
+    pub fn is_native_tray(&self) -> bool {
+        self.backend.is_native()
+    }
+
     /// Whether the tray holds its own traffic telemetry lease (only while the kernel runs).
     pub fn holds_traffic_lease(&self) -> bool {
         self.traffic_lease.is_some()

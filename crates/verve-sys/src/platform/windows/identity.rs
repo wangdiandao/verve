@@ -4,20 +4,29 @@ use std::ffi::{OsStr, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::RawHandle;
+use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_DOES_NOT_EXIST,
+    HANDLE, HLOCAL, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
-    SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW,
+    QueryServiceStatusEx, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_AUTO_START,
+    SERVICE_DISABLED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START_PENDING, SERVICE_STATUS_PROCESS, SERVICE_STOP_PENDING, SERVICE_STOPPED,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+use crate::identity::WindowsServiceScmState;
 
 struct OwnedHandle(HANDLE);
 
@@ -188,4 +197,166 @@ pub(crate) fn verify_pipe_server(pipe: RawHandle, service_name: &str) -> io::Res
             "named pipe server (pid {server_pid}) is neither the registered '{service_name}' service nor owned by the current user"
         ),
     ))
+}
+
+/// Returns the elapsed system uptime since boot via `GetTickCount64`.
+pub(crate) fn windows_system_uptime() -> Duration {
+    // SAFETY: `GetTickCount64` takes no pointers and cannot fail.
+    Duration::from_millis(unsafe { GetTickCount64() })
+}
+
+/// Queries the read-only SCM status (and start type when permitted) of `service_name`.
+pub(crate) fn query_windows_service_state(
+    service_name: &str,
+) -> io::Result<WindowsServiceScmState> {
+    // SAFETY: Null machine/database names select the local active SCM database.
+    let scm =
+        ScHandle(unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) });
+    if scm.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let wide: Vec<u16> = OsStr::new(service_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut has_query_config = true;
+    // SAFETY: `wide` is NUL-terminated UTF-16; standard users have read-only query rights.
+    let mut service = ScHandle(unsafe {
+        OpenServiceW(
+            scm.0,
+            wide.as_ptr(),
+            SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+        )
+    });
+    if service.0.is_null() {
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error();
+        if raw == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+            return Ok(WindowsServiceScmState::NotInstalled);
+        }
+        if raw == Some(ERROR_ACCESS_DENIED as i32) {
+            has_query_config = false;
+            // SAFETY: Fall back to `SERVICE_QUERY_STATUS` only if `SERVICE_QUERY_CONFIG` is denied.
+            service = ScHandle(unsafe { OpenServiceW(scm.0, wide.as_ptr(), SERVICE_QUERY_STATUS) });
+            if service.0.is_null() {
+                let fallback_err = io::Error::last_os_error();
+                if fallback_err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+                    return Ok(WindowsServiceScmState::NotInstalled);
+                }
+                return Err(fallback_err);
+            }
+        } else {
+            return Err(err);
+        }
+    }
+
+    // SAFETY: `SERVICE_STATUS_PROCESS` is plain-old-data.
+    let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed: u32 = 0;
+    // SAFETY: `status` is a valid output buffer of the declared size.
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service.0,
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut status).cast(),
+            u32::try_from(std::mem::size_of::<SERVICE_STATUS_PROCESS>()).unwrap_or(u32::MAX),
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let start_type = if has_query_config {
+        query_service_start_type(service.0)
+    } else {
+        None
+    };
+
+    Ok(classify_windows_service_state(
+        status.dwCurrentState,
+        start_type,
+    ))
+}
+
+fn query_service_start_type(
+    service: windows_sys::Win32::System::Services::SC_HANDLE,
+) -> Option<u32> {
+    let mut needed: u32 = 0;
+    // SAFETY: Size probe with null buffer populates `needed` when returning `ERROR_INSUFFICIENT_BUFFER`.
+    let first = unsafe { QueryServiceConfigW(service, std::ptr::null_mut(), 0, &raw mut needed) };
+    if first == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) || needed == 0 {
+            return None;
+        }
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    let buf_bytes = u32::try_from(buf.len().saturating_mul(std::mem::size_of::<usize>())).ok()?;
+    // SAFETY: `buf` is `usize`-aligned and at least `needed` bytes long.
+    let ok = unsafe {
+        QueryServiceConfigW(
+            service,
+            buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+            buf_bytes,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `QueryServiceConfigW` wrote a valid `QUERY_SERVICE_CONFIGW` at the start of `buf`.
+    let cfg = unsafe { &*(buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()) };
+    Some(cfg.dwStartType)
+}
+
+fn classify_windows_service_state(
+    current_state: u32,
+    start_type: Option<u32>,
+) -> WindowsServiceScmState {
+    match current_state {
+        SERVICE_RUNNING => WindowsServiceScmState::Running,
+        SERVICE_START_PENDING => WindowsServiceScmState::StartPending,
+        SERVICE_STOPPED | SERVICE_STOP_PENDING => {
+            if start_type == Some(SERVICE_DISABLED) {
+                WindowsServiceScmState::Disabled
+            } else {
+                WindowsServiceScmState::Stopped {
+                    auto_start: start_type == Some(SERVICE_AUTO_START),
+                }
+            }
+        }
+        _ => WindowsServiceScmState::Running,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_scm_status_and_start_type_combinations() {
+        assert_eq!(
+            classify_windows_service_state(SERVICE_RUNNING, Some(SERVICE_AUTO_START)),
+            WindowsServiceScmState::Running
+        );
+        assert_eq!(
+            classify_windows_service_state(SERVICE_START_PENDING, Some(SERVICE_AUTO_START)),
+            WindowsServiceScmState::StartPending
+        );
+        assert_eq!(
+            classify_windows_service_state(SERVICE_STOPPED, Some(SERVICE_DISABLED)),
+            WindowsServiceScmState::Disabled
+        );
+        assert_eq!(
+            classify_windows_service_state(SERVICE_STOPPED, Some(SERVICE_AUTO_START)),
+            WindowsServiceScmState::Stopped { auto_start: true }
+        );
+        assert_eq!(
+            classify_windows_service_state(SERVICE_STOPPED, None),
+            WindowsServiceScmState::Stopped { auto_start: false }
+        );
+    }
 }

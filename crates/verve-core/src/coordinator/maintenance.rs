@@ -386,6 +386,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ///   `service_mode_enabled = false`, disables TUN if unprivileged on Windows, and falls back
     ///   to Direct mode while publishing a clear `last_error`.
     pub(super) async fn handle_set_service_mode(&mut self, enabled: bool) -> Result<(), CoreError> {
+        self.cancel_boot_service_retry(true);
         self.bump_service_probe_epoch();
         if enabled {
             let probe = probe_service_status_detailed(
@@ -588,10 +589,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.local.silent_start = enabled;
         self.config_manager.save_local(&self.local)?;
 
-        if self.local.auto_launch && !self.has_custom_auto_launch_backend {
-            let resolved = default_auto_launch_backend(enabled)?;
-            resolved.set_enabled(true)?;
-            self.auto_launch_backend = Some(resolved);
+        if self.local.auto_launch {
+            let backend = match &self.auto_launch_backend {
+                Some(backend) if self.has_custom_auto_launch_backend => Arc::clone(backend),
+                _ => {
+                    let resolved = default_auto_launch_backend(enabled)?;
+                    self.auto_launch_backend = Some(Arc::clone(&resolved));
+                    resolved
+                }
+            };
+            if backend.is_disabled_by_os()? {
+                tracing::info!(
+                    "auto-launch is disabled in OS Task Manager (StartupApproved); skipping Run entry refresh on silent_start toggle"
+                );
+            } else {
+                backend.set_enabled(true)?;
+            }
         }
 
         self.snapshots.publish_settings(|settings| {
@@ -721,10 +734,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         });
     }
 
-    /// Starts an automatic release check at boot and then every
+    /// Starts an automatic release check once initial bootstrap settles and then every
     /// [`AUTO_UPDATE_CHECK_INTERVAL_SECS`] while Verve stays resident, unless automatic checks
     /// are disabled or an update is already being downloaded or installed.
     pub(super) fn schedule_due_update_check(&mut self) {
+        if !self.is_initial_bootstrap_settled() {
+            return;
+        }
         if !self.config.auto_check_updates_on_boot || !self.local.auto_check_updates {
             return;
         }

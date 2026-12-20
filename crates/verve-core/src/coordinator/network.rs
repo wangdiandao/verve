@@ -578,6 +578,20 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     "proxy refresh after OS transition failed"
                 );
             }
+        } else if reason == "network_changed"
+            && self.pending_network_boot_retry
+            && !self.kernel_expected_running
+            && !self.supervisor.is_running()
+            && self.boot_service_retry.is_none()
+            && self.service_maintenance.is_none()
+            && self.syncable.active_profile_id.is_some()
+        {
+            self.pending_network_boot_retry = false;
+            tracing::info!(
+                "network became available after offline cold-boot failure; retrying bootstrap once"
+            );
+            self.start_with_geo_gate(crate::coordinator::recovery::DeferredStart::Bootstrap(None))
+                .await;
         }
 
         // Clear offline subscription-refresh backoff and promptly re-check any due profiles.
