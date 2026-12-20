@@ -31,8 +31,8 @@ use gpui_material_symbols::Symbol;
 use verve_core::config::LocalMachineConfig;
 use verve_core::kernel::ProxyMode;
 use verve_core::{
-    DomainKind, GeoDataState, KernelRecoveryState, RecoveryAction, RuntimeFault, RuntimeFaultCode,
-    RuntimeSlice, ServiceControlAction, SettingsSlice,
+    CoreError, DomainKind, GeoDataState, KernelRecoveryState, RecoveryAction, RuntimeFault,
+    RuntimeFaultCode, RuntimeSlice, ServiceControlAction, SettingsSlice, TunUnavailableReason,
 };
 use verve_ui_kit::{
     AppearanceMode, ContrastLevel, DEFAULT_SEED_ARGB, EditorialSplitButton, KernelHealthState,
@@ -50,7 +50,9 @@ use crate::features::profiles::ProfilesView;
 use crate::features::proxies::ProxiesView;
 use crate::features::settings::{SettingsCategory, SettingsView};
 use crate::shell::nav::{RouteId, route_registry, symbol_icon};
-use crate::shell::sheet_host::{ConfirmDialogHost, ModalDialogHost, ShellHandle, SideSheetHost};
+use crate::shell::sheet_host::{
+    ConfirmDialogHost, ConfirmDialogSpec, ModalDialogHost, ShellHandle, SideSheetHost,
+};
 use crate::shell::shortcuts::{
     NavigateActivity, NavigateOverview, NavigateProfiles, NavigateProxies, NavigateSettings,
     OpenCommandPalette, SHELL_KEY_CONTEXT, ToggleSidebar, bind_shell_shortcuts,
@@ -962,6 +964,128 @@ impl AppShell {
         true
     }
 
+    /// Switches from Service Mode back to Direct Mode (and starts the kernel if an active profile
+    /// is configured) from the runtime alert banner, used by portable installs on hosts without
+    /// `verve-service`.
+    pub fn trigger_alert_switch_to_direct_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.alert_action_busy {
+            return false;
+        }
+        self.alert_action_busy = true;
+        cx.notify();
+
+        let should_start_after = {
+            let runtime = self.store.read(cx).runtime();
+            !runtime.kernel_running && runtime.active_profile_id.is_some()
+        };
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let mut res = commands.request_set_service_mode(false).await;
+                if res.is_ok() && should_start_after {
+                    res = commands.request_start_kernel().await.map(|_| ());
+                }
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.alert_action_busy = false;
+                        match res {
+                            Ok(()) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!("shell.runtime_alert.switched_to_direct_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_core_error(&err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    fn toggle_tun_from_shell(&mut self, enable: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands.request_set_tun_enabled(enable).await;
+                let _ = cx.update(|window, cx| {
+                    if let Err(err) = res {
+                        if enable
+                            && let CoreError::TunUnavailable(
+                                reason @ (TunUnavailableReason::ServiceNotInstalled
+                                | TunUnavailableReason::ServiceNeedsRepair),
+                            ) = err
+                        {
+                            let _ = weak.update(cx, |shell, cx| {
+                                shell.open_tun_service_confirm_from_shell(reason, window, cx);
+                            });
+                        } else {
+                            commands.notify_core_error(&err);
+                        }
+                    }
+                });
+            })
+            .detach();
+    }
+
+    fn open_tun_service_confirm_from_shell(
+        &self,
+        reason: TunUnavailableReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title_key, desc_key, confirm_key) = match reason {
+            TunUnavailableReason::ServiceNeedsRepair => (
+                "overview.tun.repair_service_title",
+                "overview.tun.repair_service_desc",
+                "overview.tun.repair_service_confirm",
+            ),
+            _ => (
+                "overview.tun.install_service_title",
+                "overview.tun.install_service_desc",
+                "overview.tun.install_service_confirm",
+            ),
+        };
+        let commands = self.commands.clone();
+        let spec = ConfirmDialogSpec::new(
+            rust_i18n::t!(title_key).into_owned(),
+            rust_i18n::t!(desc_key).into_owned(),
+            rust_i18n::t!(confirm_key).into_owned(),
+            move |window, cx| {
+                let commands = commands.clone();
+                window
+                    .spawn(cx, async move |_| {
+                        match commands
+                            .request_service_action(ServiceControlAction::InstallAndEnableTun)
+                            .await
+                        {
+                            Ok(_) => {
+                                commands.notify_info(
+                                    rust_i18n::t!("overview.tun.service_tun_enabled_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                commands.notify_core_error(&err);
+                            }
+                        }
+                    })
+                    .detach();
+            },
+        );
+        self.shell_handle.open_confirm(spec, window, cx);
+    }
+
     /// Returns the root [`FocusHandle`] for this [`AppShell`] window.
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
@@ -1615,6 +1739,7 @@ impl AppShell {
         let label = crate::i18n::localize_recovery_action(action);
         let id = match action {
             RecoveryAction::RepairService => "shell-alert-repair-service",
+            RecoveryAction::SwitchToDirectMode => "shell-alert-switch-direct",
             RecoveryAction::RestartKernel => "shell-alert-restart-kernel",
             RecoveryAction::StartKernel => "shell-alert-start-kernel",
             RecoveryAction::OpenServiceSettings
@@ -1633,6 +1758,11 @@ impl AppShell {
         match action {
             RecoveryAction::RepairService => {
                 btn = btn.leading_icon(symbol_icon(Symbol::BUILD)).loading(busy);
+            }
+            RecoveryAction::SwitchToDirectMode => {
+                btn = btn
+                    .leading_icon(symbol_icon(Symbol::SWAP_HORIZ))
+                    .loading(busy);
             }
             RecoveryAction::RestartKernel => {
                 btn = btn
@@ -1657,6 +1787,9 @@ impl AppShell {
             let _ = weak.update(cx, |shell, cx| match action {
                 RecoveryAction::RepairService => {
                     shell.trigger_alert_repair_service(window, cx);
+                }
+                RecoveryAction::SwitchToDirectMode => {
+                    shell.trigger_alert_switch_to_direct_mode(window, cx);
                 }
                 RecoveryAction::RestartKernel => {
                     shell.trigger_alert_restart_kernel(window, cx);
@@ -1922,7 +2055,11 @@ impl AppShell {
             "mode:global" => commands.set_proxy_mode(ProxyMode::Global),
             "mode:direct" => commands.set_proxy_mode(ProxyMode::Direct),
             "network:toggle-sysproxy" => commands.set_system_proxy(!sysproxy_enabled),
-            "network:toggle-tun" => commands.set_tun_enabled(!tun_enabled),
+            "network:toggle-tun" => {
+                let _ = weak_shell.update(cx, |shell, cx| {
+                    shell.toggle_tun_from_shell(!tun_enabled, window, cx);
+                });
+            }
             "network:copy-terminal-proxy" => {
                 let cmd = format_terminal_proxy_command(
                     TerminalShell::default_for_platform(),

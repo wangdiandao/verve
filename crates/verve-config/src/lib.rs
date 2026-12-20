@@ -30,8 +30,8 @@ pub use schema::{
     CURRENT_SYNCABLE_SCHEMA_VERSION, MigrationReport, SchemaDomain, backup_path_for_version,
 };
 pub use state::{
-    KV_META_SUB_HTTP_PREFIX, MAX_KV_META_VALUE_BYTES, ProfileUsage, StateDbMigrationRecord,
-    StateStore,
+    KV_META_SERVICE_RECEIPT_KEY, KV_META_SUB_HTTP_PREFIX, MAX_KV_META_VALUE_BYTES, ProfileUsage,
+    StateDbMigrationRecord, StateStore,
 };
 pub use syncable::{
     DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, DEFAULT_DNS_RAW_YAML,

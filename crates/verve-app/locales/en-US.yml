@@ -60,6 +60,7 @@ shell:
     service_repair_fallback: "The privileged service is out of date or rejected the current kernel binary. Repair or reinstall the service to restore Service/TUN mode."
     restart_kernel: "Restart Kernel"
     repair_service: "Repair Service"
+    switch_to_direct_mode: "Switch to Direct Mode"
     open_kernel_settings: "Kernel Settings"
     open_service_settings: "Service Settings"
     open_network_settings: "Network Settings"
@@ -68,6 +69,7 @@ shell:
     dismiss: "Dismiss alert"
     restarted_toast: "Kernel restarted"
     repaired_toast: "Privileged service repaired"
+    switched_to_direct_toast: "Switched to Direct Mode"
   crash_notice:
     title: "Verve closed unexpectedly last time"
     body: "A crash record was saved as %{file} in the logs folder. Export a diagnostic bundle to report the problem."
@@ -212,6 +214,13 @@ overview:
   tun:
     title: "TUN Mode"
     requires_kernel: "Start the kernel to enable TUN Mode"
+    install_service_title: "Install Privileged Service to Enable TUN"
+    install_service_desc: "Installing the privileged service requires administrator approval. Once ready, Verve will switch to Service Mode and enable TUN automatically."
+    install_service_confirm: "Install & Enable TUN"
+    repair_service_title: "Repair Service to Enable TUN"
+    repair_service_desc: "Repairing the privileged service requires administrator approval. Once repaired, Verve will enable TUN automatically."
+    repair_service_confirm: "Repair & Enable TUN"
+    service_tun_enabled_toast: "Privileged service ready; TUN mode enabled"
   kernel_stopped:
     title: "Proxy kernel is stopped"
   terminal_proxy:
@@ -751,6 +760,9 @@ settings:
     repair_reason_version: "Service protocol version mismatch detected. Reinstall the service to update it."
     repair_reason_version_mismatch: "Privileged service version mismatch detected (service v%{service_version}, app v%{app_version}). Reinstall the service to update it."
     repair_reason_binary: "The service rejected the current Mihomo binary under its trust policy. Repair or reinstall the service."
+    drift_binary_outside_trusted_dirs: "The active Mihomo binary is outside the service's trusted directories. Repair or reinstall the service to trust this location."
+    drift_unpinned_user_writable_binary: "The active Mihomo binary is in a user-writable directory without a pinned SHA-256 digest. Repair or reinstall the service to pin it."
+    drift_kernel_digest_changed: "The Mihomo binary changed after the service was installed (SHA-256 mismatch). Repair or reinstall the service to approve the updated binary."
     repair_reason_auth: "Privileged service access was denied or peer authentication failed. Repair or reinstall the service."
     repair_reason_generic: "The privileged service requires repair or reinstallation."
     check_status: "Check Status"
@@ -1154,6 +1166,8 @@ errors:
   tun:
     insufficient_privileges: "Mihomo could not create the TUN device: install the Verve Privileged Service (Settings > Network & Takeover) or run Verve with administrator privileges."
     device_creation_failed: "Mihomo could not create the TUN device. Check the kernel log for the TUN error (for example a conflicting TUN adapter, VPN, or driver)."
+    service_not_installed: "TUN mode requires the Verve Privileged Service (not installed or not running) or running Verve with administrator privileges."
+    service_needs_repair: "The Verve Privileged Service requires repair or reinstallation before TUN mode can be enabled."
   kernel:
     not_running: "Proxy kernel is not running. Start the kernel first."
     already_running: "Proxy kernel is already running (PID %{pid})."

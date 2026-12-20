@@ -211,8 +211,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let tx = self.internal_tx.clone();
             let epoch = self.service_probe_epoch;
             let resolved_bin = self.resolve_kernel_binary();
+            let receipt = self.load_service_receipt();
             tokio::spawn(async move {
-                let probe = probe_service_status_detailed(Some(client), resolved_bin).await;
+                let probe =
+                    probe_service_status_detailed(Some(client), resolved_bin, receipt).await;
                 let _ = tx.send(InternalEvent::ServiceProbe { epoch, probe });
             });
         }

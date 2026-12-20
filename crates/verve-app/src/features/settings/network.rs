@@ -17,8 +17,8 @@ use verve_core::config::{
     MAX_SYSPROXY_GUARD_INTERVAL_SECS, MIN_SYSPROXY_GUARD_INTERVAL_SECS, MIN_TUN_MTU, TunConfig,
 };
 use verve_core::{
-    Revision, RuntimeSlice, ServiceBusyAction, ServiceControlAction, ServiceErrorKind,
-    ServiceStatus, SettingsSlice,
+    Revision, RuntimeSlice, ServiceBusyAction, ServiceControlAction, ServiceDriftReason,
+    ServiceErrorKind, ServiceStatus, SettingsSlice,
 };
 use verve_ui_kit::{
     KernelHealthState, ModeButtonGroup, ModeOption, TonalPill, TonalPillTone,
@@ -441,6 +441,24 @@ fn mismatched_service_version<'a>(
 }
 
 fn service_repair_detail(runtime: &RuntimeSlice) -> String {
+    if let Some(reason) = runtime.service_drift_reason {
+        if reason == ServiceDriftReason::VersionMismatch {
+            let app_version = env!("CARGO_PKG_VERSION");
+            if let Some(service_version) =
+                mismatched_service_version(runtime.service_version.as_deref(), app_version)
+            {
+                let service_ver = service_version.trim_start_matches(['v', 'V']);
+                let app_ver = app_version.trim_start_matches(['v', 'V']);
+                return rust_i18n::t!(
+                    "settings.service.repair_reason_version_mismatch",
+                    service_version = service_ver,
+                    app_version = app_ver,
+                )
+                .into_owned();
+            }
+        }
+        return crate::i18n::localize_service_drift_reason(reason);
+    }
     if runtime.service_error_kind == Some(ServiceErrorKind::Unauthorized) {
         return rust_i18n::t!("settings.service.repair_reason_auth").into_owned();
     }
@@ -2273,5 +2291,31 @@ mod tests {
             !auth_detail.contains("os error 5") && !auth_detail.is_empty(),
             "expected localized auth repair guidance instead of raw OS error, got: {auth_detail}"
         );
+
+        // Verify all 5 typed ServiceDriftReason variants render non-empty distinct guidance.
+        let mut seen = std::collections::HashSet::new();
+        for reason in [
+            ServiceDriftReason::VersionMismatch,
+            ServiceDriftReason::BinaryOutsideTrustedDirs,
+            ServiceDriftReason::UnpinnedUserWritableBinary,
+            ServiceDriftReason::KernelDigestChanged,
+            ServiceDriftReason::OwnerSidMismatch,
+        ] {
+            let drifted = RuntimeSlice {
+                service_status: ServiceStatus::Available { running_pid: None },
+                service_needs_repair: true,
+                service_drift_reason: Some(reason),
+                ..Default::default()
+            };
+            let msg = service_repair_detail(&drifted);
+            assert!(
+                !msg.is_empty() && !msg.contains("%{"),
+                "unexpected drift detail for {reason:?}: {msg}"
+            );
+            assert!(
+                seen.insert(msg.clone()),
+                "drift detail for {reason:?} should be distinct: {msg}"
+            );
+        }
     }
 }

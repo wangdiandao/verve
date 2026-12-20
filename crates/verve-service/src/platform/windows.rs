@@ -655,46 +655,63 @@ pub(crate) fn terminate_verified_orphan(
     terminated
 }
 
-/// Returns `true` when `canon_path` lies inside an unprivileged user-writable Windows location
-/// (such as `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%`, `%TEMP%`, `%TMP%`, `%PUBLIC%`,
-/// `\Users\`, or `\Windows\Temp\`).
-pub(crate) fn is_unprivileged_user_writable_path(canon_path: &Path) -> bool {
+/// Returns `true` when `canon_path` resides inside a standard non-user-writable Windows install
+/// directory (`%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramW6432%`, or `%ProgramData%\Verve`)
+/// where `--trusted-dir` alone is safe without `--allow-sha256` pinning.
+///
+/// Mirrors `verve_core`'s `is_non_user_writable_install_dir` whitelist exactly so custom drives
+/// (such as `D:\Apps\Verve`) and portable directories are classified identically on both sides.
+pub(crate) fn is_protected_windows_install_path(canon_path: &Path) -> bool {
     let normalized = normalize_windows_path(canon_path);
-
-    if normalized.contains("\\users\\")
-        || normalized.contains("\\windows\\temp\\")
-        || normalized.ends_with("\\windows\\temp")
-    {
-        return true;
+    let normalized_trimmed = normalized.trim_end_matches('\\');
+    if normalized_trimmed.is_empty() {
+        return false;
     }
 
-    for var in [
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "TEMP",
-        "TMP",
-        "PUBLIC",
-    ] {
+    let mut protected_roots: Vec<String> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
         if let Some(raw) = std::env::var_os(var)
             && !raw.is_empty()
         {
             let env_path = std::fs::canonicalize(Path::new(&raw))
                 .unwrap_or_else(|_| Path::new(&raw).to_path_buf());
-            let env_norm = normalize_windows_path(&env_path);
-            let env_prefix = env_norm.trim_end_matches('\\');
-            if !env_prefix.is_empty()
-                && (normalized == env_prefix
-                    || normalized
-                        .strip_prefix(env_prefix)
-                        .is_some_and(|rest| rest.starts_with('\\')))
-            {
-                return true;
+            let clean = normalize_windows_path(&env_path)
+                .trim_end_matches('\\')
+                .to_owned();
+            if !clean.is_empty() && !protected_roots.contains(&clean) {
+                protected_roots.push(clean);
             }
         }
     }
 
-    false
+    if let Some(raw) = std::env::var_os("ProgramData")
+        && !raw.is_empty()
+    {
+        let env_path = std::fs::canonicalize(Path::new(&raw))
+            .unwrap_or_else(|_| Path::new(&raw).to_path_buf());
+        let clean = normalize_windows_path(&env_path)
+            .trim_end_matches('\\')
+            .to_owned();
+        if !clean.is_empty() {
+            let verve_program_data = format!("{clean}\\verve");
+            if !protected_roots.contains(&verve_program_data) {
+                protected_roots.push(verve_program_data);
+            }
+        }
+    }
+
+    protected_roots.iter().any(|root| {
+        normalized_trimmed == root
+            || normalized_trimmed
+                .strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+/// Returns `true` when `canon_path` lies outside the standard non-user-writable Windows install
+/// directories and therefore requires explicit `--allow-sha256` pinning.
+pub(crate) fn is_unprivileged_user_writable_path(canon_path: &Path) -> bool {
+    !is_protected_windows_install_path(canon_path)
 }
 
 pub(crate) fn normalize_windows_path(path: &Path) -> String {
@@ -2353,5 +2370,40 @@ mod tests {
             windows_service_dependencies(),
             vec![ServiceDependency::Service(OsString::from("nsi"))]
         );
+    }
+
+    #[test]
+    fn protected_windows_install_whitelist_matches_verve_core() {
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let normal = PathBuf::from(&pf).join("Verve").join("mihomo.exe");
+            let verbatim = PathBuf::from(format!(r"\\?\{}", normal.display()));
+            assert!(!is_unprivileged_user_writable_path(&normal));
+            assert!(!is_unprivileged_user_writable_path(&verbatim));
+        }
+        if let Ok(pd) = std::env::var("ProgramData") {
+            let pd_verve = PathBuf::from(&pd)
+                .join("Verve")
+                .join("service-runtime")
+                .join("kernel")
+                .join("mihomo.exe");
+            let pd_other = PathBuf::from(&pd).join("OtherApp").join("mihomo.exe");
+            assert!(!is_unprivileged_user_writable_path(&pd_verve));
+            assert!(
+                is_unprivileged_user_writable_path(&pd_other),
+                "only %ProgramData%\\Verve is protected, not arbitrary ProgramData subdirectories"
+            );
+        }
+        // Custom non-system drives and portable paths must consistently require --allow-sha256.
+        assert!(is_unprivileged_user_writable_path(Path::new(
+            r"D:\Apps\Verve\mihomo.exe"
+        )));
+        assert!(is_unprivileged_user_writable_path(Path::new(
+            r"D:\Program Files\Verve\mihomo.exe"
+        )));
+        assert!(is_unprivileged_user_writable_path(
+            &std::env::temp_dir()
+                .join("verve-portable")
+                .join("mihomo.exe")
+        ));
     }
 }

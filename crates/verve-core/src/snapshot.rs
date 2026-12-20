@@ -121,6 +121,22 @@ pub enum KernelRecoveryState {
     },
 }
 
+/// Typed classification of why the installed `verve-service` daemon requires repair or reinstallation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceDriftReason {
+    /// Installed `verve-service` version or IPC protocol version differs from the app.
+    VersionMismatch,
+    /// The resolved Mihomo kernel binary resides outside the service's configured `--trusted-dir` allowlist.
+    BinaryOutsideTrustedDirs,
+    /// The resolved Mihomo kernel binary resides in a user-writable directory, but no `--allow-sha256` pin is configured.
+    UnpinnedUserWritableBinary,
+    /// The resolved Mihomo kernel binary's SHA-256 digest changed after the service was installed/pinned.
+    KernelDigestChanged,
+    /// Peer SID / owner authorization failed when connecting to `verve-service`.
+    OwnerSidMismatch,
+}
+
 /// Structured machine-readable classification of an active runtime fault in [`RuntimeSlice`].
 ///
 /// Decouples headless `verve-core` diagnostics from UI presentation and locale strings so desktop
@@ -133,6 +149,9 @@ pub enum RuntimeFaultCode {
     ServiceNeedsRepair {
         /// Underlying service error classification.
         kind: ServiceErrorKind,
+        /// Specific policy, version, digest, or owner drift reason when diagnosed.
+        #[serde(default)]
+        drift_reason: Option<ServiceDriftReason>,
     },
     /// Service Mode is enabled, but `verve-service` is unreachable or timed out.
     ServiceUnavailable {
@@ -181,6 +200,8 @@ pub enum RuntimeFaultCode {
 pub enum RecoveryAction {
     /// Install, repair, or restart the privileged `verve-service` daemon.
     RepairService,
+    /// Switch from Service Mode back to Direct Mode (for example on a portable install moved to a new host).
+    SwitchToDirectMode,
     /// Restart the supervised proxy kernel.
     RestartKernel,
     /// Start the supervised proxy kernel.
@@ -281,7 +302,9 @@ impl RuntimeFault {
     /// Constructs a [`RuntimeFault`] for a [`TunUnavailableReason`].
     pub const fn from_tun_unavailable(reason: TunUnavailableReason) -> Self {
         let (primary, secondary) = match reason {
-            TunUnavailableReason::InsufficientPrivileges => (
+            TunUnavailableReason::InsufficientPrivileges
+            | TunUnavailableReason::ServiceNotInstalled
+            | TunUnavailableReason::ServiceNeedsRepair => (
                 Some(RecoveryAction::RepairService),
                 Some(RecoveryAction::OpenServiceSettings),
             ),
@@ -300,8 +323,22 @@ impl RuntimeFault {
 
     /// Constructs a [`RuntimeFault`] indicating that `verve-service` requires repair/reinstall.
     pub fn service_needs_repair(kind: ServiceErrorKind, detail: Option<String>) -> Self {
+        let drift_reason = match kind {
+            ServiceErrorKind::Unauthorized => Some(ServiceDriftReason::OwnerSidMismatch),
+            _ => None,
+        };
+        Self::service_needs_repair_with_drift(kind, drift_reason, detail)
+    }
+
+    /// Constructs a [`RuntimeFault`] indicating that `verve-service` requires repair/reinstall
+    /// with an explicit typed [`ServiceDriftReason`].
+    pub fn service_needs_repair_with_drift(
+        kind: ServiceErrorKind,
+        drift_reason: Option<ServiceDriftReason>,
+        detail: Option<String>,
+    ) -> Self {
         Self {
-            code: RuntimeFaultCode::ServiceNeedsRepair { kind },
+            code: RuntimeFaultCode::ServiceNeedsRepair { kind, drift_reason },
             detail: clean_optional_detail(detail),
             primary_action: Some(RecoveryAction::RepairService),
             secondary_action: Some(RecoveryAction::OpenServiceSettings),
@@ -494,6 +531,12 @@ pub struct RuntimeSlice {
     /// policy rejection, or peer auth failure requiring Repair / Reinstall.
     #[serde(default)]
     pub service_needs_repair: bool,
+    /// Specific drift classification explaining why [`Self::service_needs_repair`] is set.
+    #[serde(default)]
+    pub service_drift_reason: Option<ServiceDriftReason>,
+    /// `true` when running in portable mode (`.portable` marker present next to executable).
+    #[serde(default)]
+    pub portable_mode: bool,
     /// Structured error classification from the most recent service probe or IPC failure.
     #[serde(default)]
     pub service_error_kind: Option<ServiceErrorKind>,
@@ -704,7 +747,15 @@ impl RuntimeSlice {
                 ServiceStatus::Unavailable { reason } => clean_optional_detail(reason.clone()),
                 _ => None,
             });
-            return Some(RuntimeFault::service_needs_repair(kind, detail));
+            let drift_reason = self.service_drift_reason.or(match kind {
+                ServiceErrorKind::Unauthorized => Some(ServiceDriftReason::OwnerSidMismatch),
+                _ => None,
+            });
+            return Some(RuntimeFault::service_needs_repair_with_drift(
+                kind,
+                drift_reason,
+                detail,
+            ));
         }
 
         if self.is_service_unavailable_in_service_mode(service_mode_enabled) {
@@ -716,7 +767,11 @@ impl RuntimeSlice {
                 _ => None,
             }
             .or(raw_err);
-            return Some(RuntimeFault::service_unavailable(kind, detail));
+            let mut fault = RuntimeFault::service_unavailable(kind, detail);
+            if self.portable_mode {
+                fault.secondary_action = Some(RecoveryAction::SwitchToDirectMode);
+            }
+            return Some(fault);
         }
 
         match &self.kernel_recovery {
@@ -747,13 +802,18 @@ impl RuntimeSlice {
             KernelRecoveryState::Idle => {}
         }
 
-        if let Some(fault) = self
+        if let Some(mut fault) = self
             .kernel_fault
             .clone()
             .or_else(|| self.tun_fault.clone())
             .or_else(|| self.sysproxy_fault.clone())
             .or_else(|| self.last_fault.clone())
         {
+            if self.portable_mode
+                && matches!(fault.code, RuntimeFaultCode::ServiceUnavailable { .. })
+            {
+                fault.secondary_action = Some(RecoveryAction::SwitchToDirectMode);
+            }
             return Some(fault);
         }
 
@@ -812,6 +872,8 @@ impl Default for RuntimeSlice {
             service_busy: None,
             service_version: None,
             service_needs_repair: false,
+            service_drift_reason: None,
+            portable_mode: false,
             service_error_kind: None,
             service_supports_staging: false,
             service_last_exit_reason: None,
@@ -1239,6 +1301,7 @@ mod tests {
             repair_fault.code,
             RuntimeFaultCode::ServiceNeedsRepair {
                 kind: ServiceErrorKind::Unauthorized,
+                drift_reason: Some(ServiceDriftReason::OwnerSidMismatch),
             }
         );
         assert_eq!(
@@ -1292,6 +1355,7 @@ mod tests {
             ipc_untrusted.code,
             RuntimeFaultCode::ServiceNeedsRepair {
                 kind: ServiceErrorKind::UntrustedBinary,
+                drift_reason: None,
             }
         );
         assert_eq!(

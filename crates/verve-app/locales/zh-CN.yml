@@ -60,6 +60,7 @@ shell:
     service_repair_fallback: "特权服务版本不匹配或当前内核未通过校验，请修复或重新安装服务以恢复服务/TUN 模式。"
     restart_kernel: "重启内核"
     repair_service: "修复服务"
+    switch_to_direct_mode: "切换为直连模式"
     open_kernel_settings: "内核设置"
     open_service_settings: "服务设置"
     open_network_settings: "网络设置"
@@ -68,6 +69,7 @@ shell:
     dismiss: "忽略提示"
     restarted_toast: "内核已重启"
     repaired_toast: "特权服务已修复"
+    switched_to_direct_toast: "已切换为直连模式"
   crash_notice:
     title: "Verve 上次意外退出"
     body: "崩溃记录已保存为日志目录中的 %{file}。可导出诊断包用于反馈问题。"
@@ -212,6 +214,13 @@ overview:
   tun:
     title: "TUN 模式"
     requires_kernel: "启动内核后方可开启 TUN 模式"
+    install_service_title: "安装特权服务以开启 TUN"
+    install_service_desc: "安装特权服务需要管理员授权。安装完成后将自动切换至服务模式并开启 TUN。"
+    install_service_confirm: "安装并开启 TUN"
+    repair_service_title: "修复特权服务以开启 TUN"
+    repair_service_desc: "修复特权服务需要管理员授权。修复完成后将自动开启 TUN。"
+    repair_service_confirm: "修复并开启 TUN"
+    service_tun_enabled_toast: "特权服务已就绪，已开启 TUN 模式"
   kernel_stopped:
     title: "代理内核未运行"
   terminal_proxy:
@@ -751,6 +760,9 @@ settings:
     repair_reason_version: "检测到特权服务协议版本不匹配，请重新安装服务完成升级。"
     repair_reason_version_mismatch: "检测到特权服务版本不匹配（当前服务 v%{service_version}，应用 v%{app_version}），请重新安装服务完成升级。"
     repair_reason_binary: "特权服务白名单拒绝了当前 Mihomo 内核文件，请修复或重新安装服务。"
+    drift_binary_outside_trusted_dirs: "当前 Mihomo 内核不在特权服务的受信任目录内，请修复或重新安装服务以信任该路径。"
+    drift_unpinned_user_writable_binary: "当前 Mihomo 内核位于用户可写目录且尚未钉选 SHA-256 摘要，请修复或重新安装服务完成钉选。"
+    drift_kernel_digest_changed: "当前 Mihomo 内核文件在安装服务后发生了变更（SHA-256 摘要不匹配），请修复或重新安装服务以批准新内核。"
     repair_reason_auth: "特权服务权限校验失败（访问被拒绝或对端身份不匹配），请修复或重新安装服务。"
     repair_reason_generic: "特权服务异常，建议修复或重新安装服务。"
     check_status: "检测状态"
@@ -1154,6 +1166,8 @@ errors:
   tun:
     insufficient_privileges: "无法创建 TUN 虚拟网卡：需要安装并启用 Verve 特权服务（前往“设置 > 网络与接管”），或以管理员权限运行 Verve。"
     device_creation_failed: "无法创建 TUN 虚拟网卡，请检查内核日志中的 TUN 报错（例如与其他 VPN、虚拟网卡或驱动冲突）。"
+    service_not_installed: "开启 TUN 模式需要安装并运行 Verve 特权服务，或以管理员权限运行 Verve。"
+    service_needs_repair: "Verve 特权服务需要修复或重新安装后才能开启 TUN 模式。"
   kernel:
     not_running: "内核未运行，请先启动内核。"
     already_running: "内核已在运行中（PID %{pid}）。"

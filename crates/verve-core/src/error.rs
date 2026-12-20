@@ -23,6 +23,10 @@ pub enum TunUnavailableReason {
     /// Process or service has privileges, yet Mihomo still failed to create the TUN device
     /// (for example due to a conflicting VPN adapter or driver).
     DeviceCreationFailed,
+    /// Privileged `verve-service` is not installed or not running and the process is unprivileged.
+    ServiceNotInstalled,
+    /// Privileged `verve-service` is installed but requires repair or reinstallation before TUN can run.
+    ServiceNeedsRepair,
 }
 
 impl TunUnavailableReason {
@@ -35,6 +39,12 @@ impl TunUnavailableReason {
             Self::DeviceCreationFailed => {
                 "TUN mode is enabled but Mihomo could not create the TUN device; check the kernel log for the TUN error (for example a conflicting TUN adapter, VPN, or driver)"
             }
+            Self::ServiceNotInstalled => {
+                "TUN mode is enabled but Mihomo could not create the TUN device: Verve Privileged Service is not installed or running (install the service or run Verve with administrator privileges)"
+            }
+            Self::ServiceNeedsRepair => {
+                "TUN mode is enabled but Mihomo could not create the TUN device: Verve Privileged Service requires repair or reinstallation before enabling TUN"
+            }
         }
     }
 
@@ -45,6 +55,10 @@ impl TunUnavailableReason {
             Some(Self::InsufficientPrivileges)
         } else if trimmed == Self::DeviceCreationFailed.as_message() {
             Some(Self::DeviceCreationFailed)
+        } else if trimmed == Self::ServiceNotInstalled.as_message() {
+            Some(Self::ServiceNotInstalled)
+        } else if trimmed == Self::ServiceNeedsRepair.as_message() {
+            Some(Self::ServiceNeedsRepair)
         } else {
             None
         }
@@ -153,6 +167,8 @@ mod tests {
         for reason in [
             TunUnavailableReason::InsufficientPrivileges,
             TunUnavailableReason::DeviceCreationFailed,
+            TunUnavailableReason::ServiceNotInstalled,
+            TunUnavailableReason::ServiceNeedsRepair,
         ] {
             let text = reason.to_string();
             assert!(text.starts_with(TUN_UNAVAILABLE_PREFIX));

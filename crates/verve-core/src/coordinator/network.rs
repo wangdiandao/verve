@@ -5,9 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use verve_compiler::{CompileDiagnostic, CompilerPipeline};
-use verve_config::{DnsConfig, ExternalControllerConfig, SyncableConfig, TunConfig};
+use verve_config::{
+    DnsConfig, ExternalControllerConfig, KV_META_SERVICE_RECEIPT_KEY, MAX_KV_META_VALUE_BYTES,
+    SyncableConfig, TunConfig,
+};
 use verve_kernel::{
     DnsQueryResult, KernelError, KernelSupervisor, ProxyKernel, ProxyMode, ServiceIpcClient,
 };
@@ -24,11 +28,27 @@ use crate::coordinator::lifecycle::{
 };
 use crate::coordinator::recovery::DeferredStart;
 use crate::coordinator::{
-    AppCoordinator, InternalEvent, ServiceProbeResult, proxy_mode_to_str, send_reply,
+    AppCoordinator, InternalEvent, ServiceProbeResult, now_unix_secs, proxy_mode_to_str, send_reply,
 };
-use crate::error::CoreError;
+use crate::error::{CoreError, TunUnavailableReason};
 use crate::service_ipc::ServiceErrorKind;
-use crate::snapshot::{ServiceBusyAction, ServiceStatus};
+use crate::snapshot::{ServiceBusyAction, ServiceDriftReason, ServiceStatus};
+
+/// Advisory installation receipt persisted in `state.db` `kv_meta` under `"service:receipt"`.
+///
+/// Strictly a UI/diagnostic hint used by `verve-core` to classify same-path binary digest changes
+/// (`ServiceDriftReason::KernelDigestChanged`) before kernel start. `verve-service` never reads or
+/// trusts this record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ServiceReceipt {
+    pub(crate) service_version: String,
+    #[serde(default)]
+    pub(crate) kernel_path: Option<String>,
+    #[serde(default)]
+    pub(crate) kernel_sha256: Option<String>,
+    #[serde(default)]
+    pub(crate) trusted_dirs: Vec<String>,
+}
 
 /// Timeout for probing Mihomo health after OS wake or network change.
 const WAKE_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -808,6 +828,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let probe = probe_service_status_detailed(
                 self.config.service_ipc_client.clone(),
                 self.resolve_kernel_binary(),
+                self.load_service_receipt(),
             )
             .await;
             let service_ready =
@@ -822,17 +843,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
             if candidate_local.service_mode_enabled {
                 if !service_ready && !elevated {
-                    let detail = match probe.status {
-                        ServiceStatus::Unavailable { reason: Some(r) } => format!(" ({r})"),
-                        _ if probe.needs_repair => {
-                            " (service version/policy mismatch; please repair or reinstall the service)"
-                                .to_owned()
-                        }
-                        _ => String::new(),
+                    let reason = if probe.needs_repair {
+                        TunUnavailableReason::ServiceNeedsRepair
+                    } else {
+                        TunUnavailableReason::ServiceNotInstalled
                     };
-                    return Err(CoreError::InvalidInput(format!(
-                        "TUN mode requires Verve Privileged Service to be running and compatible, or Administrator privileges{detail}"
-                    )));
+                    return Err(CoreError::TunUnavailable(reason));
                 }
             } else if service_ready {
                 tracing::info!(
@@ -840,10 +856,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 );
                 candidate_local.service_mode_enabled = true;
             } else if !elevated {
-                return Err(CoreError::InvalidInput(
-                    "TUN mode requires Verve Privileged Service (install and start the service in Settings) or running Verve as Administrator"
-                        .into(),
-                ));
+                let reason = if probe.needs_repair {
+                    TunUnavailableReason::ServiceNeedsRepair
+                } else {
+                    TunUnavailableReason::ServiceNotInstalled
+                };
+                return Err(CoreError::TunUnavailable(reason));
             }
         }
 
@@ -1348,6 +1366,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_binary = resolution;
         });
+        self.bump_service_probe_epoch();
+        self.spawn_service_probe();
         Ok(())
     }
 
@@ -1561,15 +1581,53 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
+    /// Loads the advisory service installation receipt from `state.db` `kv_meta`, if present.
+    pub(super) fn load_service_receipt(&self) -> Option<ServiceReceipt> {
+        let (raw, _) = self
+            .state_store
+            .get_kv_meta(KV_META_SERVICE_RECEIPT_KEY)
+            .ok()??;
+        serde_json::from_str::<ServiceReceipt>(&raw).ok()
+    }
+
+    /// Persists the advisory service installation receipt in `state.db` `kv_meta` (bounded to 4 KiB).
+    pub(super) fn save_service_receipt(&self, receipt: &ServiceReceipt) {
+        let Ok(raw) = serde_json::to_string(receipt) else {
+            return;
+        };
+        if raw.len() > MAX_KV_META_VALUE_BYTES {
+            tracing::warn!(
+                bytes = raw.len(),
+                "skipping service:receipt persistence because payload exceeds kv_meta 4 KiB limit"
+            );
+            return;
+        }
+        if let Err(err) =
+            self.state_store
+                .set_kv_meta(KV_META_SERVICE_RECEIPT_KEY, &raw, now_unix_secs())
+        {
+            tracing::warn!(error = %err, "failed to persist advisory service:receipt in kv_meta");
+        }
+    }
+
+    /// Removes the advisory service installation receipt from `state.db` `kv_meta`.
+    pub(super) fn clear_service_receipt(&self) {
+        if let Err(err) = self.state_store.delete_kv_meta(KV_META_SERVICE_RECEIPT_KEY) {
+            tracing::warn!(error = %err, "failed to clear service:receipt from kv_meta");
+        }
+    }
+
     /// Dispatches `ServiceControlAction` without blocking `run_loop` on UAC elevation prompts.
     ///
     /// - `CheckStatus`: probes service metadata asynchronously and updates `RuntimeSlice`.
-    /// - `Install`: passes `--trusted-dir` for the app install directory and the Mihomo binary's
-    ///   directory (plus `--allow-sha256` ONLY when the Mihomo binary is outside a non-user-writable
-    ///   install directory) and the current user as `--owner`, runs elevated install off
-    ///   `run_loop`, then polls service readiness up to 5 seconds. The service runs a verified copy
-    ///   of the binary from its protected kernel directory; when a pinned binary changes (for
-    ///   example after a kernel update) re-running `Install` re-pins it.
+    /// - `Install` / `InstallAndEnableTun`: passes `--trusted-dir` for the app install directory
+    ///   and the Mihomo binary's directory (plus `--allow-sha256` ONLY when the Mihomo binary is
+    ///   outside a non-user-writable install directory) and the current user as `--owner`, runs
+    ///   elevated install off `run_loop`, then polls service readiness up to 5 seconds. The service
+    ///   runs a verified copy of the binary from its protected kernel directory; when a pinned
+    ///   binary changes (for example after a kernel update) re-running `Install` re-pins it.
+    ///   `InstallAndEnableTun` additionally arms `ServiceMaintenance::enable_tun_on_success` so a
+    ///   healthy install atomically promotes Service Mode and enables TUN.
     /// - `Uninstall`: stops any service-supervised kernel first, disables `service_mode_enabled`,
     ///   switches back to Direct supervisor, runs elevated uninstall off `run_loop`, and refreshes
     ///   `service_status`.
@@ -1583,6 +1641,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let tx = self.internal_tx.clone();
 
         let resolved_bin = self.resolve_kernel_binary();
+        let existing_receipt = self.load_service_receipt();
         match action {
             ServiceControlAction::CheckStatus => {
                 let epoch = self.service_probe_epoch;
@@ -1592,19 +1651,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                 });
                 tokio::spawn(async move {
-                    let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
+                    let probe =
+                        probe_service_status_detailed(ipc_client, resolved_bin, existing_receipt)
+                            .await;
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
                         action: ServiceControlAction::CheckStatus,
                         result: Ok(status),
                         probe: Some(probe),
+                        installed_receipt: None,
                         ends_maintenance: false,
                         reply,
                     });
                 });
             }
-            ServiceControlAction::Install => {
+            install_action @ (ServiceControlAction::Install
+            | ServiceControlAction::InstallAndEnableTun) => {
                 if self.service_maintenance.is_some() {
                     send_reply(
                         "service_action",
@@ -1616,6 +1679,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     );
                     return;
                 }
+                let enable_tun_on_success =
+                    matches!(install_action, ServiceControlAction::InstallAndEnableTun);
                 let epoch = self.bump_service_probe_epoch();
                 self.snapshots.publish_runtime(|runtime| {
                     runtime.service_busy = Some(ServiceBusyAction::Installing);
@@ -1638,9 +1703,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             runtime_snap.service_status,
                             ServiceStatus::Unavailable { .. }
                         ));
-                self.begin_service_maintenance(service_kernel_running, recover_failed_start);
+                self.begin_service_maintenance(
+                    service_kernel_running,
+                    recover_failed_start,
+                    enable_tun_on_success,
+                );
                 let mut trusted_dirs = Vec::new();
                 let mut bin_to_hash: Option<PathBuf> = None;
+                let mut pin_binary_digest = false;
 
                 if let Ok(exe) = std::env::current_exe()
                     && let Some(install_dir) = exe.parent()
@@ -1659,13 +1729,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     // non-user-writable install directory so normal app/Mihomo upgrades inside
                     // `Program Files` never break the service allowlist. The config root is NOT
                     // trusted wholesale: only the resolved binary's directory is.
-                    if bin.is_file() && !is_non_user_writable_install_dir(&bin) {
+                    if bin.is_file() {
+                        pin_binary_digest = !is_non_user_writable_install_dir(&bin);
                         bin_to_hash = Some(bin);
                     }
                 }
 
                 tokio::spawn(async move {
                     let mut allowed_sha256 = Vec::new();
+                    let mut computed_bin_hash: Option<String> = None;
                     if let Some(bin) = bin_to_hash {
                         let bin_clone = bin.clone();
                         match tokio::task::spawn_blocking(move || {
@@ -1673,7 +1745,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         })
                         .await
                         {
-                            Ok(Ok(hash)) => allowed_sha256.push(hash),
+                            Ok(Ok(hash)) => {
+                                if pin_binary_digest {
+                                    allowed_sha256.push(hash.clone());
+                                }
+                                computed_bin_hash = Some(hash);
+                            }
                             Ok(Err(err)) => {
                                 tracing::warn!(
                                     path = %bin.display(),
@@ -1689,23 +1766,42 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .install_service_with_options(&trusted_dirs, &allowed_sha256)
                         .await
                     {
-                        let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
+                        let probe = probe_service_status_detailed(
+                            ipc_client,
+                            resolved_bin,
+                            existing_receipt,
+                        )
+                        .await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             epoch,
-                            action: ServiceControlAction::Install,
+                            action: install_action,
                             result: Err(err),
                             probe: Some(probe),
+                            installed_receipt: None,
                             ends_maintenance: true,
                             reply,
                         });
                         return;
                     }
 
+                    let pending_receipt = ServiceReceipt {
+                        service_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        kernel_path: resolved_bin
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned()),
+                        kernel_sha256: computed_bin_hash,
+                        trusted_dirs: trusted_dirs
+                            .iter()
+                            .map(|dir| dir.to_string_lossy().into_owned())
+                            .collect(),
+                    };
+
                     // Poll service readiness up to 5s after installation so SCM startup completes
                     // before updating RuntimeSlice and replying to callers.
                     let probe = poll_service_ready(
                         ipc_client,
                         resolved_bin,
+                        Some(pending_receipt.clone()),
                         SERVICE_INSTALL_READY_POLL_TIMEOUT,
                     )
                     .await;
@@ -1729,11 +1825,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                             Err(CoreError::ServiceUnavailable { kind, detail })
                         }
                     };
+                    let installed_receipt = result.is_ok().then_some(pending_receipt);
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
-                        action: ServiceControlAction::Install,
+                        action: install_action,
                         result,
                         probe: Some(probe),
+                        installed_receipt,
                         ends_maintenance: true,
                         reply,
                     });
@@ -1759,7 +1857,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 // `service_mode_enabled = false` and switching back to Direct supervision are
                 // deferred until uninstall actually succeeds so a cancelled UAC prompt preserves
                 // the user's Service Mode configuration.
-                self.begin_service_maintenance(self.kernel_expected_running, false);
+                self.begin_service_maintenance(self.kernel_expected_running, false, false);
                 if matches!(self.supervisor, KernelSupervisor::Service(_)) {
                     let _ = self.supervisor.refresh_running().await;
                     if self.supervisor.is_running()
@@ -1774,25 +1872,32 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
                 tokio::spawn(async move {
                     if let Err(err) = backend.uninstall_service().await {
-                        let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
+                        let probe = probe_service_status_detailed(
+                            ipc_client,
+                            resolved_bin,
+                            existing_receipt,
+                        )
+                        .await;
                         let _ = tx.send(InternalEvent::ServiceActionCompleted {
                             epoch,
                             action: ServiceControlAction::Uninstall,
                             result: Err(err),
                             probe: Some(probe),
+                            installed_receipt: None,
                             ends_maintenance: true,
                             reply,
                         });
                         return;
                     }
 
-                    let probe = probe_service_status_detailed(ipc_client, resolved_bin).await;
+                    let probe = probe_service_status_detailed(ipc_client, resolved_bin, None).await;
                     let status = probe.status.clone();
                     let _ = tx.send(InternalEvent::ServiceActionCompleted {
                         epoch,
                         action: ServiceControlAction::Uninstall,
                         result: Ok(status),
                         probe: Some(probe),
+                        installed_receipt: None,
                         ends_maintenance: true,
                         reply,
                     });
@@ -1828,34 +1933,57 @@ pub(super) fn os_proxy_routes_to_local_port(state: &SystemProxyState, port: u16)
 
 /// Returns `true` when `binary_path` resides inside a standard non-user-writable OS install
 /// directory where `--trusted-dir` alone is safe and `--allow-sha256` pinning is unnecessary.
+///
+/// Matches `verve-service`'s `is_protected_windows_install_path` whitelist identically on Windows
+/// (`%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramW6432%`, `%ProgramData%\Verve`).
 pub(super) fn is_non_user_writable_install_dir(binary_path: &Path) -> bool {
     #[cfg(windows)]
     {
-        let raw = binary_path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let norm_win = |p: &Path| -> String {
+            let raw = p.to_string_lossy().replace('/', "\\");
+            let stripped = raw
+                .strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!(r"\\{rest}"))
+                .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+                .unwrap_or(raw);
+            stripped.trim_end_matches('\\').to_ascii_lowercase()
+        };
+        let normalized = norm_win(binary_path);
+        if normalized.is_empty() {
+            return false;
+        }
         let mut protected_roots: Vec<String> = Vec::new();
         for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-            if let Ok(val) = std::env::var(env_key) {
-                let clean = val.trim().replace('/', "\\").to_ascii_lowercase();
-                let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean).to_owned();
-                if !clean.is_empty() {
+            if let Some(raw) = std::env::var_os(env_key)
+                && !raw.is_empty()
+            {
+                let env_path = std::fs::canonicalize(Path::new(&raw))
+                    .unwrap_or_else(|_| Path::new(&raw).to_path_buf());
+                let clean = norm_win(&env_path);
+                if !clean.is_empty() && !protected_roots.contains(&clean) {
                     protected_roots.push(clean);
                 }
             }
         }
-        if let Ok(pd) = std::env::var("ProgramData") {
-            let clean = pd.trim().replace('/', "\\").to_ascii_lowercase();
-            let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean).to_owned();
+        if let Some(raw) = std::env::var_os("ProgramData")
+            && !raw.is_empty()
+        {
+            let env_path = std::fs::canonicalize(Path::new(&raw))
+                .unwrap_or_else(|_| Path::new(&raw).to_path_buf());
+            let clean = norm_win(&env_path);
             if !clean.is_empty() {
-                protected_roots.push(format!("{clean}\\verve"));
+                let verve_pd = format!("{clean}\\verve");
+                if !protected_roots.contains(&verve_pd) {
+                    protected_roots.push(verve_pd);
+                }
             }
         }
-        protected_roots
-            .iter()
-            .any(|root| normalized.starts_with(&format!("{root}\\")))
+        protected_roots.iter().any(|root| {
+            normalized == *root
+                || normalized
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'))
+        })
     }
 
     #[cfg(not(windows))]
@@ -1871,11 +1999,14 @@ pub(super) fn is_non_user_writable_install_dir(binary_path: &Path) -> bool {
 async fn poll_service_ready(
     client: Option<Arc<dyn ServiceIpcClient>>,
     resolved_binary: Option<PathBuf>,
+    receipt: Option<ServiceReceipt>,
     max_wait: Duration,
 ) -> ServiceProbeResult {
     let deadline = tokio::time::Instant::now() + max_wait;
     loop {
-        let probe = probe_service_status_detailed(client.clone(), resolved_binary.clone()).await;
+        let probe =
+            probe_service_status_detailed(client.clone(), resolved_binary.clone(), receipt.clone())
+                .await;
         if matches!(probe.status, ServiceStatus::Available { .. }) {
             return probe;
         }
@@ -1891,6 +2022,7 @@ async fn poll_service_ready(
 pub(super) async fn probe_service_status_detailed(
     client: Option<Arc<dyn ServiceIpcClient>>,
     resolved_binary: Option<PathBuf>,
+    receipt: Option<ServiceReceipt>,
 ) -> ServiceProbeResult {
     let Some(client) = client else {
         return ServiceProbeResult {
@@ -1899,6 +2031,7 @@ pub(super) async fn probe_service_status_detailed(
             },
             service_version: None,
             needs_repair: false,
+            drift_reason: None,
             error_kind: Some(ServiceErrorKind::Unreachable),
             supports_staging: false,
             last_exit_reason: None,
@@ -1915,14 +2048,19 @@ pub(super) async fn probe_service_status_detailed(
                 .is_some_and(|v| !v.is_empty() && v != expected_version);
             let policy_drift = match (info.policy.as_ref(), resolved_binary.as_deref()) {
                 (Some(policy), Some(bin_path)) => {
-                    check_service_policy_drift(policy, bin_path).await
+                    check_service_policy_drift(policy, bin_path, receipt.as_ref()).await
                 }
-                _ => false,
+                _ => None,
             };
-            let needs_repair = version_mismatch || policy_drift;
+            let drift_reason = if version_mismatch {
+                Some(ServiceDriftReason::VersionMismatch)
+            } else {
+                policy_drift
+            };
+            let needs_repair = drift_reason.is_some();
             let error_kind = if version_mismatch {
                 Some(ServiceErrorKind::UnsupportedVersion)
-            } else if policy_drift {
+            } else if policy_drift.is_some() {
                 Some(ServiceErrorKind::UntrustedBinary)
             } else {
                 None
@@ -1937,6 +2075,7 @@ pub(super) async fn probe_service_status_detailed(
                 },
                 service_version: info.service_version,
                 needs_repair,
+                drift_reason,
                 error_kind,
                 supports_staging: info.supports_stage_runtime,
                 last_exit_reason: info.last_exit_reason,
@@ -1945,12 +2084,18 @@ pub(super) async fn probe_service_status_detailed(
         }
         Err(err) => {
             let kind = ServiceErrorKind::from_kernel_error(&err);
+            let drift_reason = match kind {
+                ServiceErrorKind::Unauthorized => Some(ServiceDriftReason::OwnerSidMismatch),
+                ServiceErrorKind::UnsupportedVersion => Some(ServiceDriftReason::VersionMismatch),
+                _ => None,
+            };
             ServiceProbeResult {
                 status: ServiceStatus::Unavailable {
                     reason: Some(err.to_string()),
                 },
                 service_version: None,
                 needs_repair: kind.needs_service_repair(),
+                drift_reason,
                 error_kind: Some(kind),
                 supports_staging: false,
                 last_exit_reason: None,
@@ -1961,47 +2106,62 @@ pub(super) async fn probe_service_status_detailed(
 }
 
 /// Checks whether `bin_path` is disallowed by `policy` (moved portable directory, replaced
-/// user-writable binary outside `trusted_dirs`, or missing/mismatched SHA-256 pin).
+/// user-writable binary outside `trusted_dirs`, missing SHA-256 pin, or changed binary digest)
+/// and returns the exact typed [`ServiceDriftReason`].
 async fn check_service_policy_drift(
     policy: &verve_kernel::RemoteServicePolicy,
     bin_path: &Path,
-) -> bool {
+    receipt: Option<&ServiceReceipt>,
+) -> Option<ServiceDriftReason> {
     if !policy.trusted_dirs.is_empty() {
         let in_trusted = policy
             .trusted_dirs
             .iter()
             .any(|dir| path_is_inside_dir(bin_path, dir));
         if !in_trusted {
-            return true;
+            return Some(ServiceDriftReason::BinaryOutsideTrustedDirs);
         }
     }
 
     let needs_pin = bin_path.is_file() && !is_non_user_writable_install_dir(bin_path);
-    if needs_pin {
-        if !policy.allow_sha256.is_empty() {
-            let bin_clone = bin_path.to_path_buf();
-            let actual = tokio::task::spawn_blocking(move || {
-                std::fs::read(&bin_clone)
-                    .ok()
-                    .map(|bytes| sha256_hex(&bytes))
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(hash) = actual
-                && !policy
+    if needs_pin && policy.allow_sha256.is_empty() && policy.pinned_sha256_count == 0 {
+        return Some(ServiceDriftReason::UnpinnedUserWritableBinary);
+    }
+
+    let should_check_digest = bin_path.is_file()
+        && (!policy.allow_sha256.is_empty()
+            || (needs_pin
+                && policy.pinned_sha256_count > 0
+                && receipt.and_then(|r| r.kernel_sha256.as_deref()).is_some()));
+
+    if should_check_digest {
+        let bin_clone = bin_path.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || {
+            std::fs::read(&bin_clone)
+                .ok()
+                .map(|bytes| sha256_hex(&bytes))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(hash) = actual {
+            if !policy.allow_sha256.is_empty() {
+                if !policy
                     .allow_sha256
                     .iter()
                     .any(|allowed| allowed.eq_ignore_ascii_case(&hash))
+                {
+                    return Some(ServiceDriftReason::KernelDigestChanged);
+                }
+            } else if let Some(expected_hash) = receipt.and_then(|r| r.kernel_sha256.as_deref())
+                && !expected_hash.eq_ignore_ascii_case(&hash)
             {
-                return true;
+                return Some(ServiceDriftReason::KernelDigestChanged);
             }
-        } else if policy.pinned_sha256_count == 0 {
-            return true;
         }
     }
 
-    false
+    None
 }
 
 fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
@@ -2114,6 +2274,15 @@ mod tests {
                     "verbatim \\\\?\\ prefix must be stripped before matching protected install dir"
                 );
             }
+            if let Ok(pd) = std::env::var("ProgramData") {
+                let pd_verve = PathBuf::from(&pd).join("Verve").join("mihomo.exe");
+                let pd_other = PathBuf::from(&pd).join("OtherApp").join("mihomo.exe");
+                assert!(is_non_user_writable_install_dir(&pd_verve));
+                assert!(!is_non_user_writable_install_dir(&pd_other));
+            }
+            assert!(!is_non_user_writable_install_dir(Path::new(
+                r"D:\Apps\Verve\mihomo.exe"
+            )));
             let temp_bin = std::env::temp_dir()
                 .join("verve-user-bin")
                 .join("mihomo.exe");

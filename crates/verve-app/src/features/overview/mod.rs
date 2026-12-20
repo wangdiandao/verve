@@ -25,8 +25,9 @@ use gpui_material::{
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ProxyGroup, ProxyGroupKind, ProxyMode, TelemetryKind};
 use verve_core::{
-    DomainKind, ExitIpInfo, ExitIpRoute, ExitIpState, ProfilesSlice, ProxiesSlice, Revision,
-    RuntimeSlice, SettingsSlice, TelemetrySlice,
+    CoreError, DomainKind, ExitIpInfo, ExitIpRoute, ExitIpState, ProfilesSlice, ProxiesSlice,
+    Revision, RuntimeSlice, ServiceControlAction, SettingsSlice, TelemetrySlice,
+    TunUnavailableReason,
 };
 use verve_ui_kit::{
     ChartWindow, NormalizedTrafficSeries, PageCanvas, ThemeTokens, TrafficDataPoint,
@@ -44,6 +45,7 @@ pub use crate::features::profile_metrics::{
 use crate::bridge::proxy_groups::{GlobalModeSafetyIssue, global_mode_safety_issue};
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
 use crate::features::profile_metrics::current_unix_secs;
+use crate::shell::ConfirmDialogSpec;
 use crate::shell::nav::{RouteId, symbol_icon};
 use crate::shell::sheet_host::ShellHandle;
 
@@ -623,6 +625,10 @@ impl OverviewView {
     }
 
     /// Toggles TUN virtual interface capture with an in-flight guard and truthful error feedback.
+    ///
+    /// When enabling TUN fails because `verve-service` is missing or requires repair, opens a
+    /// concise confirmation dialog that installs/repairs the privileged service and enables TUN
+    /// in one flow.
     pub fn set_tun_enabled(
         &mut self,
         enabled: bool,
@@ -645,11 +651,93 @@ impl OverviewView {
         window
             .spawn(cx, async move |cx| {
                 let res = commands.request_set_tun_enabled(enabled).await;
-                let _ = cx.update(|_, cx| {
+                let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.tun_toggling = false;
                         if let Err(err) = res {
-                            this.commands.notify_core_error(&err);
+                            if enabled
+                                && let CoreError::TunUnavailable(
+                                    reason @ (TunUnavailableReason::ServiceNotInstalled
+                                    | TunUnavailableReason::ServiceNeedsRepair),
+                                ) = err
+                            {
+                                this.open_tun_service_confirm(reason, window, cx);
+                            } else {
+                                this.commands.notify_core_error(&err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        true
+    }
+
+    fn open_tun_service_confirm(
+        &self,
+        reason: TunUnavailableReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (title_key, desc_key, confirm_key) = match reason {
+            TunUnavailableReason::ServiceNeedsRepair => (
+                "overview.tun.repair_service_title",
+                "overview.tun.repair_service_desc",
+                "overview.tun.repair_service_confirm",
+            ),
+            _ => (
+                "overview.tun.install_service_title",
+                "overview.tun.install_service_desc",
+                "overview.tun.install_service_confirm",
+            ),
+        };
+        let weak = cx.weak_entity();
+        let spec = ConfirmDialogSpec::new(
+            rust_i18n::t!(title_key).into_owned(),
+            rust_i18n::t!(desc_key).into_owned(),
+            rust_i18n::t!(confirm_key).into_owned(),
+            move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.install_service_and_enable_tun(window, cx);
+                });
+            },
+        );
+        self.shell.open_confirm(spec, window, cx);
+    }
+
+    /// Runs privileged service install/repair followed by automatic TUN enablement.
+    pub fn install_service_and_enable_tun(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tun_toggling {
+            return false;
+        }
+        self.tun_toggling = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_service_action(ServiceControlAction::InstallAndEnableTun)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.tun_toggling = false;
+                        match res {
+                            Ok(_) => {
+                                this.commands.notify_info(
+                                    rust_i18n::t!("overview.tun.service_tun_enabled_toast")
+                                        .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_core_error(&err);
+                            }
                         }
                         cx.notify();
                     });
