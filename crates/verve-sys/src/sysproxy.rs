@@ -14,17 +14,44 @@ use crate::SysError;
 /// File name of the atomic takeover marker stored inside the runtime directory.
 const TAKEOVER_MARKER_FILE: &str = "sysproxy_takeover.json";
 
-/// Returns the battle-tested default OS system proxy bypass list for the current platform.
+/// Returns the complete default OS system proxy bypass list for the current platform.
 ///
 /// - **Windows**: WinINET wildcard list (`localhost`, `127.*`, `[::1]`, `10.*`,
-///   `172.16.*`–`172.31.*`, `192.168.*`, `169.254.*`, `*.local`, `<local>`).
+///   `172.16.*`–`172.31.*`, `192.168.*`, `169.254.*`, `*.local`, `*.lan`, `*.internal`,
+///   `*.home.arpa`, `*.localdomain`, `100.64.*`–`100.127.*`, `<local>`), totaling 853 / 2000
+///   UTF-16 code units when `;`-joined.
 /// - **macOS**: CIDR + local domain list (`127.0.0.1`, `192.168.0.0/16`, `10.0.0.0/8`,
-///   `172.16.0.0/12`, `100.64.0.0/10`, `localhost`, `*.local`, `::1`, `<local>`).
+///   `172.16.0.0/12`, `100.64.0.0/10`, `169.254.0.0/16`, `localhost`, `*.local`, `*.lan`,
+///   `*.internal`, `*.home.arpa`, `*.localdomain`, `::1`, `<local>`).
 /// - **Linux**: CIDR + local domain list (`localhost`, `127.0.0.1`, `10.0.0.0/8`,
-///   `172.16.0.0/12`, `192.168.0.0/16`, `::1`, `*.local`).
+///   `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1`, `*.local`,
+///   `*.lan`, `*.internal`, `*.home.arpa`, `*.localdomain`).
 pub fn default_sysproxy_bypass() -> Vec<String> {
     crate::platform::default_sysproxy_bypass()
 }
+
+/// Returns the high-priority core default OS system proxy bypass list for the current platform.
+///
+/// On Windows this comprises the 249 UTF-16 code unit core set (loopback, RFC1918, `169.254.*`,
+/// LAN domain suffixes, and `<local>`) that is always placed ahead of user custom entries.
+pub fn default_sysproxy_bypass_core() -> Vec<String> {
+    crate::platform::default_sysproxy_bypass_core()
+}
+
+/// Returns the extended default OS system proxy bypass list for the current platform.
+///
+/// On Windows this contains the 64 WinINET wildcard entries for `100.64.0.0/10` (604 UTF-16 code
+/// units), allocated after user custom entries so long custom bypass lists are never truncated by
+/// defaults. On macOS and Linux this is empty because CIDR `100.64.0.0/10` lives directly in
+/// [`default_sysproxy_bypass_core`].
+pub fn default_sysproxy_bypass_extended() -> Vec<String> {
+    crate::platform::default_sysproxy_bypass_extended()
+}
+
+/// Human-readable label recorded in [`ResolvedBypass::dropped`] when Windows extended CGNAT
+/// defaults (`100.64.*`–`100.127.*`) yield as a whole to preserve custom bypass entries within
+/// [`WINDOWS_MAX_BYPASS_CHARS`].
+const WINDOWS_EXTENDED_DEFAULT_LABEL: &str = "100.64.0.0/10";
 
 /// Upper bound on how many WinINET wildcard entries a single IPv4 CIDR may expand into.
 ///
@@ -46,9 +73,13 @@ pub struct ResolvedBypass {
     /// Normalized, case-insensitively deduplicated entries in their original order
     /// (with `<local>` placed last on Windows).
     pub entries: Vec<String>,
-    /// Raw tokens rejected by the platform syntax rules (for example IPv6 CIDR on Windows)
-    /// or truncated due to the platform length ceiling.
+    /// Raw tokens rejected by the platform syntax rules (for example IPv6 CIDR on Windows),
+    /// overflow entries truncated due to the platform length ceiling, or extended defaults
+    /// (`100.64.0.0/10`) omitted to preserve custom entries within the ceiling.
     pub dropped: Vec<String>,
+    /// `true` when Windows extended defaults (`100.64.0.0/10`) yielded as a whole to stay within
+    /// [`WINDOWS_MAX_BYPASS_CHARS`] while keeping core defaults and user custom entries.
+    pub extended_defaults_omitted: bool,
 }
 
 impl ResolvedBypass {
@@ -59,6 +90,14 @@ impl ResolvedBypass {
         normalize: fn(&str) -> Option<Vec<String>>,
     ) -> Self {
         let mut seen = HashSet::new();
+        Self::collect_with_seen(items, normalize, &mut seen)
+    }
+
+    fn collect_with_seen<'a>(
+        items: impl IntoIterator<Item = &'a str>,
+        normalize: fn(&str) -> Option<Vec<String>>,
+        seen: &mut HashSet<String>,
+    ) -> Self {
         let mut resolved = Self::default();
         let tokens = items
             .into_iter()
@@ -84,7 +123,14 @@ impl ResolvedBypass {
     /// 2. Enforces [`WINDOWS_MAX_BYPASS_CHARS`] (`<= 2000` UTF-16 code units) deterministically in
     ///    priority order, reserving space for `;<local>` when `<local>` is present and recording
     ///    any overflow entries in [`Self::dropped`].
-    fn finalize_windows(mut self) -> Self {
+    fn finalize_windows(self) -> Self {
+        self.finalize_windows_with_extended(Vec::new())
+    }
+
+    /// Finalizes a Windows WinINET bypass list using the two-tier budget:
+    /// `core defaults + user custom entries -> extended defaults (yielding as a whole when space
+    /// is insufficient) -> reserved <local> at the very end`.
+    fn finalize_windows_with_extended(mut self, extended: Vec<String>) -> Self {
         let mut has_local = false;
         let mut non_local = Vec::with_capacity(self.entries.len());
         for entry in self.entries.drain(..) {
@@ -97,23 +143,39 @@ impl ResolvedBypass {
 
         const LOCAL_TOKEN: &str = "<local>";
         let local_len = LOCAL_TOKEN.encode_utf16().count();
-        let mut kept = Vec::with_capacity(non_local.len() + usize::from(has_local));
+        let mut kept =
+            Vec::with_capacity(non_local.len() + extended.len() + usize::from(has_local));
         let mut used_units = 0usize;
+        let reserved_local = if has_local {
+            // Reserve `;<local>` if we keep at least one non-local entry.
+            1 + local_len
+        } else {
+            0
+        };
 
         for entry in non_local {
             let entry_units = entry.encode_utf16().count();
             let sep_units = usize::from(!kept.is_empty());
-            let reserved_local = if has_local {
-                // Reserve `;<local>` if we keep at least one non-local entry.
-                1 + local_len
-            } else {
-                0
-            };
             if used_units + sep_units + entry_units + reserved_local <= WINDOWS_MAX_BYPASS_CHARS {
                 used_units += sep_units + entry_units;
                 kept.push(entry);
             } else {
                 self.dropped.push(entry);
+            }
+        }
+
+        if !extended.is_empty() {
+            let mut ext_units = 0usize;
+            for (idx, entry) in extended.iter().enumerate() {
+                let sep_units = usize::from(!kept.is_empty() || idx > 0);
+                ext_units += sep_units + entry.encode_utf16().count();
+            }
+            if used_units + ext_units + reserved_local <= WINDOWS_MAX_BYPASS_CHARS {
+                used_units += ext_units;
+                kept.extend(extended);
+            } else {
+                self.extended_defaults_omitted = true;
+                self.dropped.push(WINDOWS_EXTENDED_DEFAULT_LABEL.to_owned());
             }
         }
 
@@ -264,19 +326,49 @@ fn resolve_platform_bypass<'a>(items: impl IntoIterator<Item = &'a str>) -> Reso
     }
 }
 
+fn resolve_windows_with_extended<'a>(
+    primary_items: impl IntoIterator<Item = &'a str>,
+    extended_items: impl IntoIterator<Item = &'a str>,
+) -> ResolvedBypass {
+    let mut seen = HashSet::new();
+    let primary =
+        ResolvedBypass::collect_with_seen(primary_items, normalize_windows_bypass_entry, &mut seen);
+    let extended = ResolvedBypass::collect_with_seen(
+        extended_items,
+        normalize_windows_bypass_entry,
+        &mut seen,
+    );
+    primary.finalize_windows_with_extended(extended.entries)
+}
+
 /// Resolves the effective system proxy bypass list by optionally merging
-/// [`default_sysproxy_bypass`] with `custom` entries, splitting on `;` / `,` / whitespace,
-/// applying platform syntax rules (on Windows: bracketing bare IPv6, expanding IPv4 CIDR to
-/// octet wildcards, dropping inexpressible tokens), and deduplicating case-insensitively in order.
+/// [`default_sysproxy_bypass_core`] / [`default_sysproxy_bypass_extended`] with `custom` entries,
+/// splitting on `;` / `,` / whitespace, applying platform syntax rules (on Windows: bracketing
+/// bare IPv6, expanding IPv4 CIDR to octet wildcards, enforcing the 2000 UTF-16 code unit budget
+/// in `core -> custom -> extended -> <local>` priority order, and dropping inexpressible or
+/// overflow tokens), and deduplicating case-insensitively in order.
 ///
 /// Callers should surface [`ResolvedBypass::dropped`] to the user as a warning.
 pub fn resolve_sysproxy_bypass(custom: &[String], use_default_bypass: bool) -> ResolvedBypass {
-    let defaults = if use_default_bypass {
-        default_sysproxy_bypass()
+    if !use_default_bypass {
+        return resolve_platform_bypass(custom.iter().map(String::as_str));
+    }
+
+    let core = default_sysproxy_bypass_core();
+    let extended = default_sysproxy_bypass_extended();
+    if cfg!(windows) && !extended.is_empty() {
+        resolve_windows_with_extended(
+            core.iter().chain(custom).map(String::as_str),
+            extended.iter().map(String::as_str),
+        )
     } else {
-        Vec::new()
-    };
-    resolve_platform_bypass(defaults.iter().chain(custom).map(String::as_str))
+        resolve_platform_bypass(
+            core.iter()
+                .chain(extended.iter())
+                .chain(custom)
+                .map(String::as_str),
+        )
+    }
 }
 
 /// Returns the entries of [`resolve_sysproxy_bypass`]; inexpressible tokens are dropped (use
@@ -1406,20 +1498,40 @@ mod tests {
         let defaults = default_sysproxy_bypass();
         assert!(defaults.iter().any(|e| e == "localhost"));
         #[cfg(not(windows))]
-        assert!(defaults.iter().any(|e| e == "::1"));
+        {
+            assert!(defaults.iter().any(|e| e == "::1"));
+            assert!(defaults.iter().any(|e| e == "100.64.0.0/10"));
+            assert!(defaults.iter().any(|e| e == "169.254.0.0/16"));
+            assert!(defaults.iter().any(|e| e == "*.lan"));
+            assert!(defaults.iter().any(|e| e == "*.internal"));
+            assert!(defaults.iter().any(|e| e == "*.home.arpa"));
+            assert!(defaults.iter().any(|e| e == "*.localdomain"));
+        }
         #[cfg(windows)]
         {
             assert!(
                 !defaults.iter().any(|e| e == "::1"),
                 "Windows WinINET rejects unbracketed IPv6 literal `::1` with ERROR_INVALID_PARAMETER (87)"
             );
+            assert!(
+                !defaults
+                    .iter()
+                    .any(|e| e.to_ascii_lowercase().contains("fe80")),
+                "Windows default bypass must never include wildcard IPv6 [fe80::*]"
+            );
             assert!(defaults.iter().any(|e| e == "<local>"));
             assert!(defaults.iter().any(|e| e == "[::1]"));
             assert!(defaults.iter().any(|e| e == "192.168.*"));
             assert!(defaults.iter().any(|e| e == "169.254.*"));
             assert!(defaults.iter().any(|e| e == "*.local"));
+            assert!(defaults.iter().any(|e| e == "*.lan"));
+            assert!(defaults.iter().any(|e| e == "*.internal"));
+            assert!(defaults.iter().any(|e| e == "*.home.arpa"));
+            assert!(defaults.iter().any(|e| e == "*.localdomain"));
             assert!(defaults.iter().any(|e| e == "172.16.*"));
             assert!(defaults.iter().any(|e| e == "172.31.*"));
+            assert!(defaults.iter().any(|e| e == "100.64.*"));
+            assert!(defaults.iter().any(|e| e == "100.127.*"));
         }
 
         let merged = effective_sysproxy_bypass(
@@ -1584,6 +1696,121 @@ mod tests {
         let reparsed = sanitize_windows_bypass_list(&joined);
         assert_eq!(reparsed.entries, resolved.entries);
         assert!(reparsed.dropped.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_bypass_exact_utf16_budget_and_two_tier_custom_protection() {
+        let core = default_sysproxy_bypass_core();
+        let extended = default_sysproxy_bypass_extended();
+        let defaults = default_sysproxy_bypass();
+
+        assert_eq!(core.join(";").encode_utf16().count(), 249);
+        assert_eq!(extended.len(), 64);
+        assert_eq!(extended.first().map(String::as_str), Some("100.64.*"));
+        assert_eq!(extended.last().map(String::as_str), Some("100.127.*"));
+        assert_eq!(defaults.join(";").encode_utf16().count(), 853);
+        assert_eq!(defaults.last().map(String::as_str), Some("<local>"));
+        assert!(
+            !defaults
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("fe80"))
+        );
+
+        let default_resolved = resolve_sysproxy_bypass(&[], true);
+        assert!(!default_resolved.extended_defaults_omitted);
+        assert!(default_resolved.dropped.is_empty());
+        assert_eq!(default_resolved.entries, defaults);
+
+        // ~1500 UTF-16 code units of custom enterprise domains (52 entries * 28 chars + 51 seps = 1507).
+        let custom_1500: Vec<String> = (0..52)
+            .map(|idx| format!("svc-{idx:02}.corp-intranet.example"))
+            .collect();
+        let custom_1500_len = custom_1500.join(";").encode_utf16().count();
+        assert!(
+            (1500..=1550).contains(&custom_1500_len),
+            "{custom_1500_len}"
+        );
+
+        let resolved_1500 = resolve_sysproxy_bypass(&custom_1500, true);
+        let joined_1500 = resolved_1500.entries.join(";");
+        assert!(joined_1500.encode_utf16().count() <= WINDOWS_MAX_BYPASS_CHARS);
+        assert_eq!(
+            resolved_1500.entries.last().map(String::as_str),
+            Some("<local>")
+        );
+        // Every single custom entry is preserved; only extended 100.64.0.0/10 yields as a whole.
+        for custom_entry in &custom_1500 {
+            assert!(
+                resolved_1500.entries.contains(custom_entry),
+                "custom entry `{custom_entry}` must not be truncated by extended defaults"
+            );
+        }
+        assert!(
+            !resolved_1500.entries.iter().any(|e| e.starts_with("100.")),
+            "extended defaults must yield as a whole when remaining space is insufficient"
+        );
+        assert!(resolved_1500.extended_defaults_omitted);
+        assert_eq!(resolved_1500.dropped, vec!["100.64.0.0/10".to_owned()]);
+        // Idempotent across WinINET drift checks.
+        let reparsed_1500 = sanitize_windows_bypass_list(&joined_1500);
+        assert_eq!(reparsed_1500.entries, resolved_1500.entries);
+        assert!(reparsed_1500.dropped.is_empty());
+
+        // ~2100 UTF-16 code units of custom domains (73 entries * 28 chars + 72 seps = 2116).
+        let custom_2100: Vec<String> = (0..73)
+            .map(|idx| format!("svc-{idx:02}.corp-intranet.example"))
+            .collect();
+        let custom_2100_len = custom_2100.join(";").encode_utf16().count();
+        assert!(custom_2100_len >= 2100, "{custom_2100_len}");
+
+        let resolved_2100_with_defaults = resolve_sysproxy_bypass(&custom_2100, true);
+        assert!(
+            resolved_2100_with_defaults
+                .entries
+                .join(";")
+                .encode_utf16()
+                .count()
+                <= WINDOWS_MAX_BYPASS_CHARS
+        );
+        assert_eq!(
+            resolved_2100_with_defaults
+                .entries
+                .last()
+                .map(String::as_str),
+            Some("<local>")
+        );
+        assert!(resolved_2100_with_defaults.extended_defaults_omitted);
+        assert!(
+            resolved_2100_with_defaults
+                .dropped
+                .iter()
+                .any(|e| e == "100.64.0.0/10")
+        );
+        assert!(
+            resolved_2100_with_defaults
+                .dropped
+                .iter()
+                .any(|e| e.starts_with("svc-")),
+            "overflow custom entries must be reported in dropped"
+        );
+
+        let resolved_2100_custom_only = resolve_sysproxy_bypass(&custom_2100, false);
+        assert!(
+            resolved_2100_custom_only
+                .entries
+                .join(";")
+                .encode_utf16()
+                .count()
+                <= WINDOWS_MAX_BYPASS_CHARS
+        );
+        assert!(!resolved_2100_custom_only.extended_defaults_omitted);
+        assert!(
+            resolved_2100_custom_only
+                .dropped
+                .iter()
+                .any(|e| e.starts_with("svc-"))
+        );
     }
 
     #[test]

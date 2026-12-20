@@ -1709,10 +1709,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     }
 }
 
-/// Returns the user-supplied bypass entries of `syncable` that the host OS proxy cannot express
-/// (built-in default presets are excluded; they are always expressible).
+/// Returns the bypass entries of `syncable` that the host OS proxy cannot express or fit within
+/// the platform length limit (including extended defaults yielded due to long custom lists when
+/// `use_default_bypass` is enabled).
 pub(super) fn dropped_custom_bypass(syncable: &SyncableConfig) -> Vec<String> {
-    resolve_sysproxy_bypass(&syncable.system_proxy_bypass, false).dropped
+    resolve_sysproxy_bypass(&syncable.system_proxy_bypass, syncable.use_default_bypass).dropped
 }
 
 /// Returns `true` when the OS proxy `state` actually routes traffic through a local listener on

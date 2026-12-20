@@ -1371,6 +1371,53 @@ async fn unsupported_custom_bypass_entries_are_surfaced_not_silently_dropped() {
         .unwrap();
     assert!(handle.snapshot().runtime.sysproxy_bypass_dropped.is_empty());
 
+    // Verify combined default + custom WinINET ceiling diagnostics honor `use_default_bypass`:
+    // a ~1500-char custom list fits alone, yields only extended 100.64.0.0/10 when defaults are on,
+    // and clears the warning when defaults are turned off; a ~2100-char list reports custom overflow.
+    #[cfg(windows)]
+    {
+        let custom_1500: Vec<String> = (0..52)
+            .map(|idx| format!("svc-{idx:02}.corp-intranet.example"))
+            .collect();
+        handle
+            .bus()
+            .update_network_settings(7897, false, false, custom_1500.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.snapshot().runtime.sysproxy_bypass_dropped,
+            vec!["100.64.0.0/10".to_owned()]
+        );
+
+        handle
+            .bus()
+            .update_sysproxy_policy(Some(false), None, None, None)
+            .await
+            .unwrap();
+        assert!(
+            handle.snapshot().runtime.sysproxy_bypass_dropped.is_empty(),
+            "disabling default presets frees budget for the 1500-char custom list"
+        );
+
+        let custom_2100: Vec<String> = (0..73)
+            .map(|idx| format!("svc-{idx:02}.corp-intranet.example"))
+            .collect();
+        handle
+            .bus()
+            .update_network_settings(7897, false, false, custom_2100)
+            .await
+            .unwrap();
+        assert!(
+            handle
+                .snapshot()
+                .runtime
+                .sysproxy_bypass_dropped
+                .iter()
+                .any(|entry| entry.starts_with("svc-")),
+            "2100-char custom bypass must surface truncated entries"
+        );
+    }
+
     handle.shutdown().await.unwrap();
 }
 
