@@ -570,7 +570,9 @@ async fn a_failing_part_does_not_block_the_others() {
     let before = handle.snapshot().settings.syncable.clone();
 
     // The port is taken between planning and applying: the network part fails on its own.
-    let _taken = TcpListener::bind(("0.0.0.0", port)).unwrap();
+    // Bind loopback rather than 0.0.0.0 so Windows Defender Firewall is never prompted during
+    // tests; the bind-only port precheck still rejects the `allow_lan = true` wildcard target.
+    let _taken = TcpListener::bind(("127.0.0.1", port)).unwrap();
     let parts: BTreeSet<_> = [ClientImportPart::Network, ClientImportPart::Dns]
         .into_iter()
         .collect();

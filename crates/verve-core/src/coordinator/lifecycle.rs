@@ -1,7 +1,7 @@
 //! Kernel process lifecycle, transactional reload/rollback, crash watchdog, boot sequence,
 //! session-ending cleanup, and shutdown.
 
-use std::net::TcpListener;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2066,13 +2066,73 @@ pub(super) fn resolve_kernel_binary_resolution_for(
 /// Windows Winsock `WSAEACCES` (`10013`) raw OS error code.
 const WSAEACCES_RAW_ERROR: i32 = 10013;
 
+/// Probes whether `addr` can be bound on TCP without calling `listen()`.
+///
+/// On Windows, `std::net::TcpListener::bind` invokes both `bind()` and `listen()`. Calling
+/// `listen()` on wildcard or LAN addresses (`0.0.0.0`, `[::]`) triggers a Windows Defender
+/// Firewall inbound-access prompt for both `verve-app.exe` and rebuilt test binaries. Calling
+/// `bind()` alone on a TCP stream socket validates port conflicts (`WSAEADDRINUSE` / `WSAEACCES`)
+/// and Windows Hyper-V / WinNAT excluded port ranges without entering the `LISTEN` state or
+/// triggering firewall prompts.
+///
+/// For wildcard targets (`0.0.0.0` / `[::]`), the matching loopback target is also probed so
+/// platforms that allow binding a wildcard alongside an existing loopback listener (Windows
+/// without `SO_EXCLUSIVEADDRUSE`, and macOS/BSD with `SO_REUSEADDR`) still detect loopback
+/// conflicts without colliding with unrelated outbound ephemeral sockets. On Windows, IPv4
+/// loopback/wildcard probes also consult the passive OS TCP table (`GetExtendedTcpTable`) so
+/// active listeners on overlapping addresses (such as a `0.0.0.0` or LAN-interface listener)
+/// are always caught.
+pub(crate) fn probe_tcp_port_bindable(addr: SocketAddr) -> std::io::Result<()> {
+    probe_single_tcp_socket_bindable(addr)?;
+
+    if addr.ip().is_unspecified() {
+        let loopback = match addr {
+            SocketAddr::V4(v4) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, v4.port())),
+            SocketAddr::V6(v6) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v6.port())),
+        };
+        probe_single_tcp_socket_bindable(loopback)?;
+    }
+
+    #[cfg(windows)]
+    if let SocketAddr::V4(v4) = addr
+        && (v4.ip().is_unspecified() || v4.ip().is_loopback())
+        && let Ok(Some(usage)) =
+            verve_sys::inspect_tcp_port_usage(v4.port(), v4.ip().is_unspecified())
+        && usage.has_listener
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "port is already in use by an active TCP listener",
+        ));
+    }
+
+    Ok(())
+}
+
+fn probe_single_tcp_socket_bindable(addr: SocketAddr) -> std::io::Result<()> {
+    let domain = match addr {
+        SocketAddr::V4(_) => socket2::Domain::IPV4,
+        SocketAddr::V6(_) => socket2::Domain::IPV6,
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    // Match `std::net::TcpListener::bind` on Unix so lingering `TIME_WAIT` sockets do not cause
+    // false `EADDRINUSE` rejections. Never set `SO_REUSEADDR` on Windows where it permits
+    // hijacking an already-bound listener port.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.bind(&addr.into())
+}
+
 /// Checks whether `mixed_port` is currently bindable on TCP before starting the kernel or
 /// switching ports, surfacing actionable port-conflict / Windows Hyper-V reservation errors.
 ///
 /// In privileged service mode on Windows, `verve-app` runs unelevated while `mihomo` runs under
 /// `verve-service` (`NT AUTHORITY\SYSTEM`). Immediately after stopping `mihomo`, lingering
 /// `SYSTEM`-owned `TIME_WAIT` / `FIN_WAIT_2` connections on `mixed_port` cause unelevated
-/// `TcpListener::bind` probes to fail with `WSAEACCES (10013)` even though `verve-service` can
+/// `bind` probes to fail with `WSAEACCES (10013)` even though `verve-service` can
 /// bind the port immediately in its own security context. When `service_mode` is `true` and
 /// `bind` returns `WSAEACCES`, we inspect the live OS TCP table to distinguish real conflicts
 /// (active `LISTEN` sockets or Windows excluded port ranges) from harmless residual closing
@@ -2089,7 +2149,7 @@ pub(super) async fn precheck_mixed_port_available(
             allow_lan,
             ipv6,
             service_mode,
-            |addr| TcpListener::bind(addr).map(drop),
+            probe_tcp_port_bindable,
             verve_sys::inspect_tcp_port_usage,
         )
     })
@@ -2110,16 +2170,16 @@ pub(super) async fn precheck_mixed_port_ipv6_only(
                 "mixed_port must be greater than 0".into(),
             ));
         }
-        let v6_addr: std::net::SocketAddr = if allow_lan {
-            std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))
+        let v6_addr: SocketAddr = if allow_lan {
+            SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))
         } else {
-            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))
         };
         precheck_ipv6_addr_sync(
             v6_addr,
             allow_lan,
             service_mode,
-            |addr| TcpListener::bind(addr).map(drop),
+            probe_tcp_port_bindable,
             verve_sys::inspect_tcp_port_usage,
         )
     })
@@ -2134,7 +2194,7 @@ pub(super) async fn precheck_external_controller_available(
     service_mode: bool,
 ) -> Result<(), CoreError> {
     let trimmed = listen_addr.trim();
-    let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() else {
+    let Ok(addr) = trimmed.parse::<SocketAddr>() else {
         // Non-IP hostname forms (e.g. `localhost:9090`): resolve or skip silently if unparsable
         // (schema validation already enforces syntax).
         if let Some((host, port_str)) = trimmed.rsplit_once(':')
@@ -2142,13 +2202,13 @@ pub(super) async fn precheck_external_controller_available(
             && let Ok(port) = port_str.parse::<u16>()
             && port > 0
         {
-            let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let loopback = SocketAddr::from(([127, 0, 0, 1], port));
             return tokio::task::spawn_blocking(move || {
                 precheck_single_addr_sync(
                     loopback,
                     false,
                     service_mode,
-                    |a| TcpListener::bind(a).map(drop),
+                    probe_tcp_port_bindable,
                     verve_sys::inspect_tcp_port_usage,
                 )
             })
@@ -2164,7 +2224,7 @@ pub(super) async fn precheck_external_controller_available(
                 addr,
                 allow_lan,
                 service_mode,
-                |a| TcpListener::bind(a).map(drop),
+                probe_tcp_port_bindable,
                 verve_sys::inspect_tcp_port_usage,
             )
         } else {
@@ -2172,7 +2232,7 @@ pub(super) async fn precheck_external_controller_available(
                 addr,
                 allow_lan,
                 service_mode,
-                |a| TcpListener::bind(a).map(drop),
+                probe_tcp_port_bindable,
                 verve_sys::inspect_tcp_port_usage,
             )
         }
@@ -2565,5 +2625,85 @@ mod tests {
         runtime.clear_tun_fault();
         assert!(runtime.last_error.is_none());
         assert!(runtime.last_fault.is_none());
+    }
+
+    fn pick_free_wildcard_v4_port() -> u16 {
+        use std::net::Ipv4Addr;
+
+        // Bind `0.0.0.0:0` (without `listen()`) so the OS chooses an available IPv4 port.
+        let sock = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("create ephemeral probe socket");
+        sock.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())
+            .expect("bind ephemeral wildcard port");
+        sock.local_addr()
+            .expect("read ephemeral local addr")
+            .as_socket()
+            .expect("IPv4 socket addr")
+            .port()
+    }
+
+    #[test]
+    fn probe_tcp_port_bindable_detects_loopback_and_wildcard_conflicts_without_listening() {
+        use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+
+        let free_port = pick_free_wildcard_v4_port();
+        probe_tcp_port_bindable(SocketAddr::from((Ipv4Addr::LOCALHOST, free_port)))
+            .expect("free loopback port should be bindable");
+        probe_tcp_port_bindable(SocketAddr::from((Ipv4Addr::UNSPECIFIED, free_port)))
+            .expect("free wildcard v4 port should be bindable");
+
+        // An active loopback listener must cause both loopback and wildcard IPv4 probes to fail
+        // without ever calling `listen()`.
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind occupied loopback");
+        let port = occupied.local_addr().unwrap().port();
+        probe_tcp_port_bindable(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .expect_err("loopback probe must detect occupied loopback port");
+        probe_tcp_port_bindable(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+            .expect_err("wildcard probe must detect occupied loopback port");
+
+        // IPv6 probes set `only_v6(true)`, so an IPv4-only listener on `port` must not block an
+        // IPv6 probe unless IPv6 itself is unavailable on this host.
+        if let Err(err) = probe_tcp_port_bindable(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))) {
+            assert!(
+                is_ipv6_stack_unavailable(&err),
+                "unexpected IPv6 probe failure while only IPv4 loopback is bound: {err}"
+            );
+        }
+
+        // When IPv6 loopback is available, an active `[::1]` listener must fail both `[::1]` and
+        // `[::]` probes without calling `listen()`.
+        if let Ok(v6_occupied) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            let v6_port = v6_occupied.local_addr().unwrap().port();
+            probe_tcp_port_bindable(SocketAddr::from((Ipv6Addr::LOCALHOST, v6_port)))
+                .expect_err("IPv6 loopback probe must detect occupied [::1] port");
+            probe_tcp_port_bindable(SocketAddr::from((Ipv6Addr::UNSPECIFIED, v6_port)))
+                .expect_err("IPv6 wildcard probe must detect occupied [::1] port");
+        }
+    }
+
+    #[test]
+    fn probe_tcp_port_bindable_allows_same_user_time_wait_socket() {
+        use std::io::Read as _;
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        let port = pick_free_wildcard_v4_port();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("bind loopback");
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect loopback");
+        let (server_conn, _) = listener.accept().expect("accept loopback");
+        // Closing the server end first leaves the listening port in `TIME_WAIT`.
+        drop(server_conn);
+        drop(listener);
+        let mut buf = [0u8; 16];
+        let _ = client.read(&mut buf);
+        drop(client);
+
+        probe_tcp_port_bindable(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .expect("same-user TIME_WAIT must not block loopback precheck");
+        probe_tcp_port_bindable(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+            .expect("same-user TIME_WAIT must not block wildcard precheck");
     }
 }

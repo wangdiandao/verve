@@ -87,6 +87,7 @@ Verve 通过多 Crate Workspace 强制单向依赖 DAG，完整拓扑见[系统�
 - Debug 构建（`debug_assertions`，如 `cargo run -p verve-app`）与已安装的正式版相互隔离：默认数据目录为 `%LOCALAPPDATA%\Verve\Verve-dev\data`，单实例锁与激活管道使用 `io.github.wangdiandao.verve.dev`，Mihomo 控制管道为 `\\.\pipe\verve-mihomo-dev`。`verve-service` Windows 服务及其 `\\.\pipe\verve-service` 管道、`Verve` 开机自启项每台机器（或每个用户）只有一份，因此在已安装 Verve 的机器上，不要从 Debug 构建安装或修复服务，也不要在未设置 `VERVE_DRY_RUN_SYSPROXY=1` 时切换开机自启。
 - 在 `verve-app.exe` 同目录放置空文件 `.portable` 可让任意构建进入便携模式（数据位于 `<程序目录>\data`）；`--data-dir` 与 `VERVE_DATA_DIR` 仍然优先。
 - 不要在开发机上直接改写 WinINET 设置做实验：向不存在的连接名调用 `InternetSetOptionW` 会写入 LAN 设置。系统代理行为通过 `InMemorySystemProxyBackend` 验证。
+- 禁止在 Windows 端口可用性探测或测试中对通配/局域网地址（`0.0.0.0`、`[::]`）调用 `listen()`（包括 `std::net::TcpListener::bind` 与 `tokio::net::TcpListener::bind`）：Windows Defender 防火墙会对非回环监听弹窗，导致正式版 `verve-app.exe` 与每次重编的测试二进制反复触发权限申请。端口预检统一使用 `probe_tcp_port_bindable`（仅调用 `socket2` `bind()` 而不 `listen()`，IPv6 启用 `only_v6(true)`，Windows 上结合 `GetExtendedTcpTable` 被动检测重叠监听），测试中的监听端口统一绑定回环地址（`127.0.0.1` / `[::1]`）。
 
 <a id="mihomo-sidecar"></a>
 

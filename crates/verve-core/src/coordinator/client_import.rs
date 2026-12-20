@@ -1,6 +1,7 @@
 //! Applies a [`ClientImportPlan`] part by part after backing up Verve's data.
 
 use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use verve_config::{ConfigManager, ProfileEntry, ProfileSource, ProfileUsage};
@@ -10,6 +11,7 @@ use crate::client_import::{
     ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ClientNetworkPlan,
     ClientPreferencesPlan, ImportClient, MISSING_REMOTE_PLACEHOLDER_YAML, read_client_import_plan,
 };
+use crate::coordinator::lifecycle::probe_tcp_port_bindable;
 use crate::coordinator::{AppCoordinator, now_unix_secs};
 use crate::error::CoreError;
 use crate::subscription::generate_profile_id;
@@ -33,10 +35,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let own_port = current.mixed_port;
         tokio::task::spawn_blocking(move || {
             let port_free = |port: u16| {
-                port == own_port
-                    || ["127.0.0.1", "0.0.0.0"]
-                        .into_iter()
-                        .all(|host| std::net::TcpListener::bind((host, port)).is_ok())
+                port > 0
+                    && (port == own_port
+                        || probe_tcp_port_bindable(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+                            .is_ok())
             };
             let existing_yaml =
                 |entry: &ProfileEntry| manager.read_profile_yaml(&entry.file_name).ok();
