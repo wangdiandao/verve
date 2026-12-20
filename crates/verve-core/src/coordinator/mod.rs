@@ -153,7 +153,8 @@ pub(super) enum InternalEvent {
         result: Result<usize, CoreError>,
     },
     WebDavBackup {
-        result: Result<BackupMeta, CoreError>,
+        automatic: bool,
+        outcome: Result<maintenance::WebDavBackupOutcome, CoreError>,
         reply: Option<oneshot::Sender<Result<BackupMeta, CoreError>>>,
     },
     WebDavArchivePulled {
@@ -214,7 +215,7 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) exit_ip_epoch: u64,
     pub(super) os_events: Option<OsEventBus>,
     pub(super) hotkey_manager: Option<GlobalHotkeyManager>,
-    pub(super) last_webdav_sync_unix_secs: Option<i64>,
+    pub(super) webdav_sync_state: maintenance::WebDavSyncScheduleState,
     pub(super) last_log_cleanup_unix_secs: Option<i64>,
     pub(super) last_auto_update_check_unix_secs: Option<i64>,
     pub(super) last_sysproxy_guard_check: Instant,
@@ -407,6 +408,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             &local,
             config.kernel_binary_path.as_deref(),
         );
+        let webdav_sync_state = maintenance::load_webdav_sync_state(&state_store);
+        let initial_webdav_sync_status = webdav_sync_state.to_runtime_status(
+            &local.webdav,
+            config
+                .webdav_failure_backoff_base_override
+                .unwrap_or(maintenance::WEBDAV_FAILURE_BACKOFF_BASE_SECS),
+        );
+
         let initial_snapshot = AppSnapshot {
             runtime: Arc::new(RuntimeSlice {
                 revision: 0,
@@ -442,6 +451,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 sysproxy_guard_paused: false,
                 geo_data: GeoDataState::Idle,
                 webdav_backing_up: false,
+                webdav_sync_status: initial_webdav_sync_status,
                 exit_ip: None,
                 exit_ip_loading: false,
                 exit_ip_error: None,
@@ -525,7 +535,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             exit_ip_epoch: 0,
             os_events,
             hotkey_manager: None,
-            last_webdav_sync_unix_secs: None,
+            webdav_sync_state,
             last_log_cleanup_unix_secs: None,
             last_auto_update_check_unix_secs: None,
             last_sysproxy_guard_check: Instant::now(),
@@ -652,8 +662,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let mut os_rx = self.os_events.as_ref().map(OsEventBus::subscribe);
         let mut suspend_rx = self.os_events.as_ref().map(OsEventBus::subscribe_suspend);
-        let mut auto_update_tick =
-            tokio::time::interval(Duration::from_secs(AUTO_UPDATE_TICK_SECS));
+        let auto_update_interval = self
+            .config
+            .auto_update_tick_interval_override
+            .unwrap_or(Duration::from_secs(AUTO_UPDATE_TICK_SECS))
+            .max(Duration::from_millis(10));
+        let mut auto_update_tick = tokio::time::interval(auto_update_interval);
         auto_update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         auto_update_tick.tick().await;
 
@@ -1024,15 +1038,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             InternalEvent::GeoDataPrepared { result } => {
                 self.finish_geo_download(result).await;
             }
-            InternalEvent::WebDavBackup { result, reply } => {
-                self.webdav_backup_in_flight = false;
-                self.snapshots.publish_runtime(|runtime| {
-                    runtime.webdav_backing_up = false;
-                });
-                if result.is_ok() {
-                    self.last_webdav_sync_unix_secs = Some(now_unix_secs());
-                }
-                send_reply("webdav_backup_now", reply, result);
+            InternalEvent::WebDavBackup {
+                automatic,
+                outcome,
+                reply,
+            } => {
+                self.finish_webdav_backup(automatic, outcome, reply);
             }
             InternalEvent::WebDavArchivePulled {
                 passphrase,

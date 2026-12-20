@@ -150,6 +150,17 @@ pub struct CoordinatorConfig {
     pub service_control_backend: Option<Arc<dyn ServiceControlBackend>>,
     /// Optional override backup/sync backend for WebDAV commands (useful for deterministic tests).
     pub backup_backend: Option<Arc<dyn DynBackupBackend>>,
+    /// Optional override wall clock (Unix seconds) used for WebDAV auto-sync scheduling and
+    /// snapshot timestamps (defaults to system UTC clock; useful for virtual-clock tests).
+    pub webdav_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    /// Optional override periodic scheduler tick interval (defaults to 60 s; useful for fast tests).
+    pub auto_update_tick_interval_override: Option<Duration>,
+    /// Optional override base exponential backoff delay in seconds after a failed WebDAV auto-sync
+    /// (defaults to 300 s / 5 minutes).
+    pub webdav_failure_backoff_base_override: Option<i64>,
+    /// Optional override Argon2id KDF parameters for WebDAV archives (defaults to OWASP params;
+    /// useful for fast deterministic tests).
+    pub webdav_kdf_params_override: Option<verve_sync::ArchiveKdfParams>,
     /// Optional override release update checker (defaults to [`crate::GitHubUpdateChecker`]).
     pub update_checker: Option<Arc<dyn UpdateChecker>>,
     /// Optional override installer binary downloader (defaults to [`crate::ReqwestUpdateDownloader`]).
@@ -279,6 +290,19 @@ impl fmt::Debug for CoordinatorConfig {
                 &self.service_control_backend.is_some(),
             )
             .field("has_custom_backup_backend", &self.backup_backend.is_some())
+            .field("has_custom_webdav_clock", &self.webdav_clock.is_some())
+            .field(
+                "auto_update_tick_interval_override",
+                &self.auto_update_tick_interval_override,
+            )
+            .field(
+                "webdav_failure_backoff_base_override",
+                &self.webdav_failure_backoff_base_override,
+            )
+            .field(
+                "webdav_kdf_params_override",
+                &self.webdav_kdf_params_override,
+            )
             .field("has_custom_update_checker", &self.update_checker.is_some())
             .field(
                 "has_custom_update_downloader",
@@ -328,6 +352,10 @@ impl Default for CoordinatorConfig {
             auto_launch_backend: None,
             service_control_backend: None,
             backup_backend: None,
+            webdav_clock: None,
+            auto_update_tick_interval_override: None,
+            webdav_failure_backoff_base_override: None,
+            webdav_kdf_params_override: None,
             update_checker: None,
             update_downloader: None,
             update_installer: None,
@@ -804,6 +832,10 @@ impl MihomoCoordinatorBuilder {
             auto_launch_backend: self.auto_launch_backend,
             service_control_backend: self.service_control_backend,
             backup_backend: self.backup_backend,
+            webdav_clock: None,
+            auto_update_tick_interval_override: None,
+            webdav_failure_backoff_base_override: None,
+            webdav_kdf_params_override: None,
             update_checker: self.update_checker,
             update_downloader: self.update_downloader,
             update_installer: self.update_installer,
@@ -901,6 +933,10 @@ impl MihomoCoordinatorBuilder {
             auto_launch_backend: self.auto_launch_backend,
             service_control_backend: self.service_control_backend,
             backup_backend: self.backup_backend,
+            webdav_clock: None,
+            auto_update_tick_interval_override: None,
+            webdav_failure_backoff_base_override: None,
+            webdav_kdf_params_override: None,
             update_checker: self.update_checker,
             update_downloader: self.update_downloader,
             update_installer: self.update_installer,

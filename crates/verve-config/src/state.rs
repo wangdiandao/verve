@@ -25,6 +25,12 @@ pub const KV_META_SUB_HTTP_PREFIX: &str = "sub_http:";
 /// `verve-service` never reads or trusts this entry.
 pub const KV_META_SERVICE_RECEIPT_KEY: &str = "service:receipt";
 
+/// `kv_meta` key storing serialized WebDAV scheduled sync timestamps, backoff, and last status.
+pub const KV_META_WEBDAV_LAST_SYNC: &str = "webdav:last_sync";
+
+/// `kv_meta` key storing the local SHA-256 fingerprint of the last uploaded syncable domain.
+pub const KV_META_WEBDAV_FINGERPRINT: &str = "webdav:fingerprint";
+
 const ADDITIVE_TABLES_DDL: &str = "CREATE TABLE IF NOT EXISTS kv_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,

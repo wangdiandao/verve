@@ -154,6 +154,39 @@ pub fn localize_kernel_error(err: &KernelError) -> String {
     }
 }
 
+/// Classifies a redacted WebDAV/sync error string into a localized user-facing message.
+#[must_use]
+pub fn localize_webdav_sync_error(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("http 507")
+        || lower.contains("507 insufficient storage")
+        || lower.contains("storage quota exceeded")
+        || lower.contains("storage is full")
+    {
+        return rust_i18n::t!("errors.sync.insufficient_storage", detail = detail).into_owned();
+    }
+    if lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("authentication failed")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        return rust_i18n::t!("errors.sync.auth_failed", detail = detail).into_owned();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return rust_i18n::t!("errors.sync.timeout", detail = detail).into_owned();
+    }
+    if lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+        || lower.contains("unknown issuer")
+    {
+        return rust_i18n::t!("errors.sync.tls_failed", detail = detail).into_owned();
+    }
+    rust_i18n::t!("errors.sync.backend", detail = detail).into_owned()
+}
+
 /// Formats a [`SyncError`] into a localized user-facing message.
 #[must_use]
 pub fn localize_sync_error(err: &SyncError) -> String {
@@ -170,9 +203,10 @@ pub fn localize_sync_error(err: &SyncError) -> String {
         SyncError::InvalidConfig(detail) => {
             rust_i18n::t!("errors.sync.invalid_config", detail = detail.as_str()).into_owned()
         }
-        SyncError::Backend(detail) => {
-            rust_i18n::t!("errors.sync.backend", detail = detail.as_str()).into_owned()
+        SyncError::InsufficientStorage(detail) => {
+            rust_i18n::t!("errors.sync.insufficient_storage", detail = detail.as_str()).into_owned()
         }
+        SyncError::Backend(detail) => localize_webdav_sync_error(detail),
         SyncError::Config(inner) => localize_config_error(inner),
         SyncError::Io(io) => rust_i18n::t!("errors.sync.io", detail = io.to_string()).into_owned(),
     }
@@ -486,6 +520,17 @@ mod tests {
         );
         assert!(localize_sync_error(&SyncError::NotFound("snap-1".into())).contains("snap-1"));
         assert!(localize_sync_error(&SyncError::Backend("HTTP 401".into())).contains("HTTP 401"));
+        assert!(localize_sync_error(&SyncError::Backend("HTTP 401".into())).contains("鉴权"));
+        assert!(
+            localize_sync_error(&SyncError::InsufficientStorage(
+                "server storage quota exceeded (HTTP 507)".into()
+            ))
+            .contains("507")
+        );
+        assert!(localize_webdav_sync_error("request timed out after 30s").contains("超时"));
+        assert!(
+            localize_webdav_sync_error("invalid peer certificate: UnknownIssuer").contains("证书")
+        );
 
         let sub_zh = localize_core_error(&CoreError::Subscription("HTTP 502 bad gateway".into()));
         assert!(sub_zh.contains("订阅处理失败"));
