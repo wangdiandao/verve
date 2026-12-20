@@ -80,6 +80,7 @@ pub(super) struct ServiceProbeResult {
     pub(super) status: ServiceStatus,
     pub(super) service_version: Option<String>,
     pub(super) needs_repair: bool,
+    pub(super) drift_reason: Option<crate::snapshot::ServiceDriftReason>,
     pub(super) error_kind: Option<ServiceErrorKind>,
     pub(super) supports_staging: bool,
     pub(super) last_exit_reason: Option<String>,
@@ -91,6 +92,7 @@ impl ServiceProbeResult {
         runtime.service_status = self.status.clone();
         runtime.service_version = self.service_version.clone();
         runtime.service_needs_repair = self.needs_repair;
+        runtime.service_drift_reason = self.drift_reason;
         runtime.service_error_kind = self.error_kind;
         runtime.service_supports_staging = self.supports_staging;
         runtime.set_service_last_exit_reason(self.last_exit_reason.clone());
@@ -148,6 +150,8 @@ pub(super) enum InternalEvent {
         action: ServiceControlAction,
         result: Result<ServiceStatus, CoreError>,
         probe: Option<ServiceProbeResult>,
+        /// Advisory installation receipt persisted to `state.db` `kv_meta` when install succeeds.
+        installed_receipt: Option<network::ServiceReceipt>,
         /// `true` for install/repair/uninstall completions that end service maintenance.
         ends_maintenance: bool,
         reply: Option<oneshot::Sender<Result<ServiceStatus, CoreError>>>,
@@ -432,6 +436,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 service_busy: None,
                 service_version: None,
                 service_needs_repair: false,
+                service_drift_reason: None,
+                portable_mode: config.portable_mode,
                 service_error_kind: None,
                 service_supports_staging: false,
                 service_last_exit_reason: None,
@@ -934,6 +940,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 action,
                 result,
                 probe,
+                installed_receipt,
                 ends_maintenance,
                 reply,
             } => {
@@ -966,10 +973,28 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                 });
 
+                if matches!(
+                    action,
+                    ServiceControlAction::Install | ServiceControlAction::InstallAndEnableTun
+                ) && service_healthy
+                    && let Some(mut receipt) = installed_receipt
+                {
+                    if let Some(ver) = probe
+                        .as_ref()
+                        .and_then(|p| p.service_version.as_deref())
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        receipt.service_version = ver.to_owned();
+                    }
+                    self.save_service_receipt(&receipt);
+                }
+
                 // Defer disabling `service_mode_enabled` and switching back to Direct supervision
                 // until OS service uninstallation actually succeeds, so cancelling UAC or a failed
                 // uninstall preserves the user's existing Service Mode configuration.
                 if matches!(action, ServiceControlAction::Uninstall) && result.is_ok() {
+                    self.clear_service_receipt();
                     if self.local.service_mode_enabled {
                         self.local.service_mode_enabled = false;
                         if let Err(err) = self.config_manager.save_local(&self.local) {
@@ -985,10 +1010,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     self.sync_supervisor_kind(false);
                 }
 
-                if ends_maintenance {
-                    self.finish_service_maintenance(service_healthy).await;
-                }
-                send_reply("service_action", reply, result);
+                let maintenance_res = if ends_maintenance {
+                    self.finish_service_maintenance(service_healthy).await
+                } else {
+                    Ok(())
+                };
+                let final_result = match (result, maintenance_res) {
+                    (Ok(status), Ok(())) => Ok(status),
+                    (Ok(_), Err(err)) => Err(err),
+                    (Err(err), _) => Err(err),
+                };
+                send_reply("service_action", reply, final_result);
             }
             InternalEvent::GeoDataPrepared { result } => {
                 self.finish_geo_download(result).await;

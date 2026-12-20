@@ -56,7 +56,7 @@ pub use snapshot::{
     ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ExitIpState, KernelExitKind,
     KernelRecoveryState, KernelTransitionState, ProfileRefreshFailure, ProfilesSlice, ProxiesSlice,
     RecoveryAction, Revision, RuntimeFault, RuntimeFaultCode, RuntimeSlice, ServiceBusyAction,
-    ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
+    ServiceDriftReason, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, DirectBypass, DirectDnsLookup,

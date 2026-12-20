@@ -94,6 +94,8 @@ pub enum ServiceControlAction {
     CheckStatus,
     /// Install `verve-service` into the host OS service manager and re-probe its status.
     Install,
+    /// Install or repair `verve-service`, and once healthy atomically promote Service Mode and enable TUN.
+    InstallAndEnableTun,
     /// Uninstall `verve-service` from the host OS service manager and re-probe its status.
     Uninstall,
 }

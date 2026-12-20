@@ -9,7 +9,10 @@ use verve_core::config::ConfigError;
 use verve_core::kernel::{KernelError, ServiceErrorKind};
 use verve_core::sync::SyncError;
 use verve_core::sys::SysError;
-use verve_core::{CoreError, RecoveryAction, RuntimeFault, RuntimeFaultCode, TunUnavailableReason};
+use verve_core::{
+    CoreError, RecoveryAction, RuntimeFault, RuntimeFaultCode, ServiceDriftReason,
+    TunUnavailableReason,
+};
 
 /// Formats a [`CoreError`] into a localized user-facing message for toasts, banners, and sheets.
 ///
@@ -74,6 +77,34 @@ pub fn localize_tun_unavailable(reason: TunUnavailableReason) -> String {
         }
         TunUnavailableReason::DeviceCreationFailed => {
             rust_i18n::t!("errors.tun.device_creation_failed").into_owned()
+        }
+        TunUnavailableReason::ServiceNotInstalled => {
+            rust_i18n::t!("errors.tun.service_not_installed").into_owned()
+        }
+        TunUnavailableReason::ServiceNeedsRepair => {
+            rust_i18n::t!("errors.tun.service_needs_repair").into_owned()
+        }
+    }
+}
+
+/// Formats a typed [`ServiceDriftReason`] into actionable repair guidance in the active UI locale.
+#[must_use]
+pub fn localize_service_drift_reason(reason: ServiceDriftReason) -> String {
+    match reason {
+        ServiceDriftReason::VersionMismatch => {
+            rust_i18n::t!("settings.service.repair_reason_version").into_owned()
+        }
+        ServiceDriftReason::BinaryOutsideTrustedDirs => {
+            rust_i18n::t!("settings.service.drift_binary_outside_trusted_dirs").into_owned()
+        }
+        ServiceDriftReason::UnpinnedUserWritableBinary => {
+            rust_i18n::t!("settings.service.drift_unpinned_user_writable_binary").into_owned()
+        }
+        ServiceDriftReason::KernelDigestChanged => {
+            rust_i18n::t!("settings.service.drift_kernel_digest_changed").into_owned()
+        }
+        ServiceDriftReason::OwnerSidMismatch => {
+            rust_i18n::t!("settings.service.repair_reason_auth").into_owned()
         }
     }
 }
@@ -257,7 +288,10 @@ pub fn localize_runtime_fault(fault: &RuntimeFault) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     match &fault.code {
-        RuntimeFaultCode::ServiceNeedsRepair { kind } => {
+        RuntimeFaultCode::ServiceNeedsRepair { kind, drift_reason } => {
+            if let Some(reason) = drift_reason {
+                return localize_service_drift_reason(*reason);
+            }
             if *kind == ServiceErrorKind::Unauthorized {
                 return rust_i18n::t!("settings.service.repair_reason_auth").into_owned();
             }
@@ -332,6 +366,9 @@ pub fn localize_recovery_action(action: RecoveryAction) -> String {
     match action {
         RecoveryAction::RepairService => {
             rust_i18n::t!("shell.runtime_alert.repair_service").into_owned()
+        }
+        RecoveryAction::SwitchToDirectMode => {
+            rust_i18n::t!("shell.runtime_alert.switch_to_direct_mode").into_owned()
         }
         RecoveryAction::RestartKernel => {
             rust_i18n::t!("shell.runtime_alert.restart_kernel").into_owned()
@@ -555,7 +592,53 @@ mod tests {
             localize_recovery_action(RecoveryAction::OpenProfiles),
             "Open Profiles"
         );
+        assert_eq!(
+            localize_recovery_action(RecoveryAction::SwitchToDirectMode),
+            "Switch to Direct Mode"
+        );
+        assert!(
+            localize_tun_unavailable(TunUnavailableReason::ServiceNotInstalled)
+                .contains("Verve Privileged Service")
+        );
+        assert!(
+            localize_tun_unavailable(TunUnavailableReason::ServiceNeedsRepair).contains("repair")
+        );
+        for reason in [
+            ServiceDriftReason::VersionMismatch,
+            ServiceDriftReason::BinaryOutsideTrustedDirs,
+            ServiceDriftReason::UnpinnedUserWritableBinary,
+            ServiceDriftReason::KernelDigestChanged,
+            ServiceDriftReason::OwnerSidMismatch,
+        ] {
+            let fault = RuntimeFault::service_needs_repair_with_drift(
+                ServiceErrorKind::UntrustedBinary,
+                Some(reason),
+                None,
+            );
+            let msg = localize_runtime_fault(&fault);
+            assert!(
+                !msg.is_empty() && !msg.contains("%{"),
+                "missing en-US copy for {reason:?}: {msg}"
+            );
+        }
 
         apply_locale("zh-CN");
+        assert_eq!(
+            localize_recovery_action(RecoveryAction::SwitchToDirectMode),
+            "切换为直连模式"
+        );
+        for reason in [
+            ServiceDriftReason::VersionMismatch,
+            ServiceDriftReason::BinaryOutsideTrustedDirs,
+            ServiceDriftReason::UnpinnedUserWritableBinary,
+            ServiceDriftReason::KernelDigestChanged,
+            ServiceDriftReason::OwnerSidMismatch,
+        ] {
+            let msg = localize_service_drift_reason(reason);
+            assert!(
+                !msg.is_empty() && !msg.contains("%{"),
+                "missing zh-CN copy for {reason:?}: {msg}"
+            );
+        }
     }
 }

@@ -19,6 +19,12 @@ pub const MAX_KV_META_VALUE_BYTES: usize = 4096;
 /// `kv_meta` key prefix for per-profile subscription HTTP cache metadata (`sub_http:<profile_id>`).
 pub const KV_META_SUB_HTTP_PREFIX: &str = "sub_http:";
 
+/// `kv_meta` key storing the advisory privileged-service installation receipt (`service:receipt`).
+///
+/// Used solely by `verve-core` for UI/diagnostic drift classification (`ServiceDriftReason`);
+/// `verve-service` never reads or trusts this entry.
+pub const KV_META_SERVICE_RECEIPT_KEY: &str = "service:receipt";
+
 const ADDITIVE_TABLES_DDL: &str = "CREATE TABLE IF NOT EXISTS kv_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,

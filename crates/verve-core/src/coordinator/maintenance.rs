@@ -487,6 +487,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let probe = probe_service_status_detailed(
                 self.config.service_ipc_client.clone(),
                 self.resolve_kernel_binary(),
+                self.load_service_receipt(),
             )
             .await;
             self.snapshots.publish_runtime(|runtime| {
@@ -671,9 +672,22 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 settings.syncable = self.syncable.clone();
             }
         });
-        if disabled_unprivileged_tun {
+        if disabled_unprivileged_tun || !enabled {
             self.snapshots.publish_runtime(|runtime| {
-                runtime.tun_enabled = false;
+                if disabled_unprivileged_tun {
+                    runtime.tun_enabled = false;
+                }
+                if !enabled
+                    && matches!(
+                        runtime.kernel_fault.as_ref().map(|f| &f.code),
+                        Some(
+                            crate::snapshot::RuntimeFaultCode::ServiceUnavailable { .. }
+                                | crate::snapshot::RuntimeFaultCode::ServiceNeedsRepair { .. }
+                        )
+                    )
+                {
+                    runtime.clear_kernel_fault();
+                }
             });
         }
 

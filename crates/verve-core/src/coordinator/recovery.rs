@@ -67,6 +67,8 @@ pub(crate) struct ServiceMaintenance {
     /// Whether the kernel should also be started once maintenance succeeds (for example after
     /// repairing/installing an unavailable service that blocked the initial boot start).
     pub(super) start_on_success: bool,
+    /// Whether to atomically promote Service Mode and enable TUN once service install/repair succeeds.
+    pub(super) enable_tun_on_success: bool,
 }
 
 /// A user-initiated kernel start that waits for the first-start geo database download.
@@ -227,11 +229,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         &mut self,
         resume_kernel: bool,
         start_on_success: bool,
+        enable_tun_on_success: bool,
     ) {
         self.cancel_boot_service_retry(true);
         tracing::info!(
             resume_kernel,
             start_on_success,
+            enable_tun_on_success,
             "privileged service maintenance started"
         );
         let prev = self.service_maintenance;
@@ -239,30 +243,54 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             resume_kernel || prev.is_some_and(|maintenance| maintenance.resume_kernel);
         let start_on_success =
             start_on_success || prev.is_some_and(|maintenance| maintenance.start_on_success);
+        let enable_tun_on_success = enable_tun_on_success
+            || prev.is_some_and(|maintenance| maintenance.enable_tun_on_success);
         self.service_maintenance = Some(ServiceMaintenance {
             resume_kernel,
             start_on_success,
+            enable_tun_on_success,
         });
     }
 
     /// Ends privileged service maintenance and brings the kernel back if it was running before,
-    /// or starts it when `start_on_success` was armed and the service is now healthy.
-    pub(super) async fn finish_service_maintenance(&mut self, service_healthy: bool) {
+    /// starts it when `start_on_success` was armed and the service is now healthy, or atomically
+    /// promotes Service Mode and enables TUN when `enable_tun_on_success` was armed.
+    pub(super) async fn finish_service_maintenance(
+        &mut self,
+        service_healthy: bool,
+    ) -> Result<(), CoreError> {
         let Some(maintenance) = self.service_maintenance.take() else {
-            return;
+            return Ok(());
         };
         self.watchdog_consecutive_ipc_failures = 0;
-        let should_start =
-            maintenance.resume_kernel || (maintenance.start_on_success && service_healthy);
+
+        if maintenance.enable_tun_on_success
+            && service_healthy
+            && let Err(err) = self.handle_set_tun_enabled(true).await
+        {
+            tracing::warn!(
+                error = %err,
+                "enabling TUN after privileged service install/repair failed"
+            );
+            self.snapshots.publish_runtime(|r| r.set_core_error(&err));
+            return Err(err);
+        }
+
+        let should_start = maintenance.resume_kernel
+            || (service_healthy
+                && (maintenance.start_on_success
+                    || (maintenance.enable_tun_on_success
+                        && self.syncable.active_profile_id.is_some())));
         tracing::info!(
             resume_kernel = maintenance.resume_kernel,
             start_on_success = maintenance.start_on_success,
+            enable_tun_on_success = maintenance.enable_tun_on_success,
             service_healthy,
             should_start,
             "privileged service maintenance finished"
         );
         if !should_start {
-            return;
+            return Ok(());
         }
 
         let _ = self.supervisor.refresh_running().await;
@@ -270,8 +298,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             && self.supervisor.is_running()
             && self.kernel.fetch_version().await.is_ok()
         {
-            // The kernel survived maintenance (for example the service was not restarted).
-            return;
+            // The kernel survived maintenance (or was already started by `handle_set_tun_enabled`).
+            return Ok(());
         }
 
         // The kernel went down with the old service process: publish it as stopped (without a
@@ -293,6 +321,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         match self.handle_start_kernel().await {
             Ok(pid) => {
                 tracing::info!(pid, "kernel restarted after privileged service maintenance");
+                Ok(())
             }
             Err(err) => {
                 tracing::warn!(error = %err, "kernel restart after service maintenance failed");
@@ -307,6 +336,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .publish_runtime(|runtime| runtime.set_core_error(&err));
                 } else {
                     self.schedule_crash_restart(reason);
+                }
+                if maintenance.enable_tun_on_success {
+                    Err(err)
+                } else {
+                    Ok(())
                 }
             }
         }

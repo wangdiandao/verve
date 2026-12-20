@@ -88,6 +88,11 @@ pub struct CoordinatorConfig {
     /// `initial_bootstrap_settled` to avoid login I/O storms, and transient offline boot failures
     /// arm a one-shot retry on the first `OsEvent::NetworkChanged`.
     pub launched_at_login: bool,
+    /// Whether this process is running in portable mode (`.portable` marker next to executable).
+    ///
+    /// Defaults to `false` in [`CoordinatorConfig::default`] for deterministic headless tests and
+    /// to [`verve_config::is_portable_install()`] in [`MihomoCoordinatorBuilder`].
+    pub portable_mode: bool,
     /// Whether to precheck TCP bindability of `mixed_port` before starting the kernel or
     /// changing `mixed_port`.
     ///
@@ -173,6 +178,12 @@ impl CoordinatorConfig {
         self
     }
 
+    /// Marks whether this process is running in portable mode (`.portable` next to exe).
+    pub fn with_portable_mode(mut self, enabled: bool) -> Self {
+        self.portable_mode = enabled;
+        self
+    }
+
     /// Enables or disables `mixed_port` TCP bindability prechecks before kernel start/port change.
     pub fn with_port_precheck(mut self, enabled: bool) -> Self {
         self.precheck_mixed_port = enabled;
@@ -205,6 +216,7 @@ impl fmt::Debug for CoordinatorConfig {
                 &self.auto_check_updates_on_boot,
             )
             .field("launched_at_login", &self.launched_at_login)
+            .field("portable_mode", &self.portable_mode)
             .field("precheck_mixed_port", &self.precheck_mixed_port)
             .field("kernel_watchdog_interval", &self.kernel_watchdog_interval)
             .field(
@@ -288,6 +300,7 @@ impl Default for CoordinatorConfig {
             auto_start_on_boot: false,
             auto_check_updates_on_boot: false,
             launched_at_login: false,
+            portable_mode: false,
             precheck_mixed_port: false,
             kernel_watchdog_interval: DEFAULT_KERNEL_WATCHDOG_INTERVAL,
             sysproxy_guard_interval_override: None,
@@ -762,6 +775,7 @@ impl MihomoCoordinatorBuilder {
             auto_start_on_boot: self.auto_start_on_boot,
             auto_check_updates_on_boot: self.auto_check_updates_on_boot,
             launched_at_login: self.launched_at_login,
+            portable_mode: verve_config::is_portable_install(),
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
@@ -857,6 +871,7 @@ impl MihomoCoordinatorBuilder {
             auto_start_on_boot: self.auto_start_on_boot,
             auto_check_updates_on_boot: self.auto_check_updates_on_boot,
             launched_at_login: self.launched_at_login,
+            portable_mode: verve_config::is_portable_install(),
             precheck_mixed_port: self.precheck_mixed_port,
             kernel_watchdog_interval: self.kernel_watchdog_interval,
             sysproxy_guard_interval_override: None,
