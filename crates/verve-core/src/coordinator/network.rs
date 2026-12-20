@@ -208,7 +208,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 send_reply("update_dns_settings", reply, res);
             }
             KernelCommand::UpdateGeoData { reply } => {
-                self.spawn_update_geodata(reply);
+                self.spawn_unified_geo_update(false, reply);
+            }
+            KernelCommand::SetGeoAutoUpdateIntervalDays { days, reply } => {
+                let res = self.handle_set_geo_auto_update_interval_days(days);
+                send_reply("set_geo_auto_update_interval_days", reply, res);
             }
             KernelCommand::QueryDns {
                 name,
@@ -1425,20 +1429,23 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         Ok(())
     }
 
-    pub(super) fn spawn_update_geodata(
-        &self,
-        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
-    ) {
-        let kernel = Arc::clone(&self.kernel);
-        let cancel = self.shutdown_token.child_token();
-        tokio::spawn(async move {
-            let res = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                res = kernel.update_geodata() => res.map_err(CoreError::from),
-            };
-            send_reply("update_geodata", reply, res);
+    pub(super) fn handle_set_geo_auto_update_interval_days(
+        &mut self,
+        days: u32,
+    ) -> Result<(), CoreError> {
+        let normalized = verve_config::normalize_geo_auto_update_interval_days(days)?;
+        if self.syncable.geo_auto_update_interval_days == normalized {
+            return Ok(());
+        }
+        let mut candidate = self.syncable.clone();
+        candidate.geo_auto_update_interval_days = normalized;
+        candidate.normalize_and_validate()?;
+        self.syncable = candidate;
+        self.config_manager.save_syncable(&self.syncable)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.syncable = self.syncable.clone();
         });
+        Ok(())
     }
 
     pub(super) fn handle_query_dns(

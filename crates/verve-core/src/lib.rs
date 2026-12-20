@@ -43,10 +43,13 @@ pub use exit_ip::{
     StaticExitIpLookup, parse_exit_ip_json,
 };
 pub use geo::{
-    ALL_GEO_FILES, BUNDLED_GEO_DATA_DIR_NAME, DEFAULT_GEO_DATA_SOURCES, GEO_ASN_MMDB,
-    GEO_COUNTRY_MMDB, GEO_GEOIP_DAT, GEO_GEOSITE_DAT, GeoDataDownloader, GeoDataState, GeoFile,
-    MAX_GEO_FILE_BYTES, all_geo_files_present, default_bundled_geo_data_dir, geo_file_present,
-    missing_geo_files, parse_sha256sum, required_geo_files, seed_missing_geo_files,
+    ALL_GEO_FILES, BUNDLED_GEO_DATA_DIR_NAME, CustomGeoxUrls, DEFAULT_GEO_DATA_SOURCES,
+    GEO_ASN_MMDB, GEO_COUNTRY_MMDB, GEO_GEOIP_DAT, GEO_GEOSITE_DAT, GeoDataDownloader,
+    GeoDataState, GeoDataUpdateSummary, GeoFile, GeoWriteOutcome, MAX_GEO_FILE_BYTES,
+    all_geo_files_present, apply_pending_geo_updates, count_pending_geo_files,
+    default_bundled_geo_data_dir, detect_custom_geox_urls, geo_file_present,
+    is_file_locked_io_error, missing_geo_files, parse_sha256sum, pending_geo_path,
+    required_geo_files, seed_missing_geo_files, select_geo_update_files, write_geo_file_or_pending,
 };
 pub use service_ipc::{
     DEFAULT_IPC_CONNECT_TIMEOUT, DEFAULT_IPC_FAST_READ_TIMEOUT, DEFAULT_IPC_MUTATION_READ_TIMEOUT,

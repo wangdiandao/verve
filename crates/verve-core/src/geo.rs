@@ -21,9 +21,10 @@ use serde_yaml_ng::Value;
 use sha2::{Digest, Sha256};
 use verve_config::atomic_write_bytes;
 
+use crate::direct_bypass::DirectBypass;
 use crate::error::CoreError;
 use crate::http::{
-    OutboundHttpOptions, build_outbound_client, format_reqwest_error, is_loopback_url,
+    OutboundRoute, build_outbound_routes, format_reqwest_error, is_loopback_url, send_get_on_route,
 };
 use crate::subscription::ProxyCredentials;
 
@@ -133,11 +134,263 @@ pub enum GeoDataState {
         /// Declared size of the current file, when the server sent one.
         total_bytes: Option<u64>,
     },
+    /// Updates were downloaded and staged as `<name>.pending` because the live database file was
+    /// locked by a running kernel (for example Windows `mmap`); they apply automatically before
+    /// the next kernel start/restart.
+    PendingRestart {
+        /// Number of geo databases waiting to replace locked live files.
+        pending_count: u32,
+    },
     /// The last download failed; the kernel start was still attempted.
     Failed {
         /// Human-readable failure summary.
         message: String,
     },
+}
+
+/// Summary of a completed unified GeoData update batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeoDataUpdateSummary {
+    /// Number of geo files downloaded and written immediately.
+    pub updated: usize,
+    /// Number of geo files skipped because their local SHA-256 already matched upstream.
+    pub skipped_up_to_date: usize,
+    /// Number of geo files staged as `.pending` because the live file was locked by Mihomo.
+    pub staged_pending: usize,
+    /// `true` when at least one target file was fetched from a custom `geox-url`.
+    pub used_custom_geox_url: bool,
+}
+
+/// Internal batch outcome preserving whether a custom `geox-url` failed so the coordinator can
+/// optionally fall back to a running kernel's `POST /configs/geo`.
+#[derive(Debug, Clone)]
+pub(crate) struct GeoUpdateBatchOutcome {
+    pub(crate) summary: GeoDataUpdateSummary,
+    pub(crate) errors: Vec<String>,
+    pub(crate) custom_geox_failed: bool,
+}
+
+/// Custom (non-default `meta-rules-dat`) `geox-url` overrides parsed from a compiled Mihomo YAML.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomGeoxUrls {
+    /// Custom URL for `Country.mmdb` (`geox-url.mmdb`).
+    pub mmdb: Option<String>,
+    /// Custom URL for `GeoIP.dat` (`geox-url.geoip`).
+    pub geoip: Option<String>,
+    /// Custom URL for `GeoSite.dat` (`geox-url.geosite`).
+    pub geosite: Option<String>,
+    /// Custom URL for `ASN.mmdb` (`geox-url.asn`).
+    pub asn: Option<String>,
+}
+
+impl CustomGeoxUrls {
+    /// Returns `true` when no custom `geox-url` override was detected.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.mmdb.is_none() && self.geoip.is_none() && self.geosite.is_none() && self.asn.is_none()
+    }
+
+    /// Returns the custom URL configured for `file`, if any.
+    #[must_use]
+    pub fn custom_url_for(&self, file: &GeoFile) -> Option<&str> {
+        match file.name {
+            "Country.mmdb" => self.mmdb.as_deref(),
+            "GeoIP.dat" => self.geoip.as_deref(),
+            "GeoSite.dat" => self.geosite.as_deref(),
+            "ASN.mmdb" => self.asn.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Detects non-default `geox-url.{mmdb,geoip,geosite,asn}` entries in `compiled_yaml`.
+///
+/// URLs pointing at MetaCubeX's default `meta-rules-dat` GitHub or jsDelivr mirrors are treated
+/// as default (returning `None`) so they use Verve's dual-source checksum-verified downloader.
+#[must_use]
+pub fn detect_custom_geox_urls(compiled_yaml: &str) -> CustomGeoxUrls {
+    let Ok(root) = serde_yaml_ng::from_str::<Value>(compiled_yaml) else {
+        return CustomGeoxUrls::default();
+    };
+    let Some(geox) = root.get("geox-url").and_then(Value::as_mapping) else {
+        return CustomGeoxUrls::default();
+    };
+    let pick = |key: &str| -> Option<String> {
+        let raw = geox.get(Value::String(key.to_owned()))?.as_str()?.trim();
+        if raw.is_empty() || !(raw.starts_with("http://") || raw.starts_with("https://")) {
+            return None;
+        }
+        if is_default_meta_rules_dat_url(raw) {
+            return None;
+        }
+        Some(raw.to_owned())
+    };
+    CustomGeoxUrls {
+        mmdb: pick("mmdb"),
+        geoip: pick("geoip"),
+        geosite: pick("geosite"),
+        asn: pick("asn"),
+    }
+}
+
+fn is_default_meta_rules_dat_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("github.com/metacubex/meta-rules-dat")
+        || lower.contains("jsdelivr.net/gh/metacubex/meta-rules-dat")
+}
+
+/// Selects the target [`GeoFile`]s to refresh during a unified update: the union of databases
+/// required by `compiled_yaml` (when present) and databases already existing in `runtime_dir`
+/// (falling back to [`ALL_GEO_FILES`] when both are empty).
+#[must_use]
+pub fn select_geo_update_files(runtime_dir: &Path, compiled_yaml: Option<&str>) -> Vec<GeoFile> {
+    let required = compiled_yaml.map(required_geo_files).unwrap_or_default();
+    let selected: Vec<GeoFile> = ALL_GEO_FILES
+        .iter()
+        .copied()
+        .filter(|file| required.contains(file) || geo_file_present(runtime_dir, file))
+        .collect();
+    if selected.is_empty() {
+        ALL_GEO_FILES.to_vec()
+    } else {
+        selected
+    }
+}
+
+/// Returns the staging path (`<dir>/<file.name>.pending`) used when a live geo file is locked.
+#[must_use]
+pub fn pending_geo_path(dir: &Path, file: &GeoFile) -> PathBuf {
+    dir.join(format!("{}.pending", file.name))
+}
+
+/// Counts valid `.pending` geo database updates currently staged in `dir`.
+#[must_use]
+pub fn count_pending_geo_files(dir: &Path) -> usize {
+    ALL_GEO_FILES
+        .iter()
+        .filter(|file| {
+            std::fs::metadata(pending_geo_path(dir, file))
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
+        .count()
+}
+
+/// Returns `true` when `err` indicates an OS file-locking conflict (such as a Windows `mmap`
+/// sharing/lock violation while Mihomo holds a `.mmdb`/`.dat` open).
+#[must_use]
+pub fn is_file_locked_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33),
+        // ERROR_USER_MAPPED_FILE (1224).
+        if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 1224)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Result of writing a verified geo database into the kernel runtime directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeoWriteOutcome {
+    /// Atomically replaced the live database file.
+    Written,
+    /// Live database file was locked; staged to `<name>.pending` for application on next restart.
+    StagedPending,
+}
+
+/// Writes `bytes` to `<dir>/<file.name>`, staging to `<dir>/<file.name>.pending` if an OS file
+/// lock prevents replacing the live file.
+pub fn write_geo_file_or_pending(
+    dir: &Path,
+    file: &GeoFile,
+    bytes: &[u8],
+) -> Result<GeoWriteOutcome, CoreError> {
+    let target = dir.join(file.name);
+    let pending = pending_geo_path(dir, file);
+    match atomic_write_bytes(&target, bytes) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&pending);
+            Ok(GeoWriteOutcome::Written)
+        }
+        Err(verve_config::ConfigError::Persist { source, .. })
+            if is_file_locked_io_error(&source) =>
+        {
+            tracing::info!(
+                file = file.name,
+                error = %source,
+                "live geo database is locked; staging update to .pending"
+            );
+            atomic_write_bytes(&pending, bytes)?;
+            Ok(GeoWriteOutcome::StagedPending)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Applies any validated `<name>.pending` geo database updates staged in `dir` before starting or
+/// restarting the kernel. Returns the number of files successfully applied.
+pub fn apply_pending_geo_updates(dir: &Path) -> usize {
+    let mut applied = 0;
+    for file in &ALL_GEO_FILES {
+        let pending = pending_geo_path(dir, file);
+        let Ok(meta) = std::fs::metadata(&pending) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_GEO_FILE_BYTES {
+            tracing::warn!(
+                file = file.name,
+                path = %pending.display(),
+                "discarding out-of-bounds pending geo database"
+            );
+            let _ = std::fs::remove_file(&pending);
+            continue;
+        }
+        let Ok(data) = std::fs::read(&pending) else {
+            continue;
+        };
+        if let Err(err) = check_format(file, &data) {
+            tracing::warn!(
+                file = file.name,
+                error = %err,
+                "discarding corrupt pending geo database"
+            );
+            let _ = std::fs::remove_file(&pending);
+            continue;
+        }
+        let target = dir.join(file.name);
+        match atomic_write_bytes(&target, &data) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&pending);
+                tracing::info!(
+                    file = file.name,
+                    "applied staged .pending geo database update"
+                );
+                applied += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    file = file.name,
+                    error = %err,
+                    "failed to apply staged .pending geo database update"
+                );
+            }
+        }
+    }
+    applied
+}
+
+fn local_geo_file_sha256(dir: &Path, file: &GeoFile) -> Option<String> {
+    let path = find_geo_file_in_dir(dir, file)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_GEO_FILE_BYTES {
+        return None;
+    }
+    let data = std::fs::read(&path).ok()?;
+    Some(hex_digest(&data))
 }
 
 impl GeoDataState {
@@ -474,15 +727,13 @@ pub fn seed_missing_geo_files(bundled_dir: &Path, runtime_dir: &Path, files: &[G
     seeded
 }
 
-/// Bounded, checksum-verified downloader for `meta-rules-dat` geo databases.
+/// Bounded, checksum-verified downloader for `meta-rules-dat` and custom `geox-url` geo databases.
 ///
-/// Keeps a reusable `.no_proxy()` direct client and builds fresh kernel-proxy / OS-proxy clients
-/// per download batch so dynamic OS proxy changes are always respected instead of freezing
-/// whatever proxy existed at boot time.
+/// Routes requests through `KernelProxy -> OsProxy -> Direct(DirectBypass) -> Direct` using
+/// the shared outbound HTTP route fallback helper so dynamic OS proxy changes and TUN
+/// physical-interface bypass are always respected.
 #[derive(Debug, Clone)]
 pub struct GeoDataDownloader {
-    direct_client: reqwest::Client,
-    loopback_only: bool,
     sources: Vec<String>,
 }
 
@@ -491,26 +742,21 @@ enum GeoFetchError {
     Fatal(String),
 }
 
+enum GeoFetchOutcome {
+    Downloaded(Vec<u8>),
+    SkippedUpToDate,
+}
+
+const GEO_USER_AGENT: &str = concat!("verve/", env!("CARGO_PKG_VERSION"));
+
 impl GeoDataDownloader {
     /// Creates a downloader trying `sources` (release base URLs) in order.
     ///
     /// Loopback-only source lists (local mirrors and tests) bypass any configured HTTP proxy.
-    /// Remote sources try any supplied running kernel proxy first (via
-    /// [`Self::download_missing_with_proxy`]), then the live OS system proxy, and finally an
-    /// explicit direct (`.no_proxy()`) fallback.
+    /// Remote sources try any supplied running kernel proxy first, then the live OS system proxy,
+    /// then TUN-aware [`DirectBypass`], and finally an explicit direct (`.no_proxy()`) fallback.
     pub fn new(sources: Vec<String>) -> Result<Self, CoreError> {
-        let loopback_only = !sources.is_empty() && sources.iter().all(|s| is_loopback_url(s));
-        let direct_client = build_outbound_client(
-            OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(CONNECT_TIMEOUT)
-                .no_proxy(true),
-        )
-        .map_err(|err| CoreError::GeoData(format!("failed to build direct HTTP client: {err}")))?;
-        Ok(Self {
-            direct_client,
-            loopback_only,
-            sources,
-        })
+        Ok(Self { sources })
     }
 
     /// Downloads every file in `files` into `dir`, reporting progress through `on_progress`.
@@ -523,7 +769,7 @@ impl GeoDataDownloader {
         files: &[GeoFile],
         on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
     ) -> Result<usize, CoreError> {
-        self.download_missing_with_proxy(dir, files, None, on_progress)
+        self.download_missing_with_options(dir, files, None, None, on_progress)
             .await
     }
 
@@ -537,76 +783,253 @@ impl GeoDataDownloader {
         kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
         on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
     ) -> Result<usize, CoreError> {
-        if self.sources.is_empty() {
+        self.download_missing_with_options(dir, files, kernel_proxy, None, on_progress)
+            .await
+    }
+
+    /// Like [`Self::download_missing_with_proxy`], additionally applying `direct_bypass` when TUN
+    /// is active so direct fallback traffic leaves through the physical interface.
+    pub async fn download_missing_with_options(
+        &self,
+        dir: &Path,
+        files: &[GeoFile],
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        direct_bypass: Option<&DirectBypass>,
+        on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
+    ) -> Result<usize, CoreError> {
+        let batch = self
+            .update_geo_files_inner(
+                dir,
+                files,
+                &CustomGeoxUrls::default(),
+                false,
+                kernel_proxy,
+                direct_bypass,
+                on_progress,
+            )
+            .await?;
+        if batch.errors.is_empty() {
+            Ok(batch.summary.updated + batch.summary.staged_pending)
+        } else {
+            Err(CoreError::GeoData(batch.errors.join(" | ")))
+        }
+    }
+
+    /// Updates `files` inside `dir` with SHA-256 incremental skip (for default dual-source files),
+    /// custom `geox-url` coordination, `DirectBypass` routing, and `.pending` fallback on file lock.
+    pub async fn update_geo_files(
+        &self,
+        dir: &Path,
+        files: &[GeoFile],
+        custom_geox: &CustomGeoxUrls,
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        direct_bypass: Option<&DirectBypass>,
+        on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
+    ) -> Result<GeoDataUpdateSummary, CoreError> {
+        let batch = self
+            .update_geo_files_inner(
+                dir,
+                files,
+                custom_geox,
+                true,
+                kernel_proxy,
+                direct_bypass,
+                on_progress,
+            )
+            .await?;
+        if batch.errors.is_empty() {
+            Ok(batch.summary)
+        } else {
+            Err(CoreError::GeoData(batch.errors.join(" | ")))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_geo_files_inner(
+        &self,
+        dir: &Path,
+        files: &[GeoFile],
+        custom_geox: &CustomGeoxUrls,
+        incremental_sha_skip: bool,
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        direct_bypass: Option<&DirectBypass>,
+        on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
+    ) -> Result<GeoUpdateBatchOutcome, CoreError> {
+        let needs_default_sources = files
+            .iter()
+            .any(|file| custom_geox.custom_url_for(file).is_none());
+        if needs_default_sources && self.sources.is_empty() {
             return Err(CoreError::GeoData(
                 "no geo data download source configured".into(),
             ));
         }
-        let kernel_client = kernel_proxy.and_then(|(proxy_url, auth)| {
-            build_outbound_client(
-                OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .proxy_url(proxy_url)
-                    .proxy_auth(auth),
-            )
-            .ok()
-        });
-        let os_proxy_client = (!self.loopback_only)
-            .then(|| {
-                build_outbound_client(
-                    OutboundHttpOptions::new(concat!("verve/", env!("CARGO_PKG_VERSION")))
-                        .connect_timeout(CONNECT_TIMEOUT)
-                        .no_proxy(false),
-                )
-                .ok()
-            })
-            .flatten();
+
         let count = u32::try_from(files.len()).unwrap_or(u32::MAX);
-        let mut written = 0;
+        let mut summary = GeoDataUpdateSummary::default();
         let mut errors = Vec::new();
+        let mut custom_geox_failed = false;
+
         for (index, file) in files.iter().enumerate() {
             let index = u32::try_from(index).unwrap_or(u32::MAX);
-            let mut file_errors = Vec::new();
-            let mut data = None;
-            for source in &self.sources {
-                match self
-                    .fetch_verified_across_routes(
-                        source,
-                        file,
-                        index,
-                        count,
-                        kernel_client.as_ref(),
-                        os_proxy_client.as_ref(),
-                        on_progress,
-                    )
+            let local_sha = if incremental_sha_skip {
+                let dir_owned = dir.to_path_buf();
+                let file_copy = *file;
+                tokio::task::spawn_blocking(move || local_geo_file_sha256(&dir_owned, &file_copy))
                     .await
-                {
-                    Ok(bytes) => {
-                        data = Some(bytes);
-                        break;
-                    }
-                    Err(err) => {
-                        tracing::warn!(file = file.name, source, error = %err, "geo data download attempt failed");
-                        file_errors.push(err);
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+
+            let fetch_res = if let Some(custom_url) = custom_geox.custom_url_for(file) {
+                summary.used_custom_geox_url = true;
+                self.fetch_custom_across_routes(
+                    custom_url,
+                    file,
+                    local_sha.as_deref(),
+                    index,
+                    count,
+                    kernel_proxy,
+                    direct_bypass,
+                    on_progress,
+                )
+                .await
+                .inspect_err(|_| {
+                    custom_geox_failed = true;
+                })
+            } else {
+                let mut file_errors = Vec::new();
+                let mut outcome = None;
+                for source in &self.sources {
+                    match self
+                        .fetch_verified_across_routes(
+                            source,
+                            file,
+                            local_sha.as_deref(),
+                            index,
+                            count,
+                            kernel_proxy,
+                            direct_bypass,
+                            on_progress,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            outcome = Some(res);
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                file = file.name,
+                                source,
+                                error = %err,
+                                "geo data download attempt failed"
+                            );
+                            file_errors.push(err);
+                        }
                     }
                 }
-            }
-            let Some(bytes) = data else {
-                errors.push(format!("{}: {}", file.name, file_errors.join("; ")));
-                continue;
+                outcome.ok_or_else(|| file_errors.join("; "))
             };
-            let target = dir.join(file.name);
-            match tokio::task::spawn_blocking(move || atomic_write_bytes(&target, &bytes)).await {
-                Ok(Ok(())) => written += 1,
-                Ok(Err(err)) => errors.push(format!("{}: {err}", file.name)),
-                Err(err) => errors.push(format!("{}: write task failed: {err}", file.name)),
+
+            match fetch_res {
+                Ok(GeoFetchOutcome::SkippedUpToDate) => {
+                    tracing::debug!(file = file.name, "geo database already up to date; skipped");
+                    summary.skipped_up_to_date += 1;
+                }
+                Ok(GeoFetchOutcome::Downloaded(bytes)) => {
+                    let dir_owned = dir.to_path_buf();
+                    let file_copy = *file;
+                    match tokio::task::spawn_blocking(move || {
+                        write_geo_file_or_pending(&dir_owned, &file_copy, &bytes)
+                    })
+                    .await
+                    {
+                        Ok(Ok(GeoWriteOutcome::Written)) => summary.updated += 1,
+                        Ok(Ok(GeoWriteOutcome::StagedPending)) => summary.staged_pending += 1,
+                        Ok(Err(err)) => errors.push(format!("{}: {err}", file.name)),
+                        Err(err) => {
+                            errors.push(format!("{}: write task failed: {err}", file.name));
+                        }
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {err}", file.name));
+                }
             }
         }
-        if errors.is_empty() {
-            Ok(written)
-        } else {
-            Err(CoreError::GeoData(errors.join(" | ")))
+
+        Ok(GeoUpdateBatchOutcome {
+            summary,
+            errors,
+            custom_geox_failed,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_custom_across_routes(
+        &self,
+        url: &str,
+        file: &GeoFile,
+        local_sha: Option<&str>,
+        index: u32,
+        count: u32,
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        direct_bypass: Option<&DirectBypass>,
+        on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
+    ) -> Result<GeoFetchOutcome, String> {
+        let routes = build_outbound_routes(url, kernel_proxy, direct_bypass, true);
+        let mut last_err = None;
+        for route in &routes {
+            match self
+                .fetch_custom_on_route(route, url, file, local_sha, index, count, on_progress)
+                .await
+            {
+                Ok(outcome) => return Ok(outcome),
+                Err(GeoFetchError::Fatal(msg)) => return Err(msg),
+                Err(GeoFetchError::Transport(msg)) => last_err = Some(msg),
+            }
         }
+        Err(last_err.unwrap_or_else(|| format!("failed to fetch {} from {url}", file.name)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_custom_on_route(
+        &self,
+        route: &OutboundRoute<'_>,
+        url: &str,
+        file: &GeoFile,
+        local_sha: Option<&str>,
+        index: u32,
+        count: u32,
+        on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
+    ) -> Result<GeoFetchOutcome, GeoFetchError> {
+        let progress = |received_bytes: u64, total_bytes: Option<u64>| GeoDataState::Downloading {
+            file: file.name.to_owned(),
+            index,
+            count,
+            received_bytes,
+            total_bytes,
+        };
+        on_progress(progress(0, None));
+        let mut last_sent = 0_u64;
+        let mut report = |received: u64, total: Option<u64>| {
+            if received >= last_sent + PROGRESS_STEP_BYTES || Some(received) == total {
+                last_sent = received;
+                on_progress(progress(received, total));
+            }
+        };
+        let data = self
+            .get_bounded_on_route(route, url, FILE_TIMEOUT, MAX_GEO_FILE_BYTES, &mut report)
+            .await?;
+        check_format(file, &data).map_err(GeoFetchError::Fatal)?;
+        if let Some(existing) = local_sha
+            && hex_digest(&data).eq_ignore_ascii_case(existing)
+        {
+            return Ok(GeoFetchOutcome::SkippedUpToDate);
+        }
+        Ok(GeoFetchOutcome::Downloaded(data))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -614,32 +1037,26 @@ impl GeoDataDownloader {
         &self,
         source: &str,
         file: &GeoFile,
+        local_sha: Option<&str>,
         index: u32,
         count: u32,
-        kernel_client: Option<&reqwest::Client>,
-        os_proxy_client: Option<&reqwest::Client>,
+        kernel_proxy: Option<(&str, Option<&ProxyCredentials>)>,
+        direct_bypass: Option<&DirectBypass>,
         on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
-    ) -> Result<Vec<u8>, String> {
-        let mut clients: Vec<&reqwest::Client> = Vec::with_capacity(3);
-        if is_loopback_url(source) {
-            clients.push(&self.direct_client);
+    ) -> Result<GeoFetchOutcome, String> {
+        let routes = if is_loopback_url(source) {
+            vec![OutboundRoute::Direct]
         } else {
-            if let Some(kc) = kernel_client {
-                clients.push(kc);
-            }
-            if let Some(os) = os_proxy_client {
-                clients.push(os);
-            }
-            clients.push(&self.direct_client);
-        }
+            build_outbound_routes(source, kernel_proxy, direct_bypass, true)
+        };
 
         let mut last_err = None;
-        for client in clients {
+        for route in &routes {
             match self
-                .fetch_verified(client, source, file, index, count, on_progress)
+                .fetch_verified(route, source, file, local_sha, index, count, on_progress)
                 .await
             {
-                Ok(bytes) => return Ok(bytes),
+                Ok(outcome) => return Ok(outcome),
                 Err(GeoFetchError::Fatal(msg)) => return Err(msg),
                 Err(GeoFetchError::Transport(msg)) => {
                     last_err = Some(msg);
@@ -649,20 +1066,22 @@ impl GeoDataDownloader {
         Err(last_err.unwrap_or_else(|| format!("failed to fetch {} from {source}", file.name)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_verified(
         &self,
-        client: &reqwest::Client,
+        route: &OutboundRoute<'_>,
         source: &str,
         file: &GeoFile,
+        local_sha: Option<&str>,
         index: u32,
         count: u32,
         on_progress: &(dyn Fn(GeoDataState) + Send + Sync),
-    ) -> Result<Vec<u8>, GeoFetchError> {
+    ) -> Result<GeoFetchOutcome, GeoFetchError> {
         let base = source.trim_end_matches('/');
         let url = format!("{base}/{}", file.upstream);
         let sum_text = self
-            .get_bounded(
-                client,
+            .get_bounded_on_route(
+                route,
                 &format!("{url}.sha256sum"),
                 SUM_TIMEOUT,
                 MAX_SUM_BYTES,
@@ -676,6 +1095,12 @@ impl GeoDataDownloader {
                     file.upstream
                 ))
             })?;
+
+        if let Some(existing) = local_sha
+            && existing.eq_ignore_ascii_case(&expected)
+        {
+            return Ok(GeoFetchOutcome::SkippedUpToDate);
+        }
 
         let progress = |received_bytes: u64, total_bytes: Option<u64>| GeoDataState::Downloading {
             file: file.name.to_owned(),
@@ -693,7 +1118,7 @@ impl GeoDataDownloader {
             }
         };
         let data = self
-            .get_bounded(client, &url, FILE_TIMEOUT, MAX_GEO_FILE_BYTES, &mut report)
+            .get_bounded_on_route(route, &url, FILE_TIMEOUT, MAX_GEO_FILE_BYTES, &mut report)
             .await?;
 
         let actual = hex_digest(&data);
@@ -704,25 +1129,28 @@ impl GeoDataDownloader {
             )));
         }
         check_format(file, &data).map_err(GeoFetchError::Fatal)?;
-        Ok(data)
+        Ok(GeoFetchOutcome::Downloaded(data))
     }
 
-    /// Streams `url` into memory, enforcing `timeout` and the `max_bytes` cap.
-    async fn get_bounded(
+    /// Streams `url` into memory over `route`, enforcing `timeout` and the `max_bytes` cap.
+    async fn get_bounded_on_route(
         &self,
-        client: &reqwest::Client,
+        route: &OutboundRoute<'_>,
         url: &str,
         timeout: Duration,
         max_bytes: u64,
         on_chunk: &mut (dyn FnMut(u64, Option<u64>) + Send),
     ) -> Result<Vec<u8>, GeoFetchError> {
         let fetch = async {
-            let mut response = client.get(url).send().await.map_err(|err| {
-                GeoFetchError::Transport(format!(
-                    "request to {url} failed: {}",
-                    format_reqwest_error(err)
-                ))
-            })?;
+            let mut response =
+                send_get_on_route(url, GEO_USER_AGENT, None, Some(CONNECT_TIMEOUT), &[], route)
+                    .await
+                    .map_err(|err| {
+                        GeoFetchError::Transport(format!(
+                            "request to {url} failed: {}",
+                            format_reqwest_error(err)
+                        ))
+                    })?;
             if !response.status().is_success() {
                 let status = response.status();
                 let msg = format!("{url} returned HTTP {status}");
@@ -1098,5 +1526,51 @@ rules:
         let files = required_geo_files(nested_and_provider);
         assert!(files.contains(&GEO_COUNTRY_MMDB));
         assert!(files.contains(&GEO_GEOSITE_DAT));
+    }
+
+    #[test]
+    fn detect_custom_geox_urls_ignores_defaults_and_captures_custom_sources() {
+        let default_yaml = "\
+geox-url:
+  mmdb: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb
+  geosite: https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat
+";
+        assert!(detect_custom_geox_urls(default_yaml).is_empty());
+
+        let custom_yaml = "\
+geox-url:
+  geoip: https://mirror.example.com/loyalsoldier/geoip.dat
+  geosite: https://mirror.example.com/loyalsoldier/geosite.dat
+  mmdb: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb
+";
+        let custom = detect_custom_geox_urls(custom_yaml);
+        assert_eq!(custom.mmdb, None);
+        assert_eq!(
+            custom.custom_url_for(&GEO_GEOIP_DAT),
+            Some("https://mirror.example.com/loyalsoldier/geoip.dat")
+        );
+        assert_eq!(
+            custom.custom_url_for(&GEO_GEOSITE_DAT),
+            Some("https://mirror.example.com/loyalsoldier/geosite.dat")
+        );
+    }
+
+    #[test]
+    fn apply_pending_geo_updates_replaces_live_and_discards_corrupt_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_dat = b"\x0A\x04test-new-geosite";
+        std::fs::write(dir.path().join(GEO_GEOSITE_DAT.name), b"\x0A\x03old").unwrap();
+        std::fs::write(pending_geo_path(dir.path(), &GEO_GEOSITE_DAT), valid_dat).unwrap();
+        std::fs::write(pending_geo_path(dir.path(), &GEO_ASN_MMDB), b"not-mmdb").unwrap();
+
+        assert_eq!(count_pending_geo_files(dir.path()), 2);
+        let applied = apply_pending_geo_updates(dir.path());
+        assert_eq!(applied, 1);
+        assert_eq!(count_pending_geo_files(dir.path()), 0);
+        assert_eq!(
+            std::fs::read(dir.path().join(GEO_GEOSITE_DAT.name)).unwrap(),
+            valid_dat
+        );
+        assert!(!pending_geo_path(dir.path(), &GEO_ASN_MMDB).exists());
     }
 }

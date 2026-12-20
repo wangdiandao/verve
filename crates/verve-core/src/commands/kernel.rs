@@ -143,8 +143,15 @@ pub enum KernelCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
-    /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
+    /// Triggers a unified GeoIP/GeoSite/ASN database refresh (works even while stopped).
     UpdateGeoData {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
+    /// Updates `syncable.geo_auto_update_interval_days` (`0` = off, `3`, `7`, `14`, or `30`).
+    SetGeoAutoUpdateIntervalDays {
+        /// Automatic GeoData check interval in days (`0` disables scheduled checks).
+        days: u32,
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
@@ -397,10 +404,21 @@ impl CommandBus {
         .await
     }
 
-    /// Triggers an online GeoIP/GeoSite database refresh inside the running kernel.
+    /// Triggers a unified GeoIP/GeoSite/ASN database refresh (works even while stopped).
     pub async fn update_geodata(&self) -> Result<(), CoreError> {
         self.call(|reply| AppCommand::Kernel(KernelCommand::UpdateGeoData { reply: Some(reply) }))
             .await
+    }
+
+    /// Updates `syncable.geo_auto_update_interval_days` (`0`, `3`, `7`, `14`, or `30`).
+    pub async fn set_geo_auto_update_interval_days(&self, days: u32) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Kernel(KernelCommand::SetGeoAutoUpdateIntervalDays {
+                days,
+                reply: Some(reply),
+            })
+        })
+        .await
     }
 
     /// Resolves `name` for DNS record type `record_type` through the running kernel's DNS resolver.

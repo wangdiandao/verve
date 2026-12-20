@@ -65,6 +65,8 @@ use builder::{
 const AUTO_UPDATE_TICK_SECS: u64 = 60;
 /// Short startup delay before checking due remote profile updates once initial bootstrap settles.
 const INITIAL_PROFILE_AUTO_UPDATE_DELAY: Duration = Duration::from_secs(3);
+/// Short startup delay before checking due GeoData auto-updates once initial bootstrap settles.
+const INITIAL_GEO_AUTO_UPDATE_DELAY: Duration = Duration::from_secs(3);
 /// Safety cap before `initial_bootstrap_settled` force-settles so background checks are never
 /// starved indefinitely if startup stalls.
 const INITIAL_BOOTSTRAP_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -169,6 +171,11 @@ pub(super) enum InternalEvent {
     GeoDataPrepared {
         result: Result<usize, CoreError>,
     },
+    GeoDataUpdated {
+        automatic: bool,
+        result: Result<crate::geo::GeoUpdateBatchOutcome, CoreError>,
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     WebDavBackup {
         automatic: bool,
         outcome: Result<maintenance::WebDavBackupOutcome, CoreError>,
@@ -251,6 +258,8 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) initial_update_check_due: Option<tokio::time::Instant>,
     /// Scheduled instant for the initial due remote profile refresh check after bootstrap settles.
     pub(super) initial_profile_update_due: Option<tokio::time::Instant>,
+    /// Scheduled instant for the initial due GeoData update check after bootstrap settles.
+    pub(super) initial_geo_update_due: Option<tokio::time::Instant>,
     /// Armed when an offline cold boot fails so the first `OsEvent::NetworkChanged` retries once.
     pub(super) pending_network_boot_retry: bool,
     /// Recent times the System Proxy Guard found the OS proxy changed away from Verve.
@@ -444,6 +453,16 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         .into_iter()
                         .find(|s| s.kind == verve_sync::LocalSafetySnapshotKind::PreRestore)
                 });
+        let initial_geo_state = {
+            let pending = crate::geo::count_pending_geo_files(&config_manager.runtime_dir());
+            if pending > 0 {
+                GeoDataState::PendingRestart {
+                    pending_count: u32::try_from(pending).unwrap_or(u32::MAX),
+                }
+            } else {
+                GeoDataState::Idle
+            }
+        };
 
         let initial_snapshot = AppSnapshot {
             runtime: Arc::new(RuntimeSlice {
@@ -478,7 +497,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 update: UpdateRuntimeState::default(),
                 kernel_recovery: KernelRecoveryState::Idle,
                 sysproxy_guard_paused: false,
-                geo_data: GeoDataState::Idle,
+                geo_data: initial_geo_state,
                 webdav_backing_up: false,
                 webdav_sync_status: initial_webdav_sync_status,
                 latest_undo_restore_snapshot: initial_undo_restore_snapshot,
@@ -584,6 +603,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             bootstrap_settle_deadline: None,
             initial_update_check_due: None,
             initial_profile_update_due: None,
+            initial_geo_update_due: None,
             pending_network_boot_retry: false,
             sysproxy_guard_tampers: VecDeque::new(),
             sysproxy_guard_paused: false,
@@ -797,6 +817,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     self.initial_profile_update_due = None;
                     self.schedule_due_profile_updates();
                 }
+                () = sleep_until_optional(self.initial_geo_update_due), if self.initial_geo_update_due.is_some() => {
+                    self.initial_geo_update_due = None;
+                    self.schedule_due_geo_update();
+                }
                 () = sleep_until_optional(self.crash_restart_due), if self.crash_restart_due.is_some() => {
                     self.run_scheduled_crash_restart().await;
                     self.sync_log_stream_level();
@@ -810,6 +834,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
                 _ = auto_update_tick.tick() => {
                     self.schedule_due_profile_updates();
+                    self.schedule_due_geo_update();
                     self.check_due_log_cleanup();
                     self.schedule_due_webdav_sync();
                     self.schedule_due_update_check();
@@ -872,6 +897,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .initial_profile_update_delay_override
             .unwrap_or(INITIAL_PROFILE_AUTO_UPDATE_DELAY);
         self.initial_profile_update_due = Some(now + profile_update_delay);
+        let geo_delay = self
+            .config
+            .initial_geo_update_delay_override
+            .unwrap_or(INITIAL_GEO_AUTO_UPDATE_DELAY);
+        self.initial_geo_update_due = Some(now + geo_delay);
 
         let update_delay = self.autostart_update_check_delay();
         if update_delay.is_zero() {
@@ -1099,6 +1129,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             InternalEvent::GeoDataPrepared { result } => {
                 self.finish_geo_download(result).await;
+            }
+            InternalEvent::GeoDataUpdated {
+                automatic,
+                result,
+                reply,
+            } => {
+                self.finish_unified_geo_update(automatic, result, reply)
+                    .await;
             }
             InternalEvent::WebDavBackup {
                 automatic,

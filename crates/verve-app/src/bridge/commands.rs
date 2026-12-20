@@ -1021,6 +1021,14 @@ impl CommandDispatcher {
         });
     }
 
+    /// Updates automatic GeoData update check interval in days (`0`, `3`, `7`, `14`, or `30`).
+    pub fn set_geo_auto_update_interval_days(&self, days: u32) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_geo_auto_update_interval_days", async move {
+            bus.set_geo_auto_update_interval_days(days).await
+        });
+    }
+
     /// Validates and persists DNS override settings (`form` or `yaml` mode).
     pub fn update_dns_settings(&self, dns: DnsConfig) {
         let bus = self.bus.clone();

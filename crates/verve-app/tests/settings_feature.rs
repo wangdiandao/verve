@@ -3725,3 +3725,160 @@ fn maintenance_restore_undo_snapshot_one_click_and_safety_snapshots_sheet(cx: &m
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn kernel_geodata_stopped_button_auto_update_choice_tile_and_pending_banner(
+    cx: &mut TestAppContext,
+) {
+    use verve_core::{GEO_GEOSITE_DAT, pending_geo_path};
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    // Stage a valid `.pending` GeoData file so `RuntimeSlice::geo_data` starts in `PendingRestart`.
+    std::fs::write(
+        pending_geo_path(&cfg_mgr.runtime_dir(), &GEO_GEOSITE_DAT),
+        b"\x0A\x05hello",
+    )
+    .unwrap();
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-geodata-ui"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let (window, host) = {
+        use gpui_material::test::TestAppContextExt as _;
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let opts = cx.update(|cx| window_options_with_size(1100.0, 1080.0, cx));
+        cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let handle: ShellHandle = shell.read(cx).shell_handle().clone();
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let modal_host = shell.read(cx).modal_host().clone();
+            let settings =
+                cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
+            cx.new(|_| SettingsTestHost {
+                settings,
+                sheet_host,
+                confirm_host,
+                modal_host,
+            })
+        })
+    };
+
+    let settings_view = cx.read(|cx| host.read(cx).settings.clone());
+    let geo_off_option =
+        ElementId::from((ElementId::from("settings-geo-auto-update-interval"), "0"));
+
+    cx.update_window(window, |_, window, cx| {
+        settings_view.update(cx, |v, cx| v.select_category(SettingsCategory::Kernel, cx));
+        let _ = window.draw(cx);
+
+        // 1. Update GeoData button is enabled even while kernel is stopped.
+        let geo_btn =
+            gpui_base::test_support::find(window, &[], &ElementId::from("settings-update-geodata"))
+                .expect("settings-update-geodata button must render");
+        assert_ne!(
+            geo_btn.disabled(),
+            Some(true),
+            "Update GeoData button must remain enabled even when kernel is stopped"
+        );
+
+        // 2. Pending restart banner renders when `.pending` GeoData updates are staged.
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-geodata-pending-restart"),
+            )
+            .is_some(),
+            "Pending restart banner must render when staged .pending GeoData updates exist"
+        );
+
+        // 3. Scroll down so Runtime & Maintenance sits inside the 1080px viewport,
+        // then open GeoData Auto-Update ChoiceTile menu and switch to Off (0 days).
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(550.0), px(540.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-1200.0))),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        let _ = window.draw(cx);
+        click_observed_element(window, "settings-geo-auto-update-interval", cx);
+        let _ = window.draw(cx);
+        click_observed_element(window, geo_off_option, cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "geo_auto_update_interval_days persisted as 0",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .settings()
+                    .syncable
+                    .geo_auto_update_interval_days
+                    == 0
+            })
+        },
+    );
+
+    verve_app::i18n::apply_locale("en-US");
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
