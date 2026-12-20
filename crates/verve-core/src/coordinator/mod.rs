@@ -42,9 +42,7 @@ use crate::snapshot::{
     AppSnapshot, KernelRecoveryState, KernelTransitionState, ProfilesSlice, RuntimeSlice,
     ServiceBusyAction, ServiceStatus, SettingsSlice, SnapshotStore,
 };
-use crate::subscription::{
-    FetchedSubscriptionDetails, ReqwestSubscriptionFetcher, SubscriptionFetcher,
-};
+use crate::subscription::{ReqwestSubscriptionFetcher, SubscriptionFetcher};
 use crate::telemetry::TelemetryHub;
 use crate::updater::{
     GitHubUpdateChecker, ReqwestUpdateDownloader, UpdateCheckResult, UpdateChecker,
@@ -64,7 +62,7 @@ use builder::{
 
 const AUTO_UPDATE_TICK_SECS: u64 = 60;
 /// Short startup delay before checking due remote profile updates once initial bootstrap settles.
-const INITIAL_PROFILE_AUTO_UPDATE_DELAY: Duration = Duration::from_secs(5);
+const INITIAL_PROFILE_AUTO_UPDATE_DELAY: Duration = Duration::from_secs(3);
 /// Safety cap before `initial_bootstrap_settled` force-settles so background checks are never
 /// starved indefinitely if startup stalls.
 const INITIAL_BOOTSTRAP_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -105,23 +103,18 @@ pub(super) enum InternalEvent {
     ImportRemote {
         url: String,
         name: Option<String>,
-        result: Result<FetchedSubscriptionDetails, CoreError>,
+        outcome: profiles::FetchOutcome,
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
     },
     RefreshProfile {
         profile_id: String,
         generation: u64,
         requested_url: String,
-        result: Result<FetchedSubscriptionDetails, CoreError>,
+        outcome: profiles::FetchOutcome,
         reply: Option<oneshot::Sender<Result<ProfileEntry, CoreError>>>,
     },
     BatchRefresh {
-        results: Vec<(
-            String,
-            u64,
-            String,
-            Result<FetchedSubscriptionDetails, CoreError>,
-        )>,
+        results: Vec<(String, u64, String, profiles::FetchOutcome)>,
         reply: Option<oneshot::Sender<Result<BatchRefreshResult, CoreError>>>,
     },
     /// A latency test batch resolved its targets; they are now in flight.
@@ -466,6 +459,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 active_profile_id: syncable.active_profile_id.clone(),
                 refreshing_profile_ids: std::collections::BTreeSet::new(),
                 refresh_failures: std::collections::BTreeMap::new(),
+                last_fetch_diagnostics: std::collections::BTreeMap::new(),
                 global_merge_enabled: syncable.global_merge_enabled,
                 global_script_enabled: syncable.global_script_enabled,
                 quick_rules: syncable.quick_rules.clone(),
@@ -819,7 +813,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         tracing::debug!(reason, "initial bootstrap settled");
 
         let now = tokio::time::Instant::now();
-        self.initial_profile_update_due = Some(now + INITIAL_PROFILE_AUTO_UPDATE_DELAY);
+        let profile_update_delay = self
+            .config
+            .initial_profile_update_delay_override
+            .unwrap_or(INITIAL_PROFILE_AUTO_UPDATE_DELAY);
+        self.initial_profile_update_due = Some(now + profile_update_delay);
 
         let update_delay = self.autostart_update_check_delay();
         if update_delay.is_zero() {
@@ -865,21 +863,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             InternalEvent::ImportRemote {
                 url,
                 name,
-                result,
+                outcome,
                 reply,
             } => {
-                let res = self.commit_imported_remote_profile(url, name, result);
+                let res = self.commit_imported_remote_profile(url, name, outcome);
                 send_reply("import_remote_profile", reply, res);
             }
             InternalEvent::RefreshProfile {
                 profile_id,
                 generation,
                 requested_url,
-                result,
+                outcome,
                 reply,
             } => {
                 let res = self
-                    .commit_refreshed_profile(&profile_id, generation, &requested_url, result)
+                    .commit_refreshed_profile(&profile_id, generation, &requested_url, outcome)
                     .await;
                 send_reply("refresh_profile", reply, res);
             }

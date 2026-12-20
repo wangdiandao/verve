@@ -2,12 +2,17 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use verve_compiler::CommittedConfig;
-use verve_config::{ConfigManager, ProfileEntry, ProfileSource, ProfileUsage};
+use verve_config::{
+    ConfigManager, KV_META_SUB_HTTP_PREFIX, MAX_KV_META_VALUE_BYTES, ProfileEntry, ProfileSource,
+    ProfileUsage,
+};
 use verve_kernel::ProxyKernel;
 use verve_sys::{SystemProxyBackend, SystemProxyManager};
 
@@ -16,15 +21,18 @@ use crate::coordinator::builder::SharedSystemProxyBackend;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
+use crate::diagnostics::sanitize_log_text;
 use crate::direct_bypass::{
     DirectBypass, DirectDnsLookup, discover_direct_bypass, make_kernel_dns_lookup,
 };
 use crate::error::CoreError;
+use crate::http::redact_urls_in_error_text;
 use crate::snapshot::ProfileRefreshFailure;
 use crate::subscription::{
-    FetchOptions, FetchRoute, FetchedSubscriptionDetails, ProxyCredentials, SubscriptionFetcher,
-    generate_profile_id, infer_profile_name, is_non_network_subscription_error,
-    is_supported_http_url, parse_deep_link_import_url, validate_profile_yaml,
+    FetchDiagnostics, FetchOptions, FetchRoute, FetchRouteAttempt, FetchedSubscriptionDetails,
+    ProxyCredentials, SubscriptionFetcher, generate_profile_id, infer_profile_name,
+    is_non_network_subscription_error, is_supported_http_url, parse_deep_link_import_url,
+    validate_profile_yaml,
 };
 
 /// Maximum number of concurrent remote profile fetches during `RefreshAllProfiles`.
@@ -36,6 +44,53 @@ const AUTO_UPDATE_MAX_JITTER_SECS: i64 = 30;
 
 /// First retry delay after a failed scheduled subscription refresh.
 const REFRESH_RETRY_BASE_SECS: i64 = 5 * 60;
+
+/// Cached HTTP conditional validators persisted in `state.db` `kv_meta` under `sub_http:<id>`.
+///
+/// Stores a SHA-256 digest of the normalized subscription URL rather than the raw URL so secret
+/// subscription tokens are never duplicated into `state.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SubHttpCache {
+    url_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_modified: Option<String>,
+}
+
+fn sub_http_meta_key(profile_id: &str) -> String {
+    format!("{KV_META_SUB_HTTP_PREFIX}{profile_id}")
+}
+
+fn url_sha256_hex(url: &str) -> String {
+    let digest = Sha256::digest(url.trim().as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn sanitize_fetch_error_for_diagnostics(raw: &str) -> String {
+    let url_redacted = redact_urls_in_error_text(raw);
+    sanitize_log_text(&url_redacted, &[]).trim().to_owned()
+}
+
+/// Combined result and sanitized route-fallback diagnostics produced by an async fetch task.
+pub(crate) struct FetchOutcome {
+    pub(crate) result: Result<FetchedSubscriptionDetails, CoreError>,
+    pub(crate) diagnostics: Option<FetchDiagnostics>,
+}
+
+impl FetchOutcome {
+    pub(super) fn cancelled() -> Self {
+        Self {
+            result: Err(CoreError::ChannelClosed),
+            diagnostics: None,
+        }
+    }
+}
 
 fn auto_update_jitter_secs(profile_id: &str, interval_secs: i64) -> i64 {
     let max_jitter = (interval_secs / 10).clamp(0, AUTO_UPDATE_MAX_JITTER_SECS);
@@ -183,6 +238,7 @@ pub(super) fn route_order(
 ///
 /// Errors that a different route cannot fix (`InvalidInput`, shutdown) are returned at once;
 /// when several routes fail, their messages are combined into one error.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn fetch_with_route_fallback(
     fetcher: &dyn SubscriptionFetcher,
     url: &str,
@@ -190,6 +246,20 @@ pub(super) async fn fetch_with_route_fallback(
     routes: &FetchRoutes,
     memory: &RouteMemory,
 ) -> Result<FetchedSubscriptionDetails, CoreError> {
+    fetch_with_route_fallback_with_diagnostics(fetcher, url, options, routes, memory)
+        .await
+        .result
+}
+
+/// Same as [`fetch_with_route_fallback`], returning sanitized [`FetchDiagnostics`] alongside the
+/// fetch outcome for both successes and failures.
+pub(super) async fn fetch_with_route_fallback_with_diagnostics(
+    fetcher: &dyn SubscriptionFetcher,
+    url: &str,
+    options: &FetchOptions,
+    routes: &FetchRoutes,
+    memory: &RouteMemory,
+) -> FetchOutcome {
     let retryable = |err: &CoreError| {
         !matches!(err, CoreError::InvalidInput(_) | CoreError::ChannelClosed)
             && !is_non_network_subscription_error(err)
@@ -197,33 +267,99 @@ pub(super) async fn fetch_with_route_fallback(
     let remembered = memory.lock().ok().and_then(|map| map.get(url).copied());
     let order = route_order(remembered, options.route(), routes);
 
+    let total_started = Instant::now();
+    let mut attempts: Vec<FetchRouteAttempt> = Vec::with_capacity(order.len());
     let mut failures: Vec<(FetchRoute, CoreError)> = Vec::new();
     for route in order {
         let Some(route_options) = routes.options_for(route, options) else {
             continue;
         };
+        let attempt_started = Instant::now();
         match fetcher
             .fetch_detailed_with_options(url, &route_options)
             .await
         {
             Ok(details) => {
+                let attempt_ms =
+                    u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let total_ms =
+                    u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                attempts.push(FetchRouteAttempt {
+                    route,
+                    duration_ms: attempt_ms,
+                    succeeded: true,
+                    error: None,
+                });
                 if let Ok(mut map) = memory.lock() {
                     map.insert(url.to_owned(), route);
                 }
                 if !failures.is_empty() {
                     tracing::info!(host = %log_host(url), %route, "subscription fetched after route fallback");
                 }
-                return Ok(details);
+                let diagnostics = FetchDiagnostics {
+                    used_route: Some(route),
+                    total_duration_ms: total_ms,
+                    not_modified: details.not_modified,
+                    redirect_hops: details.redirect_hops,
+                    fetched_at_unix_secs: now_unix_secs(),
+                    attempts,
+                };
+                return FetchOutcome {
+                    result: Ok(details),
+                    diagnostics: Some(diagnostics),
+                };
             }
             Err(err) if retryable(&err) => {
-                tracing::warn!(host = %log_host(url), %route, error = %err, "subscription fetch failed; trying next route");
+                let attempt_ms =
+                    u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let sanitized_err = sanitize_fetch_error_for_diagnostics(&err.to_string());
+                tracing::warn!(host = %log_host(url), %route, error = %sanitized_err, "subscription fetch failed; trying next route");
+                attempts.push(FetchRouteAttempt {
+                    route,
+                    duration_ms: attempt_ms,
+                    succeeded: false,
+                    error: Some(sanitized_err),
+                });
                 failures.push((route, err));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                let attempt_ms =
+                    u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let total_ms =
+                    u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let sanitized_err = sanitize_fetch_error_for_diagnostics(&err.to_string());
+                attempts.push(FetchRouteAttempt {
+                    route,
+                    duration_ms: attempt_ms,
+                    succeeded: false,
+                    error: Some(sanitized_err),
+                });
+                let diagnostics = FetchDiagnostics {
+                    used_route: None,
+                    total_duration_ms: total_ms,
+                    not_modified: false,
+                    redirect_hops: 0,
+                    fetched_at_unix_secs: now_unix_secs(),
+                    attempts,
+                };
+                return FetchOutcome {
+                    result: Err(err),
+                    diagnostics: Some(diagnostics),
+                };
+            }
         }
     }
 
-    match failures.len() {
+    let total_ms = u64::try_from(total_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let diagnostics = FetchDiagnostics {
+        used_route: None,
+        total_duration_ms: total_ms,
+        not_modified: false,
+        redirect_hops: 0,
+        fetched_at_unix_secs: now_unix_secs(),
+        attempts,
+    };
+    let result = match failures.len() {
         0 => Err(CoreError::Subscription(
             "no network route is available for the subscription".into(),
         )),
@@ -235,6 +371,10 @@ pub(super) async fn fetch_with_route_fallback(
                 .collect::<Vec<_>>()
                 .join("; "),
         )),
+    };
+    FetchOutcome {
+        result,
+        diagnostics: Some(diagnostics),
     }
 }
 
@@ -550,12 +690,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             // Direct first; retried via the running kernel and then the OS proxy so
             // GFW-blocked subscription URLs still import cleanly.
             let direct_options = FetchOptions::default();
-            let result = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                _ = cancel.cancelled() => FetchOutcome::cancelled(),
                 res = async {
                     let routes = resolve_fetch_routes_async(route_probe).await;
-                    fetch_with_route_fallback(
+                    fetch_with_route_fallback_with_diagnostics(
                         fetcher.as_ref(),
                         &trimmed_url,
                         &direct_options,
@@ -569,7 +709,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             let _ = tx.send(InternalEvent::ImportRemote {
                 url: trimmed_url,
                 name,
-                result,
+                outcome,
                 reply,
             });
         });
@@ -586,7 +726,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         &mut self,
         trimmed_url: String,
         name: Option<String>,
-        fetched: Result<FetchedSubscriptionDetails, CoreError>,
+        outcome: FetchOutcome,
     ) -> Result<ProfileEntry, CoreError> {
         if let Some(existing) = self.find_duplicate_remote_url(&trimmed_url) {
             return Err(CoreError::InvalidInput(format!(
@@ -594,12 +734,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 existing.name
             )));
         }
+        let FetchOutcome {
+            result: fetched,
+            diagnostics,
+        } = outcome;
         let details = fetched?;
         if details.not_modified {
             return Err(CoreError::Subscription(
                 "subscription server returned HTTP 304 Not Modified without a profile body".into(),
             ));
         }
+        let etag = details.etag.clone();
+        let last_modified = details.last_modified.clone();
         let fetched = details.subscription;
         validate_profile_yaml(&fetched.raw_yaml)?;
 
@@ -665,11 +811,25 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.state_store.touch_profile_updated_at(&id, now)?
         };
 
+        if let ProfileSource::Remote { ref url, .. } = entry.source {
+            self.save_sub_http_cache(
+                &id,
+                url,
+                etag.as_deref(),
+                last_modified.as_deref(),
+                false,
+                now,
+            );
+        }
+
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
             profiles
                 .usages
                 .insert(usage_record.profile_id.clone(), usage_record);
+            if let Some(diag) = diagnostics {
+                profiles.last_fetch_diagnostics.insert(id.clone(), diag);
+            }
         });
         self.snapshots.publish_settings(|settings| {
             settings.syncable = self.syncable.clone();
@@ -718,12 +878,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let memory = Arc::clone(&self.fetch_route_memory);
 
         tokio::spawn(async move {
-            let result = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
+                _ = cancel.cancelled() => FetchOutcome::cancelled(),
                 res = async {
                     let routes = resolve_fetch_routes_async(route_probe).await;
-                    fetch_with_route_fallback(
+                    fetch_with_route_fallback_with_diagnostics(
                         fetcher.as_ref(),
                         &url,
                         &fetch_options,
@@ -737,7 +897,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 profile_id,
                 generation,
                 requested_url: url,
-                result,
+                outcome,
                 reply,
             });
         });
@@ -760,6 +920,130 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
     }
 
+    fn load_sub_http_validators(
+        &self,
+        profile_id: &str,
+        url: &str,
+        file_name: &str,
+    ) -> (Option<String>, Option<String>) {
+        let has_local_yaml = self
+            .config_manager
+            .profile_path(file_name)
+            .is_ok_and(|path| path.is_file());
+        if !has_local_yaml {
+            return (None, None);
+        }
+        let key = sub_http_meta_key(profile_id);
+        let Ok(Some((raw, _))) = self.state_store.get_kv_meta(&key) else {
+            return (None, None);
+        };
+        let Ok(cache) = serde_json::from_str::<SubHttpCache>(&raw) else {
+            return (None, None);
+        };
+        if cache.url_sha256 != url_sha256_hex(url) {
+            return (None, None);
+        }
+        (cache.etag, cache.last_modified)
+    }
+
+    fn save_sub_http_cache(
+        &self,
+        profile_id: &str,
+        url: &str,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        not_modified: bool,
+        now: i64,
+    ) {
+        let key = sub_http_meta_key(profile_id);
+        let expected_hash = url_sha256_hex(url);
+        let next_etag = etag
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        let next_last_modified = last_modified
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+
+        let (final_etag, final_last_modified) = if not_modified {
+            let existing = self
+                .state_store
+                .get_kv_meta(&key)
+                .ok()
+                .flatten()
+                .and_then(|(raw, _)| serde_json::from_str::<SubHttpCache>(&raw).ok())
+                .filter(|cache| cache.url_sha256 == expected_hash);
+            (
+                next_etag.or_else(|| existing.as_ref().and_then(|c| c.etag.clone())),
+                next_last_modified.or_else(|| existing.and_then(|c| c.last_modified)),
+            )
+        } else {
+            (next_etag, next_last_modified)
+        };
+
+        if final_etag.is_none() && final_last_modified.is_none() {
+            if !not_modified && let Err(err) = self.state_store.delete_kv_meta(&key) {
+                tracing::warn!(profile_id, error = %err, "failed to clear stale sub_http kv_meta");
+            }
+            return;
+        }
+
+        let payload = SubHttpCache {
+            url_sha256: expected_hash,
+            etag: final_etag,
+            last_modified: final_last_modified,
+        };
+        match serde_json::to_string(&payload) {
+            Ok(json) if json.len() <= MAX_KV_META_VALUE_BYTES => {
+                if let Err(err) = self.state_store.set_kv_meta(&key, &json, now) {
+                    tracing::warn!(profile_id, error = %err, "failed to persist sub_http kv_meta");
+                }
+            }
+            Ok(json) => {
+                tracing::warn!(
+                    profile_id,
+                    bytes = json.len(),
+                    limit = MAX_KV_META_VALUE_BYTES,
+                    "skipping oversized sub_http kv_meta payload"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(profile_id, error = %err, "failed to serialize sub_http kv_meta");
+            }
+        }
+    }
+
+    fn build_remote_fetch_options(&self, profile: &ProfileEntry) -> Option<(String, FetchOptions)> {
+        match &profile.source {
+            ProfileSource::Remote {
+                url,
+                use_proxy,
+                user_agent,
+                timeout_secs,
+                accept_invalid_certs,
+                ..
+            } => {
+                let (if_none_match, if_modified_since) =
+                    self.load_sub_http_validators(&profile.id, url, &profile.file_name);
+                let mut opts = FetchOptions {
+                    use_proxy: *use_proxy,
+                    proxy_port: self.syncable.mixed_port,
+                    user_agent: user_agent.clone(),
+                    accept_invalid_certs: *accept_invalid_certs,
+                    if_none_match,
+                    if_modified_since,
+                    ..FetchOptions::default()
+                };
+                if let Some(secs) = timeout_secs {
+                    opts.timeout = Duration::from_secs(*secs);
+                }
+                Some((url.clone(), opts))
+            }
+            ProfileSource::Local => None,
+        }
+    }
+
     fn prepare_remote_fetch_options(
         &self,
         profile_id: &str,
@@ -771,31 +1055,11 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             .find(|entry| entry.id == profile_id)
             .ok_or_else(|| CoreError::ProfileNotFound(profile_id.to_owned()))?;
 
-        match &profile.source {
-            ProfileSource::Remote {
-                url,
-                use_proxy,
-                user_agent,
-                timeout_secs,
-                accept_invalid_certs,
-                ..
-            } => {
-                let mut opts = FetchOptions {
-                    use_proxy: *use_proxy,
-                    proxy_port: self.syncable.mixed_port,
-                    user_agent: user_agent.clone(),
-                    accept_invalid_certs: *accept_invalid_certs,
-                    ..FetchOptions::default()
-                };
-                if let Some(secs) = timeout_secs {
-                    opts.timeout = Duration::from_secs(*secs);
-                }
-                Ok((url.clone(), opts))
-            }
-            ProfileSource::Local => Err(CoreError::InvalidInput(format!(
+        self.build_remote_fetch_options(profile).ok_or_else(|| {
+            CoreError::InvalidInput(format!(
                 "profile `{profile_id}` is a local profile and has no remote subscription URL"
-            ))),
-        }
+            ))
+        })
     }
 
     /// Commits a refreshed remote profile transactionally: validates YAML and compiles/reloads
@@ -808,7 +1072,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         profile_id: &str,
         generation: u64,
         requested_url: &str,
-        fetched: Result<FetchedSubscriptionDetails, CoreError>,
+        outcome: FetchOutcome,
     ) -> Result<ProfileEntry, CoreError> {
         let is_current = self
             .in_flight_profile_refreshes
@@ -842,8 +1106,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             )));
         }
 
+        let FetchOutcome {
+            result: fetched,
+            diagnostics,
+        } = outcome;
         let result = self
-            .commit_refreshed_profile_inner(profile_id, fetched)
+            .commit_refreshed_profile_inner(profile_id, requested_url, fetched)
             .await;
 
         let now = now_unix_secs();
@@ -855,11 +1123,17 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             match &result {
                 Ok(_) => {
                     profiles.refresh_failures.remove(profile_id);
+                    if let Some(diag) = diagnostics {
+                        profiles
+                            .last_fetch_diagnostics
+                            .insert(profile_id.to_owned(), diag);
+                    }
                 }
                 // Shutdown cancellation is not a subscription failure.
                 Err(CoreError::ChannelClosed) => {}
                 Err(_) if !profile_exists => {
                     profiles.refresh_failures.remove(profile_id);
+                    profiles.last_fetch_diagnostics.remove(profile_id);
                 }
                 Err(err) => {
                     let consecutive_failures = profiles
@@ -872,12 +1146,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         error = %err,
                         "remote subscription refresh failed"
                     );
+                    if let Some(ref diag) = diagnostics {
+                        profiles
+                            .last_fetch_diagnostics
+                            .insert(profile_id.to_owned(), diag.clone());
+                    }
                     profiles.refresh_failures.insert(
                         profile_id.to_owned(),
                         ProfileRefreshFailure {
                             message: err.to_string(),
                             failed_at_unix_secs: now,
                             consecutive_failures,
+                            diagnostics,
                         },
                     );
                 }
@@ -890,10 +1170,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     async fn commit_refreshed_profile_inner(
         &mut self,
         profile_id: &str,
+        requested_url: &str,
         fetched: Result<FetchedSubscriptionDetails, CoreError>,
     ) -> Result<ProfileEntry, CoreError> {
         let details = fetched?;
         let not_modified = details.not_modified;
+        let etag = details.etag.clone();
+        let last_modified = details.last_modified.clone();
         let fetched = details.subscription;
         if !not_modified {
             validate_profile_yaml(&fetched.raw_yaml)?;
@@ -986,6 +1269,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.state_store
                 .touch_profile_updated_at(&profile.id, now)?
         };
+        self.save_sub_http_cache(
+            &profile.id,
+            requested_url,
+            etag.as_deref(),
+            last_modified.as_deref(),
+            not_modified,
+            now,
+        );
 
         let updated_entry = self
             .syncable
@@ -1019,31 +1310,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             if self.in_flight_profile_refreshes.contains_key(&entry.id) {
                 continue;
             }
-            if let ProfileSource::Remote {
-                url,
-                use_proxy,
-                user_agent,
-                timeout_secs,
-                accept_invalid_certs,
-                ..
-            } = &entry.source
-            {
-                let mut opts = FetchOptions {
-                    use_proxy: *use_proxy,
-                    proxy_port: self.syncable.mixed_port,
-                    user_agent: user_agent.clone(),
-                    accept_invalid_certs: *accept_invalid_certs,
-                    ..FetchOptions::default()
-                };
-                if let Some(secs) = timeout_secs {
-                    opts.timeout = Duration::from_secs(*secs);
-                }
+            if let Some((url, opts)) = self.build_remote_fetch_options(entry) {
                 let generation = self.next_profile_refresh_gen;
                 self.next_profile_refresh_gen =
                     self.next_profile_refresh_gen.wrapping_add(1).max(1);
                 self.in_flight_profile_refreshes
                     .insert(entry.id.clone(), generation);
-                targets.push((entry.id.clone(), generation, url.clone(), opts));
+                targets.push((entry.id.clone(), generation, url, opts));
             }
         }
 
@@ -1077,10 +1350,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     let routes = Arc::clone(&routes);
                     let memory = Arc::clone(&memory);
                     async move {
-                        let res = tokio::select! {
+                        let outcome = tokio::select! {
                             biased;
-                            _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                            fetched = fetch_with_route_fallback(
+                            _ = cancel.cancelled() => FetchOutcome::cancelled(),
+                            fetched = fetch_with_route_fallback_with_diagnostics(
                                 fetcher.as_ref(),
                                 &url,
                                 &opts,
@@ -1088,7 +1361,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                                 &memory,
                             ) => fetched,
                         };
-                        (id, generation, url, res)
+                        (id, generation, url, outcome)
                     }
                 })
                 .buffered(MAX_CONCURRENT_BATCH_REFRESHES)
@@ -1100,17 +1373,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
     pub(super) async fn commit_batch_refreshed_profiles(
         &mut self,
-        results: Vec<(
-            String,
-            u64,
-            String,
-            Result<FetchedSubscriptionDetails, CoreError>,
-        )>,
+        results: Vec<(String, u64, String, FetchOutcome)>,
     ) -> BatchRefreshResult {
         let mut summary = BatchRefreshResult::default();
-        for (id, generation, requested_url, fetched) in results {
+        for (id, generation, requested_url, outcome) in results {
             match self
-                .commit_refreshed_profile(&id, generation, &requested_url, fetched)
+                .commit_refreshed_profile(&id, generation, &requested_url, outcome)
                 .await
             {
                 Ok(_) => summary.updated.push(id),
@@ -1198,6 +1466,18 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             self.in_flight_profile_refreshes.remove(profile_id);
         }
 
+        if url_changed
+            && let Err(err) = self
+                .state_store
+                .delete_kv_meta(&sub_http_meta_key(profile_id))
+        {
+            tracing::warn!(
+                profile_id,
+                error = %err,
+                "failed to clear sub_http kv_meta after URL change"
+            );
+        }
+
         // Editing fetch settings (URL, use_proxy, UA, timeout, accept_invalid_certs) invalidates
         // both the failure backoff and any remembered route so the newly chosen settings are
         // honored at once.
@@ -1211,6 +1491,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.snapshots.publish_profiles(|profiles| {
             profiles.profiles = self.syncable.profiles.clone();
             profiles.refresh_failures.remove(profile_id);
+            if url_changed {
+                profiles.last_fetch_diagnostics.remove(profile_id);
+            }
             if invalidate_in_flight {
                 profiles.refreshing_profile_ids.remove(profile_id);
             }
@@ -1278,6 +1561,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             profiles.usages.remove(profile_id);
             profiles.refreshing_profile_ids.remove(profile_id);
             profiles.refresh_failures.remove(profile_id);
+            profiles.last_fetch_diagnostics.remove(profile_id);
             profiles.active_profile_id = self.syncable.active_profile_id.clone();
             if was_active {
                 profiles.last_compile_diagnostic = None;

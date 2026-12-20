@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use percent_encoding::percent_decode_str;
+use serde::{Deserialize, Serialize};
 
 pub use crate::direct_bypass::{DirectBypass, DirectDnsLookup};
 use crate::error::CoreError;
@@ -65,6 +66,12 @@ pub struct FetchedSubscriptionDetails {
     pub web_page_url: Option<String>,
     /// `true` when the server replied `304 Not Modified` (body is empty and existing YAML stays intact).
     pub not_modified: bool,
+    /// Optional `ETag` validator extracted from the final `200`/`304` HTTP response.
+    pub etag: Option<String>,
+    /// Optional `Last-Modified` validator extracted from the final `200`/`304` HTTP response.
+    pub last_modified: Option<String>,
+    /// Number of HTTP `3xx` redirect hops followed before reaching the final response.
+    pub redirect_hops: u8,
 }
 
 impl From<FetchedSubscription> for FetchedSubscriptionDetails {
@@ -74,8 +81,46 @@ impl From<FetchedSubscription> for FetchedSubscriptionDetails {
             update_interval_mins: None,
             web_page_url: None,
             not_modified: false,
+            etag: None,
+            last_modified: None,
+            redirect_hops: 0,
         }
     }
+}
+
+/// Outcome of a single network route attempt while fetching a remote subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchRouteAttempt {
+    /// Network route tried for this attempt.
+    pub route: FetchRoute,
+    /// Elapsed time of this attempt in milliseconds.
+    pub duration_ms: u64,
+    /// Whether this attempt succeeded (`200` or `304`).
+    pub succeeded: bool,
+    /// URL-sanitized error summary when `succeeded` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Sanitized in-memory diagnostics captured for the most recent fetch of a remote profile.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FetchDiagnostics {
+    /// Final route that succeeded, or `None` when every attempted route failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_route: Option<FetchRoute>,
+    /// Total elapsed time across all attempted routes in milliseconds.
+    pub total_duration_ms: u64,
+    /// `true` when the server replied `304 Not Modified`.
+    #[serde(default)]
+    pub not_modified: bool,
+    /// Number of HTTP `3xx` redirects followed on the final attempt.
+    #[serde(default)]
+    pub redirect_hops: u8,
+    /// Unix timestamp (seconds) when this fetch completed.
+    pub fetched_at_unix_secs: i64,
+    /// Ordered list of attempted routes and their sanitized outcomes.
+    #[serde(default)]
+    pub attempts: Vec<FetchRouteAttempt>,
 }
 
 /// Parsed `clash://` or `clash-verge://` deep-link subscription import request.
@@ -88,7 +133,8 @@ pub struct DeepLinkImportRequest {
 }
 
 /// Network route used to download a remote subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FetchRoute {
     /// Direct connection that ignores every proxy (including environment variables).
     Direct,
@@ -178,6 +224,10 @@ pub struct FetchOptions {
     pub timeout: Duration,
     /// Whether to accept invalid or self-signed TLS certificates for this profile.
     pub accept_invalid_certs: bool,
+    /// Optional cached `ETag` sent as `If-None-Match` for conditional `304 Not Modified` checks.
+    pub if_none_match: Option<String>,
+    /// Optional cached `Last-Modified` value sent as `If-Modified-Since` for conditional checks.
+    pub if_modified_since: Option<String>,
 }
 
 impl Default for FetchOptions {
@@ -191,6 +241,8 @@ impl Default for FetchOptions {
             user_agent: None,
             timeout: SUBSCRIPTION_TIMEOUT,
             accept_invalid_certs: false,
+            if_none_match: None,
+            if_modified_since: None,
         }
     }
 }
@@ -342,7 +394,26 @@ impl ReqwestSubscriptionFetcher {
         options: &FetchOptions,
     ) -> Result<reqwest::Response, CoreError> {
         let client = self.build_client(url, options)?;
-        match client.get(url).send().await {
+        let apply_conditional_headers = |mut req: reqwest::RequestBuilder| {
+            if let Some(etag) = options
+                .if_none_match
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(modified_since) = options
+                .if_modified_since
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, modified_since);
+            }
+            req
+        };
+        match apply_conditional_headers(client.get(url)).send().await {
             Ok(resp) => Ok(resp),
             Err(primary_err) => {
                 let fallback_bypass = (options.route() == FetchRoute::Direct)
@@ -355,7 +426,8 @@ impl ReqwestSubscriptionFetcher {
                         ..options.clone()
                     };
                     if let Ok(alt_client) = self.build_client(url, &alt_options)
-                        && let Ok(resp) = alt_client.get(url).send().await
+                        && let Ok(resp) =
+                            apply_conditional_headers(alt_client.get(url)).send().await
                     {
                         return Ok(resp);
                     }
@@ -446,7 +518,7 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
             let mut update_interval_mins: Option<u32> = None;
             let mut web_page_url: Option<String> = None;
 
-            let response = {
+            let (response, redirect_hops) = {
                 let mut hops = 0usize;
                 loop {
                     let resp = self.send_get_hop(&current_url, options).await?;
@@ -457,10 +529,17 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
                     {
                         userinfo_header = Some(h);
                     }
-                    if let Some(h) = header_to_string(headers, "profile-title") {
+                    if profile_title.is_none()
+                        && let Some(h) = header_to_string(headers, "profile-title")
+                        && decode_profile_title(&h).is_some()
+                    {
                         profile_title = Some(h);
                     }
-                    if let Some(h) = header_to_string(headers, "content-disposition") {
+                    if content_disposition.is_none()
+                        && let Some(h) = header_to_string(headers, "content-disposition")
+                        && parse_content_disposition_filename(&h)
+                            .is_some_and(|f| !strip_yaml_extension(&f).is_empty())
+                    {
                         content_disposition = Some(h);
                     }
                     if let Some(mins) = header_to_string(headers, "profile-update-interval")
@@ -512,18 +591,25 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
                         continue;
                     }
 
-                    break resp;
+                    break (resp, u8::try_from(hops).unwrap_or(u8::MAX));
                 }
             };
 
             let usage = userinfo_header
                 .as_deref()
                 .and_then(parse_subscription_userinfo);
-            let suggested_name = infer_profile_name(
+            let suggested_name = infer_profile_name_with_redirect_fallback(
+                trimmed,
                 &current_url,
                 profile_title.as_deref(),
                 content_disposition.as_deref(),
             );
+            let etag = header_to_string(response.headers(), "etag")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            let last_modified = header_to_string(response.headers(), "last-modified")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
 
             let status = response.status();
             if status == reqwest::StatusCode::NOT_MODIFIED {
@@ -536,6 +622,9 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
                     update_interval_mins,
                     web_page_url,
                     not_modified: true,
+                    etag,
+                    last_modified,
+                    redirect_hops,
                 });
             }
             if !status.is_success() {
@@ -568,6 +657,9 @@ impl SubscriptionFetcher for ReqwestSubscriptionFetcher {
                 update_interval_mins,
                 web_page_url,
                 not_modified: false,
+                etag,
+                last_modified,
+                redirect_hops,
             })
         })
     }
@@ -1011,6 +1103,15 @@ pub fn infer_profile_name(
     profile_title: Option<&str>,
     content_disposition: Option<&str>,
 ) -> Option<String> {
+    infer_profile_name_with_redirect_fallback(url, url, profile_title, content_disposition)
+}
+
+fn infer_profile_name_with_redirect_fallback(
+    original_url: &str,
+    final_url: &str,
+    profile_title: Option<&str>,
+    content_disposition: Option<&str>,
+) -> Option<String> {
     if let Some(title) = profile_title.and_then(decode_profile_title) {
         return Some(title);
     }
@@ -1022,7 +1123,11 @@ pub fn infer_profile_name(
         }
     }
 
-    infer_name_from_url(url)
+    infer_name_from_url(original_url).or_else(|| {
+        (final_url != original_url)
+            .then(|| infer_name_from_url(final_url))
+            .flatten()
+    })
 }
 
 fn decode_profile_title(raw: &str) -> Option<String> {
@@ -1311,7 +1416,25 @@ fn parse_profile_mapping(raw_yaml: &str) -> Result<serde_yaml_ng::Mapping, CoreE
         Ok(serde_yaml_ng::Value::Mapping(mapping)) => Ok(mapping),
         other => {
             if let Some(kind) = detect_non_profile_body(raw_yaml) {
-                return Err(CoreError::Subscription(kind.message().into()));
+                let message = match kind {
+                    NonProfileBody::ShareLinks | NonProfileBody::Base64ShareLinks => {
+                        let count = count_share_links(raw_yaml);
+                        if count > 0 {
+                            format!(
+                                "subscription returned a V2Ray-style share-link list (detected \
+                                 {count} node(s): ss://, vmess://, trojan://, vless://, ...) \
+                                 instead of a Clash/Mihomo YAML profile; use your provider's \
+                                 Clash/Mihomo subscription link (often a `clash` option or a \
+                                 `&flag=clash` parameter) or convert it with a subscription \
+                                 converter"
+                            )
+                        } else {
+                            kind.message().to_owned()
+                        }
+                    }
+                    NonProfileBody::Html => kind.message().to_owned(),
+                };
+                return Err(CoreError::Subscription(message));
             }
             Err(CoreError::Subscription(match other {
                 Err(err) => format!("invalid YAML subscription document: {err}"),
@@ -1405,17 +1528,75 @@ pub fn detect_non_profile_body(body: &str) -> Option<NonProfileBody> {
 }
 
 fn contains_share_links(text: &str) -> bool {
-    text.lines().any(|line| {
-        let prefix: String = line
-            .trim()
-            .chars()
-            .take(16)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        SHARE_LINK_SCHEMES
-            .iter()
-            .any(|scheme| prefix.starts_with(scheme))
-    })
+    count_share_link_lines(text) > 0
+}
+
+fn count_share_link_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            let prefix: String = line
+                .trim()
+                .chars()
+                .take(16)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            SHARE_LINK_SCHEMES
+                .iter()
+                .any(|scheme| prefix.starts_with(scheme))
+        })
+        .count()
+}
+
+/// Counts the number of V2Ray-style share-link entries detected in a plain-text or
+/// Base64-encoded subscription response body.
+#[must_use]
+pub fn count_share_links(body: &str) -> usize {
+    let trimmed = body.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let direct = count_share_link_lines(trimmed);
+    if direct > 0 {
+        return direct;
+    }
+    let looks_base64 = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'+' | b'/' | b'-' | b'_' | b'=')
+            || b.is_ascii_whitespace()
+    });
+    if looks_base64 && let Some(decoded) = decode_base64_utf8(trimmed) {
+        return count_share_link_lines(&decoded);
+    }
+    0
+}
+
+/// Returns `true` when `err` indicates the subscription server returned a V2Ray-style share-link
+/// list instead of a Clash/Mihomo YAML profile.
+#[must_use]
+pub fn is_share_links_subscription_error(err: &CoreError) -> bool {
+    matches!(err, CoreError::Subscription(msg) if msg.contains("share-link list"))
+}
+
+/// Appends `flag=clash` to an `http(s)://` subscription URL when it does not already carry a
+/// `flag` or `target` query parameter (case-insensitive).
+///
+/// Returns `None` for non-HTTP(S) URLs, unparseable URLs, or URLs that already include a `flag`
+/// or `target` query parameter. Existing query parameters and `#fragment` are preserved.
+#[must_use]
+pub fn append_clash_flag_param(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if !is_supported_http_url(trimmed) {
+        return None;
+    }
+    let mut parsed = reqwest::Url::parse(trimmed).ok()?;
+    let has_format_param = parsed
+        .query_pairs()
+        .any(|(key, _)| key.eq_ignore_ascii_case("flag") || key.eq_ignore_ascii_case("target"));
+    if has_format_param {
+        return None;
+    }
+    parsed.query_pairs_mut().append_pair("flag", "clash");
+    Some(parsed.into())
 }
 
 /// Generates a filesystem-safe, unique lowercase profile identifier derived from `name_or_url`.

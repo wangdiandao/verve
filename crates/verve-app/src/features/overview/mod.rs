@@ -492,17 +492,47 @@ impl OverviewView {
         cx.notify();
 
         let commands = self.commands.clone();
+        let store = self.store.clone();
+        let profile_name = self
+            .store
+            .read(cx)
+            .profiles()
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| profile_id.clone());
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
                 let result = commands.request_refresh_profile(profile_id.clone()).await;
                 let _ = cx.update(|_, cx| {
+                    store.update(cx, |s, cx| s.sync_from_snapshot(cx));
                     let _ = weak.update(cx, |this, cx| {
                         this.pending_refresh_ids.remove(&profile_id);
                         cx.notify();
                     });
-                    if let Err(err) = result {
-                        commands.notify_core_error(&err);
+                    match result {
+                        Ok(_) => {
+                            let not_modified = store
+                                .read(cx)
+                                .profiles()
+                                .last_fetch_diagnostics
+                                .get(&profile_id)
+                                .is_some_and(|diag| diag.not_modified);
+                            if not_modified {
+                                commands.notify_info(
+                                    rust_i18n::t!(
+                                        "profiles.refresh_not_modified_toast",
+                                        name = profile_name
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            commands.notify_core_error(&err);
+                        }
                     }
                 });
             })

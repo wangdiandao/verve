@@ -1639,6 +1639,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             logs: (*snap.activity.logs).clone(),
             install_mode: install_mode_label(verve_config::is_portable_install()),
             update_state: snap.runtime.update.clone(),
+            profile_fetch_diagnostics: snap.profiles.last_fetch_diagnostics.clone(),
         }
     }
 

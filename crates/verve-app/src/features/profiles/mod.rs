@@ -25,7 +25,10 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::config::{ProfileSource, ProfileUsage};
-use verve_core::{DomainKind, OverrideTarget, ProfilesSlice, parse_deep_link_import_url};
+use verve_core::{
+    DomainKind, OverrideTarget, ProfilesSlice, append_clash_flag_param,
+    is_share_links_subscription_error, parse_deep_link_import_url,
+};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, PageCanvas, SegmentedGroup, ToolbarExitDirection,
     ToolbarScrollBehavior, ToolbarScrollState, theme_tokens,
@@ -185,6 +188,7 @@ pub struct ProfilesView {
     url_input: Option<Entity<TextFieldState>>,
     url_has_text: bool,
     url_error: Option<String>,
+    share_link_retry_url: Option<String>,
     importing_url: bool,
     refreshing_all: bool,
     pending_refresh_ids: HashSet<String>,
@@ -218,6 +222,7 @@ impl ProfilesView {
             url_input: None,
             url_has_text: false,
             url_error: None,
+            share_link_retry_url: None,
             importing_url: false,
             refreshing_all: false,
             pending_refresh_ids: HashSet::new(),
@@ -269,20 +274,42 @@ impl ProfilesView {
         cx.notify();
 
         let commands = self.commands.clone();
+        let store = self.store.clone();
+        let profile_name = profile_name.into();
         commands.notify_info(
-            rust_i18n::t!("profiles.refreshing_toast", name = profile_name.into()).into_owned(),
+            rust_i18n::t!("profiles.refreshing_toast", name = profile_name).into_owned(),
         );
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
                 let result = commands.request_refresh_profile(profile_id.clone()).await;
                 let _ = cx.update(|_, cx| {
+                    store.update(cx, |s, cx| s.sync_from_snapshot(cx));
                     let _ = weak.update(cx, |this, cx| {
                         this.pending_refresh_ids.remove(&profile_id);
                         cx.notify();
                     });
-                    if let Err(err) = result {
-                        commands.notify_core_error(&err);
+                    match result {
+                        Ok(_) => {
+                            let not_modified = store
+                                .read(cx)
+                                .profiles()
+                                .last_fetch_diagnostics
+                                .get(&profile_id)
+                                .is_some_and(|diag| diag.not_modified);
+                            if not_modified {
+                                commands.notify_info(
+                                    rust_i18n::t!(
+                                        "profiles.refresh_not_modified_toast",
+                                        name = profile_name
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            commands.notify_core_error(&err);
+                        }
                     }
                 });
             })
@@ -334,6 +361,20 @@ impl ProfilesView {
         self.url_error.as_deref()
     }
 
+    /// Returns the one-shot `&flag=clash` retry URL offered after a share-link import failure.
+    pub fn share_link_retry_url(&self) -> Option<&str> {
+        self.share_link_retry_url.as_deref()
+    }
+
+    /// Retries a failed share-link import once with `&flag=clash` appended to the subscription URL.
+    pub fn retry_with_clash_flag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(retry_url) = self.share_link_retry_url.take() else {
+            return false;
+        };
+        self.set_remote_url_input(&retry_url, window, cx);
+        self.submit_remote_url(window, cx)
+    }
+
     /// Sets the remote subscription URL input programmatically.
     pub fn set_remote_url_input(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.ensure_url_input(window, cx);
@@ -343,6 +384,7 @@ impl ProfilesView {
         });
         self.url_has_text = !url.is_empty();
         self.url_error = None;
+        self.share_link_retry_url = None;
         cx.notify();
     }
 
@@ -355,15 +397,22 @@ impl ProfilesView {
         let input = self.ensure_url_input(window, cx);
         let raw = input.read(cx).value().to_string();
         let trimmed = raw.trim();
-        let is_deep_link = parse_deep_link_import_url(trimmed).is_ok();
+        let parsed_deep_link = parse_deep_link_import_url(trimmed).ok();
+        let is_deep_link = parsed_deep_link.is_some();
         if !is_deep_link && !is_valid_subscription_url(trimmed) {
             self.url_error = Some(rust_i18n::t!("profiles.import_bar.invalid_url").into_owned());
+            self.share_link_retry_url = None;
             cx.notify();
             return false;
         }
 
+        let retry_target_url = parsed_deep_link
+            .as_ref()
+            .map(|req| req.url.clone())
+            .unwrap_or_else(|| trimmed.to_owned());
         let submitted = trimmed.to_owned();
         self.url_error = None;
+        self.share_link_retry_url = None;
         self.importing_url = true;
         self.commands
             .notify_info(rust_i18n::t!("profiles.importing_toast").into_owned());
@@ -386,6 +435,13 @@ impl ProfilesView {
                     .await;
                 let _ = cx.update(|window, cx| {
                     let succeeded = matches!(result, Ok(Ok(_)));
+                    let share_link_error = match &result {
+                        Ok(Err(err)) if is_share_links_subscription_error(err) => Some((
+                            crate::i18n::localize_core_error(err),
+                            append_clash_flag_param(&retry_target_url),
+                        )),
+                        _ => None,
+                    };
                     let _ = weak.update(cx, |this, cx| {
                         this.importing_url = false;
                         if succeeded {
@@ -395,6 +451,11 @@ impl ProfilesView {
                                 });
                             }
                             this.url_has_text = false;
+                            this.url_error = None;
+                            this.share_link_retry_url = None;
+                        } else if let Some((msg, retry_url)) = share_link_error {
+                            this.url_error = Some(msg);
+                            this.share_link_retry_url = retry_url;
                         }
                         cx.notify();
                     });
@@ -799,7 +860,9 @@ impl ProfilesView {
                     let has_text = !input.read(cx).value().is_empty();
                     let visibility_changed = this.url_has_text != has_text;
                     this.url_has_text = has_text;
-                    if visibility_changed || this.url_error.take().is_some() {
+                    let cleared_err = this.url_error.take().is_some();
+                    let cleared_retry = this.share_link_retry_url.take().is_some();
+                    if visibility_changed || cleared_err || cleared_retry {
                         cx.notify();
                     }
                 }
@@ -933,14 +996,43 @@ impl Render for ProfilesView {
             .flex_col()
             .gap(px(6.0))
             .child(pill_bar);
-        if let Some(err) = self.url_error.as_ref() {
-            import_section = import_section.child(
-                div().px(px(18.0)).child(
-                    Text::label_medium(err.clone())
-                        .emphasized(true)
-                        .color(ColorRole::Error),
-                ),
-            );
+        if self.url_error.is_some() || self.share_link_retry_url.is_some() {
+            let mut err_row = div()
+                .px(px(18.0))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0));
+            if let Some(err) = self.url_error.as_ref() {
+                err_row = err_row.child(
+                    div().flex_1().min_w_0().child(
+                        Text::label_medium(err.clone())
+                            .emphasized(true)
+                            .wrap()
+                            .color(ColorRole::Error),
+                    ),
+                );
+            }
+            if self.share_link_retry_url.is_some() {
+                let weak_retry = cx.weak_entity();
+                err_row = err_row.child(
+                    Button::new(
+                        "profiles-retry-clash-flag-btn",
+                        rust_i18n::t!("profiles.import_bar.retry_clash_flag_btn").into_owned(),
+                    )
+                    .size(ControlSize::ExtraSmall)
+                    .variant(ButtonVariant::FilledTonal)
+                    .leading_icon(symbol_icon(Symbol::REFRESH))
+                    .disabled(self.importing_url)
+                    .on_activate(move |window, cx| {
+                        let _ = weak_retry.update(cx, |this, cx| {
+                            this.retry_with_clash_flag(window, cx);
+                        });
+                    }),
+                );
+            }
+            import_section = import_section.child(err_row);
         }
 
         let mut canvas = PageCanvas::new();
