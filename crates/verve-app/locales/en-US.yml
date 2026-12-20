@@ -186,6 +186,8 @@ tray:
   tun_mode: "TUN Mode"
   profiles: "Profiles"
   outbound: "Outbound"
+  proxies: "Proxy Nodes"
+  omitted_items: "… (+{count} more)"
   restart_kernel: "Restart Kernel"
   more: "More"
   close_connections: "Close All Connections"

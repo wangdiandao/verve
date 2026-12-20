@@ -898,8 +898,12 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         .cloned()
         .expect("initial dynamic menu should be pushed");
     assert!(
-        !initial_dynamic.show_restart_kernel,
-        "Restart Kernel lives in the More submenu"
+        initial_dynamic.show_copy_terminal_proxy,
+        "Copy Terminal Proxy Command is promoted to top level"
+    );
+    assert!(
+        initial_dynamic.show_restart_kernel,
+        "Restart Kernel is promoted to top level"
     );
     assert_eq!(initial_dynamic.more_label, "More");
     let more_actions: Vec<TrayRichAction> = initial_dynamic
@@ -911,8 +915,6 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         more_actions,
         vec![
             TrayRichAction::CloseAllConnections,
-            TrayRichAction::CopyTerminalProxyCommand,
-            TrayRichAction::RestartKernel,
             TrayRichAction::UpdateActiveProfile,
             TrayRichAction::UpdateAllProfiles,
             TrayRichAction::OpenDataDir,
@@ -925,6 +927,11 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
     );
     assert_eq!(initial_dynamic.profiles_label, "Profiles");
     assert_eq!(initial_dynamic.outbound_label, "Outbound");
+    assert_eq!(initial_dynamic.proxies_label, "Proxy Nodes");
+    assert_eq!(
+        initial_dynamic.copy_terminal_proxy_label,
+        "Copy Terminal Proxy Command"
+    );
     assert_eq!(initial_dynamic.restart_kernel_label, "Restart Kernel");
     assert_eq!(initial_dynamic.profiles.len(), 2);
     assert!(
@@ -941,8 +948,7 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
     );
 
     let group = initial_dynamic
-        .primary_group
-        .as_ref()
+        .primary_group()
         .expect("primary selector group should be present");
     assert_eq!(group.name, "Proxy");
     assert_eq!(group.selected.as_deref(), Some("hk-01"));
@@ -972,8 +978,7 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
             cx.read(|cx| {
                 tray.read(cx)
                     .dynamic_menu()
-                    .primary_group
-                    .as_ref()
+                    .primary_group()
                     .and_then(|g| g.selected.as_deref())
                     == Some("jp-02")
             })
@@ -1128,8 +1133,7 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
             cx.read(|cx| {
                 tray.read(cx)
                     .dynamic_menu()
-                    .primary_group
-                    .as_ref()
+                    .primary_group()
                     .map(|g| g.name.as_str())
                     == Some("GLOBAL")
             })
@@ -1145,7 +1149,7 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         cx,
         Duration::from_secs(2),
         "direct mode hides tray primary outbound submenu",
-        |cx| cx.read(|cx| tray.read(cx).dynamic_menu().primary_group.is_none()),
+        |cx| cx.read(|cx| tray.read(cx).dynamic_menu().outbound_groups.is_empty()),
     );
 
     backend_handle
@@ -1161,13 +1165,183 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
             cx.read(|cx| {
                 tray.read(cx)
                     .dynamic_menu()
-                    .primary_group
-                    .as_ref()
+                    .primary_group()
                     .map(|g| g.name.as_str())
                     == Some("Proxy")
             })
         },
     );
+
+    // 6. Delay-testing throttling: latency-only updates while `delay_testing` is active do NOT
+    //    rebuild the tray menu; once `delay_testing` finishes, a single flush delivers all results.
+    let pushes_before_delay_test = backend_handle.lock().unwrap().dynamic_menu_history().len();
+    handle.snapshots().publish_proxies(|p| {
+        p.delay_testing.insert("hk-01".into());
+        p.delay_testing.insert("jp-02".into());
+        if let Some(n) = p.nodes.get_mut("hk-01") {
+            n.latest_delay_ms = Some(19);
+        }
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore observes delay_testing hk-01",
+        |cx| cx.read(|cx| store.read(cx).proxies().delay_testing.contains("hk-01")),
+    );
+    handle.snapshots().publish_proxies(|p| {
+        if let Some(n) = p.nodes.get_mut("jp-02") {
+            n.latest_delay_ms = Some(29);
+        }
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore observes updated jp-02 delay while testing",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .proxies()
+                    .nodes
+                    .get("jp-02")
+                    .and_then(|n| n.latest_delay_ms)
+                    == Some(29)
+            })
+        },
+    );
+    assert_eq!(
+        backend_handle.lock().unwrap().dynamic_menu_history().len(),
+        pushes_before_delay_test,
+        "delay-only updates during delay_testing must not trigger tray menu rebuilds"
+    );
+
+    // Finish delay test -> single flush with both updated delays.
+    handle.snapshots().publish_proxies(|p| {
+        p.delay_testing.clear();
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "single tray menu flush on delay_testing completion",
+        |cx| {
+            cx.read(|cx| {
+                tray.read(cx)
+                    .dynamic_menu()
+                    .primary_group()
+                    .is_some_and(|g| {
+                        g.nodes
+                            .iter()
+                            .any(|n| n.name == "hk-01" && n.delay_ms == Some(19))
+                            && g.nodes
+                                .iter()
+                                .any(|n| n.name == "jp-02" && n.delay_ms == Some(29))
+                    })
+            })
+        },
+    );
+    assert_eq!(
+        backend_handle.lock().unwrap().dynamic_menu_history().len(),
+        pushes_before_delay_test + 1,
+        "ending delay_testing must emit exactly one coalesced tray menu flush"
+    );
+
+    // 7. ToggleWindow activates an occluded (visible, inactive) window instead of hiding it,
+    //    hides an active window, and HideWindow always hides.
+    let (foreground, open_task) = cx.update(|cx| {
+        (
+            cx.foreground_executor().clone(),
+            tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx)),
+        )
+    });
+    let main_win = foreground.block_test(open_task).expect("open main window");
+    cx.update_window(main_win, |_, window, _| {
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // Open a second window to steal active focus so `main_win` becomes visible-but-occluded.
+    let other_task = cx.update(|cx| {
+        cx.open_window(gpui::WindowOptions::default(), |_, cx| {
+            cx.new(|_| gpui::Empty)
+        })
+    });
+    let other_win = foreground
+        .block_test(other_task)
+        .expect("open occluding window");
+    cx.update_window(other_win.into(), |_, window, _| {
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let main_is_active_before = cx
+        .update_window(main_win, |_, window, _| window.is_window_active())
+        .unwrap();
+    assert!(
+        !main_is_active_before,
+        "main window should be inactive while occluded by another window"
+    );
+
+    // ToggleWindow while occluded -> activates main window rather than hiding it!
+    tray.update(cx, |ctrl, cx| {
+        ctrl.handle_action(TrayAction::ToggleWindow, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| tray.read(cx).active_window()),
+        Some(main_win),
+        "ToggleWindow on an occluded window must keep it open and focus it"
+    );
+    assert!(
+        cx.update_window(main_win, |_, window, _| window.is_window_active())
+            .unwrap(),
+        "ToggleWindow on an occluded window must activate it"
+    );
+
+    // ToggleWindow while active -> hides main window to tray!
+    tray.update(cx, |ctrl, cx| {
+        ctrl.handle_action(TrayAction::ToggleWindow, cx)
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "ToggleWindow on an active window hides it",
+        |cx| cx.read(|cx| tray.read(cx).active_window().is_none()),
+    );
+
+    // Reopen, occlude again, and verify explicit HideWindow still hides unconditionally.
+    let (foreground, open_task2) = cx.update(|cx| {
+        (
+            cx.foreground_executor().clone(),
+            tray.update(cx, |ctrl, cx| ctrl.show_or_focus_window(cx)),
+        )
+    });
+    let main_win2 = foreground
+        .block_test(open_task2)
+        .expect("reopen main window");
+    cx.update_window(other_win.into(), |_, window, _| {
+        window.activate_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    tray.update(cx, |ctrl, cx| {
+        ctrl.handle_action(TrayAction::HideWindow, cx)
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "HideWindow hides even when main window is inactive",
+        |cx| {
+            cx.read(|cx| {
+                tray.read(cx).active_window().is_none()
+                    && !tray.read(cx).menu_state().window_visible
+            })
+        },
+    );
+    let _ = main_win2;
+    let _ = cx.update_window(other_win.into(), |_, window, _| {
+        window.remove_window();
+    });
+    cx.run_until_parked();
 
     rt.block_on(async {
         handle.shutdown().await.unwrap();

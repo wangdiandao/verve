@@ -12,15 +12,14 @@ use tokio::sync::mpsc;
 use crate::SysError;
 #[cfg(target_os = "linux")]
 use crate::tray::{
-    TrayAction, TrayBackend, TrayDynamicMenu, TrayMenuState, TrayRichAction, render_tray_icon_rgba,
+    LeftClickDebouncer, MAX_TRAY_GROUPS, MAX_TRAY_NODES_SINGLE_GROUP, MAX_TRAY_PROFILES,
+    TRAY_LEFT_CLICK_DEBOUNCE, TrayAction, TrayBackend, TrayDynamicMenu, TrayMenuState,
+    TrayOutboundGroup, TrayRichAction, adaptive_tray_nodes_per_group, bounded_tray_indices,
+    render_tray_icon_rgba,
 };
 
 #[cfg(target_os = "linux")]
 const ICON_SIZE: u32 = 32;
-#[cfg(target_os = "linux")]
-const MAX_TRAY_PROFILES: usize = 30;
-#[cfg(target_os = "linux")]
-const MAX_TRAY_OUTBOUND_NODES: usize = 50;
 
 #[cfg(target_os = "linux")]
 enum WorkerCmd {
@@ -35,6 +34,7 @@ struct KsniState {
     state: TrayMenuState,
     dynamic: TrayDynamicMenu,
     tooltip_detail: String,
+    click_debouncer: LeftClickDebouncer,
     action_tx: mpsc::UnboundedSender<TrayAction>,
     rich_tx: Option<mpsc::UnboundedSender<TrayRichAction>>,
 }
@@ -105,21 +105,28 @@ impl ksni::Tray for KsniState {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send_basic(TrayAction::ToggleWindow);
+        if self.click_debouncer.allow_now() {
+            self.send_basic(TrayAction::ToggleWindow);
+        }
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::*;
 
+        let is_visible = self.state.window_visible;
         let mut items: Vec<ksni::MenuItem<Self>> = vec![
             StandardItem {
-                label: if self.state.window_visible {
+                label: if is_visible {
                     self.state.labels.hide_window.clone()
                 } else {
                     self.state.labels.show_window.clone()
                 },
-                activate: Box::new(|this: &mut Self| {
-                    this.send_basic(TrayAction::ToggleWindow);
+                activate: Box::new(move |this: &mut Self| {
+                    this.send_basic(if is_visible {
+                        TrayAction::HideWindow
+                    } else {
+                        TrayAction::ShowWindow
+                    });
                 }),
                 ..Default::default()
             }
@@ -172,21 +179,38 @@ impl ksni::Tray for KsniState {
             .into(),
         ];
 
+        let non_empty_groups: Vec<&TrayOutboundGroup> = self
+            .dynamic
+            .outbound_groups
+            .iter()
+            .filter(|g| !g.nodes.is_empty())
+            .collect();
         let has_dynamic = !self.dynamic.profiles.is_empty()
-            || self.dynamic.primary_group.is_some()
+            || !non_empty_groups.is_empty()
+            || self.dynamic.show_copy_terminal_proxy
             || self.dynamic.show_restart_kernel
             || !self.dynamic.more.is_empty();
         if has_dynamic {
             items.push(ksni::MenuItem::Separator);
         }
 
+        let mut reserved_items = usize::from(self.dynamic.show_copy_terminal_proxy)
+            + usize::from(self.dynamic.show_restart_kernel)
+            + if self.dynamic.more.is_empty() {
+                0
+            } else {
+                1 + self.dynamic.more.len()
+            };
+
         if !self.dynamic.profiles.is_empty() {
-            let mut submenu: Vec<ksni::MenuItem<Self>> = self
-                .dynamic
-                .profiles
-                .iter()
-                .take(MAX_TRAY_PROFILES)
-                .map(|profile| {
+            let (indices, local_omitted) =
+                bounded_tray_indices(&self.dynamic.profiles, MAX_TRAY_PROFILES, |p| p.active);
+            let total_omitted = self.dynamic.omitted_profiles.saturating_add(local_omitted);
+            reserved_items += 1 + indices.len() + usize::from(total_omitted > 0);
+            let mut submenu: Vec<ksni::MenuItem<Self>> = indices
+                .into_iter()
+                .map(|idx| {
+                    let profile = &self.dynamic.profiles[idx];
                     let id = profile.id.clone();
                     CheckmarkItem {
                         label: profile.name.clone(),
@@ -199,15 +223,10 @@ impl ksni::Tray for KsniState {
                     .into()
                 })
                 .collect();
-            let omitted = self
-                .dynamic
-                .profiles
-                .len()
-                .saturating_sub(MAX_TRAY_PROFILES);
-            if omitted > 0 {
+            if total_omitted > 0 {
                 submenu.push(
                     StandardItem {
-                        label: format!("… (+{omitted} more)"),
+                        label: self.dynamic.format_omitted_label(total_omitted),
                         enabled: false,
                         ..Default::default()
                     }
@@ -224,54 +243,141 @@ impl ksni::Tray for KsniState {
             );
         }
 
-        if let Some(group) = self.dynamic.primary_group.as_ref()
-            && !group.nodes.is_empty()
-        {
-            let group_name = group.name.clone();
-            let mut submenu: Vec<ksni::MenuItem<Self>> = group
-                .nodes
-                .iter()
-                .take(MAX_TRAY_OUTBOUND_NODES)
-                .map(|node| {
-                    let g = group_name.clone();
-                    let n = node.name.clone();
-                    let label = match node.delay_ms {
-                        Some(ms) => format!("{} ({ms} ms)", node.name),
-                        None => node.name.clone(),
-                    };
-                    CheckmarkItem {
+        if !non_empty_groups.is_empty() {
+            let visible_groups = &non_empty_groups[..non_empty_groups.len().min(MAX_TRAY_GROUPS)];
+            let local_omitted_groups = non_empty_groups.len().saturating_sub(visible_groups.len());
+            let total_omitted_groups = self
+                .dynamic
+                .omitted_groups
+                .saturating_add(local_omitted_groups);
+            let group_overhead = if visible_groups.len() == 1 {
+                1 + usize::from(
+                    visible_groups[0].omitted_nodes > 0
+                        || visible_groups[0].nodes.len() > MAX_TRAY_NODES_SINGLE_GROUP,
+                )
+            } else {
+                1 + visible_groups.len() * 2 + usize::from(total_omitted_groups > 0)
+            };
+            let per_group_cap = adaptive_tray_nodes_per_group(
+                visible_groups.len(),
+                reserved_items + group_overhead,
+            );
+
+            let build_group_items = |group: &TrayOutboundGroup| -> Vec<ksni::MenuItem<Self>> {
+                let (indices, local_omitted) =
+                    bounded_tray_indices(&group.nodes, per_group_cap, |n| n.active);
+                let group_name = group.name.clone();
+                let mut submenu: Vec<ksni::MenuItem<Self>> = indices
+                    .into_iter()
+                    .map(|idx| {
+                        let node = &group.nodes[idx];
+                        let g = group_name.clone();
+                        let n = node.name.clone();
+                        let label = match node.delay_ms {
+                            Some(ms) => format!("{} ({ms} ms)", node.name),
+                            None => node.name.clone(),
+                        };
+                        CheckmarkItem {
+                            label,
+                            checked: node.active,
+                            activate: Box::new(move |this: &mut Self| {
+                                this.send_rich(TrayRichAction::SelectOutboundNode {
+                                    group: g.clone(),
+                                    node: n.clone(),
+                                });
+                            }),
+                            ..Default::default()
+                        }
+                        .into()
+                    })
+                    .collect();
+                let total_omitted = group.omitted_nodes.saturating_add(local_omitted);
+                if total_omitted > 0 {
+                    submenu.push(
+                        StandardItem {
+                            label: self.dynamic.format_omitted_label(total_omitted),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+                submenu
+            };
+
+            if visible_groups.len() == 1 {
+                let group = visible_groups[0];
+                let title_prefix = if group.name.eq_ignore_ascii_case("GLOBAL") {
+                    self.dynamic.outbound_label.as_str()
+                } else {
+                    group.name.as_str()
+                };
+                let label = match group.selected.as_deref() {
+                    Some(sel) if !sel.is_empty() => format!("{title_prefix}: {sel}"),
+                    _ => title_prefix.to_owned(),
+                };
+                items.push(
+                    SubMenu {
                         label,
-                        checked: node.active,
-                        activate: Box::new(move |this: &mut Self| {
-                            this.send_rich(TrayRichAction::SelectOutboundNode {
-                                group: g.clone(),
-                                node: n.clone(),
-                            });
-                        }),
+                        submenu: build_group_items(group),
                         ..Default::default()
                     }
-                    .into()
-                })
-                .collect();
-            let omitted = group.nodes.len().saturating_sub(MAX_TRAY_OUTBOUND_NODES);
-            if omitted > 0 {
-                submenu.push(
-                    StandardItem {
-                        label: format!("… (+{omitted} more)"),
-                        enabled: false,
+                    .into(),
+                );
+            } else {
+                let parent_prefix = if self.dynamic.proxies_label.trim().is_empty() {
+                    self.dynamic.outbound_label.as_str()
+                } else {
+                    self.dynamic.proxies_label.as_str()
+                };
+                let parent_label = match visible_groups[0].selected.as_deref() {
+                    Some(sel) if !sel.is_empty() => format!("{parent_prefix}: {sel}"),
+                    _ => parent_prefix.to_owned(),
+                };
+                let mut parent_items: Vec<ksni::MenuItem<Self>> = visible_groups
+                    .iter()
+                    .copied()
+                    .map(|group| {
+                        let group_label = match group.selected.as_deref() {
+                            Some(sel) if !sel.is_empty() => format!("{} · {sel}", group.name),
+                            _ => group.name.clone(),
+                        };
+                        SubMenu {
+                            label: group_label,
+                            submenu: build_group_items(group),
+                            ..Default::default()
+                        }
+                        .into()
+                    })
+                    .collect();
+                if total_omitted_groups > 0 {
+                    parent_items.push(
+                        StandardItem {
+                            label: self.dynamic.format_omitted_label(total_omitted_groups),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+                items.push(
+                    SubMenu {
+                        label: parent_label,
+                        submenu: parent_items,
                         ..Default::default()
                     }
                     .into(),
                 );
             }
-            let label = match group.selected.as_deref() {
-                Some(sel) if !sel.is_empty() => format!("{}: {sel}", self.dynamic.outbound_label),
-                _ => self.dynamic.outbound_label.clone(),
-            };
+        }
+
+        if self.dynamic.show_copy_terminal_proxy {
             items.push(
-                SubMenu {
-                    label,
-                    submenu,
+                StandardItem {
+                    label: self.dynamic.copy_terminal_proxy_label.clone(),
+                    activate: Box::new(|this: &mut Self| {
+                        this.send_rich(TrayRichAction::CopyTerminalProxyCommand);
+                    }),
                     ..Default::default()
                 }
                 .into(),
@@ -393,6 +499,7 @@ impl LinuxKsniTray {
                         },
                         dynamic: TrayDynamicMenu::default(),
                         tooltip_detail: String::new(),
+                        click_debouncer: LeftClickDebouncer::new(TRAY_LEFT_CLICK_DEBOUNCE),
                         action_tx,
                         rich_tx,
                     };
@@ -407,30 +514,45 @@ impl LinuxKsniTray {
                         }
                     };
 
-                    while let Some(cmd) = cmd_rx.recv().await {
-                        match cmd {
-                            WorkerCmd::Update(next_state) => {
-                                let _ = handle
-                                    .update(move |tray: &mut KsniState| {
-                                        tray.state = *next_state;
-                                    })
-                                    .await;
+                    while let Some(first_cmd) = cmd_rx.recv().await {
+                        let mut shutdown = false;
+                        let mut latest_state: Option<TrayMenuState> = None;
+                        let mut latest_dynamic: Option<TrayDynamicMenu> = None;
+                        let mut latest_detail: Option<String> = None;
+
+                        let mut next = Some(first_cmd);
+                        while let Some(cmd) = next {
+                            match cmd {
+                                WorkerCmd::Update(s) => latest_state = Some(*s),
+                                WorkerCmd::UpdateDynamic(d) => latest_dynamic = Some(*d),
+                                WorkerCmd::UpdateTooltipDetail(t) => latest_detail = Some(t),
+                                WorkerCmd::Shutdown => {
+                                    shutdown = true;
+                                    break;
+                                }
                             }
-                            WorkerCmd::UpdateDynamic(next_dynamic) => {
-                                let _ = handle
-                                    .update(move |tray: &mut KsniState| {
-                                        tray.dynamic = *next_dynamic;
-                                    })
-                                    .await;
-                            }
-                            WorkerCmd::UpdateTooltipDetail(detail) => {
-                                let _ = handle
-                                    .update(move |tray: &mut KsniState| {
-                                        tray.tooltip_detail = detail;
-                                    })
-                                    .await;
-                            }
-                            WorkerCmd::Shutdown => break,
+                            next = cmd_rx.try_recv().ok();
+                        }
+                        if shutdown {
+                            break;
+                        }
+                        if latest_state.is_some()
+                            || latest_dynamic.is_some()
+                            || latest_detail.is_some()
+                        {
+                            let _ = handle
+                                .update(move |tray: &mut KsniState| {
+                                    if let Some(s) = latest_state {
+                                        tray.state = s;
+                                    }
+                                    if let Some(d) = latest_dynamic {
+                                        tray.dynamic = d;
+                                    }
+                                    if let Some(t) = latest_detail {
+                                        tray.tooltip_detail = t;
+                                    }
+                                })
+                                .await;
                         }
                     }
 

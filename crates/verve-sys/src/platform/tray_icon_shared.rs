@@ -12,31 +12,29 @@ use crate::SysError;
 #[cfg(target_os = "macos")]
 use crate::tray::render_tray_template_icon_rgba;
 use crate::tray::{
-    TrayAction, TrayDynamicMenu, TrayIconState, TrayMenuLabels, TrayMenuState, TrayRichAction,
-    render_tray_icon_rgba,
+    LeftClickDebouncer, MAX_TRAY_GROUPS, MAX_TRAY_PROFILES, RETAINED_MENU_GENERATIONS, TrayAction,
+    TrayDynamicMenu, TrayIconState, TrayMenuLabels, TrayMenuState, TrayOutboundGroup,
+    TrayRichAction, adaptive_tray_nodes_per_group, bounded_tray_indices, render_tray_icon_rgba,
+    resolve_left_click_debounce,
 };
 
 const DEFAULT_ICON_SIZE: u32 = 32;
 const ID_TOGGLE_WINDOW: &str = "verve.tray.toggle_window";
+const ID_SHOW_WINDOW: &str = "verve.tray.show_window";
+const ID_HIDE_WINDOW: &str = "verve.tray.hide_window";
 const ID_MODE_RULE: &str = "verve.tray.mode.rule";
 const ID_MODE_GLOBAL: &str = "verve.tray.mode.global";
 const ID_MODE_DIRECT: &str = "verve.tray.mode.direct";
 const ID_SYSTEM_PROXY: &str = "verve.tray.system_proxy";
 const ID_TUN: &str = "verve.tray.tun";
+const ID_COPY_TERMINAL_PROXY: &str = "verve.tray.copy_terminal_proxy";
 const ID_RESTART_KERNEL: &str = "verve.tray.restart_kernel";
 const ID_QUIT: &str = "verve.tray.quit";
 
 /// Windows `NOTIFYICONDATAW::szTip` holds 128 UTF-16 code units including the trailing NUL.
 const TOOLTIP_MAX_UTF16_UNITS: usize = 127;
-/// Maximum profiles rendered in the native tray submenu before showing a truncation indicator.
-const MAX_TRAY_PROFILES: usize = 30;
-/// Maximum outbound nodes rendered in the native tray submenu before showing a truncation indicator.
-const MAX_TRAY_OUTBOUND_NODES: usize = 50;
 /// Maximum character length for a single dynamic submenu label.
 const MAX_TRAY_LABEL_CHARS: usize = 64;
-/// Number of recent menu generations retained so clicks on an already-open popup menu never
-/// mis-dispatch after a background menu rebuild.
-const RETAINED_MENU_GENERATIONS: usize = 4;
 
 struct ActionSink {
     basic_tx: mpsc::UnboundedSender<TrayAction>,
@@ -68,8 +66,23 @@ impl GenerationalDynamicMap {
 
 static ACTIVE_SINKS: OnceLock<Mutex<Option<ActionSink>>> = OnceLock::new();
 static DYNAMIC_ID_MAP: OnceLock<Mutex<GenerationalDynamicMap>> = OnceLock::new();
+static LEFT_CLICK_DEBOUNCER: OnceLock<Mutex<LeftClickDebouncer>> = OnceLock::new();
 static MENU_GENERATION: AtomicU64 = AtomicU64::new(1);
 static HANDLERS_INSTALLED: OnceLock<()> = OnceLock::new();
+
+fn effective_left_click_debounce() -> std::time::Duration {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+        // SAFETY: `GetDoubleClickTime` is a pure read-only Win32 query returning milliseconds.
+        let ms = unsafe { GetDoubleClickTime() };
+        resolve_left_click_debounce(Some(ms))
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_left_click_debounce(None)
+    }
+}
 
 /// Computes an appropriate RGBA icon render size for the current display/DPI.
 fn tray_icon_size() -> u32 {
@@ -172,12 +185,16 @@ pub(crate) fn install_global_handlers(
     *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActionSink { basic_tx, rich_tx });
 
     let _ = DYNAMIC_ID_MAP.get_or_init(|| Mutex::new(GenerationalDynamicMap::default()));
+    let _ = LEFT_CLICK_DEBOUNCER
+        .get_or_init(|| Mutex::new(LeftClickDebouncer::new(effective_left_click_debounce())));
 
     HANDLERS_INSTALLED.get_or_init(|| {
         MenuEvent::set_event_handler(Some(|event: MenuEvent| {
             let id = event.id().as_ref();
             let basic = match id {
                 ID_TOGGLE_WINDOW => Some(TrayAction::ToggleWindow),
+                ID_SHOW_WINDOW => Some(TrayAction::ShowWindow),
+                ID_HIDE_WINDOW => Some(TrayAction::HideWindow),
                 ID_MODE_RULE => Some(TrayAction::SetProxyMode("rule".into())),
                 ID_MODE_GLOBAL => Some(TrayAction::SetProxyMode("global".into())),
                 ID_MODE_DIRECT => Some(TrayAction::SetProxyMode("direct".into())),
@@ -188,6 +205,10 @@ pub(crate) fn install_global_handlers(
             };
             if let Some(action) = basic {
                 dispatch_basic(action);
+                return;
+            }
+            if id == ID_COPY_TERMINAL_PROXY {
+                dispatch_rich(TrayRichAction::CopyTerminalProxyCommand);
                 return;
             }
             if id == ID_RESTART_KERNEL {
@@ -209,7 +230,16 @@ pub(crate) fn install_global_handlers(
                 ..
             } = event
             {
-                dispatch_basic(TrayAction::ToggleWindow);
+                let allowed = LEFT_CLICK_DEBOUNCER
+                    .get_or_init(|| {
+                        Mutex::new(LeftClickDebouncer::new(effective_left_click_debounce()))
+                    })
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .allow_now();
+                if allowed {
+                    dispatch_basic(TrayAction::ToggleWindow);
+                }
             }
         }));
     });
@@ -288,34 +318,66 @@ pub(crate) fn build_tray_objects() -> Result<TrayObjects, SysError> {
     })
 }
 
-/// Selects at most `limit` items, always preserving the active item (if any) when truncated.
-fn bounded_indices<T>(
-    items: &[T],
-    limit: usize,
-    is_active: impl Fn(&T) -> bool,
-) -> (Vec<usize>, usize) {
-    if items.len() <= limit {
-        return ((0..items.len()).collect(), 0);
+fn append_group_nodes_submenu(
+    submenu: &Submenu,
+    group: &TrayOutboundGroup,
+    group_slot: usize,
+    per_group_cap: usize,
+    generation: u64,
+    dynamic: &TrayDynamicMenu,
+    next_dynamic_map: &mut HashMap<String, TrayRichAction>,
+) -> Result<(), SysError> {
+    let (indices, local_omitted) = bounded_tray_indices(&group.nodes, per_group_cap, |n| n.active);
+    for (slot, idx) in indices.into_iter().enumerate() {
+        let node = &group.nodes[idx];
+        let item_id = format!("verve.tray.g{generation}.outbound.{group_slot}.{slot}");
+        next_dynamic_map.insert(
+            item_id.clone(),
+            TrayRichAction::SelectOutboundNode {
+                group: group.name.clone(),
+                node: node.name.clone(),
+            },
+        );
+        let raw_text = match node.delay_ms {
+            Some(ms) => format!(
+                "{} ({ms} ms)",
+                truncate_label_chars(&node.name, MAX_TRAY_LABEL_CHARS)
+            ),
+            None => truncate_label_chars(&node.name, MAX_TRAY_LABEL_CHARS),
+        };
+        let text = format_menu_label(&raw_text, false);
+        let item = CheckMenuItem::with_id(item_id, text, true, node.active, None);
+        submenu
+            .append(&item)
+            .map_err(|err| SysError::Tray(err.to_string()))?;
     }
-    let mut indices: Vec<usize> = (0..limit).collect();
-    if let Some(active_idx) = items.iter().position(is_active)
-        && active_idx >= limit
-        && !indices.is_empty()
-    {
-        let last = indices.len() - 1;
-        indices[last] = active_idx;
+    let total_omitted = group.omitted_nodes.saturating_add(local_omitted);
+    if total_omitted > 0 {
+        let more_note = MenuItem::new(
+            format_menu_label(&dynamic.format_omitted_label(total_omitted), false),
+            false,
+            None,
+        );
+        submenu
+            .append(&more_note)
+            .map_err(|err| SysError::Tray(err.to_string()))?;
     }
-    let omitted = items.len().saturating_sub(indices.len());
-    (indices, omitted)
+    Ok(())
 }
 
 fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, SysError> {
-    let toggle_label = if state.window_visible {
-        format_menu_label(&state.labels.hide_window, false)
+    let (toggle_id, toggle_label) = if state.window_visible {
+        (
+            ID_HIDE_WINDOW,
+            format_menu_label(&state.labels.hide_window, false),
+        )
     } else {
-        format_menu_label(&state.labels.show_window, false)
+        (
+            ID_SHOW_WINDOW,
+            format_menu_label(&state.labels.show_window, false),
+        )
     };
-    let toggle_window = MenuItem::with_id(ID_TOGGLE_WINDOW, toggle_label, true, None);
+    let toggle_window = MenuItem::with_id(toggle_id, toggle_label, true, None);
     let mode_rule = CheckMenuItem::with_id(
         ID_MODE_RULE,
         format_menu_label(&state.labels.mode_rule, false),
@@ -373,8 +435,14 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
 
     let generation = MENU_GENERATION.fetch_add(1, Ordering::Relaxed);
     let mut next_dynamic_map: HashMap<String, TrayRichAction> = HashMap::new();
+    let non_empty_groups: Vec<&TrayOutboundGroup> = dynamic
+        .outbound_groups
+        .iter()
+        .filter(|g| !g.nodes.is_empty())
+        .collect();
     let has_dynamic_sections = !dynamic.profiles.is_empty()
-        || dynamic.primary_group.is_some()
+        || !non_empty_groups.is_empty()
+        || dynamic.show_copy_terminal_proxy
         || dynamic.show_restart_kernel
         || !dynamic.more.is_empty();
 
@@ -383,11 +451,21 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
             .map_err(|err| SysError::Tray(err.to_string()))?;
     }
 
+    let mut reserved_items = usize::from(dynamic.show_copy_terminal_proxy)
+        + usize::from(dynamic.show_restart_kernel)
+        + if dynamic.more.is_empty() {
+            0
+        } else {
+            1 + dynamic.more.len()
+        };
+
     if !dynamic.profiles.is_empty() {
         let profiles_submenu =
             Submenu::new(format_menu_label(&dynamic.profiles_label, false), true);
-        let (indices, omitted) =
-            bounded_indices(&dynamic.profiles, MAX_TRAY_PROFILES, |p| p.active);
+        let (indices, local_omitted) =
+            bounded_tray_indices(&dynamic.profiles, MAX_TRAY_PROFILES, |p| p.active);
+        let total_omitted = dynamic.omitted_profiles.saturating_add(local_omitted);
+        reserved_items += 1 + indices.len() + usize::from(total_omitted > 0);
         for (slot, idx) in indices.into_iter().enumerate() {
             let profile = &dynamic.profiles[idx];
             let item_id = format!("verve.tray.g{generation}.profile.{slot}");
@@ -406,8 +484,12 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
                 .append(&item)
                 .map_err(|err| SysError::Tray(err.to_string()))?;
         }
-        if omitted > 0 {
-            let more_note = MenuItem::new(format!("… (+{omitted} more)"), false, None);
+        if total_omitted > 0 {
+            let more_note = MenuItem::new(
+                format_menu_label(&dynamic.format_omitted_label(total_omitted), false),
+                false,
+                None,
+            );
             profiles_submenu
                 .append(&more_note)
                 .map_err(|err| SysError::Tray(err.to_string()))?;
@@ -416,50 +498,105 @@ fn build_menu(state: &TrayMenuState, dynamic: &TrayDynamicMenu) -> Result<Menu, 
             .map_err(|err| SysError::Tray(err.to_string()))?;
     }
 
-    if let Some(group) = dynamic.primary_group.as_ref()
-        && !group.nodes.is_empty()
-    {
-        let label = match group.selected.as_deref() {
-            Some(sel) if !sel.is_empty() => format!(
-                "{}: {}",
-                format_menu_label(&dynamic.outbound_label, false),
-                format_menu_label(sel, true)
-            ),
-            _ => format_menu_label(&dynamic.outbound_label, false),
+    if !non_empty_groups.is_empty() {
+        let visible_groups = &non_empty_groups[..non_empty_groups.len().min(MAX_TRAY_GROUPS)];
+        let local_omitted_groups = non_empty_groups.len().saturating_sub(visible_groups.len());
+        let total_omitted_groups = dynamic.omitted_groups.saturating_add(local_omitted_groups);
+        let group_overhead = if visible_groups.len() == 1 {
+            1 + usize::from(
+                visible_groups[0].omitted_nodes > 0
+                    || visible_groups[0].nodes.len() > crate::tray::MAX_TRAY_NODES_SINGLE_GROUP,
+            )
+        } else {
+            1 + visible_groups.len() * 2 + usize::from(total_omitted_groups > 0)
         };
-        let outbound_submenu = Submenu::new(label, true);
-        let (indices, omitted) =
-            bounded_indices(&group.nodes, MAX_TRAY_OUTBOUND_NODES, |n| n.active);
-        for (slot, idx) in indices.into_iter().enumerate() {
-            let node = &group.nodes[idx];
-            let item_id = format!("verve.tray.g{generation}.outbound.{slot}");
-            next_dynamic_map.insert(
-                item_id.clone(),
-                TrayRichAction::SelectOutboundNode {
-                    group: group.name.clone(),
-                    node: node.name.clone(),
-                },
-            );
-            let raw_text = match node.delay_ms {
-                Some(ms) => format!(
-                    "{} ({ms} ms)",
-                    truncate_label_chars(&node.name, MAX_TRAY_LABEL_CHARS)
-                ),
-                None => truncate_label_chars(&node.name, MAX_TRAY_LABEL_CHARS),
+        let per_group_cap =
+            adaptive_tray_nodes_per_group(visible_groups.len(), reserved_items + group_overhead);
+
+        if visible_groups.len() == 1 {
+            let group = visible_groups[0];
+            let title_prefix = if group.name.eq_ignore_ascii_case("GLOBAL") {
+                format_menu_label(&dynamic.outbound_label, false)
+            } else {
+                format_menu_label(&group.name, true)
             };
-            let text = format_menu_label(&raw_text, false);
-            let item = CheckMenuItem::with_id(item_id, text, true, node.active, None);
-            outbound_submenu
-                .append(&item)
+            let label = match group.selected.as_deref() {
+                Some(sel) if !sel.is_empty() => {
+                    format!("{title_prefix}: {}", format_menu_label(sel, true))
+                }
+                _ => title_prefix,
+            };
+            let outbound_submenu = Submenu::new(label, true);
+            append_group_nodes_submenu(
+                &outbound_submenu,
+                group,
+                0,
+                per_group_cap,
+                generation,
+                dynamic,
+                &mut next_dynamic_map,
+            )?;
+            menu.append(&outbound_submenu)
+                .map_err(|err| SysError::Tray(err.to_string()))?;
+        } else {
+            let parent_prefix = if dynamic.proxies_label.trim().is_empty() {
+                format_menu_label(&dynamic.outbound_label, false)
+            } else {
+                format_menu_label(&dynamic.proxies_label, false)
+            };
+            let parent_label = match visible_groups[0].selected.as_deref() {
+                Some(sel) if !sel.is_empty() => {
+                    format!("{parent_prefix}: {}", format_menu_label(sel, true))
+                }
+                _ => parent_prefix,
+            };
+            let parent_submenu = Submenu::new(parent_label, true);
+            for (group_slot, group) in visible_groups.iter().enumerate() {
+                let group_label = match group.selected.as_deref() {
+                    Some(sel) if !sel.is_empty() => format!(
+                        "{} · {}",
+                        format_menu_label(&group.name, true),
+                        format_menu_label(sel, true)
+                    ),
+                    _ => format_menu_label(&group.name, true),
+                };
+                let group_submenu = Submenu::new(group_label, true);
+                append_group_nodes_submenu(
+                    &group_submenu,
+                    group,
+                    group_slot,
+                    per_group_cap,
+                    generation,
+                    dynamic,
+                    &mut next_dynamic_map,
+                )?;
+                parent_submenu
+                    .append(&group_submenu)
+                    .map_err(|err| SysError::Tray(err.to_string()))?;
+            }
+            if total_omitted_groups > 0 {
+                let more_groups = MenuItem::new(
+                    format_menu_label(&dynamic.format_omitted_label(total_omitted_groups), false),
+                    false,
+                    None,
+                );
+                parent_submenu
+                    .append(&more_groups)
+                    .map_err(|err| SysError::Tray(err.to_string()))?;
+            }
+            menu.append(&parent_submenu)
                 .map_err(|err| SysError::Tray(err.to_string()))?;
         }
-        if omitted > 0 {
-            let more_note = MenuItem::new(format!("… (+{omitted} more)"), false, None);
-            outbound_submenu
-                .append(&more_note)
-                .map_err(|err| SysError::Tray(err.to_string()))?;
-        }
-        menu.append(&outbound_submenu)
+    }
+
+    if dynamic.show_copy_terminal_proxy {
+        let copy_item = MenuItem::with_id(
+            ID_COPY_TERMINAL_PROXY,
+            format_menu_label(&dynamic.copy_terminal_proxy_label, false),
+            true,
+            None,
+        );
+        menu.append(&copy_item)
             .map_err(|err| SysError::Tray(err.to_string()))?;
     }
 
@@ -526,28 +663,67 @@ impl TrayObjects {
         Ok(())
     }
 
-    pub(crate) fn apply_state(&mut self, state: &TrayMenuState) -> Result<(), SysError> {
-        if self.last_state.as_ref() == Some(state)
-            && self.last_icon_state == self.desired_icon_state
+    /// Coalesces optional state, dynamic menu, and tooltip detail updates into at most one
+    /// native menu rebuild and one tooltip refresh.
+    pub(crate) fn apply_batch(
+        &mut self,
+        state: Option<&TrayMenuState>,
+        dynamic: Option<&TrayDynamicMenu>,
+        detail: Option<&str>,
+    ) -> Result<(), SysError> {
+        let state_changed = state.is_some_and(|s| self.last_state.as_ref() != Some(s));
+        let icon_stale = state.is_some() && self.last_icon_state != self.desired_icon_state;
+        let dynamic_changed = dynamic.is_some_and(|d| &self.last_dynamic != d);
+
+        if let Some(d) = dynamic
+            && dynamic_changed
         {
-            return Ok(());
+            self.last_dynamic = d.clone();
         }
 
-        let menu = build_menu(state, &self.last_dynamic)?;
-        self.tray_icon.set_menu(Some(Box::new(menu)));
+        if state_changed || dynamic_changed || icon_stale {
+            let effective_state = state
+                .cloned()
+                .or_else(|| self.last_state.clone())
+                .unwrap_or_else(|| TrayMenuState {
+                    proxy_mode: "rule".into(),
+                    ..Default::default()
+                });
+            let menu = build_menu(&effective_state, &self.last_dynamic)?;
+            self.tray_icon.set_menu(Some(Box::new(menu)));
+        }
 
-        let next_icon_state = state.icon_state();
-        self.desired_icon_state = next_icon_state;
-        self.last_state = Some(state.clone());
+        let mut icon_result = Ok(());
+        if let Some(s) = state
+            && (state_changed || icon_stale)
+        {
+            let next_icon_state = s.icon_state();
+            self.desired_icon_state = next_icon_state;
+            self.last_state = Some(s.clone());
+            if next_icon_state != self.last_icon_state {
+                icon_result = self.set_icon_state(next_icon_state);
+            }
+        }
 
-        let icon_result = if next_icon_state != self.last_icon_state {
-            self.set_icon_state(next_icon_state)
+        let detail_changed = if let Some(d) = detail
+            && self.tooltip_detail != d
+        {
+            d.clone_into(&mut self.tooltip_detail);
+            true
         } else {
-            Ok(())
+            false
         };
 
-        self.refresh_tooltip();
+        if state_changed || icon_stale || detail_changed {
+            self.refresh_tooltip();
+        }
+
         icon_result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn apply_state(&mut self, state: &TrayMenuState) -> Result<(), SysError> {
+        self.apply_batch(Some(state), None, None)
     }
 
     /// Re-applies the latest desired icon, tooltip, and menu after Windows Explorer restarts
@@ -570,11 +746,9 @@ impl TrayObjects {
         self.refresh_tooltip();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn apply_tooltip_detail(&mut self, detail: &str) {
-        if self.tooltip_detail != detail {
-            detail.clone_into(&mut self.tooltip_detail);
-            self.refresh_tooltip();
-        }
+        let _ = self.apply_batch(None, None, Some(detail));
     }
 
     fn refresh_tooltip(&mut self) {
@@ -606,18 +780,9 @@ impl TrayObjects {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn apply_dynamic_menu(&mut self, dynamic: &TrayDynamicMenu) -> Result<(), SysError> {
-        if &self.last_dynamic == dynamic {
-            return Ok(());
-        }
-        self.last_dynamic = dynamic.clone();
-        let state = self.last_state.clone().unwrap_or_else(|| TrayMenuState {
-            proxy_mode: "rule".into(),
-            ..Default::default()
-        });
-        let menu = build_menu(&state, &self.last_dynamic)?;
-        self.tray_icon.set_menu(Some(Box::new(menu)));
-        Ok(())
+        self.apply_batch(None, Some(dynamic), None)
     }
 }
 
@@ -655,16 +820,17 @@ mod tests {
     #[test]
     fn bounded_indices_preserves_active_item_past_cap() {
         let items: Vec<usize> = (0..100).collect();
-        let (indices, omitted) = bounded_indices(&items, 50, |&v| v == 87);
+        let (indices, omitted) = bounded_tray_indices(&items, 50, |&v| v == 87);
         assert_eq!(indices.len(), 50);
         assert_eq!(omitted, 50);
         assert!(indices.contains(&87));
     }
 
     #[test]
-    fn generational_dynamic_map_retains_recent_generations_and_evicts_old() {
+    fn generational_dynamic_map_retains_16_generations_and_evicts_older() {
+        assert_eq!(RETAINED_MENU_GENERATIONS, 16);
         let mut map = GenerationalDynamicMap::default();
-        for g in 1..=6u64 {
+        for g in 1..=18u64 {
             let mut m = HashMap::new();
             m.insert(
                 format!("verve.tray.g{g}.profile.0"),
@@ -672,7 +838,7 @@ mod tests {
             );
             map.push(g, m);
         }
-        // Generations 3..=6 retained, 1..=2 evicted.
+        // Generations 3..=18 retained (16 generations), 1..=2 evicted.
         assert_eq!(map.get("verve.tray.g1.profile.0"), None);
         assert_eq!(map.get("verve.tray.g2.profile.0"), None);
         assert_eq!(
@@ -680,8 +846,84 @@ mod tests {
             Some(TrayRichAction::SelectProfile("p3".into()))
         );
         assert_eq!(
-            map.get("verve.tray.g6.profile.0"),
-            Some(TrayRichAction::SelectProfile("p6".into()))
+            map.get("verve.tray.g18.profile.0"),
+            Some(TrayRichAction::SelectProfile("p18".into()))
         );
+    }
+
+    #[test]
+    fn build_menu_handles_1_5_and_20_groups_within_400_item_budget() {
+        use crate::tray::{MAX_TRAY_TOTAL_DYNAMIC_ITEMS, TrayOutboundNodeItem, TrayProfileItem};
+
+        let _ = DYNAMIC_ID_MAP.get_or_init(|| Mutex::new(GenerationalDynamicMap::default()));
+        let state = TrayMenuState {
+            window_visible: true,
+            proxy_mode: "rule".into(),
+            ..Default::default()
+        };
+
+        for group_count in [1usize, 5, 20] {
+            let profiles: Vec<TrayProfileItem> = (0..35)
+                .map(|i| TrayProfileItem {
+                    id: format!("p-{i}"),
+                    name: format!("Profile & {i}"),
+                    active: i == 33,
+                })
+                .collect();
+            let groups: Vec<TrayOutboundGroup> = (0..group_count)
+                .map(|g| {
+                    let nodes: Vec<TrayOutboundNodeItem> = (0..80)
+                        .map(|n| TrayOutboundNodeItem {
+                            name: format!("g{g}-node-{n}"),
+                            delay_ms: Some((n as u32) + 10),
+                            active: n == 75,
+                        })
+                        .collect();
+                    TrayOutboundGroup {
+                        name: format!("Group {g}"),
+                        selected: Some(format!("g{g}-node-75")),
+                        nodes,
+                        omitted_nodes: 0,
+                    }
+                })
+                .collect();
+            let dynamic = TrayDynamicMenu {
+                profiles,
+                outbound_groups: groups,
+                show_copy_terminal_proxy: true,
+                show_restart_kernel: true,
+                ..Default::default()
+            };
+            let menu = build_menu(&state, &dynamic).expect("native menu build must succeed");
+            let gen_id = MENU_GENERATION.load(Ordering::Relaxed) - 1;
+            let guard = DYNAMIC_ID_MAP
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let (_, registered) = guard
+                .generations
+                .iter()
+                .rev()
+                .find(|(g, _)| *g == gen_id)
+                .expect("generation recorded in map");
+            assert!(
+                registered.len() <= MAX_TRAY_TOTAL_DYNAMIC_ITEMS,
+                "group_count={group_count} registered {} dynamic items (> 400)",
+                registered.len()
+            );
+            let shown_groups = group_count.min(MAX_TRAY_GROUPS);
+            for g in 0..shown_groups {
+                let expected = TrayRichAction::SelectOutboundNode {
+                    group: format!("Group {g}"),
+                    node: format!("g{g}-node-75"),
+                };
+                assert!(
+                    registered.values().any(|action| action == &expected),
+                    "active node for Group {g} must be registered in menu action map"
+                );
+            }
+            drop(menu);
+        }
     }
 }
