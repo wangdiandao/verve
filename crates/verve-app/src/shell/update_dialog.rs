@@ -622,7 +622,7 @@ impl UpdateDialogView {
                     status_box = status_box.child(
                         div().w_full().flex().justify_end().child(
                             div().id("verve-update-speed-eta").child(
-                                Text::label_small(metrics_text)
+                                Text::label_medium(metrics_text)
                                     .color_override(tokens.on_surface_variant),
                             ),
                         ),

@@ -670,19 +670,22 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                         _ = cancel.cancelled() => {
                             return Err(CoreError::UpdateCheck("update download cancelled".into()));
                         }
-                        res = send_get_on_route(
-                            &asset.download_url,
-                            DEFAULT_UPDATE_USER_AGENT,
-                            None,
-                            Some(connect_timeout),
-                            &headers,
-                            route,
-                        ) => res,
+                        timed = tokio::time::timeout(
+                            self.chunk_idle_timeout,
+                            send_get_on_route(
+                                &asset.download_url,
+                                DEFAULT_UPDATE_USER_AGENT,
+                                None,
+                                Some(connect_timeout),
+                                &headers,
+                                route,
+                            ),
+                        ) => timed,
                     };
 
                     let mut resp = match resp_res {
-                        Ok(resp) => resp,
-                        Err(err) => {
+                        Ok(Ok(resp)) => resp,
+                        Ok(Err(err)) => {
                             let core_err = CoreError::UpdateCheck(format!(
                                 "installer download request failed via {}: {}",
                                 route.label(),
@@ -695,6 +698,23 @@ impl UpdateDownloader for ReqwestUpdateDownloader {
                                 downloaded,
                                 error = %core_err,
                                 "installer download connect failed; retrying"
+                            );
+                            last_err = Some(core_err);
+                            continue;
+                        }
+                        Err(_) => {
+                            let core_err = CoreError::UpdateCheck(format!(
+                                "installer download timed out after {}s waiting for response headers via {}",
+                                self.chunk_idle_timeout.as_secs().max(1),
+                                route.label(),
+                            ));
+                            tracing::debug!(
+                                attempt = attempt + 1,
+                                max_attempts,
+                                route = route.label(),
+                                downloaded,
+                                error = %core_err,
+                                "installer download timed out waiting for response headers; retrying"
                             );
                             last_err = Some(core_err);
                             continue;
@@ -1799,6 +1819,76 @@ mod tests {
             )
             .await
             .expect("stalled proxy must fall back to next route and resume via Range");
+        origin_task.await.expect("origin task");
+        proxy_task.abort();
+
+        assert_eq!(std::fs::read(&final_path).expect("read final"), payload);
+    }
+
+    #[tokio::test]
+    async fn reqwest_downloader_times_out_on_silent_response_headers_and_falls_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0..2048u32).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+        let expected_sha = format_sha256_hex(&Sha256::digest(&payload));
+
+        // Blackhole proxy: completes TCP handshake and reads request, but never sends headers.
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent proxy");
+        let proxy_port = proxy_listener.local_addr().expect("proxy addr").port();
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = proxy_listener.accept().await.expect("accept silent proxy");
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(sock);
+        });
+
+        // Healthy origin served when downloader times out on headers and falls back.
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind origin");
+        let origin_port = origin_listener.local_addr().expect("origin addr").port();
+        let origin_payload = payload.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.expect("accept origin");
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                origin_payload.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.expect("origin hdr");
+            sock.write_all(&origin_payload)
+                .await
+                .expect("origin payload");
+            let _ = sock.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asset = UpdateAsset {
+            name: "Verve-1.0.3-windows-x64-setup.exe".into(),
+            download_url: format!(
+                "http://127.0.0.1:{origin_port}/Verve-1.0.3-windows-x64-setup.exe"
+            ),
+            size_bytes: Some(payload.len() as u64),
+            sha256: Some(expected_sha),
+            checksum_url: None,
+        };
+        let downloader =
+            ReqwestUpdateDownloader::with_test_config(Duration::from_millis(200), 3, false);
+        let final_path = downloader
+            .download_installer_with_proxy(
+                &asset,
+                dir.path(),
+                CancellationToken::new(),
+                Arc::new(|_| {}),
+                Some((format!("http://127.0.0.1:{proxy_port}"), None)),
+                None,
+            )
+            .await
+            .expect("silent response headers must time out and fall back to next route");
         origin_task.await.expect("origin task");
         proxy_task.abort();
 
