@@ -1073,3 +1073,229 @@ fn global_overrides_meta_sheet_and_update_all_flows(cx: &mut TestAppContext) {
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn workbench_surfaces_authority_inline_warnings_and_trial_badges(cx: &mut TestAppContext) {
+    use gpui_base::input::DiagnosticSeverity;
+    use verve_core::compiler::{AuthorityImpact, AuthorityOwner};
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::new(Arc::new(QuickJsScriptEngine)),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(TestKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session(
+                    "gpui-test-workbench-authority",
+                ),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    rt.block_on(async {
+        handle
+            .bus()
+            .import_local_profile(
+                "auth-prof",
+                "Authority Profile",
+                DEFAULT_LOCAL_YAML_TEMPLATE,
+                None,
+            )
+            .await
+            .unwrap();
+        handle.bus().activate_profile("auth-prof").await.unwrap();
+    });
+
+    init_app_with_editor(cx, AppearanceMode::Light);
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let shell_commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let toast_rx = commands.subscribe_toasts();
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let shell_cmds = shell_commands.clone();
+    let cmds_c = commands.clone();
+    let (window, root) = cx.open_material_window(opts, move |window, cx| {
+        let shell = cx.new(|cx| AppShell::new(store_c.clone(), shell_cmds.clone(), window, cx));
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet_host = shell.read(cx).sheet_host().clone();
+        let confirm_host = shell.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ProfilesView::new(store_c, cmds_c, shell_handle, cx));
+        cx.new(|_| WorkbenchHarnessRoot {
+            _shell: shell,
+            view,
+            sheet_host,
+            confirm_host,
+        })
+    });
+
+    let shell = cx.read(|cx| root.read(cx)._shell.clone());
+    let sheet_ref: Rc<RefCell<Option<Entity<OverrideWorkbenchSheet>>>> =
+        Rc::new(RefCell::new(None));
+    let sheet_cap = Rc::clone(&sheet_ref);
+    cx.update_window(window, |_, window, cx| {
+        let shell_handle = shell.read(cx).shell_handle().clone();
+        let sheet = cx.new(|cx| {
+            OverrideWorkbenchSheet::for_profile(
+                "auth-prof".into(),
+                "Authority Profile".into(),
+                OverrideWorkbenchTab::Merge,
+                store.clone(),
+                commands.clone(),
+                window,
+                cx,
+            )
+            .with_shell(shell_handle.clone())
+        });
+        *sheet_cap.borrow_mut() = Some(sheet.clone());
+        shell_handle.open_sheet(
+            SideSheetSpec::new("Authority Workbench", sheet.into()),
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+
+    let sheet = sheet_ref.borrow().clone().expect("sheet mounted");
+    wait_until(cx, Duration::from_secs(2), "merge tab loads", |cx| {
+        cx.read(|cx| !sheet.read(cx).is_loading())
+    });
+
+    let merge_yaml = "\
+prepend-rules:
+  - DOMAIN-SUFFIX,example.com,DIRECT
+mixed-port: 9999
+";
+    cx.update_window(window, |_, window, cx| {
+        sheet.update(cx, |s, cx| {
+            s.set_editor_text(merge_yaml, window, cx);
+            s.run_trial(window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, Duration::from_secs(2), "trial finishes", |cx| {
+        cx.read(|cx| !sheet.read(cx).is_busy() && sheet.read(cx).trial().is_some())
+    });
+
+    // 1. Trial reports structured `ignored_changes`, `AuthorityImpact::Full` on `mixed-port`,
+    //    `AuthorityImpact::None` on `rules`, and installs a non-blocking Warning diagnostic on line 3.
+    cx.read(|cx| {
+        let s = sheet.read(cx);
+        let trial = s.trial().expect("trial present");
+        assert!(trial.error.is_none());
+        assert_eq!(trial.ignored_changes.len(), 1);
+        assert_eq!(trial.ignored_changes[0].path, "mixed-port");
+        assert_eq!(trial.ignored_changes[0].owner, AuthorityOwner::Network);
+        assert_eq!(trial.ignored_changes[0].line, Some(3));
+
+        let port_change = trial
+            .changes
+            .iter()
+            .find(|c| c.key == "mixed-port")
+            .expect("mixed-port change");
+        assert_eq!(port_change.authority_impact, AuthorityImpact::Full);
+        let rules_change = trial
+            .changes
+            .iter()
+            .find(|c| c.key == "rules")
+            .expect("rules change");
+        assert_eq!(rules_change.authority_impact, AuthorityImpact::None);
+
+        let editor = s.editor_state().read(cx);
+        let diag_set = editor.diagnostics().expect("diagnostic set");
+        assert_eq!(diag_set.len(), 1);
+        let entry = diag_set.iter().next().expect("warning entry");
+        assert_eq!(entry.severity, DiagnosticSeverity::Warning);
+        assert!(entry.message.contains("mixed-port"));
+    });
+
+    // Draw Trial panel in both en-US and zh-CN without panic.
+    for locale in ["en-US", "zh-CN"] {
+        verve_app::i18n::apply_locale(locale);
+        cx.update_window(window, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .unwrap();
+    }
+    verve_app::i18n::apply_locale("en-US");
+
+    // 2. Save & Apply succeeds (non-blocking), surfaces counted toast, publishes to ProfilesSlice,
+    //    and jump_to_ignored_change moves cursor to line 3 (0-based row 2).
+    while toast_rx.try_recv().is_ok() {}
+    cx.update_window(window, |_, window, cx| {
+        sheet.update(cx, |s, cx| {
+            s.save_and_apply(window, cx);
+        });
+    })
+    .unwrap();
+    wait_until(cx, Duration::from_secs(2), "save completes", |cx| {
+        cx.read(|cx| !sheet.read(cx).is_busy() && !sheet.read(cx).is_dirty(cx))
+    });
+
+    let save_toast = toast_rx.try_recv().expect("save toast");
+    assert!(!save_toast.is_error);
+    assert!(
+        save_toast.message.contains("1"),
+        "expected counted ignored-changes toast, got: {}",
+        save_toast.message
+    );
+    assert_eq!(cx.read(|cx| sheet.read(cx).ignored_changes().len()), 1);
+    assert_eq!(
+        cx.read(|cx| store.read(cx).profiles().ignored_changes.len()),
+        1
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        sheet.update(cx, |s, cx| {
+            s.jump_to_ignored_change(0, window, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+    let cursor_line = cx.read(|cx| {
+        sheet
+            .read(cx)
+            .editor_state()
+            .read(cx)
+            .cursor_position()
+            .line
+    });
+    assert_eq!(
+        cursor_line, 2,
+        "cursor should jump to 1-based line 3 (row 2)"
+    );
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

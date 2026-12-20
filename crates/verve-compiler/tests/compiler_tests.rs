@@ -2319,3 +2319,155 @@ fn sniffer_three_state_and_find_process_mode_authority_rules() {
     assert_eq!(yaml_off["sniffer"]["enable"].as_bool(), Some(false));
     assert_eq!(yaml_off["find-process-mode"].as_str(), Some("off"));
 }
+
+#[test]
+fn authority_matrix_dns_form_yaml_hosts_bind_address_tun_and_trial_impact() {
+    use verve_compiler::{AuthorityImpact, AuthorityOwner, ValueShape};
+
+    let pipeline = CompilerPipeline::new(Arc::new(QuickJsScriptEngine));
+    let raw_profile = "\
+mixed-port: 7890
+rules:
+  - MATCH,DIRECT
+";
+
+    // 1. Curated DNS Form mode: deep-merged `dns.prefer-h3`, `dns.cache-algorithm`, and
+    //    unrelated `hosts.other.lan` are preserved (zero false positives), while form-overwritten
+    //    `dns.nameserver` and configured `hosts.corp.internal` report structured `IgnoredFieldChange`
+    //    and `AuthorityImpact::Partial`.
+    let mut ctx_form = base_context();
+    ctx_form.runtime.dns.enabled = true;
+    ctx_form.runtime.dns.mode = "form".into();
+    ctx_form
+        .runtime
+        .dns
+        .hosts
+        .insert("corp.internal".into(), "10.0.0.10".into());
+    ctx_form.profile_merge_yaml = Some(
+        "\
+dns:
+  prefer-h3: true
+  cache-algorithm: arc
+  nameserver:
+    - 8.8.8.8
+hosts:
+  corp.internal: 10.0.0.99
+  other.lan: 192.168.1.20
+"
+        .into(),
+    );
+
+    let report_form = pipeline.compile_report(raw_profile, &ctx_form);
+    assert!(report_form.diagnostics.is_empty());
+    let paths: Vec<&str> = report_form
+        .ignored_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(paths, ["dns.nameserver", "hosts.corp.internal"]);
+    assert_eq!(report_form.ignored_changes[0].owner, AuthorityOwner::Dns);
+    assert_eq!(report_form.ignored_changes[0].line, Some(4));
+    assert_eq!(report_form.ignored_changes[1].owner, AuthorityOwner::Dns);
+    assert_eq!(report_form.ignored_changes[1].line, Some(7));
+    assert_eq!(
+        report_form.ignored_changes[1].effective,
+        Some(ValueShape::Scalar("10.0.0.10".into()))
+    );
+
+    let trial_form = pipeline
+        .trial_stage(raw_profile, &ctx_form, "profile-merge")
+        .expect("form trial");
+    let dns_change = trial_form
+        .changes
+        .iter()
+        .find(|c| c.key == "dns")
+        .expect("dns change");
+    assert_eq!(dns_change.authority_impact, AuthorityImpact::Partial);
+    assert_eq!(dns_change.ignored_paths, vec!["dns.nameserver"]);
+    let hosts_change = trial_form
+        .changes
+        .iter()
+        .find(|c| c.key == "hosts")
+        .expect("hosts change");
+    assert_eq!(hosts_change.authority_impact, AuthorityImpact::Partial);
+    assert_eq!(hosts_change.ignored_paths, vec!["hosts.corp.internal"]);
+
+    // 2. Raw DNS YAML mode: `dns.prefer-h3` IS overwritten; `hosts.*` is ONLY protected when
+    //    `raw_yaml` defines top-level `hosts:`.
+    let mut ctx_yaml = base_context();
+    ctx_yaml.runtime.dns.enabled = true;
+    ctx_yaml.runtime.dns.mode = "yaml".into();
+    ctx_yaml.runtime.dns.raw_yaml = "dns:\n  enable: true\n  nameserver:\n    - 1.1.1.1\n".into();
+    ctx_yaml.profile_merge_yaml = Some(
+        "\
+dns:
+  prefer-h3: true
+hosts:
+  other.lan: 192.168.1.20
+"
+        .into(),
+    );
+    let report_yaml_no_hosts = pipeline.compile_report(raw_profile, &ctx_yaml);
+    let yaml_paths: Vec<&str> = report_yaml_no_hosts
+        .ignored_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(yaml_paths, ["dns.prefer-h3"]);
+
+    ctx_yaml.runtime.dns.raw_yaml = "dns:\n  enable: true\nhosts:\n  api.local: 127.0.0.1\n".into();
+    let report_yaml_with_hosts = pipeline.compile_report(raw_profile, &ctx_yaml);
+    let yaml_paths2: Vec<&str> = report_yaml_with_hosts
+        .ignored_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(yaml_paths2, ["dns.prefer-h3", "hosts.other.lan"]);
+
+    // 3. `bind-address` (allow_lan == false) & `dns.enhanced-mode` (tun_enabled && !dns.enabled)
+    let mut ctx_tun = base_context();
+    ctx_tun.runtime.allow_lan = false;
+    ctx_tun.runtime.tun_enabled = true;
+    ctx_tun.runtime.dns.enabled = false;
+    ctx_tun.profile_script = Some(
+        "\
+function main(config) {
+  config['bind-address'] = '*';
+  config.dns = { 'enhanced-mode': 'normal' };
+  config['mixed-port'] = 9999;
+  return config;
+}
+"
+        .into(),
+    );
+    let trial_tun = pipeline
+        .trial_stage(raw_profile, &ctx_tun, "profile-script")
+        .expect("script trial");
+    let tun_paths: Vec<&str> = trial_tun
+        .ignored_changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(
+        tun_paths,
+        ["mixed-port", "bind-address", "dns.enhanced-mode"]
+    );
+    assert_eq!(trial_tun.ignored_changes[0].line, Some(4));
+    assert_eq!(trial_tun.ignored_changes[1].line, Some(2));
+    assert_eq!(
+        trial_tun.ignored_changes[1].effective,
+        Some(ValueShape::Scalar("127.0.0.1".into()))
+    );
+    assert_eq!(trial_tun.ignored_changes[2].line, Some(3));
+    assert_eq!(trial_tun.ignored_changes[2].owner, AuthorityOwner::Tun);
+    assert_eq!(
+        trial_tun.ignored_changes[2].effective,
+        Some(ValueShape::Scalar("fake-ip".into()))
+    );
+    let port_change = trial_tun
+        .changes
+        .iter()
+        .find(|c| c.key == "mixed-port")
+        .expect("mixed-port change");
+    assert_eq!(port_change.authority_impact, AuthorityImpact::Full);
+}

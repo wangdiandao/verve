@@ -7,10 +7,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_material::theme::{ColorRole, LogicalEdges};
-use gpui_material::{Button, ButtonVariant, ControlSize, Scrollbar, Text};
+use gpui_material::{Button, ButtonVariant, ControlSize, Scrollbar, Text, Tooltip};
 use gpui_material_symbols::Symbol;
 use verve_core::compiler::{
-    CompileDiagnostic, ItemDelta, KeyChange, KeyChangeKind, StageLogLevel, StageTrial, ValueShape,
+    AuthorityImpact, AuthorityOwner, CompileDiagnostic, IgnoredFieldChange, ItemDelta, KeyChange,
+    KeyChangeKind, StageLogLevel, StageTrial, ValueShape,
 };
 use verve_ui_kit::{
     CollapsibleColors, EmptyCanvas, ModeButtonGroup, ModeOption, SegmentedGroup, SegmentedRow,
@@ -19,7 +20,10 @@ use verve_ui_kit::{
 
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 
-use super::{OverrideWorkbenchSheet, WorkbenchBusyAction, WorkbenchPanelTab};
+use super::{
+    OverrideWorkbenchSheet, WorkbenchBusyAction, WorkbenchPanelTab, format_ignored_change_message,
+    localize_authority_owner,
+};
 
 /// Renders a [`ValueShape`] for the trial-run summary (`list of 3`, `map of 2`, `rule`).
 pub fn describe_shape(shape: &ValueShape) -> String {
@@ -101,7 +105,8 @@ impl OverrideWorkbenchSheet {
                 "diagnostics",
                 rust_i18n::t!(
                     "profiles.workbench.diagnostics_tab",
-                    count = self.diagnostics.len() + self.warnings.len()
+                    count =
+                        self.diagnostics.len() + self.warnings.len() + self.ignored_changes.len()
                 )
                 .into_owned(),
             ),
@@ -222,7 +227,10 @@ impl OverrideWorkbenchSheet {
     }
 
     fn diagnostic_content(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.diagnostics.is_empty() && self.warnings.is_empty() {
+        if self.diagnostics.is_empty()
+            && self.warnings.is_empty()
+            && self.ignored_changes.is_empty()
+        {
             return quiet_state(rust_i18n::t!("profiles.workbench.no_diagnostics").into_owned());
         }
         let mut group = SegmentedGroup::new();
@@ -256,6 +264,56 @@ impl OverrideWorkbenchSheet {
                                     Text::body_small(diag.message.clone())
                                         .wrap()
                                         .color(ColorRole::OnSurface),
+                                ),
+                            ),
+                    ),
+            );
+        }
+
+        // App-controlled field edits attempted by this override stage: clickable jump-to-line
+        // warnings that do not block saving.
+        let mono_font = mono_font_family(cx);
+        for (idx, entry) in self.ignored_changes.iter().enumerate() {
+            let weak_jump = cx.weak_entity();
+            let line_label = rust_i18n::t!(
+                "profiles.workbench.line_only",
+                line = entry.line.unwrap_or(1).max(1)
+            )
+            .into_owned();
+            group = group.row(
+                SegmentedRow::new()
+                    .id(("workbench-ignored-row", idx))
+                    .padding_x(px(14.0))
+                    .padding_y(px(10.0))
+                    .on_click(move |window, cx| {
+                        let _ = weak_jump.update(cx, |this, cx| {
+                            this.jump_to_ignored_change(idx, window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                TonalPill::new(localize_authority_owner(entry.owner))
+                                    .tone(TonalPillTone::Warning),
+                            )
+                            .child(TonalPill::new(line_label).tone(TonalPillTone::Neutral))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono_font.clone())
+                                    .text_sm()
+                                    .child(entry.path.clone()),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Text::body_small(format_ignored_change_message(entry))
+                                        .wrap()
+                                        .color(ColorRole::OnSurfaceVariant),
                                 ),
                             ),
                     ),
@@ -482,6 +540,18 @@ impl OverrideWorkbenchSheet {
                     TonalPillTone::Secondary,
                 ),
             };
+            let authority_badge = match change.authority_impact {
+                AuthorityImpact::None => None,
+                AuthorityImpact::Full => {
+                    Some(rust_i18n::t!("profiles.workbench.authority_full_badge").into_owned())
+                }
+                AuthorityImpact::Partial => {
+                    Some(rust_i18n::t!("profiles.workbench.authority_partial_badge").into_owned())
+                }
+            };
+            let authority_tooltip = authority_badge
+                .as_ref()
+                .map(|_| format_authority_tooltip(change, &trial.ignored_changes));
             group = group.row(
                 SegmentedRow::new()
                     .id(("workbench-test-run-row", idx))
@@ -508,13 +578,64 @@ impl OverrideWorkbenchSheet {
                                     Text::body_small(describe_change(change))
                                         .color(ColorRole::OnSurfaceVariant),
                                 ),
-                            ),
+                            )
+                            .when_some(authority_badge, |el, badge_label| {
+                                let tip = authority_tooltip.clone().unwrap_or_default();
+                                el.child(Tooltip::plain(
+                                    ("workbench-test-run-authority-tip", idx),
+                                    TonalPill::new(badge_label).tone(TonalPillTone::Warning),
+                                    tip,
+                                ))
+                            }),
                     ),
             );
         }
 
         col.child(group).into_any_element()
     }
+}
+
+/// Formats a concise tooltip listing owning settings categories and effective values for the
+/// ignored paths under `change`.
+fn format_authority_tooltip(change: &KeyChange, ignored: &[IgnoredFieldChange]) -> String {
+    let lines: Vec<String> = change
+        .ignored_paths
+        .iter()
+        .map(|path| {
+            if let Some(entry) = ignored.iter().find(|e| &e.path == path) {
+                let owner = localize_authority_owner(entry.owner);
+                if let Some(effective) = entry.effective.as_ref() {
+                    rust_i18n::t!(
+                        "profiles.workbench.authority_tooltip_line",
+                        path = path,
+                        owner = owner,
+                        effective = describe_shape(effective)
+                    )
+                    .into_owned()
+                } else if matches!(
+                    entry.owner,
+                    AuthorityOwner::Network | AuthorityOwner::ExternalController
+                ) {
+                    rust_i18n::t!(
+                        "profiles.workbench.authority_tooltip_stripped",
+                        path = path,
+                        owner = owner
+                    )
+                    .into_owned()
+                } else {
+                    rust_i18n::t!(
+                        "profiles.workbench.authority_tooltip_generic",
+                        path = path,
+                        owner = owner
+                    )
+                    .into_owned()
+                }
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    lines.join("\n")
 }
 
 /// Warning-level logs of a trial (ignored changes to app-controlled fields, unmatched deletes).

@@ -7,7 +7,7 @@ use serde_json::Value;
 use verve_config::atomic_write_bytes;
 use verve_kernel::ConfigDiagnostic;
 
-use crate::authority::ProtectedFields;
+use crate::authority::{IgnoredFieldChange, ProtectedFields};
 use crate::merge::parse_yaml_object_with_warnings;
 use crate::normalize::NormalizeStage;
 use crate::stages::{
@@ -50,6 +50,7 @@ struct RunState {
     logs: Vec<StageLog>,
     diagnostics: Vec<CompileDiagnostic>,
     skipped: Vec<CompileDiagnostic>,
+    ignored_changes: Vec<IgnoredFieldChange>,
 }
 
 impl CompilerPipeline {
@@ -126,6 +127,7 @@ impl CompilerPipeline {
             logs,
             mut diagnostics,
             skipped,
+            ignored_changes,
         } = state;
 
         let yaml = if diagnostics.is_empty() {
@@ -145,6 +147,7 @@ impl CompilerPipeline {
             diagnostics,
             skipped,
             logs,
+            ignored_changes,
         }
     }
 
@@ -187,13 +190,17 @@ impl CompilerPipeline {
         match stage.apply_with_logs(ctx, &mut doc, &mut logs) {
             Ok(()) => {
                 if stage.is_override() {
-                    logs.extend(ignored_change_logs(
+                    let ignored = protected.ignored_changes(
                         stage.name(),
-                        &protected.changed(&before_protected, &doc),
-                    ));
+                        override_source_for_stage(ctx, stage.name()),
+                        &before_protected,
+                        &doc,
+                    );
+                    logs.extend(ignored_change_logs(&ignored));
+                    trial.ignored_changes = ignored;
                 }
                 if let (Some(before), Some(after)) = (state.doc.as_object(), doc.as_object()) {
-                    trial.changes = top_level_changes(before, after);
+                    trial.changes = top_level_changes(before, after, &trial.ignored_changes);
                 }
             }
             Err(mut diag) => {
@@ -238,6 +245,7 @@ impl CompilerPipeline {
                 .collect(),
             diagnostics: Vec::new(),
             skipped: Vec::new(),
+            ignored_changes: Vec::new(),
         };
 
         let end = stop_before.unwrap_or(self.stages.len());
@@ -256,10 +264,14 @@ impl CompilerPipeline {
             let before = protected.read(&state.doc);
             match stage.apply_with_logs(ctx, &mut state.doc, &mut state.logs) {
                 Ok(()) => {
-                    let changed = protected.changed(&before, &state.doc);
-                    state
-                        .logs
-                        .extend(ignored_change_logs(stage.name(), &changed));
+                    let ignored = protected.ignored_changes(
+                        stage.name(),
+                        override_source_for_stage(ctx, stage.name()),
+                        &before,
+                        &state.doc,
+                    );
+                    state.logs.extend(ignored_change_logs(&ignored));
+                    state.ignored_changes.extend(ignored);
                 }
                 Err(mut diag) => {
                     if diag.stage.is_empty() {
@@ -490,13 +502,26 @@ fn render_yaml(doc: &Value) -> Result<String, CompileDiagnostic> {
     })
 }
 
-fn ignored_change_logs(stage: &str, paths: &[String]) -> Vec<StageLog> {
-    paths
+fn override_source_for_stage<'a>(ctx: &'a CompileContext, stage: &str) -> Option<&'a str> {
+    match stage {
+        "global-merge" => ctx.global_merge_yaml.as_deref(),
+        "global-script" => ctx.global_script.as_deref(),
+        "profile-merge" => ctx.profile_merge_yaml.as_deref(),
+        "profile-script" => ctx.profile_script.as_deref(),
+        _ => None,
+    }
+}
+
+fn ignored_change_logs(ignored: &[IgnoredFieldChange]) -> Vec<StageLog> {
+    ignored
         .iter()
-        .map(|path| {
+        .map(|entry| {
             StageLog::warning(
-                stage,
-                format!("ignored change to `{path}`: controlled by app settings"),
+                &entry.stage,
+                format!(
+                    "ignored change to `{}`: controlled by app settings",
+                    entry.path
+                ),
             )
         })
         .collect()

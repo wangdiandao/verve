@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
-use verve_compiler::{CompileDiagnostic, StageLog};
+use verve_compiler::{CompileDiagnostic, IgnoredFieldChange, StageLog};
 
 use crate::error::CoreError;
 
@@ -74,6 +74,10 @@ pub struct OverrideCompileReport {
     pub warnings: Vec<CompileDiagnostic>,
     /// Stage and JS console logs captured during compilation (preserved on failure).
     pub logs: Vec<StageLog>,
+    /// Structured app-controlled field edits attempted by override stages that runtime injection
+    /// will overwrite.
+    #[serde(default)]
+    pub ignored_changes: Vec<IgnoredFieldChange>,
     /// Final rendered YAML when `valid` is `true`.
     pub compiled_yaml: Option<String>,
 }

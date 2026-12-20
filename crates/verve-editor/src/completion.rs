@@ -23,49 +23,49 @@ const YAML_TOP_LEVEL_KEYS: &[StaticCandidate] = &[
     StaticCandidate {
         label: "mixed-port",
         insert_text: "mixed-port: 7890",
-        detail: "Mixed HTTP/SOCKS5 inbound port",
+        detail: "Mixed HTTP/SOCKS5 inbound port [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
         label: "allow-lan",
         insert_text: "allow-lan: false",
-        detail: "Allow LAN connections to inbound ports",
+        detail: "Allow LAN connections to inbound ports [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
         label: "mode",
         insert_text: "mode: rule",
-        detail: "Routing mode (rule | global | direct)",
+        detail: "Routing mode (rule | global | direct) [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
         label: "log-level",
         insert_text: "log-level: info",
-        detail: "Kernel log verbosity (silent | error | warning | info | debug)",
+        detail: "Kernel log verbosity (silent | error | warning | info | debug) [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
         label: "ipv6",
         insert_text: "ipv6: true",
-        detail: "Enable IPv6 inbound/outbound handling",
+        detail: "Enable IPv6 inbound/outbound handling [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
         label: "unified-delay",
         insert_text: "unified-delay: true",
-        detail: "Normalize handshake overhead in latency tests",
+        detail: "Normalize handshake overhead in latency tests [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
         label: "tcp-concurrent",
         insert_text: "tcp-concurrent: true",
-        detail: "Race TCP dials across resolved IPs",
+        detail: "Race TCP dials across resolved IPs [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
         label: "find-process-mode",
         insert_text: "find-process-mode: strict",
-        detail: "Process matching mode (always | strict | off)",
+        detail: "Process matching mode (always | strict | off) [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
@@ -124,8 +124,32 @@ const YAML_TOP_LEVEL_KEYS: &[StaticCandidate] = &[
     },
     StaticCandidate {
         label: "geodata-mode",
-        insert_text: "geodata-mode: true",
-        detail: "Use GeoIP/GeoSite dat files",
+        insert_text: "geodata-mode: false",
+        detail: "Use GeoIP/GeoSite .dat files instead of MetaDB (.mmdb)",
+        kind: CompletionItemKind::PROPERTY,
+    },
+    StaticCandidate {
+        label: "global-client-fingerprint",
+        insert_text: "global-client-fingerprint: chrome",
+        detail: "Default TLS client fingerprint for outbound nodes (chrome | firefox | safari | random)",
+        kind: CompletionItemKind::PROPERTY,
+    },
+    StaticCandidate {
+        label: "keep-alive-idle",
+        insert_text: "keep-alive-idle: 15",
+        detail: "TCP keep-alive idle time in seconds before sending probes",
+        kind: CompletionItemKind::PROPERTY,
+    },
+    StaticCandidate {
+        label: "keep-alive-interval",
+        insert_text: "keep-alive-interval: 15",
+        detail: "Interval in seconds between TCP keep-alive probes",
+        kind: CompletionItemKind::PROPERTY,
+    },
+    StaticCandidate {
+        label: "disable-keep-alive",
+        insert_text: "disable-keep-alive: false",
+        detail: "Disable TCP keep-alive on outbound connections",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
@@ -512,7 +536,7 @@ const JS_COMPLETIONS: &[StaticCandidate] = &[
     StaticCandidate {
         label: "config['mixed-port']",
         insert_text: "config['mixed-port']",
-        detail: "Mixed HTTP/SOCKS5 inbound port",
+        detail: "Mixed HTTP/SOCKS5 inbound port [app-controlled]",
         kind: CompletionItemKind::PROPERTY,
     },
     StaticCandidate {
@@ -844,14 +868,14 @@ fn make_completion_item(
 
 fn zh_completion_detail(label: &str) -> Option<&'static str> {
     Some(match label {
-        "mixed-port" => "HTTP/SOCKS5 混合入站端口",
-        "allow-lan" => "允许局域网设备连接入站端口",
-        "mode" => "全局代理模式（rule | global | direct）",
-        "log-level" => "内核日志级别（silent | error | warning | info | debug）",
-        "ipv6" => "启用 IPv6 入站与出站支持",
-        "unified-delay" => "测速时消除握手开销差异",
-        "tcp-concurrent" => "对解析出的多个 IP 并发建立 TCP 连接",
-        "find-process-mode" => "进程匹配模式（always | strict | off）",
+        "mixed-port" => "HTTP/SOCKS5 混合入站端口 [app-controlled]",
+        "allow-lan" => "允许局域网设备连接入站端口 [app-controlled]",
+        "mode" => "全局代理模式（rule | global | direct）[app-controlled]",
+        "log-level" => "内核日志级别（silent | error | warning | info | debug）[app-controlled]",
+        "ipv6" => "启用 IPv6 入站与出站支持 [app-controlled]",
+        "unified-delay" => "测速时消除握手开销差异 [app-controlled]",
+        "tcp-concurrent" => "对解析出的多个 IP 并发建立 TCP 连接 [app-controlled]",
+        "find-process-mode" => "进程匹配模式（always | strict | off）[app-controlled]",
         "dns" => "Mihomo 内置 DNS 服务配置",
         "tun" => "TUN 虚拟网卡配置",
         "proxies" => "出站代理节点定义列表",
@@ -862,7 +886,13 @@ fn zh_completion_detail(label: &str) -> Option<&'static str> {
         "hosts" => "静态域名解析映射表",
         "profile" => "持久化选节点与 Fake-IP 缓存设置",
         "sniffer" => "TLS/HTTP/QUIC 域名嗅探设置",
-        "geodata-mode" => "使用 GeoSite/GeoIP .dat 数据库格式",
+        "geodata-mode" => "使用 GeoSite/GeoIP .dat 数据库格式（替代 MetaDB）",
+        "global-client-fingerprint" => {
+            "出站节点默认 TLS 客户端指纹（chrome | firefox | safari | random）"
+        }
+        "keep-alive-idle" => "发送 TCP Keep-Alive 探测前的空闲秒数",
+        "keep-alive-interval" => "两次 TCP Keep-Alive 探测之间的间隔秒数",
+        "disable-keep-alive" => "禁用出站连接的 TCP Keep-Alive",
         "prepend-rules" => "前置追加到配置开头的规则",
         "append-rules" => "后置追加到配置末尾的规则",
         "prepend-proxies" => "前置追加的代理节点",
@@ -911,7 +941,7 @@ fn zh_completion_detail(label: &str) -> Option<&'static str> {
         "config['proxy-groups']" => "Mihomo 策略组数组",
         "config.dns" => "Mihomo DNS 配置对象",
         "config.tun" => "Mihomo TUN 配置对象",
-        "config['mixed-port']" => "HTTP/SOCKS5 混合入站端口",
+        "config['mixed-port']" => "HTTP/SOCKS5 混合入站端口 [app-controlled]",
         "console.log" => "输出普通信息到 Verve 脚本日志",
         "console.info" => "输出信息日志到脚本日志",
         "console.warn" => "输出警告信息到脚本日志",
@@ -1042,8 +1072,26 @@ mod tests {
             .and_then(|item| item.detail.as_deref())
             .unwrap_or_default();
         assert!(en_detail.contains("HTTP"));
+        assert!(en_detail.contains("[app-controlled]"));
         assert!(zh_detail.contains("端口"));
+        assert!(zh_detail.contains("[app-controlled]"));
         assert_ne!(en_detail, zh_detail);
+
+        // Passthrough Mihomo keys are exposed in static YAML completions without UI settings.
+        for (prefix, expected) in [
+            ("geodata-", "geodata-mode"),
+            ("global-client-", "global-client-fingerprint"),
+            ("keep-alive-", "keep-alive-idle"),
+            ("keep-alive-int", "keep-alive-interval"),
+            ("disable-keep-", "disable-keep-alive"),
+        ] {
+            let r = Rope::from_str(prefix);
+            let items = yaml_provider.complete_at_localized(&r, r.len(), false);
+            assert!(
+                items.iter().any(|item| item.label == expected),
+                "expected completion `{expected}` for prefix `{prefix}`"
+            );
+        }
 
         let js_provider = MihomoCompletionProvider::new(EditorLanguage::JavaScript);
         let js_rope = Rope::from_str("console.");

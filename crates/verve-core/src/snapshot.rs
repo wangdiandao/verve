@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-use verve_compiler::{CompileDiagnostic, StageLog};
+use verve_compiler::{CompileDiagnostic, IgnoredFieldChange, StageLog};
 use verve_config::{LocalMachineConfig, ProfileEntry, ProfileUsage, StoreNotice, SyncableConfig};
 use verve_kernel::{
     ClosedConnectionInfo, ConnectionInfo, ControlEndpoint, LogEntry, ProxyGroup, ProxyMode,
@@ -1016,6 +1016,9 @@ pub struct ProfilesSlice {
     /// Stage and JS console logs captured during the most recent compile run.
     #[serde(default)]
     pub last_compile_logs: Vec<StageLog>,
+    /// Structured app-controlled field edits attempted by overrides during the most recent compile run.
+    #[serde(default)]
+    pub ignored_changes: Vec<IgnoredFieldChange>,
 }
 
 /// Active connections, closed connection history, routing rules, rule providers,
