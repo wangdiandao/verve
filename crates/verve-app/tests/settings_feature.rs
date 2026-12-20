@@ -2732,3 +2732,210 @@ fn settings_kernel_reset_delay_defaults_restores_cvr_url_and_timeout(cx: &mut Te
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn update_dialog_renders_localized_error_collapsible_and_download_speed_eta(
+    cx: &mut TestAppContext,
+) {
+    use verve_core::{UpdateAsset, UpdateStage};
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let release = UpdateCheckResult {
+        current_version: "0.7.0".into(),
+        latest_version: "0.8.0".into(),
+        has_update: true,
+        release_url: "https://github.com/wangdiandao/verve/releases/tag/v0.8.0".into(),
+        release_notes: Some("## 0.8.0\n- Resilient downloader\n- Localized error banner".into()),
+        published_at: Some("2026-12-20T10:00:00Z".into()),
+        installer_asset: Some(UpdateAsset {
+            name: "Verve-0.8.0-windows-x64-setup.exe".into(),
+            download_url: "https://github.com/wangdiandao/verve/releases/download/v0.8.0/Verve-0.8.0-windows-x64-setup.exe".into(),
+            size_bytes: Some(10 * 1024 * 1024),
+            sha256: None,
+            checksum_url: None,
+        }),
+    };
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("update-dialog-polish"),
+                auto_check_updates_on_boot: false,
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    snapshots.publish_runtime(|runtime| {
+        runtime.update.latest = Some(release);
+        runtime.update.stage = UpdateStage::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: Some(10 * 1024 * 1024),
+        };
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+        cx.set_global(AutoUpdatePromptedVersion::default());
+    });
+
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| {
+            UiStore::new(
+                Arc::clone(&snapshots),
+                telemetry_source,
+                rt.handle().clone(),
+                cx,
+            )
+        })
+    });
+
+    use gpui_material::test::TestAppContextExt as _;
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let opts = cx.update(|cx| window_options_with_size(1000.0, 900.0, cx));
+    let (window, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx))
+    });
+    let shell_handle = cx.read(|cx| shell.read(cx).shell_handle().clone());
+
+    let dialog = cx
+        .update_window(window, |_, window, cx| {
+            let view = verve_app::open_update_dialog(
+                store.clone(),
+                commands.clone(),
+                shell_handle.clone(),
+                window,
+                cx,
+            );
+            let _ = window.draw(cx);
+            view
+        })
+        .unwrap();
+
+    // Wait >250ms and emit a second progress sample so speed + ETA readout mounts.
+    std::thread::sleep(Duration::from_millis(260));
+    snapshots.publish_runtime(|runtime| {
+        runtime.update.stage = UpdateStage::Downloading {
+            downloaded_bytes: 2 * 1024 * 1024,
+            total_bytes: Some(10 * 1024 * 1024),
+        };
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "download progress sample propagated to UpdateDialogView",
+        |cx| cx.read(|cx| dialog.read(cx).download_speed_eta_text().is_some()),
+    );
+
+    let speed_eta = cx
+        .read(|cx| dialog.read(cx).download_speed_eta_text())
+        .expect("speed and ETA readout must populate after progress samples");
+    assert!(
+        speed_eta.contains("/s"),
+        "expected throughput readout: {speed_eta}"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("verve-update-progress"),)
+                .is_some(),
+            "download progress bar must render during Downloading stage"
+        );
+    })
+    .unwrap();
+
+    // Transition to Failed stage with raw English error -> localized banner + collapsed technical details.
+    snapshots.publish_runtime(|runtime| {
+        runtime.update.stage = UpdateStage::Failed {
+            message: "failed to launch NSIS installer: ShellExecuteW failed with code 5".into(),
+        };
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "failed update stage propagated to UiStore",
+        |cx| {
+            cx.read(|cx| {
+                matches!(
+                    store.read(cx).runtime().update.stage,
+                    UpdateStage::Failed { .. }
+                )
+            })
+        },
+    );
+
+    let details_trigger_id =
+        ElementId::from((ElementId::from("verve-update-error-details"), "trigger"));
+    let details_content_id =
+        ElementId::from((ElementId::from("verve-update-error-details"), "content"));
+
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("verve-update-error-banner"),
+            )
+            .is_some(),
+            "localized error banner must render"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &details_trigger_id).is_some(),
+            "technical details collapsible trigger must render"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &details_content_id).is_none(),
+            "technical details must be collapsed by default"
+        );
+
+        // Expand technical details via native Collapsible trigger.
+        click_observed_element(window, details_trigger_id.clone(), cx);
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(window, &[], &details_content_id).is_some(),
+            "technical details content must appear after expanding Collapsible"
+        );
+    })
+    .unwrap();
+
+    // Verify en-US rendering also draws cleanly.
+    verve_app::i18n::apply_locale("en-US");
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

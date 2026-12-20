@@ -4,6 +4,7 @@ mod client_import;
 mod commands;
 mod coordinator;
 mod diagnostics;
+mod direct_bypass;
 mod dynamic_kernel;
 mod error;
 mod exit_ip;

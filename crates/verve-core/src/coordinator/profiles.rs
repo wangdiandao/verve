@@ -16,13 +16,15 @@ use crate::coordinator::builder::SharedSystemProxyBackend;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
+use crate::direct_bypass::{
+    DirectBypass, DirectDnsLookup, discover_direct_bypass, make_kernel_dns_lookup,
+};
 use crate::error::CoreError;
 use crate::snapshot::ProfileRefreshFailure;
 use crate::subscription::{
-    DirectBypass, DirectDnsLookup, FetchOptions, FetchRoute, FetchedSubscriptionDetails,
-    ProxyCredentials, SubscriptionFetcher, extract_dns_ips, generate_profile_id,
-    infer_profile_name, is_non_network_subscription_error, is_supported_http_url,
-    parse_deep_link_import_url, validate_profile_yaml,
+    FetchOptions, FetchRoute, FetchedSubscriptionDetails, ProxyCredentials, SubscriptionFetcher,
+    generate_profile_id, infer_profile_name, is_non_network_subscription_error,
+    is_supported_http_url, parse_deep_link_import_url, validate_profile_yaml,
 };
 
 /// Maximum number of concurrent remote profile fetches during `RefreshAllProfiles`.
@@ -100,20 +102,7 @@ pub(super) async fn resolve_fetch_routes_async(inputs: RouteProbeInputs) -> Fetc
             .and_then(|os| system_proxy_url(os.enable, &os.host, os.port, inputs.mixed_port));
         let direct_bypass = inputs
             .tun_active
-            .then(|| {
-                let addrs = verve_sys::discover_physical_outbound_addrs();
-                addrs.preferred().map(|local_addr| {
-                    let fallback = match local_addr {
-                        std::net::IpAddr::V4(_) => addrs.ipv6.map(std::net::IpAddr::V6),
-                        std::net::IpAddr::V6(_) => addrs.ipv4.map(std::net::IpAddr::V4),
-                    };
-                    let bypass = match inputs.kernel_dns {
-                        Some(lookup) => DirectBypass::with_dns_lookup(local_addr, lookup),
-                        None => DirectBypass::new(local_addr),
-                    };
-                    bypass.with_fallback_local_addr(fallback)
-                })
-            })
+            .then(|| discover_direct_bypass(inputs.kernel_dns))
             .flatten();
         FetchRoutes {
             kernel,
@@ -123,39 +112,6 @@ pub(super) async fn resolve_fetch_routes_async(inputs: RouteProbeInputs) -> Fetc
     })
     .await
     .unwrap_or_default()
-}
-
-/// Builds a [`DirectDnsLookup`] backed by `kernel.query_dns` for resolving real (non-Fake-IP)
-/// hosts while TUN is active.
-pub(super) fn make_kernel_dns_lookup<K: ProxyKernel>(kernel: Arc<K>) -> DirectDnsLookup {
-    Arc::new(move |host: String, want_ipv6: bool| {
-        let kernel = Arc::clone(&kernel);
-        Box::pin(async move {
-            let record_type = if want_ipv6 { "AAAA" } else { "A" };
-            match tokio::time::timeout(Duration::from_secs(5), kernel.query_dns(&host, record_type))
-                .await
-            {
-                Ok(Ok(result)) => extract_dns_ips(&result, want_ipv6),
-                Ok(Err(err)) => {
-                    tracing::debug!(
-                        %host,
-                        record_type,
-                        error = %err,
-                        "kernel DNS lookup failed while bypassing TUN for direct fetch"
-                    );
-                    Vec::new()
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        %host,
-                        record_type,
-                        "kernel DNS lookup timed out while bypassing TUN for direct fetch"
-                    );
-                    Vec::new()
-                }
-            }
-        })
-    })
 }
 
 /// Routes that can carry a subscription download right now.

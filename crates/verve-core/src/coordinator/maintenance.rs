@@ -18,15 +18,15 @@ use crate::commands::{ActivityCommand, AppDirectories, MaintenanceCommand, Setti
 use crate::coordinator::builder::default_auto_launch_backend;
 use crate::coordinator::lifecycle::flush_dns_cache_best_effort;
 use crate::coordinator::network::probe_service_status_detailed;
-use crate::coordinator::profiles::make_kernel_dns_lookup;
 use crate::coordinator::{
     AppCoordinator, InternalEvent, now_unix_secs, parse_proxy_mode, send_reply,
 };
 use crate::diagnostics::{
     DiagnosticBuildInput, DiagnosticPreview, build_diagnostic_preview,
-    collect_known_secrets_for_export, read_sanitized_latest_crash_log, write_diagnostic_bundle_zip,
-    write_logs_text_file,
+    collect_known_secrets_for_export, install_mode_label, read_sanitized_latest_crash_log,
+    write_diagnostic_bundle_zip, write_logs_text_file,
 };
+use crate::direct_bypass::{DirectDnsLookup, discover_direct_bypass_async, make_kernel_dns_lookup};
 use crate::error::CoreError;
 use crate::exit_ip::{ExitIpInfo, ExitIpRoute};
 use crate::snapshot::ServiceStatus;
@@ -1189,13 +1189,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let checker = Arc::clone(&self.update_checker);
         let kernel_proxy = self.running_kernel_proxy();
+        let tun_dns_lookup = self.capture_tun_direct_dns_lookup();
         let cancel = self.shutdown_token.child_token();
         let internal_tx = self.internal_tx.clone();
         tokio::spawn(async move {
+            let direct_bypass = discover_direct_bypass_async(tun_dns_lookup).await;
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CoreError::ChannelClosed),
-                checked = checker.check_latest_with_proxy(env!("CARGO_PKG_VERSION"), kernel_proxy) => checked,
+                checked = checker.check_latest_with_proxy(
+                    env!("CARGO_PKG_VERSION"),
+                    kernel_proxy,
+                    direct_bypass,
+                ) => checked,
             };
             let _ = internal_tx.send(InternalEvent::UpdateChecked {
                 automatic,
@@ -1260,11 +1266,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 
         let downloader = Arc::clone(&self.update_downloader);
         let kernel_proxy = self.running_kernel_proxy();
+        let tun_dns_lookup = self.capture_tun_direct_dns_lookup();
         let dest_dir = self.config_manager.runtime_dir().join("updates");
         let snapshots = Arc::clone(&self.snapshots);
         let internal_tx = self.internal_tx.clone();
 
         tokio::spawn(async move {
+            let direct_bypass = discover_direct_bypass_async(tun_dns_lookup).await;
             let progress_snapshots = Arc::clone(&snapshots);
             let progress_cancel = download_cancel.clone();
             let on_progress = Arc::new(move |progress: UpdateProgress| {
@@ -1290,6 +1298,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     download_cancel.clone(),
                     on_progress,
                     kernel_proxy,
+                    direct_bypass,
                 )
                 .await;
             let cancelled = download_cancel.is_cancelled();
@@ -1345,6 +1354,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             return Err(err);
         }
 
+        // Record pre-install runtime state so a failed installer launch (such as cancelled UAC)
+        // can automatically restore the kernel and OS system proxy instead of leaving the user
+        // offline.
+        let was_running = self.supervisor.is_running()
+            || self.kernel_expected_running
+            || snap.runtime.kernel_running;
+        let desired_sysproxy = self.syncable.system_proxy_enabled;
+
         // Gracefully restore OS system proxy and stop Mihomo before handing off to NSIS.
         self.reset_crash_recovery();
         if self.supervisor.is_running() {
@@ -1359,6 +1376,50 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         }
 
         if let Err(err) = self.update_installer.launch_installer(&installer_path) {
+            tracing::warn!(
+                error = %err,
+                was_running,
+                desired_sysproxy,
+                "failed to launch update installer; rolling back kernel and system proxy"
+            );
+            if was_running {
+                let _ = self.supervisor.refresh_running().await;
+                let kernel_restored = if self.supervisor.is_running()
+                    && self.snapshots.snapshot().runtime.kernel_running
+                {
+                    true
+                } else {
+                    match self.handle_start_kernel().await {
+                        Ok(pid) => {
+                            tracing::info!(
+                                pid,
+                                "restored proxy kernel after update installer launch failure"
+                            );
+                            true
+                        }
+                        Err(restart_err) => {
+                            tracing::warn!(
+                                error = %restart_err,
+                                "failed to restore proxy kernel after update installer launch failure"
+                            );
+                            self.disable_os_sysproxy_best_effort("install_update_rollback_failed")
+                                .await;
+                            false
+                        }
+                    }
+                };
+                if kernel_restored
+                    && desired_sysproxy
+                    && !self.sysproxy_applied
+                    && let Err(proxy_err) = self.apply_os_sysproxy_enabled().await
+                {
+                    tracing::warn!(
+                        error = %proxy_err,
+                        "failed to restore OS system proxy after update installer launch failure"
+                    );
+                }
+            }
+
             let msg = err.to_string();
             self.snapshots.publish_runtime(|runtime| {
                 runtime.update.stage = UpdateStage::Failed { message: msg };
@@ -1399,18 +1460,19 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         self.apply_restored_syncable(next).await
     }
 
-    fn capture_webdav_direct_bypass_inputs(
-        &self,
-        cfg: &WebDavConfig,
-    ) -> Option<crate::subscription::DirectDnsLookup> {
-        if cfg.use_proxy {
-            return None;
-        }
+    fn capture_tun_direct_dns_lookup(&self) -> Option<DirectDnsLookup> {
         let snapshot = self.snapshots.snapshot();
         let runtime = &snapshot.runtime;
         let tun_active = self.supervisor.is_running()
             && (runtime.tun_enabled || (self.syncable.tun_enabled && runtime.tun_verifying));
         tun_active.then(|| make_kernel_dns_lookup(Arc::clone(&self.kernel)))
+    }
+
+    fn capture_webdav_direct_bypass_inputs(&self, cfg: &WebDavConfig) -> Option<DirectDnsLookup> {
+        if cfg.use_proxy {
+            return None;
+        }
+        self.capture_tun_direct_dns_lookup()
     }
 
     fn resolve_backup_backend(&self) -> Result<Arc<dyn DynBackupBackend>, CoreError> {
@@ -1561,6 +1623,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             closed_connections_count: snap.activity.closed_connections.len(),
             rules_count: snap.activity.rules.len(),
             logs: (*snap.activity.logs).clone(),
+            install_mode: install_mode_label(verve_config::is_portable_install()),
+            update_state: snap.runtime.update.clone(),
         }
     }
 
@@ -1607,7 +1671,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 }
 
 async fn resolve_webdav_direct_bypass_async(
-    dns_lookup: Option<crate::subscription::DirectDnsLookup>,
+    dns_lookup: Option<DirectDnsLookup>,
 ) -> Option<WebDavDirectBypass> {
     let dns_lookup = dns_lookup?;
     tokio::task::spawn_blocking(move || {

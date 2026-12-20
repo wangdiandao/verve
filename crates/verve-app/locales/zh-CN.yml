@@ -1115,6 +1115,16 @@ update_dialog:
   no_installer_fallback_toast: "该版本未附带 Windows NSIS 安装包，已打开 GitHub 发布页"
   skipped_toast: "已跳过版本 v%{version}，下次启动不再提示"
   close_label: "关闭更新弹窗"
+  error_network: "无法连接更新服务器或下载中断（网络波动或超时），请检查网络或代理设置后重试。"
+  error_checksum: "安装包完整性校验失败（SHA-256 不匹配或缺少校验文件），已丢弃不完整文件，请重试或前往 GitHub 手动下载。"
+  error_disk: "读写本地更新文件失败，请检查磁盘空间、安全软件拦截或目录写入权限后重试。"
+  error_uac_cancelled: "已取消管理员授权，未能启动安装程序。若代理内核此前正在运行，系统代理与网络已自动恢复。"
+  error_no_asset: "当前安装形态或该版本不支持应用内 NSIS 安装，请前往 GitHub 发布页手动下载。"
+  error_other: "更新过程中发生错误，请重试或前往 GitHub 发布页手动下载。"
+  error_details_toggle: "技术详情"
+  eta_seconds: "剩余 %{secs} 秒"
+  eta_minutes: "剩余 %{mins} 分 %{secs} 秒"
+  eta_hours: "剩余 %{hours} 小时 %{mins} 分"
 
 errors:
   core:
