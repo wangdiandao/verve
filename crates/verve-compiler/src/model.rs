@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use verve_kernel::{ControlEndpoint, LogLevel, ProxyMode};
 
+use crate::IgnoredFieldChange;
+
 /// Structured diagnostic emitted when YAML parsing, merging, scripting,
 /// runtime injection, or kernel preflight fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +107,10 @@ pub struct CompileReport {
     pub skipped: Vec<CompileDiagnostic>,
     /// Stage and JS console logs captured before and during compilation (preserved even on failure).
     pub logs: Vec<StageLog>,
+    /// Structured app-controlled field edits attempted by override stages that runtime injection
+    /// will overwrite.
+    #[serde(default)]
+    pub ignored_changes: Vec<IgnoredFieldChange>,
 }
 
 /// Authoritative TUN interface settings injected by [`crate::RuntimeInjectionStage`].

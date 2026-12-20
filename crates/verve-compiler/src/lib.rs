@@ -9,6 +9,10 @@ mod script;
 mod stages;
 mod trial;
 
+pub use authority::{
+    AuthorityOwner, IgnoredFieldChange, locate_override_path_line, locate_script_path_line,
+    locate_yaml_path_line,
+};
 pub use model::{
     CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompiledConfig,
     RuntimeInjectionConfig, StageLog, StageLogLevel, TunInjectionConfig,
@@ -23,4 +27,4 @@ pub use stages::{
     CompilerStage, GlobalMergeStage, GlobalScriptStage, ProfileMergeStage, ProfileScriptStage,
     QuickRulesStage, RuntimeInjectionStage, insert_quick_rule_dedup, normalize_quick_rule,
 };
-pub use trial::{ItemDelta, KeyChange, KeyChangeKind, StageTrial, ValueShape};
+pub use trial::{AuthorityImpact, ItemDelta, KeyChange, KeyChangeKind, StageTrial, ValueShape};

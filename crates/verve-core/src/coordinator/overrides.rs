@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use verve_compiler::{
     CommittedConfig, CompileContext, CompileDiagnostic, CompileReport, CompilerPipeline,
-    RuntimeInjectionConfig, StageTrial, TunInjectionConfig, insert_quick_rule_dedup,
-    normalize_quick_rule,
+    IgnoredFieldChange, RuntimeInjectionConfig, StageTrial, TunInjectionConfig,
+    insert_quick_rule_dedup, normalize_quick_rule,
 };
 use verve_config::{ConfigManager, ProfileEntry};
 use verve_kernel::{ConfigDiagnostic, ProxyKernel};
@@ -151,6 +151,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 &outcome.diagnostics,
                 &outcome.warnings,
                 &outcome.logs,
+                &outcome.ignored_changes,
             );
             return Ok(outcome.into_report());
         };
@@ -179,6 +180,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 &outcome.diagnostics,
                 &outcome.warnings,
                 &outcome.logs,
+                &outcome.ignored_changes,
             );
             if affects_active_runtime && self.supervisor.is_running() {
                 let reason = outcome
@@ -218,6 +220,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         &[],
                         &outcome.warnings,
                         &committed.logs,
+                        &outcome.ignored_changes,
                     );
                     self.apply_committed_and_refresh_active(
                         &compile_profile_id,
@@ -236,6 +239,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                         &outcome.diagnostics,
                         &outcome.warnings,
                         &outcome.logs,
+                        &outcome.ignored_changes,
                     );
                     if self.supervisor.is_running() {
                         self.set_running_previous_revision(reason);
@@ -253,6 +257,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 &outcome.diagnostics,
                 &outcome.warnings,
                 &outcome.logs,
+                &outcome.ignored_changes,
             );
             Ok(outcome.into_report())
         }
@@ -572,12 +577,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         diagnostics: &[CompileDiagnostic],
         skipped: &[CompileDiagnostic],
         logs: &[verve_compiler::StageLog],
+        ignored_changes: &[IgnoredFieldChange],
     ) {
         self.snapshots.publish_profiles(|profiles| {
             profiles.last_compile_diagnostic = diagnostics.first().cloned();
             profiles.last_compile_diagnostics = diagnostics.to_vec();
             profiles.last_compile_skipped = skipped.to_vec();
             profiles.last_compile_logs = logs.to_vec();
+            profiles.ignored_changes = ignored_changes.to_vec();
         });
     }
 
@@ -724,6 +731,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 &report.diagnostics,
                 &report.skipped,
                 &report.logs,
+                &report.ignored_changes,
             );
             let first = report
                 .diagnostics
@@ -741,11 +749,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let yaml = report.yaml.unwrap_or_default();
         match self.run_preflight_dry_run(&yaml).await {
             Ok(()) => {
-                self.publish_compile_report_to_profiles(&[], &report.skipped, &report.logs);
+                self.publish_compile_report_to_profiles(
+                    &[],
+                    &report.skipped,
+                    &report.logs,
+                    &report.ignored_changes,
+                );
                 Ok(())
             }
             Err(diags) => {
-                self.publish_compile_report_to_profiles(&diags, &report.skipped, &report.logs);
+                self.publish_compile_report_to_profiles(
+                    &diags,
+                    &report.skipped,
+                    &report.logs,
+                    &report.ignored_changes,
+                );
                 let first = diags.into_iter().next().unwrap_or(CompileDiagnostic {
                     stage: "preflight".into(),
                     line: None,
@@ -770,6 +788,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 &report.diagnostics,
                 &report.skipped,
                 &report.logs,
+                &report.ignored_changes,
             );
             let first = report
                 .diagnostics
@@ -794,7 +813,12 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         .await
         {
             Ok(committed) => {
-                self.publish_compile_report_to_profiles(&[], &report.skipped, &committed.logs);
+                self.publish_compile_report_to_profiles(
+                    &[],
+                    &report.skipped,
+                    &committed.logs,
+                    &report.ignored_changes,
+                );
                 if self.syncable.active_profile_id.as_deref() == Some(profile.id.as_str()) {
                     self.snapshots.publish_runtime(|runtime| {
                         runtime.active_profile_has_dns_policy = has_dns_policy;
@@ -807,6 +831,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     std::slice::from_ref(&diag),
                     &report.skipped,
                     &report.logs,
+                    &report.ignored_changes,
                 );
                 Err(CoreError::Compile(diag))
             }
@@ -902,6 +927,7 @@ struct EditorOutcome {
     diagnostics: Vec<CompileDiagnostic>,
     warnings: Vec<CompileDiagnostic>,
     logs: Vec<verve_compiler::StageLog>,
+    ignored_changes: Vec<IgnoredFieldChange>,
 }
 
 impl EditorOutcome {
@@ -912,6 +938,7 @@ impl EditorOutcome {
             diagnostics: self.diagnostics,
             warnings: self.warnings,
             logs: self.logs,
+            ignored_changes: self.ignored_changes,
             compiled_yaml: if valid { self.yaml } else { None },
         }
     }
@@ -930,6 +957,7 @@ fn split_report(target: &OverrideTarget, report: CompileReport) -> EditorOutcome
         diagnostics,
         warnings,
         logs: report.logs,
+        ignored_changes: report.ignored_changes,
     }
 }
 

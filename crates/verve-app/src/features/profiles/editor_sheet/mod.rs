@@ -20,7 +20,10 @@ use gpui_base::TestSupportExt as _;
 use gpui_material::theme::CornerShape;
 use gpui_material::{Banner, BannerColors, SemanticTone, Text};
 use gpui_material_symbols::Symbol;
-use verve_core::compiler::{CompileDiagnostic, StageLog, StageTrial};
+use verve_core::compiler::{
+    AuthorityOwner, CompileDiagnostic, IgnoredFieldChange, StageLog, StageTrial,
+    locate_override_path_line,
+};
 use verve_core::config::ProfileSource;
 use verve_core::{DomainKind, OverrideTarget};
 use verve_editor::{
@@ -61,6 +64,81 @@ pub fn map_compile_diagnostics(diagnostics: &[CompileDiagnostic]) -> Vec<EditorD
             severity: EditorDiagnosticSeverity::Error,
             message: diag.message.clone(),
             source: (!diag.stage.trim().is_empty()).then(|| diag.stage.clone()),
+        })
+        .collect()
+}
+
+/// Returns the localized settings category label for an [`AuthorityOwner`].
+pub fn localize_authority_owner(owner: AuthorityOwner) -> String {
+    match owner {
+        AuthorityOwner::Network => {
+            rust_i18n::t!("profiles.workbench.authority_owner_network").into_owned()
+        }
+        AuthorityOwner::Kernel => {
+            rust_i18n::t!("profiles.workbench.authority_owner_kernel").into_owned()
+        }
+        AuthorityOwner::Dns => rust_i18n::t!("profiles.workbench.authority_owner_dns").into_owned(),
+        AuthorityOwner::Tun => rust_i18n::t!("profiles.workbench.authority_owner_tun").into_owned(),
+        AuthorityOwner::ExternalController => {
+            rust_i18n::t!("profiles.workbench.authority_owner_external_controller").into_owned()
+        }
+        AuthorityOwner::CoreInvariant => {
+            rust_i18n::t!("profiles.workbench.authority_owner_core_invariant").into_owned()
+        }
+    }
+}
+
+/// Formats a concise localized warning message describing why `change` is controlled by app settings.
+pub fn format_ignored_change_message(change: &IgnoredFieldChange) -> String {
+    let owner = localize_authority_owner(change.owner);
+    if let Some(effective) = change.effective.as_ref() {
+        rust_i18n::t!(
+            "profiles.workbench.authority_warning_with_effective",
+            owner = owner,
+            effective = output_panel::describe_shape(effective)
+        )
+        .into_owned()
+    } else if matches!(
+        change.owner,
+        AuthorityOwner::Network | AuthorityOwner::ExternalController
+    ) {
+        rust_i18n::t!(
+            "profiles.workbench.authority_warning_stripped",
+            owner = owner
+        )
+        .into_owned()
+    } else {
+        rust_i18n::t!(
+            "profiles.workbench.authority_warning_generic",
+            owner = owner
+        )
+        .into_owned()
+    }
+}
+
+/// Filters `ignored` to entries belonging to `stage` and converts them into non-blocking 1-based
+/// `Warning` [`EditorDiagnostic`] markers using best-effort source line lookup.
+pub fn map_ignored_change_diagnostics(
+    ignored: &[IgnoredFieldChange],
+    stage: Option<&str>,
+    source: &str,
+) -> Vec<EditorDiagnostic> {
+    ignored
+        .iter()
+        .filter(|entry| stage.is_none_or(|s| entry.stage == s))
+        .map(|entry| {
+            let line = entry
+                .line
+                .or_else(|| locate_override_path_line(&entry.stage, source, &entry.path))
+                .unwrap_or(1)
+                .max(1);
+            EditorDiagnostic {
+                line,
+                column: None,
+                severity: EditorDiagnosticSeverity::Warning,
+                message: format!("{}: {}", entry.path, format_ignored_change_message(entry)),
+                source: (!entry.stage.trim().is_empty()).then(|| entry.stage.clone()),
+            }
         })
         .collect()
 }
@@ -143,6 +221,17 @@ impl OverrideWorkbenchTab {
             self,
             Self::Merge | Self::Script | Self::GlobalMerge | Self::GlobalScript
         )
+    }
+
+    /// Returns the compiler override stage name corresponding to this tab, if any.
+    pub const fn stage_name(self) -> Option<&'static str> {
+        match self {
+            Self::Merge => Some("profile-merge"),
+            Self::Script => Some("profile-script"),
+            Self::GlobalMerge => Some("global-merge"),
+            Self::GlobalScript => Some("global-script"),
+            Self::RawYaml | Self::RuntimePreview => None,
+        }
     }
 
     /// Returns the starter template snippet for Merge or Script tabs, if applicable.
@@ -229,6 +318,8 @@ pub struct OverrideWorkbenchSheet {
     pub(super) diagnostics: Vec<CompileDiagnostic>,
     /// Other overrides that failed and were skipped (the configuration was still produced).
     pub(super) warnings: Vec<CompileDiagnostic>,
+    /// App-controlled field edits attempted by the active override stage.
+    pub(super) ignored_changes: Vec<IgnoredFieldChange>,
     pub(super) console_logs: Vec<StageLog>,
     pub(super) trial: Option<StageTrial>,
     pub(super) panel_open: bool,
@@ -288,9 +379,21 @@ impl OverrideWorkbenchSheet {
         let initial_logs = profiles.last_compile_logs.clone();
         let initial_diags = profiles.last_compile_diagnostics.clone();
         let initial_warnings = profiles.last_compile_skipped.clone();
-        let panel_open =
-            !initial_diags.is_empty() || !initial_warnings.is_empty() || !initial_logs.is_empty();
-        let panel_tab = if !initial_diags.is_empty() || !initial_warnings.is_empty() {
+        let active_stage = active_tab.stage_name();
+        let initial_ignored: Vec<IgnoredFieldChange> = profiles
+            .ignored_changes
+            .iter()
+            .filter(|entry| active_stage.is_some_and(|s| entry.stage == s))
+            .cloned()
+            .collect();
+        let panel_open = !initial_diags.is_empty()
+            || !initial_warnings.is_empty()
+            || !initial_ignored.is_empty()
+            || !initial_logs.is_empty();
+        let panel_tab = if !initial_diags.is_empty()
+            || !initial_warnings.is_empty()
+            || !initial_ignored.is_empty()
+        {
             WorkbenchPanelTab::Diagnostics
         } else if !initial_logs.is_empty() {
             WorkbenchPanelTab::Console
@@ -331,6 +434,7 @@ impl OverrideWorkbenchSheet {
             load_error: None,
             diagnostics: initial_diags,
             warnings: initial_warnings,
+            ignored_changes: initial_ignored,
             console_logs: initial_logs,
             trial: None,
             panel_open,
@@ -379,6 +483,11 @@ impl OverrideWorkbenchSheet {
     /// Returns diagnostics of other overrides that were skipped during the latest compile.
     pub fn warnings(&self) -> &[CompileDiagnostic] {
         &self.warnings
+    }
+
+    /// Returns structured app-controlled field edits attempted by the active override stage.
+    pub fn ignored_changes(&self) -> &[IgnoredFieldChange] {
+        &self.ignored_changes
     }
 
     /// Returns the latest trial-run result, if any.
@@ -562,6 +671,16 @@ impl OverrideWorkbenchSheet {
         self.load_error = None;
         self.large_file_mode = false;
         self.trial = None;
+        let next_stage = normalized.stage_name();
+        self.ignored_changes = self
+            .store
+            .read(cx)
+            .profiles()
+            .ignored_changes
+            .iter()
+            .filter(|entry| next_stage.is_some_and(|s| entry.stage == s))
+            .cloned()
+            .collect();
         if self.panel_tab == WorkbenchPanelTab::TestRun {
             self.panel_tab = WorkbenchPanelTab::Diagnostics;
         }
@@ -734,18 +853,20 @@ impl OverrideWorkbenchSheet {
                                 this.diagnostics = report.diagnostics.clone();
                                 this.warnings = report.warnings.clone();
                                 this.console_logs = report.logs.clone();
+                                let stage = this.active_tab.stage_name();
+                                this.ignored_changes = report
+                                    .ignored_changes
+                                    .iter()
+                                    .filter(|entry| stage.is_some_and(|s| entry.stage == s))
+                                    .cloned()
+                                    .collect();
                                 if this.load_generation == generation {
-                                    this.saved_content = saved_text;
+                                    this.saved_content = saved_text.clone();
                                     if let Some((path, mtime)) = refreshed_path_mtime {
                                         this.loaded_file_path = Some(path);
                                         this.loaded_file_mtime = mtime;
                                     }
-                                    if report.diagnostics.is_empty() {
-                                        clear_diagnostics(&this.editor_state, cx);
-                                    } else {
-                                        let mapped = map_compile_diagnostics(&report.diagnostics);
-                                        apply_diagnostics(&this.editor_state, &mapped, cx);
-                                    }
+                                    this.apply_editor_diagnostics(&saved_text, cx);
                                 }
                                 if !report.valid {
                                     this.panel_open = true;
@@ -764,6 +885,16 @@ impl OverrideWorkbenchSheet {
                                         rust_i18n::t!(
                                             "profiles.workbench.saved_with_skipped_toast",
                                             count = report.warnings.len()
+                                        )
+                                        .into_owned(),
+                                    );
+                                } else if !this.ignored_changes.is_empty() {
+                                    this.panel_open = true;
+                                    this.panel_tab = WorkbenchPanelTab::Diagnostics;
+                                    this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "profiles.workbench.saved_with_ignored_toast",
+                                            count = this.ignored_changes.len()
                                         )
                                         .into_owned(),
                                     );
@@ -802,6 +933,7 @@ impl OverrideWorkbenchSheet {
             OverrideWorkbenchScope::Global => None,
         };
         let text = self.editor_text(cx);
+        let validated_text = text.clone();
         let generation = self.load_generation;
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
@@ -825,13 +957,15 @@ impl OverrideWorkbenchSheet {
                                 this.diagnostics = report.diagnostics.clone();
                                 this.warnings = report.warnings.clone();
                                 this.console_logs = report.logs.clone();
+                                let stage = this.active_tab.stage_name();
+                                this.ignored_changes = report
+                                    .ignored_changes
+                                    .iter()
+                                    .filter(|entry| stage.is_some_and(|s| entry.stage == s))
+                                    .cloned()
+                                    .collect();
                                 if this.load_generation == generation {
-                                    if report.diagnostics.is_empty() {
-                                        clear_diagnostics(&this.editor_state, cx);
-                                    } else {
-                                        let mapped = map_compile_diagnostics(&report.diagnostics);
-                                        apply_diagnostics(&this.editor_state, &mapped, cx);
-                                    }
+                                    this.apply_editor_diagnostics(&validated_text, cx);
                                 }
                                 if !report.valid {
                                     this.panel_open = true;
@@ -850,6 +984,16 @@ impl OverrideWorkbenchSheet {
                                         rust_i18n::t!(
                                             "profiles.workbench.validate_with_skipped_toast",
                                             count = report.warnings.len()
+                                        )
+                                        .into_owned(),
+                                    );
+                                } else if !this.ignored_changes.is_empty() {
+                                    this.panel_open = true;
+                                    this.panel_tab = WorkbenchPanelTab::Diagnostics;
+                                    this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "profiles.workbench.validate_with_ignored_toast",
+                                            count = this.ignored_changes.len()
                                         )
                                         .into_owned(),
                                     );
@@ -886,6 +1030,7 @@ impl OverrideWorkbenchSheet {
         }
         let target = self.active_tab.override_target(&self.scope);
         let text = self.editor_text(cx);
+        let trial_text = text.clone();
         let generation = self.load_generation;
         let commands = self.commands.clone();
         let weak = cx.weak_entity();
@@ -907,13 +1052,9 @@ impl OverrideWorkbenchSheet {
                                 this.console_logs = trial.logs.clone();
                                 this.warnings = trial.skipped_before.clone();
                                 this.diagnostics = trial.error.iter().cloned().collect();
+                                this.ignored_changes = trial.ignored_changes.clone();
                                 if this.load_generation == generation {
-                                    if this.diagnostics.is_empty() {
-                                        clear_diagnostics(&this.editor_state, cx);
-                                    } else {
-                                        let mapped = map_compile_diagnostics(&this.diagnostics);
-                                        apply_diagnostics(&this.editor_state, &mapped, cx);
-                                    }
+                                    this.apply_editor_diagnostics(&trial_text, cx);
                                 }
                                 match &trial.error {
                                     Some(err) => this.commands.notify_error(
@@ -962,6 +1103,40 @@ impl OverrideWorkbenchSheet {
         let column = diag.column.filter(|&col| col > 0);
         jump_to_line(&self.editor_state, line, column, window, cx);
         cx.notify();
+    }
+
+    /// Moves the editor caret to the located line of the ignored app-controlled change at `index`.
+    pub fn jump_to_ignored_change(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.ignored_changes.get(index) else {
+            return;
+        };
+        let source = self.editor_text(cx);
+        let line = entry
+            .line
+            .or_else(|| locate_override_path_line(&entry.stage, &source, &entry.path))
+            .unwrap_or(1)
+            .max(1);
+        jump_to_line(&self.editor_state, line, None, window, cx);
+        cx.notify();
+    }
+
+    fn apply_editor_diagnostics(&self, source: &str, cx: &mut Context<Self>) {
+        let mut combined = map_compile_diagnostics(&self.diagnostics);
+        combined.extend(map_ignored_change_diagnostics(
+            &self.ignored_changes,
+            self.active_tab.stage_name(),
+            source,
+        ));
+        if combined.is_empty() {
+            clear_diagnostics(&self.editor_state, cx);
+        } else {
+            apply_diagnostics(&self.editor_state, &combined, cx);
+        }
     }
 
     /// Clears captured script console logs in the local workbench view.
@@ -1064,7 +1239,7 @@ impl OverrideWorkbenchSheet {
                                 }
                                 this.editor_state = create_editor_state(
                                     tab.language(),
-                                    content,
+                                    content.clone(),
                                     tab.is_readonly(),
                                     window,
                                     cx,
@@ -1074,7 +1249,16 @@ impl OverrideWorkbenchSheet {
                                 if this.soft_wrap {
                                     set_soft_wrap(&this.editor_state, true, window, cx);
                                 }
-                                clear_diagnostics(&this.editor_state, cx);
+                                let warnings = map_ignored_change_diagnostics(
+                                    &this.ignored_changes,
+                                    tab.stage_name(),
+                                    &content,
+                                );
+                                if warnings.is_empty() {
+                                    clear_diagnostics(&this.editor_state, cx);
+                                } else {
+                                    apply_diagnostics(&this.editor_state, &warnings, cx);
+                                }
                             }
                             Err(err) => {
                                 this.load_error = Some(crate::i18n::localize_core_error(&err));

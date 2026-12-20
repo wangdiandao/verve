@@ -473,6 +473,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 last_compile_diagnostics: Vec::new(),
                 last_compile_skipped: Vec::new(),
                 last_compile_logs: Vec::new(),
+                ignored_changes: Vec::new(),
             }),
             settings: Arc::new(SettingsSlice {
                 revision: 0,
