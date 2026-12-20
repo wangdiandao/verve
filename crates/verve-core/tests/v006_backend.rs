@@ -12,8 +12,8 @@ use tokio::sync::mpsc;
 use verve_compiler::{CompilerPipeline, NoopScriptEngine};
 use verve_config::{ConfigManager, ExternalControllerConfig, HotkeysConfig, REDACTED_PLACEHOLDER};
 use verve_core::{
-    AppCoordinator, CoordinatorConfig, CoreError, ExitIpInfo, ExitIpLookup, SnapshotStore,
-    TelemetryHub,
+    AppCoordinator, CoordinatorConfig, CoreError, ExitIpInfo, ExitIpLookup, ExitIpRoute,
+    SnapshotStore, TelemetryHub,
 };
 use verve_kernel::{
     ConfigDiagnostic, ConnectionInfo, DaemonIpcSupervisor, DirectProcessSupervisor,
@@ -261,6 +261,11 @@ impl ExitIpLookup for RecordingExitIpLookup {
                 isp: Some("MockISP".into()),
                 asn: Some("AS64512".into()),
                 via_proxy: proxy_port.is_some(),
+                route: if proxy_port.is_some() {
+                    ExitIpRoute::Proxy
+                } else {
+                    ExitIpRoute::Direct
+                },
                 checked_at_unix_secs: 1_760_000_000,
             })
         })
@@ -402,7 +407,16 @@ async fn exit_ip_lookup_routes_by_kernel_and_mode_and_does_not_block_command_loo
         .await
         .expect("direct exit ip lookup succeeds");
     assert!(!direct_info.via_proxy);
+    assert_eq!(direct_info.route, ExitIpRoute::Direct);
     assert_eq!(direct_info.ip, "198.51.100.11");
+    let rt_after_direct = handle.snapshot().runtime.clone();
+    assert_eq!(
+        rt_after_direct
+            .exit_ip
+            .as_ref()
+            .map(|s| (&s.info.ip, s.stale)),
+        Some((&"198.51.100.11".to_owned(), false))
+    );
 
     // 2. Non-blocking check: issue a slow LookupExitIp and immediately run SetConfirmOnExit
     //    on the same CommandBus; SetConfirmOnExit must complete while the 2s lookup is still
@@ -424,7 +438,7 @@ async fn exit_ip_lookup_routes_by_kernel_and_mode_and_does_not_block_command_loo
     assert!(handle.snapshot().settings.syncable.confirm_on_exit);
     let _ = slow_task.await.expect("join lookup").expect("lookup ok");
 
-    // 3. Start kernel in Rule mode -> lookup routes via `mixed_port` (`via_proxy == true`).
+    // 3. Start kernel in Rule mode with System Proxy & TUN both off -> `ExitIpRoute::PortOnly`.
     handle
         .bus()
         .import_local_profile(
@@ -440,17 +454,80 @@ async fn exit_ip_lookup_routes_by_kernel_and_mode_and_does_not_block_command_loo
         .activate_profile("p1")
         .await
         .expect("activate profile");
+    // Profile activation marks prior exit IP state stale.
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .exit_ip
+            .as_ref()
+            .is_some_and(|s| s.stale)
+    );
     handle.bus().start_kernel().await.expect("start kernel");
 
+    let port_only_info = handle
+        .bus()
+        .lookup_exit_ip()
+        .await
+        .expect("port-only exit ip lookup succeeds");
+    assert!(port_only_info.via_proxy);
+    assert_eq!(port_only_info.route, ExitIpRoute::PortOnly);
+    assert_eq!(port_only_info.ip, "203.0.113.99");
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .exit_ip
+            .as_ref()
+            .is_some_and(|s| !s.stale && s.info.route == ExitIpRoute::PortOnly)
+    );
+
+    // 3b. Enable System Proxy -> marks stale, and next lookup reports `ExitIpRoute::Proxy`.
+    handle
+        .bus()
+        .set_system_proxy(true)
+        .await
+        .expect("enable sysproxy");
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .exit_ip
+            .as_ref()
+            .is_some_and(|s| s.stale)
+    );
     let proxied_info = handle
         .bus()
         .lookup_exit_ip()
         .await
         .expect("proxied exit ip lookup succeeds");
     assert!(proxied_info.via_proxy);
-    assert_eq!(proxied_info.ip, "203.0.113.99");
+    assert_eq!(proxied_info.route, ExitIpRoute::Proxy);
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .exit_ip
+            .as_ref()
+            .is_some_and(|s| !s.stale && s.info.route == ExitIpRoute::Proxy)
+    );
 
-    // 4. Switch to Direct mode while running -> lookup must go direct (`via_proxy == false`).
+    // 3c. Selecting a proxy node marks exit IP stale.
+    handle
+        .bus()
+        .select_proxy("Proxy", "hk-01")
+        .await
+        .expect("select proxy");
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .exit_ip
+            .as_ref()
+            .is_some_and(|s| s.stale)
+    );
+
+    // 4. Switch to Direct mode while running -> marks stale and lookup goes direct (`ExitIpRoute::Direct`).
     handle
         .bus()
         .set_proxy_mode(ProxyMode::Direct)
@@ -462,9 +539,21 @@ async fn exit_ip_lookup_routes_by_kernel_and_mode_and_does_not_block_command_loo
         .await
         .expect("direct-mode exit ip lookup succeeds");
     assert!(!direct_while_running.via_proxy);
+    assert_eq!(direct_while_running.route, ExitIpRoute::Direct);
+
+    // 5. Stopping kernel marks exit IP stale.
+    handle.bus().stop_kernel().await.expect("stop kernel");
+    assert!(
+        handle
+            .snapshot()
+            .runtime
+            .exit_ip
+            .as_ref()
+            .is_some_and(|s| s.stale)
+    );
 
     let ports = exit_ip.recorded_ports.lock().unwrap().clone();
-    assert_eq!(ports, vec![None, None, Some(7897), None]);
+    assert_eq!(ports, vec![None, None, Some(7897), Some(7897), None]);
 
     handle.shutdown().await.expect("shutdown");
 }

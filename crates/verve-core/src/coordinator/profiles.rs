@@ -1397,6 +1397,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
             runtime.clear_kernel_fault();
         });
+        self.mark_exit_ip_stale();
 
         if running {
             if profile_changed && self.syncable.auto_close_connections {

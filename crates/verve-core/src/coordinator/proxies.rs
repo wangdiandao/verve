@@ -340,6 +340,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
             });
         }
+        self.mark_exit_ip_stale();
         Ok(())
     }
 
@@ -364,6 +365,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 }
             });
         }
+        self.mark_exit_ip_stale();
         Ok(())
     }
 

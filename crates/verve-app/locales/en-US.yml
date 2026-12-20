@@ -263,8 +263,12 @@ overview:
     exit_ip_checking: "Checking..."
     exit_ip_refresh: "Check Exit IP"
     exit_ip_proxy: "Proxy"
+    exit_ip_port_only: "Port Only"
     exit_ip_direct: "Direct"
     exit_ip_failed: "Failed"
+    exit_ip_copied: "Copied IP: %{ip}"
+    exit_ip_copy_hint: "Click to copy IP"
+    exit_ip_stale_hint: "Routing changed — click refresh to re-check"
 
 proxies:
   title: "Proxies"

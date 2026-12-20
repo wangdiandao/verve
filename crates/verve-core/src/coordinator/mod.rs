@@ -35,7 +35,7 @@ use verve_sys::{
 
 use crate::commands::{AppCommand, BatchRefreshResult, CommandBus, ServiceControlAction};
 use crate::error::CoreError;
-use crate::exit_ip::{ExitIpLookup, ReqwestExitIpLookup};
+use crate::exit_ip::{ExitIpInfo, ExitIpLookup, ReqwestExitIpLookup};
 use crate::geo::{GeoDataDownloader, GeoDataState};
 use crate::service_ipc::{OsServiceControlBackend, ServiceControlBackend, ServiceErrorKind};
 use crate::snapshot::{
@@ -175,6 +175,10 @@ pub(super) enum InternalEvent {
         result: Result<PathBuf, CoreError>,
         reply: Option<oneshot::Sender<Result<PathBuf, CoreError>>>,
     },
+    ExitIpLookupCompleted {
+        epoch: u64,
+        result: Result<ExitIpInfo, CoreError>,
+    },
 }
 
 /// Single-writer CQRS orchestrator serializing configuration, compilation, and kernel control.
@@ -205,6 +209,12 @@ pub struct AppCoordinator<K: ProxyKernel> {
     pub(super) active_update_download: Option<(u64, CancellationToken)>,
     pub(super) next_update_download_id: u64,
     pub(super) exit_ip_lookup: Arc<dyn ExitIpLookup>,
+    /// Single-flight waiters attached to the active on-demand egress IP lookup, if any.
+    pub(super) exit_ip_in_flight: bool,
+    pub(super) exit_ip_waiters: Vec<oneshot::Sender<Result<ExitIpInfo, CoreError>>>,
+    /// Monotonic epoch incremented on routing changes so cached or in-flight exit IP results are
+    /// accurately marked stale.
+    pub(super) exit_ip_epoch: u64,
     pub(super) os_events: Option<OsEventBus>,
     pub(super) hotkey_manager: Option<GlobalHotkeyManager>,
     pub(super) last_webdav_sync_unix_secs: Option<i64>,
@@ -433,6 +443,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 sysproxy_guard_paused: false,
                 geo_data: GeoDataState::Idle,
                 webdav_backing_up: false,
+                exit_ip: None,
+                exit_ip_loading: false,
+                exit_ip_error: None,
                 running_previous_revision: None,
                 kernel_fault: None,
                 tun_fault: None,
@@ -506,6 +519,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             active_update_download: None,
             next_update_download_id: 1,
             exit_ip_lookup,
+            exit_ip_in_flight: false,
+            exit_ip_waiters: Vec::new(),
+            exit_ip_epoch: 0,
             os_events,
             hotkey_manager: None,
             last_webdav_sync_unix_secs: None,
@@ -1095,6 +1111,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                     }
                 }
                 send_reply("download_update", reply, result);
+            }
+            InternalEvent::ExitIpLookupCompleted { epoch, result } => {
+                self.finish_lookup_exit_ip(epoch, result);
             }
         }
     }
