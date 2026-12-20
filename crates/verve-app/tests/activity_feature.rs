@@ -14,8 +14,9 @@ use gpui::{
     Window, div,
 };
 use verve_app::features::activity::{
-    ActivityTab, ActivityView, ConnectionSortColumn, LogLevelFilter, ProtocolFilter,
-    QuickRulesManageSheet, SortDirection, collect_rule_target_buckets,
+    ActivityTab, ActivityView, ConnectionSortColumn, ConnectionsViewMode, LogLevelFilter,
+    ProtocolFilter, QuickRulesManageSheet, SortDirection, StatsSortColumn,
+    collect_rule_target_buckets,
 };
 use verve_app::{
     AppShell, CommandDispatcher, ConfirmDialogHost, RouteId, SideSheetHost, TelemetrySource,
@@ -30,7 +31,9 @@ use verve_core::kernel::{
     TelemetryKind, TelemetryStream,
 };
 use verve_core::sys::InMemorySystemProxyBackend;
-use verve_core::{AppCoordinator, CoordinatorConfig};
+use verve_core::{
+    AppCoordinator, ClosedConnectionInfo, ConnectionStatsSnapshot, CoordinatorConfig, TrafficBucket,
+};
 use verve_ui_kit::{
     AppearanceMode, DEFAULT_SEED_ARGB, apply_theme, build_material_theme, init_ui_kit,
 };
@@ -1724,6 +1727,529 @@ fn activity_b14_rule_providers_locate_progress_logs_threshold_soft_pause_export_
     cx.run_until_parked();
 
     verve_app::i18n::apply_locale("zh-CN");
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn activity_b3_traffic_stats_four_modes_drill_down_quick_rule_reset_and_lease_cleanup(
+    cx: &mut TestAppContext,
+) {
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(ActivityTestKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("gpui-test-b3-stats"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry = handle.telemetry().clone();
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(telemetry.clone());
+    let shell_commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let toast_rx = commands.subscribe_toasts();
+
+    let store: Entity<UiStore> = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots.clone(), telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let conns = sample_connections();
+    let closed_only = ClosedConnectionInfo {
+        info: ConnectionInfo {
+            id: "conn-closed-1".into(),
+            host: "closed-only.example".into(),
+            destination_ip: Some("203.0.113.9".into()),
+            destination_port: Some(443),
+            source_ip: "127.0.0.1".into(),
+            source_port: "52001".into(),
+            process: "legacy.exe".into(),
+            process_path: String::new(),
+            sniff_host: String::new(),
+            network: "tcp".into(),
+            conn_type: "HTTP".into(),
+            rule: "MATCH".into(),
+            rule_payload: String::new(),
+            chains: vec!["DIRECT".into()],
+            upload_bytes: 2_048,
+            download_bytes: 8_192,
+            upload_bps: 0,
+            download_bps: 0,
+            start_unix_ms: 1_730_000_001_000,
+        },
+        closed_unix_ms: 1_730_000_010_000,
+    };
+
+    let sample_stats = ConnectionStatsSnapshot {
+        by_process: vec![
+            TrafficBucket {
+                key: "cargo.exe".into(),
+                label: "cargo.exe".into(),
+                sample_process_path: None,
+                sample_dest_ip: None,
+                upload_bytes: 8_192,
+                download_bytes: 980_000,
+                upload_bps: 512,
+                download_bps: 4_096,
+                active_connections: 1,
+                total_connections: 3,
+                primary_rule: "MATCH".into(),
+                primary_policy: "Streaming".into(),
+                last_seen_unix_ms: 1_730_000_050_000,
+            },
+            TrafficBucket {
+                key: "chrome.exe".into(),
+                label: "chrome.exe".into(),
+                sample_process_path: Some(
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+                ),
+                sample_dest_ip: None,
+                upload_bytes: 4_096,
+                download_bytes: 120_000,
+                upload_bps: 1_024,
+                download_bps: 24_576,
+                active_connections: 2,
+                total_connections: 5,
+                primary_rule: "DOMAIN-SUFFIX (github.com)".into(),
+                primary_policy: "Proxy".into(),
+                last_seen_unix_ms: 1_730_000_060_000,
+            },
+            TrafficBucket {
+                key: "legacy.exe".into(),
+                label: "legacy.exe".into(),
+                sample_process_path: None,
+                sample_dest_ip: None,
+                upload_bytes: 2_048,
+                download_bytes: 8_192,
+                upload_bps: 0,
+                download_bps: 0,
+                active_connections: 0,
+                total_connections: 1,
+                primary_rule: "MATCH".into(),
+                primary_policy: "DIRECT".into(),
+                last_seen_unix_ms: 1_730_000_010_000,
+            },
+        ],
+        by_domain: vec![
+            TrafficBucket {
+                key: "crates.io".into(),
+                label: "crates.io".into(),
+                sample_process_path: None,
+                sample_dest_ip: Some("2606:4700::1".into()),
+                upload_bytes: 8_192,
+                download_bytes: 980_000,
+                upload_bps: 512,
+                download_bps: 4_096,
+                active_connections: 1,
+                total_connections: 2,
+                primary_rule: "MATCH".into(),
+                primary_policy: "Streaming".into(),
+                last_seen_unix_ms: 1_730_000_050_000,
+            },
+            TrafficBucket {
+                key: "api.github.com".into(),
+                label: "api.github.com".into(),
+                sample_process_path: None,
+                sample_dest_ip: Some("140.82.121.4".into()),
+                upload_bytes: 4_096,
+                download_bytes: 120_000,
+                upload_bps: 1_024,
+                download_bps: 24_576,
+                active_connections: 1,
+                total_connections: 4,
+                primary_rule: "DOMAIN-SUFFIX (github.com)".into(),
+                primary_policy: "Proxy".into(),
+                last_seen_unix_ms: 1_730_000_060_000,
+            },
+            TrafficBucket {
+                key: "1.1.1.1".into(),
+                label: "1.1.1.1".into(),
+                sample_process_path: None,
+                sample_dest_ip: Some("1.1.1.1".into()),
+                upload_bytes: 512,
+                download_bytes: 1_024,
+                upload_bps: 64,
+                download_bps: 128,
+                active_connections: 1,
+                total_connections: 1,
+                primary_rule: "IP-CIDR (1.1.1.1/32)".into(),
+                primary_policy: "DIRECT".into(),
+                last_seen_unix_ms: 1_730_000_040_000,
+            },
+            TrafficBucket {
+                key: "closed-only.example".into(),
+                label: "closed-only.example".into(),
+                sample_process_path: None,
+                sample_dest_ip: Some("203.0.113.9".into()),
+                upload_bytes: 2_048,
+                download_bytes: 8_192,
+                upload_bps: 0,
+                download_bps: 0,
+                active_connections: 0,
+                total_connections: 1,
+                primary_rule: "MATCH".into(),
+                primary_policy: "DIRECT".into(),
+                last_seen_unix_ms: 1_730_000_010_000,
+            },
+        ],
+        total_upload_bytes: 14_336,
+        total_download_bytes: 1_108_192,
+        started_at_unix_secs: 1_730_000_000,
+    };
+
+    snapshots.publish_activity(|a| {
+        a.connections = Arc::new(conns.clone());
+        a.closed_connections = Arc::new(VecDeque::from([closed_only.clone()]));
+        a.connection_stats = Arc::new(sample_stats.clone());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore receives B3 connection stats",
+        |cx| {
+            cx.read(|cx| {
+                store.read(cx).activity().connection_stats.by_process.len() == 3
+                    && store.read(cx).activity().connection_stats.by_domain.len() == 4
+            })
+        },
+    );
+
+    use gpui_material::test::TestAppContextExt as _;
+
+    let opts = cx.read(default_main_window_options);
+    let store_c = store.clone();
+    let shell_cmds_c = shell_commands.clone();
+    let cmds_c = commands.clone();
+    let (window, wrapper) = cx.open_material_window(opts, move |window, cx| {
+        let shell_entity = cx.new(|cx| AppShell::new(store_c.clone(), shell_cmds_c, window, cx));
+        let shell = shell_entity.read(cx).shell_handle().clone();
+        let sheet_host = shell_entity.read(cx).sheet_host().clone();
+        let confirm_host = shell_entity.read(cx).confirm_host().clone();
+        let view = cx.new(|cx| ActivityView::new(store_c, cmds_c, shell, cx));
+        cx.new(|_| ActivityWithHosts {
+            view: Some(view),
+            sheet_host,
+            confirm_host,
+        })
+    });
+    let (view, sheet_host) = cx.read(|cx| {
+        let r = wrapper.read(cx);
+        (r.view.clone().expect("ActivityView"), r.sheet_host.clone())
+    });
+
+    // 1. Switching across all 4 ConnectionsViewMode variants keeps exactly 1 Connections lease.
+    assert_eq!(telemetry.ref_count(TelemetryKind::Connections), 1);
+    cx.update_window(window, |_, window, cx| {
+        for mode in [
+            ConnectionsViewMode::Active,
+            ConnectionsViewMode::ByProcess,
+            ConnectionsViewMode::ByDomain,
+            ConnectionsViewMode::Closed,
+            ConnectionsViewMode::ByProcess,
+        ] {
+            view.update(cx, |v, cx| v.set_connections_view_mode(mode, cx));
+            assert_eq!(view.read(cx).connections_view_mode(), mode);
+            let _ = window.draw(cx);
+            assert_eq!(
+                telemetry.ref_count(TelemetryKind::Connections),
+                1,
+                "switching ConnectionsViewMode must never churn or duplicate the Connections lease"
+            );
+        }
+
+        // Default stats sort is Total descending: cargo.exe (988KB) > chrome.exe (124KB) > legacy.exe (10KB)
+        let buckets = view.read(cx).visible_traffic_buckets(cx);
+        assert_eq!(
+            buckets.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(),
+            vec!["cargo.exe", "chrome.exe", "legacy.exe"]
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &("activity-stats-row", 0usize).into())
+                .is_some(),
+            "ByProcess mode must render virtualized stats rows"
+        );
+
+        // Cache hit stability across redundant draws
+        let rebuilds_before = view.read(cx).stats_cache_rebuilds();
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+        assert_eq!(
+            view.read(cx).stats_cache_rebuilds(),
+            rebuilds_before,
+            "unchanged snapshot/filter/sort must not rebuild StatsFilterCache on redraw"
+        );
+
+        // Toggle sort to Rate descending -> chrome.exe (25.6KB/s) first
+        view.update(cx, |v, cx| v.toggle_stats_sort(StatsSortColumn::Rate, cx));
+        assert_eq!(
+            view.read(cx).stats_sort(),
+            (StatsSortColumn::Rate, SortDirection::Descending)
+        );
+        let by_rate = view.read(cx).visible_traffic_buckets(cx);
+        assert_eq!(by_rate[0].key, "chrome.exe");
+
+        // Toggle sort to Name ascending -> cargo.exe first
+        view.update(cx, |v, cx| v.toggle_stats_sort(StatsSortColumn::Name, cx));
+        assert_eq!(
+            view.read(cx).stats_sort(),
+            (StatsSortColumn::Name, SortDirection::Ascending)
+        );
+        assert_eq!(
+            view.read(cx).visible_traffic_buckets(cx)[0].key,
+            "cargo.exe"
+        );
+
+        // Search filters process buckets cleanly
+        view.update(cx, |v, cx| v.set_connections_query("chrome", window, cx));
+        let filtered = view.read(cx).visible_traffic_buckets(cx);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].key, "chrome.exe");
+        let _ = window.draw(cx);
+
+        // Clear search & verify pause freezes stats
+        view.update(cx, |v, cx| {
+            v.set_connections_query("", window, cx);
+            v.toggle_connections_pause(cx);
+        });
+        assert!(view.read(cx).is_connections_paused());
+    })
+    .expect("B3 stats 4-mode toggle, sort, search, and pause draw");
+
+    // Mutating live stats while paused must keep frozen process buckets visible
+    snapshots.publish_activity(|a| {
+        a.connection_stats = Arc::new(ConnectionStatsSnapshot::default());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore sees cleared live stats while paused",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .activity()
+                    .connection_stats
+                    .by_process
+                    .is_empty()
+            })
+        },
+    );
+    cx.read(|cx| {
+        assert_eq!(
+            view.read(cx).visible_traffic_buckets(cx).len(),
+            3,
+            "paused Connections view must freeze aggregated traffic buckets"
+        );
+    });
+
+    // Restore live stats & resume
+    snapshots.publish_activity(|a| {
+        a.connection_stats = Arc::new(sample_stats.clone());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore restores live stats",
+        |cx| cx.read(|cx| store.read(cx).activity().connection_stats.by_process.len() == 3),
+    );
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_connections_pause(cx));
+        assert!(!view.read(cx).is_connections_paused());
+
+        // 2. Drill-down from ByProcess -> Active (clears protocol filter & opens search)
+        view.update(cx, |v, cx| {
+            v.set_protocol_filter(ProtocolFilter::Udp, cx);
+            v.drill_down_to_connections("chrome.exe", window, cx);
+        });
+        assert_eq!(
+            view.read(cx).connections_view_mode(),
+            ConnectionsViewMode::Active
+        );
+        assert_eq!(view.read(cx).protocol_filter(), ProtocolFilter::All);
+        assert!(view.read(cx).is_search_open());
+        assert_eq!(view.read(cx).connections_query(), "chrome.exe");
+        let active_matches = view.read(cx).visible_connections(cx);
+        assert_eq!(active_matches.len(), 1);
+        assert_eq!(active_matches[0].id, "conn-1");
+        let _ = window.draw(cx);
+
+        // Drill-down on a domain that only exists in Closed falls back to Closed mode
+        view.update(cx, |v, cx| {
+            v.set_connections_view_mode(ConnectionsViewMode::ByDomain, cx);
+            v.drill_down_to_connections("closed-only.example", window, cx);
+        });
+        assert_eq!(
+            view.read(cx).connections_view_mode(),
+            ConnectionsViewMode::Closed
+        );
+        assert_eq!(view.read(cx).connections_query(), "closed-only.example");
+        let closed_matches = view.read(cx).visible_closed_connections(cx);
+        assert_eq!(closed_matches.len(), 1);
+        assert_eq!(closed_matches[0].info.id, "conn-closed-1");
+        let _ = window.draw(cx);
+
+        // 3. One-click QuickRuleSheet from process, domain, and IP buckets
+        let proc_sheet = view.update(cx, |v, cx| {
+            v.open_quick_rule_sheet_from_bucket(
+                ConnectionsViewMode::ByProcess,
+                &sample_stats.by_process[1], // chrome.exe with sample_process_path
+                window,
+                cx,
+            )
+        });
+        assert!(sheet_host.read(cx).is_open(cx));
+        let proc_kinds: Vec<_> = proc_sheet
+            .read(cx)
+            .candidates()
+            .iter()
+            .map(|c| c.kind.as_str())
+            .collect();
+        assert_eq!(proc_kinds, vec!["PROCESS-NAME", "PROCESS-PATH"]);
+        let _ = window.draw(cx);
+
+        let domain_sheet = view.update(cx, |v, cx| {
+            v.open_quick_rule_sheet_from_bucket(
+                ConnectionsViewMode::ByDomain,
+                &sample_stats.by_domain[1], // api.github.com
+                window,
+                cx,
+            )
+        });
+        let domain_kinds: Vec<_> = domain_sheet
+            .read(cx)
+            .candidates()
+            .iter()
+            .map(|c| c.kind.as_str())
+            .collect();
+        assert_eq!(domain_kinds, vec!["DOMAIN", "DOMAIN-SUFFIX", "IP-CIDR"]);
+        let _ = window.draw(cx);
+
+        let ip_sheet = view.update(cx, |v, cx| {
+            v.open_quick_rule_sheet_from_bucket(
+                ConnectionsViewMode::ByDomain,
+                &sample_stats.by_domain[2], // 1.1.1.1
+                window,
+                cx,
+            )
+        });
+        let ip_kinds: Vec<_> = ip_sheet
+            .read(cx)
+            .candidates()
+            .iter()
+            .map(|c| c.kind.as_str())
+            .collect();
+        assert_eq!(ip_kinds, vec!["IP-CIDR"]);
+        let _ = window.draw(cx);
+
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+        drop((proc_sheet, domain_sheet, ip_sheet));
+
+        // 4. Reset statistics dispatches ResetConnectionStats + info toast
+        view.update(cx, |v, cx| {
+            v.set_connections_view_mode(ConnectionsViewMode::ByProcess, cx);
+            v.set_connections_query("", window, cx);
+            v.reset_connection_stats(cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .expect("B3 drill-down, QuickRuleSheet from bucket, and reset draw");
+
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "ResetConnectionStats empties ActivitySlice::connection_stats",
+        |cx| {
+            cx.read(|cx| {
+                let stats = &store.read(cx).activity().connection_stats;
+                stats.by_process.is_empty() && stats.by_domain.is_empty()
+            })
+        },
+    );
+    let reset_toast = toast_rx
+        .try_recv()
+        .expect("reset_connection_stats must emit info toast");
+    assert!(!reset_toast.is_error);
+
+    // 5. Repopulate stats, then switch to Rules tab -> Connections lease drops to 0 and clears stats
+    snapshots.publish_activity(|a| {
+        a.connection_stats = Arc::new(sample_stats);
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "UiStore repopulates stats before tab switch",
+        |cx| {
+            cx.read(|cx| {
+                !store
+                    .read(cx)
+                    .activity()
+                    .connection_stats
+                    .by_process
+                    .is_empty()
+            })
+        },
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.switch_tab(ActivityTab::Rules, cx));
+        let _ = window.draw(cx);
+    })
+    .expect("switch to Rules tab draw");
+
+    assert_eq!(
+        telemetry.ref_count(TelemetryKind::Connections),
+        0,
+        "leaving Connections tab must drop the Connections telemetry lease to 0"
+    );
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "dropping last Connections lease immediately clears ActivitySlice::connection_stats",
+        |cx| {
+            cx.read(|cx| {
+                let stats = &store.read(cx).activity().connection_stats;
+                stats.by_process.is_empty()
+                    && stats.by_domain.is_empty()
+                    && stats.total_upload_bytes == 0
+                    && stats.total_download_bytes == 0
+            })
+        },
+    );
+
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+
     rt.block_on(async {
         handle.shutdown().await.unwrap();
     });

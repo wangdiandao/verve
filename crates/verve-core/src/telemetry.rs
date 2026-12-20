@@ -11,6 +11,7 @@ use verve_kernel::{
     ClosedConnectionInfo, ConnectionInfo, LogEntry, ProxyKernel, TelemetryEvent, TelemetryKind,
 };
 
+use crate::connection_stats::{ConnectionAggregator, ConnectionStatsSnapshot};
 use crate::snapshot::{DomainKind, SnapshotStore};
 
 /// Default bounded capacity for [`crate::TelemetrySlice::traffic_history`].
@@ -91,6 +92,9 @@ struct TelemetryHubInner<K> {
     /// Preserved across [`TelemetryHub::reconnect`] so reconnecting the `/connections` WebSocket
     /// does not lose byte baselines or falsely mark live connections as newly opened.
     prev_conns: Mutex<HashMap<String, (ConnectionInfo, Instant)>>,
+    /// Session-scoped per-process and per-domain traffic aggregator updated on every
+    /// `TelemetryKind::Connections` frame and cleared immediately when the last lease drops.
+    conn_agg: Mutex<ConnectionAggregator>,
 }
 
 impl<K> Drop for TelemetryHubInner<K> {
@@ -120,9 +124,17 @@ impl<K: ProxyKernel> LeaseReleaser for TelemetryHubInner<K> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear();
-            if !self.snapshots.snapshot().activity.connections.is_empty() {
+            self.conn_agg
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            let current = self.snapshots.snapshot();
+            if !current.activity.connections.is_empty()
+                || !current.activity.connection_stats.is_empty()
+            {
                 self.snapshots.publish_activity(|activity| {
                     activity.connections = Arc::new(Vec::new());
+                    activity.connection_stats = Arc::new(ConnectionStatsSnapshot::default());
                 });
             }
         }
@@ -203,6 +215,7 @@ impl<K: ProxyKernel> TelemetryHub<K> {
                 root_token: CancellationToken::new(),
                 slots: Mutex::new(Default::default()),
                 prev_conns: Mutex::new(HashMap::new()),
+                conn_agg: Mutex::new(ConnectionAggregator::new()),
             }),
         }
     }
@@ -245,6 +258,24 @@ impl<K: ProxyKernel> TelemetryHub<K> {
     /// Returns the active lease reference count for `kind`.
     pub fn ref_count(&self, kind: TelemetryKind) -> usize {
         self.inner.slots.lock().unwrap_or_else(|p| p.into_inner())[kind_index(kind)].ref_count
+    }
+
+    /// Resets the session-scoped per-process and per-domain traffic statistics aggregator and
+    /// publishes the cleared [`ConnectionStatsSnapshot`] into `ActivitySlice`.
+    pub fn reset_connection_stats(&self) {
+        let now_secs = (now_unix_ms() / 1_000) as i64;
+        let fresh = {
+            let mut agg = self
+                .inner
+                .conn_agg
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            agg.reset(now_secs);
+            Arc::new(agg.snapshot())
+        };
+        self.inner.snapshots.publish_activity(|activity| {
+            activity.connection_stats = fresh;
+        });
     }
 
     /// Forces all currently leased telemetry streams (`ref_count > 0`) to cancel and reconnect
@@ -560,33 +591,36 @@ fn apply_telemetry_event<K: ProxyKernel>(
             mut connections,
         } => {
             let now = Instant::now();
+            let now_ms = now_unix_ms();
             let mut newly_closed: Vec<ClosedConnectionInfo> = Vec::new();
+            let mut deltas: Vec<(u64, u64, bool)> = Vec::with_capacity(connections.len());
             {
                 let mut prev_conns = inner.prev_conns.lock().unwrap_or_else(|p| p.into_inner());
                 let mut next_conns = HashMap::with_capacity(connections.len());
                 for conn in &mut connections {
                     if let Some((prev_info, prev_at)) = prev_conns.remove(&conn.id) {
+                        let dup = conn.upload_bytes.saturating_sub(prev_info.upload_bytes);
+                        let ddown = conn.download_bytes.saturating_sub(prev_info.download_bytes);
                         let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
                         if (MIN_BPS_ELAPSED_SECS..=MAX_BPS_ELAPSED_SECS).contains(&elapsed) {
-                            let dup = conn.upload_bytes.saturating_sub(prev_info.upload_bytes);
-                            let ddown =
-                                conn.download_bytes.saturating_sub(prev_info.download_bytes);
                             conn.upload_bps = (dup as f64 / elapsed).round() as u64;
                             conn.download_bps = (ddown as f64 / elapsed).round() as u64;
                         }
+                        deltas.push((dup, ddown, false));
+                    } else {
+                        deltas.push((conn.upload_bytes, conn.download_bytes, true));
                     }
                     next_conns.insert(conn.id.clone(), (conn.clone(), now));
                 }
 
                 if !prev_conns.is_empty() && inner.closed_connections_capacity > 0 {
-                    let closed_at = now_unix_ms();
                     newly_closed.reserve(prev_conns.len());
                     for (_, (mut closed_info, _)) in prev_conns.drain() {
                         closed_info.upload_bps = 0;
                         closed_info.download_bps = 0;
                         newly_closed.push(ClosedConnectionInfo {
                             info: closed_info,
-                            closed_unix_ms: closed_at,
+                            closed_unix_ms: now_ms,
                         });
                     }
                     newly_closed.sort_by(|a, b| {
@@ -602,8 +636,15 @@ fn apply_telemetry_event<K: ProxyKernel>(
                 *prev_conns = next_conns;
             }
 
+            let stats_snapshot = {
+                let mut agg = inner.conn_agg.lock().unwrap_or_else(|p| p.into_inner());
+                agg.ingest_frame(&connections, &deltas, now_ms);
+                Arc::new(agg.snapshot())
+            };
+
             inner.snapshots.publish_activity(|activity| {
                 activity.connections = Arc::new(connections);
+                activity.connection_stats = stats_snapshot;
                 if !newly_closed.is_empty() && inner.closed_connections_capacity > 0 {
                     let ring = Arc::make_mut(&mut activity.closed_connections);
                     for item in newly_closed {
@@ -805,6 +846,38 @@ mod tests {
         assert_eq!(snap.activity.closed_connections.len(), 1);
         assert_eq!(snap.activity.closed_connections[0].info.id, "c2");
         assert!(snap.activity.connections[0].upload_bps > 0);
+        // ConnectionAggregator accumulated both c1 (2000/4000) and closed c2 (500/500).
+        assert_eq!(snap.activity.connection_stats.total_upload_bytes, 2500);
+        assert_eq!(snap.activity.connection_stats.total_download_bytes, 4500);
+        assert!(snap.activity.connection_stats_rev > 0);
+
+        // Reset clears counters & buckets while keeping lease active.
+        hub.reset_connection_stats();
+        assert!(snapshots.snapshot().activity.connection_stats.is_empty());
+
+        // Send a fresh frame after reset, then drop the last Connections lease -> must clear
+        // non-empty connection_stats and internal aggregator immediately.
+        tx2.send(Ok(TelemetryEvent::Connections {
+            connections: vec![make_conn("c3", 300, 700)],
+            upload_total: 2800,
+            download_total: 5200,
+        }))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            snapshots
+                .snapshot()
+                .activity
+                .connection_stats
+                .total_download_bytes,
+            700
+        );
+
+        drop(_lease);
+        assert_eq!(hub.ref_count(TelemetryKind::Connections), 0);
+        assert!(snapshots.snapshot().activity.connections.is_empty());
+        assert!(snapshots.snapshot().activity.connection_stats.is_empty());
 
         hub.shutdown().await;
     }

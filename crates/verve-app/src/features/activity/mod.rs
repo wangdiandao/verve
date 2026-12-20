@@ -22,7 +22,7 @@ use gpui_material::{
 };
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::{ConnectionInfo, LogEntry, RuleEntry, TelemetryKind};
-use verve_core::{ClosedConnectionInfo, DomainKind};
+use verve_core::{ClosedConnectionInfo, DomainKind, TrafficBucket};
 use verve_ui_kit::{
     ModeButtonGroup, ModeOption, SharedAxisTransition, ThemeTokens, ToolbarExitDirection,
     ToolbarScrollBehavior, theme_tokens,
@@ -34,8 +34,11 @@ use crate::shell::nav::{symbol_icon, symbol_icon_state};
 
 pub use connections::{
     ConnectionDetailSheet, ConnectionSortColumn, ConnectionsViewMode, ProtocolFilter,
-    QuickRuleCandidate, QuickRuleSheet, SortDirection, build_quick_rule_candidates,
-    extract_domain_suffix, filter_and_sort_connections,
+    QuickRuleCandidate, QuickRuleSheet, SortDirection, StatsSortColumn,
+    build_quick_rule_candidates, build_quick_rule_candidates_from_bucket,
+    build_quick_rule_candidates_from_domain_bucket,
+    build_quick_rule_candidates_from_process_bucket, extract_domain_suffix,
+    filter_and_sort_connections,
 };
 pub use logs::{LogLevelFilter, filter_logs, format_log_copy_line, log_level_tag};
 pub use quick_rules_manage_sheet::{
@@ -504,17 +507,72 @@ impl ActivityView {
         cx.notify();
     }
 
-    /// Returns the active [`ConnectionsViewMode`] (`Active` or `Closed`).
+    /// Returns the active `(StatsSortColumn, SortDirection)` on aggregated traffic views.
+    pub fn stats_sort(&self) -> (StatsSortColumn, SortDirection) {
+        self.connections_state.stats_sort()
+    }
+
+    /// Activates or toggles sort direction for `column` on aggregated traffic views.
+    pub fn toggle_stats_sort(&mut self, column: StatsSortColumn, cx: &mut Context<Self>) {
+        self.connections_state.toggle_stats_sort(column);
+        cx.notify();
+    }
+
+    /// Returns the active [`ConnectionsViewMode`] (`Active`, `ByProcess`, `ByDomain`, or `Closed`).
     pub fn connections_view_mode(&self) -> ConnectionsViewMode {
         self.connections_state.view_mode()
     }
 
-    /// Switches between [`ConnectionsViewMode::Active`] and [`ConnectionsViewMode::Closed`].
+    /// Switches between [`ConnectionsViewMode`] variants without dropping the Connections lease.
     pub fn set_connections_view_mode(&mut self, mode: ConnectionsViewMode, cx: &mut Context<Self>) {
         if self.connections_state.view_mode() != mode {
             self.connections_state.set_view_mode(mode);
             cx.notify();
         }
+    }
+
+    /// Drills down from an aggregated process/domain row into matching individual connections,
+    /// preferring [`ConnectionsViewMode::Active`] and falling back to [`ConnectionsViewMode::Closed`]
+    /// when only closed connections match `query`.
+    pub fn drill_down_to_connections(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = query.trim();
+        let target_mode = {
+            let activity = self.store.read(cx).activity();
+            if trimmed.is_empty()
+                || connections::ConnectionsTabState::has_matching_active_connection(
+                    &activity.connections,
+                    trimmed,
+                )
+            {
+                ConnectionsViewMode::Active
+            } else if connections::ConnectionsTabState::has_matching_closed_connection(
+                &activity.closed_connections,
+                trimmed,
+            ) {
+                ConnectionsViewMode::Closed
+            } else {
+                ConnectionsViewMode::Active
+            }
+        };
+        self.connections_state.set_view_mode(target_mode);
+        self.connections_state
+            .set_protocol_filter(ProtocolFilter::All);
+        self.connections_state.set_query(trimmed, window, cx);
+        cx.notify();
+    }
+
+    /// Resets session-scoped connection traffic statistics in `verve-core` and emits a toast.
+    pub fn reset_connection_stats(&mut self, cx: &mut Context<Self>) {
+        self.connections_state.clear_paused_stats();
+        self.commands.reset_connection_stats();
+        self.commands
+            .notify_info(rust_i18n::t!("activity.connections.reset_stats_toast").into_owned());
+        cx.notify();
     }
 
     /// Clears the bounded closed connection history ring buffer in `verve-core`.
@@ -527,11 +585,29 @@ impl ActivityView {
         self.connections_state.is_paused()
     }
 
-    /// Toggles the Connections pause freeze, snapshotting current rows in O(1) via `Arc::clone`.
+    /// Toggles the Connections pause freeze, snapshotting current rows & stats in O(1) via `Arc::clone`.
     pub fn toggle_connections_pause(&mut self, cx: &mut Context<Self>) {
-        let live = self.store.read(cx).activity().connections.clone();
-        self.connections_state.toggle_pause(live);
+        let (conns, stats) = {
+            let activity = self.store.read(cx).activity();
+            (
+                activity.connections.clone(),
+                activity.connection_stats.clone(),
+            )
+        };
+        self.connections_state.toggle_pause(conns, stats);
         cx.notify();
+    }
+
+    /// Returns the currently visible filtered & sorted traffic buckets for `ByProcess` / `ByDomain`.
+    pub fn visible_traffic_buckets(&self, cx: &App) -> Vec<TrafficBucket> {
+        let live = &self.store.read(cx).activity().connection_stats;
+        let unknown = rust_i18n::t!("activity.connections.unknown_process").into_owned();
+        self.connections_state.visible_stats_buckets(live, &unknown)
+    }
+
+    /// Returns the number of times the aggregated traffic stats index cache has been rebuilt.
+    pub fn stats_cache_rebuilds(&self) -> usize {
+        self.connections_state.stats_cache_rebuilds()
     }
 
     /// Returns the currently visible filtered & sorted active connections (respecting pause state).
@@ -607,6 +683,26 @@ impl ActivityView {
     ) -> Entity<QuickRuleSheet> {
         connections::open_quick_rule_sheet(
             conn,
+            self.store.clone(),
+            self.commands.clone(),
+            self.shell.clone(),
+            window,
+            cx,
+        )
+    }
+
+    /// Opens the `420px` [`QuickRuleSheet`] pre-filled with candidates derived from an aggregated
+    /// process or domain [`TrafficBucket`].
+    pub fn open_quick_rule_sheet_from_bucket(
+        &self,
+        view_mode: ConnectionsViewMode,
+        bucket: &TrafficBucket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<QuickRuleSheet> {
+        let candidates = build_quick_rule_candidates_from_bucket(view_mode, bucket);
+        connections::open_quick_rule_sheet_from_candidates(
+            candidates,
             self.store.clone(),
             self.commands.clone(),
             self.shell.clone(),

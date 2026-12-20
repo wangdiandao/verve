@@ -3,8 +3,8 @@
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use verve_core::ClosedConnectionInfo;
 use verve_core::kernel::ConnectionInfo;
+use verve_core::{ClosedConnectionInfo, TrafficBucket};
 
 use super::super::{cmp_ignore_case, contains_ignore_case, prepare_search_needle};
 
@@ -16,12 +16,16 @@ const COMPOUND_PUBLIC_SUFFIXES: &[&str] = &[
     "com.sg", "co.kr", "com.br", "co.in",
 ];
 
-/// Sub-mode toggled inside the Connections tab (`Active` live stream vs `Closed` history).
+/// Sub-mode toggled inside the Connections tab (`Active`, `ByProcess`, `ByDomain`, `Closed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionsViewMode {
     /// Live active connections reported by Mihomo.
     #[default]
     Active,
+    /// Session-scoped aggregated traffic statistics grouped by normalized process name.
+    ByProcess,
+    /// Session-scoped aggregated traffic statistics grouped by normalized domain/host.
+    ByDomain,
     /// Bounded ring buffer of recently closed connections (up to 200 entries).
     Closed,
 }
@@ -31,6 +35,8 @@ impl ConnectionsViewMode {
     pub const fn id_str(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::ByProcess => "process",
+            Self::ByDomain => "domain",
             Self::Closed => "closed",
         }
     }
@@ -38,8 +44,39 @@ impl ConnectionsViewMode {
     /// Parses a [`ConnectionsViewMode`] from its stable string identifier.
     pub fn from_id_str(id: &str) -> Self {
         match id {
+            "process" => Self::ByProcess,
+            "domain" => Self::ByDomain,
             "closed" => Self::Closed,
             _ => Self::Active,
+        }
+    }
+
+    /// Returns `true` for aggregated traffic views (`ByProcess` or `ByDomain`).
+    pub const fn is_stats(self) -> bool {
+        matches!(self, Self::ByProcess | Self::ByDomain)
+    }
+}
+
+/// Sortable column in the aggregated By Process / By Domain traffic tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatsSortColumn {
+    /// Sort alphabetically by display label (case-insensitive).
+    Name,
+    /// Sort by current active connection count.
+    ActiveCount,
+    /// Sort by aggregate instantaneous throughput (`download_bps + upload_bps`).
+    Rate,
+    /// Sort by cumulative session traffic volume (`download_bytes + upload_bytes`).
+    #[default]
+    Total,
+}
+
+impl StatsSortColumn {
+    /// Returns the default sort direction when first activating this column.
+    pub const fn default_direction(self) -> SortDirection {
+        match self {
+            Self::Name => SortDirection::Ascending,
+            Self::ActiveCount | Self::Rate | Self::Total => SortDirection::Descending,
         }
     }
 }
@@ -309,6 +346,156 @@ pub fn build_quick_rule_candidates(conn: &ConnectionInfo) -> Vec<QuickRuleCandid
     }
 
     candidates
+}
+
+/// Pre-computes declarative quick-rule candidates from a process [`TrafficBucket`]
+/// (`PROCESS-NAME` + optional `PROCESS-PATH`).
+pub fn build_quick_rule_candidates_from_process_bucket(
+    bucket: &TrafficBucket,
+) -> Vec<QuickRuleCandidate> {
+    let mut candidates = Vec::new();
+    let label = bucket.label.trim();
+    if !label.is_empty() && !label.contains(['\r', '\n', ',']) {
+        candidates.push(QuickRuleCandidate {
+            kind: "PROCESS-NAME".to_owned(),
+            payload: label.to_owned(),
+        });
+    }
+    if let Some(path) = bucket
+        .sample_process_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && !p.contains(['\r', '\n']))
+    {
+        candidates.push(QuickRuleCandidate {
+            kind: "PROCESS-PATH".to_owned(),
+            payload: path.to_owned(),
+        });
+    }
+    candidates
+}
+
+/// Pre-computes declarative quick-rule candidates from a domain/host [`TrafficBucket`]
+/// (`DOMAIN` + `DOMAIN-SUFFIX` for hostnames, or `IP-CIDR` / `IP-CIDR6` for IP addresses).
+pub fn build_quick_rule_candidates_from_domain_bucket(
+    bucket: &TrafficBucket,
+) -> Vec<QuickRuleCandidate> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |kind: &str, payload: String| {
+        if payload.is_empty() || payload.contains(['\r', '\n', ',']) {
+            return;
+        }
+        if !candidates.iter().any(|c: &QuickRuleCandidate| {
+            c.kind.eq_ignore_ascii_case(kind) && c.payload.eq_ignore_ascii_case(&payload)
+        }) {
+            candidates.push(QuickRuleCandidate {
+                kind: kind.to_owned(),
+                payload,
+            });
+        }
+    };
+
+    let host = bucket.label.trim().trim_end_matches('.');
+    if !host.is_empty() && !host.contains(char::is_whitespace) {
+        if let Some(ip) = parse_ip_candidate(host) {
+            let (kind, cidr) = match ip {
+                IpAddr::V4(v4) => ("IP-CIDR", format!("{v4}/32")),
+                IpAddr::V6(v6) => ("IP-CIDR6", format!("{v6}/128")),
+            };
+            push_unique(kind, cidr);
+        } else {
+            let normalized = host.to_ascii_lowercase();
+            push_unique("DOMAIN", normalized.clone());
+            if let Some(suffix) = extract_domain_suffix(&normalized) {
+                push_unique("DOMAIN-SUFFIX", suffix);
+            }
+        }
+    }
+
+    if let Some(ip) = bucket
+        .sample_dest_ip
+        .as_deref()
+        .and_then(parse_ip_candidate)
+    {
+        let (kind, cidr) = match ip {
+            IpAddr::V4(v4) => ("IP-CIDR", format!("{v4}/32")),
+            IpAddr::V6(v6) => ("IP-CIDR6", format!("{v6}/128")),
+        };
+        push_unique(kind, cidr);
+    }
+
+    candidates
+}
+
+/// Dispatches candidate generation for an aggregated [`TrafficBucket`] based on `view_mode`.
+pub fn build_quick_rule_candidates_from_bucket(
+    view_mode: ConnectionsViewMode,
+    bucket: &TrafficBucket,
+) -> Vec<QuickRuleCandidate> {
+    match view_mode {
+        ConnectionsViewMode::ByProcess => build_quick_rule_candidates_from_process_bucket(bucket),
+        ConnectionsViewMode::ByDomain => build_quick_rule_candidates_from_domain_bucket(bucket),
+        ConnectionsViewMode::Active | ConnectionsViewMode::Closed => Vec::new(),
+    }
+}
+
+pub(crate) fn bucket_matches_prepared(
+    bucket: &TrafficBucket,
+    unknown_label: &str,
+    query: &PreparedConnectionQuery<'_>,
+) -> bool {
+    let display_label = if bucket.label.trim().is_empty() {
+        unknown_label
+    } else {
+        bucket.label.as_str()
+    };
+    query.tokens.iter().all(|(needle, needle_lower)| {
+        let lower = needle_lower.as_deref();
+        contains_ignore_case(display_label, needle, lower)
+            || contains_ignore_case(&bucket.key, needle, lower)
+            || contains_ignore_case(&bucket.primary_policy, needle, lower)
+            || contains_ignore_case(&bucket.primary_rule, needle, lower)
+            || bucket
+                .sample_process_path
+                .as_deref()
+                .is_some_and(|p| contains_ignore_case(p, needle, lower))
+            || bucket
+                .sample_dest_ip
+                .as_deref()
+                .is_some_and(|ip| contains_ignore_case(ip, needle, lower))
+    })
+}
+
+pub(crate) fn compare_traffic_buckets(
+    a: &TrafficBucket,
+    b: &TrafficBucket,
+    unknown_label: &str,
+    sort_column: StatsSortColumn,
+    sort_direction: SortDirection,
+) -> std::cmp::Ordering {
+    let label_a = if a.label.trim().is_empty() {
+        unknown_label
+    } else {
+        a.label.as_str()
+    };
+    let label_b = if b.label.trim().is_empty() {
+        unknown_label
+    } else {
+        b.label.as_str()
+    };
+    let ord = match sort_column {
+        StatsSortColumn::Name => cmp_ignore_case(label_a, label_b),
+        StatsSortColumn::ActiveCount => a.active_connections.cmp(&b.active_connections),
+        StatsSortColumn::Rate => a.total_bps().cmp(&b.total_bps()),
+        StatsSortColumn::Total => a.total_bytes().cmp(&b.total_bytes()),
+    };
+    let directed = match sort_direction {
+        SortDirection::Ascending => ord,
+        SortDirection::Descending => ord.reverse(),
+    };
+    directed
+        .then_with(|| b.total_bytes().cmp(&a.total_bytes()))
+        .then_with(|| a.key.cmp(&b.key))
 }
 
 /// Pre-tokenized multi-term connection search query.
@@ -828,6 +1015,74 @@ mod tests {
             ProtocolFilter::Tcp,
             "vscode 9999",
             None
+        ));
+    }
+
+    #[test]
+    fn traffic_bucket_candidates_and_sorting_cover_process_domain_and_ip() {
+        let proc_bucket = TrafficBucket {
+            key: "chrome.exe".into(),
+            label: "Chrome.exe".into(),
+            active_connections: 3,
+            total_connections: 8,
+            upload_bps: 100,
+            download_bps: 900,
+            upload_bytes: 1_000,
+            download_bytes: 9_000,
+            primary_policy: "Proxy".into(),
+            primary_rule: "DOMAIN-SUFFIX (github.com)".into(),
+            sample_process_path: Some(r"C:\Program Files\Chrome.exe".into()),
+            sample_dest_ip: None,
+            last_seen_unix_ms: 2_000,
+        };
+        let proc_cands =
+            build_quick_rule_candidates_from_bucket(ConnectionsViewMode::ByProcess, &proc_bucket);
+        assert_eq!(proc_cands.len(), 2);
+        assert_eq!(proc_cands[0].kind, "PROCESS-NAME");
+        assert_eq!(proc_cands[0].payload, "Chrome.exe");
+        assert_eq!(proc_cands[1].kind, "PROCESS-PATH");
+
+        let domain_bucket = TrafficBucket {
+            key: "api.github.com".into(),
+            label: "api.github.com".into(),
+            active_connections: 1,
+            total_connections: 2,
+            upload_bps: 20,
+            download_bps: 80,
+            upload_bytes: 500,
+            download_bytes: 1_500,
+            primary_policy: "Proxy".into(),
+            primary_rule: "DOMAIN-SUFFIX (github.com)".into(),
+            sample_process_path: None,
+            sample_dest_ip: Some("140.82.114.6".into()),
+            last_seen_unix_ms: 2_000,
+        };
+        let dom_cands =
+            build_quick_rule_candidates_from_bucket(ConnectionsViewMode::ByDomain, &domain_bucket);
+        assert_eq!(dom_cands[0].kind, "DOMAIN");
+        assert_eq!(dom_cands[0].payload, "api.github.com");
+        assert_eq!(dom_cands[1].kind, "DOMAIN-SUFFIX");
+        assert_eq!(dom_cands[1].payload, "github.com");
+        assert_eq!(dom_cands[2].kind, "IP-CIDR");
+        assert_eq!(dom_cands[2].payload, "140.82.114.6/32");
+
+        let ip_bucket = TrafficBucket {
+            key: "2606:4700:4700::1111".into(),
+            label: "2606:4700:4700::1111".into(),
+            ..Default::default()
+        };
+        let ip_cands =
+            build_quick_rule_candidates_from_bucket(ConnectionsViewMode::ByDomain, &ip_bucket);
+        assert_eq!(ip_cands.len(), 1);
+        assert_eq!(ip_cands[0].kind, "IP-CIDR6");
+        assert_eq!(ip_cands[0].payload, "2606:4700:4700::1111/128");
+
+        let prepared = PreparedConnectionQuery::new("chrome proxy");
+        assert!(bucket_matches_prepared(&proc_bucket, "Unknown", &prepared));
+        assert!(!bucket_matches_prepared(
+            &domain_bucket,
+            "Unknown",
+            &prepared
         ));
     }
 }

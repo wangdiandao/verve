@@ -15,6 +15,7 @@ use verve_kernel::{
 use verve_kernel_mihomo::MihomoBinaryResolution;
 use verve_sync::LocalSafetySnapshot;
 
+use crate::connection_stats::ConnectionStatsSnapshot;
 use crate::error::{CoreError, TunUnavailableReason};
 use crate::exit_ip::ExitIpInfo;
 use crate::geo::GeoDataState;
@@ -1114,6 +1115,9 @@ pub struct ActivitySlice {
     /// Monotonic revision bumped whenever `closed_connections` changes.
     #[serde(default)]
     pub closed_connections_rev: Revision,
+    /// Monotonic revision bumped whenever `connection_stats` changes.
+    #[serde(default)]
+    pub connection_stats_rev: Revision,
     /// Monotonic revision bumped whenever `rules` or `rule_providers` changes.
     #[serde(default)]
     pub rules_rev: Revision,
@@ -1126,6 +1130,9 @@ pub struct ActivitySlice {
     /// Bounded ring buffer of recently closed connections ordered oldest-to-newest (default cap 200).
     #[serde(default, with = "serde_arc")]
     pub closed_connections: Arc<VecDeque<ClosedConnectionInfo>>,
+    /// Session-scoped per-process and per-domain traffic aggregation snapshot.
+    #[serde(default, with = "serde_arc")]
+    pub connection_stats: Arc<ConnectionStatsSnapshot>,
     /// Active routing rules loaded in the kernel.
     #[serde(with = "serde_arc")]
     pub rules: Arc<Vec<RuleEntry>>,
@@ -1280,6 +1287,9 @@ impl SnapshotStore {
             }
             if !Arc::ptr_eq(&prev.closed_connections, &slice.closed_connections) {
                 slice.closed_connections_rev += 1;
+            }
+            if !Arc::ptr_eq(&prev.connection_stats, &slice.connection_stats) {
+                slice.connection_stats_rev += 1;
             }
             if !Arc::ptr_eq(&prev.rules, &slice.rules)
                 || !Arc::ptr_eq(&prev.rule_providers, &slice.rule_providers)

@@ -246,6 +246,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.handle_clear_closed_connections();
                 send_reply("clear_closed_connections", reply, Ok(()));
             }
+            ActivityCommand::ResetConnectionStats { reply } => {
+                self.telemetry.reset_connection_stats();
+                send_reply("reset_connection_stats", reply, Ok(()));
+            }
             ActivityCommand::ExportLogsText {
                 output_path,
                 min_level,

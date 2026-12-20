@@ -2,6 +2,7 @@
 
 mod client_import;
 mod commands;
+mod connection_stats;
 mod coordinator;
 mod diagnostics;
 mod direct_bypass;
@@ -26,6 +27,10 @@ pub use commands::{
     ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
     KernelCommand, MaintenanceCommand, OverrideCompileReport, OverrideTarget, ProfileCommand,
     ProviderBatchUpdateReport, ProxyCommand, ServiceControlAction, SettingsCommand,
+};
+pub use connection_stats::{
+    ConnectionAggregator, ConnectionStatsSnapshot, MAX_DOMAIN_BUCKETS, MAX_PROCESS_BUCKETS,
+    TrafficBucket, UNKNOWN_PROCESS_KEY,
 };
 pub use coordinator::{
     AppCoordinator, BootServiceScmProbe, CoordinatorConfig, CoordinatorHandle,

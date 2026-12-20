@@ -34,9 +34,29 @@ pub(crate) fn open_quick_rule_sheet(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<QuickRuleSheet> {
+    open_quick_rule_sheet_from_candidates(
+        build_quick_rule_candidates(&conn),
+        store,
+        commands,
+        shell,
+        window,
+        cx,
+    )
+}
+
+/// Opens the scoped [`QuickRuleSheet`] (`420px`) pre-filled with explicit `candidates` in `shell`.
+pub(crate) fn open_quick_rule_sheet_from_candidates(
+    candidates: Vec<QuickRuleCandidate>,
+    store: Entity<UiStore>,
+    commands: CommandDispatcher,
+    shell: ShellHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<QuickRuleSheet> {
     let title = rust_i18n::t!("activity.quick_rule.title").into_owned();
     let sheet_shell = shell.clone();
-    let sheet = cx.new(|cx| QuickRuleSheet::new(conn, store, commands, sheet_shell, cx));
+    let sheet =
+        cx.new(|cx| QuickRuleSheet::from_candidates(candidates, store, commands, sheet_shell, cx));
     shell.open_sheet(
         SideSheetSpec::new(title, sheet.clone().into()).width(px(QUICK_RULE_SHEET_WIDTH_PX)),
         window,
@@ -69,7 +89,24 @@ impl QuickRuleSheet {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let candidates = build_quick_rule_candidates(&conn);
+        Self::from_candidates(
+            build_quick_rule_candidates(&conn),
+            store,
+            commands,
+            shell,
+            cx,
+        )
+    }
+
+    /// Creates a new [`QuickRuleSheet`] pre-populated with explicit `candidates` (for example from
+    /// an aggregated process or domain [`verve_core::TrafficBucket`]).
+    pub fn from_candidates(
+        candidates: Vec<QuickRuleCandidate>,
+        store: Entity<UiStore>,
+        commands: CommandDispatcher,
+        shell: ShellHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store_sub = cx.subscribe(&store, |_, _, ev: &DomainChanged, cx| {
             if matches!(ev.0, DomainKind::Proxies | DomainKind::Settings) {
                 cx.notify();
