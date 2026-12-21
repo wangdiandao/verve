@@ -7,8 +7,8 @@ pub mod telemetry_lease;
 pub mod terminal_proxy;
 
 pub use commands::{
-    CommandDispatcher, NOTIFICATION_BACKLOG_CAPACITY, TOAST_REPLAY_LIMIT, ToastNotification,
-    coalesce_toast_backlog,
+    CommandDispatcher, NOTIFICATION_BACKLOG_CAPACITY, TOAST_REPLAY_LIMIT, ToastAction,
+    ToastNotification, apply_remote_import_feedback, coalesce_toast_backlog, redact_toast_host,
 };
 pub use store::{DomainChanged, UiStore};
 pub use telemetry_lease::{TelemetrySource, UiTelemetryLease};

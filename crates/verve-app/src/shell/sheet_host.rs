@@ -69,6 +69,9 @@ pub type NavigateCallback = Rc<dyn Fn(RouteId, &mut Window, &mut App)>;
 /// Callback invoked when a feature slice requests navigating to Proxies and focusing a group.
 pub type NavigateProxyGroupCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
+/// Callback invoked when a feature slice requests navigating to Profiles and highlighting a card.
+pub type NavigateProfileCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
 /// Descriptor submitted by any feature module to present a lightweight confirmation [`Dialog`].
 #[derive(Clone)]
 pub struct ConfirmDialogSpec {
@@ -733,6 +736,7 @@ pub struct ShellHandle {
     modal_host: WeakEntity<ModalDialogHost>,
     on_navigate: NavigateCallback,
     on_navigate_proxy_group: NavigateProxyGroupCallback,
+    on_navigate_profile: NavigateProfileCallback,
 }
 
 impl ShellHandle {
@@ -749,7 +753,16 @@ impl ShellHandle {
             modal_host,
             on_navigate: Rc::new(on_navigate),
             on_navigate_proxy_group: Rc::new(on_navigate_proxy_group),
+            on_navigate_profile: Rc::new(|_, _, _| {}),
         }
+    }
+
+    pub(crate) fn with_profile_navigator(
+        mut self,
+        on_navigate_profile: impl Fn(String, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_navigate_profile = Rc::new(on_navigate_profile);
+        self
     }
 
     /// Opens a feature-owned view inside the shell's right-hand [`SideSheetHost`].
@@ -852,5 +865,15 @@ impl ShellHandle {
         cx: &mut App,
     ) {
         (self.on_navigate_proxy_group)(group_name.into(), window, cx);
+    }
+
+    /// Navigates the main window to [`RouteId::Profiles`] and highlights `profile_id`.
+    pub fn navigate_to_profile(
+        &self,
+        profile_id: impl Into<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        (self.on_navigate_profile)(profile_id.into(), window, cx);
     }
 }

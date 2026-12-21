@@ -909,7 +909,14 @@ async fn duplicate_remote_url_rejected_and_stale_refresh_dropped_on_url_change()
         .import_remote_profile("https://sub.example.com/feed", Some("Second".into()))
         .await
         .expect_err("duplicate remote URL must be rejected");
-    assert!(matches!(dup_err, CoreError::InvalidInput(_)), "{dup_err}");
+    assert!(
+        matches!(
+            &dup_err,
+            CoreError::DuplicateSubscription { profile_id, name }
+                if profile_id == &entry.id && name == "First"
+        ),
+        "{dup_err}"
+    );
 
     // Start refresh for URL #1, change profile URL to URL #2 while refresh is in-flight,
     // then release stale refresh #1 -> stale YAML must NOT overwrite the profile file!

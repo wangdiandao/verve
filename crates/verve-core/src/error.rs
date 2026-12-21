@@ -122,6 +122,15 @@ pub enum CoreError {
     #[error("subscription error: {0}")]
     Subscription(String),
 
+    /// Subscription URL is already imported under an existing remote profile.
+    #[error("subscription URL is already imported as profile `{name}`")]
+    DuplicateSubscription {
+        /// Existing profile identifier matching the duplicate URL.
+        profile_id: String,
+        /// Existing profile display name matching the duplicate URL.
+        name: String,
+    },
+
     /// Geo database (GeoIP / GeoSite / ASN) download or verification failed.
     #[error("geo data error: {0}")]
     GeoData(String),

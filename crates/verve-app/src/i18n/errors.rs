@@ -48,6 +48,9 @@ pub fn localize_core_error(err: &CoreError) -> String {
         CoreError::Subscription(detail) => {
             rust_i18n::t!("errors.core.subscription", detail = detail.as_str()).into_owned()
         }
+        CoreError::DuplicateSubscription { name, .. } => {
+            rust_i18n::t!("errors.core.duplicate_subscription", name = name.as_str()).into_owned()
+        }
         CoreError::GeoData(detail) => {
             rust_i18n::t!("errors.core.geo_data", detail = detail.as_str()).into_owned()
         }

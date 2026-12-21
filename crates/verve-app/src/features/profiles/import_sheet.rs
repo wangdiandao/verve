@@ -20,7 +20,7 @@ use verve_ui_kit::{
     ThemeTokens, theme_tokens,
 };
 
-use crate::bridge::{CommandDispatcher, UiStore};
+use crate::bridge::{CommandDispatcher, ToastAction, UiStore};
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::ShellHandle;
 
@@ -325,13 +325,32 @@ impl NewLocalProfileSheet {
         }
 
         let id = self.next_unique_id(&name, cx);
-        self.commands
-            .import_local_profile(id, name.clone(), raw_yaml, None);
-        self.commands.notify_info(
-            rust_i18n::t!("profiles.local_sheet.created_toast", name = name).into_owned(),
-        );
+        let had_active = self.store.read(cx).profiles().active_profile_id.is_some();
+        if had_active {
+            self.commands
+                .import_local_profile(id.clone(), name.clone(), raw_yaml, None);
+            self.commands.notify_info_with_action(
+                rust_i18n::t!("profiles.local_sheet.created_toast", name = name).into_owned(),
+                ToastAction::ActivateProfile(id.clone()),
+            );
+        } else {
+            self.commands.import_local_profile_and_activate(
+                id.clone(),
+                name.clone(),
+                raw_yaml,
+                None,
+            );
+            self.commands.notify_info(
+                rust_i18n::t!(
+                    "profiles.local_sheet.created_and_activated_toast",
+                    name = name
+                )
+                .into_owned(),
+            );
+        }
         self.error_message = None;
         self.shell.close_sheet(window, cx);
+        self.shell.navigate_to_profile(id, window, cx);
         true
     }
 
@@ -377,17 +396,41 @@ impl NewLocalProfileSheet {
                         match read_result {
                             Ok(content) => {
                                 let id = this.next_unique_id(&name, cx);
-                                this.commands
-                                    .import_local_profile(id, name.clone(), content, None);
-                                this.commands.notify_info(
-                                    rust_i18n::t!(
-                                        "profiles.local_sheet.imported_toast",
-                                        name = name
-                                    )
-                                    .into_owned(),
-                                );
+                                let had_active =
+                                    this.store.read(cx).profiles().active_profile_id.is_some();
+                                if had_active {
+                                    this.commands.import_local_profile(
+                                        id.clone(),
+                                        name.clone(),
+                                        content,
+                                        None,
+                                    );
+                                    this.commands.notify_info_with_action(
+                                        rust_i18n::t!(
+                                            "profiles.local_sheet.imported_toast",
+                                            name = name
+                                        )
+                                        .into_owned(),
+                                        ToastAction::ActivateProfile(id.clone()),
+                                    );
+                                } else {
+                                    this.commands.import_local_profile_and_activate(
+                                        id.clone(),
+                                        name.clone(),
+                                        content,
+                                        None,
+                                    );
+                                    this.commands.notify_info(
+                                        rust_i18n::t!(
+                                            "profiles.local_sheet.imported_and_activated_toast",
+                                            name = name
+                                        )
+                                        .into_owned(),
+                                    );
+                                }
                                 this.error_message = None;
                                 this.shell.close_sheet(window, cx);
+                                this.shell.navigate_to_profile(id, window, cx);
                             }
                             Err(FileImportError::TooLarge) => {
                                 this.error_message = Some(
