@@ -110,8 +110,18 @@ pub const MAX_SUBSCRIPTION_TIMEOUT_SECS: u64 = 300;
 /// Default Mihomo `find-process-mode` (`"strict"`).
 pub const DEFAULT_FIND_PROCESS_MODE: &str = "strict";
 
+/// Default automatic GeoData update check interval in days (`7` days).
+pub const DEFAULT_GEO_AUTO_UPDATE_INTERVAL_DAYS: u32 = 7;
+
+/// Allowed automatic GeoData update check intervals in days (`0` = disabled).
+pub const ALLOWED_GEO_AUTO_UPDATE_INTERVAL_DAYS: [u32; 5] = [0, 3, 7, 14, 30];
+
 fn default_find_process_mode() -> String {
     DEFAULT_FIND_PROCESS_MODE.to_owned()
+}
+
+const fn default_geo_auto_update_interval_days() -> u32 {
+    DEFAULT_GEO_AUTO_UPDATE_INTERVAL_DAYS
 }
 
 pub(crate) fn clean_string_list(items: &[String]) -> Vec<String> {
@@ -190,6 +200,9 @@ pub struct SyncableConfig {
     /// Mihomo `find-process-mode` (`"strict"` by default, `"always"`, or `"off"`).
     #[serde(default = "default_find_process_mode")]
     pub find_process_mode: String,
+    /// Automatic GeoData update check interval in days (`0` = off, `3`, `7` by default, `14`, or `30`).
+    #[serde(default = "default_geo_auto_update_interval_days")]
+    pub geo_auto_update_interval_days: u32,
     /// Whether active connections are automatically closed when switching proxy nodes.
     pub auto_close_connections: bool,
     /// DNS override configuration (curated form or raw YAML dual-mode).
@@ -236,6 +249,7 @@ impl Default for SyncableConfig {
             tcp_concurrent: true,
             sniffer_mode: None,
             find_process_mode: default_find_process_mode(),
+            geo_auto_update_interval_days: default_geo_auto_update_interval_days(),
             auto_close_connections: true,
             dns: DnsConfig::default(),
             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
@@ -442,6 +456,8 @@ impl SyncableConfig {
             self.dns.sniffer_enabled = mode == SnifferMode::On;
         }
         self.find_process_mode = normalize_find_process_mode(&self.find_process_mode)?;
+        self.geo_auto_update_interval_days =
+            normalize_geo_auto_update_interval_days(self.geo_auto_update_interval_days)?;
         if self.log_retention_days > MAX_LOG_RETENTION_DAYS {
             return Err(ConfigError::InvalidField {
                 field: "log_retention_days",
@@ -669,6 +685,19 @@ pub fn normalize_find_process_mode(raw: &str) -> Result<String, ConfigError> {
             value: raw.to_owned(),
             reason: "expected one of \"strict\", \"always\", or \"off\"".into(),
         }),
+    }
+}
+
+/// Validates automatic GeoData update check interval in days (`0`, `3`, `7`, `14`, or `30`).
+pub fn normalize_geo_auto_update_interval_days(days: u32) -> Result<u32, ConfigError> {
+    if ALLOWED_GEO_AUTO_UPDATE_INTERVAL_DAYS.contains(&days) {
+        Ok(days)
+    } else {
+        Err(ConfigError::InvalidField {
+            field: "geo_auto_update_interval_days",
+            value: days.to_string(),
+            reason: "expected one of 0 (off), 3, 7, 14, or 30 days".into(),
+        })
     }
 }
 

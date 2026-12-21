@@ -129,6 +129,17 @@ pub struct CoordinatorConfig {
     /// tests never touch the network; [`MihomoCoordinatorBuilder`] uses
     /// [`crate::DEFAULT_GEO_DATA_SOURCES`].
     pub geo_data_sources: Vec<String>,
+    /// Gates scheduled background GeoData auto-update checks (`syncable.geo_auto_update_interval_days`).
+    ///
+    /// Defaults to `false` in [`CoordinatorConfig::default`] so headless tests never make
+    /// unintended external network requests; [`MihomoCoordinatorBuilder`] sets this to `true`.
+    pub allow_online_geo_download: bool,
+    /// Optional override stagger delay before running the initial due GeoData check after
+    /// `initial_bootstrap_settled` (defaults to 3 s; useful for fast deterministic tests).
+    pub initial_geo_update_delay_override: Option<Duration>,
+    /// Optional override wall clock (Unix seconds) for GeoData schedule checks (defaults to UTC
+    /// system time; useful for deterministic virtual-clock tests).
+    pub geo_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     /// Optional directory containing bundled default geo databases (such as `<exe_dir>/geodata`)
     /// seeded into the runtime directory when missing so offline first starts work without network
     /// access. `None` (the [`CoordinatorConfig::default`]) disables bundled seeding;
@@ -267,6 +278,16 @@ impl fmt::Debug for CoordinatorConfig {
             )
             .field("crash_restart_base_delay", &self.crash_restart_base_delay)
             .field("geo_data_sources", &self.geo_data_sources)
+            .field("allow_online_geo_download", &self.allow_online_geo_download)
+            .field(
+                "initial_geo_update_delay_override",
+                &self.initial_geo_update_delay_override,
+            )
+            .field("has_custom_geo_clock", &self.geo_clock.is_some())
+            .field(
+                "auto_update_tick_interval_override",
+                &self.auto_update_tick_interval_override,
+            )
             .field("bundled_geo_data_dir", &self.bundled_geo_data_dir)
             .field(
                 "has_binary_path_updater",
@@ -344,6 +365,9 @@ impl Default for CoordinatorConfig {
             initial_profile_update_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: Vec::new(),
+            allow_online_geo_download: false,
+            initial_geo_update_delay_override: None,
+            geo_clock: None,
             bundled_geo_data_dir: None,
             binary_path_updater: None,
             system_proxy_backend: None,
@@ -824,6 +848,9 @@ impl MihomoCoordinatorBuilder {
             initial_profile_update_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
+            allow_online_geo_download: true,
+            initial_geo_update_delay_override: None,
+            geo_clock: None,
             bundled_geo_data_dir: self.bundled_geo_data_dir,
             binary_path_updater: None,
             system_proxy_backend: self.system_proxy_backend,
@@ -925,6 +952,9 @@ impl MihomoCoordinatorBuilder {
             initial_profile_update_delay_override: None,
             crash_restart_base_delay: DEFAULT_CRASH_RESTART_BASE_DELAY,
             geo_data_sources: self.geo_data_sources,
+            allow_online_geo_download: true,
+            initial_geo_update_delay_override: None,
+            geo_clock: None,
             bundled_geo_data_dir: self.bundled_geo_data_dir,
             binary_path_updater: Some(binary_path_updater),
             system_proxy_backend: self.system_proxy_backend,

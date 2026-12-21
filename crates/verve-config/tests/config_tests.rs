@@ -208,6 +208,7 @@ fn syncable_and_local_configs_round_trip() {
         tcp_concurrent: true,
         sniffer_mode: Some(verve_config::SnifferMode::On),
         find_process_mode: "always".into(),
+        geo_auto_update_interval_days: 14,
         auto_close_connections: true,
         dns: DnsConfig {
             enabled: true,
@@ -1766,6 +1767,42 @@ fn sniffer_mode_and_find_process_mode_v1_compat_and_downgrade() {
         bad,
         Err(ConfigError::InvalidField {
             field: "find_process_mode",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn geo_auto_update_interval_days_defaults_and_validates_v1_compat() {
+    use verve_config::{
+        ALLOWED_GEO_AUTO_UPDATE_INTERVAL_DAYS, CURRENT_SYNCABLE_SCHEMA_VERSION,
+        DEFAULT_GEO_AUTO_UPDATE_INTERVAL_DAYS,
+    };
+
+    assert_eq!(CURRENT_SYNCABLE_SCHEMA_VERSION, 1);
+    assert_eq!(DEFAULT_GEO_AUTO_UPDATE_INTERVAL_DAYS, 7);
+    assert_eq!(ALLOWED_GEO_AUTO_UPDATE_INTERVAL_DAYS, [0, 3, 7, 14, 30]);
+
+    // Legacy v1 settings.toml without `geo_auto_update_interval_days` defaults to 7.
+    let legacy = SyncableConfig::from_toml_str("schema_version = 1\n").expect("legacy parses");
+    assert_eq!(legacy.geo_auto_update_interval_days, 7);
+
+    for days in ALLOWED_GEO_AUTO_UPDATE_INTERVAL_DAYS {
+        let cfg = SyncableConfig {
+            geo_auto_update_interval_days: days,
+            ..Default::default()
+        };
+        let toml = cfg.to_toml_string().expect("serialize");
+        let reloaded = SyncableConfig::from_toml_str(&toml).expect("reload");
+        assert_eq!(reloaded.geo_auto_update_interval_days, days);
+    }
+
+    let bad =
+        SyncableConfig::from_toml_str("schema_version = 1\ngeo_auto_update_interval_days = 5\n");
+    assert!(matches!(
+        bad,
+        Err(ConfigError::InvalidField {
+            field: "geo_auto_update_interval_days",
             ..
         })
     ));

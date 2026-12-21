@@ -18,7 +18,9 @@ use verve_core::config::{
     DEFAULT_DELAY_TEST_TIMEOUT_MS, DEFAULT_DELAY_TEST_URL, DnsConfig, ExternalControllerConfig,
     MAX_DELAY_TEST_TIMEOUT_MS, MIN_DELAY_TEST_TIMEOUT_MS,
 };
-use verve_core::{KernelTransitionState, MihomoBinaryResolution, Revision, SettingsSlice};
+use verve_core::{
+    GeoDataState, KernelTransitionState, MihomoBinaryResolution, Revision, SettingsSlice,
+};
 use verve_ui_kit::{
     EditorialHeader, ModeButtonGroup, ModeOption, TonalPill, TonalPillTone, editorial_collapsible,
     theme_tokens,
@@ -1323,10 +1325,16 @@ impl SettingsView {
                         this.kernel.geodata_updating = false;
                         match res {
                             Ok(()) => {
-                                this.commands.notify_info(
-                                    rust_i18n::t!("settings.kernel.geodata_updated_toast")
-                                        .into_owned(),
-                                );
+                                let toast_key = if matches!(
+                                    this.store.read(cx).runtime().geo_data,
+                                    GeoDataState::PendingRestart { .. }
+                                ) {
+                                    "settings.kernel.geodata_pending_restart_toast"
+                                } else {
+                                    "settings.kernel.geodata_updated_toast"
+                                };
+                                this.commands
+                                    .notify_info(rust_i18n::t!(toast_key).into_owned());
                             }
                             Err(err) => {
                                 this.commands.notify_core_error(&err);
@@ -2323,12 +2331,14 @@ impl SettingsView {
     fn render_geodata_runtime_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
         let runtime = self.store.read(cx).runtime().clone();
+        let syncable = self.store.read(cx).settings().syncable.clone();
         let kernel_running = runtime.kernel_running;
         let lifecycle_busy =
             self.kernel.is_kernel_lifecycle_busy() || runtime.kernel_transition.is_busy();
 
         let geo_view = cx.weak_entity();
-        let geo_busy = self.kernel.geodata_updating;
+        let geo_busy = self.kernel.geodata_updating
+            || matches!(runtime.geo_data, GeoDataState::Downloading { .. });
         let geodata_btn = Button::tonal(
             "settings-update-geodata",
             rust_i18n::t!("settings.kernel.update_geodata").into_owned(),
@@ -2336,12 +2346,54 @@ impl SettingsView {
         .size(ControlSize::Small)
         .leading_icon(symbol_icon(Symbol::CLOUD_DOWNLOAD))
         .loading(geo_busy)
-        .disabled(!kernel_running || lifecycle_busy)
+        .disabled(lifecycle_busy || geo_busy)
         .on_activate(move |window, cx| {
             let _ = geo_view.update(cx, |this, cx| {
                 this.trigger_update_geodata(window, cx);
             });
         });
+
+        let geo_interval_cmd = self.commands.clone();
+        let current_geo_interval = match syncable.geo_auto_update_interval_days {
+            0 => "0",
+            3 => "3",
+            14 => "14",
+            30 => "30",
+            _ => "7",
+        };
+        let geo_auto_update_tile = setting_choice_tile(
+            "settings-geo-auto-update-interval",
+            rust_i18n::t!("settings.kernel.geo_auto_update_label").into_owned(),
+            [
+                ChoiceOption::new(
+                    "0",
+                    rust_i18n::t!("settings.kernel.geo_auto_update.off").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "3",
+                    rust_i18n::t!("settings.kernel.geo_auto_update.days_3").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "7",
+                    rust_i18n::t!("settings.kernel.geo_auto_update.days_7").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "14",
+                    rust_i18n::t!("settings.kernel.geo_auto_update.days_14").into_owned(),
+                ),
+                ChoiceOption::new(
+                    "30",
+                    rust_i18n::t!("settings.kernel.geo_auto_update.days_30").into_owned(),
+                ),
+            ],
+            current_geo_interval,
+            &tokens,
+            move |selected, _, _| {
+                if let Ok(days) = selected.parse::<u32>() {
+                    geo_interval_cmd.set_geo_auto_update_interval_days(days);
+                }
+            },
+        );
 
         let preview_view = cx.weak_entity();
         let preview_btn = Button::tonal(
@@ -2428,22 +2480,54 @@ impl SettingsView {
             ));
         }
 
-        section = section.item(setting_content_item(
-            "settings-kernel-runtime-actions-row",
-            rust_i18n::t!("settings.kernel.runtime_title").into_owned(),
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(power_btn)
-                .child(restart_btn)
-                .child(geodata_btn)
-                .child(preview_btn),
-            &tokens,
-        ));
+        if let GeoDataState::PendingRestart { pending_count } = runtime.geo_data {
+            let apply_view = cx.weak_entity();
+            let mut banner = tonal_banner(
+                "settings-geodata-pending-restart",
+                rust_i18n::t!(
+                    "settings.kernel.geodata_pending_restart_banner",
+                    count = pending_count
+                )
+                .into_owned(),
+                SemanticTone::Warning,
+            )
+            .icon(symbol_icon(Symbol::UPDATE));
+            if kernel_running {
+                banner = banner.action(
+                    rust_i18n::t!("settings.kernel.geodata_restart_apply_btn").into_owned(),
+                    move |window, cx| {
+                        let _ = apply_view.update(cx, |this, cx| {
+                            this.trigger_kernel_restart(window, cx);
+                        });
+                    },
+                );
+            }
+            section = section.item(setting_content_item(
+                "settings-geodata-pending-row",
+                rust_i18n::t!("settings.kernel.update_geodata").into_owned(),
+                banner,
+                &tokens,
+            ));
+        }
+
+        section = section
+            .item(geo_auto_update_tile)
+            .item(setting_content_item(
+                "settings-kernel-runtime-actions-row",
+                rust_i18n::t!("settings.kernel.runtime_title").into_owned(),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(power_btn)
+                    .child(restart_btn)
+                    .child(geodata_btn)
+                    .child(preview_btn),
+                &tokens,
+            ));
 
         editorial_list_section(
             rust_i18n::t!("settings.kernel.runtime_title").into_owned(),

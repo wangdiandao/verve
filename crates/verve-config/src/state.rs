@@ -31,6 +31,12 @@ pub const KV_META_WEBDAV_LAST_SYNC: &str = "webdav:last_sync";
 /// `kv_meta` key storing the local SHA-256 fingerprint of the last uploaded syncable domain.
 pub const KV_META_WEBDAV_FINGERPRINT: &str = "webdav:fingerprint";
 
+/// `kv_meta` key storing the last GeoData update check Unix timestamp (seconds).
+pub const KV_META_GEO_LAST_CHECKED: &str = "geo:last_checked";
+
+/// `kv_meta` key storing the serialized summary of the most recent GeoData update result.
+pub const KV_META_GEO_LAST_RESULT: &str = "geo:last_result";
+
 const ADDITIVE_TABLES_DDL: &str = "CREATE TABLE IF NOT EXISTS kv_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,

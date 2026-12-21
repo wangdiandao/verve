@@ -696,6 +696,9 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             }
         }
 
+        // Apply any `.pending` GeoData updates staged while Mihomo held live `mmap` locks.
+        let _ = self.apply_pending_geo_updates_blocking().await;
+
         let resolution = self.resolve_kernel_binary_resolution();
         self.snapshots.publish_runtime(|runtime| {
             runtime.kernel_binary = resolution.clone();
