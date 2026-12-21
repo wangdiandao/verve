@@ -465,6 +465,43 @@ pub enum ServiceBusyAction {
     Uninstalling,
 }
 
+/// Outcome of the most recent WebDAV scheduled sync check or backup upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDavSyncOutcome {
+    /// A backup archive was uploaded successfully.
+    Uploaded,
+    /// Scheduled auto-sync compared the local syncable fingerprint and skipped uploading because
+    /// the configuration was unchanged since the last backup.
+    SkippedUnchanged,
+    /// The backup attempt failed and scheduled auto-sync entered exponential backoff.
+    Failed,
+}
+
+/// Pure in-memory projection of the most recent WebDAV sync/backup status on [`RuntimeSlice`].
+///
+/// Hydrated at startup from `state.db` `kv_meta` (`webdav:last_sync`) and updated after every
+/// manual or scheduled WebDAV sync completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDavSyncStatus {
+    /// Outcome of the latest completed sync event.
+    pub outcome: WebDavSyncOutcome,
+    /// Unix timestamp (seconds) of the latest sync event (upload, unchanged check, or failure).
+    pub at_unix_secs: i64,
+    /// Unix timestamp (seconds) of the most recent successful upload, if any.
+    #[serde(default)]
+    pub last_success_unix_secs: Option<i64>,
+    /// Number of consecutive automatic sync failures (reset to `0` on success or unchanged skip).
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Scheduled Unix timestamp (seconds) for the next backoff retry when failing.
+    #[serde(default)]
+    pub next_retry_at_unix_secs: Option<i64>,
+    /// URL-redacted error detail when [`Self::outcome`] is [`WebDavSyncOutcome::Failed`].
+    #[serde(default)]
+    pub error_redacted: Option<String>,
+}
+
 /// Shared in-memory egress IP probe state published on [`RuntimeSlice`].
 ///
 /// Never persisted to disk; marked `stale = true` by the coordinator whenever routing state
@@ -573,6 +610,9 @@ pub struct RuntimeSlice {
     /// `true` while an encrypted WebDAV snapshot upload is in flight.
     #[serde(default)]
     pub webdav_backing_up: bool,
+    /// In-memory projection of the most recent WebDAV sync / backup outcome and retry schedule.
+    #[serde(default)]
+    pub webdav_sync_status: Option<WebDavSyncStatus>,
     /// Most recent on-demand egress IP lookup result and staleness flag (in-memory only).
     #[serde(default)]
     pub exit_ip: Option<ExitIpState>,
@@ -886,6 +926,7 @@ impl Default for RuntimeSlice {
             sysproxy_guard_paused: false,
             geo_data: GeoDataState::Idle,
             webdav_backing_up: false,
+            webdav_sync_status: None,
             exit_ip: None,
             exit_ip_loading: false,
             exit_ip_error: None,

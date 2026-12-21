@@ -351,6 +351,17 @@ impl Render for WebDavHistorySheet {
                     .gap(px(6.0))
                     .child(TonalPill::new(created_str).tone(TonalPillTone::Neutral))
                     .child(TonalPill::new(size_str).tone(TonalPillTone::Secondary));
+                if verve_core::sync::is_auto_snapshot_id(&meta.id) {
+                    meta_pills = meta_pills.child(
+                        div().id(format!("webdav-snapshot-auto-{idx}")).child(
+                            TonalPill::new(
+                                rust_i18n::t!("settings.maintenance.webdav.snapshot_auto_badge")
+                                    .into_owned(),
+                            )
+                            .tone(TonalPillTone::Secondary),
+                        ),
+                    );
+                }
                 if !short_sha.is_empty() {
                     meta_pills = meta_pills
                         .child(TonalPill::new(short_sha.to_owned()).tone(TonalPillTone::Neutral));

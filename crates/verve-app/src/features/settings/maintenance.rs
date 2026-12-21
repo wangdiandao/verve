@@ -18,10 +18,11 @@ use gpui_material_symbols::Symbol;
 use verve_core::config::{DEFAULT_WEBDAV_REMOTE_DIR, WebDavConfig};
 use verve_core::{
     DEFAULT_GITHUB_REPO_URL, Revision, SettingsSlice, UpdateCheckResult, UpdateStage,
+    WebDavSyncOutcome, WebDavSyncStatus,
 };
 use verve_ui_kit::{
     SegmentedGroup, SegmentedRow, SheetBody, SheetFooter, SoftBurstEmblem, TonalPill,
-    TonalPillTone, VerveLogoMark, format_bytes, theme_tokens,
+    TonalPillTone, VerveLogoMark, format_bytes, format_unix_datetime, theme_tokens,
 };
 
 use super::diagnostics_sheet::DiagnosticPreviewSheet;
@@ -59,6 +60,94 @@ impl MaintenanceDirty {
             || self.webdav_remote_dir
             || self.webdav_passphrase
             || self.webdav_interval_mins
+    }
+}
+
+fn format_webdav_sync_pill_parts(
+    backing_up: bool,
+    status: Option<&WebDavSyncStatus>,
+) -> Option<(String, TonalPillTone, bool)> {
+    if backing_up {
+        return Some((
+            rust_i18n::t!("settings.maintenance.webdav.sync_status_syncing").into_owned(),
+            TonalPillTone::Secondary,
+            true,
+        ));
+    }
+    let status = status?;
+    match status.outcome {
+        WebDavSyncOutcome::Uploaded => Some((
+            rust_i18n::t!(
+                "settings.maintenance.webdav.sync_status_uploaded",
+                time = format_unix_datetime(status.at_unix_secs)
+            )
+            .into_owned(),
+            TonalPillTone::Success,
+            true,
+        )),
+        WebDavSyncOutcome::SkippedUnchanged => Some((
+            rust_i18n::t!(
+                "settings.maintenance.webdav.sync_status_unchanged",
+                time = format_unix_datetime(status.at_unix_secs)
+            )
+            .into_owned(),
+            TonalPillTone::Neutral,
+            true,
+        )),
+        WebDavSyncOutcome::Failed => {
+            let label = if status.consecutive_failures > 0 {
+                rust_i18n::t!(
+                    "settings.maintenance.webdav.sync_status_retrying",
+                    count = status.consecutive_failures
+                )
+                .into_owned()
+            } else {
+                rust_i18n::t!("settings.maintenance.webdav.sync_status_failed").into_owned()
+            };
+            Some((label, TonalPillTone::Error, true))
+        }
+    }
+}
+
+fn format_webdav_sync_banner(status: &WebDavSyncStatus) -> (SemanticTone, String) {
+    match status.outcome {
+        WebDavSyncOutcome::Uploaded => (
+            SemanticTone::Success,
+            rust_i18n::t!(
+                "settings.maintenance.webdav.sync_status_uploaded",
+                time = format_unix_datetime(status.at_unix_secs)
+            )
+            .into_owned(),
+        ),
+        WebDavSyncOutcome::SkippedUnchanged => {
+            let mut summary = rust_i18n::t!(
+                "settings.maintenance.webdav.sync_status_unchanged",
+                time = format_unix_datetime(status.at_unix_secs)
+            )
+            .into_owned();
+            if let Some(last_ok) = status.last_success_unix_secs {
+                summary.push_str(" · ");
+                summary.push_str(&rust_i18n::t!(
+                    "settings.maintenance.webdav.sync_last_uploaded",
+                    time = format_unix_datetime(last_ok)
+                ));
+            }
+            (SemanticTone::Info, summary)
+        }
+        WebDavSyncOutcome::Failed => {
+            let mut text = status.error_redacted.as_deref().map_or_else(
+                || rust_i18n::t!("settings.maintenance.webdav.sync_status_failed").into_owned(),
+                crate::i18n::localize_webdav_sync_error,
+            );
+            if let Some(next_retry) = status.next_retry_at_unix_secs {
+                text.push_str(" · ");
+                text.push_str(&rust_i18n::t!(
+                    "settings.maintenance.webdav.sync_next_retry",
+                    time = format_unix_datetime(next_retry)
+                ));
+            }
+            (SemanticTone::Danger, text)
+        }
     }
 }
 
@@ -519,8 +608,10 @@ impl Render for WebDavConfigSheet {
             testing,
             backing_up,
             test_state,
+            sync_status,
         ) = self.settings_view.update(cx, |v, cx| {
             let settings = v.store.read(cx).settings().clone();
+            let runtime = v.store.read(cx).runtime().clone();
             let inputs = v.maintenance.ensure_inputs(&settings, window, cx);
             (
                 settings.local.webdav.enabled,
@@ -534,8 +625,9 @@ impl Render for WebDavConfigSheet {
                 v.maintenance.webdav_url_error.clone(),
                 v.maintenance.webdav_interval_error.clone(),
                 v.maintenance.webdav_testing,
-                v.maintenance.webdav_backing_up,
+                v.maintenance.webdav_backing_up || runtime.webdav_backing_up,
                 v.maintenance.webdav_test_state.clone(),
+                runtime.webdav_sync_status.clone(),
             )
         });
 
@@ -718,6 +810,20 @@ impl Render for WebDavConfigSheet {
                 tonal_banner("settings-webdav-test-error", msg, SemanticTone::Danger)
                     .icon(symbol_icon(Symbol::ERROR)),
             );
+        } else if let Some(ref status) = sync_status {
+            let (tone, message) = format_webdav_sync_banner(status);
+            let banner_id = match status.outcome {
+                WebDavSyncOutcome::Failed => "settings-webdav-sync-error",
+                WebDavSyncOutcome::Uploaded | WebDavSyncOutcome::SkippedUnchanged => {
+                    "settings-webdav-sync-summary"
+                }
+            };
+            let icon = match status.outcome {
+                WebDavSyncOutcome::Failed => Symbol::ERROR,
+                WebDavSyncOutcome::Uploaded => Symbol::CLOUD_DONE,
+                WebDavSyncOutcome::SkippedUnchanged => Symbol::CHECK_CIRCLE,
+            };
+            body = body.child(tonal_banner(banner_id, message, tone).icon(symbol_icon(icon)));
         }
         body = body.child(form_list);
 
@@ -1701,6 +1807,8 @@ impl SettingsView {
         );
 
         // 2. WebDAV Cloud Sync row
+        let runtime = self.store.read(cx).runtime().clone();
+        let backup_busy = self.maintenance.webdav_backing_up || runtime.webdav_backing_up;
         let webdav_status_pill = match &self.maintenance.webdav_test_state {
             WebDavTestState::Ok => Some(
                 TonalPill::new(rust_i18n::t!("settings.maintenance.webdav.status_ok").into_owned())
@@ -1717,7 +1825,16 @@ impl SettingsView {
                 .into_any_element(),
             ),
             WebDavTestState::Idle => {
-                if webdav.enabled {
+                if let Some((label, tone, dot)) =
+                    format_webdav_sync_pill_parts(backup_busy, runtime.webdav_sync_status.as_ref())
+                {
+                    Some(
+                        div()
+                            .id("settings-webdav-sync-status-pill")
+                            .child(TonalPill::new(label).tone(tone).leading_dot(dot))
+                            .into_any_element(),
+                    )
+                } else if webdav.enabled {
                     Some(
                         TonalPill::new(
                             rust_i18n::t!("settings.maintenance.webdav.enabled").into_owned(),
@@ -1758,8 +1875,6 @@ impl SettingsView {
         });
 
         let backup_view = cx.weak_entity();
-        let backup_busy =
-            self.maintenance.webdav_backing_up || self.store.read(cx).runtime().webdav_backing_up;
         let backup_btn = Button::tonal(
             "settings-webdav-backup-now",
             rust_i18n::t!("settings.maintenance.webdav.backup_now_btn").into_owned(),

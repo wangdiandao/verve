@@ -412,10 +412,10 @@ impl WebDavBackend {
             return Ok(());
         }
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return Err(SyncError::Backend(format!(
-                "WebDAV authentication failed (HTTP {})",
-                status.as_u16()
-            )));
+            return Err(webdav_status_error("PROPFIND", &probe_url, status));
+        }
+        if status == StatusCode::INSUFFICIENT_STORAGE {
+            return Err(webdav_status_error("PROPFIND", &probe_url, status));
         }
 
         // Fallback to OPTIONS for minimal servers that reject PROPFIND on root.
@@ -496,11 +496,7 @@ impl WebDavBackend {
             {
                 continue;
             }
-            return Err(SyncError::Backend(format!(
-                "WebDAV MKCOL `{}` returned HTTP {}",
-                scrub_webdav_url(&current),
-                status.as_u16()
-            )));
+            return Err(webdav_status_error("MKCOL", &current, status));
         }
         Ok(())
     }
@@ -554,11 +550,7 @@ impl BackupBackend for WebDavBackend {
             return Ok(Vec::new());
         }
         if !(status.is_success() || status == StatusCode::MULTI_STATUS) {
-            return Err(SyncError::Backend(format!(
-                "WebDAV PROPFIND `{}` failed with HTTP {}",
-                scrub_webdav_url(&url),
-                status.as_u16()
-            )));
+            return Err(webdav_status_error("PROPFIND", &url, status));
         }
 
         let body = read_response_text_bounded(
@@ -635,11 +627,11 @@ impl BackupBackend for WebDavBackend {
             .await?;
 
         if !put_archive.status().is_success() {
-            return Err(SyncError::Backend(format!(
-                "WebDAV PUT `{}` returned HTTP {}",
-                scrub_webdav_url(&archive_url),
-                put_archive.status().as_u16()
-            )));
+            return Err(webdav_status_error(
+                "PUT",
+                &archive_url,
+                put_archive.status(),
+            ));
         }
 
         let meta_json = serde_json::to_vec_pretty(meta).map_err(|err| {
@@ -658,11 +650,7 @@ impl BackupBackend for WebDavBackend {
 
         let meta_err = match put_meta_res {
             Ok(resp) if resp.status().is_success() => return Ok(()),
-            Ok(resp) => SyncError::Backend(format!(
-                "WebDAV PUT `{}` returned HTTP {}",
-                scrub_webdav_url(&meta_url),
-                resp.status().as_u16()
-            )),
+            Ok(resp) => webdav_status_error("PUT", &meta_url, resp.status()),
             Err(err) => err,
         };
 
@@ -692,11 +680,7 @@ impl BackupBackend for WebDavBackend {
             return Err(SyncError::NotFound(id.to_owned()));
         }
         if !status.is_success() {
-            return Err(SyncError::Backend(format!(
-                "WebDAV GET `{}` returned HTTP {}",
-                scrub_webdav_url(&archive_url),
-                status.as_u16()
-            )));
+            return Err(webdav_status_error("GET", &archive_url, status));
         }
 
         read_response_bytes_bounded(resp, self.max_archive_bytes, "WebDAV snapshot archive body")
@@ -719,11 +703,7 @@ impl BackupBackend for WebDavBackend {
             return Err(SyncError::NotFound(id.to_owned()));
         }
         if !status.is_success() {
-            return Err(SyncError::Backend(format!(
-                "WebDAV DELETE `{}` returned HTTP {}",
-                scrub_webdav_url(&archive_url),
-                status.as_u16()
-            )));
+            return Err(webdav_status_error("DELETE", &archive_url, status));
         }
 
         // Best-effort removal of sidecar metadata file.
@@ -734,6 +714,23 @@ impl BackupBackend for WebDavBackend {
             .await;
 
         Ok(())
+    }
+}
+
+fn webdav_status_error(action: &str, url: &str, status: StatusCode) -> SyncError {
+    let scrubbed = scrub_webdav_url(url);
+    match status {
+        StatusCode::INSUFFICIENT_STORAGE => SyncError::InsufficientStorage(format!(
+            "WebDAV {action} `{scrubbed}` failed: server storage quota exceeded (HTTP 507)"
+        )),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => SyncError::Backend(format!(
+            "WebDAV {action} `{scrubbed}` authentication failed (HTTP {})",
+            status.as_u16()
+        )),
+        _ => SyncError::Backend(format!(
+            "WebDAV {action} `{scrubbed}` returned HTTP {}",
+            status.as_u16()
+        )),
     }
 }
 
@@ -1584,5 +1581,66 @@ mod tests {
             .await
             .expect("direct bypass WebDAV probe should succeed");
         server.abort();
+    }
+
+    #[test]
+    fn parse_timestamp_from_snapshot_id_accepts_auto_suffix() {
+        assert_eq!(
+            parse_timestamp_from_snapshot_id("verve-backup-1760000123-deadbeef-auto"),
+            Some(1_760_000_123)
+        );
+        assert_eq!(
+            parse_timestamp_from_snapshot_id("verve-backup-1760000123-deadbeef"),
+            Some(1_760_000_123)
+        );
+    }
+
+    #[tokio::test]
+    async fn webdav_put_http_507_maps_to_insufficient_storage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp: &[u8] = if req.starts_with("PROPFIND ") {
+                        b"HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 507 Insufficient Storage\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(resp).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let endpoint = WebDavEndpoint::new(
+            format!("http://127.0.0.1:{}/dav", addr.port()),
+            "",
+            "",
+            "/verve-backups",
+        );
+        let backend = WebDavBackend::new(endpoint).expect("build backend");
+        let meta = BackupMeta {
+            id: "verve-backup-1760000123-deadbeef-auto".into(),
+            created_at_unix_secs: 1_760_000_123,
+            size_bytes: 4,
+            checksum_sha256: "deadbeef".into(),
+        };
+        let err = backend
+            .push_snapshot(b"test", &meta)
+            .await
+            .expect_err("HTTP 507 must fail with InsufficientStorage");
+        server.abort();
+
+        assert!(
+            matches!(err, SyncError::InsufficientStorage(ref detail) if detail.contains("507")),
+            "expected SyncError::InsufficientStorage(507), got: {err:?}"
+        );
     }
 }

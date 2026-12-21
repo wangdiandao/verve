@@ -57,6 +57,7 @@ pub use snapshot::{
     KernelRecoveryState, KernelTransitionState, ProfileRefreshFailure, ProfilesSlice, ProxiesSlice,
     RecoveryAction, Revision, RuntimeFault, RuntimeFaultCode, RuntimeSlice, ServiceBusyAction,
     ServiceDriftReason, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
+    WebDavSyncOutcome, WebDavSyncStatus,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, DirectBypass, DirectDnsLookup,

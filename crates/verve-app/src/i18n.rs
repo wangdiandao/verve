@@ -10,7 +10,7 @@ pub use errors::{
     localize_config_error, localize_core_error, localize_kernel_error, localize_recovery_action,
     localize_runtime_error_message, localize_runtime_fault, localize_runtime_fault_title,
     localize_service_drift_reason, localize_service_error, localize_sync_error, localize_sys_error,
-    localize_tun_unavailable,
+    localize_tun_unavailable, localize_webdav_sync_error,
 };
 
 /// Supported desktop UI locales for Verve.

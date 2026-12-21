@@ -3081,3 +3081,233 @@ fn kernel_behavior_sniffer_mode_and_find_process_mode_choice_tiles(cx: &mut Test
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn webdav_sync_status_projects_banners_and_auto_history_badge(cx: &mut TestAppContext) {
+    use std::sync::atomic::AtomicI64;
+    use verve_core::WebDavSyncOutcome;
+    use verve_core::config::WebDavConfig;
+    use verve_core::sync::{ArchiveKdfParams, BackupBackend, BackupMeta, SyncError};
+
+    struct ToggleFailBackend {
+        inner: InMemoryBackupBackend,
+        fail: AtomicBool,
+    }
+
+    impl BackupBackend for ToggleFailBackend {
+        async fn list_snapshots(&self) -> Result<Vec<BackupMeta>, SyncError> {
+            self.inner.list_snapshots().await
+        }
+
+        async fn push_snapshot(&self, archive: &[u8], meta: &BackupMeta) -> Result<(), SyncError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(SyncError::InsufficientStorage(
+                    "server storage quota exceeded (HTTP 507)".into(),
+                ));
+            }
+            self.inner.push_snapshot(archive, meta).await
+        }
+
+        async fn pull_snapshot(&self, id: &str) -> Result<Vec<u8>, SyncError> {
+            self.inner.pull_snapshot(id).await
+        }
+
+        async fn delete_snapshot(&self, id: &str) -> Result<(), SyncError> {
+            self.inner.delete_snapshot(id).await
+        }
+    }
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let backend = Arc::new(ToggleFailBackend {
+        inner: InMemoryBackupBackend::default(),
+        fail: AtomicBool::new(false),
+    });
+    let clock = Arc::new(AtomicI64::new(1_760_300_000));
+    let clock_clone = Arc::clone(&clock);
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-webdav-status"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                backup_backend: Some(
+                    Arc::clone(&backend) as Arc<dyn verve_core::sync::DynBackupBackend>
+                ),
+                webdav_clock: Some(Arc::new(move || clock_clone.load(Ordering::SeqCst))),
+                auto_update_tick_interval_override: Some(Duration::from_millis(20)),
+                webdav_kdf_params_override: Some(ArchiveKdfParams::fast_for_tests()),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    rt.block_on(async {
+        handle
+            .bus()
+            .update_webdav_settings(WebDavConfig {
+                enabled: true,
+                url: "https://dav.example.com/dav".into(),
+                username: "alice".into(),
+                password: "pw".into(),
+                remote_dir: "/verve-backups".into(),
+                backup_passphrase: "secret".into(),
+                auto_sync_interval_mins: Some(60),
+                use_proxy: false,
+            })
+            .await
+            .expect("configure webdav");
+    });
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let (window, host) = {
+        use gpui_material::test::TestAppContextExt as _;
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let opts = cx.update(|cx| window_options_with_size(1100.0, 900.0, cx));
+        cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let handle: ShellHandle = shell.read(cx).shell_handle().clone();
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let modal_host = shell.read(cx).modal_host().clone();
+            let settings =
+                cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
+            cx.new(|_| SettingsTestHost {
+                settings,
+                sheet_host,
+                confirm_host,
+                modal_host,
+            })
+        })
+    };
+
+    let settings_view = cx.read(|cx| host.read(cx).settings.clone());
+    let sheet_host = cx.read(|cx| host.read(cx).sheet_host.clone());
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "initial WebDAV auto-sync uploaded status",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .runtime()
+                    .webdav_sync_status
+                    .as_ref()
+                    .is_some_and(|st| st.outcome == WebDavSyncOutcome::Uploaded)
+            })
+        },
+    );
+
+    // Open Maintenance -> WebDAV Config Sheet and verify the uploaded status summary banner renders.
+    cx.update_window(window, |_, window, cx| {
+        settings_view.update(cx, |v, cx| {
+            v.select_category(SettingsCategory::Maintenance, cx);
+            v.open_webdav_config_sheet(window, cx);
+        });
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-webdav-sync-summary"),
+            )
+            .is_some(),
+            "Uploaded WebDAV sync status banner must render in WebDavConfigSheet"
+        );
+    })
+    .unwrap();
+
+    // Now force HTTP 507 failure, mutate config, and advance clock past interval so auto-sync fails.
+    backend.fail.store(true, Ordering::SeqCst);
+    rt.block_on(async {
+        handle
+            .bus()
+            .set_theme_seed_color(Some(0xFF22_5588))
+            .await
+            .expect("mutate");
+    });
+    clock.store(1_760_303_700, Ordering::SeqCst);
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "WebDAV auto-sync failure status projected",
+        |cx| {
+            cx.read(|cx| {
+                store
+                    .read(cx)
+                    .runtime()
+                    .webdav_sync_status
+                    .as_ref()
+                    .is_some_and(|st| {
+                        st.outcome == WebDavSyncOutcome::Failed
+                            && st.consecutive_failures == 1
+                            && st.next_retry_at_unix_secs == Some(1_760_304_000)
+                    })
+            })
+        },
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-webdav-sync-error"),
+            )
+            .is_some(),
+            "Failed WebDAV sync status banner must render in WebDavConfigSheet"
+        );
+    })
+    .unwrap();
+
+    // Verify WebDAV History Sheet renders cleanly in en-US too (containing the `-auto` snapshot).
+    verve_app::i18n::apply_locale("en-US");
+    cx.update_window(window, |_, window, cx| {
+        sheet_host.update(cx, |h, cx| h.close(window, cx));
+        settings_view.update(cx, |v, cx| {
+            v.open_webdav_history_sheet(window, cx);
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use archive::{
-    ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC, ArchiveKdfParams, ArchiveManifest,
-    MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, create_encrypted_archive,
-    create_encrypted_archive_with_params, export_encrypted_archive_to_file,
-    restore_encrypted_archive, restore_encrypted_archive_from_file, sha256_hex,
-    validate_snapshot_id,
+    ARCHIVE_FORMAT_VERSION, ARCHIVE_MAGIC, AUTO_SNAPSHOT_SUFFIX, ArchiveKdfParams, ArchiveManifest,
+    KEEP_AUTO_SNAPSHOTS, MAX_ENCRYPTED_ARCHIVE_FILE_BYTES, create_encrypted_archive,
+    create_encrypted_archive_with_fingerprint, create_encrypted_archive_with_params,
+    export_encrypted_archive_to_file, is_auto_snapshot_id, restore_encrypted_archive,
+    restore_encrypted_archive_from_file, select_auto_snapshots_to_prune, sha256_hex,
+    syncable_fingerprint, validate_snapshot_id,
 };
 /// Fuzzing entry points (enabled only by the `fuzzing` feature used by `fuzz/`).
 #[cfg(feature = "fuzzing")]
@@ -82,6 +83,9 @@ pub enum SyncError {
     /// Backup or WebDAV configuration parameter is invalid.
     #[error("invalid sync configuration: {0}")]
     InvalidConfig(String),
+    /// Remote WebDAV / backup server rejected an upload because storage quota is full (HTTP 507).
+    #[error("remote backup storage is full (HTTP 507): {0}")]
+    InsufficientStorage(String),
     /// Backup backend operation failed.
     #[error("backup backend error: {0}")]
     Backend(String),
