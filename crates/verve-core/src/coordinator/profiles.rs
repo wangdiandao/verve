@@ -261,8 +261,12 @@ pub(super) async fn fetch_with_route_fallback_with_diagnostics(
     memory: &RouteMemory,
 ) -> FetchOutcome {
     let retryable = |err: &CoreError| {
-        !matches!(err, CoreError::InvalidInput(_) | CoreError::ChannelClosed)
-            && !is_non_network_subscription_error(err)
+        !matches!(
+            err,
+            CoreError::InvalidInput(_)
+                | CoreError::DuplicateSubscription { .. }
+                | CoreError::ChannelClosed
+        ) && !is_non_network_subscription_error(err)
     };
     let remembered = memory.lock().ok().and_then(|map| map.get(url).copied());
     let order = route_order(remembered, options.route(), routes);
@@ -672,10 +676,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             send_reply(
                 "import_remote_profile",
                 reply,
-                Err(CoreError::InvalidInput(format!(
-                    "subscription URL is already imported as profile `{}`",
-                    existing.name
-                ))),
+                Err(CoreError::DuplicateSubscription {
+                    profile_id: existing.id.clone(),
+                    name: existing.name.clone(),
+                }),
             );
             return;
         }
@@ -729,10 +733,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         outcome: FetchOutcome,
     ) -> Result<ProfileEntry, CoreError> {
         if let Some(existing) = self.find_duplicate_remote_url(&trimmed_url) {
-            return Err(CoreError::InvalidInput(format!(
-                "subscription URL is already imported as profile `{}`",
-                existing.name
-            )));
+            return Err(CoreError::DuplicateSubscription {
+                profile_id: existing.id.clone(),
+                name: existing.name.clone(),
+            });
         }
         let FetchOutcome {
             result: fetched,

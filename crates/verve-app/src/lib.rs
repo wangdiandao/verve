@@ -12,7 +12,8 @@ pub mod i18n;
 pub mod shell;
 
 pub use bridge::{
-    CommandDispatcher, DomainChanged, TelemetrySource, ToastNotification, UiStore, UiTelemetryLease,
+    CommandDispatcher, DomainChanged, TelemetrySource, ToastAction, ToastNotification, UiStore,
+    UiTelemetryLease,
 };
 pub use i18n::AppLocale;
 pub use shell::{

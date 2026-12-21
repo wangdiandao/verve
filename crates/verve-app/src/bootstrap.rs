@@ -367,7 +367,9 @@ pub fn run_desktop_app() {
                 verve_editor::init(cx);
                 crate::i18n::sync_editor_labels(cx);
 
-                let store = cx.new(|cx| UiStore::new(snapshots, telemetry, tokio_handle.clone(), cx));
+                let store = cx.new(|cx| {
+                    UiStore::new(Arc::clone(&snapshots), telemetry, tokio_handle.clone(), cx)
+                });
                 let session_bus = bus.clone();
                 let session_tokio = tokio_handle.clone();
                 let commands = CommandDispatcher::new(bus, tokio_handle);
@@ -448,7 +450,7 @@ pub fn run_desktop_app() {
                 if let Some(url) = initial_deep_link {
                     tracing::info!("processing cold-start clash:// deep-link import");
                     commands.notify_info(rust_i18n::t!("profiles.importing_toast").into_owned());
-                    commands.import_deep_link(url);
+                    commands.import_deep_link_with_feedback(url, Arc::clone(&snapshots));
                 }
 
                 let weak_tray = tray.downgrade();
@@ -516,6 +518,7 @@ pub fn run_desktop_app() {
 
                 let weak_tray_dl = tray.downgrade();
                 let dl_commands = commands.clone();
+                let dl_snapshots = Arc::clone(&snapshots);
                 cx.spawn(async move |cx| {
                     loop {
                         match deep_link_rx.recv().await {
@@ -531,7 +534,10 @@ pub fn run_desktop_app() {
                                 dl_commands.notify_info(
                                     rust_i18n::t!("profiles.importing_toast").into_owned(),
                                 );
-                                dl_commands.import_deep_link(url);
+                                dl_commands.import_deep_link_with_feedback(
+                                    url,
+                                    Arc::clone(&dl_snapshots),
+                                );
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                 tracing::warn!(skipped, "deep-link broadcast lagged; continuing");

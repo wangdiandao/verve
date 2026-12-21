@@ -41,8 +41,8 @@ use verve_ui_kit::{
 };
 
 use crate::bridge::{
-    CommandDispatcher, DomainChanged, LOOPBACK_PROXY_HOST, TerminalShell, ToastNotification,
-    UiStore, coalesce_toast_backlog, format_terminal_proxy_command,
+    CommandDispatcher, DomainChanged, LOOPBACK_PROXY_HOST, TerminalShell, ToastAction,
+    ToastNotification, UiStore, coalesce_toast_backlog, format_terminal_proxy_command,
 };
 use crate::features::activity::ActivityView;
 use crate::features::overview::OverviewView;
@@ -391,6 +391,7 @@ impl AppShell {
 
         let weak_shell = cx.weak_entity();
         let weak_shell_proxy = weak_shell.clone();
+        let weak_shell_profile = weak_shell.clone();
         cx.set_global(ActiveAppShell(weak_shell.clone()));
         let shell_handle = ShellHandle::new(
             sheet_host.downgrade(),
@@ -406,7 +407,12 @@ impl AppShell {
                     shell.navigate_to_proxy_group(group_name, window, cx);
                 });
             },
-        );
+        )
+        .with_profile_navigator(move |profile_id, window, cx| {
+            let _ = weak_shell_profile.update(cx, |shell, cx| {
+                shell.navigate_to_profile(profile_id, window, cx);
+            });
+        });
 
         let initial_route = RouteId::Overview;
         let active_view =
@@ -464,6 +470,7 @@ impl AppShell {
         });
 
         let toast_rx = commands.subscribe_toasts();
+        let toast_commands = commands.clone();
         let snackbar_weak = snackbar_host.downgrade();
         let error_task = window.spawn(cx, async move |cx| {
             // Replay the latest (coalesced) notifications raised while no window was open, e.g.
@@ -485,7 +492,14 @@ impl AppShell {
                 };
                 let updated = cx.update(|window, cx| {
                     let _ = snackbar_weak.update(cx, |host, cx| {
-                        dispatch_toast_snackbar(host, toast, &mut active_error_id, window, cx);
+                        dispatch_toast_snackbar_with_commands(
+                            host,
+                            toast,
+                            Some(&toast_commands),
+                            &mut active_error_id,
+                            window,
+                            cx,
+                        );
                     });
                 });
                 if updated.is_err() {
@@ -493,6 +507,42 @@ impl AppShell {
                 }
             }
         });
+
+        let profile_focus_rx = commands.subscribe_profile_focus();
+        let weak_shell_focus = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                // Drain any pending focus request queued before the window opened (e.g. cold-start
+                // deep-link import) and continue listening for runtime deep-links.
+                let mut latest_pending: Option<String> = None;
+                while let Ok(profile_id) = profile_focus_rx.try_recv() {
+                    latest_pending = Some(profile_id);
+                }
+                if let Some(profile_id) = latest_pending
+                    && cx
+                        .update(|window, cx| {
+                            let _ = weak_shell_focus.update(cx, |shell, cx| {
+                                shell.navigate_to_profile(profile_id, window, cx);
+                            });
+                        })
+                        .is_err()
+                {
+                    return;
+                }
+                while let Ok(profile_id) = profile_focus_rx.recv().await {
+                    if cx
+                        .update(|window, cx| {
+                            let _ = weak_shell_focus.update(cx, |shell, cx| {
+                                shell.navigate_to_profile(profile_id, window, cx);
+                            });
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
 
         let shell = Self {
             store,
@@ -725,6 +775,67 @@ impl AppShell {
             });
         }
         cx.notify();
+    }
+
+    /// Navigates to [`RouteId::Profiles`] and highlights `profile_id`, consulting any open side
+    /// sheet's `before_close` guard first.
+    pub fn navigate_to_profile(
+        &mut self,
+        profile_id: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile_id = profile_id.into();
+        let deferred_id = profile_id.clone();
+        let weak = cx.weak_entity();
+        let allowed = self.sheet_host.update(cx, |host, cx| {
+            host.request_close_or_defer(
+                move |window, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.apply_navigate_to_profile(deferred_id, window, cx);
+                    });
+                },
+                window,
+                cx,
+            )
+        });
+        if allowed {
+            self.apply_navigate_to_profile(profile_id, window, cx);
+        }
+    }
+
+    fn apply_navigate_to_profile(
+        &mut self,
+        profile_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_route != RouteId::Profiles {
+            let prev_route = self.active_route;
+            self.active_route = RouteId::Profiles;
+            self.active_view = Self::build_route_view(
+                RouteId::Profiles,
+                &self.store,
+                &self.commands,
+                &self.shell_handle,
+                cx,
+            );
+            self.record_route_transition(prev_route, RouteId::Profiles);
+        }
+        if let ActiveRouteView::Profiles(view) = &self.active_view {
+            view.update(cx, |profiles, cx| {
+                profiles.focus_profile(&profile_id, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Returns the active [`ProfilesView`] entity when mounted on [`RouteId::Profiles`].
+    pub fn active_profiles_view(&self) -> Option<Entity<ProfilesView>> {
+        match &self.active_view {
+            ActiveRouteView::Profiles(view) => Some(view.clone()),
+            _ => None,
+        }
     }
 
     /// Returns the active [`ProxiesView`] entity when mounted on [`RouteId::Proxies`].
@@ -2131,6 +2242,7 @@ impl AppShell {
     }
 }
 
+#[cfg(test)]
 fn dispatch_toast_snackbar(
     host: &mut SnackbarHost,
     toast: ToastNotification,
@@ -2138,15 +2250,53 @@ fn dispatch_toast_snackbar(
     window: &mut Window,
     cx: &mut Context<SnackbarHost>,
 ) {
-    let snackbar = if toast.is_error {
+    dispatch_toast_snackbar_with_commands(host, toast, None, active_error_id, window, cx);
+}
+
+fn dispatch_toast_snackbar_with_commands(
+    host: &mut SnackbarHost,
+    toast: ToastNotification,
+    commands: Option<&CommandDispatcher>,
+    active_error_id: &mut Option<SnackbarId>,
+    window: &mut Window,
+    cx: &mut Context<SnackbarHost>,
+) {
+    let has_action = toast.action.is_some();
+    let mut snackbar = if toast.is_error {
         Snackbar::new(toast.message)
             .tone(SemanticTone::Danger)
             .timeout(Some(ERROR_SNACKBAR_TIMEOUT))
     } else {
         Snackbar::new(toast.message)
             .tone(SemanticTone::Default)
-            .timeout(Some(INFO_SNACKBAR_TIMEOUT))
+            .timeout(Some(if has_action {
+                ERROR_SNACKBAR_TIMEOUT
+            } else {
+                INFO_SNACKBAR_TIMEOUT
+            }))
     };
+
+    if let (Some(action), Some(cmds)) = (toast.action, commands) {
+        let cmds = cmds.clone();
+        match action {
+            ToastAction::ActivateProfile(profile_id) => {
+                snackbar = snackbar.action(
+                    rust_i18n::t!("profiles.activate_btn").into_owned(),
+                    move |_, _| {
+                        cmds.activate_profile(profile_id.clone());
+                    },
+                );
+            }
+            ToastAction::RefreshProfile(profile_id) => {
+                snackbar = snackbar.action(
+                    rust_i18n::t!("profiles.toast_update_btn").into_owned(),
+                    move |_, _| {
+                        cmds.refresh_profile(profile_id.clone());
+                    },
+                );
+            }
+        }
+    }
 
     if toast.is_error {
         host.clear_queue(cx);
@@ -2404,6 +2554,7 @@ mod tests {
         ToastNotification {
             message: message.to_owned(),
             is_error,
+            action: None,
         }
     }
 

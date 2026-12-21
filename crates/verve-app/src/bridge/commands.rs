@@ -3,11 +3,13 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use verve_core::compiler::StageTrial;
 use verve_core::config::{
-    DnsConfig, ExternalControllerConfig, HotkeysConfig, ProfileEntry, TunConfig, WebDavConfig,
+    DnsConfig, ExternalControllerConfig, HotkeysConfig, ProfileEntry, ProfileSource, TunConfig,
+    WebDavConfig,
 };
 use verve_core::kernel::{DnsQueryResult, ProviderKind, ProxyMode};
 use verve_core::sync::BackupMeta;
@@ -15,8 +17,17 @@ use verve_core::sys::HotkeySyncReport;
 use verve_core::{
     AppDirectories, BatchRefreshResult, ClientImportPart, ClientImportPlan, ClientImportReport,
     CommandBus, CoreError, DiagnosticPreview, ExitIpInfo, ImportClient, OverrideCompileReport,
-    OverrideTarget, ServiceControlAction, ServiceStatus, UpdateCheckResult,
+    OverrideTarget, ServiceControlAction, ServiceStatus, SnapshotStore, UpdateCheckResult,
 };
+
+/// Optional one-click action rendered inside a transient shell snackbar (in-memory only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastAction {
+    /// Activate the profile with the given identifier immediately.
+    ActivateProfile(String),
+    /// Refresh the remote profile with the given identifier immediately.
+    RefreshProfile(String),
+}
 
 /// Transient user-facing notification forwarded to shell snackbars.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +36,8 @@ pub struct ToastNotification {
     pub message: String,
     /// When `true`, rendered with danger/error tone; otherwise neutral/info tone.
     pub is_error: bool,
+    /// Optional interactive action rendered alongside the message.
+    pub action: Option<ToastAction>,
 }
 
 /// Number of most recent error messages / toasts retained while no window drains them (for
@@ -40,10 +53,11 @@ pub const TOAST_REPLAY_LIMIT: usize = 3;
 pub fn coalesce_toast_backlog(backlog: Vec<ToastNotification>) -> Vec<ToastNotification> {
     let mut kept: Vec<ToastNotification> = Vec::new();
     for toast in backlog.into_iter().rev() {
-        if kept
-            .iter()
-            .any(|seen| seen.message == toast.message && seen.is_error == toast.is_error)
-        {
+        if kept.iter().any(|seen| {
+            seen.message == toast.message
+                && seen.is_error == toast.is_error
+                && seen.action == toast.action
+        }) {
             continue;
         }
         kept.push(toast);
@@ -53,6 +67,87 @@ pub fn coalesce_toast_backlog(backlog: Vec<ToastNotification>) -> Vec<ToastNotif
     }
     kept.reverse();
     kept
+}
+
+/// Extracts only the host (and optional port) from a subscription URL so secret query tokens
+/// or path credentials are never included in user-facing toasts.
+#[must_use]
+pub fn redact_toast_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_part = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_part.is_empty() {
+        "***".to_owned()
+    } else {
+        host_part.to_owned()
+    }
+}
+
+/// Formats and dispatches unified feedback for a completed remote/deep-link profile import.
+///
+/// - On `Ok(entry)`: auto-activates when `had_active_profile` is `false`, otherwise attaches a
+///   one-click [`ToastAction::ActivateProfile`] action; emits a host-redacted info toast and
+///   returns `Some(entry.id)` to focus/highlight in the Profiles view.
+/// - On `Err(CoreError::DuplicateSubscription { profile_id, name })`: emits an informational
+///   toast with a one-click [`ToastAction::RefreshProfile`] action and returns `Some(profile_id)`
+///   to focus/highlight the existing profile card.
+/// - On any other error: emits a localized error toast and returns `None`.
+pub fn apply_remote_import_feedback(
+    commands: &CommandDispatcher,
+    result: &Result<ProfileEntry, CoreError>,
+    had_active_profile: bool,
+) -> Option<String> {
+    match result {
+        Ok(entry) => {
+            let host = match &entry.source {
+                ProfileSource::Remote { url, .. } => redact_toast_host(url),
+                ProfileSource::Local => entry.file_name.clone(),
+            };
+            if had_active_profile {
+                commands.notify_info_with_action(
+                    rust_i18n::t!(
+                        "profiles.imported_remote_toast",
+                        name = entry.name.as_str(),
+                        host = host.as_str()
+                    )
+                    .into_owned(),
+                    ToastAction::ActivateProfile(entry.id.clone()),
+                );
+            } else {
+                commands.activate_profile(entry.id.clone());
+                commands.notify_info(
+                    rust_i18n::t!(
+                        "profiles.imported_and_activated_toast",
+                        name = entry.name.as_str(),
+                        host = host.as_str()
+                    )
+                    .into_owned(),
+                );
+            }
+            Some(entry.id.clone())
+        }
+        Err(CoreError::DuplicateSubscription { profile_id, name }) => {
+            commands.notify_info_with_action(
+                rust_i18n::t!(
+                    "profiles.duplicate_subscription_toast",
+                    name = name.as_str()
+                )
+                .into_owned(),
+                ToastAction::RefreshProfile(profile_id.clone()),
+            );
+            Some(profile_id.clone())
+        }
+        Err(err) => {
+            commands.notify_core_error(err);
+            None
+        }
+    }
 }
 
 /// Clonable command dispatcher used by GPUI views and the tray controller.
@@ -70,6 +165,8 @@ pub struct CommandDispatcher {
     error_rx: async_channel::Receiver<String>,
     toast_tx: async_channel::Sender<ToastNotification>,
     toast_rx: async_channel::Receiver<ToastNotification>,
+    profile_focus_tx: async_channel::Sender<String>,
+    profile_focus_rx: async_channel::Receiver<String>,
 }
 
 impl CommandDispatcher {
@@ -77,6 +174,7 @@ impl CommandDispatcher {
     pub fn new(bus: CommandBus, tokio: tokio::runtime::Handle) -> Self {
         let (error_tx, error_rx) = async_channel::bounded(NOTIFICATION_BACKLOG_CAPACITY);
         let (toast_tx, toast_rx) = async_channel::bounded(NOTIFICATION_BACKLOG_CAPACITY);
+        let (profile_focus_tx, profile_focus_rx) = async_channel::bounded(8);
         Self {
             bus,
             tokio,
@@ -84,6 +182,8 @@ impl CommandDispatcher {
             error_rx,
             toast_tx,
             toast_rx,
+            profile_focus_tx,
+            profile_focus_rx,
         }
     }
 
@@ -97,11 +197,31 @@ impl CommandDispatcher {
         self.toast_rx.clone()
     }
 
+    /// Returns a receiver yielding profile IDs to navigate to and highlight in the Profiles view.
+    pub fn subscribe_profile_focus(&self) -> async_channel::Receiver<String> {
+        self.profile_focus_rx.clone()
+    }
+
+    /// Signals the active shell window to navigate to Profiles and highlight `profile_id`.
+    pub fn notify_profile_focus(&self, profile_id: impl Into<String>) {
+        let _ = self.profile_focus_tx.force_send(profile_id.into());
+    }
+
     /// Emits a non-error informational/success toast notification to active shell snackbars.
     pub fn notify_info(&self, message: impl Into<String>) {
         let _ = self.toast_tx.force_send(ToastNotification {
             message: message.into(),
             is_error: false,
+            action: None,
+        });
+    }
+
+    /// Emits a non-error informational toast with an interactive [`ToastAction`] button.
+    pub fn notify_info_with_action(&self, message: impl Into<String>, action: ToastAction) {
+        let _ = self.toast_tx.force_send(ToastNotification {
+            message: message.into(),
+            is_error: false,
+            action: Some(action),
         });
     }
 
@@ -274,6 +394,26 @@ impl CommandDispatcher {
         });
     }
 
+    /// Imports a local YAML profile and activates it sequentially once registered.
+    pub fn import_local_profile_and_activate(
+        &self,
+        id: impl Into<String>,
+        name: impl Into<String>,
+        raw_yaml: impl Into<String>,
+        merge_yaml: Option<String>,
+    ) {
+        let bus = self.bus.clone();
+        let id = id.into();
+        let name = name.into();
+        let raw_yaml = raw_yaml.into();
+        self.spawn_result("import_local_profile_and_activate", async move {
+            let entry = bus
+                .import_local_profile(id, name, raw_yaml, merge_yaml)
+                .await?;
+            bus.activate_profile(entry.id).await
+        });
+    }
+
     /// Downloads, validates, and registers a remote YAML subscription profile.
     pub fn import_remote_profile(&self, url: impl Into<String>, name: Option<String>) {
         let bus = self.bus.clone();
@@ -283,12 +423,33 @@ impl CommandDispatcher {
         });
     }
 
-    /// Parses a `clash://` or `clash-verge://` deep-link URL and imports the remote subscription.
+    /// Parses a `clash://`, `clash-verge://`, or `verve://` deep-link URL and imports the remote
+    /// subscription.
     pub fn import_deep_link(&self, deep_link_url: impl Into<String>) {
         let bus = self.bus.clone();
         let deep_link_url = deep_link_url.into();
         self.spawn_result("import_deep_link", async move {
             bus.import_deep_link(deep_link_url).await
+        });
+    }
+
+    /// Imports a deep-link URL and emits structured B5 feedback: auto-activates when no profile is
+    /// active, attaches an Activate/Update snackbar action, and signals the shell to navigate to
+    /// Profiles and highlight the target card.
+    pub fn import_deep_link_with_feedback(
+        &self,
+        deep_link_url: impl Into<String>,
+        snapshots: Arc<SnapshotStore>,
+    ) {
+        let bus = self.bus.clone();
+        let commands = self.clone();
+        let deep_link_url = deep_link_url.into();
+        self.tokio.spawn(async move {
+            let result = bus.import_deep_link(deep_link_url).await;
+            let had_active = snapshots.snapshot().profiles.active_profile_id.is_some();
+            if let Some(target_id) = apply_remote_import_feedback(&commands, &result, had_active) {
+                commands.notify_profile_focus(target_id);
+            }
         });
     }
 
@@ -1314,6 +1475,7 @@ fn publish_error(
     let _ = toast_tx.force_send(ToastNotification {
         message,
         is_error: true,
+        action: None,
     });
 }
 
@@ -1325,6 +1487,7 @@ mod tests {
         ToastNotification {
             message: message.to_owned(),
             is_error,
+            action: None,
         }
     }
 

@@ -10,12 +10,14 @@ pub mod import_sheet;
 pub mod meta_sheet;
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, px,
+    App, AppContext, ClipboardItem, Context, Entity, ExternalPaths, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px,
 };
 use gpui_material::theme::{ColorRole, CornerShape};
 use gpui_material::{
@@ -47,7 +49,7 @@ pub use meta_sheet::{
     ProfileMetaFormError, ProfileMetaSheet, parse_profile_meta_form,
 };
 
-use crate::bridge::{CommandDispatcher, DomainChanged, UiStore};
+use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, apply_remote_import_feedback};
 use crate::features::profile_metrics::{compute_quota_summary, current_unix_secs};
 use crate::shell::nav::{symbol_icon, symbol_icon_filled};
 use crate::shell::sheet_host::{ConfirmDialogSpec, ShellHandle, SideSheetSpec};
@@ -59,6 +61,19 @@ const LOCAL_SHEET_WIDTH_PX: f32 = 480.0;
 const META_SHEET_WIDTH_PX: f32 = 460.0;
 const DETAIL_SHEET_WIDTH_PX: f32 = 440.0;
 const WORKBENCH_SHEET_WIDTH_PX: f32 = 720.0;
+const PROFILE_HIGHLIGHT_DURATION: Duration = Duration::from_secs(3);
+
+/// Extracts the first `.yaml` or `.yml` file path (case-insensitive) from dropped external paths.
+#[must_use]
+pub fn extract_dropped_yaml_path(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths.iter().find_map(|path| {
+        let is_yaml = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        is_yaml.then(|| path.clone())
+    })
+}
 
 /// Computes a reordered profile ID list by moving the entry at `idx` by `delta` (`-1` or `+1`).
 ///
@@ -192,6 +207,8 @@ pub struct ProfilesView {
     importing_url: bool,
     refreshing_all: bool,
     pending_refresh_ids: HashSet<String>,
+    pub(super) highlighted_profile_id: Option<String>,
+    highlight_epoch: u64,
     _url_input_sub: Option<Subscription>,
     _store_sub: Subscription,
 }
@@ -226,9 +243,42 @@ impl ProfilesView {
             importing_url: false,
             refreshing_all: false,
             pending_refresh_ids: HashSet::new(),
+            highlighted_profile_id: None,
+            highlight_epoch: 0,
             _url_input_sub: None,
             _store_sub: store_sub,
         }
+    }
+
+    /// Returns the currently highlighted profile ID (after import, deep-link, or duplicate focus).
+    pub fn highlighted_profile_id(&self) -> Option<&str> {
+        self.highlighted_profile_id.as_deref()
+    }
+
+    /// Highlights the profile card for `profile_id` and automatically clears the highlight after
+    /// a brief interval.
+    pub fn focus_profile(&mut self, profile_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.highlight_epoch = self.highlight_epoch.wrapping_add(1);
+        let epoch = self.highlight_epoch;
+        self.highlighted_profile_id = Some(profile_id.to_owned());
+        cx.notify();
+
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(PROFILE_HIGHLIGHT_DURATION)
+                    .await;
+                let _ = cx.update(|_, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.highlight_epoch == epoch {
+                            this.highlighted_profile_id = None;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
     }
 
     /// Returns `true` while a remote subscription URL or deep-link import is in flight.
@@ -421,6 +471,9 @@ impl ProfilesView {
         let bus = self.commands.bus().clone();
         let tokio = self.commands.tokio_handle().clone();
         let commands = self.commands.clone();
+        let store = self.store.clone();
+        let shell = self.shell.clone();
+        let had_active_profile = store.read(cx).profiles().active_profile_id.is_some();
         let weak = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
@@ -434,7 +487,12 @@ impl ProfilesView {
                     })
                     .await;
                 let _ = cx.update(|window, cx| {
+                    store.update(cx, |s, cx| s.sync_from_snapshot(cx));
                     let succeeded = matches!(result, Ok(Ok(_)));
+                    let is_duplicate = matches!(
+                        result,
+                        Ok(Err(verve_core::CoreError::DuplicateSubscription { .. }))
+                    );
                     let share_link_error = match &result {
                         Ok(Err(err)) if is_share_links_subscription_error(err) => Some((
                             crate::i18n::localize_core_error(err),
@@ -444,7 +502,7 @@ impl ProfilesView {
                     };
                     let _ = weak.update(cx, |this, cx| {
                         this.importing_url = false;
-                        if succeeded {
+                        if succeeded || is_duplicate {
                             if let Some(url_input) = this.url_input.as_ref() {
                                 url_input.update(cx, |state, cx| {
                                     state.set_value("", window, cx);
@@ -460,18 +518,31 @@ impl ProfilesView {
                         cx.notify();
                     });
                     match result {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                command = if is_deep_link {
-                                    "import_deep_link"
-                                } else {
-                                    "import_remote_profile"
-                                },
-                                error = %err,
-                                "coordinator command failed"
+                        Ok(import_result) => {
+                            if let Err(ref err) = import_result
+                                && !is_duplicate
+                            {
+                                tracing::warn!(
+                                    command = if is_deep_link {
+                                        "import_deep_link"
+                                    } else {
+                                        "import_remote_profile"
+                                    },
+                                    error = %err,
+                                    "coordinator command failed"
+                                );
+                            }
+                            let target_id = apply_remote_import_feedback(
+                                &commands,
+                                &import_result,
+                                had_active_profile,
                             );
-                            commands.notify_core_error(&err);
+                            if let Some(profile_id) = target_id {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.focus_profile(&profile_id, window, cx);
+                                });
+                                shell.navigate_to_profile(profile_id, window, cx);
+                            }
                         }
                         Err(join_err) => {
                             tracing::error!(
@@ -506,11 +577,68 @@ impl ProfilesView {
 
     /// Opens the scoped [`NewLocalProfileSheet`] in the shell's right-hand side sheet host.
     pub fn open_new_local_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_local_sheet_with_file(None, window, cx);
+    }
+
+    /// Opens [`NewLocalProfileSheet`] in [`LocalImportMode::ImportFile`] mode pre-filled with
+    /// `path` (and its file stem as the profile name when available).
+    pub fn open_import_file_sheet(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_local_sheet_with_file(Some(path), window, cx);
+    }
+
+    /// Handles external files dropped onto the Profiles page: opens [`NewLocalProfileSheet`] in
+    /// [`LocalImportMode::ImportFile`] mode for the first `.yaml` / `.yml` file, or emits a
+    /// localized hint toast when no YAML file is present.
+    pub fn handle_external_paths_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(yaml_path) = extract_dropped_yaml_path(paths) {
+            self.open_import_file_sheet(&yaml_path, window, cx);
+            true
+        } else {
+            if !paths.is_empty() {
+                self.commands
+                    .notify_info(rust_i18n::t!("profiles.drop_invalid_file_toast").into_owned());
+            }
+            false
+        }
+    }
+
+    fn open_local_sheet_with_file(
+        &mut self,
+        prefill_path: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let store = self.store.clone();
         let commands = self.commands.clone();
         let shell = self.shell.clone();
         let sheet_title = rust_i18n::t!("profiles.local_sheet.title").into_owned();
-        let sheet_view = cx.new(|cx| NewLocalProfileSheet::new(store, commands, shell, window, cx));
+        let sheet_view = cx.new(|cx| {
+            let mut sheet = NewLocalProfileSheet::new(store, commands, shell, window, cx);
+            if let Some(path) = prefill_path {
+                sheet.set_mode(LocalImportMode::ImportFile, cx);
+                let path_str = path.to_string_lossy().into_owned();
+                sheet.set_file_path(&path_str, window, cx);
+                if let Some(stem) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    sheet.set_name(stem, window, cx);
+                }
+            }
+            sheet
+        });
         let sheet_weak = sheet_view.downgrade();
         let shell_guard = self.shell.clone();
         self.shell.open_sheet(
@@ -1183,6 +1311,9 @@ impl Render for ProfilesView {
             .size_full()
             .flex()
             .flex_col()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_external_paths_drop(paths.paths(), window, cx);
+            }))
             .child(
                 div()
                     .id("profiles-scroll")

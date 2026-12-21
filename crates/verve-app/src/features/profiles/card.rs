@@ -38,6 +38,7 @@ impl ProfilesView {
         cx: &mut Context<Self>,
     ) -> SegmentedRow {
         let is_active = profiles.active_profile_id.as_deref() == Some(entry.id.as_str());
+        let is_highlighted = self.highlighted_profile_id.as_deref() == Some(entry.id.as_str());
         let is_remote = matches!(entry.source, ProfileSource::Remote { .. });
         let usage = profiles.usages.get(&entry.id);
         let refresh_failure = profiles.refresh_failures.get(&entry.id);
@@ -522,6 +523,20 @@ impl ProfilesView {
             );
         }
 
+        let row_content = if is_highlighted {
+            div()
+                .w_full()
+                .rounded(px(16.0))
+                .border_2()
+                .border_color(tokens.primary)
+                .bg(tokens.secondary_container.opacity(0.35))
+                .p(px(8.0))
+                .child(content)
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        };
+
         SegmentedRow::new()
             .id(SharedString::from(format!("profile-card-{}", entry.id)))
             .aria_label(entry.name.clone())
@@ -533,7 +548,7 @@ impl ProfilesView {
             })
             .padding_x(px(20.0))
             .padding_y(px(16.0))
-            .child(content)
+            .child(row_content)
     }
 }
 
