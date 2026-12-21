@@ -268,6 +268,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 let res = self.handle_set_ui_density(density);
                 send_reply("set_ui_density", reply, res);
             }
+            SettingsCommand::SetTerminalShell { shell, reply } => {
+                let res = self.handle_set_terminal_shell(shell);
+                send_reply("set_terminal_shell", reply, res);
+            }
             SettingsCommand::SetLocale { locale, reply } => {
                 let res = self.handle_set_locale(locale);
                 send_reply("set_locale", reply, res);
@@ -932,6 +936,21 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) fn handle_set_ui_density(&mut self, density: String) -> Result<(), CoreError> {
         let mut candidate = self.local.clone();
         candidate.ui_density = density;
+        candidate.normalize_and_validate()?;
+        self.local = candidate;
+        self.config_manager.save_local(&self.local)?;
+        self.snapshots.publish_settings(|settings| {
+            settings.local = self.local.clone();
+        });
+        Ok(())
+    }
+
+    pub(super) fn handle_set_terminal_shell(
+        &mut self,
+        shell: Option<String>,
+    ) -> Result<(), CoreError> {
+        let mut candidate = self.local.clone();
+        candidate.terminal_shell = shell;
         candidate.normalize_and_validate()?;
         self.local = candidate;
         self.config_manager.save_local(&self.local)?;

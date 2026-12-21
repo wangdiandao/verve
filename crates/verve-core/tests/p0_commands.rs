@@ -978,3 +978,88 @@ async fn set_ui_density_persists_in_local_toml_and_validates() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn set_terminal_shell_persists_in_local_toml_and_formats_all_six_shells_with_no_proxy() {
+    use verve_core::{DEFAULT_NO_PROXY, TerminalShell, format_terminal_proxy_command};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let kernel = Arc::new(P0MockKernel::new());
+
+    let mut handle = AppCoordinator::spawn(
+        cfg_mgr,
+        CompilerPipeline::default(),
+        KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+        Arc::clone(&kernel),
+        CoordinatorConfig {
+            control_endpoint: ControlEndpoint::default_for_session("p0-terminal-shell"),
+            system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+            ..Default::default()
+        },
+    )
+    .expect("spawn coordinator");
+
+    assert_eq!(handle.snapshot().settings.local.terminal_shell, None);
+    assert_eq!(
+        TerminalShell::resolve_preferred(
+            handle.snapshot().settings.local.terminal_shell.as_deref()
+        ),
+        TerminalShell::default_for_platform()
+    );
+
+    // Persist Fish preference with messy casing/whitespace -> canonical `"fish"`.
+    handle
+        .bus()
+        .set_terminal_shell(Some(" FISH ".into()))
+        .await
+        .expect("set_terminal_shell fish succeeds");
+    assert_eq!(
+        handle.snapshot().settings.local.terminal_shell.as_deref(),
+        Some("fish")
+    );
+    assert_eq!(
+        TerminalShell::resolve_preferred(
+            handle.snapshot().settings.local.terminal_shell.as_deref()
+        ),
+        TerminalShell::Fish
+    );
+
+    let reloaded = ConfigManager::open(dir.path())
+        .expect("reopen config manager")
+        .load_local()
+        .expect("load local.toml");
+    assert_eq!(reloaded.terminal_shell.as_deref(), Some("fish"));
+    assert_eq!(reloaded.schema_version, 1);
+
+    // Invalid shell is rejected without mutating persisted state.
+    let err = handle
+        .bus()
+        .set_terminal_shell(Some("tcsh".into()))
+        .await
+        .expect_err("invalid shell must fail");
+    assert!(matches!(err, CoreError::Config(_)));
+    assert_eq!(
+        handle.snapshot().settings.local.terminal_shell.as_deref(),
+        Some("fish")
+    );
+
+    // Verify all 6 shell formats include `no_proxy` (`localhost,127.0.0.1,::1`).
+    for shell in TerminalShell::ALL {
+        let cmd = format_terminal_proxy_command(shell, "127.0.0.1", 7897);
+        assert!(
+            cmd.contains("no_proxy") && cmd.contains(DEFAULT_NO_PROXY),
+            "{shell:?} command missing no_proxy: {cmd}"
+        );
+    }
+
+    // Clearing back to `None` restores platform default.
+    handle
+        .bus()
+        .set_terminal_shell(None)
+        .await
+        .expect("clear terminal_shell succeeds");
+    assert_eq!(handle.snapshot().settings.local.terminal_shell, None);
+
+    handle.shutdown().await.unwrap();
+}

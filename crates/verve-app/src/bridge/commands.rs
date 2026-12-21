@@ -472,6 +472,15 @@ impl CommandDispatcher {
         });
     }
 
+    /// Validates and persists the machine-local preferred terminal proxy shell
+    /// (`local.terminal_shell`) in `local.toml` (`None` resets to platform default).
+    pub fn set_terminal_shell(&self, shell: Option<String>) {
+        let bus = self.bus.clone();
+        self.spawn_unit("set_terminal_shell", async move {
+            bus.set_terminal_shell(shell).await
+        });
+    }
+
     /// Persists the optional dynamic-color seed ARGB on Tokio and awaits completion.
     pub async fn request_set_theme_seed_color(
         &self,

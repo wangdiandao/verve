@@ -348,23 +348,27 @@ fn overview_renders_rich_state_across_locales_and_breakpoints_with_lease_lifecyc
     // Verify pure helpers as part of feature integration coverage.
     assert_eq!(
         format_terminal_proxy_command(TerminalShell::PowerShell, "127.0.0.1", 7897),
-        "$env:http_proxy=\"http://127.0.0.1:7897\"; $env:https_proxy=\"http://127.0.0.1:7897\"; $env:all_proxy=\"socks5://127.0.0.1:7897\""
+        "$env:http_proxy=\"http://127.0.0.1:7897\"; $env:https_proxy=\"http://127.0.0.1:7897\"; $env:all_proxy=\"socks5://127.0.0.1:7897\"; $env:no_proxy=\"localhost,127.0.0.1,::1\""
     );
     assert_eq!(
         format_terminal_proxy_command(TerminalShell::Bash, "127.0.0.1", 7897),
-        "export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
+        "export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897 no_proxy=localhost,127.0.0.1,::1"
     );
     assert_eq!(
         format_terminal_proxy_command(TerminalShell::Zsh, "127.0.0.1", 7897),
-        "export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897"
+        "export http_proxy=http://127.0.0.1:7897 https_proxy=http://127.0.0.1:7897 all_proxy=socks5://127.0.0.1:7897 no_proxy=localhost,127.0.0.1,::1"
     );
     assert_eq!(
         format_terminal_proxy_command(TerminalShell::Fish, "127.0.0.1", 7897),
-        "set -x http_proxy http://127.0.0.1:7897; set -x https_proxy http://127.0.0.1:7897; set -x all_proxy socks5://127.0.0.1:7897"
+        "set -x http_proxy http://127.0.0.1:7897; set -x https_proxy http://127.0.0.1:7897; set -x all_proxy socks5://127.0.0.1:7897; set -x no_proxy localhost,127.0.0.1,::1"
+    );
+    assert_eq!(
+        format_terminal_proxy_command(TerminalShell::Nushell, "127.0.0.1", 7897),
+        "$env.http_proxy = \"http://127.0.0.1:7897\"; $env.https_proxy = \"http://127.0.0.1:7897\"; $env.all_proxy = \"socks5://127.0.0.1:7897\"; $env.no_proxy = \"localhost,127.0.0.1,::1\""
     );
     assert_eq!(
         format_terminal_proxy_command(TerminalShell::Cmd, "127.0.0.1", 7897),
-        "set http_proxy=http://127.0.0.1:7897 && set https_proxy=http://127.0.0.1:7897 && set all_proxy=socks5://127.0.0.1:7897"
+        "set http_proxy=http://127.0.0.1:7897 && set https_proxy=http://127.0.0.1:7897 && set all_proxy=socks5://127.0.0.1:7897 && set no_proxy=localhost,127.0.0.1,::1"
     );
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1399,6 +1403,382 @@ fn overview_exit_ip_persists_across_navigation_and_renders_stale_state(cx: &mut 
             "cached IP and stale flag must survive returning to Overview"
         );
     });
+
+    drop(shell);
+    visual_cx.update(|window, _| {
+        window.remove_window();
+    });
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}
+
+#[gpui::test]
+fn overview_quick_switch_pins_active_node_past_24_has_group_test_and_shares_terminal_shell(
+    cx: &mut TestAppContext,
+) {
+    use gpui_material::test::TestAppContextExt as _;
+    use verve_app::features::overview::{MAX_INLINE_QUICK_NODES, select_inline_quick_nodes};
+
+    let _locale_guard = LOCALE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("en-US");
+    cx.background_executor.allow_parking();
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), true);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    #[derive(Clone, Default)]
+    struct RecordingDelayKernel {
+        tested_nodes: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProxyKernel for RecordingDelayKernel {
+        fn capabilities(&self) -> KernelCapabilities {
+            OverviewTestKernel.capabilities()
+        }
+
+        async fn fetch_version(&self) -> Result<Option<String>, KernelError> {
+            OverviewTestKernel.fetch_version().await
+        }
+
+        async fn validate_config(&self, path: &Path) -> Result<(), Vec<ConfigDiagnostic>> {
+            OverviewTestKernel.validate_config(path).await
+        }
+
+        async fn reload_config(&self, path: &Path) -> Result<(), KernelError> {
+            OverviewTestKernel.reload_config(path).await
+        }
+
+        async fn fetch_proxies(&self) -> Result<ProxyTopology, KernelError> {
+            OverviewTestKernel.fetch_proxies().await
+        }
+
+        async fn select_proxy(&self, group: &str, name: &str) -> Result<(), KernelError> {
+            OverviewTestKernel.select_proxy(group, name).await
+        }
+
+        async fn test_delay(
+            &self,
+            name: &str,
+            _url: &str,
+            _timeout: Duration,
+        ) -> Result<u16, KernelError> {
+            self.tested_nodes.lock().unwrap().push(name.to_owned());
+            Ok(42)
+        }
+
+        async fn fetch_rules(&self) -> Result<RuleSnapshot, KernelError> {
+            OverviewTestKernel.fetch_rules().await
+        }
+
+        async fn update_provider(&self, kind: ProviderKind, name: &str) -> Result<(), KernelError> {
+            OverviewTestKernel.update_provider(kind, name).await
+        }
+
+        async fn close_connection(&self, id: Option<&str>) -> Result<(), KernelError> {
+            OverviewTestKernel.close_connection(id).await
+        }
+
+        async fn open_telemetry(
+            &self,
+            kind: TelemetryKind,
+        ) -> Result<TelemetryStream, KernelError> {
+            OverviewTestKernel.open_telemetry(kind).await
+        }
+    }
+
+    let cfg_mgr = ConfigManager::open(dir.path()).expect("config manager");
+    let sysproxy_backend = Arc::new(InMemorySystemProxyBackend::default());
+    let kernel = Arc::new(RecordingDelayKernel::default());
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            cfg_mgr,
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::clone(&kernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session(
+                    "gpui-test-overview-quick-switch-shell",
+                ),
+                system_proxy_backend: Some(sysproxy_backend),
+                ..Default::default()
+            },
+        )
+        .expect("spawn coordinator")
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    seed_rich_overview_snapshot(&snapshots);
+
+    // Seed a 30-node Select group where the active node is at index 27 (> 24).
+    let members: Vec<String> = (0..30).map(|i| format!("node-{i:02}")).collect();
+    snapshots.publish_proxies(|proxies| {
+        let mut nodes = BTreeMap::new();
+        for (i, name) in members.iter().enumerate() {
+            nodes.insert(
+                name.clone(),
+                ProxyNode {
+                    name: name.clone(),
+                    protocol: "vless".into(),
+                    udp: true,
+                    latest_delay_ms: Some(20 + i as u16),
+                    alive: true,
+                },
+            );
+        }
+        proxies.groups = vec![ProxyGroup {
+            name: "Proxy".into(),
+            kind: ProxyGroupKind::Select,
+            now: Some("node-27".into()),
+            fixed: None,
+            all: members.clone(),
+            hidden: false,
+            test_url: None,
+        }];
+        proxies.nodes = nodes;
+    });
+
+    let pinned = select_inline_quick_nodes(&members, Some("node-27"), MAX_INLINE_QUICK_NODES);
+    assert_eq!(pinned.len(), MAX_INLINE_QUICK_NODES);
+    assert_eq!(pinned[0], "node-27");
+    assert_eq!(pinned.iter().filter(|&&n| n == "node-27").count(), 1);
+
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let store = cx.new(|cx| {
+        UiStore::new(
+            Arc::clone(&snapshots),
+            telemetry_source,
+            rt.handle().clone(),
+            cx,
+        )
+    });
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+
+    let opts = cx.read(|cx| sized_window_options(1200.0, 1200.0, cx));
+    let store_c = store.clone();
+    let cmds_c = commands.clone();
+    let (window_handle, shell) = cx.open_material_window(opts, move |window, cx| {
+        cx.new(|cx| AppShell::new(store_c, cmds_c, window, cx))
+    });
+    let mut visual_cx = VisualTestContext::from_window(window_handle, cx);
+    visual_cx.run_until_parked();
+
+    // 1. Expand the Active Exit Node inline quick-switch collapsible and verify:
+    //    - 24 chips render (`opt-0`..`opt-23`, no `opt-24`), with `opt-0` selected (pinned `node-27`),
+    //    - `overview-outbound-test-group` and `overview-outbound-more` render in the bottom footer.
+    let collapsible_trigger_id =
+        ElementId::from((ElementId::from("overview-outbound-collapsible"), "trigger"));
+    let expand_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        gpui_base::test_support::find(window, &[], &collapsible_trigger_id)
+            .expect("collapsible trigger must render")
+            .bounds()
+    });
+    let expand_center = gpui::point(expand_bounds.left() + px(48.0), expand_bounds.center().y);
+    visual_cx.simulate_click(expand_center, Modifiers::default());
+    visual_cx.run_until_parked();
+
+    let test_group_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        let opt0 = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from((ElementId::from("overview-outbound-opt-0"), "activate")),
+        )
+        .expect("pinned active node chip opt-0 must render");
+        assert_eq!(
+            opt0.checked(),
+            Some(true),
+            "pinned active node (node-27) must be selected at opt-0"
+        );
+        let opt23 = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from((ElementId::from("overview-outbound-opt-23"), "activate")),
+        )
+        .expect("24th chip opt-23 must render");
+        assert_ne!(opt23.checked(), Some(true));
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from((ElementId::from("overview-outbound-opt-24"), "activate")),
+            )
+            .is_none(),
+            "inline quick-switch must cap at 24 chips"
+        );
+        assert!(
+            gpui_base::test_support::find(window, &[], &ElementId::from("overview-outbound-more"),)
+                .is_some(),
+            "All Proxies overflow button must render when group has >24 nodes"
+        );
+        let test_group_btn = gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("overview-outbound-test-group"),
+        )
+        .expect("Test Group button must render inside expanded quick-switch footer");
+        assert_ne!(test_group_btn.disabled(), Some(true));
+        test_group_btn.bounds()
+    });
+
+    // Clicking Test Group dispatches TestGroupDelay through the coordinator to the kernel.
+    visual_cx.simulate_click(test_group_bounds.center(), Modifiers::default());
+    visual_cx.run_until_parked();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if !kernel.tested_nodes.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "clicking overview-outbound-test-group must trigger kernel test_delay calls"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 2. Select Fish in Overview's terminal proxy split button dropdown -> persists to `local.toml`
+    //    and is immediately shared with Overview copy and Titlebar Kernel menu copy.
+    let overview_split_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("overview-terminal-proxy-split"),
+        )
+        .expect("overview terminal proxy split button must render")
+        .bounds()
+    });
+    let overview_menu_click = gpui::point(
+        overview_split_bounds.right() - px(14.0),
+        overview_split_bounds.center().y,
+    );
+    visual_cx.simulate_click(overview_menu_click, Modifiers::default());
+    visual_cx.run_until_parked();
+
+    let fish_item_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("overview-terminal-shell-fish"),
+        )
+        .expect("overview-terminal-shell-fish menu item must render")
+        .bounds()
+    });
+    visual_cx.simulate_click(fish_item_bounds.center(), Modifiers::default());
+    visual_cx.run_until_parked();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        visual_cx.run_until_parked();
+        if visual_cx
+            .read(|cx| store.read(cx).settings().local.terminal_shell.as_deref() == Some("fish"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for persisted local.terminal_shell == fish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let persisted_local = ConfigManager::open(dir.path())
+        .unwrap()
+        .load_local()
+        .unwrap();
+    assert_eq!(persisted_local.terminal_shell.as_deref(), Some("fish"));
+    assert_eq!(persisted_local.schema_version, 1);
+
+    // Clicking Titlebar Kernel menu -> Copy Terminal Proxy uses the shared Fish shell with no_proxy.
+    let kernel_split_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        gpui_base::test_support::find(window, &[], &ElementId::from("verve-kernel-split-btn"))
+            .expect("titlebar kernel split button must render")
+            .bounds()
+    });
+    let kernel_menu_click = gpui::point(
+        kernel_split_bounds.right() - px(14.0),
+        kernel_split_bounds.center().y,
+    );
+    visual_cx.simulate_click(kernel_menu_click, Modifiers::default());
+    visual_cx.run_until_parked();
+
+    let copy_item_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        gpui_base::test_support::find(window, &[], &ElementId::from("kernel-menu-copy-proxy"))
+            .expect("kernel-menu-copy-proxy menu item must render")
+            .bounds()
+    });
+    visual_cx.simulate_click(copy_item_bounds.center(), Modifiers::default());
+    visual_cx.run_until_parked();
+
+    let copied = visual_cx
+        .read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .expect("titlebar copy must write clipboard");
+    assert_eq!(
+        copied,
+        format_terminal_proxy_command(TerminalShell::Fish, "127.0.0.1", 7897)
+    );
+    assert!(copied.contains("set -x no_proxy localhost,127.0.0.1,::1"));
+
+    // Updating `local.terminal_shell` externally to Zsh syncs back into Overview's copy button.
+    rt.block_on(async {
+        handle
+            .bus()
+            .set_terminal_shell(Some("zsh".into()))
+            .await
+            .expect("set terminal_shell zsh");
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        visual_cx.run_until_parked();
+        if visual_cx
+            .read(|cx| store.read(cx).settings().local.terminal_shell.as_deref() == Some("zsh"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for UiStore local.terminal_shell == zsh"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let overview_copy_bounds = visual_cx.update(|window, cx| {
+        let _ = window.draw(cx);
+        gpui_base::test_support::find(
+            window,
+            &[],
+            &ElementId::from("overview-terminal-proxy-split"),
+        )
+        .expect("overview terminal proxy split button must render")
+        .bounds()
+    });
+    let overview_copy_click = gpui::point(
+        overview_copy_bounds.left() + px(24.0),
+        overview_copy_bounds.center().y,
+    );
+    visual_cx.simulate_click(overview_copy_click, Modifiers::default());
+    visual_cx.run_until_parked();
+    let overview_copied = visual_cx
+        .read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .expect("overview copy must write clipboard");
+    assert_eq!(
+        overview_copied,
+        format_terminal_proxy_command(TerminalShell::Zsh, "127.0.0.1", 7897)
+    );
+    assert!(overview_copied.contains("no_proxy=localhost,127.0.0.1,::1"));
 
     drop(shell);
     visual_cx.update(|window, _| {

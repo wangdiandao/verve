@@ -247,6 +247,7 @@ overview:
     open_profiles: "打开配置"
   outbound:
     all_proxies: "全部代理"
+    test_group: "测速本组"
     selector_label: "出口节点"
     probe_tooltip: "测速 %{node}"
     direct_mode: "直连模式"

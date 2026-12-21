@@ -247,6 +247,7 @@ overview:
     open_profiles: "Open Profiles"
   outbound:
     all_proxies: "All Proxies"
+    test_group: "Test Group"
     selector_label: "Outbound Node"
     probe_tooltip: "Test latency for %{node}"
     direct_mode: "Direct mode"

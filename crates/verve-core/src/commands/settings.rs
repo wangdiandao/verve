@@ -33,6 +33,15 @@ pub enum SettingsCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Validates and persists the machine-local preferred terminal proxy shell (`local.terminal_shell`)
+    /// in `local.toml` (`None` resets to the platform default).
+    SetTerminalShell {
+        /// Optional canonical shell identifier (`"powershell"`, `"bash"`, `"zsh"`, `"fish"`,
+        /// `"nushell"`, or `"cmd"`).
+        shell: Option<String>,
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Validates and persists UI `locale` (`"zh-CN"` or `"en-US"`) in `settings.toml`.
     SetLocale {
         /// Target locale tag string.
@@ -150,6 +159,17 @@ impl CommandBus {
         self.call(|reply| {
             AppCommand::Settings(SettingsCommand::SetUiDensity {
                 density: density.into(),
+                reply: Some(reply),
+            })
+        })
+        .await
+    }
+
+    /// Validates and persists `local.terminal_shell` (`None` restores the platform default).
+    pub async fn set_terminal_shell(&self, shell: Option<String>) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Settings(SettingsCommand::SetTerminalShell {
+                shell,
                 reply: Some(reply),
             })
         })

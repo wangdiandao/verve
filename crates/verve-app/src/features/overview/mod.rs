@@ -35,12 +35,13 @@ use verve_ui_kit::{
 };
 
 pub use crate::bridge::terminal_proxy::{
-    LOOPBACK_PROXY_HOST, TerminalShell, detect_primary_lan_ipv4, format_terminal_proxy_command,
-    resolve_terminal_proxy_host, select_primary_lan_ipv4,
+    DEFAULT_NO_PROXY, LOOPBACK_PROXY_HOST, TerminalShell, detect_primary_lan_ipv4,
+    format_terminal_proxy_command, resolve_terminal_proxy_host, select_primary_lan_ipv4,
 };
 pub use crate::features::profile_metrics::{
     ProfileExpiryStatus, QuotaSummary, compute_quota_summary, resolve_profile_expiry,
 };
+pub use containment::{MAX_INLINE_QUICK_NODES, select_inline_quick_nodes};
 
 use crate::bridge::proxy_groups::{GlobalModeSafetyIssue, global_mode_safety_issue};
 use crate::bridge::{CommandDispatcher, DomainChanged, UiStore, UiTelemetryLease};
@@ -305,6 +306,7 @@ pub struct OverviewView {
     pub(super) chart_window: ChartWindow,
     normalized_chart_cache: Option<(Revision, ChartWindow, Arc<NormalizedTrafficSeries>)>,
     pub(super) terminal_shell: TerminalShell,
+    last_synced_terminal_shell: Option<String>,
     pub(super) terminal_use_lan: bool,
     pub(super) detected_lan_ip: Option<String>,
     pub(super) outbound_expanded: bool,
@@ -338,20 +340,34 @@ impl OverviewView {
         shell: ShellHandle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (traffic_lease, memory_lease, exit_ip_state, exit_ip_loading, exit_ip_error) = {
+        let (
+            traffic_lease,
+            memory_lease,
+            exit_ip_state,
+            exit_ip_loading,
+            exit_ip_error,
+            persisted_terminal_shell,
+        ) = {
             let store_ref = store.read(cx);
             let runtime = store_ref.runtime();
+            let settings = store_ref.settings();
             (
                 store_ref.acquire_telemetry(TelemetryKind::Traffic),
                 store_ref.acquire_telemetry(TelemetryKind::Memory),
                 runtime.exit_ip.clone(),
                 runtime.exit_ip_loading,
                 localize_runtime_exit_ip_error(runtime.exit_ip_error.as_deref()),
+                settings.local.terminal_shell.clone(),
             )
         };
+        let initial_terminal_shell =
+            TerminalShell::resolve_preferred(persisted_terminal_shell.as_deref());
         let store_sub = cx.subscribe(&store, |this, _, ev: &DomainChanged, cx| {
             if ev.0 == DomainKind::Runtime {
                 this.sync_exit_ip_from_runtime(cx);
+            }
+            if ev.0 == DomainKind::Settings {
+                this.sync_terminal_shell_from_settings(cx);
             }
             if matches!(
                 ev.0,
@@ -371,7 +387,8 @@ impl OverviewView {
             shell,
             chart_window: ChartWindow::OneMinute,
             normalized_chart_cache: None,
-            terminal_shell: TerminalShell::default_for_platform(),
+            terminal_shell: initial_terminal_shell,
+            last_synced_terminal_shell: persisted_terminal_shell,
             terminal_use_lan: false,
             detected_lan_ip: detect_primary_lan_ipv4(),
             outbound_expanded: false,
@@ -389,6 +406,14 @@ impl OverviewView {
             _traffic_lease: traffic_lease,
             _memory_lease: memory_lease,
             _store_sub: store_sub,
+        }
+    }
+
+    fn sync_terminal_shell_from_settings(&mut self, cx: &gpui::App) {
+        let configured = self.store.read(cx).settings().local.terminal_shell.clone();
+        if configured != self.last_synced_terminal_shell {
+            self.last_synced_terminal_shell = configured.clone();
+            self.terminal_shell = TerminalShell::resolve_preferred(configured.as_deref());
         }
     }
 
@@ -870,10 +895,14 @@ impl OverviewView {
         self.terminal_shell
     }
 
-    /// Switches the selected terminal shell and notifies GPUI to re-render.
+    /// Switches the selected terminal shell, persists it to `local.toml` (`terminal_shell`) so
+    /// Overview, Titlebar, Command Palette, and System Tray share the preference, and notifies
+    /// GPUI to re-render.
     pub fn set_terminal_shell(&mut self, shell: TerminalShell, cx: &mut Context<Self>) {
-        if self.terminal_shell != shell {
+        let canonical = Some(shell.id_str().to_owned());
+        if self.terminal_shell != shell || self.last_synced_terminal_shell != canonical {
             self.terminal_shell = shell;
+            self.commands.set_terminal_shell(canonical);
             cx.notify();
         }
     }

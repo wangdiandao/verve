@@ -319,6 +319,7 @@ fn syncable_and_local_configs_round_trip() {
         window_width: Some(1280),
         window_height: Some(800),
         ui_density: "compact".into(),
+        terminal_shell: Some("zsh".into()),
     };
 
     let local_encoded = local
@@ -473,6 +474,63 @@ fn ui_density_normalization_and_validation() {
         LocalMachineConfig::from_toml_str("ui_density = \"huge\"\n"),
         Err(ConfigError::InvalidField {
             field: "ui_density",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn terminal_shell_normalizes_validates_and_round_trips_in_v1_local_toml() {
+    assert_eq!(verve_config::CURRENT_LOCAL_SCHEMA_VERSION, 1);
+
+    for (raw, expected) in [
+        ("powershell", "powershell"),
+        (" PowerShell ", "powershell"),
+        ("pwsh", "powershell"),
+        ("BASH", "bash"),
+        ("zsh", "zsh"),
+        (" Fish ", "fish"),
+        ("Nushell", "nushell"),
+        ("CMD", "cmd"),
+    ] {
+        assert_eq!(
+            verve_config::normalize_terminal_shell(raw).unwrap(),
+            expected
+        );
+    }
+
+    for invalid in ["", "   ", "tcsh", "sh", "ksh"] {
+        assert!(matches!(
+            verve_config::normalize_terminal_shell(invalid),
+            Err(ConfigError::InvalidField {
+                field: "terminal_shell",
+                ..
+            })
+        ));
+    }
+
+    // Legacy v1 local.toml without `terminal_shell` defaults to `None`.
+    let default_cfg = LocalMachineConfig::from_toml_str("schema_version = 1\n").unwrap();
+    assert_eq!(default_cfg.terminal_shell, None);
+    assert_eq!(default_cfg.schema_version, 1);
+
+    // Whitespace-only value normalizes to `None`.
+    let blank_cfg = LocalMachineConfig::from_toml_str("terminal_shell = \"   \"\n").unwrap();
+    assert_eq!(blank_cfg.terminal_shell, None);
+
+    // Valid shell canonicalizes and round-trips at schema_version = 1.
+    let parsed = LocalMachineConfig::from_toml_str("terminal_shell = \" FISH \"\n").unwrap();
+    assert_eq!(parsed.terminal_shell.as_deref(), Some("fish"));
+    let toml_out = parsed.to_toml_string().unwrap();
+    let reparsed = LocalMachineConfig::from_toml_str(&toml_out).unwrap();
+    assert_eq!(reparsed.terminal_shell.as_deref(), Some("fish"));
+    assert_eq!(reparsed.schema_version, 1);
+
+    // Invalid shell returns InvalidField.
+    assert!(matches!(
+        LocalMachineConfig::from_toml_str("terminal_shell = \"tcsh\"\n"),
+        Err(ConfigError::InvalidField {
+            field: "terminal_shell",
             ..
         })
     ));

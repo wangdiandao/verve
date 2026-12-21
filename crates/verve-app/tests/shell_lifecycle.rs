@@ -1025,7 +1025,18 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
         |_| !err_rx.is_empty(),
     );
 
-    // 3b. More > Copy Terminal Proxy Command writes the platform shell command to the clipboard.
+    // 3b. Copy Terminal Proxy Command respects persisted `local.terminal_shell` and includes `no_proxy`.
+    handle.snapshots().publish_settings(|s| {
+        s.local.terminal_shell = Some("fish".into());
+    });
+    wait_until(
+        cx,
+        Duration::from_secs(2),
+        "tray sees persisted terminal_shell = fish",
+        |cx| {
+            cx.read(|cx| store.read(cx).settings().local.terminal_shell.as_deref() == Some("fish"))
+        },
+    );
     backend_handle
         .lock()
         .unwrap()
@@ -1034,11 +1045,14 @@ fn rich_tray_syncs_profiles_outbound_submenus_and_handles_actions(cx: &mut TestA
     wait_until(
         cx,
         Duration::from_secs(2),
-        "terminal proxy command copied",
+        "terminal proxy command copied with fish no_proxy",
         |cx| {
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
-                .is_some_and(|text| text.contains("127.0.0.1:"))
+                .is_some_and(|text| {
+                    text.contains("set -x http_proxy http://127.0.0.1:")
+                        && text.contains("set -x no_proxy localhost,127.0.0.1,::1")
+                })
         },
     );
 
