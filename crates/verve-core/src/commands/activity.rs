@@ -34,6 +34,11 @@ pub enum ActivityCommand {
         /// Optional reply channel receiving completion status.
         reply: Option<oneshot::Sender<Result<(), CoreError>>>,
     },
+    /// Resets the session-scoped per-process and per-domain connection traffic aggregator.
+    ResetConnectionStats {
+        /// Optional reply channel receiving completion status.
+        reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    },
     /// Atomically exports sanitized entries from the in-memory `ActivitySlice::logs` buffer
     /// as plain text to `output_path`, optionally filtered by minimum severity level and query.
     ExportLogsText {
@@ -83,6 +88,14 @@ impl CommandBus {
     pub async fn clear_closed_connections(&self) -> Result<(), CoreError> {
         self.call(|reply| {
             AppCommand::Activity(ActivityCommand::ClearClosedConnections { reply: Some(reply) })
+        })
+        .await
+    }
+
+    /// Resets session-scoped per-process and per-domain connection traffic statistics.
+    pub async fn reset_connection_stats(&self) -> Result<(), CoreError> {
+        self.call(|reply| {
+            AppCommand::Activity(ActivityCommand::ResetConnectionStats { reply: Some(reply) })
         })
         .await
     }

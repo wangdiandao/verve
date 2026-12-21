@@ -17,7 +17,7 @@ use gpui::{
 use gpui_material::{Button, ControlSize, Scrollbar, TextFieldEvent, TextFieldState};
 use gpui_material_symbols::Symbol;
 use verve_core::kernel::ConnectionInfo;
-use verve_core::{ClosedConnectionInfo, Revision};
+use verve_core::{ClosedConnectionInfo, ConnectionStatsSnapshot, Revision, TrafficBucket};
 use verve_ui_kit::{
     DockDivider, EmptyCanvas, FloatingActionDock, ModeButtonGroup, ModeOption, ThemeTokens,
     TonalPill, TonalPillTone, ToolbarScrollState, mono_font_family, write_bytes,
@@ -37,17 +37,22 @@ pub(crate) use detail_sheet::open_connection_detail_sheet;
 pub(crate) use model::current_unix_ms;
 pub use model::{
     ConnectionSortColumn, ConnectionsViewMode, ProtocolFilter, QuickRuleCandidate, SortDirection,
-    build_quick_rule_candidates, extract_domain_suffix, filter_and_sort_connections,
-    rule_type_needs_no_resolve,
+    StatsSortColumn, build_quick_rule_candidates, build_quick_rule_candidates_from_bucket,
+    build_quick_rule_candidates_from_domain_bucket,
+    build_quick_rule_candidates_from_process_bucket, extract_domain_suffix,
+    filter_and_sort_connections, rule_type_needs_no_resolve,
 };
 pub use quick_rule_sheet::QuickRuleSheet;
-pub(crate) use quick_rule_sheet::open_quick_rule_sheet;
+pub(crate) use quick_rule_sheet::{open_quick_rule_sheet, open_quick_rule_sheet_from_candidates};
 
 use model::{
-    PreparedConnectionQuery, compare_active_connections, compare_closed_connections,
-    connection_matches_prepared,
+    PreparedConnectionQuery, bucket_matches_prepared, compare_active_connections,
+    compare_closed_connections, compare_traffic_buckets, connection_matches_prepared,
 };
-use row::{ConnectionRowSource, render_connection_row, render_table_header};
+use row::{
+    ConnectionRowSource, render_connection_row, render_stats_row, render_stats_table_header,
+    render_table_header,
+};
 
 const SECONDARY_COLS_MIN_WIDTH_PX: f32 = 960.0;
 
@@ -76,6 +81,24 @@ struct ConnectionsFilterCache {
     metrics: ConnectionsMetricsSummary,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatsCacheKey {
+    view_mode: ConnectionsViewMode,
+    source_rev: Revision,
+    paused: bool,
+    query: String,
+    unknown_label: String,
+    sort_column: StatsSortColumn,
+    sort_direction: SortDirection,
+}
+
+struct StatsFilterCache {
+    key: StatsCacheKey,
+    filtered_indices: Arc<Vec<usize>>,
+    metrics: ConnectionsMetricsSummary,
+    max_total_bytes: u64,
+}
+
 /// Scoped UI state owned by [`ActivityView`] for the Connections tab.
 pub(crate) struct ConnectionsTabState {
     search_state: Option<Entity<TextFieldState>>,
@@ -86,10 +109,15 @@ pub(crate) struct ConnectionsTabState {
     protocol_filter: ProtocolFilter,
     sort_column: ConnectionSortColumn,
     sort_direction: SortDirection,
+    stats_sort_column: StatsSortColumn,
+    stats_sort_direction: SortDirection,
     paused_snapshot: Option<Arc<Vec<ConnectionInfo>>>,
+    paused_stats: Option<Arc<ConnectionStatsSnapshot>>,
     pause_generation: Revision,
     cache: Option<ConnectionsFilterCache>,
     cache_rebuilds: usize,
+    stats_cache: Option<StatsFilterCache>,
+    stats_cache_rebuilds: usize,
     list_scroll: UniformListScrollHandle,
     dock_scroll_state: Entity<ToolbarScrollState>,
 }
@@ -105,10 +133,15 @@ impl ConnectionsTabState {
             protocol_filter: ProtocolFilter::All,
             sort_column: ConnectionSortColumn::Rate,
             sort_direction: SortDirection::Descending,
+            stats_sort_column: StatsSortColumn::Total,
+            stats_sort_direction: SortDirection::Descending,
             paused_snapshot: None,
+            paused_stats: None,
             pause_generation: 0,
             cache: None,
             cache_rebuilds: 0,
+            stats_cache: None,
+            stats_cache_rebuilds: 0,
             list_scroll: UniformListScrollHandle::new(),
             dock_scroll_state: cx.new(|_| ToolbarScrollState::new()),
         }
@@ -157,12 +190,20 @@ impl ConnectionsTabState {
         (self.sort_column, self.sort_direction)
     }
 
+    pub(crate) fn stats_sort(&self) -> (StatsSortColumn, SortDirection) {
+        (self.stats_sort_column, self.stats_sort_direction)
+    }
+
     pub(crate) fn is_paused(&self) -> bool {
         self.paused_snapshot.is_some()
     }
 
     pub(crate) fn cache_rebuilds(&self) -> usize {
         self.cache_rebuilds
+    }
+
+    pub(crate) fn stats_cache_rebuilds(&self) -> usize {
+        self.stats_cache_rebuilds
     }
 
     pub(crate) fn set_protocol_filter(&mut self, filter: ProtocolFilter) {
@@ -178,13 +219,166 @@ impl ConnectionsTabState {
         }
     }
 
-    pub(crate) fn toggle_pause(&mut self, live_connections: Arc<Vec<ConnectionInfo>>) {
+    pub(crate) fn toggle_stats_sort(&mut self, column: StatsSortColumn) {
+        if self.stats_sort_column == column {
+            self.stats_sort_direction = self.stats_sort_direction.toggled();
+        } else {
+            self.stats_sort_column = column;
+            self.stats_sort_direction = column.default_direction();
+        }
+    }
+
+    pub(crate) fn toggle_pause(
+        &mut self,
+        live_connections: Arc<Vec<ConnectionInfo>>,
+        live_stats: Arc<ConnectionStatsSnapshot>,
+    ) {
         self.pause_generation = self.pause_generation.saturating_add(1);
         if self.paused_snapshot.is_some() {
             self.paused_snapshot = None;
+            self.paused_stats = None;
         } else {
             self.paused_snapshot = Some(live_connections);
+            self.paused_stats = Some(live_stats);
         }
+    }
+
+    pub(crate) fn clear_paused_stats(&mut self) {
+        if self.paused_stats.is_some() {
+            self.pause_generation = self.pause_generation.saturating_add(1);
+            self.paused_stats = Some(Arc::new(ConnectionStatsSnapshot::default()));
+        }
+    }
+
+    pub(crate) fn stats_source(
+        &self,
+        live_stats: &Arc<ConnectionStatsSnapshot>,
+    ) -> Arc<ConnectionStatsSnapshot> {
+        self.paused_stats
+            .as_ref()
+            .map_or_else(|| Arc::clone(live_stats), Arc::clone)
+    }
+
+    pub(crate) fn visible_stats_buckets(
+        &self,
+        live_stats: &Arc<ConnectionStatsSnapshot>,
+        unknown_label: &str,
+    ) -> Vec<TrafficBucket> {
+        let source = self.stats_source(live_stats);
+        let slice = match self.view_mode {
+            ConnectionsViewMode::ByProcess => source.by_process.as_slice(),
+            ConnectionsViewMode::ByDomain => source.by_domain.as_slice(),
+            ConnectionsViewMode::Active | ConnectionsViewMode::Closed => return Vec::new(),
+        };
+        let prepared = PreparedConnectionQuery::new(&self.search_query);
+        let mut filtered: Vec<TrafficBucket> = slice
+            .iter()
+            .filter(|bucket| bucket_matches_prepared(bucket, unknown_label, &prepared))
+            .cloned()
+            .collect();
+        filtered.sort_by(|a, b| {
+            compare_traffic_buckets(
+                a,
+                b,
+                unknown_label,
+                self.stats_sort_column,
+                self.stats_sort_direction,
+            )
+        });
+        filtered
+    }
+
+    /// Returns cached `(filtered_indices, metrics, max_total_bytes)` for aggregated By Process /
+    /// By Domain traffic buckets, rebuilding only when inputs change.
+    pub(crate) fn cached_stats_indices(
+        &mut self,
+        view_mode: ConnectionsViewMode,
+        source: &[TrafficBucket],
+        stats_rev: Revision,
+        unknown_label: &str,
+    ) -> (Arc<Vec<usize>>, ConnectionsMetricsSummary, u64) {
+        let paused = self.paused_stats.is_some();
+        let source_rev = if paused {
+            self.pause_generation
+        } else {
+            stats_rev
+        };
+        let trimmed = self.search_query.trim();
+        if let Some(cache) = &self.stats_cache
+            && cache.key.view_mode == view_mode
+            && cache.key.source_rev == source_rev
+            && cache.key.paused == paused
+            && cache.key.query == trimmed
+            && cache.key.unknown_label == unknown_label
+            && cache.key.sort_column == self.stats_sort_column
+            && cache.key.sort_direction == self.stats_sort_direction
+        {
+            return (
+                Arc::clone(&cache.filtered_indices),
+                cache.metrics,
+                cache.max_total_bytes,
+            );
+        }
+
+        let prepared = PreparedConnectionQuery::new(trimmed);
+        let mut indices = Vec::with_capacity(source.len());
+        let mut metrics = ConnectionsMetricsSummary::default();
+        let mut max_total_bytes = 0_u64;
+        for (idx, bucket) in source.iter().enumerate() {
+            if bucket_matches_prepared(bucket, unknown_label, &prepared) {
+                metrics.total_down_bps = metrics.total_down_bps.saturating_add(bucket.download_bps);
+                metrics.total_up_bps = metrics.total_up_bps.saturating_add(bucket.upload_bps);
+                metrics.total_down_bytes = metrics
+                    .total_down_bytes
+                    .saturating_add(bucket.download_bytes);
+                metrics.total_up_bytes = metrics.total_up_bytes.saturating_add(bucket.upload_bytes);
+                max_total_bytes = max_total_bytes.max(bucket.total_bytes());
+                indices.push(idx);
+            }
+        }
+        let sort_col = self.stats_sort_column;
+        let sort_dir = self.stats_sort_direction;
+        indices.sort_by(|&a, &b| {
+            compare_traffic_buckets(&source[a], &source[b], unknown_label, sort_col, sort_dir)
+        });
+
+        let indices = Arc::new(indices);
+        self.stats_cache = Some(StatsFilterCache {
+            key: StatsCacheKey {
+                view_mode,
+                source_rev,
+                paused,
+                query: trimmed.to_owned(),
+                unknown_label: unknown_label.to_owned(),
+                sort_column: self.stats_sort_column,
+                sort_direction: self.stats_sort_direction,
+            },
+            filtered_indices: Arc::clone(&indices),
+            metrics,
+            max_total_bytes,
+        });
+        self.stats_cache_rebuilds = self.stats_cache_rebuilds.saturating_add(1);
+        (indices, metrics, max_total_bytes)
+    }
+
+    pub(crate) fn has_matching_active_connection(
+        live_connections: &[ConnectionInfo],
+        query: &str,
+    ) -> bool {
+        let prepared = PreparedConnectionQuery::new(query);
+        live_connections
+            .iter()
+            .any(|conn| connection_matches_prepared(conn, ProtocolFilter::All, &prepared))
+    }
+
+    pub(crate) fn has_matching_closed_connection(
+        closed_connections: &VecDeque<ClosedConnectionInfo>,
+        query: &str,
+    ) -> bool {
+        let prepared = PreparedConnectionQuery::new(query);
+        closed_connections
+            .iter()
+            .any(|entry| connection_matches_prepared(&entry.info, ProtocolFilter::All, &prepared))
     }
 
     pub(crate) fn active_source(
@@ -447,48 +641,90 @@ pub(crate) fn render_connections_tab(
     let view_mode = view.connections_state.view_mode();
     let is_paused = view.connections_state.is_paused();
     let protocol_filter = view.connections_state.protocol_filter();
-    let has_filters =
-        !view.connections_state.query().trim().is_empty() || protocol_filter != ProtocolFilter::All;
+    let has_filters = !view.connections_state.query().trim().is_empty()
+        || (!view_mode.is_stats() && protocol_filter != ProtocolFilter::All);
     let (sort_col, sort_dir) = view.connections_state.sort();
+    let (stats_sort_col, stats_sort_dir) = view.connections_state.stats_sort();
     let now_unix_ms = current_unix_ms();
+    let unknown_process_label: SharedString = rust_i18n::t!("activity.connections.unknown_process")
+        .into_owned()
+        .into();
 
-    let (row_source, filtered_indices, total_count, metrics) = match view_mode {
-        ConnectionsViewMode::Active => {
-            let source = view.connections_state.active_source(&activity.connections);
-            let total = source.len();
-            let (indices, summary) = view
-                .connections_state
-                .cached_active_indices(&source, activity.connections_rev);
-            (
-                ConnectionRowSource::Active {
-                    source,
-                    now_unix_ms,
-                },
-                indices,
-                total,
-                summary,
-            )
-        }
-        ConnectionsViewMode::Closed => {
-            let source = Arc::clone(&activity.closed_connections);
-            let total = source.len();
-            let (indices, summary) = view
-                .connections_state
-                .cached_closed_indices(&source, activity.closed_connections_rev);
-            (
-                ConnectionRowSource::Closed { source },
-                indices,
-                total,
-                summary,
-            )
-        }
-    };
+    let (conn_row_source, stats_buckets, stats_max_bytes, filtered_indices, total_count, metrics) =
+        match view_mode {
+            ConnectionsViewMode::Active => {
+                let source = view.connections_state.active_source(&activity.connections);
+                let total = source.len();
+                let (indices, summary) = view
+                    .connections_state
+                    .cached_active_indices(&source, activity.connections_rev);
+                (
+                    Some(ConnectionRowSource::Active {
+                        source,
+                        now_unix_ms,
+                    }),
+                    None,
+                    0,
+                    indices,
+                    total,
+                    summary,
+                )
+            }
+            ConnectionsViewMode::ByProcess | ConnectionsViewMode::ByDomain => {
+                let stats_source = view
+                    .connections_state
+                    .stats_source(&activity.connection_stats);
+                let slice = match view_mode {
+                    ConnectionsViewMode::ByProcess => stats_source.by_process.as_slice(),
+                    ConnectionsViewMode::ByDomain => stats_source.by_domain.as_slice(),
+                    _ => &[],
+                };
+                let total = slice.len();
+                let (indices, summary, max_bytes) = view.connections_state.cached_stats_indices(
+                    view_mode,
+                    slice,
+                    activity.connection_stats_rev,
+                    unknown_process_label.as_ref(),
+                );
+                (None, Some(stats_source), max_bytes, indices, total, summary)
+            }
+            ConnectionsViewMode::Closed => {
+                let source = Arc::clone(&activity.closed_connections);
+                let total = source.len();
+                let (indices, summary) = view
+                    .connections_state
+                    .cached_closed_indices(&source, activity.closed_connections_rev);
+                (
+                    Some(ConnectionRowSource::Closed { source }),
+                    None,
+                    0,
+                    indices,
+                    total,
+                    summary,
+                )
+            }
+        };
     let visible_count = filtered_indices.len();
 
     let search_open = view.connections_state.is_search_open();
 
     // 1. Inline editorial metrics strip (count, throughput/totals, and compact view/protocol filters)
-    let count_text = if visible_count == total_count {
+    let count_text = if view_mode.is_stats() {
+        if visible_count == total_count {
+            rust_i18n::t!(
+                "activity.connections.stats_summary_total",
+                count = total_count
+            )
+            .into_owned()
+        } else {
+            rust_i18n::t!(
+                "activity.connections.stats_summary_filtered",
+                visible = visible_count,
+                total = total_count
+            )
+            .into_owned()
+        }
+    } else if visible_count == total_count {
         rust_i18n::t!("activity.connections.summary_total", count = total_count).into_owned()
     } else {
         rust_i18n::t!(
@@ -508,10 +744,13 @@ pub(crate) fn render_connections_tab(
         .child(
             TonalPill::new(count_text)
                 .tone(TonalPillTone::Neutral)
-                .leading_dot(view_mode == ConnectionsViewMode::Active && !is_paused),
+                .leading_dot(
+                    (view_mode == ConnectionsViewMode::Active || view_mode.is_stats())
+                        && !is_paused,
+                ),
         );
 
-    if view_mode == ConnectionsViewMode::Active && is_paused {
+    if (view_mode == ConnectionsViewMode::Active || view_mode.is_stats()) && is_paused {
         left_pills = left_pills.child(
             TonalPill::new(rust_i18n::t!("activity.paused_badge").into_owned())
                 .tone(TonalPillTone::Warning)
@@ -519,7 +758,7 @@ pub(crate) fn render_connections_tab(
         );
     }
 
-    if view_mode == ConnectionsViewMode::Active {
+    if view_mode == ConnectionsViewMode::Active || view_mode.is_stats() {
         let mut down_rate = String::with_capacity(18);
         down_rate.push_str("↓ ");
         write_throughput_bps(&mut down_rate, metrics.total_down_bps);
@@ -541,32 +780,34 @@ pub(crate) fn render_connections_tab(
     }
 
     let proto_view = cx.weak_entity();
-    let protocol_group = ModeButtonGroup::new(
-        "activity-connections-protocol",
-        rust_i18n::t!("activity.connections.protocol_label").into_owned(),
-        [
-            ModeOption::new(
-                "all",
-                rust_i18n::t!("activity.connections.protocol_all").into_owned(),
-            ),
-            ModeOption::new(
-                "tcp",
-                rust_i18n::t!("activity.connections.protocol_tcp").into_owned(),
-            ),
-            ModeOption::new(
-                "udp",
-                rust_i18n::t!("activity.connections.protocol_udp").into_owned(),
-            ),
-        ],
-    )
-    .size(ControlSize::ExtraSmall)
-    .track(false)
-    .selected(protocol_filter.id_str())
-    .on_change(move |selected, _, cx| {
-        let next = ProtocolFilter::from_id_str(selected.as_ref());
-        let _ = proto_view.update(cx, |this, cx| {
-            this.set_protocol_filter(next, cx);
-        });
+    let protocol_group = (!view_mode.is_stats()).then(|| {
+        ModeButtonGroup::new(
+            "activity-connections-protocol",
+            rust_i18n::t!("activity.connections.protocol_label").into_owned(),
+            [
+                ModeOption::new(
+                    "all",
+                    rust_i18n::t!("activity.connections.protocol_all").into_owned(),
+                ),
+                ModeOption::new(
+                    "tcp",
+                    rust_i18n::t!("activity.connections.protocol_tcp").into_owned(),
+                ),
+                ModeOption::new(
+                    "udp",
+                    rust_i18n::t!("activity.connections.protocol_udp").into_owned(),
+                ),
+            ],
+        )
+        .size(ControlSize::ExtraSmall)
+        .track(false)
+        .selected(protocol_filter.id_str())
+        .on_change(move |selected, _, cx| {
+            let next = ProtocolFilter::from_id_str(selected.as_ref());
+            let _ = proto_view.update(cx, |this, cx| {
+                this.set_protocol_filter(next, cx);
+            });
+        })
     });
 
     let mode_view = cx.weak_entity();
@@ -577,6 +818,14 @@ pub(crate) fn render_connections_tab(
             ModeOption::new(
                 "active",
                 rust_i18n::t!("activity.connections.mode_active").into_owned(),
+            ),
+            ModeOption::new(
+                "process",
+                rust_i18n::t!("activity.connections.mode_by_process").into_owned(),
+            ),
+            ModeOption::new(
+                "domain",
+                rust_i18n::t!("activity.connections.mode_by_domain").into_owned(),
             ),
             ModeOption::new(
                 "closed",
@@ -595,14 +844,16 @@ pub(crate) fn render_connections_tab(
         });
     });
 
-    let right_filters = div()
+    let mut right_filters = div()
         .flex()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(8.0))
-        .child(protocol_group)
-        .child(mode_group);
+        .gap(px(8.0));
+    if let Some(proto) = protocol_group {
+        right_filters = right_filters.child(proto);
+    }
+    right_filters = right_filters.child(mode_group);
 
     let metrics_strip = div()
         .flex_none()
@@ -637,18 +888,32 @@ pub(crate) fn render_connections_tab(
         .child(collapsible_search);
 
     // 2. Borderless 24px tonal data surface (surface_container_lowest, zero 1px gray box grids)
-    let header_row = render_table_header(
-        view_mode,
-        sort_col,
-        sort_dir,
-        show_secondary_cols,
-        tokens,
-        cx.weak_entity(),
-    );
+    let header_row = if view_mode.is_stats() {
+        render_stats_table_header(
+            view_mode,
+            stats_sort_col,
+            stats_sort_dir,
+            show_secondary_cols,
+            tokens,
+            cx.weak_entity(),
+        )
+    } else {
+        render_table_header(
+            view_mode,
+            sort_col,
+            sort_dir,
+            show_secondary_cols,
+            tokens,
+            cx.weak_entity(),
+        )
+    };
 
     let empty_title = match view_mode {
         ConnectionsViewMode::Active => {
             rust_i18n::t!("activity.connections.empty_title").into_owned()
+        }
+        ConnectionsViewMode::ByProcess | ConnectionsViewMode::ByDomain => {
+            rust_i18n::t!("activity.connections.stats_empty_title").into_owned()
         }
         ConnectionsViewMode::Closed => {
             rust_i18n::t!("activity.connections.closed_empty_title").into_owned()
@@ -694,7 +959,68 @@ pub(crate) fn render_connections_tab(
             .justify_center()
             .child(empty)
             .into_any_element()
+    } else if let Some(stats_source) = stats_buckets {
+        let indices = Arc::clone(&filtered_indices);
+        let row_tokens = *tokens;
+        let row_mono = mono_font;
+        let row_store = view.store.clone();
+        let row_commands = view.commands.clone();
+        let row_shell = view.shell.clone();
+        let row_view = cx.weak_entity();
+        let row_unknown = unknown_process_label;
+        let drill_tooltip: SharedString = rust_i18n::t!("activity.connections.drill_down_tooltip")
+            .into_owned()
+            .into();
+        let quick_rule_tooltip: SharedString =
+            rust_i18n::t!("activity.connections.quick_rule_tooltip")
+                .into_owned()
+                .into();
+        let list_id = match view_mode {
+            ConnectionsViewMode::ByProcess => "activity-stats-process-list",
+            _ => "activity-stats-domain-list",
+        };
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .py(px(6.0))
+            .child(
+                uniform_list(list_id, indices.len(), move |range, _window, _cx| {
+                    range
+                        .map(|ix| {
+                            let src_idx = indices[ix];
+                            render_stats_row(
+                                ix,
+                                src_idx,
+                                &stats_source,
+                                stats_max_bytes,
+                                view_mode,
+                                show_secondary_cols,
+                                &row_tokens,
+                                &row_mono,
+                                &row_unknown,
+                                &row_view,
+                                &row_store,
+                                &row_commands,
+                                &row_shell,
+                                &drill_tooltip,
+                                &quick_rule_tooltip,
+                            )
+                        })
+                        .collect::<Vec<AnyElement>>()
+                })
+                .track_scroll(&view.connections_state.list_scroll)
+                .size_full(),
+            )
+            .child(Scrollbar::vertical(
+                "activity-connections-scrollbar",
+                &view.connections_state.list_scroll,
+            ))
+            .into_any_element()
     } else {
+        let row_source = conn_row_source.expect("Active/Closed modes always supply row_source");
         let indices = Arc::clone(&filtered_indices);
         let row_tokens = *tokens;
         let row_mono = mono_font;
@@ -711,6 +1037,7 @@ pub(crate) fn render_connections_tab(
         let list_id = match view_mode {
             ConnectionsViewMode::Active => "activity-connections-list",
             ConnectionsViewMode::Closed => "activity-closed-connections-list",
+            ConnectionsViewMode::ByProcess | ConnectionsViewMode::ByDomain => "activity-stats-list",
         };
 
         div()
@@ -850,6 +1177,50 @@ pub(crate) fn render_connections_tab(
             );
 
             dock = dock.child(pause_btn).child(close_all_btn);
+        }
+        ConnectionsViewMode::ByProcess | ConnectionsViewMode::ByDomain => {
+            let pause_view = cx.weak_entity();
+            let pause_btn = render_dock_icon_button(
+                "activity-connections-pause",
+                "activity-connections-pause-tip",
+                if is_paused {
+                    rust_i18n::t!("activity.resume").into_owned()
+                } else {
+                    rust_i18n::t!("activity.pause").into_owned()
+                },
+                if is_paused {
+                    Symbol::PLAY_ARROW
+                } else {
+                    Symbol::PAUSE
+                },
+                is_paused,
+                false,
+                false,
+                move |_, cx| {
+                    let _ = pause_view.update(cx, |this, cx| {
+                        this.toggle_connections_pause(cx);
+                    });
+                },
+            );
+
+            let reset_view = cx.weak_entity();
+            let stats_empty = activity.connection_stats.is_empty();
+            let reset_btn = render_dock_icon_button(
+                "activity-connections-reset-stats",
+                "activity-connections-reset-stats-tip",
+                rust_i18n::t!("activity.connections.reset_stats").into_owned(),
+                Symbol::DELETE_SWEEP,
+                false,
+                true,
+                stats_empty && total_count == 0,
+                move |_, cx| {
+                    let _ = reset_view.update(cx, |this, cx| {
+                        this.reset_connection_stats(cx);
+                    });
+                },
+            );
+
+            dock = dock.child(pause_btn).child(reset_btn);
         }
         ConnectionsViewMode::Closed => {
             let clear_cmd = view.commands.clone();

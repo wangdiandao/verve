@@ -1351,6 +1351,14 @@ impl CommandDispatcher {
         });
     }
 
+    /// Resets session-scoped per-process and per-domain connection traffic statistics.
+    pub fn reset_connection_stats(&self) {
+        let bus = self.bus.clone();
+        self.spawn_unit("reset_connection_stats", async move {
+            bus.reset_connection_stats().await
+        });
+    }
+
     /// Atomically exports in-memory kernel logs as plain text (`[HH:MM:SS.mmm] [LEVEL] payload`).
     pub async fn export_logs_text(
         &self,
