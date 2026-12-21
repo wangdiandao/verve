@@ -529,10 +529,63 @@ pub(crate) fn read_sanitized_latest_crash_log(
     Some((file_name, sanitize_log_text(&raw, &secrets)))
 }
 
-/// Formats log entries as `[HH:MM:SS.mmm] [LEVEL] payload` lines.
-pub fn format_logs_text(logs: &VecDeque<LogEntry>) -> String {
+/// Returns the monotonic severity rank of a [`LogLevel`] for `>=` threshold comparisons.
+#[must_use]
+pub const fn log_level_rank(level: LogLevel) -> u8 {
+    match level {
+        LogLevel::Debug => 0,
+        LogLevel::Info => 1,
+        LogLevel::Warning => 2,
+        LogLevel::Error => 3,
+        LogLevel::Silent => 4,
+    }
+}
+
+/// Returns `true` when `entry` satisfies optional minimum severity threshold (`>= min_level`)
+/// and optional case-insensitive substring `query` against `entry.payload`.
+#[must_use]
+pub fn log_entry_matches_filter(
+    entry: &LogEntry,
+    min_level: Option<LogLevel>,
+    query: Option<&str>,
+) -> bool {
+    if let Some(min) = min_level
+        && log_level_rank(entry.level) < log_level_rank(min)
+    {
+        return false;
+    }
+    let Some(needle) = query.map(str::trim).filter(|q| !q.is_empty()) else {
+        return true;
+    };
+    if needle.is_ascii() {
+        let needle_bytes = needle.as_bytes();
+        entry
+            .payload
+            .as_bytes()
+            .windows(needle_bytes.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_bytes))
+    } else {
+        entry
+            .payload
+            .to_lowercase()
+            .contains(&needle.to_lowercase())
+    }
+}
+
+/// Formats log entries matching optional `min_level` (`>=`) and substring `query` as
+/// `[HH:MM:SS.mmm] [LEVEL] payload` lines, returning `(formatted_text, matched_line_count)`.
+#[must_use]
+pub fn format_filtered_logs_text(
+    logs: &VecDeque<LogEntry>,
+    min_level: Option<LogLevel>,
+    query: Option<&str>,
+) -> (String, usize) {
     let mut out = String::new();
+    let mut count = 0usize;
     for entry in logs {
+        if !log_entry_matches_filter(entry, min_level, query) {
+            continue;
+        }
         let time = format_utc_hms_millis(entry.timestamp_unix_ms);
         let level = match entry.level {
             LogLevel::Debug => "DEBUG",
@@ -548,21 +601,29 @@ pub fn format_logs_text(logs: &VecDeque<LogEntry>) -> String {
         out.push_str("] ");
         out.push_str(&entry.payload);
         out.push('\n');
+        count += 1;
     }
-    out
+    (out, count)
 }
 
-/// Atomically exports sanitized formatted log lines to `output_path` and returns the number of
-/// lines written.
-pub(crate) fn write_logs_text_file(
+/// Formats log entries as `[HH:MM:SS.mmm] [LEVEL] payload` lines.
+pub fn format_logs_text(logs: &VecDeque<LogEntry>) -> String {
+    format_filtered_logs_text(logs, None, None).0
+}
+
+/// Atomically exports sanitized formatted log lines matching optional `min_level` and `query`
+/// to `output_path` and returns the number of lines written.
+pub(crate) fn write_logs_text_file_filtered(
     logs: &VecDeque<LogEntry>,
+    min_level: Option<LogLevel>,
+    query: Option<&str>,
     output_path: &Path,
     literal_secrets: &[String],
 ) -> Result<usize, CoreError> {
-    let text = format_logs_text(logs);
+    let (text, count) = format_filtered_logs_text(logs, min_level, query);
     let sanitized = sanitize_log_text(&text, literal_secrets);
     atomic_write_str(output_path, &sanitized)?;
-    Ok(logs.len())
+    Ok(count)
 }
 
 /// Scrubs credentials, bearer tokens, sensitive key/value pairs (including space-separated
@@ -1401,5 +1462,57 @@ proxies:
         assert_eq!(portable_json["update"]["latest_version"], "0.8.0");
         assert_eq!(portable_json["update"]["has_update"], true);
         assert!(portable_json["update"]["last_error"].is_null());
+    }
+
+    #[test]
+    fn write_logs_text_file_filtered_applies_threshold_query_and_sanitization() {
+        let mut logs = VecDeque::new();
+        logs.push_back(LogEntry {
+            level: LogLevel::Debug,
+            payload: "debug github handshake".into(),
+            timestamp_unix_ms: 1_000,
+        });
+        logs.push_back(LogEntry {
+            level: LogLevel::Info,
+            payload: "info github Bearer SecretToken99".into(),
+            timestamp_unix_ms: 2_000,
+        });
+        logs.push_back(LogEntry {
+            level: LogLevel::Warning,
+            payload: "warn example timeout".into(),
+            timestamp_unix_ms: 3_000,
+        });
+        logs.push_back(LogEntry {
+            level: LogLevel::Warning,
+            payload: "warn github Bearer SecretToken99".into(),
+            timestamp_unix_ms: 4_000,
+        });
+        logs.push_back(LogEntry {
+            level: LogLevel::Error,
+            payload: "error GITHUB dial failed for SecretLiteral42".into(),
+            timestamp_unix_ms: 5_000,
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filtered.txt");
+        let count = write_logs_text_file_filtered(
+            &logs,
+            Some(LogLevel::Warning),
+            Some("github"),
+            &path,
+            &["SecretLiteral42".into()],
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(body.lines().count(), 2);
+        assert!(body.contains("[WARN] warn github Bearer <REDACTED>"));
+        assert!(body.contains("[ERROR] error GITHUB dial failed for <REDACTED>"));
+        assert!(!body.contains("SecretToken99"));
+        assert!(!body.contains("SecretLiteral42"));
+        assert!(!body.contains("debug github"));
+        assert!(!body.contains("info github"));
+        assert!(!body.contains("warn example"));
     }
 }

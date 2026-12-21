@@ -203,12 +203,12 @@ crates/verve-app/src/
    - `telemetry: Arc<TelemetrySlice>`（实时上下行速率、历史环形缓冲、内存占用）
    - `proxies: Arc<ProxiesSlice>`（代理组、节点延迟、Proxy Providers）
    - `profiles: Arc<ProfilesSlice>`（配置列表、更新状态、全局覆写元信息）
-   - `activity: Arc<ActivitySlice>`（连接视图切片、规则列表、Rule Providers、日志环形缓冲）
+   - `activity: Arc<ActivitySlice>`（连接视图切片、规则列表、Rule Providers 及其单条/批量更新进度、日志环形缓冲）
    - `settings: Arc<SettingsSlice>`（`SyncableConfig` + `LocalMachineConfig` 投影）
 
    高频遥测（每秒推送的 `telemetry` / `activity`）**仅刷新订阅了对应切片的视图 Entity**，不会引发 `proxies`、`profiles` 或 `settings` 的无效重绘。
 
-2. **局部状态私有化**：输入框（`TextFieldState`）、下拉框、搜索过滤词、展开折叠状态、代码编辑器实例、局部草稿全部归属对应 `Feature` 自己的 GPUI `Entity`，页面切换销毁或重建时自动清理。
+2. **局部状态私有化**：输入框（`TextFieldState`）、下拉框、搜索过滤词、展开折叠状态、代码编辑器实例、局部草稿全部归属对应 `Feature` 自己的 GPUI `Entity`，页面切换销毁或重建时自动清理。若某个功能页需要在导航切走再返回时保留轻量筛选偏好（如活动页规则与日志筛选条件），仅允许在该 feature 模块内部注册私有纯数据 GPUI `Global`——禁止在 shell 层建立共享 `UiSessionState`，且严禁持有任何 `Entity` 或 `TelemetryLease`，确保离开页面后遥测租约照常归零。
 3. **交互宿主化（消灭全局 `ActiveModal`）**：`Shell` 仅提供 `SideSheetHost`（详情查看、表单配置、代码编辑）与 `ConfirmDialogHost`（破坏性操作二次确认）。各功能模块通过 `ShellHandle::open_sheet(...)` 提交自包含视图 Entity，增删子面板无需改动全局枚举。
 4. **按需遥测租约（RAII `TelemetryLease`）**：页面挂载时申请通道租约，离开页面或关闭主窗口时 `Entity` 销毁、`TelemetryLease` 自动 `Drop`，引用计数归零后后台立即断开对应 WebSocket 流。
 

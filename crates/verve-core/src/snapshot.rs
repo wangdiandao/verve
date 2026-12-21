@@ -1076,6 +1076,28 @@ pub struct ProfilesSlice {
     pub ignored_changes: Vec<IgnoredFieldChange>,
 }
 
+/// Per-provider refresh state published in [`ActivitySlice::rule_provider_updates`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RuleProviderUpdateState {
+    /// A refresh request for this rule provider is currently in flight.
+    Updating,
+    /// The most recent refresh attempt for this rule provider failed.
+    Failed {
+        /// Human-readable error detail for tooltip inspection.
+        message: String,
+    },
+}
+
+/// Aggregate progress of an in-flight `UpdateAllProviders(ProviderKind::Rule)` batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuleProviderBatchProgress {
+    /// Number of rule providers finished (succeeded or failed) in the active batch.
+    pub completed: usize,
+    /// Total number of rule providers scheduled in the active batch.
+    pub total: usize,
+}
+
 /// Active connections, closed connection history, routing rules, rule providers,
 /// and bounded log buffer slice.
 ///
@@ -1110,6 +1132,12 @@ pub struct ActivitySlice {
     /// Registered external rule providers.
     #[serde(with = "serde_arc")]
     pub rule_providers: Arc<Vec<RuleProviderInfo>>,
+    /// In-memory per-provider refresh state (`Updating` / `Failed`) keyed by provider name.
+    #[serde(default)]
+    pub rule_provider_updates: BTreeMap<String, RuleProviderUpdateState>,
+    /// In-memory progress of an active bulk rule-provider update batch, if any.
+    #[serde(default)]
+    pub rule_provider_batch: Option<RuleProviderBatchProgress>,
     /// Bounded ring buffer of recent kernel log entries ordered oldest-to-newest.
     #[serde(with = "serde_arc")]
     pub logs: Arc<VecDeque<LogEntry>>,

@@ -10,7 +10,7 @@ use verve_config::{
     ConfigError, KV_META_WEBDAV_FINGERPRINT, KV_META_WEBDAV_LAST_SYNC, StateStore, SyncableConfig,
     WebDavConfig,
 };
-use verve_kernel::{KernelSupervisor, ProxyKernel, ProxyMode, RuleSnapshot};
+use verve_kernel::{KernelSupervisor, LogLevel, ProxyKernel, ProxyMode, RuleSnapshot};
 use verve_sync::{
     BackupMeta, DynBackupBackend, KEEP_AUTO_SNAPSHOTS, LocalSafetySnapshot, WebDavBackend,
     WebDavDirectBypass, WebDavEndpoint, create_encrypted_archive_with_fingerprint,
@@ -31,7 +31,7 @@ use crate::coordinator::{
 use crate::diagnostics::{
     DiagnosticBuildInput, DiagnosticPreview, build_diagnostic_preview,
     collect_known_secrets_for_export, install_mode_label, read_sanitized_latest_crash_log,
-    write_diagnostic_bundle_zip, write_logs_text_file,
+    write_diagnostic_bundle_zip, write_logs_text_file_filtered,
 };
 use crate::direct_bypass::{DirectDnsLookup, discover_direct_bypass_async, make_kernel_dns_lookup};
 use crate::error::CoreError;
@@ -246,8 +246,15 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 self.handle_clear_closed_connections();
                 send_reply("clear_closed_connections", reply, Ok(()));
             }
-            ActivityCommand::ExportLogsText { output_path, reply } => {
-                let res = self.handle_export_logs_text(output_path).await;
+            ActivityCommand::ExportLogsText {
+                output_path,
+                min_level,
+                query,
+                reply,
+            } => {
+                let res = self
+                    .handle_export_logs_text(output_path, min_level, query)
+                    .await;
                 send_reply("export_logs_text", reply, res);
             }
             ActivityCommand::LookupExitIp { reply } => {
@@ -484,6 +491,8 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     pub(super) async fn handle_export_logs_text(
         &mut self,
         output_path: PathBuf,
+        min_level: Option<LogLevel>,
+        query: Option<String>,
     ) -> Result<usize, CoreError> {
         let logs = Arc::clone(&self.snapshots.snapshot().activity.logs);
         let syncable = self.syncable.clone();
@@ -491,7 +500,13 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         let runtime_dir = self.config_manager.runtime_dir();
         tokio::task::spawn_blocking(move || {
             let secrets = collect_known_secrets_for_export(&syncable, &local, &runtime_dir);
-            write_logs_text_file(&logs, &output_path, &secrets)
+            write_logs_text_file_filtered(
+                &logs,
+                min_level,
+                query.as_deref(),
+                &output_path,
+                &secrets,
+            )
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)?

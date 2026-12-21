@@ -25,7 +25,7 @@ pub use client_import::{
 pub use commands::{
     ActivityCommand, AppCommand, AppDirectories, BatchDelayResults, BatchRefreshResult, CommandBus,
     KernelCommand, MaintenanceCommand, OverrideCompileReport, OverrideTarget, ProfileCommand,
-    ProxyCommand, ServiceControlAction, SettingsCommand,
+    ProviderBatchUpdateReport, ProxyCommand, ServiceControlAction, SettingsCommand,
 };
 pub use coordinator::{
     AppCoordinator, BootServiceScmProbe, CoordinatorConfig, CoordinatorHandle,
@@ -33,7 +33,8 @@ pub use coordinator::{
 };
 pub use diagnostics::{
     ConnectionQualityCheck, ConnectionQualityCheckId, ConnectionQualitySeverity, DiagnosticPreview,
-    evaluate_connection_quality_checks, format_logs_text, sanitize_log_text,
+    evaluate_connection_quality_checks, format_filtered_logs_text, format_logs_text,
+    log_entry_matches_filter, log_level_rank, sanitize_log_text,
 };
 pub use dynamic_kernel::DynamicMihomoKernel;
 pub use error::{CoreError, TUN_UNAVAILABLE_PREFIX, TunUnavailableReason};
@@ -56,9 +57,9 @@ pub use service_ipc::{
 pub use snapshot::{
     ActivitySlice, AppSnapshot, DomainDirtyEvent, DomainKind, ExitIpState, KernelExitKind,
     KernelRecoveryState, KernelTransitionState, ProfileRefreshFailure, ProfilesSlice, ProxiesSlice,
-    RecoveryAction, Revision, RuntimeFault, RuntimeFaultCode, RuntimeSlice, ServiceBusyAction,
-    ServiceDriftReason, ServiceStatus, SettingsSlice, SnapshotStore, TelemetrySlice,
-    WebDavSyncOutcome, WebDavSyncStatus,
+    RecoveryAction, Revision, RuleProviderBatchProgress, RuleProviderUpdateState, RuntimeFault,
+    RuntimeFaultCode, RuntimeSlice, ServiceBusyAction, ServiceDriftReason, ServiceStatus,
+    SettingsSlice, SnapshotStore, TelemetrySlice, WebDavSyncOutcome, WebDavSyncStatus,
 };
 pub use subscription::{
     DEFAULT_SUBSCRIPTION_USER_AGENT, DeepLinkImportRequest, DirectBypass, DirectDnsLookup,

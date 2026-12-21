@@ -1029,7 +1029,29 @@ fn activity_closed_connections_logs_export_and_10k_row_cache_hits(cx: &mut TestA
     );
     let exported = std::fs::read_to_string(&export_path).expect("read exported logs");
     assert!(exported.contains("[ERROR] kernel event #0"));
-    assert!(exported.contains("[INFO] kernel event #1"));
+    assert!(
+        !exported.contains("[INFO] kernel event #1"),
+        "WYSIWYG export under LogLevelFilter::Error must exclude lower-severity INFO lines"
+    );
+
+    let all_export_path = dir.path().join("exported-logs-all.txt");
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_log_level_filter(LogLevelFilter::All, cx);
+            v.export_logs_text_to(all_export_path.clone(), window, cx);
+        });
+    })
+    .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "unfiltered exported logs file exists",
+        |_| all_export_path.exists(),
+    );
+    let exported_all =
+        std::fs::read_to_string(&all_export_path).expect("read unfiltered exported logs");
+    assert!(exported_all.contains("[ERROR] kernel event #0"));
+    assert!(exported_all.contains("[INFO] kernel event #1"));
 
     rt.block_on(async { handle.shutdown().await.unwrap() });
 }
