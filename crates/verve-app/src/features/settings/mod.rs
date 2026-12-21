@@ -10,6 +10,7 @@ mod general;
 mod kernel;
 mod maintenance;
 mod network;
+mod safety_snapshots_sheet;
 mod validators;
 mod webdav_sheet;
 
@@ -40,6 +41,7 @@ pub use dns_query_sheet::{DNS_RECORD_TYPES, DnsQuerySheet};
 pub use dns_sheet::{ActiveRuntimePreviewSheet, DnsYamlEditorSheet};
 pub use general::format_recorded_hotkey;
 pub use maintenance::{LocalBackupSheet, WebDavConfigSheet};
+pub use safety_snapshots_sheet::LocalSafetySnapshotsSheet;
 pub use validators::{
     AppDirKind, MIN_TUN_MTU, NARROW_VIEWPORT_BREAKPOINT_PX, SettingsCategory, SettingsFormSnapshot,
     WebDavTestState, format_hosts_entries, format_list_entries, generate_controller_secret,

@@ -12,10 +12,12 @@ use verve_config::{
 };
 use verve_kernel::{KernelSupervisor, ProxyKernel, ProxyMode, RuleSnapshot};
 use verve_sync::{
-    BackupMeta, DynBackupBackend, KEEP_AUTO_SNAPSHOTS, WebDavBackend, WebDavDirectBypass,
-    WebDavEndpoint, create_encrypted_archive_with_fingerprint, export_encrypted_archive_to_file,
-    restore_encrypted_archive, restore_encrypted_archive_from_file, select_auto_snapshots_to_prune,
-    syncable_fingerprint,
+    BackupMeta, DynBackupBackend, KEEP_AUTO_SNAPSHOTS, LocalSafetySnapshot, WebDavBackend,
+    WebDavDirectBypass, WebDavEndpoint, create_encrypted_archive_with_fingerprint,
+    export_encrypted_archive_to_file, list_local_safety_snapshots,
+    restore_encrypted_archive_from_file_with_safety_snapshot,
+    restore_encrypted_archive_with_safety_snapshot, restore_local_safety_snapshot,
+    select_auto_snapshots_to_prune, syncable_fingerprint,
 };
 use verve_sys::{is_process_elevated, trim_process_working_set};
 
@@ -353,6 +355,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
             } => {
                 let res = self.handle_restore_local_backup(src_path, passphrase).await;
                 send_reply("restore_local_backup", reply, res);
+            }
+            MaintenanceCommand::ListLocalSafetySnapshots { reply } => {
+                let res = self.handle_list_local_safety_snapshots().await;
+                send_reply("list_local_safety_snapshots", reply, res);
+            }
+            MaintenanceCommand::RestoreLocalSafetySnapshot { id, reply } => {
+                let res = self.handle_restore_local_safety_snapshot(id).await;
+                send_reply("restore_local_safety_snapshot", reply, res);
             }
             MaintenanceCommand::UpdateWebDavSettings { webdav, reply } => {
                 let res = self.handle_update_webdav_settings(webdav);
@@ -1190,11 +1200,51 @@ impl<K: ProxyKernel> AppCoordinator<K> {
         passphrase: String,
     ) -> Result<(), CoreError> {
         let manager = self.config_manager.clone();
-        let restored = tokio::task::spawn_blocking(move || {
-            restore_encrypted_archive_from_file(&manager, &passphrase, &src_path)
+        let (restored, safety) = tokio::task::spawn_blocking(move || {
+            restore_encrypted_archive_from_file_with_safety_snapshot(
+                &manager,
+                &passphrase,
+                &src_path,
+            )
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)??;
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.latest_undo_restore_snapshot = Some(safety);
+        });
+        self.apply_restored_syncable(restored).await
+    }
+
+    pub(super) async fn handle_list_local_safety_snapshots(
+        &mut self,
+    ) -> Result<Vec<LocalSafetySnapshot>, CoreError> {
+        let manager = self.config_manager.clone();
+        tokio::task::spawn_blocking(move || list_local_safety_snapshots(&manager))
+            .await
+            .map_err(|_| CoreError::ChannelClosed)?
+            .map_err(CoreError::from)
+    }
+
+    pub(super) async fn handle_restore_local_safety_snapshot(
+        &mut self,
+        id: String,
+    ) -> Result<(), CoreError> {
+        let manager = self.config_manager.clone();
+        let id_for_restore = id.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            restore_local_safety_snapshot(&manager, &id_for_restore)
+        })
+        .await
+        .map_err(|_| CoreError::ChannelClosed)??;
+        self.snapshots.publish_runtime(|runtime| {
+            if runtime
+                .latest_undo_restore_snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.id == id)
+            {
+                runtime.latest_undo_restore_snapshot = None;
+            }
+        });
         self.apply_restored_syncable(restored).await
     }
 
@@ -1614,11 +1664,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
     ) -> Result<(), CoreError> {
         let archive = pulled?;
         let manager = self.config_manager.clone();
-        let restored = tokio::task::spawn_blocking(move || {
-            restore_encrypted_archive(&manager, &archive, &passphrase)
+        let (restored, safety) = tokio::task::spawn_blocking(move || {
+            restore_encrypted_archive_with_safety_snapshot(&manager, &archive, &passphrase)
         })
         .await
         .map_err(|_| CoreError::ChannelClosed)??;
+        self.snapshots.publish_runtime(|runtime| {
+            runtime.latest_undo_restore_snapshot = Some(safety);
+        });
         self.apply_restored_syncable(restored).await
     }
 

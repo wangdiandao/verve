@@ -26,6 +26,7 @@ use verve_ui_kit::{
 };
 
 use super::diagnostics_sheet::DiagnosticPreviewSheet;
+use super::safety_snapshots_sheet::LocalSafetySnapshotsSheet;
 use super::validators::{
     AppDirKind, WebDavTestState, open_path_or_url_in_os, parse_optional_interval_mins,
     reset_number_input, reset_single_input, sync_number_input, sync_single_input,
@@ -182,6 +183,7 @@ pub(super) struct MaintenanceSectionState {
     pub(super) local_backup_passphrase_error: Option<String>,
     pub(super) local_backup_path_error: Option<String>,
     pub(super) local_backup_busy: bool,
+    pub(super) safety_snapshot_restoring: bool,
     pub(super) webdav_url_error: Option<String>,
     pub(super) webdav_interval_error: Option<String>,
     pub(super) webdav_saving: bool,
@@ -473,9 +475,10 @@ impl LocalBackupSheet {
 impl Render for LocalBackupSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = theme_tokens(cx);
-        let (pass_ent, path_ent, pass_err, path_err, busy) =
+        let (pass_ent, path_ent, pass_err, path_err, busy, undo_snap, undo_busy) =
             self.settings_view.update(cx, |v, cx| {
                 let settings = v.store.read(cx).settings().clone();
+                let runtime = v.store.read(cx).runtime().clone();
                 let inputs = v.maintenance.ensure_inputs(&settings, window, cx);
                 (
                     inputs.local_backup_passphrase.clone(),
@@ -483,6 +486,8 @@ impl Render for LocalBackupSheet {
                     v.maintenance.local_backup_passphrase_error.clone(),
                     v.maintenance.local_backup_path_error.clone(),
                     v.maintenance.local_backup_busy,
+                    runtime.latest_undo_restore_snapshot.clone(),
+                    v.maintenance.safety_snapshot_restoring,
                 )
             });
 
@@ -564,13 +569,46 @@ impl Render for LocalBackupSheet {
 
         let form_group = SegmentedGroup::new().row(pass_row).row(path_row);
 
+        let mut body = SheetBody::new();
+        if let Some(snap) = undo_snap {
+            let undo_view = self.settings_view.clone();
+            let snap_id = snap.id.clone();
+            let undo_btn = Button::tonal(
+                "settings-local-backup-undo-restore",
+                rust_i18n::t!("settings.maintenance.safety_snapshots.undo_btn").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .leading_icon(symbol_icon(Symbol::UNDO))
+            .loading(undo_busy)
+            .on_activate(move |window, cx| {
+                undo_view.update(cx, |this, cx| {
+                    this.execute_undo_last_restore(snap_id.clone(), window, cx);
+                });
+            });
+            let time_str = format_unix_datetime(snap.created_at_unix_secs as i64);
+            body = body.child(
+                tonal_banner(
+                    "settings-local-backup-undo-banner",
+                    rust_i18n::t!(
+                        "settings.maintenance.safety_snapshots.undo_ready_banner",
+                        time = time_str.as_str()
+                    )
+                    .into_owned(),
+                    SemanticTone::Info,
+                )
+                .icon(symbol_icon(Symbol::HISTORY))
+                .actions_content(undo_btn),
+            );
+        }
+        body = body.child(form_group);
+
         div()
             .id("settings-local-backup-sheet")
             .w_full()
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(SheetBody::new().child(form_group))
+            .child(body)
             .child(SheetFooter::new().child(restore_btn).child(export_btn))
     }
 }
@@ -1456,6 +1494,64 @@ impl SettingsView {
         self.shell.open_sheet(spec, window, cx);
     }
 
+    /// Opens the scoped 480px [`LocalSafetySnapshotsSheet`] side sheet listing automatic
+    /// `pre-restore-*` and `import-*` safety snapshots.
+    pub fn open_safety_snapshots_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self.commands.clone();
+        let shell = self.shell.clone();
+        let sheet = cx.new(|cx| LocalSafetySnapshotsSheet::new(commands, shell, window, cx));
+        let spec = SideSheetSpec::new(
+            rust_i18n::t!("settings.maintenance.safety_snapshots.sheet_title").into_owned(),
+            sheet.into(),
+        )
+        .width(px(480.0));
+        self.shell.open_sheet(spec, window, cx);
+    }
+
+    /// Executes one-click Undo Restore for the latest `pre-restore-*` local safety snapshot.
+    pub fn execute_undo_last_restore(
+        &mut self,
+        snapshot_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.maintenance.safety_snapshot_restoring {
+            return;
+        }
+        self.maintenance.safety_snapshot_restoring = true;
+        cx.notify();
+
+        let commands = self.commands.clone();
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let res = commands
+                    .request_restore_local_safety_snapshot(snapshot_id)
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.maintenance.safety_snapshot_restoring = false;
+                        match res {
+                            Ok(()) => {
+                                this.sync_appearance_from_store(window, cx);
+                                this.commands.notify_info(
+                                    rust_i18n::t!(
+                                        "settings.maintenance.safety_snapshots.undo_done_toast"
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(err) => {
+                                this.commands.notify_core_error(&err);
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
     /// Persists automatic log retention days and runs immediate expired log cleanup.
     pub fn apply_log_retention_days(
         &mut self,
@@ -1921,7 +2017,65 @@ impl SettingsView {
         // 3. Multi-client migration row
         let import_row = self.render_client_import_item(&tokens, cx);
 
-        // 4. Reset default settings row
+        // 4. Local safety snapshots & one-click Undo Restore row
+        let undo_snapshot = runtime.latest_undo_restore_snapshot.clone();
+        let undo_pill = undo_snapshot.as_ref().map(|snap| {
+            div()
+                .id("settings-undo-restore-pill")
+                .child(
+                    TonalPill::new(format_unix_datetime(snap.created_at_unix_secs as i64))
+                        .tone(TonalPillTone::Secondary)
+                        .leading_dot(true),
+                )
+                .into_any_element()
+        });
+
+        let mut safety_actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        if let Some(snap) = undo_snapshot {
+            let undo_view = cx.weak_entity();
+            let snap_id = snap.id;
+            let undo_btn = Button::tonal(
+                "settings-undo-restore-btn",
+                rust_i18n::t!("settings.maintenance.safety_snapshots.undo_btn").into_owned(),
+            )
+            .size(ControlSize::Small)
+            .leading_icon(symbol_icon(Symbol::UNDO))
+            .loading(self.maintenance.safety_snapshot_restoring)
+            .on_activate(move |window, cx| {
+                let _ = undo_view.update(cx, |this, cx| {
+                    this.execute_undo_last_restore(snap_id.clone(), window, cx);
+                });
+            });
+            safety_actions = safety_actions.child(undo_btn);
+        }
+        let browse_snaps_view = cx.weak_entity();
+        let browse_snaps_btn = Button::text(
+            "settings-safety-snapshots-open-sheet",
+            rust_i18n::t!("settings.maintenance.safety_snapshots.browse_btn").into_owned(),
+        )
+        .size(ControlSize::Small)
+        .leading_icon(symbol_icon(Symbol::HISTORY))
+        .on_activate(move |window, cx| {
+            let _ = browse_snaps_view.update(cx, |this, cx| {
+                this.open_safety_snapshots_sheet(window, cx);
+            });
+        });
+        safety_actions = safety_actions.child(browse_snaps_btn);
+
+        let safety_snapshots_row = setting_action_item(
+            "settings-safety-snapshots-row",
+            rust_i18n::t!("settings.maintenance.safety_snapshots.title").into_owned(),
+            undo_pill,
+            safety_actions,
+            &tokens,
+        );
+
+        // 5. Reset default settings row
         let reset_view = cx.weak_entity();
         let reset_btn = Button::tonal(
             "settings-reset-defaults",
@@ -1948,6 +2102,7 @@ impl SettingsView {
             .item(local_row)
             .item(webdav_row)
             .item(import_row)
+            .item(safety_snapshots_row)
             .item(reset_row);
 
         editorial_list_section(

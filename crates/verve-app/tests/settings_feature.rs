@@ -3496,3 +3496,232 @@ fn settings_hotkeys_surface_startup_errors_in_app_conflicts_and_f24_plus_parity(
         handle.shutdown().await.unwrap();
     });
 }
+
+#[gpui::test]
+fn maintenance_restore_undo_snapshot_one_click_and_safety_snapshots_sheet(cx: &mut TestAppContext) {
+    use verve_core::sync::{
+        ArchiveKdfParams, LocalSafetySnapshotKind, create_encrypted_archive_with_params,
+    };
+
+    let _locale_guard = LOCALE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    verve_app::i18n::apply_locale("zh-CN");
+    cx.background_executor.allow_parking();
+
+    cx.update(|cx| {
+        let light = build_material_theme(AppearanceMode::Light, Some(DEFAULT_SEED_ARGB), false);
+        init_ui_kit(light, cx);
+        cx.set_reduce_motion(true);
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+
+    // Seed original user state (port 17777).
+    {
+        let mgr = ConfigManager::open(data_dir.path()).unwrap();
+        let orig = verve_core::config::SyncableConfig {
+            mixed_port: 17777,
+            ..Default::default()
+        };
+        mgr.save_syncable(&orig).unwrap();
+    }
+
+    // Create a local encrypted backup containing port 18888.
+    let backup_path = backup_dir.path().join("restore-source.verve-backup");
+    {
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = ConfigManager::open(src_dir.path()).unwrap();
+        let cfg = verve_core::config::SyncableConfig {
+            mixed_port: 18888,
+            ..Default::default()
+        };
+        src.save_syncable(&cfg).unwrap();
+        let (bytes, _) = create_encrypted_archive_with_params(
+            &src,
+            "pass-undo",
+            ArchiveKdfParams::fast_for_tests(),
+        )
+        .unwrap();
+        std::fs::write(&backup_path, bytes).unwrap();
+    }
+
+    let mut handle = rt.block_on(async {
+        AppCoordinator::spawn(
+            ConfigManager::open(data_dir.path()).unwrap(),
+            CompilerPipeline::default(),
+            KernelSupervisor::Direct(DirectProcessSupervisor::new()),
+            Arc::new(NoopKernel),
+            CoordinatorConfig {
+                control_endpoint: ControlEndpoint::default_for_session("settings-undo-restore"),
+                system_proxy_backend: Some(Arc::new(InMemorySystemProxyBackend::default())),
+                auto_launch_backend: Some(Arc::new(InMemoryAutoLaunchBackend::default())),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    });
+
+    let snapshots = Arc::clone(handle.snapshots());
+    let telemetry_source: Arc<dyn TelemetrySource> = Arc::new(handle.telemetry().clone());
+    let commands = CommandDispatcher::new(handle.bus().clone(), rt.handle().clone());
+    let store = cx.update(|cx| {
+        cx.new(|cx| UiStore::new(snapshots, telemetry_source, rt.handle().clone(), cx))
+    });
+
+    let (window, host) = {
+        use gpui_material::test::TestAppContextExt as _;
+        let store_c = store.clone();
+        let cmds_c = commands.clone();
+        let opts = cx.update(|cx| window_options_with_size(1100.0, 1080.0, cx));
+        cx.open_material_window(opts, move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(store_c.clone(), cmds_c.clone(), window, cx));
+            let handle: ShellHandle = shell.read(cx).shell_handle().clone();
+            let sheet_host = shell.read(cx).sheet_host().clone();
+            let confirm_host = shell.read(cx).confirm_host().clone();
+            let modal_host = shell.read(cx).modal_host().clone();
+            let settings =
+                cx.new(|cx| SettingsView::new(store_c.clone(), cmds_c.clone(), handle, cx));
+            cx.new(|_| SettingsTestHost {
+                settings,
+                sheet_host,
+                confirm_host,
+                modal_host,
+            })
+        })
+    };
+
+    let settings_view = cx.read(|cx| host.read(cx).settings.clone());
+
+    // Initially, Maintenance renders the Local Safety Snapshots row without an Undo Restore button.
+    cx.update_window(window, |_, window, cx| {
+        settings_view.update(cx, |v, cx| {
+            v.select_category(SettingsCategory::Maintenance, cx)
+        });
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-safety-snapshots-row"),
+            )
+            .is_some(),
+            "Local Safety Snapshots row must render in Maintenance"
+        );
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-undo-restore-btn"),
+            )
+            .is_none(),
+            "Undo Restore button must not render before any restore"
+        );
+    })
+    .unwrap();
+
+    // Restore the local encrypted backup -> mixed_port becomes 18888 and pre-restore snapshot projects.
+    rt.block_on(async {
+        handle
+            .bus()
+            .restore_local_backup(&backup_path, "pass-undo")
+            .await
+            .expect("restore backup");
+    });
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "latest_undo_restore_snapshot projected after local restore",
+        |cx| {
+            cx.read(|cx| {
+                let s = store.read(cx);
+                s.settings().syncable.mixed_port == 18888
+                    && s.runtime()
+                        .latest_undo_restore_snapshot
+                        .as_ref()
+                        .is_some_and(|snap| snap.kind == LocalSafetySnapshotKind::PreRestore)
+            })
+        },
+    );
+
+    // Clicking the one-click Undo Restore button reverts mixed_port back to 17777 and clears the button.
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-undo-restore-btn"),
+            )
+            .is_some(),
+            "Undo Restore button must appear after restore"
+        );
+        click_observed_element(window, "settings-undo-restore-btn", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "Undo Restore reverts mixed_port to 17777 and clears latest_undo_restore_snapshot",
+        |cx| {
+            cx.read(|cx| {
+                let s = store.read(cx);
+                s.settings().syncable.mixed_port == 17777
+                    && s.runtime().latest_undo_restore_snapshot.is_none()
+            })
+        },
+    );
+
+    // Open Local Safety Snapshots SideSheet in en-US and verify the pre-restore snapshot renders.
+    verve_app::i18n::apply_locale("en-US");
+    cx.update_window(window, |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            gpui_base::test_support::find(
+                window,
+                &[],
+                &ElementId::from("settings-undo-restore-btn"),
+            )
+            .is_none(),
+            "Undo Restore button must clear once undone"
+        );
+        click_observed_element(window, "settings-safety-snapshots-open-sheet", cx);
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        Duration::from_secs(3),
+        "LocalSafetySnapshotsSheet loads snapshot row",
+        |cx| {
+            cx.update_window(window, |_, window, cx| {
+                let _ = window.draw(cx);
+                gpui_base::test_support::find(
+                    window,
+                    &[],
+                    &ElementId::from("safety-snapshot-restore-0"),
+                )
+                .is_some()
+            })
+            .unwrap()
+        },
+    );
+
+    cx.update_window(window, |_, window, _| {
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    rt.block_on(async {
+        handle.shutdown().await.unwrap();
+    });
+}

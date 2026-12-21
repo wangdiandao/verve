@@ -12,7 +12,7 @@ use verve_core::config::{
     WebDavConfig,
 };
 use verve_core::kernel::{DnsQueryResult, ProviderKind, ProxyMode};
-use verve_core::sync::BackupMeta;
+use verve_core::sync::{BackupMeta, LocalSafetySnapshot};
 use verve_core::sys::HotkeySyncReport;
 use verve_core::{
     AppDirectories, BatchRefreshResult, ClientImportPart, ClientImportPlan, ClientImportReport,
@@ -1111,6 +1111,24 @@ impl CommandDispatcher {
     ) -> Result<(), CoreError> {
         let bus = self.bus.clone();
         self.call_on_tokio(async move { bus.restore_local_backup(src_path, passphrase).await })
+            .await
+    }
+
+    /// Lists managed automatic local safety snapshots (`pre-restore-*` and `import-*`) sorted
+    /// newest-first.
+    pub async fn request_list_local_safety_snapshots(
+        &self,
+    ) -> Result<Vec<LocalSafetySnapshot>, CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.list_local_safety_snapshots().await })
+            .await
+    }
+
+    /// Restores a managed local safety snapshot by `id` (for one-click Undo Restore or reverting
+    /// a multi-client import) without creating a recursive `pre-restore-*` snapshot.
+    pub async fn request_restore_local_safety_snapshot(&self, id: String) -> Result<(), CoreError> {
+        let bus = self.bus.clone();
+        self.call_on_tokio(async move { bus.restore_local_safety_snapshot(id).await })
             .await
     }
 

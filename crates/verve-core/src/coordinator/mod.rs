@@ -415,6 +415,14 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 .webdav_failure_backoff_base_override
                 .unwrap_or(maintenance::WEBDAV_FAILURE_BACKOFF_BASE_SECS),
         );
+        let initial_undo_restore_snapshot =
+            verve_sync::list_local_safety_snapshots(&config_manager)
+                .ok()
+                .and_then(|snaps| {
+                    snaps
+                        .into_iter()
+                        .find(|s| s.kind == verve_sync::LocalSafetySnapshotKind::PreRestore)
+                });
 
         let initial_snapshot = AppSnapshot {
             runtime: Arc::new(RuntimeSlice {
@@ -452,6 +460,7 @@ impl<K: ProxyKernel> AppCoordinator<K> {
                 geo_data: GeoDataState::Idle,
                 webdav_backing_up: false,
                 webdav_sync_status: initial_webdav_sync_status,
+                latest_undo_restore_snapshot: initial_undo_restore_snapshot,
                 exit_ip: None,
                 exit_ip_loading: false,
                 exit_ip_error: None,

@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use verve_config::{ConfigManager, ProfileEntry, ProfileSource, ProfileUsage};
 use verve_kernel::ProxyKernel;
+use verve_sync::{LocalSafetySnapshotKind, create_local_safety_snapshot};
 
 use crate::client_import::{
     ClientImportNote, ClientImportPart, ClientImportPlan, ClientImportReport, ClientNetworkPlan,
@@ -336,44 +337,10 @@ impl<K: ProxyKernel> AppCoordinator<K> {
 }
 
 /// Copies `settings.toml`, `profiles/`, and `overrides/` into a new
-/// `backups/import-<client.id()>-<unix-secs>/` directory and returns its path.
+/// `backups/import-<client.id()>-<unix-secs>/` safety snapshot directory (pruning older
+/// `import-*` snapshots beyond `KEEP_LOCAL_SAFETY_SNAPSHOTS_PER_KIND`) and returns its path.
 fn backup_verve_data(manager: &ConfigManager, client: ImportClient) -> Result<PathBuf, CoreError> {
-    backup_into(manager, client).map_err(|err| CoreError::Config(err.into()))
-}
-
-fn backup_into(manager: &ConfigManager, client: ImportClient) -> std::io::Result<PathBuf> {
-    let backups = manager.backups_dir();
-    let slug = client.id();
-    let ts = now_unix_secs();
-    let mut dir = backups.join(format!("import-{slug}-{ts}"));
-    let mut suffix = 1;
-    while dir.exists() {
-        dir = backups.join(format!("import-{slug}-{ts}-{suffix}"));
-        suffix += 1;
-    }
-    std::fs::create_dir_all(&dir)?;
-    let settings = manager.settings_path();
-    if settings.is_file() {
-        std::fs::copy(&settings, dir.join("settings.toml"))?;
-    }
-    copy_dir_files(&manager.profiles_dir(), &dir.join("profiles"))?;
-    copy_dir_files(&manager.overrides_dir(), &dir.join("overrides"))?;
-    Ok(dir)
-}
-
-/// Copies the regular files directly inside `from` into `to` (created on demand).
-fn copy_dir_files(from: &Path, to: &Path) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(from) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    std::fs::create_dir_all(to)?;
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
-        }
-    }
-    Ok(())
+    let snapshot =
+        create_local_safety_snapshot(manager, LocalSafetySnapshotKind::Import, Some(client.id()))?;
+    Ok(manager.backups_dir().join(snapshot.id))
 }
